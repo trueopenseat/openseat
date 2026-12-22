@@ -107,6 +107,27 @@ impl DbRead {
         ))
     }
 
+    /// The names of the groups that hold the server role `admin`.
+    async fn groups_holding_admin(&self) -> Result<Vec<String>, String> {
+        use openseat_store::repo::{GroupRepo, RoleRepo};
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_groups_holding_role(path, "admin")
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let store = self.store()?;
+        let held = store
+            .group_server_roles()
+            .await
+            .map_err(|e| e.to_string())?;
+        let groups = store.list_groups().await.map_err(|e| e.to_string())?;
+        Ok(groups
+            .into_iter()
+            .filter(|g| held.iter().any(|(id, key)| *id == g.id && key == "admin"))
+            .map(|g| g.name)
+            .collect())
+    }
+
     /// The kind of the address of a space with this value, if there is
     /// one.
     async fn address_kind(&self, value: &str) -> Result<Option<String>, String> {
@@ -628,6 +649,29 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
 
 /// Who can sign in, and whether each provider can be used: its client
 /// secret, what the database recorded about it, and whether it answers.
+/// The `roles:` lines: a group that holds `admin` while the key is off.
+async fn check_group_roles(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
+    if config.auth.groups_may_hold_admin {
+        return;
+    }
+    let Ok(groups) = db.groups_holding_admin().await else {
+        return;
+    };
+    for group in groups {
+        *problems += 1;
+        let _ = writeln!(out, "roles: PROBLEM: {}", group_admin_line(&group));
+    }
+}
+
+/// The line for a group that holds `admin` while `auth.groups_may_hold_admin`
+/// is off: the role gives nothing then.
+fn group_admin_line(group: &str) -> String {
+    format!(
+        "group {group} holds the role admin, which gives nothing while \
+         auth.groups_may_hold_admin is false"
+    )
+}
+
 /// The problem of a provider whose `default_role` names no server role of
 /// the database, if it has one. `names` is `None` where the database has no
 /// roles yet (the Hub makes `viewer` and `publisher` at its start).
@@ -2681,6 +2725,7 @@ async fn report_and_identity(
     check_content_types(&mut out, config, &Checker::of_this_program(), &mut problems).await;
 
     check_sign_in(&mut out, config, &db, &mut problems).await;
+    check_group_roles(&mut out, config, &db, &mut problems).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;
     check_notifications(&mut out, config);
@@ -3453,6 +3498,15 @@ fn trusted_proxies_line(config: &HubConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_names_a_group_that_holds_admin_while_the_key_is_off() {
+        assert_eq!(
+            group_admin_line("admins"),
+            "group admins holds the role admin, which gives nothing while \
+             auth.groups_may_hold_admin is false"
+        );
+    }
 
     #[test]
     fn check_reports_a_default_role_that_names_no_role() {

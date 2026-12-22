@@ -249,18 +249,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let expires_at = self.check_expiry(expires_at)?;
         let owner = match new.user {
             Some(other) if other != actor.user.id => {
-                if !is_admin(actor) {
-                    return Err(forbidden(
-                        "Only an administrator may create a token for another user.",
-                    ));
-                }
+                crate::admin::require(actor, openseat_types::permissions::Perm::ServerTokensManage)?;
                 let user = self.inner.store.user(other).await.map_err(db)?;
-                user.filter(|u| !u.disabled).ok_or_else(|| {
+                let user = user.filter(|u| !u.disabled).ok_or_else(|| {
                     Error::new(
                         ErrorCode::RequestInvalid,
                         "The user does not exist or is disabled.",
                     )
-                })?
+                })?;
+                // Whoever holds the token acts as the account: it holds
+                // nothing the actor does not (AC-18, AC-45).
+                self.require_target_within(
+                    actor,
+                    user.id,
+                    &user.name,
+                    crate::permissions::Act::Identity,
+                    "token.create",
+                )
+                .await?;
+                user
             }
             _ => actor.user.clone(),
         };

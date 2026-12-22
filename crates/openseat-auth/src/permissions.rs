@@ -377,6 +377,86 @@ impl Power {
     }
 }
 
+/// Which kind of act on another account is decided (AC-45): an act on the
+/// account's identity (reset its password, link an identity, make it a
+/// token) lets the actor sign in as it, so it counts every space too. Any
+/// other act counts the server side alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    Identity,
+    Other,
+}
+
+/// What an account holds: its power, and its permissions in each space
+/// where it holds any.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Holdings {
+    pub power: Power,
+    pub spaces: std::collections::BTreeMap<openseat_types::id::SpaceId, PermSet>,
+}
+
+/// The permissions an actor lacks for what it tried to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missing(pub PermSet);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names = self.0.names();
+        names.sort_unstable();
+        write!(f, "{}", names.join(", "))
+    }
+}
+
+/// AC-18 for a server role: the actor holds the role's permissions, its
+/// reach and its every-space set. Only an account that holds every one may
+/// give the role.
+pub fn may_give_server(actor: &Power, role: &ServerRoleEntry) -> Result<(), Missing> {
+    let missing = role.perms.difference(actor.server)
+        | role.reach.difference(actor.reach)
+        | role.every_space.difference(actor.every_space);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Missing(missing))
+    }
+}
+
+/// AC-18 for a space role: the actor holds the role's permissions in the
+/// space.
+pub fn may_give_space(actor_here: PermSet, role: PermSet) -> Result<(), Missing> {
+    let missing = role.difference(actor_here);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Missing(missing))
+    }
+}
+
+/// Whether the target holds nothing the actor does not: its server
+/// permissions, reach and every-space set each lie within the actor's, and
+/// for an act on its identity, so does its set in every space of either.
+pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
+    let (a, t) = (&actor.power, &target.power);
+    let server = a.server.is_superset(t.server)
+        && a.reach.is_superset(t.reach)
+        && a.every_space.is_superset(t.every_space);
+    if !server {
+        return false;
+    }
+    match act {
+        Act::Other => true,
+        Act::Identity => actor
+            .spaces
+            .keys()
+            .chain(target.spaces.keys())
+            .all(|space| {
+                let mine = actor.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
+                let theirs = target.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
+                mine.is_superset(theirs)
+            }),
+    }
+}
+
 /// What somebody who is not signed in holds in the space.
 pub fn visitor_permissions(space: &SpaceAccess<'_>) -> PermSet {
     if space.visibility == Visibility::Public {
@@ -792,6 +872,57 @@ pub(crate) mod tests {
 
     fn viewer_set() -> PermSet {
         PermSet::of(&[Perm::SpaceOpen, Perm::SpaceRunsRead])
+    }
+
+    #[test]
+    fn the_decisions_of_ac_18_for_each_row_of_section_4() {
+        let snap = snapshot(&[], false);
+        let admin = snap.power(ServerRole::Admin, &[]);
+        let manager = snap.power(ServerRole::parse(K4).unwrap(), &[]);
+        let publisher = snap.power(ServerRole::Publisher, &[]);
+        let entry = |key: &str| snap.server(key).unwrap().clone();
+        // Giving a server role: only an account that holds all of it.
+        assert!(may_give_server(&admin, &entry("admin")).is_ok());
+        assert!(may_give_server(&admin, &entry(K4)).is_ok());
+        assert!(may_give_server(&manager, &entry(K4)).is_ok());
+        assert!(may_give_server(&manager, &entry("publisher")).is_ok());
+        let missing = may_give_server(&manager, &entry("admin")).unwrap_err();
+        assert!(missing.0.contains(Perm::ServerRolesManage), "{missing}");
+        // A publisher lacks the manager's server permissions.
+        let missing = may_give_server(&publisher, &entry(K4)).unwrap_err();
+        assert!(missing.to_string().contains("server.users.manage"), "{missing}");
+        // The reach counts: the auditor's every-space `viewer` set is within a
+        // publisher's reach but not within nothing.
+        assert!(may_give_server(&publisher, &entry(K3)).is_err());
+        assert!(may_give_server(&manager, &entry(K3)).is_err());
+        // Giving a space role: within what the actor holds there.
+        let log_reader = snap.set_of_rule_role(SpaceRole::parse(K2).unwrap());
+        let owner = snap.set_of_rule_role(SpaceRole::Owner);
+        assert!(may_give_space(owner, log_reader).is_ok());
+        assert!(may_give_space(log_reader, owner).is_err());
+        assert!(may_give_space(PermSet::EMPTY, log_reader).is_err());
+        assert!(may_give_space(log_reader, PermSet::EMPTY).is_ok());
+        // Acting on an account: another act counts the server side alone,
+        // an act on its identity every space too.
+        let space = openseat_types::id::SpaceId::new();
+        let holds = |power: Power, here: PermSet| Holdings {
+            power,
+            spaces: [(space, here)].into_iter().collect(),
+        };
+        let actor = holds(manager, PermSet::EMPTY);
+        let plain = holds(snap.power(ServerRole::Viewer, &[]), PermSet::EMPTY);
+        let owns = holds(snap.power(ServerRole::Viewer, &[]), owner);
+        let above = holds(admin, owner);
+        for act in [Act::Other, Act::Identity] {
+            assert!(target_within(&actor, &plain, act), "{act:?}");
+            assert!(!target_within(&actor, &above, act), "{act:?}");
+        }
+        assert!(target_within(&actor, &owns, Act::Other));
+        assert!(!target_within(&actor, &owns, Act::Identity));
+        // An administrator holds everything there is to hold.
+        let admin_actor = holds(admin, owner);
+        assert!(target_within(&admin_actor, &above, Act::Identity));
+        assert!(target_within(&admin_actor, &actor, Act::Identity));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod proof;
 pub mod provider;
 pub mod recipients;
 pub mod review;
+mod escalation;
 mod roles;
 pub use roles::{Moved, NewRole, RoleChange};
 pub mod saml;
@@ -436,6 +437,8 @@ pub(crate) struct Inner<S> {
     pub(crate) saml_checks: Arc<tokio::sync::Semaphore>,
     /// Caps the events of refused SAML responses.
     pub(crate) refusal_events: limit::EventCap,
+    /// Caps the events of refusals to give more than one holds.
+    pub(crate) denied_events: limit::EventCap,
     /// What the cap on waiting device codes did.
     pub(crate) evictions: device::Evictions,
     /// The provider of host accounts, if one is configured.
@@ -506,6 +509,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 acs_posts: limit::StartLimiter::default(),
                 saml_checks: Arc::new(tokio::sync::Semaphore::new(saml_flow::CHECKS_AT_ONCE)),
                 refusal_events: limit::EventCap::default(),
+                denied_events: limit::EventCap::default(),
                 evictions: device::Evictions::default(),
                 pam,
                 roles,

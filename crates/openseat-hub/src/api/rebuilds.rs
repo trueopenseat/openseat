@@ -142,17 +142,47 @@ async fn refuse_unless_both_move(
     Ok(())
 }
 
-/// A rebuild with each space's state, deployment and reason.
+/// A rebuild with each space's state, deployment and reason. A space the
+/// reader cannot open is left out, as the rebuild itself leaves it out when
+/// the reader names it: an account with `server.status.read` and no reach
+/// learns nothing of the spaces.
 pub async fn get(
     State(app): State<Arc<App>>,
-    _caller: Caller,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let id = rebuild_id(&id)?;
-    match app.deployer.rebuild(id).await? {
-        Some(rebuild) => Ok(ok(&rebuild)),
-        None => Err(not_found("rebuild with this id")),
+    let Some(mut rebuild) = app.deployer.rebuild(id).await? else {
+        return Err(not_found("rebuild with this id"));
+    };
+    let mut shown = Vec::with_capacity(rebuild.spaces.len());
+    for entry in std::mem::take(&mut rebuild.spaces) {
+        let may = match app.store.space_by_name(entry.space.as_str()).await? {
+            Some(space) => may_open(&app, &caller, &space).await?,
+            // A space that is gone cannot be opened by anybody.
+            None => false,
+        };
+        if may {
+            shown.push(entry);
+        }
     }
+    rebuild.spaces = shown;
+    Ok(ok(&rebuild))
+}
+
+/// Whether the caller holds `space.open` in the space, by its roles now.
+pub async fn may_open(
+    app: &App,
+    caller: &Caller,
+    space: &openseat_store::model::Space,
+) -> ApiResult<bool> {
+    let held = app
+        .auth
+        .user_permissions_now(caller.user_id(), Some(space.id))
+        .await?
+        .and_then(|(_, in_space)| in_space)
+        .unwrap_or(openseat_types::permissions::PermSet::EMPTY);
+    Ok(held.contains(openseat_types::permissions::Perm::SpaceOpen))
 }
 
 /// Stops a rebuild after the deployment under way.

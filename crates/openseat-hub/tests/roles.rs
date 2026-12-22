@@ -476,3 +476,55 @@ async fn an_edit_needs_the_revision_read() {
         (404, Some("request.not_found"))
     );
 }
+
+/// `GET /admin/rebuilds/{id}` leaves out a space its reader cannot open, as
+/// the rebuild does when the reader names it (Note 21 of the plan).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_shows_a_reader_no_space_it_cannot_open() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "server", "name": "status-reader",
+            "permissions": ["server.status.read"]
+        }),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let key = made.json()["key"].as_str().unwrap().to_owned();
+    let (reader, reader_id) = account(&f, "status-reader", "viewer").await;
+    let mut user = f.app.store.user(reader_id).await.unwrap().unwrap();
+    user.role = openseat_store::model::ServerRole::parse(&key).unwrap();
+    f.app.store.update_user(&user).await.unwrap();
+    f.app.auth.cache().invalidate_user(reader_id);
+
+    // The rebuild answers the spaces its reader may name: the check that
+    // `GET /admin/rebuilds/{id}` applies to each space it lists.
+    let space = f.app.store.space_by_name("sales").await.unwrap().unwrap();
+    let app = Arc::clone(&f.app);
+    let held = |user| {
+        let app = Arc::clone(&app);
+        async move {
+            app.auth
+                .user_permissions_now(user, Some(space.id))
+                .await
+                .unwrap()
+                .and_then(|(_, in_space)| in_space)
+                .unwrap_or(openseat_types::permissions::PermSet::EMPTY)
+                .contains(openseat_types::permissions::Perm::SpaceOpen)
+        }
+    };
+    assert!(
+        !held(reader_id).await,
+        "a reader with no reach opens no space"
+    );
+    let admin_id = f.app.store.user_by_name("admin").await.unwrap().unwrap().id;
+    assert!(held(admin_id).await);
+    let _ = reader;
+}

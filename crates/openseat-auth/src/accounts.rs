@@ -3,7 +3,9 @@
 //! rule, the replacement of a provider's groups, the check of the recorded
 //! issuer, and the linking of identities by an administrator.
 
-use crate::admin::{not_found, require_admin};
+use crate::admin::{not_found, require};
+use crate::permissions::Act;
+use openseat_types::permissions::Perm;
 use crate::device::Approved;
 use crate::flow::{Flow, Reauthentication};
 use crate::provider::{
@@ -843,7 +845,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The identities linked to an account, oldest first.
     pub async fn list_identities(&self, actor: &Principal, user: UserId) -> Result<Vec<Identity>> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersRead)?;
         let store = &self.inner.store;
         if store.user(user).await.map_err(db)?.is_none() {
             return Err(not_found("user"));
@@ -862,11 +864,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         subject: &str,
         remove_password: bool,
     ) -> Result<Identity> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(mut user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
+        self.require_target_within(actor, user.id, &user.name, Act::Identity, "user.link_identity")
+            .await?;
         if provider == LOCAL_PROVIDER || !self.inner.providers.iter().any(|p| p.id() == provider) {
             let known: Vec<&str> = self.inner.providers.iter().map(|p| p.id()).collect();
             return Err(Error::new(
@@ -938,11 +942,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         user: UserId,
         identity: IdentityId,
     ) -> Result<()> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
+        self.require_target_within(actor, user.id, &user.name, Act::Identity, "user.unlink_identity")
+            .await?;
         let identities = store.list_identities(user.id).await.map_err(db)?;
         let Some(found) = identities.into_iter().find(|i| i.id == identity) else {
             return Ok(());

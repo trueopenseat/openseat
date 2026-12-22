@@ -113,7 +113,7 @@ fn parse_permissions(kind: RoleKind, given: &[String]) -> Result<PermSet> {
 impl<S: Store + Clone + 'static> Auth<S> {
     /// Refuses while a live member runs a release that cannot read roles
     /// made here (AC-27).
-    async fn require_roles_readable_everywhere(&self) -> Result<()> {
+    pub(crate) async fn require_roles_readable_everywhere(&self) -> Result<()> {
         let members = self.inner.store.members().await.map_err(db)?;
         let old: Vec<String> = members
             .iter()

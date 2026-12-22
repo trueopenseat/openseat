@@ -4781,7 +4781,7 @@ async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
     assert_eq!(principal.role, ServerRole::Unknown);
     // A credential that carries `admin` changes nothing.
     principal.scopes = Some(vec![TokenScope::Admin]);
-    let err = crate::admin::require_admin(&principal).unwrap_err();
+    let err = crate::admin::require(&principal, Perm::ServerUsersManage).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
     let subject = principal.subject();
     assert!(!server_permissions(&subject).contains(Perm::ServerSpacesCreate));

@@ -182,6 +182,46 @@ impl SqliteStore {
         read
     }
 
+    /// The names of the groups that hold the server role `key`, read as
+    /// [`Self::read_provider_facts`] reads. Empty for a database that does
+    /// not exist or has no such column yet.
+    pub async fn read_groups_holding_role(
+        path: &std::path::Path,
+        key: &str,
+    ) -> StoreResult<Vec<String>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_column: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('groups') WHERE name = 'server_role'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_column == 0 {
+                return Ok(Vec::new());
+            }
+            sqlx::query_scalar("SELECT name FROM groups WHERE server_role = ? ORDER BY name")
+                .bind(key)
+                .fetch_all(&pool)
+                .await
+                .map_err(map_error)
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
+    }
+
     /// The names of the server roles, read as [`Self::read_provider_facts`]
     /// reads. `None` for a database that does not exist or that has no
     /// roles yet: the Hub makes the seeded roles at its start.

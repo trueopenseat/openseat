@@ -46,7 +46,7 @@ pub enum Where<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     NotFound,
-    NotHeld { owner: bool },
+    NotHeld { owner: bool, perm: Perm },
     Scope,
     Administrator,
     Publisher,
@@ -60,9 +60,12 @@ impl Refusal {
     pub fn error(self, space: &str, what: &str) -> ApiError {
         match self {
             Refusal::NotFound => not_found(what),
-            Refusal::NotHeld { owner } => forbidden(format!(
-                "You must be {} of space `{space}` to do this. Ask an owner of the space.",
-                if owner { "an owner" } else { "a collaborator" }
+            // The permission is named: a role an administrator made has no
+            // name that tells what it allows (design, section 8).
+            Refusal::NotHeld { perm, .. } => forbidden(format!(
+                "You need the permission `{}` in space `{space}` to do this. Ask an owner of \
+                 the space.",
+                perm.name()
             )),
             Refusal::Scope => forbidden(
                 "This token's scopes do not cover the request. Create a token with the scope it \
@@ -162,6 +165,7 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
             if !facts.held.contains(p) {
                 return Err(Refusal::NotHeld {
                     owner: owner_only(p),
+                    perm: p,
                 });
             }
             if !facts.grant.covers(Some(name)).contains(p) {
@@ -851,7 +855,10 @@ mod tests {
             Refusal::Publisher,
             Refusal::Tokens,
             Refusal::OwnerOnly,
-            Refusal::NotHeld { owner: true },
+            Refusal::NotHeld {
+                owner: true,
+                perm: Perm::SpaceDeploy,
+            },
         ] {
             assert_eq!(refusal.error("x", "y").0.code, ErrorCode::AuthForbidden);
         }
@@ -860,11 +867,15 @@ mod tests {
             ErrorCode::RequestNotFound
         );
         assert_eq!(
-            Refusal::NotHeld { owner: false }
-                .error("sales", "")
-                .0
-                .message,
-            "You must be a collaborator of space `sales` to do this. Ask an owner of the space."
+            Refusal::NotHeld {
+                owner: false,
+                perm: Perm::SpaceDeploy
+            }
+            .error("sales", "")
+            .0
+            .message,
+            "You need the permission `space.deploy` in space `sales` to do this. Ask an owner of \
+             the space."
         );
         assert_eq!(
             Refusal::OwnerOnly
