@@ -13,9 +13,7 @@ use axum::response::Response;
 use openseat_auth::access::{self, SpaceAccess};
 use openseat_deploy::change::mixed_with_a_change;
 use openseat_deploy::{SettingsOutcome, WithSettings};
-use openseat_store::model::{
-    self, AccessRule, MemberState, Millis, SpaceRole as StoredRole,
-};
+use openseat_store::model::{self, AccessRule, MemberState, Millis, SpaceRole as StoredRole};
 use openseat_store::repo::{
     AccessRepo, DeploymentRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError, UserRepo,
 };

@@ -605,3 +605,143 @@ async fn a_rebuild_goes_on_for_a_holder_of_the_permission_by_a_group() {
     f.app.store.update_user(&user).await.unwrap();
     assert!(!holds().await, "a disabled account rebuilds nothing");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_roles_are_read_before_the_hub_recovers_anything() {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    // `build` returns an app whose roles are loaded, before `recover` starts
+    // the mail, following and rebuilds.
+    let app = startup::build(config(dir.path()), None).await.unwrap();
+    assert!(app.auth.roles().is_ok());
+    assert!(app.auth.role_view().snapshot().is_ok());
+    startup::recover(&app).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_is_allowed_when_a_group_lifts_the_reach_that_held_a_rule_down() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (vwr, vwr_id) = account(&f, "vwr", "viewer").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    rule(&f, &sales, vwr_id, SpaceRole::Collaborator).await;
+    // A write of a collaborator, with no body to read first.
+    let write = || async {
+        send(
+            &f,
+            "DELETE",
+            "/api/v1/spaces/sales/secrets/A_NAME",
+            &vwr,
+            Body::empty(),
+        )
+        .await
+        .status
+        .as_u16()
+    };
+    assert_eq!(write().await, 403);
+    group_with_role(&f, "publishers", vwr_id, "publisher").await;
+    assert_ne!(write().await, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_asks_for_space_deploy_in_each_space_through_the_hub() {
+    use openseat_deploy::rebuild::{NO_ACTIVE_VERSION, NO_DEPLOY_HERE};
+    use openseat_types::api::rebuilds::RebuildRequest;
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (_, plain_id) = account(&f, "pub-plain", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    insert_server_role(
+        &f,
+        K5,
+        "rebuilder",
+        PermSet::of(&[Perm::ServerRebuildsManage]),
+        None,
+    )
+    .await;
+    group_with_role(&f, "rebuilders", plain_id, K5).await;
+    let request = || RebuildRequest {
+        spaces: vec!["sales".parse().unwrap()],
+        ..RebuildRequest::default()
+    };
+    // Holding the permission through a group is not enough in a space the
+    // account cannot open: the space is not named.
+    let hidden = f
+        .app
+        .deployer
+        .start_rebuild(plain_id, request())
+        .await
+        .unwrap_err();
+    assert_eq!(hidden.code, openseat_types::ErrorCode::RequestNotFound);
+    // A viewer may open it but not deploy to it: skipped with the reason.
+    rule(&f, &sales, plain_id, SpaceRole::Viewer).await;
+    let skipped = f
+        .app
+        .deployer
+        .start_rebuild(plain_id, request())
+        .await
+        .unwrap();
+    assert_eq!(skipped.spaces[0].reason.as_deref(), Some(NO_DEPLOY_HERE));
+    // Wait for the rebuild to end before the next.
+    for _ in 0..100 {
+        let now = f.app.deployer.rebuild(skipped.id).await.unwrap().unwrap();
+        if now.state != openseat_types::api::rebuilds::RebuildState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A collaborator passes the check; this space has no active version.
+    rule(&f, &sales, plain_id, SpaceRole::Collaborator).await;
+    let passed = f
+        .app
+        .deployer
+        .start_rebuild(plain_id, request())
+        .await
+        .unwrap();
+    assert_eq!(passed.spaces[0].reason.as_deref(), Some(NO_ACTIVE_VERSION));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_sign_in_is_asked_only_where_the_role_gives_what_the_request_needs() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (_, vwr_id) = account(&f, "vwr", "viewer").await;
+    make_space(&f, &owner, "sales").await;
+    insert_server_role(&f, K3, "auditor", PermSet::EMPTY, Some("viewer")).await;
+    group_with_role(&f, "auditors", vwr_id, K3).await;
+    let stale = dashboard_token(&f, "vwr", 20 * MINUTE).await;
+    // The role gives the viewer's set in every space: the open is asked to
+    // prove itself, but the deployments are not in a viewer's set, so a
+    // fresh sign-in would not help and the refusal is the plain one.
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales", &stale).await.outcome(),
+        (403, Some("auth.fresh_signin_required"))
+    );
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales/deployments", &stale)
+            .await
+            .outcome(),
+        (403, Some("auth.forbidden"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_administrator_without_a_fresh_sign_in_lists_the_spaces_a_rule_shares_with_them() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let admin = f.app.store.user_by_name("admin").await.unwrap().unwrap();
+    let shared = make_space(&f, &owner, "shared").await;
+    make_space(&f, &owner, "other").await;
+    rule(&f, &shared, admin.id, SpaceRole::Viewer).await;
+    let stale = dashboard_token(&f, "admin", 20 * MINUTE).await;
+    let listed = get(&f, "/api/v1/spaces", &stale).await.json();
+    let names: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["shared"]);
+}
