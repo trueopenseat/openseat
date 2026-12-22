@@ -232,8 +232,13 @@ run([], async (browser, out, step) => {
   await tab('Integrations');
   out.integrations_before = await text();
   await page.getByText('Attach an integration', { exact: true }).click();
-  await page.locator('#attach-integration').fill(input.integration);
-  await page.getByRole('button', { name: 'Review attaching it for viewers' }).click();
+  // The integrations the Hub lists are offered to choose from; the viewers'
+  // way is the one for an integration of kind `user`, and the service's own
+  // is not offered for it.
+  await page.locator('#attach-integration-' + input.integration).check();
+  out.attach_as_service_disabled = await page.locator('#attach-as-service').isDisabled();
+  out.attach_as_viewer_checked = await page.locator('#attach-as-viewer').isChecked();
+  await page.getByRole('button', { name: 'Review attaching it', exact: true }).click();
   await agree('attach_review', true, MADE);
   await page.getByRole('cell', { name: input.integration, exact: true }).waitFor();
   out.integrations_after = await text();

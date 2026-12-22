@@ -147,6 +147,7 @@ codes! {
     // Stage 2b, integrations and Git.
     IntegrationNotFound => "integration.not_found", Some(404), Caller;
     IntegrationInvalid => "integration.invalid", Some(400), Caller;
+    IntegrationDiscoveryFailed => "integration.discovery_failed", Some(502), Operator;
     IntegrationKindMismatch => "integration.kind_mismatch", Some(400), Caller;
     AuthRecentSigninRequired => "auth.recent_signin_required", Some(403), Caller;
     SourceInvalid => "source.invalid", Some(400), Caller;
@@ -426,7 +427,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 193);
+        assert_eq!(seen.len(), 194);
     }
 
     #[test]

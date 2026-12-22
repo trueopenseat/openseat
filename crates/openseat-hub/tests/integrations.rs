@@ -2018,3 +2018,260 @@ async fn an_approval_on_one_backend_does_not_release_the_owners_token_on_another
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["code"], "conflict.revision", "{refused}");
 }
+
+// Discovery of an `oauth2` service's metadata (the form of an integration).
+
+fn doc(base: &str) -> serde_json::Value {
+    serde_json::json!({
+        "issuer": format!("{base}/realms/x"),
+        "authorization_endpoint": format!("{base}/realms/x/auth"),
+        "token_endpoint": format!("{base}/realms/x/token"),
+        "userinfo_endpoint": format!("{base}/realms/x/userinfo"),
+        "revocation_endpoint": format!("{base}/realms/x/revoke"),
+        "claims_supported": ["sub", "email", "preferred_username"],
+        "scopes_supported": ["openid", "profile", "email"],
+        "grant_types_supported": ["authorization_code", "client_credentials"],
+        "jwks_uri": format!("{base}/realms/x/keys"),
+    })
+}
+
+fn serve(f: &Fixture, path: &str, status: u16, body: &str, location: Option<&str>) {
+    f.si.with(|s| {
+        s.documents.insert(
+            path.to_owned(),
+            (status, body.to_owned(), location.map(str::to_owned)),
+        );
+    });
+}
+
+async fn discover(f: &Fixture, url: &str) -> (u16, serde_json::Value) {
+    let query = openseat_types::api::integrations::DiscoverIntegration {
+        url: url.to_owned(),
+    };
+    as_admin(
+        f,
+        "GET",
+        &format!("/api/v1/integrations/discover{}", query.to_query()),
+        None,
+    )
+    .await
+}
+
+const OIDC: &str = "/realms/x/.well-known/openid-configuration";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_fills_the_form_from_an_issuer_and_stores_nothing() {
+    let f = fixture().await;
+    let base = f.si.base();
+    serve(&f, OIDC, 200, &doc(&base).to_string(), None);
+    let before = f.app.store.list_integrations().await.unwrap().len();
+    let (status, body) = discover(&f, &format!("{base}/realms/x/")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "issuer": format!("{base}/realms/x"),
+            "authorize_url": format!("{base}/realms/x/auth"),
+            "token_url": format!("{base}/realms/x/token"),
+            "userinfo_url": format!("{base}/realms/x/userinfo"),
+            "revoke_url": format!("{base}/realms/x/revoke"),
+            "account_id_field": "sub",
+            "account_name_field": "preferred_username",
+            "scopes_supported": ["openid", "profile", "email"],
+            "client_credentials": true,
+        })
+    );
+    assert!(!body.to_string().contains("jwks_uri"));
+    assert_eq!(f.app.store.list_integrations().await.unwrap().len(), before);
+    // The full address of the document works too, and a document with no
+    // optional parts gives no optional fields.
+    let mut small = doc(&base);
+    for key in [
+        "userinfo_endpoint",
+        "revocation_endpoint",
+        "grant_types_supported",
+    ] {
+        small.as_object_mut().unwrap().remove(key);
+    }
+    small["claims_supported"] = serde_json::json!(["email"]);
+    serve(
+        &f,
+        "/other/.well-known/openid-configuration",
+        200,
+        &small.to_string(),
+        None,
+    );
+    let (status, body) = discover(
+        &f,
+        &format!("{base}/other/.well-known/openid-configuration"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["account_name_field"], "email");
+    assert_eq!(body["client_credentials"], false);
+    for key in ["userinfo_url", "revoke_url", "account_id_field"] {
+        assert!(body.get(key).is_none(), "{key}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_falls_back_to_the_oauth_server_form() {
+    let f = fixture().await;
+    let base = f.si.base();
+    serve(
+        &f,
+        "/.well-known/oauth-authorization-server/realms/x",
+        200,
+        &doc(&base).to_string(),
+        None,
+    );
+    let (status, body) = discover(&f, &format!("{base}/realms/x")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["token_url"], format!("{base}/realms/x/token"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_refuses_a_document_that_is_not_what_it_should_be() {
+    let f = fixture().await;
+    let base = f.si.base();
+    let asked = format!("{base}/realms/x");
+    let failed = |(status, body): (u16, serde_json::Value), what: &str| {
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (502, Some("integration.discovery_failed")),
+            "{what}: {body}"
+        );
+        body.to_string()
+    };
+    // Another issuer than the one asked.
+    let mut other = doc(&base);
+    other["issuer"] = serde_json::json!("https://evil.example.com/realms/x");
+    serve(&f, OIDC, 200, &other.to_string(), None);
+    failed(discover(&f, &asked).await, "issuer mismatch");
+    // No token endpoint, and a token endpoint that is not https.
+    let mut none = doc(&base);
+    none.as_object_mut().unwrap().remove("token_endpoint");
+    serve(&f, OIDC, 200, &none.to_string(), None);
+    failed(discover(&f, &asked).await, "no token endpoint");
+    let mut plain = doc(&base);
+    plain["token_endpoint"] = serde_json::json!("http://example.com/token");
+    serve(&f, OIDC, 200, &plain.to_string(), None);
+    failed(discover(&f, &asked).await, "token endpoint over http");
+    // An optional address that is not https is left out.
+    let mut optional = doc(&base);
+    optional["userinfo_endpoint"] = serde_json::json!("http://example.com/u");
+    optional["revocation_endpoint"] = serde_json::json!("ftp://example.com/r");
+    serve(&f, OIDC, 200, &optional.to_string(), None);
+    let (status, body) = discover(&f, &asked).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("userinfo_url").is_none() && body.get("revoke_url").is_none());
+    assert!(body.get("account_id_field").is_none());
+    // A body larger than 256 KiB is not read to the end.
+    let mut big = doc(&base);
+    big["padding"] = serde_json::json!("x".repeat(300 * 1024));
+    serve(&f, OIDC, 200, &big.to_string(), None);
+    failed(discover(&f, &asked).await, "oversized");
+    // A remote body is never repeated.
+    serve(&f, OIDC, 500, "SECRET-REMOTE-TEXT", None);
+    let shown = failed(discover(&f, &asked).await, "a failing service");
+    assert!(!shown.contains("SECRET-REMOTE-TEXT"), "{shown}");
+    serve(&f, OIDC, 200, "SECRET-REMOTE-TEXT not json", None);
+    let shown = failed(discover(&f, &asked).await, "not json");
+    assert!(!shown.contains("SECRET-REMOTE-TEXT"), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_follows_no_redirect_and_takes_only_https_addresses() {
+    let f = fixture().await;
+    let base = f.si.base();
+    serve(
+        &f,
+        "/moved/.well-known/openid-configuration",
+        302,
+        "",
+        Some(&format!("{base}/target")),
+    );
+    serve(&f, "/target", 200, &doc(&base).to_string(), None);
+    let (status, body) = discover(&f, &format!("{base}/moved")).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (502, Some("integration.discovery_failed")),
+        "{body}"
+    );
+    assert!(
+        f.si.requests().iter().all(|r| r.target != "/target"),
+        "the redirect was followed"
+    );
+    for url in [
+        "http://example.com/realms/x",
+        "not a url",
+        "https://user:pw@example.com/x",
+    ] {
+        let (status, body) = discover(&f, url).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (400, Some("integration.invalid")),
+            "{url}: {body}"
+        );
+    }
+    // A private address is refused unless the operator listed it; this
+    // fixture lists `127.0.0.1`, so one that is not listed is refused.
+    let (status, body) = discover(&f, "https://10.20.30.40/realms/x").await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("integration.invalid")),
+        "{body}"
+    );
+    // An unknown parameter is refused as any request's.
+    let (status, body) = as_admin(
+        &f,
+        "GET",
+        "/api/v1/integrations/discover?url=https%3A%2F%2Fa.example.com&extra=1",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("request.invalid")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_ends_within_five_seconds() {
+    let f = fixture().await;
+    let base = f.si.base();
+    serve(&f, OIDC, 200, &doc(&base).to_string(), None);
+    f.si.with(|s| s.document_delay_ms = 8_000);
+    let began = std::time::Instant::now();
+    let (status, body) = discover(&f, &format!("{base}/realms/x")).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (502, Some("integration.discovery_failed")),
+        "{body}"
+    );
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(7),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_integration_named_discover_is_refused_and_the_route_keeps_its_methods() {
+    let f = fixture().await;
+    let (status, body) = as_admin(
+        &f,
+        "POST",
+        "/api/v1/integrations",
+        Some(serde_json::json!({"name": "discover", "template": "github", "client_id": "c", "client_secret": "s"})),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("integration.invalid")),
+        "{body}"
+    );
+    let (status, body) = as_admin(&f, "GET", "/api/v1/integrations/o2", None).await;
+    assert_eq!(status, 200, "{body}");
+}

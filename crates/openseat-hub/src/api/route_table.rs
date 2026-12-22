@@ -448,6 +448,13 @@ pub fn table() -> &'static [Row] {
             Need::Server(Perm::ServerIntegrationsManage),
             Dash::Review
         ),
+        // Reads a service's metadata and changes nothing: the dashboard
+        // calls it itself, with an administrator's fresh sign-in.
+        row!(
+            t_integrations::DISCOVER,
+            Need::Server(Perm::ServerIntegrationsManage),
+            Dash::Read
+        ),
         row!(
             t_integrations::UPDATE,
             Need::Server(Perm::ServerIntegrationsManage),

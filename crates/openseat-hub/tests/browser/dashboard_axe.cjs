@@ -139,6 +139,34 @@ run([], async (browser, out, step) => {
         await seen('#/spaces/' + input.service + '/logs/' + INSTANCE);
         // Administration, and the screens that say no.
         for (const part of ADMIN_PARTS) await seen('#/admin/' + part);
+        // The Integrations screen with its panels open: each service of the
+        // add panel, with problems shown, after discovery, and Manage; and the
+        // attach form of a space.
+        await go(page, '#/admin/integrations');
+        await page.getByRole('button', { name: 'Add an integration', exact: true }).click();
+        for (const service of ['github', 'gitlab', 'oauth2']) {
+          await page.locator('#new-integration-service-' + service).check();
+          await axe('#/admin/integrations (add ' + service + ')');
+        }
+        await page.locator('#new-integration-review').click();
+        await axe('#/admin/integrations (add, with problems)');
+        await page.route(input.hub + '/api/v1/integrations/discover*', (route) => {
+          if (route.request().method() === 'OPTIONS') return route.continue();
+          return route.fulfill({
+            status: 200, contentType: 'application/json', headers: cors(),
+            body: JSON.stringify({ issuer: 'https://id.example.test', authorize_url: 'https://id.example.test/a', token_url: 'https://id.example.test/t', userinfo_url: 'https://id.example.test/u', scopes_supported: ['openid', 'email'], client_credentials: false }),
+          });
+        });
+        await page.locator('#new-integration-discover').fill('https://id.example.test');
+        await page.locator('#new-integration-find').click();
+        await page.locator('#new-integration-offered-email').waitFor();
+        await axe('#/admin/integrations (add, after discovery)');
+        await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+        await page.getByRole('button', { name: 'Manage gh', exact: true }).click();
+        await axe('#/admin/integrations (manage)');
+        await go(page, '#/spaces/' + input.service + '/integrations');
+        await page.getByText('Attach an integration', { exact: true }).click();
+        await axe('#/spaces/service/integrations (attach form)');
         await seen('#/nowhere');
         await seen('#/spaces/not-there');
       });

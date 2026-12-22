@@ -37,6 +37,17 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
       return;
     }
     const owner = isOwner(space);
+    let listed: IntegrationRow[] | null = null;
+    if (owner) {
+      try {
+        listed = itemsOf(await call<Page<IntegrationRow> | IntegrationRow[]>("/api/v1/integrations"));
+      } catch {
+        listed = null;
+      }
+      if (stale(mine)) {
+        return;
+      }
+    }
     mount(
       holder,
       rows.length === 0
@@ -60,7 +71,7 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
                 : "",
             ]),
           ),
-      owner ? attachForm(space, name, at, message) : h("p", null, "Only the owner of the space attaches or detaches an integration."),
+      owner ? attachForm(space, name, at, message, listed) : h("p", null, "Only the owner of the space attaches or detaches an integration."),
     );
   } catch (e) {
     if (!stale(mine)) {
@@ -69,46 +80,86 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
   }
 }
 
-// The form that attaches an integration, by its name, for viewers, as the
-// service or as the owner's. For the owner's, the state the owner saw is the
-// one the space's answer gives (`owner_approval.current_state`).
-function attachForm(space: SpaceRow, name: string, at: string, message: HTMLElement): HTMLElement {
-  const which = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" });
-  const attach = (as: string): void => {
-    const integration = (which as HTMLInputElement).value.trim();
-    if (integration === "") {
-      mount(message, "Give the name of the integration.");
-      return;
+// The form that attaches an integration, for viewers, as the service or as
+// the owner's. The integrations are those the Hub lists (a radio group, as the
+// page has no menu); if the Hub does not list them the name is typed. What the
+// Hub enforces is followed: the service's own token only for an integration
+// of kind `service`, the viewers' and the owner's only for kind `user`. For the
+// owner's, the state the owner saw is the one the space's answer gives
+// (`owner_approval.current_state`).
+function attachForm(space: SpaceRow, name: string, at: string, message: HTMLElement, listed: IntegrationRow[] | null): HTMLElement {
+  const typed = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" }) as HTMLInputElement;
+  let integration = "";
+  let as = "viewer";
+  const ASES: [string, string, string][] = [
+    ["viewer", "Viewers", attachedWords("viewer")],
+    ["service", "The service", attachedWords("service")],
+    ["owner", "The owner", attachedWords("owner")],
+  ];
+  const pick = (id: string, on: boolean): void => {
+    const radio = document.getElementById(id);
+    if (radio instanceof HTMLInputElement) {
+      radio.checked = on;
     }
-    const change: { kind: string; integration: string; as: string; state?: string } = { kind: "integration_attach", integration, as };
-    if (as === "owner") {
-      const state = space.owner_approval?.current_state;
-      if (typeof state !== "string") {
-        mount(message, "The Hub did not say what state of the space you saw.");
-        return;
-      }
-      change.state = state;
-    }
-    void reviewChange(name, change, at, message);
   };
+  const allow = (found: IntegrationRow | undefined): void => {
+    for (const [key] of ASES) {
+      const radio = document.getElementById("attach-as-" + key);
+      if (radio instanceof HTMLInputElement) {
+        radio.disabled = found !== undefined && (key === "service") !== (found.kind === "service");
+      }
+    }
+    if (found !== undefined) {
+      as = found.kind === "service" ? "service" : "viewer";
+      for (const [key] of ASES) {
+        pick("attach-as-" + key, key === as);
+      }
+    }
+  };
+  const which =
+    listed === null || listed.length === 0
+      ? h("div", { class: "field" }, h("label", null, "Integration ", typed))
+      : choices(
+          "Integration",
+          "attach-integration",
+          listed.map((i): [string, string, string] => [i.name, i.display_name, i.name + ", " + (i.kind === "service" ? "one shared identity" : "each user their own")]),
+          "",
+          (v) => {
+            integration = v;
+            allow(listed.find((i) => i.name === v));
+          },
+        );
   return h(
     "details",
     null,
     h("summary", null, "Attach an integration"),
+    h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."),
+    which,
+    choices("Acts as", "attach-as", ASES, as, (v) => {
+      as = v;
+    }),
     h(
       "p",
-      null,
-      "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now.",
-    ),
-    h("div", { class: "field" }, h("label", null, "Integration ", which)),
-    h(
-      "p",
-      null,
-      on(h("button", { type: "button" }, "Review attaching it for viewers"), { click: () => attach("viewer") }),
-      " ",
-      on(h("button", { type: "button" }, "Review attaching it as the service"), { click: () => attach("service") }),
-      " ",
-      on(h("button", { type: "button" }, "Review attaching it as the owner's"), { click: () => attach("owner") }),
+      { class: "actions" },
+      on(h("button", { type: "button", class: "p" }, "Review attaching it"), {
+        click: () => {
+          const chosen = listed === null || listed.length === 0 ? typed.value.trim() : integration;
+          if (chosen === "") {
+            mount(message, "Choose the integration to attach.");
+            return;
+          }
+          const change: { kind: string; integration: string; as: string; state?: string } = { kind: "integration_attach", integration: chosen, as };
+          if (as === "owner") {
+            const state = space.owner_approval?.current_state;
+            if (typeof state !== "string") {
+              mount(message, "The Hub did not say what state of the space you saw.");
+              return;
+            }
+            change.state = state;
+          }
+          void reviewChange(name, change, at, message);
+        },
+      }),
     ),
   );
 }

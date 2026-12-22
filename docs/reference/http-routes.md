@@ -181,6 +181,7 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | --- | --- | --- |
 | GET | `/api/v1/integrations` |  |
 | POST | `/api/v1/integrations` |  |
+| GET | `/api/v1/integrations/discover` |  |
 | GET | `/api/v1/integrations/{name}` |  |
 | PATCH | `/api/v1/integrations/{name}` |  |
 | DELETE | `/api/v1/integrations/{name}` |  |

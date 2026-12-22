@@ -59,51 +59,164 @@ run([], async (browser, out, step) => {
   await loaded();
   out.empty_integrations = await view();
 
+  // ---- the screen says what it is for, and the panel opens at its heading --
+  const add = page.getByRole('button', { name: 'Add an integration', exact: true });
+  await add.click();
+  out.panel_focus = await page.evaluate(() => document.activeElement.textContent);
+  out.service_radios = await page.getByRole('radio').evaluateAll((rs) => rs.map((r) => r.id));
+  const shown = (selector) => page.locator(selector).isVisible();
+  const fieldsOf = async () => ({
+    client: await shown('#new-integration-client'),
+    base: await shown('#new-integration-base'),
+    authorize: await shown('#new-integration-authorize'),
+    discover: await shown('#new-integration-discover'),
+    kind: await shown('#new-integration-kind-service'),
+  });
+  out.fields_github = await fieldsOf();
+  await page.locator('#new-integration-service-gitlab').check();
+  out.fields_gitlab = await fieldsOf();
+  await page.locator('#new-integration-service-oauth2').check();
+  out.fields_oauth2 = await fieldsOf();
+  step('choosing a service shows only its fields');
+
+  // ---- the redirect address follows the name ---------------------------------
+  const redirect = () => page.locator('#new-integration-redirect').inputValue();
+  out.redirect_empty = await redirect();
+  await page.locator('#new-integration-name').fill('corp-git');
+  out.redirect_named = await redirect();
+  out.copy_enabled = await page.getByRole('button', { name: 'Copy redirect address' }).isEnabled();
+  await page.locator('#new-integration-name').fill('Bad Name');
+  out.name_error = await page.locator('#new-integration-name-err').innerText();
+  out.name_invalid = await page.locator('#new-integration-name').getAttribute('aria-invalid');
+  out.copy_enabled_bad = await page.getByRole('button', { name: 'Copy redirect address' }).isEnabled();
+  step('the redirect address follows the name, and the name rule is checked as typed');
+
+  // ---- problems are said under their fields, and the first is focused -------
+  await page.locator('#new-integration-name').fill('');
+  await page.locator('#new-integration-review').click();
+  out.problem_message = await page.locator('#integrations-message').innerText();
+  out.problem_focus = await page.evaluate(() => document.activeElement.id);
+  out.problem_fields = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('#integration-panel [aria-invalid="true"]')).map((i) => ({
+      id: i.id,
+      described: i.getAttribute('aria-describedby'),
+      error: document.getElementById(i.id + '-err').innerText,
+    })));
+  out.posts_before_problem_ok = out.posts.length;
+  step('problems are shown under their fields');
+
+  // ---- discovery: the Hub refuses an address, and nothing changes ----------
+  await page.locator('#new-integration-discover').fill('https://10.20.30.40/realms/x');
+  await page.locator('#new-integration-find').click();
+  await page.locator('#new-integration-discover-err').waitFor();
+  out.discover_refused = await page.locator('#new-integration-discover-err').innerText();
+  out.authorize_after_refusal = await page.locator('#new-integration-authorize').inputValue();
+  // An address that is not https is refused by the page itself, with no call.
+  await page.locator('#new-integration-discover').fill('http://id.example.test');
+  await page.locator('#new-integration-find').click();
+  out.discover_http = await page.locator('#new-integration-discover-err').innerText();
+  step('a refused discovery says why and changes nothing');
+
+  // ---- discovery: the fields are filled from the answer ----------------------
+  const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
+  await page.route('**/api/v1/integrations/discover?*', async (route) => {
+    if (route.request().method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers: cors });
+      return;
+    }
+    out.discover_request = route.request().url().slice(input.hub.length);
+    await route.fulfill({
+      status: 200,
+      headers: cors,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        issuer: 'https://git.example.test',
+        authorize_url: 'https://git.example.test/authorize',
+        token_url: 'https://git.example.test/token',
+        userinfo_url: 'https://git.example.test/user',
+        revoke_url: 'https://git.example.test/revoke',
+        account_id_field: 'sub',
+        account_name_field: 'preferred_username',
+        scopes_supported: ['openid', 'read', 'write'],
+        client_credentials: false,
+      }),
+    });
+  });
+  await page.locator('#new-integration-discover').fill('https://git.example.test');
+  await page.locator('#new-integration-find').click();
+  await page.waitForFunction(() => document.getElementById('new-integration-token').value !== '');
+  const value = (id) => page.locator('#' + id).inputValue();
+  out.discovered = {
+    authorize: await value('new-integration-authorize'),
+    token: await value('new-integration-token'),
+    userinfo: await value('new-integration-userinfo'),
+    revoke: await value('new-integration-revoke'),
+    id_field: await value('new-integration-id-field'),
+    name_field: await value('new-integration-name-field'),
+    scopes: await value('new-integration-scopes'),
+  };
+  out.discover_message = await page.locator('#integrations-message').innerText();
+  out.offered = await page.locator('#new-integration-offered-read').isVisible();
+  out.discover_error_cleared = await page.locator('#new-integration-discover-err').isHidden();
+  out.credentials_note = await page.locator('#new-integration-creds').innerText();
+  // A scope offered is ticked into the field, and typed into the field it is ticked.
+  await page.locator('#new-integration-offered-read').check();
+  await page.locator('#new-integration-offered-write').check();
+  out.scopes_ticked = await value('new-integration-scopes');
+  await page.locator('#new-integration-scopes').fill('read');
+  out.write_unticked = await page.locator('#new-integration-offered-write').isChecked();
+  out.read_still_ticked = await page.locator('#new-integration-offered-read').isChecked();
+  await page.locator('#new-integration-scopes').fill('read write');
+  step('discovery fills the form from the answer');
+
   // ---- an integration is registered ----------------------------------------
-  await page.getByText('Register another OAuth 2 service', { exact: true }).click();
-  await page.locator('#new-integration-oauth2-name').fill('corp-git');
-  await page.locator('#new-integration-oauth2-display').fill('Corp Git');
-  await page.locator('#new-integration-oauth2-client').fill('hub-client');
-  await page.locator('#new-integration-oauth2-secret').fill(input.secret);
-  await page.locator('#new-integration-oauth2-scopes').fill('read write');
-  await page.locator('#new-integration-oauth2-authorize_url').fill('https://git.example.test/authorize');
-  await page.locator('#new-integration-oauth2-token_url').fill('https://git.example.test/token');
-  await page.locator('#new-integration-oauth2-userinfo_url').fill('https://git.example.test/user');
-  await page.getByRole('button', { name: 'Review: users connect their own accounts' }).click();
+  await page.locator('#new-integration-name').fill('corp-git');
+  await page.locator('#new-integration-display').fill('Corp Git');
+  await page.locator('#new-integration-client').fill('hub-client');
+  await page.locator('#new-integration-secret').fill(input.secret);
+  await page.getByRole('button', { name: 'Review and create', exact: true }).click();
   await agree('create_review', 'corp-git');
   await back();
-  await page.getByRole('cell', { name: 'corp-git', exact: true }).waitFor();
+  await page.locator('td', { hasText: 'corp-git' }).first().waitFor();
   out.integrations_after_create = await view();
   step('an integration is registered by a review that does not show its secret');
 
-  // ---- a change ------------------------------------------------------------
-  await page.getByText('Change corp-git', { exact: true }).click();
-  await page.locator('#display-corp-git').fill('Git of the corporation');
-  await page.locator('#secret-corp-git').fill('REPLACEMENT-secret-2');
+  // ---- a change --------------------------------------------------------------
+  const manage = page.getByRole('button', { name: 'Manage corp-git', exact: true });
+  await manage.click();
+  out.manage_panel = await view();
+  out.manage_redirect = await page.locator('#manage-redirect').inputValue();
+  out.manage_focus = await page.evaluate(() => document.activeElement.textContent);
+  await page.locator('#manage-display').fill('Git of the corporation');
+  await page.locator('#manage-secret').fill('REPLACEMENT-secret-2');
   await page.getByRole('button', { name: 'Review the change', exact: true }).click();
   await agree('update_review', 'corp-git');
   await back();
-  await page.getByRole('cell', { name: 'Git of the corporation', exact: true }).waitFor();
+  await page.locator('td', { hasText: 'Git of the corporation' }).first().waitFor();
   out.integrations_after_update = await view();
   step('an integration is changed');
-  // Nothing different: a note, and no review.
-  await page.getByText('Change corp-git', { exact: true }).click();
+  // Nothing different: a note, and no review. Closing gives the keyboard back.
+  await manage.click();
   await page.getByRole('button', { name: 'Review the change', exact: true }).click();
   await page.getByText('Nothing is different from what the integration has.').waitFor();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  out.focus_back = await page.evaluate(() => document.activeElement.getAttribute('aria-label'));
   step('a change of nothing is not prepared');
 
   // ---- a refusal when prepared stays on the screen ---------------------------
-  await page.getByText('Register GitHub', { exact: true }).click();
-  await page.locator('#new-integration-github-name').fill('corp-git');
-  await page.locator('#new-integration-github-client').fill('x');
-  await page.locator('#new-integration-github-secret').fill('y');
-  await page.getByRole('button', { name: 'Review the registration' }).click();
+  await add.click();
+  await page.locator('#new-integration-name').fill('corp-git');
+  await page.locator('#new-integration-client').fill('x');
+  await page.locator('#new-integration-secret').fill('y');
+  await page.getByRole('button', { name: 'Review and create', exact: true }).click();
   await page.getByText(/already an integration named/).waitFor();
   out.refused_here = page.url().startsWith(input.dashboard);
   step('a name taken is refused when prepared');
 
   // ---- a delete --------------------------------------------------------------
-  await page.getByRole('button', { name: 'Delete corp-git' }).click();
+  await manage.click();
+  out.delete_area = await view();
+  await page.getByRole('button', { name: 'Review deleting it', exact: true }).click();
   await agree('delete_review', 'corp-git');
   await back();
   await page.getByText('There are no integrations.').waitFor();

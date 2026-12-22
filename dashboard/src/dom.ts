@@ -7,16 +7,16 @@
 // calls that would, in every other file.
 
 const TAGS = [
-  "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "h1", "h2", "h3",
-  "header", "input", "label", "li", "main", "nav", "ol", "p", "pre", "section", "span",
+  "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "fieldset", "h1", "h2", "h3",
+  "header", "input", "label", "legend", "li", "main", "nav", "ol", "p", "pre", "section", "span",
   "summary", "table", "tbody", "td", "th", "thead", "tr", "ul",
 ] as const;
 type Tag = (typeof TAGS)[number];
 
 const ATTRIBUTES = [
-  "aria-busy", "aria-current", "aria-hidden", "aria-label", "aria-live", "aria-selected", "class", "disabled",
-  "hidden", "href", "id", "open", "placeholder", "rel", "role", "scope", "tabindex", "title",
-  "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
+  "aria-busy", "aria-current", "aria-describedby", "aria-hidden", "aria-invalid", "aria-label", "aria-live",
+  "aria-selected", "checked", "class", "disabled", "hidden", "href", "id", "name", "open", "placeholder",
+  "readonly", "rel", "role", "scope", "tabindex", "title", "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
 ] as const;
 type AttributeName = (typeof ATTRIBUTES)[number];
 
@@ -87,6 +87,16 @@ function h(tag: Tag, attrs: Attrs | null, ...kids: Kid[]): HTMLElement {
   }
   append(el, kids);
   return el;
+}
+
+// Sets or clears the one state of a control that a screen changes as the
+// person types: whether it is invalid, and which texts describe it.
+function setAria(el: HTMLElement, name: "aria-invalid" | "aria-describedby", value: string | null): void {
+  if (value === null) {
+    el.removeAttribute(name);
+  } else {
+    el.setAttribute(name, value);
+  }
 }
 
 function append(parent: Node, kids: Kid[]): void {

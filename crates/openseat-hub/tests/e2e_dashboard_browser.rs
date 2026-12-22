@@ -1379,10 +1379,138 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         text("integrations_after_create").contains("corp-git"),
         "{seen}"
     );
-    assert!(
-        text("integrations_after_create").contains("/auth/integrations/corp-git/callback"),
-        "the redirect address to register is shown: {seen}"
+    assert_eq!(
+        seen["manage_redirect"],
+        format!("{}/auth/integrations/corp-git/callback", hub.origin()),
+        "the redirect address to register is shown by Manage: {seen}"
     );
+    assert!(
+        text("delete_area").contains("every space source that uses it"),
+        "the delete area says what is removed: {seen}"
+    );
+    // The screen says what it is for, and the panel opens at its heading.
+    assert!(
+        text("empty_integrations").contains("Add an integration"),
+        "{seen}"
+    );
+    assert_eq!(seen["panel_focus"], "Add an integration", "{seen}");
+    assert_eq!(seen["manage_focus"], "Manage Corp Git", "{seen}");
+    assert_eq!(seen["focus_back"], "Manage corp-git", "{seen}");
+    // Choosing a service shows only the fields of that service.
+    let field = |key: &str, name: &str| seen[key][name].as_bool().unwrap();
+    assert!(
+        field("fields_github", "client") && !field("fields_github", "base"),
+        "{seen}"
+    );
+    assert!(
+        !field("fields_github", "authorize") && !field("fields_github", "discover"),
+        "{seen}"
+    );
+    assert!(
+        field("fields_gitlab", "base") && !field("fields_gitlab", "authorize"),
+        "{seen}"
+    );
+    assert!(
+        field("fields_oauth2", "authorize") && field("fields_oauth2", "discover"),
+        "{seen}"
+    );
+    assert!(
+        field("fields_oauth2", "kind") && !field("fields_oauth2", "base"),
+        "{seen}"
+    );
+    assert!(
+        !field("fields_github", "kind") && !field("fields_gitlab", "kind"),
+        "{seen}"
+    );
+    // The redirect address follows the name and is the Hub's own origin's.
+    let origin = hub.origin();
+    assert_eq!(
+        seen["redirect_empty"],
+        format!("{origin}/auth/integrations/<name>/callback"),
+        "{seen}"
+    );
+    assert_eq!(
+        seen["redirect_named"],
+        format!("{origin}/auth/integrations/corp-git/callback"),
+        "{seen}"
+    );
+    assert_eq!(seen["copy_enabled"], true, "{seen}");
+    assert_eq!(seen["copy_enabled_bad"], false, "{seen}");
+    assert_eq!(seen["name_invalid"], "true", "{seen}");
+    assert!(text("name_error").contains("lower-case letters"), "{seen}");
+    // Problems: each under its field, the first focused, the count said.
+    assert!(
+        text("problem_message")
+            .starts_with("6 things to fix; the first: Give the integration a name."),
+        "{seen}"
+    );
+    assert_eq!(seen["problem_focus"], "new-integration-name", "{seen}");
+    let problems = seen["problem_fields"].as_array().unwrap();
+    let ids: Vec<&str> = problems.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "new-integration-name",
+            "new-integration-client",
+            "new-integration-secret",
+            "new-integration-authorize",
+            "new-integration-token",
+            "new-integration-userinfo",
+        ],
+        "{seen}"
+    );
+    for p in problems {
+        let id = p["id"].as_str().unwrap();
+        assert!(
+            p["described"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{id}-err")),
+            "{seen}"
+        );
+        assert!(!p["error"].as_str().unwrap().is_empty(), "{seen}");
+    }
+    // Discovery: the Hub refused a private address and nothing changed; an
+    // address that is not https never left the page; the answer fills every
+    // field it gives, offers its scopes and prefills `openid` only.
+    assert!(
+        text("discover_refused").contains("private address"),
+        "the Hub's reason is shown: {seen}"
+    );
+    assert_eq!(seen["authorize_after_refusal"], "", "{seen}");
+    assert!(text("discover_http").contains("https://"), "{seen}");
+    assert_eq!(
+        seen["discover_request"],
+        "/api/v1/integrations/discover?url=https%3A%2F%2Fgit.example.test",
+        "only the https address was asked: {seen}"
+    );
+    assert_eq!(
+        seen["discovered"],
+        json!({
+            "authorize": "https://git.example.test/authorize",
+            "token": "https://git.example.test/token",
+            "userinfo": "https://git.example.test/user",
+            "revoke": "https://git.example.test/revoke",
+            "id_field": "sub",
+            "name_field": "preferred_username",
+            "scopes": "openid",
+        }),
+        "{seen}"
+    );
+    assert!(
+        text("discover_message")
+            .starts_with("Filled in from https://git.example.test: 6 fields, 3 scopes offered."),
+        "{seen}"
+    );
+    assert_eq!(seen["offered"], true, "{seen}");
+    assert_eq!(seen["discover_error_cleared"], true, "{seen}");
+    assert!(
+        text("credentials_note").contains("client credentials"),
+        "{seen}"
+    );
+    assert_eq!(seen["scopes_ticked"], "openid read write", "{seen}");
+    assert_eq!(seen["write_unticked"], false, "{seen}");
+    assert_eq!(seen["read_still_ticked"], true, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert!(
         text("backends_screen").contains("The default backend."),
@@ -2044,6 +2172,8 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
             && text("attach_review").contains("Type your password again"),
         "{seen}"
     );
+    assert_eq!(seen["attach_as_service_disabled"], true, "{seen}");
+    assert_eq!(seen["attach_as_viewer_checked"], true, "{seen}");
     assert!(text("integrations_after").contains("gh"), "{seen}");
     assert!(
         text("integrations_before").contains("No integration"),

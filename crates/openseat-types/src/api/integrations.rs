@@ -18,6 +18,16 @@ pub const LIST: Route = Route::new(Method::Get, "/api/v1/integrations");
 /// `integration.invalid`, or `409` `conflict.name_taken`.
 pub const CREATE: Route = Route::new(Method::Post, "/api/v1/integrations");
 
+/// `GET /integrations/discover?url=`. `admin`, scope `admin`. Query
+/// [`DiscoverIntegration`]; answers `200` with [`DiscoveredIntegration`],
+/// `400` `integration.invalid` for an address that is not usable, or `502`
+/// `integration.discovery_failed` when the service cannot be read or its
+/// document is not usable. Reads the service's metadata and stores nothing.
+/// It is a `GET` because it only reads, and the dashboard's token may read
+/// with `GET` alone. The name `discover` is therefore not a usable
+/// integration name.
+pub const DISCOVER: Route = Route::new(Method::Get, "/api/v1/integrations/discover");
+
 /// `GET /integrations/{name}`. Any user, scope `read`. Answers `200` with
 /// [`Integration`] or `404` `integration.not_found`.
 pub const GET: Route = Route::new(Method::Get, "/api/v1/integrations/{name}");
@@ -220,6 +230,44 @@ pub struct Integration {
     pub created_at: Timestamp,
 }
 
+/// The query of [`DISCOVER`]: the service's issuer, or the full address of
+/// its metadata document (a path that holds `/.well-known/`). https only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverIntegration {
+    pub url: String,
+}
+
+impl DiscoverIntegration {
+    pub fn to_query(&self) -> String {
+        super::QueryBuilder::new()
+            .opt("url", Some(&self.url))
+            .finish()
+    }
+}
+
+/// What the Hub read from a service's metadata, to fill the form of an
+/// integration. Nothing of it is stored; the raw document is never shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredIntegration {
+    pub issuer: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_url: Option<String>,
+    /// `sub`, when there is a user-info address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id_field: Option<String>,
+    /// `preferred_username` or `email`, when the service lists the claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name_field: Option<String>,
+    pub scopes_supported: Vec<String>,
+    /// Whether the service offers the `client_credentials` grant.
+    pub client_credentials: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateIntegration {
@@ -349,6 +397,37 @@ mod tests {
         assert!(err.to_string().contains("unknown field"), "{err}");
         let ok: UpdateIntegration = serde_json::from_str(r#"{"scopes":["a"]}"#).unwrap();
         assert_eq!(ok.scopes, Some(vec!["a".to_owned()]));
+    }
+
+    #[test]
+    fn a_discovery_request_refuses_an_unknown_field() {
+        let ok: DiscoverIntegration =
+            serde_json::from_str(r#"{"url":"https://id.example.com/realms/x"}"#).unwrap();
+        assert_eq!(ok.url, "https://id.example.com/realms/x");
+        assert_eq!(
+            ok.to_query(),
+            "?url=https%3A%2F%2Fid.example.com%2Frealms%2Fx"
+        );
+        let err =
+            serde_json::from_str::<DiscoverIntegration>(r#"{"url":"https://a.example.com","x":1}"#)
+                .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn a_discovery_answer_leaves_out_what_is_absent() {
+        let found = DiscoveredIntegration {
+            issuer: "https://id.example.com".into(),
+            authorize_url: "https://id.example.com/a".into(),
+            token_url: "https://id.example.com/t".into(),
+            scopes_supported: vec!["openid".into()],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&found).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"issuer":"https://id.example.com","authorize_url":"https://id.example.com/a","token_url":"https://id.example.com/t","scopes_supported":["openid"],"client_credentials":false})
+        );
     }
 
     #[test]

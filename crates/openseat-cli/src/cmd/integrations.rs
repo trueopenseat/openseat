@@ -8,14 +8,16 @@ use openseat_types::api::hub_socket::{
     self as hub, Attach, AttachedAs, Attachment, Grant, HANDED_OUT_SENTENCE, OwnerApproval,
 };
 use openseat_types::api::integrations::{
-    self, ACCOUNT_PAGE_PATH, Connection, CreateIntegration, Integration, IntegrationKind,
-    Sensitive, Template, UpdateIntegration, disconnect_mine_path, disconnect_user_path,
-    integration_path,
+    self, ACCOUNT_PAGE_PATH, Connection, CreateIntegration, DiscoverIntegration,
+    DiscoveredIntegration, Integration, IntegrationKind, Sensitive, Template, UpdateIntegration,
+    disconnect_mine_path, disconnect_user_path, integration_path,
 };
 use openseat_types::api::sources::{SetSource, Source, source_path, unfollow_path};
 use openseat_types::error::ErrorCode;
 use std::path::{Path, PathBuf};
 
+// Parsed once per run: the size of the largest variant costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(clap::Subcommand)]
 pub enum AdminIntegrationsCommand {
     /// List the integrations, with how many users are connected.
@@ -38,6 +40,11 @@ pub enum AdminIntegrationsCommand {
         /// gitlab: the server's https address.
         #[arg(long)]
         base_url: Option<String>,
+        /// oauth2: the service's issuer, or the address of its metadata
+        /// document. The Hub reads it and the answer fills every address
+        /// and field flag you did not give; nothing of it is stored.
+        #[arg(long, value_name = "URL")]
+        discover: Option<String>,
         /// oauth2: where users authorize.
         #[arg(long)]
         authorize_url: Option<String>,
@@ -270,36 +277,63 @@ pub fn admin(ctx: &Ctx, command: AdminIntegrationsCommand) -> Result<()> {
             kind,
             display_name,
             base_url,
-            authorize_url,
-            token_url,
-            userinfo_url,
-            revoke_url,
-            account_id_field,
-            account_name_field,
+            discover,
+            mut authorize_url,
+            mut token_url,
+            mut userinfo_url,
+            mut revoke_url,
+            mut account_id_field,
+            mut account_name_field,
             client_id,
             client_secret_file,
             scopes,
-        } => client.call(
-            Method::Post,
-            integrations::CREATE.path,
-            &CreateIntegration {
-                name,
-                display_name,
-                template,
-                kind,
-                base_url,
-                authorize_url,
-                token_url,
-                userinfo_url,
-                revoke_url,
-                account_id_field,
-                account_name_field,
-                client_id,
-                client_secret: read_secret(&client_secret_file)?,
-                scopes,
-            },
-            None,
-        )?,
+        } => {
+            if let Some(url) = discover {
+                if template != Template::Oauth2 {
+                    return Err(Failure::usage("`--discover` is for `--template oauth2`"));
+                }
+                let found: DiscoveredIntegration = client.get(&format!(
+                    "{}{}",
+                    integrations::DISCOVER.path,
+                    DiscoverIntegration { url }.to_query()
+                ))?;
+                authorize_url.get_or_insert(found.authorize_url);
+                token_url.get_or_insert(found.token_url);
+                if userinfo_url.is_none() {
+                    userinfo_url = found.userinfo_url;
+                }
+                if revoke_url.is_none() {
+                    revoke_url = found.revoke_url;
+                }
+                if account_id_field.is_none() {
+                    account_id_field = found.account_id_field;
+                }
+                if account_name_field.is_none() {
+                    account_name_field = found.account_name_field;
+                }
+            }
+            client.call(
+                Method::Post,
+                integrations::CREATE.path,
+                &CreateIntegration {
+                    name,
+                    display_name,
+                    template,
+                    kind,
+                    base_url,
+                    authorize_url,
+                    token_url,
+                    userinfo_url,
+                    revoke_url,
+                    account_id_field,
+                    account_name_field,
+                    client_id,
+                    client_secret: read_secret(&client_secret_file)?,
+                    scopes,
+                },
+                None,
+            )?
+        }
         AdminIntegrationsCommand::Update {
             name,
             display_name,
