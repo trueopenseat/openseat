@@ -1470,3 +1470,31 @@ fn rust_cargo_makes_a_rust_plan_and_is_an_unstable_part() {
         error.message
     );
 }
+
+#[test]
+fn a_glob_over_a_large_listing_ends_at_the_time_limit() {
+    // One call, no loop: the evaluator would not look at the clock, so the
+    // glob does, every thousand files.
+    let mut facts = small_bundle();
+    for n in 0..40_000 {
+        facts = facts.with_file(format!("d{}/{}/file{n}.txt", n % 97, "x".repeat(60)), "");
+    }
+    let registry = try_registry(
+        &[&format!(
+            "{HEAD}def detect(bundle):\n    return None\n\ndef plan(ctx):\n    return ctx.bundle.glob(\"**a**b**c**d**e**z\")\n"
+        )],
+        Limits {
+            eval_timeout: Duration::from_millis(150),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    let e = plan(&registry, "probe", &facts, &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanScriptLimit, "{}", e.message);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}

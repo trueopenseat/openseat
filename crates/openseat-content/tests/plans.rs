@@ -1181,7 +1181,7 @@ fn what_the_publisher_wrote_wrongly_is_the_publishers_to_fix() {
     for (file, text, word) in [
         (
             "rust-toolchain.toml",
-            "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu \"\n",
+            "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\n",
             "`rust-toolchain.toml` channel",
         ),
         (
@@ -1192,9 +1192,121 @@ fn what_the_publisher_wrote_wrongly_is_the_publishers_to_fix() {
     ] {
         invalid(&project(&[(file, text)]), &[], word);
     }
-    // The health path starts with `/`.
-    let e = rust_plan(&plain, "rust", &[("health", "healthz")]).unwrap_err();
+    // The health path follows the rule of probe paths.
+    for health in ["healthz", "//x", "/\u{e9}", "/a b", "/a\u{1}"] {
+        let e = rust_plan(&plain, "rust", &[("health", health)]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{health:?}");
+        assert!(e.message.contains("health"), "{}", e.message);
+    }
+    let e = rust_plan(
+        &plain,
+        "rust",
+        &[("health", &format!("/{}", "a".repeat(1024)))],
+    )
+    .unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    rust_plan(&plain, "rust", &[("health", "/healthz?x=1")]).unwrap();
+    // `.` is not a vendor directory.
+    let e = rust_plan(&plain, "rust", &[("vendor", ".")]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    assert!(e.message.contains("vendor"), "{}", e.message);
+}
+
+/// Every refusal of `rust_cargo(...)` arguments in the Hub, met with a value
+/// that comes from a bundle, must reach the publisher as
+/// `invalid_project_file` through both built-in types, and never as the
+/// operator's `script_error`. When a rule is added to the Hub's check, a
+/// case is added here.
+#[test]
+fn every_refusal_of_rust_cargo_is_met_by_the_built_ins_with_a_project_error() {
+    let base = || cargo_project(&[("Cargo.toml", &package("hello", "")), ("src/main.rs", MAIN)]);
+    let long = "a".repeat(65);
+    let many = (0..65)
+        .map(|n| format!("f{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let settings: Vec<(&str, String)> = vec![
+        ("bin", "-x".into()),
+        ("bin", "a b".into()),
+        ("bin", long.clone()),
+        ("bin", "a/b".into()),
+        ("package", "--x".into()),
+        ("package", long.clone()),
+        ("features", "a,,b".into()),
+        ("features", "a/b/c".into()),
+        ("features", "-x".into()),
+        ("features", many),
+        ("profile", "test".into()),
+        ("profile", "bench".into()),
+        ("profile", "-x".into()),
+        ("profile", "a b".into()),
+        ("rust", "1.97 ".into()),
+        ("rust", "stable_x".into()),
+        ("rust", "stable-x86_64-unknown-linux-gnu".into()),
+        ("rust", long.clone()),
+        ("rust", "\u{e9}".into()),
+        ("vendor", ".".into()),
+    ];
+    for (key, value) in &settings {
+        for content_type in ["rust", "script-rust"] {
+            let e = rust_plan(&base(), content_type, &[(*key, value.as_str())])
+                .expect_err(&format!("{key}={value:?}"));
+            assert_ne!(
+                e.code,
+                ErrorCode::PlanScriptError,
+                "{key}={value:?}: {}",
+                e.message
+            );
+            assert_eq!(
+                e.code,
+                ErrorCode::PlanInvalidProjectFile,
+                "{key}={value:?}: {}",
+                e.message
+            );
+        }
+    }
+    // Values from files of the bundle.
+    for (file, text) in [
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\n",
+        ),
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"a b\"\n"),
+        ("rust-toolchain", "stable_x\n"),
+        ("src/bin/my tool.rs", MAIN),
+        ("src/bin/-x.rs", MAIN),
+    ] {
+        let bundle = if file.starts_with("src/bin") {
+            cargo_project(&[("Cargo.toml", &package("hello", "")), (file, text)])
+        } else {
+            cargo_project(&[
+                ("Cargo.toml", &package("hello", "")),
+                ("src/main.rs", MAIN),
+                (file, text),
+            ])
+        };
+        for content_type in ["rust", "script-rust"] {
+            let e = rust_plan(&bundle, content_type, &[]).expect_err(file);
+            assert_eq!(
+                e.code,
+                ErrorCode::PlanInvalidProjectFile,
+                "{file}: {}",
+                e.message
+            );
+        }
+    }
+    // A minimum version that is not a version.
+    let bundle = cargo_project(&[
+        (
+            "Cargo.toml",
+            &package("hello", "rust-version = \"1.9 7\"\n"),
+        ),
+        ("src/main.rs", MAIN),
+    ]);
+    for content_type in ["rust", "script-rust"] {
+        let e = rust_plan(&bundle, content_type, &[]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{}", e.message);
+    }
 }
 
 #[test]

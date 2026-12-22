@@ -128,11 +128,13 @@ def _check_name(text, where, what):
         _invalid("%s is `%s`, which is not %s: 1 to 64 letters, digits, `_` or `-`, not starting with `-`" % (
             where, text if type(text) == "string" and len(text) <= 80 else "a long text", what))
 
+_TOOLCHAIN_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.<>=~-"
+
 def _check_toolchain(text, where):
     ok = type(text) == "string" and text and len(text) <= 64
     if ok:
         for c in text.elems():
-            if c not in _NAME_CHARS and c not in ".<>=~":
+            if c not in _TOOLCHAIN_CHARS:
                 ok = False
     if not ok:
         _invalid("%s is `%s`, which is not a toolchain Cargo.toml can name here: use a version such as `1.97`, a constraint such as `>=1.85`, `stable`, `beta` or `nightly-YYYY-MM-DD`" % (
@@ -206,6 +208,9 @@ def _selection(ctx, label):
             if type(version) == "string":
                 _check_toolchain(">=" + version, "the `rust-version` of Cargo.toml")
                 rust = ">=" + version
+    vendor = ctx.settings["vendor"]
+    if vendor != None and (vendor == "." or vendor == ""):
+        _invalid("`[runtime] vendor` is `%s`, which is not a directory of the project; name one, such as `vendor`" % vendor)
     return struct(
         environment = rust_cargo(
             lockfile = "Cargo.lock",
@@ -215,7 +220,7 @@ def _selection(ctx, label):
             default_features = ctx.settings["default_features"],
             profile = profile,
             rust = rust,
-            vendor = ctx.settings["vendor"],
+            vendor = vendor,
         ),
         bin = bin,
     )

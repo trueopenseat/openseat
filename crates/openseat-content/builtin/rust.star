@@ -147,11 +147,29 @@ def _check_name(text, where, what):
         _invalid("%s is `%s`, which is not %s: 1 to 64 letters, digits, `_` or `-`, not starting with `-`" % (
             where, text if type(text) == "string" and len(text) <= 80 else "a long text", what))
 
+_TOOLCHAIN_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.<>=~-"
+
+def _check_health(path):
+    # The rule of probe paths: one `/` at the start, visible ASCII only,
+    # at most 1024 bytes.
+    why = None
+    if not path.startswith("/") or path.startswith("//"):
+        why = "does not start with one `/`"
+    elif len(path) > 1024:
+        why = "is longer than 1024 bytes"
+    else:
+        for c in path.elems():
+            if c < "!" or c > "~":
+                why = "has a space, a control character or a character outside ASCII; write such characters percent-encoded"
+                break
+    if why:
+        _invalid("`[runtime] health` %s" % why)
+
 def _check_toolchain(text, where):
     ok = type(text) == "string" and text and len(text) <= 64
     if ok:
         for c in text.elems():
-            if c not in _NAME_CHARS and c not in ".<>=~":
+            if c not in _TOOLCHAIN_CHARS:
                 ok = False
     if not ok:
         _invalid("%s is `%s`, which is not a toolchain Cargo.toml can name here: use a version such as `1.97`, a constraint such as `>=1.85`, `stable`, `beta` or `nightly-YYYY-MM-DD`" % (
@@ -225,6 +243,9 @@ def _selection(ctx, label):
             if type(version) == "string":
                 _check_toolchain(">=" + version, "the `rust-version` of Cargo.toml")
                 rust = ">=" + version
+    vendor = ctx.settings["vendor"]
+    if vendor != None and (vendor == "." or vendor == ""):
+        _invalid("`[runtime] vendor` is `%s`, which is not a directory of the project; name one, such as `vendor`" % vendor)
     return struct(
         environment = rust_cargo(
             lockfile = "Cargo.lock",
@@ -234,7 +255,7 @@ def _selection(ctx, label):
             default_features = ctx.settings["default_features"],
             profile = profile,
             rust = rust,
-            vendor = ctx.settings["vendor"],
+            vendor = vendor,
         ),
         bin = bin,
     )
@@ -251,8 +272,7 @@ def plan(ctx):
     chosen = _selection(ctx, "rust")
     health = ctx.settings["health"]
     if health:
-        if not health.startswith("/") or " " in health or len(health) > 1024:
-            _invalid("`[runtime] health` is `%s`, which is not a path: it starts with `/`" % health)
+        _check_health(health)
         ready = http_get(path = health, expect_status = [200], interval = "500ms")
         checked = http_get(path = health, expect_status = [200], interval = "10s", timeout = "2s")
     else:
