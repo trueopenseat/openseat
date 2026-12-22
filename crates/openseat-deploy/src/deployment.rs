@@ -1776,44 +1776,7 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
 
-        // A Rust program is built and started by a release that knows the
-        // kind. While a node of an older release is a member, a node of
-        // the new one could hand the version to it, so nothing is built.
-        let environment = match &plan {
-            VersionPlan::Service(service) => Some(&service.environment),
-            VersionPlan::Job(job) => job.environment.as_ref(),
-        };
-        if matches!(environment, Some(EnvironmentPlan::RustCargo { .. })) {
-            let older: Vec<String> = inner
-                .store
-                .members()
-                .await?
-                .into_iter()
-                .filter(|(member, _)| {
-                    !member.state.is_ended()
-                        && member.release.serial < openseat_types::release::RUST_KINDS_SERIAL
-                })
-                .map(|(member, _)| format!("`{}`", member.name))
-                .collect();
-            if !older.is_empty() {
-                let mut names = older;
-                names.sort();
-                names.dedup();
-                return Err(Error::new(
-                    ErrorCode::PlanClusterMixed,
-                    format!(
-                        "{} {} a release that cannot build or start Rust content; finish the \
-                         upgrade of every node, then deploy again",
-                        if names.len() == 1 {
-                            format!("node {}", names[0])
-                        } else {
-                            format!("nodes {}", names.join(", "))
-                        },
-                        if names.len() == 1 { "runs" } else { "run" },
-                    ),
-                ));
-            }
-        }
+        self.check_cluster_knows(&plan).await?;
 
         let definition = inner
             .registry
@@ -4462,6 +4425,50 @@ impl<S: Store + 'static> Deployer<S> {
     /// runs, and to no run another node's member left (C74, C75).
     pub async fn runs_taken_up(&self) -> Result<RunsTakenUp> {
         Ok(RunsTakenUp(self.earlier_work().await?))
+    }
+
+    /// A Rust program is built and started by a release that knows the
+    /// kind. While a live member runs an earlier release, a plan of a
+    /// `rust_cargo` environment is refused with `plan.cluster_mixed`, for a
+    /// deployment and for a rollback to a version that has one.
+    pub(crate) async fn check_cluster_knows(&self, plan: &VersionPlan) -> Result<()> {
+        let environment = match plan {
+            VersionPlan::Service(service) => Some(&service.environment),
+            VersionPlan::Job(job) => job.environment.as_ref(),
+        };
+        if !matches!(environment, Some(EnvironmentPlan::RustCargo { .. })) {
+            return Ok(());
+        }
+        let mut names: Vec<String> = self
+            .inner
+            .store
+            .members()
+            .await?
+            .into_iter()
+            .filter(|(member, _)| {
+                !member.state.is_ended()
+                    && member.release.serial < openseat_types::release::RUST_KINDS_SERIAL
+            })
+            .map(|(member, _)| format!("`{}`", member.name))
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::PlanClusterMixed,
+            format!(
+                "{} {} a release that cannot build or start Rust content; finish the upgrade of \
+                 every node, then deploy again",
+                if names.len() == 1 {
+                    format!("node {}", names[0])
+                } else {
+                    format!("nodes {}", names.join(", "))
+                },
+                if names.len() == 1 { "runs" } else { "run" },
+            ),
+        ))
     }
 
     /// Whose unfinished work this process puts right at its start.

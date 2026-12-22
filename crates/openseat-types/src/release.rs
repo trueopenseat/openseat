@@ -13,6 +13,11 @@ pub const SERIAL: u32 = 1;
 /// `rust_cargo` environments. The release step that ships RS4 and RS5 sets
 /// it to that release's serial, which then no later release changes. RS0
 /// ships in the release one serial before it.
+///
+/// While Rust is not released it follows [`SERIAL`]. The release step must
+/// freeze it as a number in the first release that has Rust: a later
+/// release raises `SERIAL` and must not raise this. It can never be greater
+/// than `SERIAL`.
 pub const RUST_KINDS_SERIAL: u32 = SERIAL;
 
 /// The marker of a build that reads the serial from the environment. It is

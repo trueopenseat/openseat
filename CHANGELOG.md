@@ -283,8 +283,9 @@ See the status and the known limitations in the [README](./README.md).
   steps.
 - A Rust deployment waits until every node of a cluster runs this release.
   While a node of an earlier release is a member, a deployment of Rust
-  content is refused with the new code `plan.cluster_mixed` (HTTP 409),
-  naming the nodes; finish the upgrade and deploy again.
+  content, and a rollback to a version of it, is refused with the new code
+  `plan.cluster_mixed` (HTTP 409), naming the nodes; finish the upgrade and
+  deploy again.
 
 ### Dashboard: the Kubernetes views
 

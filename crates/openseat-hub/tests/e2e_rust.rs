@@ -39,34 +39,9 @@ fn admin(hub: &Hub, cwd: Option<&Path>, args: &[&str]) -> Ran {
     hub.cli("admin", cwd, args, None)
 }
 
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 /// A copy of a fixture, with the project file of the type and space.
 fn project(hub: &Hub, fixture: &str, space: &str, content_type: &str, more: &str) -> PathBuf {
-    let dir = hub.dir.path().join("projects").join(space);
-    copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures")
-            .join(fixture),
-        &dir,
-    );
-    std::fs::write(
-        dir.join("openseat.toml"),
-        format!("[space]\nname = \"{space}\"\ntype = \"{content_type}\"\n{more}"),
-    )
-    .unwrap();
-    dir
+    common::typed_project(hub, fixture, space, content_type, more)
 }
 
 /// What the space answers to its administrator.
@@ -109,7 +84,7 @@ fn rust_std_is_deployed_served_and_reused() {
     // Only the capacity changed: the environment is reused, nothing builds.
     std::fs::write(
         dir.join("openseat.toml"),
-        format!("[space]\nname = \"{space}\"\ntype = \"rust\"\n\n[capacity]\nmax_instances = 2\n"),
+        format!("schema_version = 1\n\n[space]\nname = \"{space}\"\ntype = \"rust\"\n\n[capacity]\nmax_instances = 2\n"),
     )
     .unwrap();
     let second = admin(&hub, Some(&dir), &["deploy"]).ok();

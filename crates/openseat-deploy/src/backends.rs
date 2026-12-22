@@ -198,6 +198,9 @@ impl<S: Store + 'static> Deployer<S> {
         if version.not_understood.is_some() {
             return Err(not_understood(version, space.name.as_str()));
         }
+        // A version of Rust content is not made the active one while a
+        // member of an earlier release could be handed it.
+        self.check_cluster_knows(&version.plan).await?;
         let recorded = self.inner.store.space_backend(space.id).await?;
         match (recorded.as_deref(), version.backend.as_deref()) {
             (Some(on), Some(built)) if on == built => {

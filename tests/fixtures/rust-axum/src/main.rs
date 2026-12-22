@@ -1,3 +1,5 @@
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::response::Response;
 use axum::{Router, http::HeaderMap, routing::get};
 use tokio::net::UnixListener;
 
@@ -25,6 +27,23 @@ async fn prefix(uri: axum::http::Uri) -> String {
     )
 }
 
+/// Answers each text message with `echo` and the text: a connection that
+/// stays open for as long as the client wants.
+async fn echo(upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(|mut socket| async move {
+        while let Some(Ok(message)) = socket.recv().await {
+            if let Message::Text(text) = message
+                && socket
+                    .send(Message::Text(format!("echo {text}").into()))
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
 async fn stop() {
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
@@ -41,7 +60,8 @@ async fn main() {
         .route("/", get(root))
         .route("/healthz", get(healthz))
         .route("/me", get(me))
-        .route("/prefix", get(prefix));
+        .route("/prefix", get(prefix))
+        .route("/ws", get(echo));
     axum::serve(listener, app)
         .with_graceful_shutdown(stop())
         .await

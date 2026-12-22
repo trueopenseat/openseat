@@ -64,6 +64,23 @@ pub fn python_version() -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// The toolchain that builds the tests, listed as the operator would list
+/// one, so that a Rust version can be made. None when there is none.
+fn rust_interpreters() -> Vec<Interpreter> {
+    let cargo = std::path::PathBuf::from(env!("CARGO"));
+    let Ok(output) = std::process::Command::new(&cargo).arg("-V").output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    match text.split_whitespace().nth(1) {
+        Some(version) if cargo.is_absolute() => vec![Interpreter {
+            version: version.to_owned(),
+            path: cargo,
+        }],
+        _ => Vec::new(),
+    }
+}
+
 pub fn build_settings() -> BuildSettings {
     let mut settings = BuildSettings {
         uv: find_uv(),
@@ -71,6 +88,7 @@ pub fn build_settings() -> BuildSettings {
             version: python_version(),
             path: PYTHON.into(),
         }],
+        rust: rust_interpreters(),
         timeout: Duration::from_secs(300),
         ..BuildSettings::default()
     };
