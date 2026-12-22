@@ -691,6 +691,21 @@ pub struct RepositoriesConfig {
     pub r: Option<String>,
     /// The platform part of a binary repository path.
     pub r_platform: String,
+    /// The Cargo registry of a Rust build: `sparse+https://...` or
+    /// `registry+https://...`. Its host must be in `allowed_hosts` for a
+    /// Rust build to use it; that is checked when a build is planned.
+    #[serde(skip_serializing_if = "is_default_cargo_repository")]
+    pub cargo: String,
+}
+
+/// The Cargo registry a Rust build uses when none is named.
+pub const DEFAULT_CARGO_REPOSITORY: &str = "sparse+https://index.crates.io/";
+
+/// The hosts of crates.io: its index and its downloads.
+pub const CRATES_IO_HOSTS: [&str; 2] = ["index.crates.io", "static.crates.io"];
+
+fn is_default_cargo_repository(value: &String) -> bool {
+    value == DEFAULT_CARGO_REPOSITORY
 }
 
 impl Default for RepositoriesConfig {
@@ -699,6 +714,7 @@ impl Default for RepositoriesConfig {
             allowed_hosts: vec!["pypi.org".to_owned(), "files.pythonhosted.org".to_owned()],
             r: None,
             r_platform: "noble".to_owned(),
+            cargo: DEFAULT_CARGO_REPOSITORY.to_owned(),
         }
     }
 }
@@ -719,6 +735,10 @@ pub struct Interpreter {
 pub struct InterpretersConfig {
     pub python: Vec<Interpreter>,
     pub r: Vec<Interpreter>,
+    /// Rust toolchains: `path` is the toolchain's own `cargo`, with `rustc`
+    /// beside it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rust: Vec<Interpreter>,
 }
 
 /// The `[tools]` table.
@@ -2985,6 +3005,91 @@ fn is_http_url(url: &str) -> bool {
     })
 }
 
+/// The host of a Cargo registry URL: `sparse+https://host[:port]/...` or
+/// `registry+https://host[:port]/...`. The authority is read strictly: it
+/// ends at the first `/`, `?` or `#`, holds no `@` (so no credentials end up
+/// in `hub.toml`), and its port is digits only. A `sparse+` URL ends in `/`.
+/// `None` for anything else.
+pub fn cargo_registry_host(url: &str) -> Option<&str> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let (rest, sparse) = match url.strip_prefix("sparse+https://") {
+        Some(rest) => (rest, true),
+        None => (url.strip_prefix("registry+https://")?, false),
+    };
+    if sparse && !rest.ends_with('/') {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    is_host_name(host).then_some(host)
+}
+
+/// The host of a `https://` URL, read as strictly as
+/// [`cargo_registry_host`] reads a registry's: the authority ends at the
+/// first `/`, `?` or `#`, holds no `@`, and its port is digits only. The
+/// host is made lower case. `None` for anything else.
+pub fn https_url_host(url: &str) -> Option<String> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'"')
+    {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    is_host_name(&host).then_some(host)
+}
+
+/// A Rust toolchain's name in `[[interpreters.rust]]`: `1.97`, `1.97.0`,
+/// `beta` or `nightly-YYYY-MM-DD`.
+pub fn is_rust_version(version: &str) -> bool {
+    if version == "beta" {
+        return true;
+    }
+    if let Some(date) = version.strip_prefix("nightly-") {
+        let parts: Vec<&str> = date.split('-').collect();
+        return parts.len() == 3
+            && [4, 2, 2]
+                .iter()
+                .zip(&parts)
+                .all(|(n, p)| p.len() == *n && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    (2..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 type Check = Result<(), ConfigError>;
 
 fn fail(key: &str, problem: impl fmt::Display) -> ConfigError {
@@ -3944,6 +4049,11 @@ impl HubConfig {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
             "repositories.r_platform",
             "must be one path segment, for example \"noble\"",
+        )?;
+        ensure(
+            cargo_registry_host(&self.repositories.cargo).is_some(),
+            "repositories.cargo",
+            "must be a URL that begins with sparse+https:// or registry+https://, with a host name, an optional port and no user name or password; a sparse+ URL ends in /",
         )
     }
 
@@ -3962,10 +4072,10 @@ impl HubConfig {
             .filter(|b| !b.kind.is_test())
             .all(|b| in_images(&b))
             && self.backends.iter().any(|b| in_images(&b));
-        if i.python.is_empty() && i.r.is_empty() && !only_images {
+        if i.python.is_empty() && i.r.is_empty() && i.rust.is_empty() && !only_images {
             return Err(fail(
                 "interpreters",
-                "at least one interpreter is required; add an [[interpreters.python]] or [[interpreters.r]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
+                "at least one interpreter is required; add an [[interpreters.python]], [[interpreters.r]] or [[interpreters.rust]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
             ));
         }
         for (key, list) in [("interpreters.python", &i.python), ("interpreters.r", &i.r)] {
@@ -3990,6 +4100,39 @@ impl HubConfig {
                 versions.push(version);
                 absolute(key, &interpreter.path)?;
             }
+        }
+        let key = "interpreters.rust";
+        let mut versions: Vec<&str> = Vec::new();
+        for entry in &i.rust {
+            let version = entry.version.as_str();
+            ensure(
+                is_rust_version(version),
+                key,
+                &format!(
+                    "the version `{version}` must be a release such as \"1.97\" or \"1.97.0\", \"beta\", or \"nightly-YYYY-MM-DD\""
+                ),
+            )?;
+            ensure(
+                !versions.contains(&version),
+                key,
+                &format!("the version `{version}` is listed twice"),
+            )?;
+            versions.push(version);
+            absolute(key, &entry.path)?;
+            ensure(
+                entry.path.file_name().is_some_and(|n| n == "cargo")
+                    && entry.path.components().all(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::RootDir | std::path::Component::Normal(_)
+                        )
+                    }),
+                key,
+                &format!(
+                    "the path `{}` of version `{version}` must be a plain absolute path to a toolchain's own `cargo`",
+                    entry.path.display()
+                ),
+            )?;
         }
         Ok(())
     }
@@ -6747,6 +6890,125 @@ path = "/usr/bin/python3.12"
             "flags",
             "unknown field",
         );
+    }
+
+    #[test]
+    fn a_configuration_without_rust_keys_serialises_as_before() {
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("interpreters.rust"), "{text}");
+        assert!(!text.contains("cargo"), "{text}");
+        let table = toml::to_string(&HubConfig::default()).unwrap();
+        assert!(
+            !table.contains("interpreters.rust") && !table.contains("cargo"),
+            "{table}"
+        );
+        assert_eq!(
+            serde_json::to_string(&config.interpreters).unwrap(),
+            r#"{"python":[{"version":"3.12","path":"/usr/bin/python3.12"}],"r":[]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&InterpretersConfig::default()).unwrap(),
+            r#"{"python":[],"r":[]}"#
+        );
+        assert_eq!(config.repositories.cargo, DEFAULT_CARGO_REPOSITORY);
+        // A named repository is written back.
+        let named = HubConfig::parse(&with(
+            "repositories",
+            "cargo = \"registry+https://crates.example.test/index\"",
+        ))
+        .unwrap();
+        assert!(
+            toml::to_string(&named)
+                .unwrap()
+                .contains("registry+https://crates.example.test/index")
+        );
+    }
+
+    #[test]
+    fn a_rust_toolchain_entry_is_checked_when_the_file_is_read() {
+        let entry = |version: &str, path: &str| {
+            format!(
+                "{MINIMAL}\n[[interpreters.rust]]\nversion = \"{version}\"\npath = \"{path}\"\n"
+            )
+        };
+        let cargo = "/usr/lib/rust-toolchains/1.97.0/bin/cargo";
+        let config = HubConfig::parse(&entry("1.97.0", cargo)).unwrap();
+        assert_eq!(config.interpreters.rust[0].version, "1.97.0");
+        refused(
+            &entry("1.97.0", "/usr/lib/rust-toolchains/1.97.0/bin/rustc"),
+            "interpreters.rust",
+            "`cargo`",
+        );
+        refused(
+            &entry("1.97.0", "bin/cargo"),
+            "interpreters.rust",
+            "absolute path",
+        );
+        refused(
+            &entry("1.97.0", "/opt/a/../b/bin/cargo"),
+            "interpreters.rust",
+            "plain",
+        );
+        for bad in [
+            "1.97-beta",
+            "1",
+            "",
+            "stable",
+            "nightly",
+            "nightly-2026-1-01",
+            "1.97.0.1",
+        ] {
+            refused(&entry(bad, cargo), "interpreters.rust", "version");
+        }
+        // One Rust toolchain alone is enough.
+        let none = MINIMAL.split("[[interpreters.python]]").next().unwrap();
+        HubConfig::parse(&format!(
+            "{none}[[interpreters.rust]]\nversion = \"1.97.0\"\npath = \"{cargo}\"\n"
+        ))
+        .unwrap();
+        for good in ["nightly-2026-11-01", "beta", "1.97"] {
+            HubConfig::parse(&entry(good, cargo)).unwrap();
+        }
+        refused(
+            &format!(
+                "{}\n[[interpreters.rust]]\nversion = \"1.97.0\"\npath = \"{cargo}\"\n",
+                entry("1.97.0", cargo)
+            ),
+            "interpreters.rust",
+            "listed twice",
+        );
+        for bad in [
+            "https://index.crates.io/",
+            "sparse+http://index.crates.io/",
+            "sparse+https://",
+            "sparse+https://Bad_Host/",
+            "sparse+https://user:token@crates.example.test/",
+            "sparse+https://index.crates.io:x@mirror.example.test/",
+            "registry+https://user@crates.example.test/index",
+            "sparse+https://crates.example.test",
+            "sparse+https://crates.example.test:80x/",
+            "sparse+https://crates.example.test:/",
+            "sparse+https://crates.example.test/a b/",
+        ] {
+            refused(
+                &with("repositories", &format!("cargo = \"{bad}\"")),
+                "repositories.cargo",
+                "sparse+https://",
+            );
+        }
+        for good in [
+            "sparse+https://crates.example.test/",
+            "sparse+https://crates.example.test:8443/index/",
+            "registry+https://crates.example.test/index",
+        ] {
+            HubConfig::parse(&with("repositories", &format!("cargo = \"{good}\""))).unwrap();
+        }
+        assert_eq!(
+            cargo_registry_host("sparse+https://crates.example.test:8443/index/"),
+            Some("crates.example.test")
+        );
+        assert_eq!(cargo_registry_host("sparse+https://a@b.test/"), None);
     }
 
     #[test]

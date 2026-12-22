@@ -52,6 +52,7 @@ pub fn read(kind: EnvKind, text: &str) -> Result<LockInfo> {
         EnvKind::PythonUvLock => read_uv_lock(text),
         EnvKind::PythonPylock => read_pylock(text),
         EnvKind::RRenv => read_renv_lock(text),
+        EnvKind::RustCargo => Err(super::rust_cargo::not_built_yet()),
     }
 }
 

@@ -2220,6 +2220,14 @@ impl<S: Store + 'static> Deployer<S> {
                 (EnvironmentKind::PythonUv, "python_uv")
             }
             EnvKind::RRenv => (EnvironmentKind::RRenv, "r_renv"),
+            // The store records no Rust environment yet, and nothing plans
+            // one before the definitions can ask for it.
+            EnvKind::RustCargo => {
+                return Err(Error::new(
+                    ErrorCode::PlanToolUnavailable,
+                    "this release does not record Rust environments yet",
+                ));
+            }
         };
         log.hub(&format!(
             "environment {} with {} {}",

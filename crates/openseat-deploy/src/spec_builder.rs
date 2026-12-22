@@ -126,6 +126,9 @@ fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env
             );
             fixed.insert("RENV_CONFIG_AUTOLOADER_ENABLED".into(), "FALSE".into());
         }
+        // Filled when a Rust instance is started (RS4b): it needs no
+        // variable of its environment yet.
+        EnvironmentPlan::RustCargo { .. } => {}
     }
     (fixed, soft)
 }
@@ -311,7 +314,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
 
     let r = match inputs.plan.environment {
         EnvironmentPlan::RRenv { .. } => r_bin(&inputs.interpreter_path),
-        EnvironmentPlan::PythonUv { .. } => None,
+        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RustCargo { .. } => None,
     };
     let template = Template {
         space_id: inputs.space_id,

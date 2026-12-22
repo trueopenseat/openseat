@@ -141,6 +141,48 @@ fn parse_wanted(text: &str) -> Option<Wanted> {
     clauses.filter(|c| !c.is_empty()).map(Wanted::Constraint)
 }
 
+/// Picks the Rust toolchain for what a definition asks, among the listed.
+///
+/// `None` and `stable` give the newest listed release. A release version
+/// fits as `match_interpreter` fits one (`1.97` takes the newest `1.97.x`),
+/// and a constraint such as `>=1.80` takes the newest release that meets it.
+/// `beta` and `nightly-YYYY-MM-DD` fit only an entry whose `version` is
+/// exactly that text. Fails with `restore.interpreter_unavailable`, listing
+/// what is listed.
+pub fn match_toolchain(wanted: Option<&str>, installed: &[Interpreter]) -> Result<Interpreter> {
+    let wanted = wanted.map(str::trim).filter(|w| !w.is_empty());
+    match wanted {
+        None | Some("stable") => installed
+            .iter()
+            .filter_map(|i| Version::parse(&i.version).map(|v| (v, i)))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, i)| i.clone())
+            .ok_or_else(|| {
+                match_interpreter("Rust", ">=0", installed)
+                    .err()
+                    .unwrap_or_else(|| {
+                        Error::new(
+                            ErrorCode::RestoreInterpreterUnavailable,
+                            "no Rust release is listed. The operator adds an `[[interpreters.rust]]` entry",
+                        )
+                    })
+            }),
+        Some(name) if name == "beta" || name.starts_with("nightly-") => installed
+            .iter()
+            .find(|i| i.version == name)
+            .cloned()
+            .ok_or_else(|| {
+                match_interpreter("Rust", name, installed).err().unwrap_or_else(|| {
+                    Error::new(
+                        ErrorCode::RestoreInterpreterUnavailable,
+                        format!("no Rust toolchain `{name}` is listed"),
+                    )
+                })
+            }),
+        Some(other) => match_interpreter("Rust", other, installed),
+    }
+}
+
 /// Picks the interpreter for `wanted` among `installed`.
 ///
 /// `language` is `Python` or `R`, for the message. Fails with

@@ -4208,6 +4208,7 @@ impl PodmanBackend {
                 interpreters: openseat_types::config::InterpretersConfig {
                     python: entry.python.clone(),
                     r: entry.r.clone(),
+                    rust: Vec::new(),
                 },
                 tools: entry.tools.clone(),
                 r_platform: entry.r_platform.clone(),

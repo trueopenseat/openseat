@@ -450,6 +450,7 @@ The `process` backend does not enforce `cpu` and `memory`.
 | `allowed_hosts` | list of host names | `["pypi.org", "files.pythonhosted.org"]` | The hosts a build may reach. A lockfile that names another host fails with `restore.repository_denied`. A repository may answer with a redirect to a second host, which must be listed too: Posit Package Manager (`packagemanager.posit.co`) redirects some downloads to `rspm-sync.rstudio.com`. |
 | `r` | URL | unset | The R package repository. No default: without it an R build fails with `restore.repository_denied`. An `https` URL on port 443 whose host is in `allowed_hosts`. A lockfile's own repositories are not used. |
 | `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. It is given to renv, which uses it only for a Posit Package Manager repository. |
+| `cargo` | text | `"sparse+https://index.crates.io/"` | The Cargo registry of a Rust build: `sparse+https://` or `registry+https://`, a host name and an optional port, with no user name or password (a `sparse+` URL ends in `/`). For a Rust build that uses crates.io, its host `index.crates.io` and `static.crates.io` must be in `allowed_hosts`. |
 
 With the `process` backend a build is asked to use the Hub's build proxy, but
 nothing forces it to: the build uses the host's network.
@@ -463,7 +464,8 @@ on port 443 only.
 ## `[[interpreters.python]]` and `[[interpreters.r]]`
 
 One entry for each installed interpreter. At least one entry in total is
-required.
+required. This holds for the three tables together: `[[interpreters.python]]`,
+`[[interpreters.r]]` and `[[interpreters.rust]]`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -490,6 +492,25 @@ Print the installed interpreters as entries to paste:
 ```bash
 openseat-hub detect-interpreters
 ```
+
+## `[[interpreters.rust]]`
+
+One entry for each installed Rust toolchain. Entries are optional: a Hub
+without them builds no Rust.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `version` | text | none, required | `"1.97"`, `"1.97.0"`, `"beta"` or `"nightly-2026-11-01"`. A version may be listed once. |
+| `path` | path | none, required | The path of that toolchain's own `cargo`, with `rustc` beside it. A rustup proxy is refused. |
+
+```toml
+[[interpreters.rust]]
+version = "1.97.0"
+path = "/opt/rust/1.97.0/bin/cargo"
+```
+
+`openseat-hub check` runs each toolchain, compares the release it reports,
+and looks for the C linker (`cc`) that a Rust build links with.
 
 ## `[tools]`
 

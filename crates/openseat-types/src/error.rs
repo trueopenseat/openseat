@@ -98,6 +98,8 @@ codes! {
     PlanModeUnsupported => "plan.mode_unsupported", None, Operator;
     RestorePackageBuildFailed => "restore.package_build_failed", None, Bundle;
     RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
+    RestoreLockfileOutdated => "restore.lockfile_outdated", None, Bundle;
+    RestoreLockfileVersion => "restore.lockfile_version", None, Bundle;
     RestoreInterpreterUnavailable => "restore.interpreter_unavailable", None, Operator;
     RestoreRepositoryDenied => "restore.repository_denied", None, Operator;
     RestoreRepositoryUnreachable => "restore.repository_unreachable", None, Operator;
@@ -419,7 +421,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 186);
+        assert_eq!(seen.len(), 188);
     }
 
     #[test]

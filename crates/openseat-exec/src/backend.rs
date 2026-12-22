@@ -594,6 +594,8 @@ pub enum EnvKind {
     PythonPylock,
     /// `r_renv` from `renv.lock`.
     RRenv,
+    /// `rust_cargo` from `Cargo.lock`.
+    RustCargo,
 }
 
 impl EnvKind {
@@ -602,6 +604,7 @@ impl EnvKind {
             EnvKind::PythonUvLock => "python_uv/uv.lock",
             EnvKind::PythonPylock => "python_uv/pylock.toml",
             EnvKind::RRenv => "r_renv/renv.lock",
+            EnvKind::RustCargo => "rust_cargo/Cargo.lock",
         }
     }
 }
@@ -652,6 +655,10 @@ pub struct EnvironmentSpec {
     /// What lies at the key's place is read only after it: a removal that
     /// came first leaves nothing, and the environment is built anew.
     pub taking_up: Option<ReplaceCheck>,
+    /// What a Rust build needs besides the lockfile: the selection, the
+    /// toolchain and the digest of the sources. `Some` exactly for
+    /// `EnvKind::RustCargo`.
+    pub rust: Option<crate::env::rust_cargo::RustSpec>,
 }
 
 /// How a line of a kind's own report counts in `openseat-hub check`.
@@ -1996,6 +2003,7 @@ pub fn plan_then_steps(
     steps: &[openseat_types::plan::PlanStep],
     bundle: &str,
 ) -> Result<EnvironmentSpec> {
+    crate::env::refuse_steps_for_rust(plan, steps)?;
     let spec = environments.plan(plan, bundle_dir, space)?;
     Ok(crate::env::with_steps(spec, steps, bundle_dir, bundle))
 }

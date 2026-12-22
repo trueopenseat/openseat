@@ -103,6 +103,7 @@ pub fn row_of(backend: &str, found: &FoundImage, now: i64) -> Option<ImageRow> {
         os: "unknown".into(),
         os_version: "unknown".into(),
         arch: "unknown".into(),
+        libc: None,
     });
     Some(ImageRow {
         backend: backend.to_owned(),
@@ -133,6 +134,7 @@ pub fn use_of(row: &ImageRow) -> ImageUse {
             os: row.os.clone(),
             os_version: row.os_version.clone(),
             arch: row.arch.clone(),
+            libc: None,
         },
         interpreters: interpreters_of(row),
         tools: tools_of(row),
@@ -155,6 +157,8 @@ pub fn content_platform(row: &ImageRow) -> openseat_content::Platform {
             .collect(),
         r_versions: interpreters.r.iter().map(|i| i.version.clone()).collect(),
         tools: tools_of(row).into_keys().collect(),
+        // An image of a `podman` or `kubernetes` backend holds no Rust.
+        rust_versions: Vec::new(),
     }
 }
 
@@ -380,6 +384,7 @@ impl<S: openseat_store::repo::Store + 'static> crate::Deployer<S> {
                                         os: r.os.clone(),
                                         os_version: r.os_version.clone(),
                                         arch: r.arch.clone(),
+                                        libc: None,
                                     })
                                 });
                                 ImageIdInfo {
@@ -466,6 +471,7 @@ mod tests {
                 os: "debian".into(),
                 os_version: "12".into(),
                 arch: "x86_64".into(),
+                libc: None,
             }),
             state,
             reason: (state != ImageState::Usable).then(|| "the shim does not run".to_owned()),
@@ -478,6 +484,7 @@ mod tests {
                     })
                     .collect(),
                 r: Vec::new(),
+                rust: Vec::new(),
             },
             tools: BTreeMap::new(),
             r_platform: None,

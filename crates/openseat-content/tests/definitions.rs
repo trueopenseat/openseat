@@ -9,7 +9,7 @@ use common::{
     small_bundle, try_registry,
 };
 use openseat_content::{
-    DefinitionSource, FAIL_CODES, Limits, MemoryBundle, Registry, confirmed_definitions,
+    DefinitionSource, FAIL_CODES, Limits, MemoryBundle, Platform, Registry, confirmed_definitions,
 };
 use openseat_types::plan::Placeholders;
 use openseat_types::ports::BundleFacts;
@@ -1044,6 +1044,49 @@ fn plan_sees_the_space_the_platform_and_the_settings() {
     assert_eq!(seen["r"], r#"["4.5.1"]"#);
     assert_eq!(seen["settings"], r#"{"entrypoint": "main:app"}"#);
     assert_eq!(seen["same"], "True");
+}
+
+#[test]
+fn ctx_platform_rust_lists_the_toolchains_and_is_an_unstable_part() {
+    use common::{platform, runtime, space};
+    let launch = "launch(command = [\"x\"], listen = unix_socket(), \
+                  env = {\"toolchains\": str(ctx.platform.rust)})";
+    let registry = probe_plan(&plan_with("launch", launch));
+    let seen = Platform {
+        rust_versions: vec!["1.96.0".to_owned(), "1.97.0".to_owned()],
+        ..platform()
+    };
+    let planned = registry
+        .plan("probe", &small_bundle(), &runtime(&[]), &space(), &seen)
+        .unwrap()
+        .into_service();
+    assert_eq!(planned.launch.env["toolchains"], r#"["1.96.0", "1.97.0"]"#);
+    let none = registry
+        .plan(
+            "probe",
+            &small_bundle(),
+            &runtime(&[]),
+            &space(),
+            &platform(),
+        )
+        .unwrap()
+        .into_service();
+    assert_eq!(none.launch.env["toolchains"], "[]");
+    assert_eq!(
+        registry.get("probe").unwrap().unstable,
+        ["ctx.platform.rust"]
+    );
+
+    // A variable of the definition's own named `platform` is not the
+    // context's, and `x.rust` is not `platform.rust`.
+    let registry = probe_plan(
+        &plan_with(
+            "launch",
+            "launch(command = [\"x\"], listen = unix_socket(), env = {\"a\": str(x.rust)})",
+        )
+        .replace("    return ", "    x = struct(rust = 1)\n    return "),
+    );
+    assert!(registry.get("probe").unwrap().unstable.is_empty());
 }
 
 #[test]

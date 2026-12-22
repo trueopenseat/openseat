@@ -57,6 +57,7 @@ async fn the_rename_that_sets_an_environment_aside_is_a_call_that_can_stand_stil
                 os: "ubuntu".into(),
                 os_version: "24.04".into(),
                 arch: "x86_64".into(),
+                libc: None,
             },
             interpreter: Interpreter {
                 version: "3.13".into(),
