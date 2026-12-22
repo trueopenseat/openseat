@@ -2505,3 +2505,87 @@ fn a_part_a_space_does_not_show_is_titled_as_the_part_that_is() {
     assert_eq!(runs["tab"], "Instances", "{seen}");
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }
+
+#[test]
+fn the_log_of_one_instance_says_which_instance_it_is() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_logs.cjs",
+        &json!({
+            "part": "header",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "admin": hub.cookie_of("admin"),
+            "space": "report",
+            "hostile": TITLE,
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+
+    // The seven facts of the first instance, for its owner.
+    let first = &seen["owner_first"];
+    assert_eq!(first["label"], "Instance 3f2a19c0", "{seen}");
+    let pairs = &first["pairs"];
+    assert_eq!(
+        pairs["Instance"], "3f2a19c0-1111-4222-8333-444455556666",
+        "{seen}"
+    );
+    assert_eq!(pairs["Version"], "2", "{seen}");
+    assert_eq!(pairs["State"], "serving", "{seen}");
+    assert_eq!(pairs["Slots in use"], "1 of 4", "{seen}");
+    assert_eq!(pairs["Started"], "2026-12-22 10:00:00 UTC", "{seen}");
+    assert_eq!(pairs["Settings"], "Runs the current settings", "{seen}");
+    // The pod's name is foreign text, shown as text; the owner is not given
+    // the node.
+    let pod = pairs["Pod"].as_str().expect("a pod");
+    assert!(
+        pod.contains("<img src=x") && !pod.contains('\u{1b}') && pod.contains('\u{241b}'),
+        "{pod:?}"
+    );
+    assert!(pairs["Node"].is_null(), "{seen}");
+    assert_eq!(first["images"], 0, "{seen}");
+    assert!(first["pwned"].is_null(), "{seen}");
+    assert_eq!(first["in_live_region"], false, "{seen}");
+    // The second runs older settings and has no pod.
+    let second = &seen["owner_second"]["pairs"];
+    assert_eq!(
+        second["Settings"], "Runs older settings; it is replaced when it ends",
+        "{seen}"
+    );
+    assert!(
+        second["Pod"].is_null() && second["Node"].is_null(),
+        "{seen}"
+    );
+    // The administrator is given the node, as text.
+    let node = seen["admin_first"]["pairs"]["Node"]
+        .as_str()
+        .expect("a node");
+    assert!(
+        node.contains("<img src=x") && node.contains('\u{241b}'),
+        "{node:?}"
+    );
+    assert!(seen["admin_first"]["pwned"].is_null(), "{seen}");
+    // The note names the instance, and is the one live text of the log.
+    assert_eq!(
+        seen["note"],
+        json!(["Following the log of instance 3f2a19c0. The newest 2000 lines are kept."]),
+        "{seen}"
+    );
+    // All instances has no header, and its note is as it was.
+    assert!(seen["owner_all"].is_null(), "{seen}");
+    assert_eq!(
+        seen["note_all"],
+        json!(["Following. The newest 2000 lines are kept."]),
+        "{seen}"
+    );
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}

@@ -61,6 +61,10 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   deploy`, `openseat run`, `openseat secrets set` and the like). Who cannot
   do the thing is told who can. A test checks every command named against
   the command reference.
+- The log of one instance has a header with what the instance is: its id,
+  version, state, slots in use, start time, whether it runs the current
+  settings, and where the Hub says so its pod and node. The note names the
+  instance that is followed.
 
 ### Fixes
 

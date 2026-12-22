@@ -48,6 +48,15 @@ All instances. When the followed instance ends, the note under the list says
 "This instance has ended." The log of an instance that has already ended is
 not shown.
 
+The log of one instance has a header between the list and the search. It says
+which instance this is: its whole id, its version, its state, the slots in use
+("1 of 4") and when it started. It says whether the instance runs the space's
+current settings or older ones (it is replaced when it ends), when the Hub
+says. Where the Hub gives them, it also names the pod and the node (the node
+is shown to administrators). The header is a picture of the moment the screen
+was opened and is not refreshed. The note under it says which instance is
+followed. All instances has no header.
+
 ### Runs
 
 For a script or a document; a service has no such part. Viewers read it too:

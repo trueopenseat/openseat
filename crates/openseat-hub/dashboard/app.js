@@ -1198,6 +1198,30 @@ function lineText(text) {
 function shortId(id) {
     return visible(id.slice(0, 8));
 }
+function instanceHeader(i) {
+    const rows = [
+        h("dt", null, "Instance"),
+        h("dd", null, bdi(i.id)),
+        h("dt", null, "Version"),
+        h("dd", null, String(i.version)),
+        h("dt", null, "State"),
+        h("dd", null, stateMark(i.state)),
+        h("dt", null, "Slots in use"),
+        h("dd", null, String(i.slots_in_use) + " of " + String(i.slots)),
+        h("dt", null, "Started"),
+        h("dd", null, when(i.started_at)),
+    ];
+    if (typeof i.spec_current === "boolean") {
+        rows.push(h("dt", null, "Settings"), h("dd", null, i.spec_current ? "Runs the current settings" : "Runs older settings; it is replaced when it ends"));
+    }
+    if (i.pod !== undefined) {
+        rows.push(h("dt", null, "Pod"), h("dd", null, bdi(visible(cut(i.pod.name, 120)))));
+        if (i.pod.node !== undefined) {
+            rows.push(h("dt", null, "Node"), h("dd", null, bdi(visible(cut(i.pod.node, 120)))));
+        }
+    }
+    return h("section", { "aria-label": "Instance " + shortId(i.id), class: "instance" }, h("dl", null, ...rows));
+}
 async function instancesOf(name) {
     try {
         return itemsOf(await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances"));
@@ -1233,10 +1257,14 @@ async function logsTab(mine, body, name, instance) {
         options.push(choice(instance, shortId(instance)));
     }
     const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", null, choice(null, "All instances"), ...options));
-    mount(body, h("h2", null, "Logs"), chooser, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, empty, log);
+    const shown = instance === null ? undefined : (rows ?? []).find((i) => i.id === instance);
+    const header = shown === undefined ? null : instanceHeader(shown);
+    mount(body, h("h2", null, "Logs"), chooser, header, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, empty, log);
     const run = async () => {
         try {
-            mount(note, "Following. The newest " + String(MAX_LINES) + " lines are kept.");
+            mount(note, instance === null
+                ? "Following. The newest " + String(MAX_LINES) + " lines are kept."
+                : "Following the log of instance " + shortId(instance) + ". The newest " + String(MAX_LINES) + " lines are kept.");
             const wanted = instance === null ? "" : "&instance=" + encodeURIComponent(instance);
             await follow("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200" + wanted, controller.signal, (frame) => {
                 if (frame.event !== "line") {

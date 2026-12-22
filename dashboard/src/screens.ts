@@ -29,6 +29,9 @@ interface InstanceRow {
   slots_in_use: number;
   slots: number;
   started_at: string;
+  // Whether the instance runs the space's current settings (absent: the Hub
+  // does not say).
+  spec_current?: boolean;
   pod?: { name: string; phase?: string; restarts?: number; created_at: string; seen_at: string; stale?: boolean; node?: string };
 }
 
@@ -755,6 +758,36 @@ function shortId(id: string): string {
   return visible(id.slice(0, 8));
 }
 
+// What one instance is, at the moment the screen opened: a picture, not
+// refreshed.
+function instanceHeader(i: InstanceRow): HTMLElement {
+  const rows: Kid[] = [
+    h("dt", null, "Instance"),
+    h("dd", null, bdi(i.id)),
+    h("dt", null, "Version"),
+    h("dd", null, String(i.version)),
+    h("dt", null, "State"),
+    h("dd", null, stateMark(i.state)),
+    h("dt", null, "Slots in use"),
+    h("dd", null, String(i.slots_in_use) + " of " + String(i.slots)),
+    h("dt", null, "Started"),
+    h("dd", null, when(i.started_at)),
+  ];
+  if (typeof i.spec_current === "boolean") {
+    rows.push(
+      h("dt", null, "Settings"),
+      h("dd", null, i.spec_current ? "Runs the current settings" : "Runs older settings; it is replaced when it ends"),
+    );
+  }
+  if (i.pod !== undefined) {
+    rows.push(h("dt", null, "Pod"), h("dd", null, bdi(visible(cut(i.pod.name, 120)))));
+    if (i.pod.node !== undefined) {
+      rows.push(h("dt", null, "Node"), h("dd", null, bdi(visible(cut(i.pod.node, 120)))));
+    }
+  }
+  return h("section", { "aria-label": "Instance " + shortId(i.id), class: "instance" }, h("dl", null, ...rows));
+}
+
 // The instances of a space, for the chooser; `null` if they cannot be read.
 async function instancesOf(name: string): Promise<InstanceRow[] | null> {
   try {
@@ -805,10 +838,13 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
     { "aria-label": "Instance to read the log of" },
     h("ul", null, choice(null, "All instances"), ...options),
   );
+  const shown = instance === null ? undefined : (rows ?? []).find((i) => i.id === instance);
+  const header = shown === undefined ? null : instanceHeader(shown);
   mount(
     body,
     h("h2", null, "Logs"),
     chooser,
+    header,
     h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop),
     note,
     empty,
@@ -816,7 +852,12 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
   );
   const run = async (): Promise<void> => {
     try {
-      mount(note, "Following. The newest " + String(MAX_LINES) + " lines are kept.");
+      mount(
+        note,
+        instance === null
+          ? "Following. The newest " + String(MAX_LINES) + " lines are kept."
+          : "Following the log of instance " + shortId(instance) + ". The newest " + String(MAX_LINES) + " lines are kept.",
+      );
       const wanted = instance === null ? "" : "&instance=" + encodeURIComponent(instance);
       await follow(
         "/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200" + wanted,
