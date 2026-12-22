@@ -17,7 +17,10 @@ const ARGUMENTS: &[(&str, &str)] = &[
 ];
 
 /// The functions that are unstable parts.
-const CALLS: &[(&str, &str)] = &[("step", "build = [step(...)]")];
+const CALLS: &[(&str, &str)] = &[
+    ("step", "build = [step(...)]"),
+    ("rust_cargo", "rust_cargo(...)"),
+];
 
 /// The attributes that are unstable parts: the name of the object, the
 /// attribute, and how a notice names it. `platform.rust` is read from
@@ -149,6 +152,7 @@ mod tests {
             scan("x = [step(command = [\"make\"])]"),
             ["build = [step(...)]"]
         );
+        assert_eq!(scan("e = rust_cargo(bin = \"x\")"), ["rust_cargo(...)"]);
     }
 
     #[test]

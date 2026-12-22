@@ -64,6 +64,23 @@ pub fn python_version() -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// The toolchain that builds the tests, listed as the operator would list
+/// one, so that a Rust version can be made. None when there is none.
+fn rust_interpreters() -> Vec<Interpreter> {
+    let cargo = std::path::PathBuf::from(env!("CARGO"));
+    let Ok(output) = std::process::Command::new(&cargo).arg("-V").output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    match text.split_whitespace().nth(1) {
+        Some(version) if cargo.is_absolute() => vec![Interpreter {
+            version: version.to_owned(),
+            path: cargo,
+        }],
+        _ => Vec::new(),
+    }
+}
+
 pub fn build_settings() -> BuildSettings {
     let mut settings = BuildSettings {
         uv: find_uv(),
@@ -71,6 +88,7 @@ pub fn build_settings() -> BuildSettings {
             version: python_version(),
             path: PYTHON.into(),
         }],
+        rust: rust_interpreters(),
         timeout: Duration::from_secs(300),
         ..BuildSettings::default()
     };
@@ -578,6 +596,17 @@ pub async fn join_node(store: &openseat_store::HubStore) {
 /// Makes `id` a member of the name `name`, `active`. With `first`, the
 /// only member: it needs no confirmation or witness.
 pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &str, first: bool) {
+    join_member_of_serial(store, id, name, first, openseat_types::release::SERIAL).await;
+}
+
+/// As [`join_member_as`], for a member of the release with this serial.
+pub async fn join_member_of_serial(
+    store: &openseat_store::HubStore,
+    id: &str,
+    name: &str,
+    first: bool,
+    serial: u32,
+) {
     use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
     use openseat_store::repo::MemberRepo;
     let id = NodeId(id.to_owned());
@@ -588,7 +617,7 @@ pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &s
                 name: name.to_owned(),
                 release: Release {
                     text: "test".to_owned(),
-                    serial: openseat_types::release::SERIAL,
+                    serial,
                 },
                 platform: "test".to_owned(),
                 fingerprints: BTreeMap::new(),

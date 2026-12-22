@@ -280,7 +280,7 @@ fn interface(builder: &mut GlobalsBuilder) {
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
         for (name, kinds) in [
-            ("environment", &["python_uv", "r_renv"][..]),
+            ("environment", &["python_uv", "r_renv", "rust_cargo"][..]),
             ("launch", &["launch"][..]),
             ("readiness", &["http_get"][..]),
             ("routing", &["routing"][..]),
@@ -353,6 +353,50 @@ fn interface(builder: &mut GlobalsBuilder) {
         want("r_renv", &kwargs, "lockfile", "a string", is_text)?;
         want("r_renv", &kwargs, "r", "a version or None", is_text_or_none)?;
         construct(heap, "r_renv", &kwargs, &["lockfile"], &["r"])
+    }
+
+    /// A Rust program built by Cargo from the bundle's `Cargo.lock`. Takes
+    /// keyword arguments only; `bin` is required. `features` is a text of
+    /// names separated by commas.
+    fn rust_cargo<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("rust_cargo", &kwargs, "bin", "a string", is_text)?;
+        want("rust_cargo", &kwargs, "lockfile", "a string", is_text)?;
+        for name in ["package", "rust", "vendor"] {
+            want(
+                "rust_cargo",
+                &kwargs,
+                name,
+                "a string or None",
+                is_text_or_none,
+            )?;
+        }
+        want("rust_cargo", &kwargs, "features", "a string", is_text)?;
+        want("rust_cargo", &kwargs, "profile", "a string", is_text)?;
+        want(
+            "rust_cargo",
+            &kwargs,
+            "default_features",
+            "True or False",
+            |v| v.unpack_bool().is_some(),
+        )?;
+        construct(
+            heap,
+            "rust_cargo",
+            &kwargs,
+            &["bin"],
+            &[
+                "lockfile",
+                "package",
+                "features",
+                "default_features",
+                "profile",
+                "rust",
+                "vendor",
+            ],
+        )
     }
 
     /// How an instance is started.
@@ -470,7 +514,7 @@ fn interface(builder: &mut GlobalsBuilder) {
         for (name, kinds, optional) in [
             (
                 "environment",
-                &["python_uv", "r_renv", "no_environment"][..],
+                &["python_uv", "r_renv", "rust_cargo", "no_environment"][..],
                 false,
             ),
             ("run", &["run"][..], false),
@@ -687,6 +731,7 @@ mod tests {
             "reversed",
             "routing",
             "run",
+            "rust_cargo",
             "service_plan",
             "setting",
             "sorted",

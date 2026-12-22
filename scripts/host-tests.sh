@@ -328,6 +328,10 @@ if [ -n "$inner" ]; then
   # R, when the machine has one. The tests decide what its absence means.
   r_config=
   r_hosts=
+  # A Rust toolchain was named for the tests: its builds fetch from crates.io.
+  if [ -n "${OPENSEAT_TEST_CARGO:-}" ]; then
+    r_hosts=", \"index.crates.io\", \"static.crates.io\""
+  fi
   renv_line=
   if r=$(command -v R); then
     case "$r" in /usr/*|/opt/*) ;; *) die "R is at $r, which is not under /usr or /opt, where a unit can see it";; esac
@@ -337,7 +341,7 @@ if [ -n "$inner" ]; then
     r_repository=${OPENSEAT_TEST_R_REPOSITORY:-https://packagemanager.posit.co/cran/latest}
     case "$r_repository" in https://*) ;; *) die "OPENSEAT_TEST_R_REPOSITORY must be an https URL: $r_repository";; esac
     r_host=${r_repository#https://}; r_host=${r_host%%/*}
-    r_hosts=", \"$r_host\""
+    r_hosts="$r_hosts, \"$r_host\""
     # Posit Package Manager answers some downloads with a redirect to this
     # second host; a build may reach only hosts that are listed.
     if [ "$r_host" = packagemanager.posit.co ]; then r_hosts="$r_hosts, \"rspm-sync.rstudio.com\""; fi
@@ -681,13 +685,13 @@ for line in sys.stdin:
 programs root host -p openseat-helper --test host_systemd \
   && programs root host -p openseat-pam --test host_pam \
   && programs openseat host -p openseat-exec --test systemd_conformance --test g3_isolation --test host_rust \
-  && programs openseat host -p openseat-hub --test e2e_systemd \
+  && programs openseat host -p openseat-hub --test e2e_systemd --test e2e_systemd_rust \
   && programs openseat host -p openseat-hub --test e2e_pam \
   && programs openseat neutral -p openseat-hub --test e2e_fastapi --test e2e_sessions \
        --test e2e_per_user --test e2e_jobs --test e2e_hub_socket --test e2e_unstable_parts \
        --test e2e_variants --test e2e_scheduler --test e2e_rebuild \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 16 ] || die "expected sixteen test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 17 ] || die "expected seventeen test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"
