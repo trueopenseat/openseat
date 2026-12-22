@@ -96,6 +96,7 @@ codes! {
     PlanScriptError => "plan.script_error", None, Hub;
     PlanToolUnavailable => "plan.tool_unavailable", None, Operator;
     PlanModeUnsupported => "plan.mode_unsupported", None, Operator;
+    PlanClusterMixed => "plan.cluster_mixed", Some(409), Operator;
     RestorePackageBuildFailed => "restore.package_build_failed", None, Bundle;
     RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
     RestoreLockfileOutdated => "restore.lockfile_outdated", None, Bundle;
@@ -424,7 +425,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 191);
+        assert_eq!(seen.len(), 192);
     }
 
     #[test]

@@ -431,9 +431,115 @@ fn duration(function: &str, name: &str, value: &str) -> Result<Duration, String>
         .map_err(|e| format!("{function}(): `{name}`: {e}"))
 }
 
+/// A Rust environment is built by the Hub alone.
+fn no_steps_for_rust(environment: &EnvironmentPlan, steps: usize) -> Result<(), String> {
+    if steps > 0 && matches!(environment, EnvironmentPlan::RustCargo { .. }) {
+        return Err("rust_cargo() takes no build steps; the build is the Hub's".to_owned());
+    }
+    Ok(())
+}
+
+/// What `rust_cargo(...)` made, as a plan.
+fn rust_environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Error> {
+    use openseat_types::plan::{RUST_LOCKFILE, rust_name_refused};
+    let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    let named = |what: &str, value: &str| {
+        rust_name_refused(what, value).map_or(Ok(()), |m| Err(script(format!("rust_cargo(): {m}"))))
+    };
+    let lockfile = optional_text(object, "rust_cargo", "lockfile")
+        .map_err(script)?
+        .unwrap_or(RUST_LOCKFILE);
+    if lockfile != RUST_LOCKFILE {
+        return Err(script(format!(
+            "rust_cargo(): `lockfile` is `{}`; it must be `{RUST_LOCKFILE}`",
+            lockfile.escape_default()
+        )));
+    }
+    let bin = text(object, "rust_cargo", "bin").map_err(script)?;
+    named("bin", bin)?;
+    let package = optional_text(object, "rust_cargo", "package").map_err(script)?;
+    if let Some(package) = package {
+        named("package", package)?;
+    }
+    let mut features = Vec::new();
+    let list = optional_text(object, "rust_cargo", "features")
+        .map_err(script)?
+        .unwrap_or("");
+    if !list.trim().is_empty() {
+        for feature in list.split(',').map(str::trim) {
+            named("features", feature)?;
+            features.push(feature.to_owned());
+        }
+    }
+    if features.len() > openseat_types::helper_protocol::MAX_RUST_FEATURES {
+        return Err(script(format!(
+            "rust_cargo(): more than {} features",
+            openseat_types::helper_protocol::MAX_RUST_FEATURES
+        )));
+    }
+    let default_features = match object.get("default_features") {
+        None | Some(Json::Null) => true,
+        Some(Json::Bool(value)) => *value,
+        Some(_) => {
+            return Err(script(
+                "rust_cargo(): `default_features` must be True or False".to_owned(),
+            ));
+        }
+    };
+    let profile = optional_text(object, "rust_cargo", "profile")
+        .map_err(script)?
+        .unwrap_or("release");
+    named("profile", profile)?;
+    let rust = optional_text(object, "rust_cargo", "rust").map_err(script)?;
+    if let Some(rust) = rust
+        && (rust.is_empty()
+            || rust.len() > 64
+            || !rust
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".<>=~-".contains(&b)))
+    {
+        return Err(script(format!(
+            "rust_cargo(): `rust` is `{}`, which is not a toolchain: use a version, a \
+             constraint such as `>=1.85`, `stable`, `beta` or `nightly-YYYY-MM-DD`",
+            rust.escape_default()
+        )));
+    }
+    let vendor = optional_text(object, "rust_cargo", "vendor").map_err(script)?;
+    if let Some(vendor) = vendor
+        && (vendor == "." || SettingType::Path.refuses(vendor).is_some())
+    {
+        return Err(script(format!(
+            "rust_cargo(): `vendor` is `{}`, which is not a plain path inside the bundle",
+            vendor.escape_default()
+        )));
+    }
+    if listing.get(RUST_LOCKFILE).is_none() {
+        return Err(Error::new(
+            ErrorCode::PlanLockfileMissing,
+            format!(
+                "the bundle has no `{RUST_LOCKFILE}`; add the lockfile to the project and deploy \
+                 again"
+            ),
+        ));
+    }
+    Ok(EnvironmentPlan::RustCargo {
+        lockfile: lockfile.to_owned(),
+        package: package.map(str::to_owned),
+        bin: bin.to_owned(),
+        features,
+        default_features,
+        profile: profile.to_owned(),
+        rust: rust.map(str::to_owned),
+        vendor: vendor.map(str::to_owned),
+    })
+}
+
 fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Error> {
     let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
     let kind = object.get(KIND).and_then(Json::as_str).unwrap_or_default();
+    if kind == "rust_cargo" {
+        return rust_environment(object, listing);
+    }
     let lockfile = text(object, kind, "lockfile").map_err(script)?;
     let accepted: &[&str] = if kind == "python_uv" {
         &["uv.lock", "pylock.toml"]
@@ -580,7 +686,7 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
     let in_plan = |e: String| script(format!("job_plan(): {e}"));
     let environment_object = made_by(
         object.get("environment"),
-        &["python_uv", "r_renv", "no_environment"],
+        &["python_uv", "r_renv", "rust_cargo", "no_environment"],
         "environment",
     )
     .map_err(in_plan)?;
@@ -639,6 +745,10 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
             ),
         ));
     }
+    let build = steps(object, "job_plan").map_err(script)?;
+    if let Some(environment) = &environment {
+        no_steps_for_rust(environment, build.len()).map_err(script)?;
+    }
     let plan = JobPlan {
         kind: JobMark::Job,
         plan_version: PLAN_VERSION,
@@ -647,7 +757,7 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
         outputs,
         run_on_deploy,
         defaults,
-        build: steps(object, "job_plan").map_err(script)?,
+        build,
         params,
     };
     plan.validate()?;
@@ -829,7 +939,7 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
     let in_plan = |e: String| script(format!("service_plan(): {e}"));
     let environment_object = made_by(
         object.get("environment"),
-        &["python_uv", "r_renv"],
+        &["python_uv", "r_renv", "rust_cargo"],
         "environment",
     )
     .map_err(in_plan)?;
@@ -870,6 +980,7 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
         }
     };
     let build = steps(object, "service_plan").map_err(script)?;
+    no_steps_for_rust(&environment, build.len()).map_err(script)?;
 
     let plan = Plan {
         plan_version: PLAN_VERSION,

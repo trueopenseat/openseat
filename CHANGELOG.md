@@ -274,6 +274,18 @@ See the status and the known limitations in the [README](./README.md).
   directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
   and its spec names no interpreter. The spec hash still covers the toolchain
   the version was built with, so a new toolchain is a new hash.
+- New built-in types `rust` (a web service) and `script-rust` (a job), and
+  `rust_cargo(...)` for definitions, an environment for a program that
+  Cargo builds from `Cargo.lock`. The types read the choices from
+  `[runtime]`: `package`, `bin`, `features`, `default_features`, `profile`,
+  `rust`, `vendor` and, for the service, `health`. `rust` is detected by a
+  web framework in `[dependencies]`. A Rust environment takes no `build`
+  steps.
+- A Rust deployment waits until every node of a cluster runs this release.
+  While a node of an earlier release is a member, a deployment of Rust
+  content, and a rollback to a version of it, is refused with the new code
+  `plan.cluster_mixed` (HTTP 409), naming the nodes; finish the upgrade and
+  deploy again.
 
 ### Dashboard: the Kubernetes views
 

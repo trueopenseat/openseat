@@ -1,0 +1,12 @@
+[
+  {
+    "content_type": "rust",
+    "priority": 0,
+    "reason": "Cargo.toml names axum"
+  },
+  {
+    "content_type": "script-rust",
+    "priority": -10,
+    "reason": "a Cargo.toml"
+  }
+]

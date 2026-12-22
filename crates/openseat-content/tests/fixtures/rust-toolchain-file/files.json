@@ -1,0 +1,22 @@
+{
+  "files": [
+    {
+      "path": "Cargo.toml"
+    },
+    {
+      "path": "Cargo.lock"
+    },
+    {
+      "path": "src/main.rs"
+    },
+    {
+      "path": "rust-toolchain.toml"
+    }
+  ],
+  "contents": {
+    "Cargo.toml": "[package]\nname = \"pinned\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.80\"\n\n[dependencies]\nwarp = \"0.3\"\n",
+    "Cargo.lock": "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n",
+    "src/main.rs": "fn main() {}\n",
+    "rust-toolchain.toml": "[toolchain]\nchannel = \"1.97\"\ncomponents = [\"clippy\"]\n"
+  }
+}

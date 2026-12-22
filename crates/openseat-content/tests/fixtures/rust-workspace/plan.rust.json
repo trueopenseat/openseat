@@ -1,0 +1,49 @@
+{
+  "defaults": {
+    "capacity": {
+      "slots_per_instance": 100
+    },
+    "launch": {},
+    "resources": {},
+    "retention": {},
+    "session": {}
+  },
+  "environment": {
+    "bin": "web-server",
+    "kind": "rust_cargo",
+    "lockfile": "Cargo.lock",
+    "package": "web",
+    "profile": "release"
+  },
+  "launch": {
+    "command": [
+      "{env}/bin/web-server"
+    ],
+    "listen": {
+      "kind": "unix_socket"
+    },
+    "workdir": "{bundle}"
+  },
+  "plan_version": 1,
+  "readiness": {
+    "expect_status": [
+      200,
+      204,
+      301,
+      302,
+      303,
+      307,
+      308,
+      401,
+      403,
+      404
+    ],
+    "interval": "500ms",
+    "kind": "http_get",
+    "path": "/"
+  },
+  "routing": {
+    "websocket": true
+  },
+  "slot_unit": "request"
+}
