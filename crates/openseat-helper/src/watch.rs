@@ -84,21 +84,38 @@ pub fn default_reserve(dir: &Path) -> u64 {
 /// them (`u+rwx`) through its handle, as a dependency's own build may need
 /// its files again.
 pub fn measure_tree(dir: &Path) -> u64 {
+    measure_with(dir, &mut || {})
+}
+
+/// [`measure_tree`], with `between` called after each directory entry is
+/// looked at and before it is opened, where a test changes it.
+///
+/// An entry that was a directory and is a link or a file when it is looked
+/// at again makes the measure unsettled: something swaps it while the walk
+/// runs. The whole tree is then walked once more at once. A swap that
+/// happened once passes; the measure that is unsettled twice is over the
+/// limit, as a swap in a loop is the only way to hide a tree from a walk.
+fn measure_with(dir: &Path, between: &mut dyn FnMut()) -> u64 {
     use rustix::fs::CWD;
     let me = rustix::process::geteuid().as_raw();
-    let root = match open_directory(CWD, dir.as_os_str(), me) {
-        Ok(Some(fd)) => fd,
-        Ok(None) => return 0,
-        Err(_) => return u64::MAX,
-    };
-    let Ok(stat) = rustix::fs::fstat(&root) else {
-        return u64::MAX;
-    };
-    let mut total = 0u64;
-    match walk(root, stat.st_dev, me, &mut total) {
-        Ok(()) => total,
-        Err(()) => u64::MAX,
+    for _ in 0..2 {
+        let root = match open_directory(CWD, dir.as_os_str(), me) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return 0,
+            Err(_) => return u64::MAX,
+        };
+        let Ok(stat) = rustix::fs::fstat(&root) else {
+            return u64::MAX;
+        };
+        let mut total = 0u64;
+        let mut unsettled = false;
+        match walk(root, stat.st_dev, me, &mut total, &mut unsettled, between) {
+            Ok(()) if !unsettled => return total,
+            Ok(()) => {}
+            Err(()) => return u64::MAX,
+        }
     }
+    u64::MAX
 }
 
 /// Why a directory could not be opened.
@@ -152,7 +169,14 @@ fn open_directory(
 }
 
 /// Adds the size of everything beneath the open directory `fd`.
-fn walk(fd: rustix::fd::OwnedFd, device: u64, me: u32, total: &mut u64) -> Result<(), ()> {
+fn walk(
+    fd: rustix::fd::OwnedFd,
+    device: u64,
+    me: u32,
+    total: &mut u64,
+    unsettled: &mut bool,
+    between: &mut dyn FnMut(),
+) -> Result<(), ()> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, fchmod, fstat, statat};
     use rustix::io::Errno;
     let stat = fstat(&fd).map_err(|_| ())?;
@@ -191,17 +215,27 @@ fn walk(fd: rustix::fd::OwnedFd, device: u64, me: u32, total: &mut u64) -> Resul
                 .unwrap_or(0)
                 .saturating_mul(512);
             if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                *total = total.saturating_add(size);
+                if attempt == 1 {
+                    // A directory a moment ago.
+                    *unsettled = true;
+                } else {
+                    *total = total.saturating_add(size);
+                }
                 break;
             }
+            between();
             match open_directory(&fd, name.as_os_str(), me) {
                 Ok(Some(child)) => {
                     *total = total.saturating_add(size);
-                    walk(child, device, me, total)?;
+                    walk(child, device, me, total, unsettled, between)?;
                     break;
                 }
                 Ok(None) => break,
                 Err(Open::Swapped) if attempt == 0 => {}
+                Err(Open::Swapped) => {
+                    *unsettled = true;
+                    break;
+                }
                 Err(_) => return Err(()),
             }
         }
@@ -434,6 +468,66 @@ mod tests {
         ));
         // A link or a file in the tree is counted as itself, and is no failure.
         assert!(measure_tree(dir.path()) < u64::MAX);
+    }
+
+    /// A tree with the directory `d` (holding 1 MB) and the file `f`.
+    fn swappable() -> (tempfile::TempDir, impl Fn()) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/big"), vec![1u8; 1_000_000]).unwrap();
+        std::fs::write(dir.path().join("f"), b"").unwrap();
+        let (a, b) = (dir.path().join("d"), dir.path().join("f"));
+        let swap = move || {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &a,
+                rustix::fs::CWD,
+                &b,
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .unwrap();
+        };
+        (dir, swap)
+    }
+
+    #[test]
+    fn a_swap_that_happens_once_passes_and_one_in_a_loop_stops_the_build() {
+        // Once: the walk is unsettled, walks again, and counts the tree.
+        let (dir, swap) = swappable();
+        let mut calls = 0;
+        let size = measure_with(dir.path(), &mut || {
+            calls += 1;
+            if calls == 1 {
+                swap();
+            }
+        });
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+        // At every look at an entry: over any limit.
+        let (dir, swap) = swappable();
+        assert_eq!(measure_with(dir.path(), &mut || swap()), u64::MAX);
+        // No swap: the plain figure.
+        let (dir, _) = swappable();
+        let size = measure_tree(dir.path());
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn a_tree_swapped_by_another_thread_in_a_loop_is_measured_without_hanging() {
+        let (dir, swap) = swappable();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let swapper = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                swap();
+            }
+        });
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            measure_tree(dir.path());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

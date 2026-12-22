@@ -41,8 +41,8 @@ use crate::users;
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
-    Procedure, Reply, Request, Response, ValidationContext, check_rust_start, is_supported_version,
-    toolchain_dir_refused,
+    Procedure, Reply, Request, Response, RustPhase, ValidationContext, check_rust_start,
+    is_supported_version, toolchain_dir_refused,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, Prefix, SOCKET_NAME};
@@ -1199,27 +1199,36 @@ impl Helper {
         }
 
         // The build's only way out: the socket of its proxy, in a
-        // directory the Hub made for this build.
-        let run_root = files::open_root(&policy.run_dir)?;
-        let proxy_relative = Path::new("b").join(build_id.to_string());
-        let proxy_dir = files::open_beneath(&run_root, &proxy_relative).map_err(|e| match e {
-            FileError::NotFound(_) => Refusal::refused(
-                "the build has no runtime directory with its proxy's socket; the Hub makes \
-                 it before it asks for the build",
-            ),
-            e => e.into(),
-        })?;
-        files::share_proxy_dir(
-            &proxy_dir,
-            OsStr::new(BUILD_PROXY_SOCKET_NAME),
-            policy.hub,
-            user.gid,
-        )?;
-        let proxy_socket = layout.build_proxy_socket(*build_id);
-        let proxy_socket_dir = proxy_socket
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| Refusal::failed("the proxy's socket has no directory"))?;
+        // directory the Hub made for this build. The compile step of a Rust
+        // build has no network and so no proxy: the Hub may have removed
+        // the directory by then, and none is looked for.
+        let compile = rust.as_ref().is_some_and(|r| r.phase == RustPhase::Compile);
+        let proxy = if compile {
+            None
+        } else {
+            let run_root = files::open_root(&policy.run_dir)?;
+            let proxy_relative = Path::new("b").join(build_id.to_string());
+            let proxy_dir =
+                files::open_beneath(&run_root, &proxy_relative).map_err(|e| match e {
+                    FileError::NotFound(_) => Refusal::refused(
+                        "the build has no runtime directory with its proxy's socket; the Hub \
+                         makes it before it asks for the build",
+                    ),
+                    e => e.into(),
+                })?;
+            files::share_proxy_dir(
+                &proxy_dir,
+                OsStr::new(BUILD_PROXY_SOCKET_NAME),
+                policy.hub,
+                user.gid,
+            )?;
+            let proxy_socket = layout.build_proxy_socket(*build_id);
+            let proxy_socket_dir = proxy_socket
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| Refusal::failed("the proxy's socket has no directory"))?;
+            Some((proxy_dir, proxy_socket, proxy_socket_dir))
+        };
 
         // The bundle the plan's steps may read: exactly
         // `bundles/<space>/<bundle id>`, a directory of the Hub's with no
@@ -1297,8 +1306,11 @@ impl Helper {
                 interpreter: interpreter_path,
                 procedure: *procedure,
                 proxy_port: *proxy_port,
-                proxy_socket: &proxy_socket,
-                proxy_dir: mounted::checked(&proxy_socket_dir, &proxy_dir)?,
+                proxy_socket: proxy.as_ref().map(|(_, socket, _)| socket.as_path()),
+                proxy_dir: match &proxy {
+                    Some((fd, _, dir)) => Some(mounted::checked(dir, fd)?),
+                    None => None,
+                },
                 cpu,
                 memory_bytes,
                 timeout,
@@ -1316,7 +1328,8 @@ impl Helper {
         let null = Self::null()?;
         // systemd makes the mounts anew for each command of the build, so
         // the checked directories stay open for as long as it may run.
-        let mut held = vec![build_dir, environment, proxy_dir];
+        let mut held = vec![build_dir, environment];
+        held.extend(proxy.map(|(fd, _, _)| fd));
         held.extend(bundle.map(|(_, fd)| fd));
         held.extend(rust_toolchain.map(|(_, fd)| fd));
         self.hold(&unit.name, held);
@@ -1352,6 +1365,14 @@ impl Helper {
         let (real_data, real_run) = (files::real_path(data)?, files::real_path(&run)?);
         if let Some(why) = toolchain_dir_refused(&real, &[&real_data, &real_run]) {
             return Err(Refusal::refused(why));
+        }
+        // A bind mount of the Hub's directory under another name shows the
+        // same device and inode: look for them on the way up.
+        let hubs = [files::stat_fd(data)?, files::stat_fd(&run)?];
+        if lies_in_or_is(&real, &hubs) {
+            return Err(Refusal::refused(
+                "the toolchain's directory holds or lies inside the Hub's own",
+            ));
         }
         let missing = || {
             Refusal::refused(format!(
@@ -1461,8 +1482,8 @@ impl Helper {
                 interpreter: interpreter_path,
                 procedure: Procedure::PythonPylock,
                 proxy_port: *proxy_port,
-                proxy_socket: &proxy_socket,
-                proxy_dir: mounted::checked(&proxy_socket_dir, &proxy_dir)?,
+                proxy_socket: Some(&proxy_socket),
+                proxy_dir: Some(mounted::checked(&proxy_socket_dir, &proxy_dir)?),
                 cpu: policy.build_cpu,
                 memory_bytes: policy.build_memory,
                 timeout: policy.build_timeout,
@@ -2845,6 +2866,18 @@ fn arm_refusal(unit: &str, error: crate::deadline::ArmError) -> Refusal {
     }
 }
 
+/// Whether `real` or a directory above it is one of `hubs`, by device and
+/// inode, however its name came about (a bind mount).
+fn lies_in_or_is(real: &Path, hubs: &[rustix::fs::Stat]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    real.ancestors().any(|dir| {
+        std::fs::metadata(dir).is_ok_and(|meta| {
+            hubs.iter()
+                .any(|h| h.st_dev == meta.dev() && h.st_ino == meta.ino())
+        })
+    })
+}
+
 /// A Rust build never reads a `.cargo` directory of the build's own: Cargo
 /// would take its configuration (a `rustc-wrapper`, a `runner`, flags) from
 /// there, and a wrapper is a program the build runs before the sandbox
@@ -2943,6 +2976,17 @@ mod arm_refusal_tests {
 
     use super::*;
     use crate::deadline::ArmError;
+
+    #[test]
+    fn a_directory_that_is_or_lies_in_a_hub_directory_is_told_by_its_numbers() {
+        let top = tempfile::tempdir().unwrap();
+        let inner = top.path().join("a/b");
+        std::fs::create_dir_all(&inner).unwrap();
+        let hub = |path: &Path| files::stat_fd(files::open_root(path).unwrap()).unwrap();
+        assert!(lies_in_or_is(&inner, &[hub(top.path())]));
+        assert!(lies_in_or_is(&inner, &[hub(&inner)]));
+        assert!(!lies_in_or_is(top.path(), &[hub(&inner)]));
+    }
 
     #[test]
     fn a_busy_unit_is_answered_busy_and_a_failed_arming_failed() {
