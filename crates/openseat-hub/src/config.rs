@@ -482,8 +482,16 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         r: interpreters(&config.interpreters.r),
         rust: interpreters(&config.interpreters.rust),
         cargo_repository: config.repositories.cargo.clone(),
-        // Alternative registries are listed by the configuration of RS5 (F13).
-        cargo_registries: Vec::new(),
+        cargo_registries: config
+            .repositories
+            .cargo_registries
+            .iter()
+            .map(|r| openseat_exec::env::cargo_lock::CargoRegistry {
+                name: r.name.clone(),
+                index: r.index.clone(),
+                token: r.token_file.is_some(),
+            })
+            .collect(),
         proxy_ports: vec![443],
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
@@ -633,6 +641,31 @@ mod tests {
         assert_eq!(
             own.rust_limits.timeout,
             std::time::Duration::from_secs(7200)
+        );
+    }
+
+    #[test]
+    fn the_registries_of_the_configuration_are_the_builds_and_say_whether_they_have_a_token() {
+        let settings = build_settings(&access_text(
+            "",
+            "[repositories]\nallowed_hosts = [\"cargo.example.test\"]\n\
+             [[repositories.cargo_registries]]\nname = \"corp\"\n\
+             index = \"sparse+https://cargo.example.test/index/\"\n\
+             token_file = \"/etc/openseat/corp.token\"\n\
+             [[repositories.cargo_registries]]\nname = \"open\"\n\
+             index = \"sparse+https://cargo.example.test/open/\"\n",
+        ));
+        let seen: Vec<(&str, &str, bool)> = settings
+            .cargo_registries
+            .iter()
+            .map(|r| (r.name.as_str(), r.index.as_str(), r.token))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("corp", "sparse+https://cargo.example.test/index/", true),
+                ("open", "sparse+https://cargo.example.test/open/", false),
+            ]
         );
     }
 

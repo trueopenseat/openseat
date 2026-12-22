@@ -833,6 +833,14 @@ pub trait BuildRunner: Send + Sync {
         false
     }
 
+    /// Whether the runner can keep a registry's token from the build's own
+    /// code: true for a runner that gives it to the fetch step alone, as a
+    /// credential of a unit. A runner that cannot is never given a build
+    /// whose registry needs a token.
+    fn keeps_secrets_from_builds(&self) -> bool {
+        false
+    }
+
     /// Where the build's proxy must listen for this runner: `None` for a
     /// loopback TCP port, which is all a runner without a sandbox can
     /// use; a path for a Unix socket, for a runner whose builds have no
@@ -1330,6 +1338,11 @@ pub struct EnvBuilder {
     toolchains: Mutex<HashMap<PathBuf, toolchain::Toolchain>>,
     /// How many builds actually ran, for tests of reuse.
     builds_run: AtomicU64,
+    /// Whether this backend's builds run where their code cannot read a
+    /// registry token (a unit of their own, with the token given to the
+    /// fetch step alone). Only then is a lockfile that uses a registry
+    /// with a token planned without `vendor`.
+    secrets_kept: bool,
 }
 
 impl EnvBuilder {
@@ -1360,7 +1373,16 @@ impl EnvBuilder {
             uv_version: OnceLock::new(),
             toolchains: Mutex::new(HashMap::new()),
             builds_run: AtomicU64::new(0),
+            secrets_kept: false,
         }
+    }
+
+    /// The builder of a backend that keeps registry tokens from the code
+    /// it builds.
+    #[must_use]
+    pub fn with_secrets_kept(mut self, kept: bool) -> Self {
+        self.secrets_kept = kept;
+        self
     }
 
     /// The builder with the version of uv given, not read from `tools.uv`

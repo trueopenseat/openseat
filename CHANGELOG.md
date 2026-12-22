@@ -309,6 +309,17 @@ See the status and the known limitations in the [README](./README.md).
   download host the mirror names that is not allowed fails the fetch with
   `restore.repository_denied` and names that host.
 
+- Rust builds can fetch crates from the private registries listed in
+  `[[repositories.cargo_registries]]`. The Hub writes the registry's index
+  and, when it has a `token_file`, a Cargo credential provider that is
+  `shim cargo-credential <name>`; it never reads the token. On the
+  `systemd` backend the token reaches the fetch step only, as a systemd
+  credential, and the Hub first asks the helper whether it reads protocol
+  version 8. A `process` backend cannot keep a token from the build's code,
+  and refuses such a project at plan with the new code
+  `restore.private_registry_unsupported`; deploy on a `systemd` backend, or
+  vendor the dependencies.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

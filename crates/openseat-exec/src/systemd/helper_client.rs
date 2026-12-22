@@ -2,9 +2,9 @@
 //! response.
 
 use super::protocol::{
-    FrameError, HELPER_SOCKET, HelperErrorCode, MOVE_PROTOCOL_VERSION, Operation, Outcome,
-    PROTOCOL_VERSION, ProbeCheck, RUST_PROTOCOL_VERSION, Reply, Request, Response, UnitInfo,
-    decode_body, decode_len, encode_frame,
+    CREDENTIALS_PROTOCOL_VERSION, FrameError, HELPER_SOCKET, HelperErrorCode,
+    MOVE_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, RUST_PROTOCOL_VERSION,
+    Reply, Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::helper_protocol::MIN_DEADLINE_GRACE_MS;
@@ -140,6 +140,8 @@ pub struct HelperClient {
     prefix: Prefix,
     /// Whether the helper has answered a request of version 7.
     reads_rust: std::sync::atomic::AtomicBool,
+    /// Whether the helper has answered a request of version 8.
+    reads_credentials: std::sync::atomic::AtomicBool,
 }
 
 impl Default for HelperClient {
@@ -157,6 +159,7 @@ impl HelperClient {
             next_id: AtomicU64::new(1),
             prefix: Prefix::default(),
             reads_rust: std::sync::atomic::AtomicBool::new(false),
+            reads_credentials: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -259,6 +262,26 @@ impl HelperClient {
         }
     }
 
+    /// Asks whether the helper reads version 8 of the protocol, which a
+    /// fetch step given registry tokens needs. As [`Self::can_build_rust`],
+    /// by an old operation sent in the newer version.
+    pub async fn can_pass_credentials(&self) -> std::result::Result<bool, HelperError> {
+        if self.reads_credentials.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        match self
+            .call_in(Operation::List, CREDENTIALS_PROTOCOL_VERSION, self.timeout)
+            .await
+        {
+            Ok(_) => {
+                self.reads_credentials.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(e) if e.is_unsupported_version() => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     async fn call_within(
         &self,
         operation: Operation,
@@ -339,6 +362,9 @@ impl HelperClient {
             // operation, answers in its own version.
             if response.version < version {
                 self.reads_rust.store(false, Ordering::Relaxed);
+                if response.version < CREDENTIALS_PROTOCOL_VERSION {
+                    self.reads_credentials.store(false, Ordering::Relaxed);
+                }
                 return Err(HelperError::OlderHelper(format!(
                     "`{name}` needs protocol version {version}, and the helper answered in \
                      version {}",
@@ -1186,5 +1212,24 @@ mod tests {
         assert!(!client.can_build_rust().await.unwrap());
         assert!(!client.can_build_rust().await.unwrap());
         assert_eq!(old.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_reads_version_eight_is_asked_once() {
+        let helper = FakeHelper::start(Arc::new(|_| Outcome::Ok { reply: Reply::Done }));
+        let client = HelperClient::new(&helper.socket);
+        assert!(client.can_pass_credentials().await.unwrap());
+        assert!(client.can_pass_credentials().await.unwrap());
+        assert_eq!(helper.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            helper.requests.lock().unwrap()[0].version,
+            CREDENTIALS_PROTOCOL_VERSION
+        );
+        // A helper of version 7 reads Rust and not tokens.
+        let old = FakeHelper::speaking(Arc::new(|_| Outcome::Ok { reply: Reply::Done }), 7);
+        let client = HelperClient::new(&old.socket);
+        assert!(client.can_build_rust().await.unwrap());
+        assert!(!client.can_pass_credentials().await.unwrap());
+        assert!(!client.can_pass_credentials().await.unwrap());
     }
 }

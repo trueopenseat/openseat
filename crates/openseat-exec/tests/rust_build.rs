@@ -337,6 +337,7 @@ async fn rust_vendor_with_a_git_source_and_an_alternative_registry_builds_with_n
             cargo_registries: vec![openseat_exec::env::cargo_lock::CargoRegistry {
                 name: "corp".into(),
                 index: vendor_fixture::ALT_INDEX.into(),
+                token: false,
             }],
             timeout: Duration::from_secs(600),
             ..BuildSettings::default()

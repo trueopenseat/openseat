@@ -94,6 +94,9 @@ impl Ord for GitRef {
 pub struct CargoRegistry {
     pub name: String,
     pub index: String,
+    /// Whether a `token_file` is configured for it. The Hub never reads
+    /// the file; the helper gives its token to the fetch step.
+    pub token: bool,
 }
 
 /// What `CargoLock::check` judges the sources and hosts against.
@@ -399,6 +402,7 @@ impl CargoLock {
                         Some(CargoRegistry {
                             name: registry.name.clone(),
                             index: url.clone(),
+                            token: registry.token,
                         })
                     }
                     _ => None,
@@ -520,6 +524,7 @@ mod tests {
         let corp = [CargoRegistry {
             name: "corp".into(),
             index: "sparse+https://cargo.example.test/index/".into(),
+            token: false,
         }];
         let none = allowed(&["pypi.org"]);
         let e = lock
@@ -766,6 +771,7 @@ mod tests {
         let corp = [CargoRegistry {
             name: "corp".into(),
             index: "sparse+https://cargo.example.test/index/".into(),
+            token: false,
         }];
         let hosts = allowed(&["cargo.example.test"]);
         assert_eq!(

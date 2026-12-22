@@ -206,7 +206,8 @@ impl SystemdBackend {
                 builds,
                 crate::env::Platform::detect(),
                 slots,
-            ),
+            )
+            .with_secrets_kept(true),
             layout,
             client: Arc::new(client),
             protections: RwLock::new(Capabilities::uniform("systemd", &not_checked).protections),
@@ -1138,6 +1139,10 @@ impl BuildRunner for HelperRunner {
         true
     }
 
+    fn keeps_secrets_from_builds(&self) -> bool {
+        true
+    }
+
     /// A Rust build: the build's directory is handed to the build user once,
     /// then a fetch unit with the build's proxy, `close`, and a compile unit
     /// with no network; the environment is handed back once. One deadline
@@ -1151,6 +1156,20 @@ impl BuildRunner for HelperRunner {
         // The helper's version is found first: a helper of an earlier
         // release cannot read the request, and says `invalid` with no id.
         require_rust_helper(&self.client).await?;
+        // A fetch given registry tokens is a request of version 8, which
+        // an earlier helper cannot read: asked here, so that it is said
+        // plainly and before anything is prepared.
+        if fetch.is_some_and(|f| {
+            f.rust
+                .as_ref()
+                .is_some_and(|r| !r.registry_credentials.is_empty())
+        }) {
+            match self.client.can_pass_credentials().await {
+                Ok(true) => {}
+                Ok(false) => return Err(older_helper_for_credentials()),
+                Err(e) => return Err(e.into()),
+            }
+        }
         let key = compile.environment_key.clone();
         let id = compile.build_id;
         let cleanup = || async {
@@ -1420,6 +1439,15 @@ fn older_helper_for_rust() -> Error {
         ErrorCode::PlanToolUnavailable,
         "this server's openseat-helper is of an earlier release and cannot build Rust; the \
          operator upgrades the helper to the Hub's release",
+    )
+}
+
+/// The error of a helper that cannot give a build a registry token.
+fn older_helper_for_credentials() -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        "this server's openseat-helper is of an earlier release and cannot give a build a \
+         registry token; the operator upgrades the helper to the Hub's release",
     )
 }
 
@@ -2343,7 +2371,10 @@ mod tests {
             crate::kinds::check_declarations(openseat_types::config::BackendKind::Systemd, &caps)
                 .is_ok()
         );
-        assert_eq!(Backend::kind_version(&backend), "helper protocol 7");
+        assert_eq!(
+            Backend::kind_version(&backend),
+            format!("helper protocol {}", protocol::PROTOCOL_VERSION)
+        );
     }
 
     #[tokio::test]
@@ -3156,6 +3187,7 @@ mod tests {
             features: Vec::new(),
             default_features: true,
             profile: "release".into(),
+            registry_credentials: Vec::new(),
         });
         job
     }
@@ -3392,6 +3424,77 @@ mod tests {
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
         assert!(e.message.contains("openseat-helper"), "{}", e.message);
         assert!(e.message.contains("earlier release"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_with_registry_tokens_asks_for_version_eight_and_names_them() {
+        use openseat_types::helper_protocol::{CREDENTIALS_PROTOCOL_VERSION, RustPhase};
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        let with_names = |layout: &Layout| {
+            let mut fetch = rust_job(layout, RustPhase::Fetch);
+            fetch.rust.as_mut().unwrap().registry_credentials = vec!["corp".into()];
+            fetch
+        };
+        // A helper of version 7 reads Rust and not tokens: said plainly,
+        // and nothing is prepared.
+        let (f, helper) = rust_fixture([ok, ok], 7);
+        let runner = rust_runner(&helper, &f.layout);
+        let compile = rust_job(&f.layout, RustPhase::Compile);
+        let e = runner
+            .run_two_phases(
+                Some(&with_names(&f.layout)),
+                &compile,
+                Box::pin(async { Ok(()) }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
+        assert!(e.message.contains("registry token"), "{}", e.message);
+        assert!(e.message.contains("earlier release"), "{}", e.message);
+        assert_eq!(helper.operations(), ["list", "list"]);
+
+        // A helper of version 8: the fetch start carries the names, in
+        // version 8, and the compile start none.
+        let (f, helper) = rust_fixture([ok, ok], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let compile = rust_job(&f.layout, RustPhase::Compile);
+        let outcome = runner
+            .run_two_phases(
+                Some(&with_names(&f.layout)),
+                &compile,
+                Box::pin(async { Ok(()) }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, BuildOutcome::Succeeded);
+        let requests = helper.requests.lock().unwrap();
+        let starts: Vec<(u32, Vec<String>)> = requests
+            .iter()
+            .filter_map(|r| match &r.operation {
+                Operation::StartBuild { rust, .. } => Some((
+                    r.version,
+                    rust.as_ref().unwrap().registry_credentials.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                (CREDENTIALS_PROTOCOL_VERSION, vec!["corp".to_owned()]),
+                (
+                    openseat_types::helper_protocol::RUST_PROTOCOL_VERSION,
+                    vec![]
+                ),
+            ]
+        );
+        // The version was asked in 7, and again in 8.
+        let versions: Vec<u32> = requests
+            .iter()
+            .filter(|r| r.operation.name() == "list")
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(versions, [7, CREDENTIALS_PROTOCOL_VERSION]);
     }
 
     #[tokio::test]
