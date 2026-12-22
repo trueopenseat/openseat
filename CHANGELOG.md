@@ -68,6 +68,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - The log can be filtered by stream: two checkboxes, Standard output and
   Standard error. The Hub's own lines always show. They act together with the
   search, on the lines loaded.
+- The configuration written for a new installation turns the dashboard on, with
+  the name `dashboard.hub.example.com` to change together with
+  `server.hub_host` (it needs a DNS record and a place in the certificate).
+  A configuration with no `[dashboard]` table keeps it off, so an upgrade
+  changes nothing. The name `dashboard.<hub host>` is no longer warned of,
+  except over plain HTTP; a Hub that kept the example's name is warned. The
+  Kubernetes chart still leaves it off and says how to turn it on.
 
 ### Fixes
 

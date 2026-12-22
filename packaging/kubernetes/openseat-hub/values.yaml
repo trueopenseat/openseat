@@ -99,6 +99,13 @@ hub:
   # Further tables of hub.toml (`[content]`, `[auth]`, `[limits]` ...), as
   # text. Do not write `[server]`, `[node]` or a `[[backends]]`
   # entry of kind `kubernetes` here: the chart writes them.
+  # The chart leaves the dashboard off, so that an upgrade never turns it on
+  # (it writes the configuration again each time). To turn it on, add the
+  # table here, with a name that has a DNS record and is in the Hub's
+  # certificate, for example:
+  #   [dashboard]
+  #   enabled = true
+  #   host = "dashboard.hub.example.com"
   extraConfig: ""
 
   # Where the shared volume is mounted in the Hub's pod: `server.data_dir`.

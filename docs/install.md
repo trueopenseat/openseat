@@ -496,6 +496,12 @@ default. Set at least:
 
 *   `server.hub_host` and `content.domain`, the two names. The DNS needs
     one record for the first and a wildcard record for `*.<content.domain>`.
+*   The dashboard's name, the third name. The file turns the dashboard on with
+    `host = "dashboard.hub.example.com"`: change it together with
+    `server.hub_host`, for example to `dashboard.<your hub_host>`. It needs a
+    DNS record of its own, and the certificate in `server.tls_cert` must name
+    it, so that browsers accept the connection. `openseat-hub check` warns when
+    it does not. Set `[dashboard] enabled = false` for a Hub without it.
 *   The certificates, or none. The Hub can terminate TLS itself: set
     `server.tls_cert` and `server.tls_key`, and `content.tls_cert` and
     `content.tls_key` for a wildcard certificate of the content domain.
