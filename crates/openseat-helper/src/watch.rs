@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-pub use openseat_types::helper_protocol::DISK_LIMIT_STATUS;
+pub use openseat_types::helper_protocol::{DISK_LIMIT_STATUS, DISK_LOW_STATUS};
 
 /// How often the scratch directory is measured.
 pub const INTERVAL: Duration = Duration::from_secs(15);
@@ -285,9 +285,10 @@ pub fn fetched_crates(dirs: &[PathBuf]) -> (u64, u64) {
 
 /// Runs `argv`, measuring `dirs` together every `interval`. Returns the
 /// status to end with: the command's own (a signal is `128 + n`), `126`
-/// when it could not be run, and [`DISK_LIMIT_STATUS`] when it was stopped
-/// for writing more than `limit` bytes, or because the disk of the first
-/// directory had less than `reserve` bytes free.
+/// when it could not be run, [`DISK_LIMIT_STATUS`] when it was stopped for
+/// writing more than `limit` bytes, and [`DISK_LOW_STATUS`] when it was
+/// stopped because a disk of the directories had less than `reserve` bytes
+/// free.
 pub fn watch_disk(
     dirs: &[PathBuf],
     limit: u64,
@@ -328,6 +329,14 @@ pub fn watch_disk(
                 break status
                     .code()
                     .map(|c| u8::try_from(c & 0xff).unwrap_or(1))
+                    // Only the watch itself ends with these numbers.
+                    .map(|c| {
+                        if matches!(c, DISK_LOW_STATUS | DISK_LIMIT_STATUS | NOT_RUN) {
+                            1
+                        } else {
+                            c
+                        }
+                    })
                     .or_else(|| {
                         status
                             .signal()
@@ -370,7 +379,11 @@ pub fn watch_disk(
                 let _ = child.kill();
                 let _ = child.wait();
                 eprintln!("openseat: peak scratch {peak}");
-                return DISK_LIMIT_STATUS;
+                return if full {
+                    DISK_LOW_STATUS
+                } else {
+                    DISK_LIMIT_STATUS
+                };
             }
         }
         std::thread::sleep(Duration::from_millis(10).min(interval));
@@ -620,11 +633,26 @@ mod tests {
             STEP,
             &sh("sleep 5", &[dir.path()]),
         );
-        assert_eq!(status, DISK_LIMIT_STATUS);
+        assert_eq!(status, DISK_LOW_STATUS);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(reserve_for(100 << 30), 1 << 30);
         assert_eq!(reserve_for(10 << 30), (10 << 30) / 20);
         assert!(default_reserve(dir.path()) > 0);
+    }
+
+    #[test]
+    fn a_command_cannot_end_with_a_number_only_the_watch_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        for own in [88, 89, 126] {
+            let status = watch_disk(
+                &paths(&[dir.path()]),
+                u64::MAX,
+                0,
+                STEP,
+                &sh(&format!("exit {own}"), &[dir.path()]),
+            );
+            assert_eq!(status, 1, "a command that ends with {own}");
+        }
     }
 
     #[test]

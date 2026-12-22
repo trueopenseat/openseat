@@ -2242,6 +2242,11 @@ impl<S: Store + 'static> Deployer<S> {
         // reuses, and retention and recovery remove, the environment of
         // another, whose content may have changed it.
         let row = match inner.store.environment_by_key(&spec.key).await? {
+            // A row of a kind a newer release wrote is not built on, taken
+            // up or replaced here (RS-36).
+            Some(row) if !row.kind.is_known() => {
+                return Err(crate::backends::environment_not_understood(&row.key));
+            }
             Some(row) => row,
             None => {
                 let row = Environment {
@@ -4064,6 +4069,11 @@ impl<S: Store + 'static> Deployer<S> {
             let Some(row) = inner.store.environment(id).await? else {
                 continue;
             };
+            // A row of a kind a newer release wrote is that release's: its
+            // claim is not let go and its tree is not removed here.
+            if !row.kind.is_known() {
+                continue;
+            }
             let had_tree = row.state == EnvironmentState::Ready
                 || inner
                     .store
@@ -4296,7 +4306,8 @@ impl<S: Store + 'static> Deployer<S> {
             .list_environments_in_state(EnvironmentState::Building)
             .await?
         {
-            if held.contains(&environment.id) {
+            // A row of an unknown kind is never changed by this release.
+            if held.contains(&environment.id) || !environment.kind.is_known() {
                 continue;
             }
             let tree = inner

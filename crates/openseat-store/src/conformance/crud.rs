@@ -3999,3 +3999,70 @@ pub async fn rust_environment<S: Store>(store: &S) {
     store.delete_environment(rust.id, 2).await.unwrap();
     assert_eq!(store.environment_by_key("key-rust").await.unwrap(), None);
 }
+
+/// A kind of environment this release does not know is read as `Unknown`,
+/// listed, and never offered to the clean-up; it cannot be written.
+#[cfg(feature = "testing")]
+pub async fn an_environment_kind_this_release_does_not_know_is_read_listed_and_kept(
+    store: &crate::HubStore,
+) {
+    use crate::model::Environment;
+    use crate::repo::EnvironmentRepo;
+    let known = environment("key-known");
+    let future = environment("key-future");
+    store.insert_environment(&known).await.unwrap();
+    store.insert_environment(&future).await.unwrap();
+    crate::testing_roles::write_environment_kind(store, future.id, "prebuilt_binary_future")
+        .await
+        .unwrap();
+
+    let read = store.environment(future.id).await.unwrap().unwrap();
+    assert_eq!(read.kind, EnvironmentKind::Unknown);
+    assert_eq!(read.kind.as_stored(), None);
+    assert!(!read.kind.is_known());
+    assert_eq!(
+        store
+            .environment_by_key("key-future")
+            .await
+            .unwrap()
+            .map(|e| e.kind),
+        Some(EnvironmentKind::Unknown)
+    );
+    // Listed with the others.
+    let mut listed: Vec<String> = store
+        .list_environments_in_state(EnvironmentState::Building)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    listed.sort();
+    assert_eq!(listed, ["key-future", "key-known"]);
+    // The clean-up is offered the one it can handle, and never the other,
+    // however old it is.
+    let unused: Vec<String> = store
+        .list_environments_unused_since(T0 + 1_000_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    assert_eq!(unused, ["key-known"]);
+    // Its state may change, and its kind stays as it was written.
+    let moved = store
+        .set_environment_state(future.id, 1, EnvironmentState::Ready, Some(7), T0 + 2)
+        .await
+        .unwrap();
+    assert_eq!(moved.kind, EnvironmentKind::Unknown);
+    // It is not written back by this release.
+    assert!(matches!(
+        store
+            .insert_environment(&Environment {
+                id: EnvironmentId::new(),
+                key: "key-other".into(),
+                ..read
+            })
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+}

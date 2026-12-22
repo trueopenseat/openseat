@@ -285,6 +285,27 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
   and its spec names no interpreter. The spec hash still covers the toolchain
   the version was built with, so a new toolchain is a new hash.
+- The store reads an environment kind it does not know, one that a newer
+  release wrote, as `Unknown` and keeps it, as it does for roles. Such an
+  environment is listed, never built, run or deleted: the clean-up leaves it
+  alone however old it is, and a version that uses it is reported by
+  `node.version_unavailable`. Nothing is written to the database for this:
+  there is no migration, and `environments.kind` stays plain text.
+  A run of such an environment is refused with the same text, and a start
+  that takes over the work of an ended member leaves its claim and its tree
+  alone. The kinds the clean-up looks at come from one list, which both
+  stores bind into their query.
+- `openseat-hub detect-interpreters` looks at a Rust toolchain's library as
+  the helper does: `lib` must hold `rustlib`, and `lib` and each
+  shared library in it (`*.so`, `*.so.*`) are checked at their real places.
+  A probe that ran too long is stopped before its process is reaped.
+- The helper's `watch-disk` ends with 1 when the command it runs ends with
+  88, 89 or 126, so that only the watch itself gives those numbers.
+- The disk measure of the `process` backend notices a directory that was
+  swapped for a file between its listing and its status.
+- On the `systemd` backend a Rust build stopped because the disk had too
+  little free space is reported as `restore.disk_low`, not as the size
+  limit. A helper older than this one still ends it as the size limit.
 - A Rust build can use a private Cargo registry.
   `[[repositories.cargo_registries]]` lists each one with its `name`, its
   `index` and an optional `token_file` (root's, mode 0600, in directories

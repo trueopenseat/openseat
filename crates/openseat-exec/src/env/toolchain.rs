@@ -153,37 +153,56 @@ fn run_within(program: &Path, args: &[&str], limit: Duration) -> Result<String, 
         text
     });
     let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < limit && !flooded.load(Ordering::SeqCst) => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(None) => {
-                if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
-                    let _ =
-                        rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                let text = reader.join().unwrap_or_default();
-                return Err(if text.len() as u64 > PROBE_OUTPUT_MAX {
-                    format!("{shown} says too much")
-                } else {
-                    format!(
-                        "{shown} took longer than {} seconds",
-                        limit.as_secs().max(1)
-                    )
-                });
-            }
-            Err(e) => return Err(format!("{shown} cannot be waited for: {}", e.kind())),
-        }
+    let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{shown} has no process number"));
     };
-    // Whatever the program started and left behind may hold its output open;
-    // the group is ended so that the read finishes.
-    if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-    }
+    let status = loop {
+        // The end is looked at without reaping the child: until it is
+        // reaped its process id is its own, so the group below is certainly
+        // the program's and not a new process's of the same number.
+        let ended = match rustix::process::waitid(
+            rustix::process::WaitId::Pid(group),
+            rustix::process::WaitIdOptions::EXITED
+                | rustix::process::WaitIdOptions::NOHANG
+                | rustix::process::WaitIdOptions::NOWAIT,
+        ) {
+            Ok(seen) => seen.is_some(),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                let _ = child.wait();
+                return Err(format!(
+                    "{shown} cannot be waited for: {}",
+                    std::io::Error::from(e).kind()
+                ));
+            }
+        };
+        let overdue = started.elapsed() >= limit || flooded.load(Ordering::SeqCst);
+        if ended || overdue {
+            // Whatever the program started and left behind may hold its
+            // output open: the group is ended first, then the child reaped.
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            let waited = child.wait();
+            if ended {
+                match waited {
+                    Ok(status) => break status,
+                    Err(e) => return Err(format!("{shown} cannot be waited for: {}", e.kind())),
+                }
+            }
+            let text = reader.join().unwrap_or_default();
+            return Err(if text.len() as u64 > PROBE_OUTPUT_MAX {
+                format!("{shown} says too much")
+            } else {
+                format!(
+                    "{shown} took longer than {} seconds",
+                    limit.as_secs().max(1)
+                )
+            });
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let text = reader.join().unwrap_or_default();
     if text.len() as u64 > PROBE_OUTPUT_MAX {
         return Err(format!("{shown} says too much"));

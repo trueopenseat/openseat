@@ -112,7 +112,10 @@ fn environment_from(row: &PgRow) -> StoreResult<Environment> {
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
         key: get(row, "key")?,
-        kind: word(row, "kind", EnvironmentKind::parse)?,
+        kind: EnvironmentKind::from_stored(&{
+            let text: String = get(row, "kind")?;
+            text
+        }),
         private_space_id: parsed_opt(row, "private_space_id")?,
         state: word(row, "state", EnvironmentState::parse)?,
         size: get(row, "size")?,
@@ -129,6 +132,10 @@ async fn environment_in(tx: &mut Tx<'_>, id: EnvironmentId) -> TxResult<Option<E
 
 impl EnvironmentRepo for PgStore {
     async fn insert_environment(&self, environment: &Environment) -> StoreResult<()> {
+        let kind = environment
+            .kind
+            .as_stored()
+            .ok_or(StoreError::Invalid(crate::model::UNKNOWN_KIND_NOT_WRITTEN))?;
         with_retry!(self, "insert_environment", |tx| {
             let changed = tx
                 .execute(
@@ -143,7 +150,7 @@ impl EnvironmentRepo for PgStore {
                     .bind(environment.updated_at)
                     .bind(environment.revision)
                     .bind(&environment.key)
-                    .bind(environment.kind.as_str())
+                    .bind(kind)
                     .bind(environment.private_space_id.map(|s| s.to_string()))
                     .bind(environment.state.as_str())
                     .bind(environment.size)
@@ -191,10 +198,12 @@ impl EnvironmentRepo for PgStore {
         self.fetch_list(
             sql("SELECT * FROM environments
                  WHERE last_used_at < $1
+                   AND kind = ANY($2)
                    AND NOT EXISTS
                        (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
                  ORDER BY last_used_at, id")
-            .bind(cutoff),
+            .bind(cutoff)
+            .bind(EnvironmentKind::known_words()),
             environment_from,
         )
         .await
