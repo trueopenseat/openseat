@@ -151,9 +151,15 @@ function add(parent: Node, kid: Kid): void {
 function focusHeading(): void {
   const heading = document.querySelector("h1");
   if (heading instanceof HTMLElement) {
-    heading.setAttribute("tabindex", "-1");
-    heading.focus();
+    focusNode(heading);
   }
+}
+
+// Puts the keyboard on a node that is not a control, such as a heading or a
+// region that holds an outcome.
+function focusNode(el: HTMLElement): void {
+  el.setAttribute("tabindex", "-1");
+  el.focus();
 }
 
 function whenTheRouteChanges(run: () => void): void {

@@ -61,7 +61,7 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }

@@ -27,6 +27,17 @@ values, and rebuild. `app.css` holds no colour of its own: every colour is a
 `var(--os-...)` of the theme, which another test enforces. The dashboard
 follows the system's light or dark choice.
 
+## The page's frame
+
+`dashboard/static/index.html` holds the frame of every screen from the first
+paint: `#top` (the header, drawn after sign-in), then `main` with `#note` (a
+polite region, `role="status"`), `#alert` (an assertive region, `role="alert"`,
+hidden from sight) and `#view` (the screen). The code never replaces `main`,
+`#note` or `#alert`; it empties them. A screen that cannot be drawn calls
+`stopped(place, error)`, which shows the words in its place, with no role,
+and writes them to `#alert`: a screen reader says them once. The paragraph of a
+form that reports its own result stays a polite region of its own.
+
 ## Rebuilding
 
 ```

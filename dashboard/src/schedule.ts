@@ -79,6 +79,8 @@ async function showReviewOutcome(id: string): Promise<void> {
   } catch (e) {
     mount(place, failed(e));
   }
+  // The outcome is what the person came back for: the keyboard goes to it.
+  focusNode(place);
 }
 
 // Prepares a review of one change to the space, and sends the browser to the
@@ -178,7 +180,7 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
     if ((e as Partial<ApiFailure>).code === "schedule.not_set") {
       draw(null);
     } else {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -282,7 +284,7 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       );
     } catch (e) {
       if (!stale(mine)) {
-        mount(declared, failed(e));
+        stopped(declared, e);
       }
     }
   };
@@ -328,7 +330,7 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       );
     } catch (e) {
       if (!stale(mine)) {
-        mount(variants, failed(e));
+        stopped(variants, e);
       }
     }
   };

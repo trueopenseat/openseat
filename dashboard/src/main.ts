@@ -33,12 +33,12 @@ function wordmark(): HTMLElement {
 }
 
 function frame(user: string, admin: boolean): void {
-  const app = document.getElementById("app");
-  if (app === null) {
+  const top = document.getElementById("top");
+  if (top === null) {
     return;
   }
   mount(
-    app,
+    top,
     h(
       "header",
       { class: "top" },
@@ -60,32 +60,31 @@ function frame(user: string, admin: boolean): void {
         ),
       ),
     ),
-    h("main", { id: "main" }, h("div", { id: "note", role: "status" }), h("div", { id: "view" })),
   );
 }
 
 function problem(text: string, retry: boolean): void {
-  const app = document.getElementById("app");
-  if (app === null) {
+  const view = document.getElementById("view");
+  if (view === null) {
     return;
   }
   clearAttempts();
   mount(
-    app,
-    h(
-      "main",
-      { id: "main" },
-      h("h1", null, "OpenSeat dashboard"),
-      h("p", { role: "alert", class: "problem" }, text),
-      retry
-        ? on(h("button", { type: "button" }, "Sign in again"), {
-            click: () => {
-              void goThroughTheHub();
-            },
-          })
-        : null,
-    ),
+    view,
+    h("h1", null, "OpenSeat dashboard"),
+    h("p", { class: "problem" }, text),
+    retry
+      ? on(h("button", { type: "button" }, "Sign in again"), {
+          click: () => {
+            void goThroughTheHub();
+          },
+        })
+      : null,
   );
+  const alert = document.getElementById("alert");
+  if (alert !== null) {
+    mount(alert, text);
+  }
 }
 
 async function start(): Promise<void> {

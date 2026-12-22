@@ -2131,3 +2131,58 @@ fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
     assert_eq!(narrow["product_width"], 1.0, "{seen}");
     assert_eq!(narrow["overflow"], 0, "{seen}");
 }
+
+#[test]
+fn the_live_regions_are_there_from_the_first_paint_and_are_kept_across_screens() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "regions",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+
+    // Before the script runs the page has both regions and its heading.
+    let shell = &seen["shell_without_script"];
+    assert_eq!(shell["note_role"], "status", "{seen}");
+    assert_eq!(shell["alert_role"], "alert", "{seen}");
+    assert_eq!(shell["view_heading"], "OpenSeat dashboard", "{seen}");
+    // The same two nodes stay in the page across the screens.
+    assert_eq!(seen["kept"]["note"], true, "{seen}");
+    assert_eq!(seen["kept"]["alert"], true, "{seen}");
+
+    // A refusal is in the assertive region and once in the tab, which has no
+    // role of its own; the next screen clears both.
+    let refused = &seen["refused"];
+    assert_eq!(
+        refused["alert_text"], "The Hub is resting. (server.unavailable)",
+        "{seen}"
+    );
+    assert_eq!(refused["alert_role"], "alert", "{seen}");
+    assert_eq!(refused["tab_occurrences"], 1, "{seen}");
+    assert_eq!(refused["tab_alerts"], 0, "{seen}");
+    assert_eq!(refused["page_alerts"], 1, "{seen}");
+    let after = &seen["after_next_screen"];
+    assert_eq!(after["alert_text"], "", "{seen}");
+    assert_eq!(after["page_text"], false, "{seen}");
+
+    // Back from a review the outcome is in the status region and the keyboard
+    // is there.
+    let back = &seen["back_from_review"];
+    assert_eq!(back["active"], "note", "{seen}");
+    assert_eq!(back["note_tabindex"], "-1", "{seen}");
+    assert!(!back["note_text"].as_str().unwrap().is_empty(), "{seen}");
+}

@@ -94,7 +94,7 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }

@@ -117,7 +117,7 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     if ((e as Partial<ApiFailure>).code === "source.not_set") {
       mount(holder, h("p", null, "The space has no Git source."), form);
     } else {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }

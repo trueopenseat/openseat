@@ -121,9 +121,21 @@ function failureText(e: unknown): string {
   return "Something went wrong.";
 }
 
+// A screen that could not be drawn: the words in its place, for everyone who
+// sees the page, and once more in the page's assertive region, so that a
+// screen reader says them without being asked. The visible copy has no role,
+// so nothing is said twice. `before` is what the place shows ahead of them.
+function stopped(place: Element, e: unknown, ...before: Kid[]): void {
+  mount(place, ...before, failed(e));
+  const alert = document.getElementById("alert");
+  if (alert !== null) {
+    mount(alert, failureText(e));
+  }
+}
+
 function failed(e: unknown): HTMLElement {
   const again = (e as Partial<ApiFailure>).code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
-  return h("p", { role: "alert", class: "problem" }, failureText(e), ...again);
+  return h("p", { class: "problem" }, failureText(e), ...again);
 }
 
 function table(head: string[], rows: Kid[][]): HTMLElement {
@@ -174,7 +186,7 @@ async function listScreen(mine: number): Promise<void> {
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };
@@ -278,7 +290,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
     space.my_role = await roleIn(space);
   } catch (e) {
     if (!stale(mine)) {
-      mount(view, link(route(), "All spaces"), failed(e));
+      stopped(view, e, link(route(), "All spaces"));
     }
     return;
   }
@@ -436,7 +448,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(body, facts, h("h2", null, "Instances"), failed(e));
+      stopped(body, e, facts, h("h2", null, "Instances"));
     }
   }
 }
@@ -533,7 +545,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(body, h("h2", null, "Versions"), failed(e));
+      stopped(body, e, h("h2", null, "Versions"));
     }
   }
 }
@@ -573,7 +585,7 @@ async function deploymentsTab(mine: number, body: HTMLElement, name: string): Pr
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(body, h("h2", null, "Deployments"), failed(e));
+      stopped(body, e, h("h2", null, "Deployments"));
     }
   }
 }
@@ -806,6 +818,10 @@ async function show(): Promise<void> {
   const note = document.getElementById("note");
   if (note !== null) {
     mount(note);
+  }
+  const alert = document.getElementById("alert");
+  if (alert !== null) {
+    mount(alert);
   }
   if (stopCurrent !== null) {
     stopCurrent();

@@ -44,6 +44,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   readers. Each screen sets the title of the tab, such as `Logs · sales ·
   OpenSeat dashboard`; foreign text in it is made visible and cut. An address
   that no screen has now shows "Not found".
+- The page holds its frame from the first paint: a polite region for notes
+  (`#note`) and an assertive one (`#alert`, hidden from sight), and they are
+  never replaced. When a screen cannot be drawn, the Hub's words are shown in
+  its place and put in the assertive region once, so that a screen reader says
+  them once. After a review, the keyboard goes to its outcome.
 
 ### Fixes
 

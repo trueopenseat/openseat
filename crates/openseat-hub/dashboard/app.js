@@ -114,9 +114,12 @@ function add(parent, kid) {
 function focusHeading() {
     const heading = document.querySelector("h1");
     if (heading instanceof HTMLElement) {
-        heading.setAttribute("tabindex", "-1");
-        heading.focus();
+        focusNode(heading);
     }
+}
+function focusNode(el) {
+    el.setAttribute("tabindex", "-1");
+    el.focus();
 }
 function whenTheRouteChanges(run) {
     window.addEventListener("hashchange", run);
@@ -714,9 +717,16 @@ function failureText(e) {
     }
     return "Something went wrong.";
 }
+function stopped(place, e, ...before) {
+    mount(place, ...before, failed(e));
+    const alert = document.getElementById("alert");
+    if (alert !== null) {
+        mount(alert, failureText(e));
+    }
+}
 function failed(e) {
     const again = e.code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
-    return h("p", { role: "alert", class: "problem" }, failureText(e), ...again);
+    return h("p", { class: "problem" }, failureText(e), ...again);
 }
 function table(head, rows) {
     return h("div", { class: "scroll", role: "region", "aria-label": "Table", tabindex: "0" }, h("table", null, h("thead", null, h("tr", null, ...head.map((name) => h("th", { scope: "col" }, name)))), h("tbody", null, ...rows.map((cells) => h("tr", null, ...cells.map((cell) => h("td", null, cell)))))));
@@ -754,7 +764,7 @@ async function listScreen(mine) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(holder, failed(e));
+                stopped(holder, e);
             }
         }
     };
@@ -836,7 +846,7 @@ async function spaceScreen(mine, name, tab, id) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(view, link(route(), "All spaces"), failed(e));
+            stopped(view, e, link(route(), "All spaces"));
         }
         return;
     }
@@ -938,7 +948,7 @@ async function statusTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(body, facts, h("h2", null, "Instances"), failed(e));
+            stopped(body, e, facts, h("h2", null, "Instances"));
         }
     }
 }
@@ -1004,7 +1014,7 @@ async function versionsTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(body, h("h2", null, "Versions"), failed(e));
+            stopped(body, e, h("h2", null, "Versions"));
         }
     }
 }
@@ -1034,7 +1044,7 @@ async function deploymentsTab(mine, body, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(body, h("h2", null, "Deployments"), failed(e));
+            stopped(body, e, h("h2", null, "Deployments"));
         }
     }
 }
@@ -1219,6 +1229,10 @@ async function show() {
     if (note !== null) {
         mount(note);
     }
+    const alert = document.getElementById("alert");
+    if (alert !== null) {
+        mount(alert);
+    }
     if (stopCurrent !== null) {
         stopCurrent();
         stopCurrent = null;
@@ -1293,7 +1307,7 @@ async function runsTab(mine, body, space, name) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(holder, failed(e));
+                stopped(holder, e);
             }
         }
     };
@@ -1453,7 +1467,7 @@ async function runTab(mine, body, space, name, id) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(facts, failed(e));
+                stopped(facts, e);
             }
         }
     };
@@ -1538,6 +1552,7 @@ async function showReviewOutcome(id) {
     catch (e) {
         mount(place, failed(e));
     }
+    focusNode(place);
 }
 async function reviewChange(space, change, at, message) {
     try {
@@ -1605,7 +1620,7 @@ async function scheduleTab(mine, body, space, name) {
             draw(null);
         }
         else {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -1664,7 +1679,7 @@ async function paramsTab(mine, body, space, name) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(declared, failed(e));
+                stopped(declared, e);
             }
         }
     };
@@ -1691,7 +1706,7 @@ async function paramsTab(mine, body, space, name) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(variants, failed(e));
+                stopped(variants, e);
             }
         }
     };
@@ -1771,7 +1786,7 @@ async function addressesTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -1870,7 +1885,7 @@ async function sourceTab(mine, body, space, name) {
             mount(holder, h("p", null, "The space has no Git source."), form);
         }
         else {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -1921,7 +1936,7 @@ async function mailTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -2138,7 +2153,7 @@ async function settingsTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -2227,7 +2242,7 @@ async function secretsTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -2300,7 +2315,7 @@ async function accessTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -2385,7 +2400,7 @@ async function integrationsTab(mine, body, space, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -2521,7 +2536,7 @@ async function usersScreen(mine, body) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(holder, failed(e));
+                stopped(holder, e);
             }
         }
     };
@@ -2600,7 +2615,7 @@ async function groupsScreen(mine, body) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(holder, failed(e));
+                stopped(holder, e);
             }
         }
     };
@@ -2683,7 +2698,7 @@ async function integrationsScreen(mine, body) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -2791,7 +2806,7 @@ async function backendsScreen(mine, body) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -2924,7 +2939,7 @@ async function nodesScreen(mine, body) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -3033,7 +3048,7 @@ async function imagesScreen(mine, body) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -3068,7 +3083,7 @@ async function typesScreen(mine, body) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -3115,7 +3130,7 @@ async function eventsScreen(mine, body) {
         }
         catch (e) {
             if (!stale(mine)) {
-                mount(holder, failed(e));
+                stopped(holder, e);
             }
         }
     };
@@ -3191,7 +3206,7 @@ async function statusScreen(mine, body) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, failed(e));
+            stopped(holder, e);
         }
     }
 }
@@ -3213,25 +3228,29 @@ function wordmark() {
     return h("a", { href: route(), class: "wordmark" }, h("span", { class: "wordmark-name" }, "OpenSeat"), h("span", { class: "wordmark-ipa", role: "img", "aria-label": "pronounced open seat" }, "/əu.pən'si:t/"), h("span", { class: "product" }, "Dashboard"));
 }
 function frame(user, admin) {
-    const app = document.getElementById("app");
-    if (app === null) {
+    const top = document.getElementById("top");
+    if (top === null) {
         return;
     }
-    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))), h("main", { id: "main" }, h("div", { id: "note", role: "status" }), h("div", { id: "view" })));
+    mount(top, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))));
 }
 function problem(text, retry) {
-    const app = document.getElementById("app");
-    if (app === null) {
+    const view = document.getElementById("view");
+    if (view === null) {
         return;
     }
     clearAttempts();
-    mount(app, h("main", { id: "main" }, h("h1", null, "OpenSeat dashboard"), h("p", { role: "alert", class: "problem" }, text), retry
+    mount(view, h("h1", null, "OpenSeat dashboard"), h("p", { class: "problem" }, text), retry
         ? on(h("button", { type: "button" }, "Sign in again"), {
             click: () => {
                 void goThroughTheHub();
             },
         })
-        : null));
+        : null);
+    const alert = document.getElementById("alert");
+    if (alert !== null) {
+        mount(alert, text);
+    }
 }
 async function start() {
     const origin = hubFromPage();

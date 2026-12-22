@@ -67,7 +67,7 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }

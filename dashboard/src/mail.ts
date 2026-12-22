@@ -47,7 +47,7 @@ async function mailTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }

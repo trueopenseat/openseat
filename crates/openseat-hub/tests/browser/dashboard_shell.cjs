@@ -3,7 +3,7 @@
 // See e2e_dashboard_browser.rs, which decides from what this prints.
 //
 // Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
-//   part       "names" (the wordmark and the titles)
+//   part       "names" (the wordmark and the titles) or "regions" (the live regions)
 //   hub        the Hub's origin
 //   dashboard  the dashboard's origin
 //   cookie     the Hub's session cookie of a publisher, "name=value"
@@ -99,7 +99,100 @@ async function names(browser, out, step) {
   await admin.close();
 }
 
+// The answer of the Hub to a call of the dashboard, made by the script. The
+// dashboard's origin is the one that may call.
+function answer(status, body) {
+  return {
+    status,
+    contentType: 'application/json',
+    headers: { 'access-control-allow-origin': input.dashboard },
+    body: JSON.stringify(body),
+  };
+}
+
+async function regions(browser, out, step) {
+  const context = await signedIn(browser, input.cookie);
+  const page = await context.newPage();
+  watch(page, out);
+  // The shell is in the page before the script runs: block the script.
+  await page.route('**/assets/app.*.js', (route) => route.abort());
+  await enter(page, input.dashboard + '/');
+  out.shell_without_script = await page.evaluate(() => ({
+    note_role: document.getElementById('note') && document.getElementById('note').getAttribute('role'),
+    alert_role: document.getElementById('alert') && document.getElementById('alert').getAttribute('role'),
+    view_heading: document.querySelector('#view h1') && document.querySelector('#view h1').textContent,
+  }));
+  step('the shell without the script');
+  await page.unroute('**/assets/app.*.js');
+  // With the script: the exchange, then the list.
+  await enter(page, input.dashboard + '/');
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.__note = document.getElementById('note');
+    window.__alert = document.getElementById('alert');
+  });
+  await page.getByRole('link', { name: input.space, exact: true }).click();
+  await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
+  await page.evaluate(() => { window.location.hash = '#/spaces/' + 'x'; });
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  out.kept = await page.evaluate(() => ({
+    note: document.getElementById('note') === window.__note,
+    alert: document.getElementById('alert') === window.__alert,
+  }));
+  step('the same two nodes after three screens');
+  // The Hub refuses to list the versions: the words are in the alert region,
+  // and in the tab once, with no role of its own.
+  await page.route('**/api/v1/spaces/' + input.space + '/versions*', (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    return route.fulfill(answer(503, { code: 'server.unavailable', message: 'The Hub is resting.' }));
+  });
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space + '/versions'; }, input.space);
+  await page.getByText('The Hub is resting.').first().waitFor();
+  await page.waitForFunction(() => document.getElementById('alert').textContent.includes('The Hub is resting.'));
+  out.refused = await page.evaluate(() => {
+    const tab = document.getElementById('tab');
+    return {
+      alert_text: document.getElementById('alert').textContent,
+      alert_role: document.getElementById('alert').getAttribute('role'),
+      tab_occurrences: tab.textContent.split('The Hub is resting.').length - 1,
+      tab_alerts: tab.querySelectorAll('[role="alert"]').length,
+      page_alerts: document.querySelectorAll('[role="alert"]').length,
+    };
+  });
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  out.after_next_screen = await page.evaluate(() => ({
+    alert_text: document.getElementById('alert').textContent,
+    page_text: document.body.innerText.includes('The Hub is resting.'),
+    note_text: document.getElementById('note').textContent,
+  }));
+  step('a refusal is said once');
+  await page.unroute('**/api/v1/spaces/' + input.space + '/versions*');
+  // Back from a review: its outcome is in the status region, and the keyboard
+  // is there.
+  await page.route('**/api/v1/reviews/*', (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    return route.fulfill(answer(200, { state: 'completed', changes_made: 1, changes_total: 1 }));
+  });
+  await page.evaluate(() => {
+    window.sessionStorage.setItem('openseat.dashboard.review', JSON.stringify({ id: 'back1', at: '#/', made: Date.now() }));
+  });
+  await enter(page, input.dashboard + '/');
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.waitForFunction(() => document.getElementById('note').textContent !== '');
+  out.back_from_review = await page.evaluate(() => ({
+    active: document.activeElement && document.activeElement.id,
+    note_tabindex: document.getElementById('note').getAttribute('tabindex'),
+    note_text: document.getElementById('note').textContent,
+  }));
+  step('back from a review');
+  await context.close();
+}
+
 run([], async (browser, out, step) => {
   if (input.part === 'names') await names(browser, out, step);
+  else if (input.part === 'regions') await regions(browser, out, step);
   else throw new Error('unknown part ' + input.part);
 });

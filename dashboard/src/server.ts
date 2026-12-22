@@ -71,7 +71,7 @@ async function integrationsScreen(mine: number, body: HTMLElement): Promise<void
     mount(holder, rows.length === 0 ? h("p", null, "There are no integrations.") : integrationsTable(rows, at, message));
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -292,7 +292,7 @@ async function backendsScreen(mine: number, body: HTMLElement): Promise<void> {
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -562,7 +562,7 @@ async function nodesScreen(mine: number, body: HTMLElement): Promise<void> {
     mount(holder, answer.nodes.length === 0 ? h("p", null, "There are no nodes.") : nodesTable(answer.nodes, at, message));
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -713,7 +713,7 @@ async function imagesScreen(mine: number, body: HTMLElement): Promise<void> {
     mount(holder, lines.length === 0 ? h("p", null, "There are no images.") : table(["Name", "Reference", "Which", "Id", "State", "System", "Used by"], lines));
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -786,7 +786,7 @@ async function typesScreen(mine: number, body: HTMLElement): Promise<void> {
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -850,7 +850,7 @@ async function eventsScreen(mine: number, body: HTMLElement): Promise<void> {
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };
@@ -985,7 +985,7 @@ async function statusScreen(mine: number, body: HTMLElement): Promise<void> {
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }

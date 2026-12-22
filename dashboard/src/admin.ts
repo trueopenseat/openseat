@@ -158,7 +158,7 @@ async function usersScreen(mine: number, body: HTMLElement): Promise<void> {
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };
@@ -267,7 +267,7 @@ async function groupsScreen(mine: number, body: HTMLElement): Promise<void> {
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };

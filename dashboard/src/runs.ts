@@ -95,7 +95,7 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };
@@ -296,7 +296,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
       }
     } catch (e) {
       if (!stale(mine)) {
-        mount(facts, failed(e));
+        stopped(facts, e);
       }
     }
   };
