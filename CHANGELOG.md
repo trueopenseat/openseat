@@ -97,7 +97,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - The site's front page shows three entry points (install, content types,
   troubleshooting) and the newest changes. A job runs the theme's
   accessibility checks over the built site in a browser: it blocks a
-  release tag and is reported on `main`.
+  release tag and is reported on `main`. It runs once a week, when the
+  workflow is started by hand, and on a release tag; a push to `main` no
+  longer runs it.
 - Each docs version has its API documentation (rustdoc) under `api/`, with a
   bar back to the documents and a "Rust API" page that links each crate. It
   is built on a release tag and every week, and kept in the Actions cache;
