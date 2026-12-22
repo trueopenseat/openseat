@@ -1,0 +1,9 @@
+# The theme the dashboard wears. `tokens.css` is a copy of the theme's file of
+# that name; the checksum binds the copy to the release. Renew the three
+# values together when the theme is renewed.
+name = "site-theme"
+version = "0.2.0"
+commit = "892bd175c11cafecff7db301dbfe478a8243bf84"
+
+[sha256]
+"tokens.css" = "70ddc5f95f9185748a7c6e6ce8b7b36a51dfb4575a1cb3e4edc03b5612781221"

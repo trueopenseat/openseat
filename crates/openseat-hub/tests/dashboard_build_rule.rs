@@ -794,8 +794,93 @@ fn the_first_screen_fits_the_size_the_design_gives_it() {
     // compression, are the stricter count and are far below it.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard");
     let mut total = 0;
-    for name in ["app.js", "app.css", "index.html"] {
+    for name in ["app.js", "app.css", "tokens.css", "index.html"] {
         total += std::fs::metadata(dir.join(name)).unwrap().len();
     }
     assert!(total < 200 * 1024, "{total} bytes");
+}
+
+/// The theme's record, `dashboard/static/theme.toml`.
+fn theme_record() -> toml::Value {
+    let text = std::fs::read_to_string(dashboard_dir().join("static/theme.toml"))
+        .expect("dashboard/static/theme.toml");
+    toml::Value::Table(text.parse::<toml::Table>().expect("theme.toml is TOML"))
+}
+
+#[test]
+fn the_themes_tokens_are_the_release_the_record_names() {
+    use sha2::{Digest, Sha256};
+    let record = theme_record();
+    assert_eq!(record["name"].as_str(), Some("site-theme"));
+    let version = record["version"].as_str().expect("version");
+    let numbers: Vec<&str> = version.split('.').collect();
+    assert_eq!(numbers.len(), 3, "{version}");
+    assert!(
+        numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        "{version}"
+    );
+    let commit = record["commit"].as_str().expect("commit");
+    assert!(
+        commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{commit}"
+    );
+    let want = record["sha256"]["tokens.css"].as_str().expect("sha256");
+    assert!(
+        want.len() == 64 && want.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{want}"
+    );
+    let source = std::fs::read(dashboard_dir().join("static/tokens.css")).unwrap();
+    let hex = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    assert_eq!(hex(&source), want, "tokens.css is not the recorded release");
+    let served =
+        std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard/tokens.css"))
+            .expect("the Hub's copy of tokens.css");
+    assert_eq!(source, served, "the Hub's copy differs: run the build");
+}
+
+#[test]
+fn the_style_sheet_takes_every_colour_from_the_theme() {
+    let css = std::fs::read_to_string(dashboard_dir().join("static/app.css")).unwrap();
+    let tokens = std::fs::read_to_string(dashboard_dir().join("static/tokens.css")).unwrap();
+    let bytes = css.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'#' {
+            let run = bytes[i + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .count();
+            assert!(
+                !(run == 3 || run == 6),
+                "a colour of its own at byte {i}: {}",
+                &css[i..i + 1 + run]
+            );
+        }
+    }
+    assert!(!css.contains("rgb("), "app.css holds rgb(");
+    assert!(
+        !css.replace("var(--", "").contains("--"),
+        "app.css declares a custom property"
+    );
+    let mut rest = css.as_str();
+    let mut used = 0;
+    while let Some(at) = rest.find("var(--") {
+        let name: String = rest[at + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        assert!(
+            tokens.contains(&format!("{name}:")),
+            "{name} is not declared in tokens.css"
+        );
+        used += 1;
+        rest = &rest[at + 6..];
+    }
+    assert!(used > 20, "{used}");
 }

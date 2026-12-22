@@ -28,6 +28,16 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   gives every heading GitHub's id, rewrites relative links and turns alerts
   into callouts, and fails on a document nobody placed or a broken link.
 
+### The dashboard, piece FE-P1
+
+- The dashboard wears the colours and fonts of the site theme
+  (`tokens.css`, release 0.2.0). Its own colours are gone, so it follows
+  the system's light or dark choice with the theme's palette. Status chips
+  take the theme's four state colours: ok, busy, bad and everything else.
+  The word and the mark stay on each chip. `dashboard/static/theme.toml`
+  names the release and holds the checksum of the copy; a test fails when
+  they differ. The Hub serves `tokens.css` as a third file of the page.
+
 ### Fixes
 
 - `GET /api/v1/admin/backends` (`openseat admin backends`) no longer hangs
