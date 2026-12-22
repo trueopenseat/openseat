@@ -6,6 +6,14 @@ a:focus-visible, button:focus-visible, input:focus-visible, [tabindex]:focus-vis
   outline: 3px solid var(--os-focus);
   outline-offset: 2px;
 }
+/* A heading or the note region takes focus from a script (`tabindex="-1"`) so
+   that a screen reader starts at the new screen. Nothing can be done there, so
+   a sighted person gets no frame. Links, buttons, fields and the scrolling
+   regions keep their focus ring. */
+h1[tabindex="-1"]:focus-visible, h2[tabindex="-1"]:focus-visible, h3[tabindex="-1"]:focus-visible,
+#note[tabindex="-1"]:focus-visible {
+  outline: none;
+}
 main { max-width: 72rem; margin: 0 auto; padding: 1rem; }
 h1, h2 { font-family: var(--os-serif); }
 h1 { font-size: 1.5rem; margin: 0.5rem 0; }
@@ -24,8 +32,9 @@ h3 { font-size: 1rem; margin: 1rem 0 0.25rem; }
 .skip:focus { position: static; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 ul.bar, ul.tabs { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; }
+ul.tabs { gap: 0.25rem 0.25rem; }
 ul.tabs { border-bottom: 1px solid var(--os-line); margin: 0.75rem 0; }
-ul.tabs a { display: inline-block; padding: 0.4rem 0.75rem; text-decoration: none; }
+ul.tabs a { display: inline-block; padding: 0.4rem 0.5rem; text-decoration: none; }
 ul.tabs a[aria-current="page"] { border-bottom: 3px solid var(--os-link); font-weight: 600; }
 .scroll { overflow-x: auto; max-width: 100%; }
 table { border-collapse: collapse; width: 100%; }
