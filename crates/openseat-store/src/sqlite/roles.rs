@@ -145,6 +145,9 @@ impl RoleRepo for SqliteStore {
             return Err(StoreError::Invalid("only the migration seeds a role"));
         }
         refuse_role_shape(role)?;
+        if role.key.parse::<openseat_types::id::RoleId>().is_err() {
+            return Err(StoreError::Invalid("a new role's key is a UUID"));
+        }
         let kind = role_kind_text(role.kind);
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let held = scalar(
@@ -486,4 +489,28 @@ async fn count(store: &SqliteStore, text: &'static str, key: &str) -> StoreResul
     .await?
     .unwrap_or(0);
     Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// A key that is a role made by an administrator must be a row of `roles` of
+/// its kind, or nothing is written (`NotFound`). Read inside the writer's
+/// transaction, so that no delete of the role comes between this and the
+/// write.
+pub(super) async fn require_custom_role(
+    conn: &mut SqliteConnection,
+    kind: &str,
+    keys: &[String],
+) -> StoreResult<()> {
+    for key in keys {
+        let held = scalar(
+            conn,
+            sqlx::query("SELECT COUNT(*) AS n FROM roles WHERE kind = ? AND key = ?")
+                .bind(kind)
+                .bind(key),
+        )
+        .await?;
+        if held == 0 {
+            return Err(StoreError::NotFound);
+        }
+    }
+    Ok(())
 }

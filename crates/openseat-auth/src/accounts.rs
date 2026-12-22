@@ -1059,6 +1059,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_in_gives_the_key_of_a_role_an_administrator_made() {
+        use crate::NewRole;
+        use openseat_types::permissions::RoleKind;
+        let hub = hub_with_provider("log-auditors").await;
+        let admin = hub.user("adm", ServerRole::Admin).await;
+        let admin = hub.principal(&admin).await;
+        let made = hub
+            .auth
+            .create_role(
+                &admin,
+                NewRole {
+                    kind: RoleKind::Server,
+                    name: "log-auditors".into(),
+                    description: String::new(),
+                    permissions: vec!["server.status.read".into()],
+                    reach: None,
+                    every_space: None,
+                },
+            )
+            .await
+            .unwrap();
+        let provider = hub.auth.provider("corp").unwrap().clone();
+        let user = hub
+            .auth
+            .account_of(&provider, &identity("ada"), addr("203.0.113.5"))
+            .await
+            .unwrap();
+        assert_eq!(user.role, ServerRole::parse(&made.key).unwrap());
+        let stored = hub.store.user_by_name("ada").await.unwrap().unwrap();
+        assert_eq!(stored.role, user.role);
+    }
+
+    #[tokio::test]
     async fn sign_in_gives_the_default_role_by_name_and_viewer_when_it_is_missing() {
         for (default_role, expected) in [
             ("publisher", ServerRole::Publisher),

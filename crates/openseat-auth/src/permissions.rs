@@ -246,7 +246,7 @@ impl RoleSnapshot {
     /// when the snapshot allows it (fail closed). The account permissions
     /// are always held.
     pub fn power(&self, role: ServerRole, groups: &[GroupId]) -> Power {
-        let direct = server_key(role).and_then(|key| self.server.get(key));
+        let direct = server_key(role).and_then(|key| self.server.get(&*key));
         let by_group = groups
             .iter()
             .filter_map(|group| self.group_role(*group))
@@ -321,13 +321,13 @@ impl RoleSnapshot {
                 RulePrincipal::Group(id) => groups.contains(&id),
             })
             .fold(PermSet::EMPTY, |all, rule| {
-                all | space_key(rule.role).map_or(PermSet::EMPTY, |key| self.space_set(key))
+                all | space_key(rule.role).map_or(PermSet::EMPTY, |key| self.space_set(&key))
             })
     }
 
     /// What the roles give a rule that names `role`: its set in this snapshot.
     pub fn set_of_rule_role(&self, role: SpaceRole) -> PermSet {
-        space_key(role).map_or(PermSet::EMPTY, |key| self.space_set(key))
+        space_key(role).map_or(PermSet::EMPTY, |key| self.space_set(&key))
     }
 
     /// The set of a space role by key; empty for a key in no row.
@@ -388,13 +388,13 @@ pub fn visitor_permissions(space: &SpaceAccess<'_>) -> PermSet {
 
 /// The key a stored server role is looked up by. One of the two places
 /// that turn a store role into a key.
-fn server_key(role: ServerRole) -> Option<&'static str> {
-    role.as_stored()
+fn server_key(role: ServerRole) -> Option<std::borrow::Cow<'static, str>> {
+    role.key()
 }
 
 /// The key a stored space role is looked up by.
-fn space_key(role: SpaceRole) -> Option<&'static str> {
-    role.as_stored()
+fn space_key(role: SpaceRole) -> Option<std::borrow::Cow<'static, str>> {
+    role.key()
 }
 
 /// A boxed future, as the source of roles answers.
@@ -792,6 +792,24 @@ pub(crate) mod tests {
 
     fn viewer_set() -> PermSet {
         PermSet::of(&[Perm::SpaceOpen, Perm::SpaceRunsRead])
+    }
+
+    #[test]
+    fn a_custom_key_given_to_an_account_and_to_a_rule_is_evaluated() {
+        let snap = snapshot(&[], false);
+        // The account holds the account manager's set by its key.
+        let power = snap.power(ServerRole::parse(K4).unwrap(), &[]);
+        assert!(power.server.contains(Perm::ServerUsersManage));
+        assert!(!power.admin);
+        // A rule holds the log reader's set by its key.
+        let user = openseat_types::id::UserId::new();
+        let rules = [rule(
+            RulePrincipal::User(user),
+            SpaceRole::parse(K2).unwrap(),
+        )];
+        let named = snap.rules_set(user, &[], &rules);
+        assert!(named.contains(Perm::SpaceLogsRead));
+        assert!(!named.contains(Perm::SpaceDeploy));
     }
 
     #[test]

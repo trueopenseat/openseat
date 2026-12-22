@@ -4740,7 +4740,7 @@ async fn an_account_whose_local_password_is_not_allowed_has_no_password_to_prove
 // ------------------------------------------------- roles this release
 // does not know (AC0) ---
 
-const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
+const K1: &str = "galaxy-role";
 
 #[tokio::test]
 async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {

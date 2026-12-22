@@ -195,26 +195,6 @@ async fn make_space(
         .expect("the space")
 }
 
-async fn rule(
-    fixture: &Fixture,
-    space: &openseat_store::model::Space,
-    user: UserId,
-    role: SpaceRole,
-) {
-    fixture
-        .app
-        .store
-        .put_access_rule(&openseat_store::model::AccessRule {
-            created_at: 0,
-            space_id: space.id,
-            principal: openseat_store::model::Principal::User(user),
-            role,
-        })
-        .await
-        .unwrap();
-    fixture.app.auth.cache().invalidate(space.id);
-}
-
 /// A request with a body (and `If-Match` when a revision is given).
 async fn call(
     fixture: &Fixture,
@@ -354,6 +334,90 @@ async fn the_catalogue_and_the_roles_are_read_by_any_account() {
     )
     .await;
     assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cuj_r1_a_log_reader_reads_logs_and_nothing_more() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    // A publisher's reach is every space role; a viewer's is the space
+    // `viewer`, which bounds every grant (AC-11).
+    let (member, member_id) = account(&f, "pub-member", "publisher").await;
+    let (capped, capped_id) = account(&f, "vwr", "viewer").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "space", "name": "log-reader",
+            "permissions": ["space.logs.read", "space.deployments.read", "space.open"]
+        }),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let key = made.json()["key"].as_str().unwrap().to_owned();
+    let support = group_of(&f, "support", &[member_id, capped_id]).await;
+    // The rule names the role by its key: the store holds it since AC5.
+    f.app
+        .store
+        .put_access_rule(&openseat_store::model::AccessRule {
+            created_at: 0,
+            space_id: sales.id,
+            principal: openseat_store::model::Principal::Group(support.id),
+            role: SpaceRole::parse(&key).expect("a custom key"),
+        })
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate(sales.id);
+
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales/deployments", &member)
+            .await
+            .outcome(),
+        (200, None)
+    );
+    assert_ne!(
+        get(&f, "/api/v1/spaces/sales/logs", &member)
+            .await
+            .status
+            .as_u16(),
+        403
+    );
+    let deploy = call(
+        &f,
+        "POST",
+        "/api/v1/spaces/sales/deployments",
+        &member,
+        None,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(deploy.outcome(), (403, Some("auth.forbidden")));
+    assert!(
+        deploy.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("space.deploy"),
+        "{:?}",
+        deploy.json()
+    );
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales/secrets", &member)
+            .await
+            .outcome(),
+        (403, Some("auth.forbidden"))
+    );
+    // A server viewer is capped at the space `viewer`: the role gives it
+    // the space and no more.
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales/deployments", &capped)
+            .await
+            .outcome(),
+        (403, Some("auth.forbidden"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -88,6 +88,8 @@ uuid_id! {
     IntegrationId;
     ConnectionId;
     GrantId;
+    /// A role made by an administrator: the role's key is its id's text.
+    RoleId;
     MailId;
     /// A hook of a space: a run hook or a push hook (webhooks, C3, C9).
     HookId;

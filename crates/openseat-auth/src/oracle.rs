@@ -17,7 +17,7 @@ pub mod kept {
 
     const fn rank(role: SpaceRole) -> u8 {
         match role {
-            SpaceRole::Unknown => 0,
+            SpaceRole::Unknown | SpaceRole::Custom(_) => 0,
             SpaceRole::Viewer => 1,
             SpaceRole::Collaborator => 2,
             SpaceRole::Owner => 3,
@@ -26,7 +26,7 @@ pub mod kept {
 
     pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
         match subject.role {
-            ServerRole::Unknown => return None,
+            ServerRole::Unknown | ServerRole::Custom(_) => return None,
             ServerRole::Admin => return Some(SpaceRole::Owner),
             _ => {}
         }
@@ -173,8 +173,8 @@ pub mod reference {
     fn server(role: ServerRole) -> Option<&'static SeededRole> {
         match role {
             // A role this release does not know is no seeded role.
-            ServerRole::Unknown => None,
-            known => seeded(RoleKind::Server, known.as_str()),
+            ServerRole::Unknown | ServerRole::Custom(_) => None,
+            known => seeded(RoleKind::Server, &known.as_str()),
         }
     }
 
@@ -199,7 +199,7 @@ pub mod reference {
                 Principal::Group(id) => groups.contains(&id),
             })
             .fold(PermSet::EMPTY, |all, rule| {
-                all | space_set(rule.role.as_str())
+                all | space_set(&rule.role.as_str())
             })
     }
 
@@ -843,7 +843,9 @@ mod tests {
                 }
                 // A role this release does not know is none: `named_role`
                 // never answers it.
-                None | Some(SpaceRole::Unknown) => assert!(set.is_empty(), "{l}"),
+                None | Some(SpaceRole::Unknown | SpaceRole::Custom(_)) => {
+                    assert!(set.is_empty(), "{l}")
+                }
             }
         }
     }
@@ -862,11 +864,11 @@ mod tests {
         }
         for word in ["admin", "publisher", "viewer"] {
             let role = ServerRole::parse(word).unwrap();
-            assert!(seeded(RoleKind::Server, role.as_str()).is_some(), "{word}");
+            assert!(seeded(RoleKind::Server, &role.as_str()).is_some(), "{word}");
         }
         for word in ["owner", "collaborator", "viewer"] {
             let role = SpaceRole::parse(word).unwrap();
-            assert!(seeded(RoleKind::Space, role.as_str()).is_some(), "{word}");
+            assert!(seeded(RoleKind::Space, &role.as_str()).is_some(), "{word}");
         }
     }
 }
