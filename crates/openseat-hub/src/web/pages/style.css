@@ -1,35 +1,58 @@
-:root { color-scheme: light dark; }
-body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: Canvas; color: CanvasText; }
-main { max-width: 22rem; margin: 12vh auto 0; padding: 0 1rem; }
-h1 { font-size: 1.3rem; margin: 0 0 1rem; }
-label { display: block; margin: 0.8rem 0 0.2rem; font-size: 0.9rem; }
-input { box-sizing: border-box; width: 100%; padding: 0.5rem; font: inherit; border: 1px solid GrayText; border-radius: 4px; background: Field; color: FieldText; }
-button { margin-top: 1.2rem; width: 100%; padding: 0.6rem; font: inherit; border: 0; border-radius: 4px; background: #1f5fbf; color: #fff; cursor: pointer; }
-button:focus-visible, input:focus-visible { outline: 2px solid #1f5fbf; outline-offset: 2px; }
-.note { margin: 0 0 1rem; padding: 0.6rem 0.8rem; border-left: 4px solid #b3261e; background: rgba(179, 38, 30, 0.08); }
-.info { border-left-color: #1f5fbf; background: rgba(31, 95, 191, 0.08); }
-.warn { margin: 0 0 1rem; padding: 0.6rem 0.8rem; border: 1px solid #b3261e; font-size: 0.85rem; }
-.or { margin: 1.4rem 0 0; font-size: 0.9rem; color: GrayText; }
-a.choice { display: block; margin-top: 0.6rem; padding: 0.6rem; text-align: center; border: 1px solid GrayText; border-radius: 4px; color: inherit; text-decoration: none; }
-a.choice:focus-visible { outline: 2px solid #1f5fbf; outline-offset: 2px; }
-button.deny { margin-top: 0.6rem; background: transparent; color: inherit; border: 1px solid GrayText; }
+/* The Hub's own pages: the colours, cards, buttons and lettering of the
+   dashboard (theme 0.3.0), with no script. The values are the theme's. */
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f5; --card: #ffffff; --sunk: #eff1ee; --ink: #161a18; --mute: #5a625d;
+  --line: #e1e5e1; --line2: #c9d0cb; --edge: #858d88; --tint: #e2f1ea;
+  --accent: #0b6e4f; --on-accent: #ffffff; --link: #0b6e4f; --focus: #0b6e4f;
+  --bad-fg: #a12a1f; --bad-bg: #f7dfda;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.05), 0 6px 20px -12px rgb(0 0 0 / 0.18);
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1110; --card: #181b19; --sunk: #202422; --ink: #eceeeb; --mute: #a0a8a3;
+    --line: #2a2f2c; --line2: #3c433f; --edge: #7d857f; --tint: #15352a;
+    --accent: #5fd0a5; --on-accent: #0c1a14; --link: #5fd0a5; --focus: #5fd0a5;
+    --bad-fg: #ffb4a8; --bad-bg: #4a1f1a;
+  }
+}
+* { box-sizing: border-box; }
+body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; margin: 0; background: var(--bg); color: var(--ink); }
+.brand { max-width: 24rem; margin: 9vh auto 0; padding: 0 1.6rem; line-height: 1.15; }
+.brand b { display: block; font: 700 21px var(--serif); }
+.brand span { display: block; margin-top: 4px; font-size: 13px; color: var(--mute); }
+main { max-width: 24rem; margin: 1.2rem auto 3rem; padding: 1.6rem 1.6rem 1.4rem; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+@media (max-width: 26.5rem) { main { margin-left: 1rem; margin-right: 1rem; padding: 1.2rem; } }
+h1 { font-size: 1.35rem; line-height: 1.15; font-weight: 650; letter-spacing: -0.02em; margin: 0 0 1rem; }
+a { color: var(--link); }
+label { display: block; margin: 0.9rem 0 0.25rem; font-size: 0.9rem; font-weight: 560; }
+input { width: 100%; min-height: 42px; padding: 0 12px; font: inherit; border: 1px solid var(--edge); border-radius: 9px; background: var(--card); color: var(--ink); }
+input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--tint); }
+button { margin-top: 1.2rem; width: 100%; min-height: 42px; padding: 0 14px; font: inherit; font-weight: 560; border: 1px solid var(--accent); border-radius: 9px; background: var(--accent); color: var(--on-accent); cursor: pointer; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.note { margin: 0 0 1rem; padding: 0.6rem 0.8rem; border-radius: 10px; background: var(--bad-bg); color: var(--bad-fg); font-weight: 600; }
+.info { background: var(--tint); color: var(--ink); font-weight: 400; }
+.warn { margin: 0 0 1rem; padding: 0.6rem 0.8rem; border: 1px solid var(--bad-fg); border-radius: 10px; color: var(--bad-fg); font-size: 0.85rem; }
+.or { margin: 1.4rem 0 0; font-size: 0.9rem; color: var(--mute); }
+a.choice { display: flex; align-items: center; justify-content: center; min-height: 42px; margin-top: 0.6rem; padding: 0 14px; text-align: center; border: 1px solid var(--line2); border-radius: 9px; background: var(--card); color: var(--ink); font-weight: 560; text-decoration: none; }
+a.choice:hover { border-color: var(--accent); }
+button.deny { margin-top: 0.6rem; background: var(--card); color: var(--ink); border: 1px solid var(--line2); }
 dl { margin: 0 0 1rem; }
-dt { margin-top: 0.7rem; font-size: 0.8rem; color: GrayText; }
+dt { margin-top: 0.7rem; font-size: 0.8rem; color: var(--mute); }
 dd { margin: 0; overflow-wrap: anywhere; }
-dd.claimed { white-space: pre-wrap; font-family: ui-monospace, monospace; }
-footer { margin-top: 2rem; font-size: 0.75rem; color: GrayText; }
-section { margin: 1.4rem 0 0; padding-top: 0.8rem; border-top: 1px solid GrayText; }
-h2 { font-size: 1.05rem; margin: 0 0 0.4rem; }
-.state { font-size: 0.85rem; color: GrayText; }
-main:has(.spaces-page) { max-width: 48rem; margin-top: 4vh; }
-.spaces-page button { width: auto; margin-top: 0.8rem; padding: 0.5rem 1.2rem; }
+dd.claimed { white-space: pre-wrap; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+footer { margin-top: 2rem; font-size: 0.75rem; color: var(--mute); }
+section { margin: 1.4rem 0 0; padding-top: 0.8rem; border-top: 1px solid var(--line); }
+h2 { font-size: 1.05rem; font-weight: 620; margin: 0 0 0.4rem; }
+.state { font-size: 0.85rem; color: var(--mute); }
+body:has(.spaces-page) .brand, main:has(.spaces-page) { max-width: 48rem; }
+.spaces-page button { width: auto; margin-top: 0.8rem; padding: 0 1.2rem; }
 .spaces-page form.filters { margin: 1rem 0 0; }
-.spaces-page select { box-sizing: border-box; width: 100%; padding: 0.5rem; font: inherit; border: 1px solid GrayText; border-radius: 4px; background: Field; color: FieldText; }
+.spaces-page select { width: 100%; min-height: 42px; padding: 0 12px; font: inherit; border: 1px solid var(--edge); border-radius: 9px; background: var(--card); color: var(--ink); }
 ul.spaces { list-style: none; margin: 1.4rem 0 0; padding: 0; }
-ul.spaces li { padding: 0.7rem 0; border-top: 1px solid GrayText; }
-ul.spaces h2 { margin: 0; font-size: 1.1rem; overflow-wrap: anywhere; }
-ul.spaces a { color: #1f5fbf; }
-@media (prefers-color-scheme: dark) { ul.spaces a { color: #8ab4ff; } }
-ul.spaces a:focus-visible, .pager a:focus-visible { outline: 2px solid #1f5fbf; outline-offset: 2px; }
-.meta { margin: 0.2rem 0 0; font-size: 0.85rem; color: GrayText; overflow-wrap: anywhere; }
+ul.spaces li { padding: 0.8rem 0; border-top: 1px solid var(--line); }
+ul.spaces h2 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+.meta { margin: 0.2rem 0 0; font-size: 0.85rem; color: var(--mute); overflow-wrap: anywhere; }
 .pager { margin: 1.2rem 0 0; }
+@media (forced-colors: active) { main, a.choice, button, input { border: 1px solid; } }
