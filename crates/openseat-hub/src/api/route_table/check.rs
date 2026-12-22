@@ -47,8 +47,8 @@ pub enum Where<'a> {
 pub enum Refusal {
     NotFound,
     NotHeld { owner: bool, perm: Perm },
-    Scope,
-    Administrator,
+    Scope(Perm),
+    Administrator(Perm),
     Publisher,
     Tokens,
     OwnerOnly,
@@ -67,17 +67,18 @@ impl Refusal {
                  the space.",
                 perm.name()
             )),
-            Refusal::Scope => forbidden(
-                "This token's scopes do not cover the request. Create a token with the scope it \
-                 needs, or sign in again with `openseat login`.",
-            ),
-            Refusal::Administrator => forbidden(
-                "Only an administrator, with a token that has the `admin` scope, may do this. \
-                 Sign in with `openseat login --admin`.",
-            ),
-            Refusal::Publisher => forbidden(
-                "Creating a space needs the server role `publisher`. Ask an administrator.",
-            ),
+            Refusal::Scope(perm) => forbidden(format!(
+                "Your token's scope does not cover `{}`. Make a token that has it.",
+                perm.name()
+            )),
+            Refusal::Administrator(perm) => forbidden(format!(
+                "You need the permission `{}` to do this. Ask an administrator.",
+                perm.name()
+            )),
+            Refusal::Publisher => forbidden(format!(
+                "You need the permission `{}` to do this. Ask an administrator.",
+                Perm::ServerSpacesCreate.name()
+            )),
             Refusal::Tokens => forbidden(
                 "This token cannot list, create or revoke tokens: it needs the scope `read`, \
                  `deploy` or `admin` for that. Sign in with `openseat login`.",
@@ -130,7 +131,7 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
             } else if p == Perm::AccountTokens {
                 Err(Refusal::Tokens)
             } else {
-                Err(Refusal::Scope)
+                Err(Refusal::Scope(p))
             }
         }
         Need::Server(p) => {
@@ -140,7 +141,7 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
                 return Err(if creates {
                     Refusal::Publisher
                 } else {
-                    Refusal::Administrator
+                    Refusal::Administrator(p)
                 });
             }
             let covered = match at {
@@ -151,9 +152,9 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
                 Ok(())
             } else {
                 Err(if creates {
-                    Refusal::Scope
+                    Refusal::Scope(p)
                 } else {
-                    Refusal::Administrator
+                    Refusal::Administrator(p)
                 })
             }
         }
@@ -169,7 +170,7 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
                 });
             }
             if !facts.grant.covers(Some(name)).contains(p) {
-                return Err(Refusal::Scope);
+                return Err(Refusal::Scope(p));
             }
             Ok(())
         }
@@ -179,7 +180,7 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
             };
             opens(facts, at)?;
             if !facts.grant.covers(name).contains(scope) {
-                return Err(Refusal::Scope);
+                return Err(Refusal::Scope(scope));
             }
             if identity && !facts.is_owner {
                 return Err(Refusal::OwnerOnly);
@@ -843,15 +844,27 @@ mod tests {
     fn the_refusals_say_what_the_old_checks_said() {
         let mut p = principal(ServerRole::Publisher, None, 0);
         p.scopes = Some(Vec::new());
-        let old = p
-            .require(openseat_types::api::tokens::Needed::Read, None)
-            .unwrap_err();
-        assert_eq!(Refusal::Scope.error("", "").0.message, old.message);
+        // The three texts of AC5 name the permission.
+        assert_eq!(
+            Refusal::Scope(Perm::SpaceDeploy).error("", "").0.message,
+            "Your token's scope does not cover `space.deploy`. Make a token that has it."
+        );
+        assert_eq!(
+            Refusal::Administrator(Perm::ServerUsersManage)
+                .error("", "")
+                .0
+                .message,
+            "You need the permission `server.users.manage` to do this. Ask an administrator."
+        );
+        assert_eq!(
+            Refusal::Publisher.error("", "").0.message,
+            "You need the permission `server.spaces.create` to do this. Ask an administrator."
+        );
         let old = p.require_token_management().unwrap_err();
         assert_eq!(Refusal::Tokens.error("", "").0.message, old.message);
         for refusal in [
-            Refusal::Scope,
-            Refusal::Administrator,
+            Refusal::Scope(Perm::SpaceDeploy),
+            Refusal::Administrator(Perm::ServerUsersManage),
             Refusal::Publisher,
             Refusal::Tokens,
             Refusal::OwnerOnly,

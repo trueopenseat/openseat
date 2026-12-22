@@ -26,7 +26,7 @@ struct Fixture {
     admin: String,
 }
 
-fn config(dir: &std::path::Path) -> HubConfig {
+fn config(dir: &std::path::Path, extra: &str) -> HubConfig {
     let database = openseat_store::testing_postgres::database_table_for(dir);
     // The safeguards are lifted, as the other Hubs of the tests lift them.
     let backends = "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
@@ -41,7 +41,7 @@ fn config(dir: &std::path::Path) -> HubConfig {
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{1}{2}",
         dir.display(),
         backends,
-        database,
+        format!("{database}{extra}"),
     ))
     .unwrap()
 }
@@ -75,11 +75,15 @@ async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with("").await
+}
+
+async fn fixture_with(extra: &str) -> Fixture {
     let dir = tempfile::Builder::new()
         .prefix("osh")
         .tempdir_in("/tmp")
         .unwrap();
-    let app = startup::build(config(dir.path()), None).await.unwrap();
+    let app = startup::build(config(dir.path(), extra), None).await.unwrap();
     startup::recover(&app).await.unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap().password;
     let admin = token_for(&app, "admin", &otp, true).await;
@@ -566,4 +570,69 @@ async fn managing_a_group_gives_nothing_beyond_the_actors_own() {
         .await
         .unwrap_err();
     assert_eq!(refused.code.as_str(), "role.target_exceeds", "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_administrators_who_remove_each_others_admin_leave_one() {
+    use openseat_auth::admin::UserChange;
+    use openseat_store::model::ServerRole;
+    let f = fixture().await;
+    account(&f, "admin2", "admin").await;
+    let first = session_of(&f, "admin").await;
+    let second = session_of(&f, "admin2").await;
+    let (id_one, id_two) = (id_of(&f, "admin").await, id_of(&f, "admin2").await);
+    let (rev_one, rev_two) = (
+        revision_of(&f, "admin").await,
+        revision_of(&f, "admin2").await,
+    );
+    let demote = UserChange {
+        role: Some(ServerRole::Viewer),
+        ..Default::default()
+    };
+    // Each removes the other's `admin` at the same moment.
+    let (a, b) = tokio::join!(
+        f.app
+            .auth
+            .update_user(&first, id_two, rev_two, demote.clone()),
+        f.app.auth.update_user(&second, id_one, rev_one, demote),
+    );
+    let left = openseat_store::repo::UserRepo::list_users(&f.app.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| u.role == ServerRole::Admin && !u.disabled)
+        .count();
+    assert!(left >= 1, "no administrator was left: {a:?} {b:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_administrator_by_a_group_does_not_lose_admin_by_their_own_act() {
+    // The key is on: a group may hold `admin`.
+    let f = fixture_with("\n[auth]\ngroups_may_hold_admin = true\n").await;
+    let (_, boss_id) = account(&f, "boss", "viewer").await;
+    let bosses = group_of(&f, "bosses", &[boss_id]).await;
+    let root = session_of(&f, "admin").await;
+    let auth = &f.app.auth;
+    let held = auth
+        .set_group_role(&root, bosses.id, bosses.revision, Some("admin"))
+        .await
+        .unwrap();
+    let boss = session_of(&f, "boss").await;
+    // Taking the role from the group they hold it by, leaving the group and
+    // deleting the group all take `admin` from the actor: refused.
+    for refused in [
+        auth.set_group_role(&boss, bosses.id, held.revision, None)
+            .await
+            .map(|_| ()),
+        auth.update_group(&boss, bosses.id, held.revision, "bosses", &[])
+            .await
+            .map(|_| ()),
+        auth.delete_group(&boss, bosses.id, held.revision).await,
+    ] {
+        assert_eq!(refused.unwrap_err().code.as_str(), "user.self_lockout");
+    }
+    // Another administrator may.
+    auth.set_group_role(&root, bosses.id, held.revision, None)
+        .await
+        .unwrap();
 }

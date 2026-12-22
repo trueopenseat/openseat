@@ -19,7 +19,7 @@ use openseat_types::api::spaces::{
 };
 use openseat_types::api::users::User;
 use openseat_types::api::versions::Version;
-use openseat_types::api::{ErrorBody, LogStream, Page, Phase, ServerRole, SseFrame, Timestamp};
+use openseat_types::api::{ErrorBody, LogStream, Page, Phase, SseFrame, Timestamp};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, UserId, VersionId};
 use openseat_types::project::{ProjectFile, Visibility};
@@ -41,7 +41,8 @@ fn user() -> User {
         id: UserId::new(),
         name: "alice".into(),
         email: Some("alice@example.com".into()),
-        role: ServerRole::Publisher,
+        role: "publisher".into(),
+        roles: Vec::new(),
         disabled: false,
         mail_off: false,
         must_change_password: false,
@@ -1600,6 +1601,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
                     created_at: None,
                     revision: s.revision,
                     my_role: None,
+                    my_permissions: Vec::new(),
                 }]),
             );
         }
@@ -1862,12 +1864,12 @@ fn logout_revokes_by_the_id_the_server_gave_at_sign_in() {
 
 #[test]
 fn access_is_changed_with_the_revision_that_was_read() {
+    use openseat_types::api::PrincipalKind;
     use openseat_types::api::access::{Access, AccessRule, PutAccess};
-    use openseat_types::api::{PrincipalKind, SpaceRole};
-    let rule = |name: &str, role| AccessRule {
+    let rule = |name: &str, role: &str| AccessRule {
         principal_kind: PrincipalKind::User,
         principal: name.into(),
-        role,
+        role: role.into(),
     };
     let mock = Mock::start(move |r| {
         if r.is("GET", "/api/v1/spaces/demo/access") {
@@ -1875,7 +1877,8 @@ fn access_is_changed_with_the_revision_that_was_read() {
                 200,
                 &Access {
                     visibility: Visibility::Private,
-                    rules: vec![rule("bob", SpaceRole::Viewer)],
+                    rules: vec![rule("bob", "viewer")],
+                    every_space_roles: Vec::new(),
                     revision: 4,
                 },
             );
@@ -1888,6 +1891,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
                 &Access {
                     visibility: body.visibility,
                     rules: body.rules,
+                    every_space_roles: Vec::new(),
                     revision: 5,
                 },
             );
@@ -1912,7 +1916,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
     .expect(0);
     let access: Access = ran.parse();
     // The rule of a principal is replaced, not added a second time.
-    assert_eq!(access.rules, [rule("bob", SpaceRole::Collaborator)]);
+    assert_eq!(access.rules, [rule("bob", "collaborator")]);
 
     let ran = run(
         home.signed_in(&mock)
@@ -1945,6 +1949,7 @@ fn newer_hub_mock() -> Mock {
             let mut raw = serde_json::to_value(Access {
                 visibility: Visibility::Private,
                 rules: vec![],
+                every_space_roles: Vec::new(),
                 revision: 4,
             })
             .unwrap();
@@ -1960,6 +1965,7 @@ fn newer_hub_mock() -> Mock {
                 &Access {
                     visibility: body.visibility,
                     rules: body.rules,
+                    every_space_roles: Vec::new(),
                     revision: 5,
                 },
             );
@@ -1969,7 +1975,7 @@ fn newer_hub_mock() -> Mock {
 }
 
 #[test]
-fn a_role_made_by_a_newer_hub_is_shown_as_unknown() {
+fn a_role_an_administrator_made_is_shown_by_its_name() {
     let mock = newer_hub_mock();
     let home = Home::new();
     let ran = run(
@@ -1978,7 +1984,7 @@ fn a_role_made_by_a_newer_hub_is_shown_as_unknown() {
         "",
     )
     .expect(0);
-    assert!(ran.stdout.contains("role:     unknown"), "{ran:#?}");
+    assert!(ran.stdout.contains("role:     log-reader"), "{ran:#?}");
     let ran = run(
         home.signed_in(&mock).args(["access", "show", "-s", "demo"]),
         "",
@@ -1987,67 +1993,51 @@ fn a_role_made_by_a_newer_hub_is_shown_as_unknown() {
     assert!(
         ran.stdout
             .lines()
-            .any(|l| l.contains("carol") && l.trim_end().ends_with("unknown")),
+            .any(|l| l.contains("carol") && l.trim_end().ends_with("auditor")),
         "{ran:#?}"
     );
-    let ran = run(
-        home.signed_in(&mock)
-            .args(["admin", "users", "show", "carol", "--json"]),
-        "",
-    )
-    .expect(0);
-    assert!(ran.stdout.contains("\"role\": \"unknown\""), "{ran:#?}");
 }
 
 #[test]
-fn a_role_the_command_line_does_not_know_is_refused_before_anything_is_sent() {
+fn access_grant_takes_any_role_name() {
     let mock = newer_hub_mock();
     let home = Home::new();
-    let refused = |args: &[&str], words: &str| {
-        let ran = run(home.signed_in(&mock).args(args), "").expect(2);
-        assert!(ran.all().contains(words), "{args:?}: {ran:#?}");
-        ran
-    };
-    refused(
-        &["admin", "users", "create", "bob", "--role", "unknown"],
-        "is not a server role",
-    );
-    refused(
-        &["admin", "users", "create", "bob", "--role", "Admin"],
-        "is not a server role",
-    );
-    refused(
-        &["admin", "users", "update", "bob", "--role", "log-reader"],
-        "is not a server role",
-    );
-    refused(
-        &[
-            "access", "grant", "--user", "bob", "--role", "unknown", "-s", "demo",
-        ],
-        "is not a space role",
-    );
-    let sent = |mock: &Mock| mock.requests().iter().filter(|r| r.method != "GET").count();
-    assert_eq!(sent(&mock), 0);
-    // The rule of carol cannot be sent back, so a grant that leaves it is refused.
-    let ran = refused(
-        &[
-            "access", "grant", "--user", "bob", "--role", "viewer", "-s", "demo",
-        ],
-        "a role this command line does not know",
-    );
-    assert!(ran.all().contains("carol"), "{ran:#?}");
-    assert_eq!(sent(&mock), 0);
-    // Revoking it is allowed: the body then holds no such rule.
+    // The rule of carol is kept as it was read, and the new rule names a
+    // role the command line has never heard of: the Hub decides.
     run(
-        home.signed_in(&mock)
-            .args(["access", "revoke", "--user", "carol", "-s", "demo"]),
+        home.signed_in(&mock).args([
+            "access",
+            "grant",
+            "--user",
+            "bob",
+            "--role",
+            "log-reader",
+            "-s",
+            "demo",
+        ]),
         "",
     )
     .expect(0);
     let puts = mock.calls("PUT", "/api/v1/spaces/demo/access");
-    assert_eq!(puts.len(), 1);
     let body: openseat_types::api::access::PutAccess = puts[0].json();
-    assert!(body.rules.iter().all(|r| r.principal != "carol"));
+    let role_of = |who: &str| {
+        body.rules
+            .iter()
+            .find(|r| r.principal == who)
+            .map(|r| r.role.clone())
+    };
+    assert_eq!(role_of("bob").as_deref(), Some("log-reader"));
+    assert_eq!(role_of("carol").as_deref(), Some("auditor"));
+    // The same for the role of an account.
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "users", "create", "dana", "--role", "log-reader"]),
+        "",
+    )
+    .expect(1);
+    let sent: openseat_types::api::users::CreateUser =
+        mock.calls("POST", "/api/v1/users")[0].json();
+    assert_eq!(sent.role, "log-reader");
 }
 
 #[test]
@@ -2146,7 +2136,7 @@ fn admin_commands_send_the_request_types() {
     let mock = Mock::start(|r| {
         if r.is("POST", "/api/v1/users") {
             let body: CreateUser = r.json();
-            assert_eq!(body.role, ServerRole::Publisher);
+            assert_eq!(body.role, "publisher");
             let mut created = user();
             created.name = body.name;
             created.one_time_password = Some("one-time-pw".into());
@@ -2267,7 +2257,7 @@ fn an_administrator_who_locks_themselves_out_is_told_to_ask_another_administrato
             .then(|| {
                 let mut root = user();
                 root.name = "root".into();
-                root.role = ServerRole::Admin;
+                root.role = "admin".into();
                 json(200, &root)
             })
             .flatten()

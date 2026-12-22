@@ -1107,7 +1107,7 @@ fn every_read_of_the_table_asks_only_the_read_scope_and_still_checks_the_role() 
         // The scope is no reason to refuse the owner of a space: what is
         // refused is another thing (a missing id, a role the route needs).
         assert!(
-            !reply.text().contains("scopes do not cover"),
+            !reply.text().contains("scope does not cover"),
             "GET {path} asks a scope the dashboard's token has not: {}",
             reply.text()
         );
@@ -1124,7 +1124,7 @@ fn every_read_of_the_table_asks_only_the_read_scope_and_still_checks_the_role() 
         assert_eq!(owner.status, 200, "{path}: {}", owner.text());
         let viewer = call(&hub, "GET", path, &theirs);
         assert_eq!(viewer.status, 403, "{path}: {}", viewer.text());
-        assert!(!viewer.text().contains("scopes do not cover"), "{path}");
+        assert!(!viewer.text().contains("scope does not cover"), "{path}");
     }
 }
 
@@ -1813,4 +1813,72 @@ fn an_account_that_cannot_prove_a_fresh_sign_in_is_told_the_command_and_not_sent
         error_code(&call(&hub, "GET", "/api/v1/users", &token)),
         "auth.fresh_signin_required"
     );
+}
+
+/// A server role of the given permissions, held by the new user `name`.
+fn user_with_server_role(
+    hub: &PlainHub,
+    name: &str,
+    key: &str,
+    perms: openseat_types::permissions::PermSet,
+) {
+    use openseat_store::model::{RolePerms, RoleRow, ServerRole};
+    use openseat_store::repo::{RoleRepo, UserRepo};
+    hub.person(name, "viewer");
+    hub.runtime.block_on(async {
+        let row = RoleRow {
+            kind: openseat_types::permissions::RoleKind::Server,
+            key: key.to_owned(),
+            name: format!("role-of-{name}"),
+            description: String::new(),
+            permissions: RolePerms::Set(perms),
+            reach: Some("viewer".to_owned()),
+            every_space: None,
+            locked: false,
+            seeded: false,
+            revision: 1,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let written = hub.app.store.insert_role(&row).await.unwrap();
+        hub.app
+            .auth
+            .roles_changed(written.access_revision)
+            .await
+            .unwrap();
+        let mut user = hub.app.store.user_by_name(name).await.unwrap().unwrap();
+        user.role = ServerRole::parse(key).unwrap();
+        hub.app.store.update_user(&user).await.unwrap();
+        hub.app.auth.cache().invalidate_user(user.id);
+    });
+}
+
+#[test]
+fn the_fresh_sign_in_page_is_offered_by_what_a_custom_role_holds() {
+    use openseat_types::permissions::{Perm, PermSet};
+    let hub = PlainHub::start(ON);
+    let s = secret(1);
+    // A role that reads the server's status holds more than its limited
+    // power: the page asks for the password.
+    user_with_server_role(
+        &hub,
+        "status-user",
+        "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a71",
+        PermSet::of(&[Perm::ServerStatusRead]),
+    );
+    let cookie = session_cookie(&hub, "status-user", Some(now_millis() - 180 * MINUTE_MS));
+    let page = hub.page(Some(&cookie), &fresh_path(&s, "abc"));
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(page.text().contains("name=\"password\""), "{}", page.text());
+    // A role that only makes spaces holds nothing beyond its own access:
+    // there is nothing to prove.
+    user_with_server_role(
+        &hub,
+        "maker",
+        "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a72",
+        PermSet::of(&[Perm::ServerSpacesCreate]),
+    );
+    let cookie = session_cookie(&hub, "maker", Some(now_millis() - 180 * MINUTE_MS));
+    let page = hub.page(Some(&cookie), &fresh_path(&s, "abc"));
+    assert_eq!(page.status, 403, "{}", page.text());
 }

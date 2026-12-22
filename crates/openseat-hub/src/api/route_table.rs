@@ -828,6 +828,9 @@ mod tests {
     /// person is now, when it is carried out). A line that is not here fails
     /// the scan: it is a check by hand, or it is named here with its reason.
     const NOT_A_CHECK: &[(&str, &str)] = &[
+        // A field of the answer that lists the server roles reaching a
+        // space; nothing is decided by it.
+        ("access.rs", "every_space_roles"),
         ("spaces.rs", "viewer == space.owner_id"),
         ("spaces.rs", "o != space.owner_id"),
         ("reviews.rs", "caller.user_id() == space.owner_id"),

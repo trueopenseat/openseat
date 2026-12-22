@@ -2,7 +2,7 @@
 //! `admin backends`, `admin rebuild` and `admin rebuilds`, and `tokens`
 //! for a user's own tokens.
 
-use super::{Ctx, parse_known_role};
+use super::Ctx;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::admin::{self, AdminStatus};
@@ -18,7 +18,7 @@ use openseat_types::api::tokens::{
     self, CreateToken, Token, TokenForm, TokenListQuery, TokenScope, token_path,
 };
 use openseat_types::api::users::{self, CreateUser, UpdateUser, User, UserListQuery, user_path};
-use openseat_types::api::{Method, Page, PageQuery, ServerRole, Timestamp};
+use openseat_types::api::{Method, Page, PageQuery, Timestamp};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{RebuildId, SpaceName, TokenId};
 use serde::Serialize;
@@ -184,17 +184,19 @@ enum UsersCommand {
     /// Create an account. Its one-time password is printed once.
     Create {
         name: String,
-        /// viewer, publisher or admin.
-        #[arg(long, value_parser = parse_known_role::<ServerRole>)]
-        role: ServerRole,
+        /// The name of a server role: viewer, publisher, admin or one an
+        /// administrator made (`openseat admin roles list`).
+        #[arg(long)]
+        role: String,
         #[arg(long)]
         email: Option<String>,
     },
     /// Change an account.
     Update {
         name: String,
-        #[arg(long, value_parser = parse_known_role::<ServerRole>)]
-        role: Option<ServerRole>,
+        /// The name of a server role.
+        #[arg(long)]
+        role: Option<String>,
         #[arg(long, conflicts_with = "no_email")]
         email: Option<String>,
         /// Remove the email address.
@@ -400,7 +402,7 @@ fn delete(ctx: &Ctx, client: &Client, path: &str, what: &str) -> Result<()> {
 
 fn print_user(user: &User) {
     println!("user:     {}", output::clean(&user.name));
-    println!("role:     {}", word(&user.role));
+    println!("role:     {}", output::clean(&user.role));
     println!("email:    {}", output::clean(&opt(user.email.as_ref())));
     println!("disabled: {}", user.disabled);
     println!("groups:   {}", output::clean(&user.groups.join(", ")));
@@ -438,7 +440,7 @@ fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
                     .map(|u| {
                         vec![
                             u.name.clone(),
-                            word(&u.role),
+                            u.role.clone(),
                             opt(u.email.as_ref()),
                             if u.disabled { "disabled" } else { "" }.to_owned(),
                             u.groups.join(","),

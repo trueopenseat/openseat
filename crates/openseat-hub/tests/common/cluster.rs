@@ -1001,6 +1001,31 @@ impl NodeClient {
         )
     }
 
+    /// A request with a JSON body and the `If-Match` of a revision read.
+    pub fn request_with_revision(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        revision: i64,
+        json: &str,
+    ) -> Reply {
+        let bearer = format!("Bearer {token}");
+        let if_match = revision.to_string();
+        http(
+            self.port,
+            method,
+            &self.host,
+            path,
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Content-Type", "application/json"),
+                ("If-Match", if_match.as_str()),
+            ],
+            Some(json.as_bytes()),
+        )
+    }
+
     pub fn get(&self, path: &str, token: Option<&str>) -> Reply {
         self.request("GET", path, token, None)
     }

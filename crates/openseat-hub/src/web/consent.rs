@@ -267,6 +267,14 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
     })
 }
 
+/// The sentence of the consent page about who controls the space, as the
+/// page shows it.
+pub async fn controlled_sentence(app: &App, space: &Space) -> Result<String, Error> {
+    let owner = user_name(app, space.owner_id).await;
+    let controllers = controllers(app, space).await?;
+    Ok(controllers_sentence(&owner, &controllers))
+}
+
 /// The sentence of the consent page about who controls the space.
 fn controllers_sentence(owner: &str, c: &Controllers) -> String {
     let list = |names: &[String]| {

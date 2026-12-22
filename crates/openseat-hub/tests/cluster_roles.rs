@@ -119,3 +119,118 @@ fn an_older_node_alive_stops_the_writes_of_ac_27() {
     let made = api.request("POST", "/api/v1/roles", Some(&token), Some(body));
     assert_eq!(made.status, 201, "{}", made.text());
 }
+
+#[test]
+fn a_role_edited_on_one_node_is_enforced_on_the_other_within_five_seconds() {
+    let Some(cluster) = two_nodes("a_role_edited_on_one_node_is_enforced_on_the_other") else {
+        return;
+    };
+    let token = cluster.first_admin(0);
+    eventually("node 0 active", Duration::from_secs(90), || {
+        live_state(&cluster, "n0") == "active"
+    });
+    cluster.node(1).start();
+    eventually("node 1 active", Duration::from_secs(90), || {
+        live_state(&cluster, "n1") == "active"
+    });
+    let a = cluster.node(0).api();
+    let b = cluster.node(1).api();
+    let ok = |reply: &common::Reply, status: u16| {
+        assert_eq!(reply.status, status, "{}", reply.text());
+    };
+    // A member of `support` (a publisher, so that the role is not capped),
+    // a space, and a role the group holds in it.
+    let made = a.request(
+        "POST",
+        "/api/v1/users",
+        Some(&token),
+        Some(r#"{"name":"reader","role":"publisher"}"#),
+    );
+    ok(&made, 201);
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    cluster
+        .login(
+            &cluster.node(1).url(),
+            "reader",
+            "reader",
+            &otp,
+            Some(common::ADMIN_PASSWORD),
+            false,
+        )
+        .ok();
+    let reader = cluster.token("reader");
+    ok(
+        &a.request(
+            "POST",
+            "/api/v1/groups",
+            Some(&token),
+            Some(r#"{"name":"support","members":["reader"]}"#),
+        ),
+        201,
+    );
+    ok(
+        &a.request(
+            "POST",
+            "/api/v1/spaces",
+            Some(&token),
+            Some(r#"{"name":"sales","type":"fastapi"}"#),
+        ),
+        201,
+    );
+    let role = a.request(
+        "POST",
+        "/api/v1/roles",
+        Some(&token),
+        Some(r#"{"kind":"space","name":"log-reader","permissions":["space.open","space.logs.read"]}"#),
+    );
+    ok(&role, 201);
+    let space = a.request("GET", "/api/v1/spaces/sales", Some(&token), None);
+    ok(
+        &a.request_with_revision(
+            "PUT",
+            "/api/v1/spaces/sales/access",
+            &token,
+            space.json()["revision"].as_i64().unwrap(),
+            r#"{"visibility":"private","rules":[{"principal_kind":"group","principal":"support","role":"log-reader"}]}"#,
+        ),
+        200,
+    );
+    // Ten times: add the permission on node 0, and node 1 allows the
+    // change within five seconds; take it away, and node 1 refuses.
+    let mut revision = role.json()["revision"].as_i64().unwrap();
+    for round in 0..10 {
+        for (permissions, allowed) in [
+            (
+                r#"["space.open","space.logs.read","space.secrets.edit"]"#,
+                true,
+            ),
+            (r#"["space.open","space.logs.read"]"#, false),
+        ] {
+            let edited = a.request_with_revision(
+                "PATCH",
+                "/api/v1/roles/space/log-reader",
+                &token,
+                revision,
+                &format!(r#"{{"permissions":{permissions}}}"#),
+            );
+            ok(&edited, 200);
+            revision = edited.json()["revision"].as_i64().unwrap();
+            eventually(
+                &format!("node 1 to answer as the role says (round {round}, {allowed})"),
+                Duration::from_secs(5),
+                || {
+                    let put = b.request(
+                        "PUT",
+                        "/api/v1/spaces/sales/secrets/x",
+                        Some(&reader),
+                        Some(r#"{"value":"v"}"#),
+                    );
+                    (put.status != 403) == allowed
+                },
+            );
+        }
+    }
+}
