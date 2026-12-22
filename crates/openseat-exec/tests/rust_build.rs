@@ -2,6 +2,8 @@
 
 #[path = "support/toolchain.rs"]
 mod toolchain;
+#[path = "support/vendor_fixture.rs"]
+mod vendor_fixture;
 
 use openseat_exec::backend::{Interpreter, LogSink};
 use openseat_exec::env::{BuildSettings, EnvBuilder, LocalRunner, RECORD_FILE};
@@ -306,4 +308,212 @@ async fn a_bin_the_build_does_not_make_is_said() {
         matches!(e.code, ErrorCode::RestorePackageBuildFailed),
         "{e:?}"
     );
+}
+
+fn vendored(bin: &str) -> EnvironmentPlan {
+    let mut plan = plan(bin, None, &[]);
+    if let EnvironmentPlan::RustCargo { vendor, .. } = &mut plan {
+        *vendor = Some("vendor".into());
+    }
+    plan
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_vendor_with_a_git_source_and_an_alternative_registry_builds_with_no_network() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("rust_vendor_with_a_git_source") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = vendor_fixture::make_rust_vendor(&tmp.path().join("bundle"));
+    // No host is allowed, and the registry is listed.
+    let b = EnvBuilder::new(
+        Layout::new(tmp.path().join("data"), tmp.path().join("run")),
+        BuildSettings {
+            rust: vec![Interpreter {
+                version: toolchain.release.clone(),
+                path: toolchain.cargo.clone(),
+            }],
+            allowed_hosts: Vec::new(),
+            cargo_registries: vec![openseat_exec::env::cargo_lock::CargoRegistry {
+                name: "corp".into(),
+                index: vendor_fixture::ALT_INDEX.into(),
+            }],
+            timeout: Duration::from_secs(600),
+            ..BuildSettings::default()
+        },
+    );
+    let spec = b
+        .plan(&vendored("rust-vendor"), &bundle, SpaceId::new())
+        .unwrap();
+    let (sink, lines) = LogSink::collect();
+    let built = b.prepare(spec, sink, &LocalRunner).await.unwrap();
+    let log = lines.lock().unwrap().join("\n");
+    assert!(log.contains("fetch    none: vendored"), "{log}");
+    assert!(!log.contains("proxy"), "{log}");
+    let out = std::process::Command::new(built.path.join("bin/rust-vendor"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "tinyhex gitdep altdep"
+    );
+
+    // The registry is not listed: the sources are refused, vendored or not.
+    let unlisted = builder(tmp.path(), &toolchain);
+    let e = unlisted
+        .plan(&vendored("rust-vendor"), &bundle, SpaceId::new())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource, "{}", e.message);
+}
+
+const TINYHEX_SUM: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+/// A stand-in for a sparse index, on port 443 of this machine, with TLS from
+/// a certificate for `localhost`. It serves `config.json`, which names a
+/// download host, and one crate. Returns the PEM of its authority, or
+/// `None` where port 443 cannot be taken.
+async fn stand_in_index() -> Option<String> {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 443))
+        .await
+        .ok()?;
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "stand-in authority");
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "stand-in index");
+    params
+        .subject_alt_names
+        .push(SanType::DnsName("localhost".try_into().unwrap()));
+    let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let path = text.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let (status, body) = match path.as_str() {
+                    "/index/config.json" => (
+                        "200 OK",
+                        "{\"dl\":\"https://dl.example.test/{crate}/{version}/download\",\"api\":null}".to_owned(),
+                    ),
+                    "/index/ti/ny/tinyhex" => (
+                        "200 OK",
+                        format!(
+                            "{{\"name\":\"tinyhex\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{TINYHEX_SUM}\",\"features\":{{}},\"yanked\":false}}\n"
+                        ),
+                    ),
+                    _ => ("404 Not Found", String::new()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(reply.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    Some(ca.pem())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_download_host_the_proxy_refuses_fails_the_fetch_naming_it() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_download_host_the_proxy_refuses") else {
+        return;
+    };
+    let Some(authority) = stand_in_index().await else {
+        eprintln!("skipped a_download_host_the_proxy_refuses: port 443 cannot be taken here");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    let manifest = bundle.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{text}\n[dependencies]\ntinyhex = \"0.1\"\n"),
+    )
+    .unwrap();
+    let lock = std::fs::read_to_string(bundle.join("Cargo.lock")).unwrap();
+    let lock = lock.replace(
+        "name = \"rust-std\"\nversion = \"0.1.0\"\n",
+        "name = \"rust-std\"\nversion = \"0.1.0\"\ndependencies = [\n \"tinyhex\",\n]\n",
+    );
+    std::fs::write(
+        bundle.join("Cargo.lock"),
+        format!(
+            "{lock}\n[[package]]\nname = \"tinyhex\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{TINYHEX_SUM}\"\n"
+        ),
+    )
+    .unwrap();
+    let ca = tmp.path().join("ca.pem");
+    std::fs::write(&ca, authority).unwrap();
+    let b = EnvBuilder::new(
+        Layout::new(tmp.path().join("data"), tmp.path().join("run")),
+        BuildSettings {
+            rust: vec![Interpreter {
+                version: toolchain.release.clone(),
+                path: toolchain.cargo.clone(),
+            }],
+            cargo_repository: "sparse+https://localhost/index/".into(),
+            allowed_hosts: vec!["localhost".into()],
+            extra_env: [(
+                "SSL_CERT_FILE".to_owned(),
+                ca.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            timeout: Duration::from_secs(120),
+            ..BuildSettings::default()
+        },
+    );
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let (sink, lines) = LogSink::collect();
+    let e = b.prepare(spec, sink, &LocalRunner).await.unwrap_err();
+    let log = lines.lock().unwrap().join("\n");
+    assert_eq!(
+        e.code,
+        ErrorCode::RestoreRepositoryDenied,
+        "{}\n{log}",
+        e.message
+    );
+    assert!(e.message.contains("dl.example.test"), "{}", e.message);
+    assert!(e.message.contains("during the fetch"), "{}", e.message);
 }
