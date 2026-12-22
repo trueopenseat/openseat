@@ -33,6 +33,7 @@ fn image(name: &str, c: char, python: &[&str]) -> FoundImage {
             os: "debian".into(),
             os_version: "12".into(),
             arch: "x86_64".into(),
+            libc: None,
         }),
         state: ImageState::Usable,
         reason: None,
@@ -45,6 +46,7 @@ fn image(name: &str, c: char, python: &[&str]) -> FoundImage {
                 })
                 .collect(),
             r: Vec::new(),
+            rust: Vec::new(),
         },
         tools: BTreeMap::from([("uv".to_owned(), uv_dir)]),
         r_platform: None,

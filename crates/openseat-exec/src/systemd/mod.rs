@@ -1126,6 +1126,7 @@ impl BuildRunner for HelperRunner {
             EnvKind::PythonUvLock => (Procedure::PythonUvLock, "uv.lock"),
             EnvKind::PythonPylock => (Procedure::PythonPylock, "pylock.toml"),
             EnvKind::RRenv => (Procedure::RRenv, "renv.lock"),
+            EnvKind::RustCargo => return Err(crate::env::rust_cargo::not_built_yet()),
         };
         let build = |make: fn(openseat_types::id::BuildId, String) -> Operation| {
             make(job.build_id, job.environment_key.clone())

@@ -357,6 +357,12 @@ impl DeployConfig {
                     .iter()
                     .map(|t| t.name.clone())
                     .collect(),
+                rust_versions: config
+                    .interpreters
+                    .rust
+                    .iter()
+                    .map(|i| i.version.clone())
+                    .collect(),
             },
             timeouts,
             retention: RetentionPeriods {

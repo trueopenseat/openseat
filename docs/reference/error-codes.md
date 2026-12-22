@@ -112,6 +112,8 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | --- | --- | --- |
 | [`restore.package_build_failed`](../troubleshooting.md#restorepackage_build_failed) | none | bundle |
 | [`restore.unsupported_source`](../troubleshooting.md#restoreunsupported_source) | none | bundle |
+| [`restore.lockfile_outdated`](../troubleshooting.md#restorelockfile_outdated) | none | bundle |
+| [`restore.lockfile_version`](../troubleshooting.md#restorelockfile_version) | none | bundle |
 | [`restore.interpreter_unavailable`](../troubleshooting.md#restoreinterpreter_unavailable) | none | operator |
 | [`restore.repository_denied`](../troubleshooting.md#restorerepository_denied) | none | operator |
 | [`restore.repository_unreachable`](../troubleshooting.md#restorerepository_unreachable) | none | operator |

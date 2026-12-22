@@ -379,6 +379,7 @@ pub fn judge(
         os: field("ID"),
         os_version: field("VERSION_ID"),
         arch,
+        libc: None,
     })
 }
 
@@ -982,7 +983,8 @@ mod tests {
             Platform {
                 os: "debian".into(),
                 os_version: "12".into(),
-                arch: "x86_64".into()
+                arch: "x86_64".into(),
+                libc: None,
             }
         );
         assert!(

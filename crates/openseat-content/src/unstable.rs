@@ -19,6 +19,22 @@ const ARGUMENTS: &[(&str, &str)] = &[
 /// The functions that are unstable parts.
 const CALLS: &[(&str, &str)] = &[("step", "build = [step(...)]")];
 
+/// The attributes that are unstable parts: the name of the object, the
+/// attribute, and how a notice names it. `platform.rust` is read from
+/// `ctx.platform.rust`.
+const ATTRIBUTES: &[(&str, &str, &str)] = &[("platform", "rust", "ctx.platform.rust")];
+
+/// The name that ends just before the `.` at `dot`: `platform` in
+/// `ctx.platform.rust`.
+fn object_before(text: &str, dot: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = dot;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    &text[start..dot]
+}
+
 /// Skips a string literal that starts at `at`, where `bytes[at]` is its
 /// quote. Returns the index after it.
 fn skip_string(bytes: &[u8], at: usize) -> usize {
@@ -83,18 +99,29 @@ pub(crate) fn scan(text: &str) -> Vec<String> {
                 let follows = bytes.get(next).copied();
                 let assigns = follows == Some(b'=') && bytes.get(next + 1) != Some(&b'=');
                 let part = if attribute {
-                    None
+                    ATTRIBUTES
+                        .iter()
+                        .find(|(object, name, _)| {
+                            *name == word && *object == object_before(text, start - 1)
+                        })
+                        .map(|(_, _, part)| *part)
                 } else if depth > 0 && assigns {
-                    ARGUMENTS.iter().find(|(name, _)| *name == word)
+                    ARGUMENTS
+                        .iter()
+                        .find(|(name, _)| *name == word)
+                        .map(|(_, part)| *part)
                 } else if follows == Some(b'(') {
-                    CALLS.iter().find(|(name, _)| *name == word)
+                    CALLS
+                        .iter()
+                        .find(|(name, _)| *name == word)
+                        .map(|(_, part)| *part)
                 } else {
                     None
                 };
-                if let Some((_, part)) = part
+                if let Some(part) = part
                     && !found.iter().any(|f| f == part)
                 {
-                    found.push((*part).to_owned());
+                    found.push(part.to_owned());
                 }
             }
             _ => i += 1,

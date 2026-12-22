@@ -335,6 +335,7 @@ impl Images {
             interpreters: InterpretersConfig {
                 python: image.python.clone(),
                 r: image.r.clone(),
+                rust: Vec::new(),
             },
             tools: image.tools.clone(),
             r_platform: image.r_platform.clone(),

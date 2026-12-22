@@ -678,6 +678,7 @@ pub fn platform() -> Platform {
         os: "testos".into(),
         os_version: "1".into(),
         arch: "x86_64".into(),
+        libc: None,
     }
 }
 

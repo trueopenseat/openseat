@@ -63,6 +63,7 @@ pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput
         ("python_versions", versions(&input.platform.python_versions)),
         ("r_versions", versions(&input.platform.r_versions)),
         ("tools", versions(&input.platform.tools)),
+        ("rust", versions(&input.platform.rust_versions)),
     ]));
     // Name to type, such as {"region": "string"}; empty without
     // declarations.

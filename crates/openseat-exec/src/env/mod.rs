@@ -8,11 +8,14 @@
 //! at any point leaves a directory without a record, which the next build
 //! of the same key removes and replaces.
 
+pub mod cargo_lock;
 pub mod elf;
 pub mod interpreters;
 pub mod lock_hosts;
 pub mod python_uv;
 pub mod r_renv;
+pub mod rust_cargo;
+pub mod toolchain;
 
 use crate::backend::{
     BoxFuture, EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error,
@@ -57,6 +60,18 @@ pub struct Platform {
     pub os_version: String,
     /// The processor architecture, such as `x86_64`.
     pub arch: String,
+    /// The C library, when it is glibc and its version is known. A record
+    /// written before the platform learned it has none, and is judged on
+    /// the three fields above alone (RS-33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libc: Option<Libc>,
+}
+
+/// A C library: its name (`glibc`) and its version (`2.39`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Libc {
+    pub name: String,
+    pub version: String,
 }
 
 impl Platform {
@@ -65,7 +80,13 @@ impl Platform {
         let text = std::fs::read_to_string("/etc/os-release")
             .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
             .unwrap_or_default();
-        Self::from_os_release(&text, std::env::consts::ARCH)
+        let mut platform = Self::from_os_release(&text, std::env::consts::ARCH);
+        platform.libc =
+            elf::sandbox_glibc(Path::new("/"), &platform.arch).map(|(_, version)| Libc {
+                name: "glibc".to_owned(),
+                version: version.to_string(),
+            });
+        platform
     }
 
     /// The platform that an `os-release` file describes.
@@ -81,6 +102,7 @@ impl Platform {
             os: field("ID").unwrap_or_else(|| "unknown".to_owned()),
             os_version: field("VERSION_ID").unwrap_or_else(|| "unknown".to_owned()),
             arch: arch.to_owned(),
+            libc: None,
         }
     }
 }
@@ -131,6 +153,24 @@ pub struct KeyInput<'a> {
     /// that the keys of kinds without images are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<&'a str>,
+    /// What only a Rust environment's key covers. Without it every key is
+    /// what it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust: Option<RustKey<'a>>,
+}
+
+/// The parts of a Rust environment's key besides the common ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RustKey<'a> {
+    /// The platform's C library: `glibc 2.39`, or `none`.
+    pub libc: &'a str,
+    /// The digest of the sources a build copies.
+    pub source: &'a str,
+    /// [`rust_cargo::Selection::canonical`].
+    pub selection: &'a str,
+    /// The vendor directory, or empty.
+    pub vendor: &'a str,
+    pub registries: &'a [String],
 }
 
 /// The environment key: SHA-256, as lower-case hexadecimal, over the parts
@@ -153,6 +193,9 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
     part("platform.os", &input.platform.os);
     part("platform.os_version", &input.platform.os_version);
     part("platform.arch", &input.platform.arch);
+    if let Some(rust) = &input.rust {
+        part("platform.libc", rust.libc);
+    }
     if let Some(image) = input.image {
         part("platform.image", image);
     }
@@ -172,6 +215,15 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
             .map(|s| s.to_string())
             .unwrap_or_default(),
     );
+    if let Some(rust) = &input.rust {
+        part("source", rust.source);
+        part("selection", rust.selection);
+        part("vendor", rust.vendor);
+        part("registries", &rust.registries.len().to_string());
+        for registry in rust.registries {
+            part("registry", registry);
+        }
+    }
     hex(&hasher.finalize())
 }
 
@@ -225,10 +277,32 @@ pub struct EnvRecord {
     pub built_at: i64,
 }
 
+/// Whether the key of an environment of this kind covers the platform's C
+/// library (RS-33). Only then is a change of the C library a change of
+/// platform: a Python or R environment is judged on `os`, `os_version` and
+/// `arch` alone. The match has no `_` arm, so a new kind must choose.
+pub fn kind_uses_libc(kind: EnvKind) -> bool {
+    match kind {
+        EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => false,
+        EnvKind::RustCargo => true,
+    }
+}
+
 /// Whether an environment was built for another platform than `now`. Such
-/// an environment is not used; its spaces show `platform_changed`.
+/// an environment is not used; its spaces show `platform_changed`. The C
+/// library the record holds is information: it counts only for a kind whose
+/// key covers it ([`kind_uses_libc`]), and then only when the record has
+/// one.
 pub fn platform_changed(record: &EnvRecord, now: &Platform) -> bool {
-    record.platform != *now
+    let then = &record.platform;
+    then.os != now.os
+        || then.os_version != now.os_version
+        || then.arch != now.arch
+        || (kind_uses_libc(record.kind)
+            && then
+                .libc
+                .as_ref()
+                .is_some_and(|libc| now.libc.as_ref() != Some(libc)))
 }
 
 /// Server settings that builds need.
@@ -246,6 +320,10 @@ pub struct BuildSettings {
     pub python: Vec<Interpreter>,
     /// `interpreters.r`.
     pub r: Vec<Interpreter>,
+    /// `interpreters.rust`.
+    pub rust: Vec<Interpreter>,
+    /// `repositories.cargo`.
+    pub cargo_repository: String,
     /// The time limit of one build.
     pub timeout: Duration,
     /// How many builds may run at once on this server.
@@ -278,6 +356,8 @@ impl Default for BuildSettings {
             r_repository: String::new(),
             python: Vec::new(),
             r: Vec::new(),
+            rust: Vec::new(),
+            cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,
             backend: "process".to_owned(),
@@ -336,6 +416,17 @@ pub struct BuildJob {
 /// space, the bundle and every step, and the environment is private to
 /// the space (core specification, section 7). Without steps the spec is
 /// returned as it is, with the key every release has computed.
+/// A Rust environment is the Hub's own build: it takes no steps.
+pub fn refuse_steps_for_rust(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
+    if matches!(plan, EnvironmentPlan::RustCargo { .. }) && !steps.is_empty() {
+        return Err(Error::new(
+            ErrorCode::PlanScriptError,
+            "rust_cargo() takes no build steps; the build is the Hub's",
+        ));
+    }
+    Ok(())
+}
+
 pub fn with_steps(
     mut spec: EnvironmentSpec,
     steps: &[PlanStep],
@@ -889,6 +980,7 @@ pub fn plan_on_image(
     };
     let builder = EnvBuilder::with_platform(layout.clone(), settings, image.platform.clone())
         .with_uv_version(uv_version);
+    refuse_steps_for_rust(plan, steps)?;
     let spec = builder.plan_in_image(plan, bundle_dir, space, &image.id)?;
     Ok(with_steps(spec, steps, bundle_dir, bundle))
 }
@@ -904,6 +996,8 @@ pub struct EnvBuilder {
     building: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     slots: BuildSlots,
     uv_version: OnceLock<String>,
+    /// The Rust toolchains probed so far, by the path of their `cargo`.
+    toolchains: Mutex<HashMap<PathBuf, toolchain::Toolchain>>,
     /// How many builds actually ran, for tests of reuse.
     builds_run: AtomicU64,
 }
@@ -934,6 +1028,7 @@ impl EnvBuilder {
             platform,
             building: Mutex::new(HashMap::new()),
             uv_version: OnceLock::new(),
+            toolchains: Mutex::new(HashMap::new()),
             builds_run: AtomicU64::new(0),
         }
     }
@@ -1035,6 +1130,17 @@ impl EnvBuilder {
         let (lockfile_name, wanted, expect_r) = match plan {
             EnvironmentPlan::PythonUv { lockfile, python } => (lockfile, python, false),
             EnvironmentPlan::RRenv { lockfile, r } => (lockfile, r, true),
+            // A Rust environment is never in an image and is private to
+            // its space; it plans in its own module.
+            EnvironmentPlan::RustCargo { .. } => {
+                if image.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::PlanToolUnavailable,
+                        "a Rust environment is not built in an image in this release. Deploy it on a `systemd` or `process` backend",
+                    ));
+                }
+                return self.plan_rust(plan, bundle_dir, space_id);
+            }
         };
         let kind = Path::new(lockfile_name)
             .file_name()
@@ -1135,6 +1241,7 @@ impl EnvBuilder {
             tool_version: &tool_version,
             private_space_id,
             image,
+            rust: None,
         });
         Ok(EnvironmentSpec {
             steps: Vec::new(),
@@ -1149,6 +1256,7 @@ impl EnvBuilder {
             space_id,
             private_space_id,
             image: image.map(str::to_owned),
+            rust: None,
         })
     }
 
@@ -1668,6 +1776,9 @@ impl EnvBuilder {
         runner: &impl BuildRunner,
         lease: &Lease,
     ) -> Result<()> {
+        if spec.kind == EnvKind::RustCargo {
+            return Err(rust_cargo::not_built_yet());
+        }
         // The lockfile is read again: a spec may be older than the file, and
         // the checks must hold for what is built.
         let text = read_lockfile(&spec.lockfile)?;
@@ -1723,6 +1834,7 @@ impl EnvBuilder {
         let mut job = match spec.kind {
             EnvKind::PythonUvLock | EnvKind::PythonPylock => python_uv::job(&inputs)?,
             EnvKind::RRenv => r_renv::job(&inputs)?,
+            EnvKind::RustCargo => return Err(rust_cargo::not_built_yet()),
         };
         job.extra = extra_steps(spec, env_dir)?;
         job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
@@ -2858,6 +2970,7 @@ mod tests {
             os: "ubuntu".into(),
             os_version: "24.04".into(),
             arch: "x86_64".into(),
+            libc: None,
         }
     }
 
@@ -2910,6 +3023,7 @@ mod tests {
                 tool_version: &self.tool,
                 private_space_id: self.space,
                 image: self.image.as_deref(),
+                rust: None,
             })
         }
     }
@@ -2941,6 +3055,7 @@ mod tests {
             image: None,
             before_replacing: None,
             taking_up: None,
+            rust: None,
         }
     }
 
@@ -3280,6 +3395,7 @@ mod tests {
                         os: "debian".into(),
                         os_version: "13".into(),
                         arch: "aarch64".into(),
+                        libc: None,
                     };
                     p.repositories.clear();
                 }),
@@ -3291,6 +3407,106 @@ mod tests {
             change(&mut parts);
             assert_eq!(parts.key(), recorded, "{name}");
         }
+    }
+
+    #[test]
+    fn a_python_or_r_environment_keeps_its_key_and_its_record_after_the_platform_learns_its_c_library()
+     {
+        let glibc = |version: &str| Libc {
+            name: "glibc".into(),
+            version: version.into(),
+        };
+        // The keys of two environments as the release before this one wrote
+        // them: the platform's C library is not a part of the key.
+        let mut python = Parts::new();
+        python.platform.libc = Some(glibc("2.39"));
+        assert_eq!(
+            python.key(),
+            "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9"
+        );
+        let mut r = Parts::new();
+        r.kind = EnvKind::RRenv;
+        r.version = "4.4.1".into();
+        r.path = "/opt/R/4.4.1/bin/Rscript".into();
+        r.repositories = vec!["https://packagemanager.example/cran".into()];
+        r.tool = "renv 1.1.5".into();
+        r.platform.libc = Some(glibc("2.40"));
+        assert_eq!(
+            r.key(),
+            "b8f8b0bac685dd26040d009684baa5e3cfdf19f9358444eace4759adfd49f1ff"
+        );
+
+        // A record the release before wrote has no `libc`.
+        let before = serde_json::json!({
+            "key": "a".repeat(64),
+            "kind": "python_uv_lock",
+            "platform": {"os": "ubuntu", "os_version": "24.04", "arch": "x86_64"},
+            "interpreter": {"version": "3.13.1", "path": "/usr/bin/python3.13"},
+            "private_space_id": null,
+            "built_at": 1,
+        });
+        let record: EnvRecord = serde_json::from_value(before).unwrap();
+        assert_eq!(record.platform.libc, None);
+        let now = |libc: Option<Libc>| Platform { libc, ..platform() };
+        assert!(!platform_changed(&record, &now(Some(glibc("2.39")))));
+        assert!(!platform_changed(&record, &now(None)));
+        assert!(platform_changed(
+            &record,
+            &Platform {
+                arch: "aarch64".into(),
+                ..now(Some(glibc("2.39")))
+            }
+        ));
+        // A record this release wrote holds the C library, and it is
+        // information only: the key of a Python or R environment does not
+        // cover it, so a newer glibc, or none found, changes nothing.
+        let mut with = record.clone();
+        with.platform.libc = Some(glibc("2.39"));
+        assert!(!platform_changed(&with, &now(Some(glibc("2.39")))));
+        assert!(!platform_changed(&with, &now(Some(glibc("2.40")))));
+        assert!(!platform_changed(&with, &now(None)));
+        for kind in [EnvKind::PythonPylock, EnvKind::RRenv] {
+            let mut other = with.clone();
+            other.kind = kind;
+            assert!(!platform_changed(&other, &now(Some(glibc("2.40")))));
+            assert!(!kind_uses_libc(kind));
+        }
+        // The operating system still counts.
+        assert!(platform_changed(
+            &with,
+            &Platform {
+                os_version: "26.04".into(),
+                ..now(Some(glibc("2.39")))
+            }
+        ));
+    }
+
+    #[test]
+    fn a_platform_with_a_c_library_writes_it_and_one_without_writes_nothing() {
+        let without = serde_json::to_value(platform()).unwrap();
+        assert!(without.get("libc").is_none(), "{without}");
+        let with = serde_json::to_value(Platform {
+            libc: Some(Libc {
+                name: "glibc".into(),
+                version: "2.39".into(),
+            }),
+            ..platform()
+        })
+        .unwrap();
+        assert_eq!(
+            with["libc"],
+            serde_json::json!({"name": "glibc", "version": "2.39"})
+        );
+        // The platform of this host knows its C library when it has one.
+        let here = Platform::detect();
+        if let Some(libc) = &here.libc {
+            assert_eq!(libc.name, "glibc");
+            assert!(libc.version.contains('.'));
+        }
+        assert_eq!(
+            Platform::from_os_release("ID=ubuntu\n", "x86_64").libc,
+            None
+        );
     }
 
     #[test]
@@ -3779,6 +3995,7 @@ mod tests {
             tool_version: "uv 0.11.0",
             private_space_id: plain.private_space_id,
             image,
+            rust: None,
         };
         assert_eq!(plain.key, environment_key(&input(None)));
         assert_eq!(inside.key, environment_key(&input(Some(&id))));

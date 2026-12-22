@@ -725,6 +725,12 @@ planned, a content type that runs build steps of its own: the backend does
 not run them in this release. Deploy that content on a backend of another
 kind. See [Podman](podman.md).
 
+Rust content is refused with this code on a `podman` or `kubernetes` backend
+when the deployment is planned: those backends do not build Rust in this
+release. Deploy it on a `systemd` or `process` backend. On a backend that
+does build Rust, the same code says that this release does not build Rust
+environments yet, or that a Rust environment is not built in an image.
+
 ### `plan.mode_unsupported`
 
 HTTP none. Fault: operator.
@@ -765,6 +771,32 @@ HTTP none. Fault: bundle.
 The lockfile takes a package from a kind of source the Hub does not install
 from, such as a local path, a Git repository or an editable install. Publish
 the package to a package index, or use a released version.
+
+For Rust, this code is given when `Cargo.lock` holds a crate with no
+checksum, a crate from a registry that `hub.toml` does not list, a source
+that is not `git+https://` (such as `git+ssh://`), a Git source that does not
+name a locked commit of 40 hexadecimal characters, or a source whose address
+holds a user name, a space, a quote or a control character. Use crates.io, a
+registry the operator lists, or `git+https://` with a commit in
+`Cargo.lock`.
+
+### `restore.lockfile_outdated`
+
+HTTP none. Fault: bundle.
+
+Cargo would change `Cargo.lock`, so it does not match `Cargo.toml`. A Rust
+build never changes the lockfile. Run `cargo update -w` or `cargo build`
+locally, commit the new `Cargo.lock`, and deploy again.
+
+### `restore.lockfile_version`
+
+HTTP none. Fault: bundle.
+
+The lockfile's version is one the chosen toolchain or the Hub does not read.
+Version 4 needs Rust 1.78 or later: name a newer toolchain in
+`[runtime] rust`, or write the file again with `cargo +1.77
+generate-lockfile`. A lockfile version newer than 4 is newer than this Hub
+reads: write it again with a Cargo of 1.97 or older.
 
 ### `restore.interpreter_unavailable`
 

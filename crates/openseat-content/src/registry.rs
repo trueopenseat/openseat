@@ -78,6 +78,10 @@ pub struct Platform {
     /// The names of the tools the operator lists, such as `quarto`.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// The `version` texts of the listed Rust toolchains, in the
+    /// configuration's order: `ctx.platform.rust`.
+    #[serde(default)]
+    pub rust_versions: Vec<String>,
 }
 
 /// A content type that fits a bundle.

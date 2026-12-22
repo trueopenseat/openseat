@@ -526,6 +526,7 @@ mod tests {
                 os: "ubuntu".into(),
                 os_version: "24.04".into(),
                 arch: "x86_64".into(),
+                libc: None,
             },
             interpreters: Default::default(),
             tools: Default::default(),

@@ -109,6 +109,46 @@ See the status and the known limitations in the [README](./README.md).
   running them: the machine, the linking, the libraries it needs and the
   glibc version it needs or defines. Nothing uses this yet; it is the first
   piece of Rust application hosting.
+- The configuration can list Rust toolchains, `[[interpreters.rust]]`
+  (each the path of a toolchain's own `cargo`; a rustup proxy is refused),
+  and name the Cargo registry, `repositories.cargo`. `openseat-hub check`
+  runs each toolchain and looks for the C linker and the C library. Without
+  these keys nothing changes.
+- `openseat-hub detect-interpreters` also lists the Rust toolchains of a
+  rustup home (`$RUSTUP_HOME`, else `$HOME/.rustup`), each by its own
+  `cargo`. A Hub whose only interpreters are Rust toolchains is accepted.
+- The platform of an environment record now holds the C library (`glibc`
+  and its version) when it is known. It is information: a Python or R
+  environment keeps its key and its record, is never judged on it and is not
+  built again. Only a kind whose key covers the C library, which a later
+  piece adds for Rust, counts a change of it. A definition can read
+  `ctx.platform.rust`, the list of the listed Rust toolchains' versions; it
+  is named among the unstable parts.
+- The Hub reads `Cargo.lock` files: every lockfile version, their
+  checksums and the hosts they need. Nothing builds Rust yet. There are two
+  new error codes, `restore.lockfile_outdated` and
+  `restore.lockfile_version`.
+- The Hub can plan a `rust_cargo` environment: it chooses the toolchain
+  from the listed ones (the newest release, a version range, `beta` or a
+  dated `nightly-`), reads the source of the bundle (leaving out
+  `openseat.toml`, `target/` at the root and every `.cargo/` directory, and
+  refusing links), and builds a key from the source, the selection, the
+  toolchain, the C library and the space. A bin, package, feature, profile or
+  vendor name that Cargo could read as an option is refused. Nothing builds
+  Rust yet: a plan ends with `plan.tool_unavailable`. An environment of
+  Python or R keeps its key. The build steps of a `rust_cargo` plan are
+  refused.
+- A `podman` or `kubernetes` backend refuses Rust content at plan, before
+  anything is made: `plan.tool_unavailable`, with the advice to deploy it on a
+  `systemd` or `process` backend. This holds for each way a plan is asked
+  for, and a Rust environment is not planned in an image.
+- `Cargo.lock` is read more strictly: the host of a Git source is read as a
+  registry's is (no user name, a numeric port, a lower-case host name), a
+  source with a space, a quote or a control character is refused, and the
+  branch, tag or revision of a Git source is percent-decoded. A vendor
+  directory must be a plain relative path of the bundle, not `target` or
+  under `.cargo`, and its parts may hold only letters, digits, `.`, `_` and
+  `-`. A lockfile version that is not read is told as it is written.
 
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.

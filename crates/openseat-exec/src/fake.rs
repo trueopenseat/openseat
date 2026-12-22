@@ -2828,6 +2828,7 @@ mod tests {
             space_id: SpaceId::new(),
             private_space_id: None,
             image: None,
+            rust: None,
         };
         let (sink, lines) = LogSink::collect();
         let first = Backend::prepare(&fake, env.clone(), sink).await.unwrap();
