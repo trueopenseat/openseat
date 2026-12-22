@@ -3,8 +3,12 @@ use axum::response::Response;
 use axum::{Router, http::HeaderMap, routing::get};
 use tokio::net::UnixListener;
 
+/// What the program answers, and says of itself in each echo, so that a
+/// test can tell which version a connection is held by.
+const GREETING: &str = "hello";
+
 async fn root() -> &'static str {
-    "hello"
+    GREETING
 }
 
 async fn healthz() -> &'static str {
@@ -27,14 +31,14 @@ async fn prefix(uri: axum::http::Uri) -> String {
     )
 }
 
-/// Answers each text message with `echo` and the text: a connection that
+/// Answers each text message with `echo`, the text and the greeting: a connection that
 /// stays open for as long as the client wants.
 async fn echo(upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(|mut socket| async move {
         while let Some(Ok(message)) = socket.recv().await {
             if let Message::Text(text) = message
                 && socket
-                    .send(Message::Text(format!("echo {text}").into()))
+                    .send(Message::Text(format!("echo {text} from {GREETING}").into()))
                     .await
                     .is_err()
             {

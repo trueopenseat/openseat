@@ -94,6 +94,156 @@ fn ready_instances(hub: &Hub, space: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What `systemctl show` says of a unit that is stopping or stopped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Snapshot {
+    load: String,
+    active: String,
+    result: String,
+    exit_code: String,
+    exit_status: String,
+    /// When the stop began, and when the unit was over, in microseconds.
+    stopping: u64,
+    stopped: u64,
+}
+
+fn snapshot(unit: &str) -> Snapshot {
+    let shown = systemctl(&[
+        "show",
+        unit,
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+        "-p",
+        "Result",
+        "-p",
+        "ExecMainCode",
+        "-p",
+        "ExecMainStatus",
+        "-p",
+        "ActiveExitTimestampMonotonic",
+        "-p",
+        "InactiveEnterTimestampMonotonic",
+    ]);
+    let value = |name: &str| {
+        shown
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Snapshot {
+        load: value("LoadState"),
+        active: value("ActiveState"),
+        result: value("Result"),
+        exit_code: value("ExecMainCode"),
+        exit_status: value("ExecMainStatus"),
+        stopping: value("ActiveExitTimestampMonotonic").parse().unwrap_or(0),
+        stopped: value("InactiveEnterTimestampMonotonic")
+            .parse()
+            .unwrap_or(0),
+    }
+}
+
+/// Whether the program ended on SIGTERM by itself, within the time a unit
+/// is given (`UNIT_STOP_TIME`), after which systemd sends SIGKILL. `shown`
+/// is the last look at the unit while it was loaded, `journal` what the
+/// journal says of it (empty when it cannot be read).
+fn judge_stop(shown: &Snapshot, journal: &str) -> Result<(), String> {
+    if shown.result == "timeout" || shown.exit_status == "9" {
+        return Err(format!(
+            "the program was killed, not ended by SIGTERM: {shown:?}"
+        ));
+    }
+    if journal.contains("timed out") || journal.contains("SIGKILL") {
+        return Err(format!("the journal says the unit was killed:\n{journal}"));
+    }
+    let said_clean = journal.contains("Deactivated successfully");
+    let measured = shown.stopping > 0 && shown.stopped >= shown.stopping;
+    if measured {
+        // Exited by itself with status 0 (code 1), or killed by SIGTERM
+        // (code 2, status 15).
+        let by_itself = shown.exit_code == "1" && shown.exit_status == "0";
+        let by_term = shown.exit_code == "2" && shown.exit_status == "15";
+        if shown.result != "success" || !(by_itself || by_term) {
+            return Err(format!(
+                "the program did not end cleanly on SIGTERM: {shown:?}"
+            ));
+        }
+        let took = Duration::from_micros(shown.stopped - shown.stopping);
+        if took > openseat_types::helper_protocol::UNIT_STOP_TIME {
+            return Err(format!(
+                "the program took {took:?} from SIGTERM to its end; a unit is given {:?}",
+                openseat_types::helper_protocol::UNIT_STOP_TIME
+            ));
+        }
+        Ok(())
+    } else if said_clean {
+        // The unit was gone before it could be read; the journal has it.
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot tell how the program ended: the unit was gone ({shown:?}) and the journal \
+             has nothing: {journal:?}"
+        ))
+    }
+}
+
+fn journal_of(unit: &str) -> String {
+    let output = std::process::Command::new("journalctl")
+        .args(["-u", unit, "--no-pager", "-o", "cat"])
+        .output();
+    output
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod judging {
+    use super::*;
+
+    fn clean() -> Snapshot {
+        Snapshot {
+            load: "loaded".into(),
+            active: "inactive".into(),
+            result: "success".into(),
+            exit_code: "1".into(),
+            exit_status: "0".into(),
+            stopping: 1_000_000,
+            stopped: 1_400_000,
+        }
+    }
+
+    #[test]
+    fn a_program_that_ignores_sigterm_does_not_pass() {
+        judge_stop(&clean(), "").unwrap();
+        // Ended by SIGTERM itself.
+        let mut term = clean();
+        term.exit_code = "2".into();
+        term.exit_status = "15".into();
+        judge_stop(&term, "").unwrap();
+        // Killed after the unit's time, as a program that ignores SIGTERM is.
+        let mut killed = clean();
+        killed.result = "timeout".into();
+        killed.exit_code = "2".into();
+        killed.exit_status = "9".into();
+        killed.stopped = killed.stopping + 2_000_000;
+        assert!(judge_stop(&killed, "").is_err());
+        let mut late = clean();
+        late.stopped = late.stopping + 2_500_000;
+        assert!(judge_stop(&late, "").is_err());
+        // Gone before it was read, and the journal says it was killed or nothing.
+        let gone = Snapshot {
+            load: "not-found".into(),
+            ..Snapshot::default()
+        };
+        assert!(judge_stop(&gone, "").is_err());
+        assert!(judge_stop(&gone, "State 'stop-sigterm' timed out. Killing.").is_err());
+        judge_stop(&gone, "Deactivated successfully.").unwrap();
+    }
+}
+
 fn get(hub: &Hub, space: &str, path: &str) -> common::Reply {
     let bearer = format!("Bearer {}", hub.token("admin"));
     hub.space(space, "GET", path, &[("Authorization", &bearer)])
@@ -155,16 +305,24 @@ impl Held {
                         let _ = reply.send(Err(format!("cannot send: {e}")));
                         return;
                     }
-                    let answer = tokio::time::timeout(Duration::from_secs(20), socket.next()).await;
-                    let _ = reply.send(match answer {
-                        Ok(Some(Ok(Message::Text(answer)))) => Ok(answer.to_string()),
-                        other => Err(format!("no answer: {other:?}")),
-                    });
+                    // The proxy sends a Ping now and then: only a Text frame
+                    // is the answer. The library answers a Ping itself.
+                    let answer = tokio::time::timeout(Duration::from_secs(20), async {
+                        loop {
+                            match socket.next().await {
+                                Some(Ok(Message::Text(answer))) => return Ok(answer.to_string()),
+                                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                                other => return Err(format!("no answer: {other:?}")),
+                            }
+                        }
+                    })
+                    .await;
+                    let _ = reply.send(answer.unwrap_or_else(|_| Err("no answer in time".into())));
                 }
             });
         });
         let held = Held { send, answers };
-        assert_eq!(held.say("one"), "echo one");
+        assert_eq!(held.say("one"), "echo one from hello");
         held
     }
 
@@ -199,13 +357,7 @@ fn rust_axum_is_served_on_systemd_and_ends_on_sigterm() {
     }
     let hub = started(&toolchain);
     let space = "rust-axum-fixture";
-    let stop_grace = Duration::from_secs(5);
-    let dir = project(
-        &hub,
-        "rust-axum",
-        space,
-        "\n[capacity]\nstop_grace = \"5s\"\n",
-    );
+    let dir = project(&hub, "rust-axum", space, "");
     let first = admin(&hub, Some(&dir), &["deploy"]).ok();
     // The fetch goes through the proxy, which names the hosts it carried
     // for; the compile has no network (CUJ-RS1).
@@ -237,42 +389,36 @@ fn rust_axum_is_served_on_systemd_and_ends_on_sigterm() {
     assert!(text.contains("\"hello\""));
     std::fs::write(&main, text.replace("\"hello\"", "\"hello again\"")).unwrap();
     admin(&hub, Some(&dir), &["deploy"]).ok();
-    // The new version answers; the old connection still does.
+    // The new version answers; the old connection is still held by the
+    // old version, whose unit is running.
     assert_eq!(get(&hub, space, "/").text(), "hello again");
-    assert_eq!(held.say("two"), "echo two");
+    assert_eq!(held.say("two"), "echo two from hello");
+    assert_eq!(property(&old_unit, "ActiveState"), "active");
 
-    // When the connection ends, the old instance is asked to stop; it
-    // ends within `stop_grace` of the SIGTERM.
+    // When the connection ends, the old instance is asked to stop. Its
+    // program ends on SIGTERM by itself, within the time a unit is given.
+    assert_eq!(property(&old_unit, "ActiveState"), "active");
     held.close();
     let begun = Instant::now();
-    let ended = loop {
-        let state = property(&old_unit, "ActiveState");
-        if state != "active" && state != "deactivating" {
-            break state;
+    let mut last_loaded = snapshot(&old_unit);
+    loop {
+        let now = snapshot(&old_unit);
+        if now.load == "loaded" {
+            last_loaded = now.clone();
+        }
+        if now.load != "loaded" || (now.active != "active" && now.active != "deactivating") {
+            break;
         }
         assert!(
             begun.elapsed() < Duration::from_secs(120),
             "the old instance did not stop: {}",
             systemctl(&["status", &old_unit, "--no-pager"])
         );
-        std::thread::sleep(Duration::from_millis(250));
-    };
-    assert!(ended == "inactive" || ended == "failed", "{ended}");
-    // `ActiveExitTimestamp` is when the stop began, and the SIGTERM went
-    // out with it; `InactiveEnterTimestamp` is when the unit was over.
-    let micros = |name: &str| -> u64 {
-        property(&old_unit, name)
-            .parse()
-            .unwrap_or_else(|_| panic!("{name} of {old_unit} is not a number"))
-    };
-    let stopping = micros("ActiveExitTimestampMonotonic");
-    let stopped = micros("InactiveEnterTimestampMonotonic");
-    let took = Duration::from_micros(stopped.saturating_sub(stopping));
-    assert!(
-        took <= stop_grace,
-        "the old instance took {took:?} from SIGTERM to its end; stop_grace is {stop_grace:?}"
-    );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    judge_stop(&last_loaded, &journal_of(&old_unit)).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(ready_instances(&hub, space).len(), 1);
+    assert_eq!(get(&hub, space, "/").text(), "hello again");
 }
 
 #[test]
@@ -290,7 +436,7 @@ fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
     assert_eq!(instances.len(), 1, "{instances:?}");
     let unit = common::host_unit('i', &instances[0]);
 
-    // The unit's user is the space's: the owner of the space's directory
+    // The unit's user is the space's: the owner of the space's data directory
     // in the helper's data directory, a user of the range that is neither
     // root nor the Hub's.
     let user: u32 = property(&unit, "User").parse().unwrap_or_else(|_| {
@@ -317,6 +463,7 @@ fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
         .data_dir
         .join("spaces")
         .join(&id)
+        .join("data")
         .metadata()
         .unwrap_or_else(|e| panic!("the space's directory: {e}"))
         .uid();

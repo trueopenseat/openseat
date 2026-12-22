@@ -555,6 +555,10 @@ fn empty_host_data(data: &Path) {
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
             if is_dir && HOST_DATA_DIRS.contains(&name.as_str()) {
                 clear(&path, &format!("{name}/"));
+            } else if is_dir && name == "probes" {
+                // The probe runs' own, owned by their users: the Hub's user
+                // can neither open nor remove it.
+                continue;
             } else if is_dir {
                 // Environments and bundles are read-only.
                 let _ = Command::new("chmod")

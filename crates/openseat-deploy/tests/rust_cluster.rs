@@ -84,8 +84,12 @@ async fn rust_space(hub: &Hub, name: &str, content_type: &str) -> SpaceId {
 
 #[test]
 fn the_serial_that_knows_rust_is_never_after_this_release() {
-    // The release step freezes `RUST_KINDS_SERIAL`; `SERIAL` goes on rising.
-    const { assert!(RUST_KINDS_SERIAL <= SERIAL) };
+    // The release step freezes `RUST_KINDS_SERIAL` as a number; this only
+    // says it never passes `SERIAL`.
+    #[allow(clippy::assertions_on_constants)]
+    {
+        assert!(RUST_KINDS_SERIAL <= SERIAL);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
