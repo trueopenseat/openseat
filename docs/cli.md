@@ -733,8 +733,9 @@ throughout. The deployment is by you, with the trigger `rebuild`.
 *   An integration attached as `owner` while a space is rebuilt, without
     `--include-owner-integrations`, keeps the space as it was: that space
     is `failed` with the reason.
-*   If you are no longer an enabled administrator, the spaces not yet
-    begun are skipped with the reason.
+*   If your account is disabled or deleted, or no role of it gives the
+    permission to rebuild any more, the spaces not yet begun are skipped
+    with the reason.
 *   If the Hub cannot record the rebuild (its database fails), it tries
     again after a pause. After about a minute and a half of failures in a
     row it ends the rebuild, and the spaces not yet begun are `failed`

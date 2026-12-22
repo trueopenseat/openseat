@@ -1,7 +1,7 @@
 //! Sign-in sessions, content sessions, the code and `state` of the
 //! content-session flow, and the cookies.
 
-use crate::access::{self, SpaceAccess, Subject, Who};
+use crate::access::{self, SpaceAccess, Subject};
 use crate::{Auth, DAY, HOUR, MINUTE, SECOND, db, random_value};
 use openseat_store::model::{
     AuthCode as CodeRow, AuthCodeId, ContentSession, ContentSessionId, Millis, Session,
@@ -11,6 +11,7 @@ use openseat_store::repo::Store;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::event::Event;
 use openseat_types::id::{AddressId, SessionId, SpaceId};
+use openseat_types::permissions::Perm;
 use openseat_types::ports::{
     AuthCode, ContentSessionGrant, ContentSessionStart, ContentSessionValue, HostSessionGrant,
     Place, RedirectUrl, ReturnPath, SignPurpose, StateValue,
@@ -694,12 +695,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         let groups = store.list_groups_of_user(user.id).await.map_err(db)?;
         let rules = store.list_access_rules(space_id).await.map_err(db)?;
-        let subject = Subject {
-            user_id: user.id,
-            role: user.role,
-            groups: groups.iter().map(|g| g.id).collect(),
-        };
-        if !access::may_open(Who::User(&subject), &SpaceAccess::of(&space, &rules)) {
+        let subject = Subject::new(
+            user.id,
+            user.role,
+            groups.iter().map(|g| g.id).collect(),
+            self.roles()?,
+        );
+        if !access::space_permissions(&subject, &SpaceAccess::of(&space, &rules))
+            .contains(Perm::SpaceOpen)
+        {
             return Ok(Authorized::Denied);
         }
 

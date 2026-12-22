@@ -1988,7 +1988,7 @@ async fn create_admin(
         )
         .into());
     }
-    if !rules::may_administer(&caller.p.subject()) {
+    if !rules::holds_admin(&caller.p.subject()) {
         return Err(super::forbidden(
             "Only an administrator may change accounts, groups, integrations and backends.",
         ));
@@ -2467,7 +2467,7 @@ async fn perform_admin(
     }
     // Whatever the kind, only an administrator makes these, as the person
     // is now (the role may have changed since the review was prepared).
-    if !rules::may_administer(&person.subject()) {
+    if !rules::holds_admin(&person.subject()) {
         return Err(Error::new(
             ErrorCode::AuthForbidden,
             "Only an administrator may make this change, and this account no longer is one.",
@@ -3758,7 +3758,7 @@ pub async fn perform(
     // no more than their own account has.
     {
         let subject = person.subject();
-        if rules::may_administer(&subject) {
+        if rules::beyond_limited(&subject) {
             let now = app.now();
             // A proof given for this review (a strong one) counts as a fresh
             // sign-in, as it does for the changes of accounts and groups.
@@ -3773,17 +3773,18 @@ pub async fn perform(
                         at <= now + 60_000 && now - at <= openseat_auth::dashboard::FRESH_SIGN_IN
                     });
             if !fresh {
-                let plain = rules::without_admin_role(&subject);
+                let plain = rules::limited(&subject);
                 let stored_rules = app
                     .store
                     .list_access_rules(space.id)
                     .await
                     .map_err(|e| stopped(e.into(), 0))?;
                 let access = rules::SpaceAccess::of(&space, &stored_rules);
+                let held = rules::space_permissions(&plain, &access);
                 let allowed = if stored.iter().any(needs_owner) {
-                    rules::may_manage_access(&plain, &access)
+                    held.contains(openseat_types::permissions::Perm::SpaceAccessManage)
                 } else {
-                    rules::may_deploy(&plain, &access)
+                    held.contains(openseat_types::permissions::Perm::SpaceDeploy)
                 };
                 if !allowed {
                     return Err(stopped(

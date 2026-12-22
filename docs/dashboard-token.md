@@ -140,6 +140,15 @@ the table is refused, and a test fails until a new route has a row.
 | Performs | Starting a run (`POST /spaces/{name}/runs`), cancelling a run, cancelling a deployment, pausing and resuming a schedule. Each takes the one scope it needs and no other. |
 | Refuses everything else | `403 auth.review_required`, before anything is read or changed: every write to a setting, a secret, access, an address, a source, an integration, a user, a group, a backend or the mail settings; uploads; deploying; `POST /tokens`; the password. |
 
+The fresh sign-in is asked for what an account holds beyond its own. Through
+the dashboard, a permission that comes only from an every-space role, or any
+server permission other than `server.spaces.create`, is used only within 15
+minutes of a sign-in by proof. For the six roles of an upgrade, this is the
+rule an administrator had before. An account that holds such a role through a
+group is asked in the same way, and without a fresh sign-in the dashboard
+shows it what its own grants give: the spaces its rules and its ownership
+reach, and the public ones.
+
 The reviews of changes (piece D3a3) and the pages of the dashboard (D3b) come
 later and extend the table.
 

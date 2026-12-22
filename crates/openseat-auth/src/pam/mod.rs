@@ -22,7 +22,7 @@ use crate::token::{DEFAULT_TOKEN_LIFE, token_detail};
 use crate::{Auth, HOUR, MINUTE, SECOND, db};
 use client::{Client, Failure, Priority};
 use openseat_store::model::{
-    AttemptPolicy, Identity, LoginAttempt, LoginReservations, Millis, ServerRole, User,
+    AttemptPolicy, Identity, LoginAttempt, LoginReservations, Millis, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_telemetry::Metrics;
@@ -543,7 +543,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             let mut scopes = vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN];
             if request.admin {
                 // The password was typed just now.
-                if user.role != ServerRole::Admin {
+                if !self.user_holds_admin(&user).await? {
                     return Err(Error::new(
                         ErrorCode::AuthForbidden,
                         "Only a user with the `admin` role may ask for the `admin` scope. Sign in \

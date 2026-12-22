@@ -300,26 +300,25 @@ pub(in crate::api) fn dashboard_scopes(
         Dash::Read if READ_AS_ADMIN.contains(&row.route) => {
             // A read that shows an administrator more (the node of a pod):
             // the admin scope only with a fresh sign-in; nothing is refused.
-            if access::may_administer(&p.subject()) && p.has_fresh_dashboard_sign_in(now) {
+            if access::beyond_limited(&p.subject()) && p.has_fresh_dashboard_sign_in(now) {
                 scopes.push(TokenScope::Admin);
             }
         }
-        Dash::Read if matches!(row.need, Need::Server(_)) => {
-            // An administrator's read: only for a session that signed in by
-            // proof a short while ago (C7). Anyone else is answered as
-            // their role says, which for these routes is a refusal.
-            if access::may_administer(&p.subject()) {
-                if !p.has_fresh_dashboard_sign_in(now) {
-                    return Err(Error::new(
-                        ErrorCode::AuthFreshSigninRequired,
-                        "An administrator's reads need a sign-in within the last 15 minutes, \
-                         with the password or the provider asked again. Sign in again, and \
-                         the dashboard goes on.",
-                    )
-                    .into());
-                }
-                scopes.push(TokenScope::Admin);
+        Dash::Read if matches!(row.need, Need::Server(perm) if needs_a_fresh_sign_in(p, perm)) => {
+            // A read of the server that only a power beyond the account's
+            // own gives: only for a session that signed in by proof a short
+            // while ago (C7). Anyone else is answered as their role says,
+            // which for these routes is a refusal.
+            if !p.has_fresh_dashboard_sign_in(now) {
+                return Err(Error::new(
+                    ErrorCode::AuthFreshSigninRequired,
+                    "An administrator's reads need a sign-in within the last 15 minutes, \
+                     with the password or the provider asked again. Sign in again, and \
+                     the dashboard goes on.",
+                )
+                .into());
             }
+            scopes.push(TokenScope::Admin);
         }
         Dash::Read => {}
         Dash::Act => {
@@ -337,6 +336,16 @@ pub(in crate::api) fn dashboard_scopes(
         Dash::Review => return Err(openseat_auth::dashboard::review_required().into()),
     }
     Ok(scopes)
+}
+
+/// Whether the account holds the server permission through more than its
+/// limited power: then the dashboard's token uses it only within fifteen
+/// minutes of a sign-in by proof. For the seeded roles that is every server
+/// permission of an administrator and no other.
+fn needs_a_fresh_sign_in(p: &Principal, perm: Perm) -> bool {
+    let subject = p.subject();
+    access::server_permissions(&subject).contains(perm)
+        && !access::server_permissions(&access::limited(&subject)).contains(perm)
 }
 
 fn facts_of(p: &Principal, held: PermSet, is_owner: bool) -> Facts {
@@ -364,10 +373,10 @@ fn fresh_sign_in_needed() -> ApiError {
 fn effective_subject(app: &App, p: &Principal) -> access::Subject {
     let subject = p.subject();
     if p.is_dashboard()
-        && access::may_administer(&subject)
+        && access::beyond_limited(&subject)
         && !p.has_fresh_dashboard_sign_in(app.now())
     {
-        access::without_admin_role(&subject)
+        access::limited(&subject)
     } else {
         subject
     }
@@ -396,15 +405,18 @@ async fn check_space(
     // access of their own, needs the fresh sign-in of C7 when the token is
     // the dashboard's: reads and changes alike (DB-25 (3)).
     if p.is_dashboard()
-        && access::may_administer(&subject)
+        && access::beyond_limited(&subject)
         && !p.has_fresh_dashboard_sign_in(app.now())
     {
-        let plain = access::space_permissions(&access::without_admin_role(&subject), &access_of);
+        let plain = access::space_permissions(&access::limited(&subject), &access_of);
         let wanted = match need {
             Need::Space(perm) => perm,
             _ => Perm::SpaceOpen,
         };
-        if !(plain.contains(Perm::SpaceOpen) && plain.contains(wanted)) {
+        // Asked only when the role gives what the request needs and the
+        // account's own access does not; otherwise the check below
+        // answers as it would for anybody.
+        if held.contains(wanted) && !plain.contains(wanted) {
             return Err(fresh_sign_in_needed());
         }
     }
@@ -776,6 +788,7 @@ mod tests {
                 replaced_at: None,
             }),
             source_addr: None,
+            roles: openseat_auth::permissions::RoleSnapshot::seeded(),
         }
     }
 

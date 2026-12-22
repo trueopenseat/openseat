@@ -194,7 +194,7 @@ pub fn apply_rule(p: &mut Principal, rule: Rule, now: i64) -> ApiResult<()> {
         Rule::ReadAsAdmin => {
             // A read that shows an administrator more (the node of a pod):
             // the admin scope only with a fresh sign-in; nothing is refused.
-            if openseat_auth::access::may_administer(&p.subject())
+            if openseat_auth::oracle::kept::may_administer(&p.subject())
                 && p.has_fresh_dashboard_sign_in(now)
             {
                 scopes.push(TokenScope::Admin);
@@ -204,7 +204,7 @@ pub fn apply_rule(p: &mut Principal, rule: Rule, now: i64) -> ApiResult<()> {
             // An administrator's read: only for a session that signed in by
             // proof a short while ago (C7). Anyone else is answered as
             // their role says, which for these routes is a refusal.
-            if openseat_auth::access::may_administer(&p.subject()) {
+            if openseat_auth::oracle::kept::may_administer(&p.subject()) {
                 if !p.has_fresh_dashboard_sign_in(now) {
                     return Err(Error::new(
                         ErrorCode::AuthFreshSigninRequired,
@@ -245,6 +245,7 @@ mod tests {
             session_started_at: None,
             dashboard: None,
             source_addr: None,
+            roles: openseat_auth::permissions::RoleSnapshot::seeded(),
         };
         assert!(apply_rule(&mut p, Rule::Refuse, 0).is_err());
         apply_rule(&mut p, Rule::Read, 0).expect("a read");

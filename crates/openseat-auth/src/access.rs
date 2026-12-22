@@ -1,13 +1,18 @@
-//! Who may do what: server roles, the roles of a space, and visibility.
+//! Who may do what: the evaluation of the roles design over the snapshot of
+//! the roles a subject carries, and visibility.
 //!
 //! Every function here is pure: the caller loads the account, its groups
 //! and the space's rules, and asks. Token scopes are a separate question,
 //! answered by `TokenScope::allows`.
 
-use openseat_store::model::{AccessRule, Principal, ServerRole, Space, SpaceRole};
+use crate::permissions::{Power, RoleSnapshot};
+use openseat_store::model::{AccessRule, ServerRole, Space, SpaceRole};
 use openseat_types::id::{GroupId, UserId};
-use openseat_types::permissions::{Kind, Perm, PermSet};
+use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::project::Visibility;
+use std::sync::Arc;
+
+pub use crate::permissions::visitor_permissions;
 
 /// An enabled account as the rules see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +21,35 @@ pub struct Subject {
     pub role: ServerRole,
     /// The groups the account is a member of.
     pub groups: Vec<GroupId>,
+    /// The roles every answer is evaluated from: the snapshot the request
+    /// started with.
+    pub roles: Arc<RoleSnapshot>,
+    /// Whether the account is taken as it would be without a fresh sign-in
+    /// (the dashboard's token, section 3 of the design): see [`limited`].
+    pub limited: bool,
+}
+
+impl Subject {
+    /// A subject that is not limited.
+    pub fn new(
+        user_id: UserId,
+        role: ServerRole,
+        groups: Vec<GroupId>,
+        roles: Arc<RoleSnapshot>,
+    ) -> Subject {
+        Subject {
+            user_id,
+            role,
+            groups,
+            roles,
+            limited: false,
+        }
+    }
+
+    /// A subject over the seeded roles.
+    pub fn seeded(user_id: UserId, role: ServerRole, groups: Vec<GroupId>) -> Subject {
+        Subject::new(user_id, role, groups, RoleSnapshot::seeded())
+    }
 }
 
 /// Who asks.
@@ -45,189 +79,100 @@ impl<'a> SpaceAccess<'a> {
     }
 }
 
-const fn rank(role: SpaceRole) -> u8 {
-    match role {
-        SpaceRole::Unknown => 0,
-        SpaceRole::Viewer => 1,
-        SpaceRole::Collaborator => 2,
-        SpaceRole::Owner => 3,
+/// What the subject's server roles give it: the power of the snapshot, or
+/// its limited form for a subject that is [`limited`].
+pub fn power(subject: &Subject) -> Power {
+    let power = subject.roles.power(subject.role, &subject.groups);
+    if subject.limited {
+        power.limited()
+    } else {
+        power
     }
 }
 
-/// The role the subject has in the space, from its server role, ownership
-/// and the rules that name it or one of its groups. The highest wins.
-///
-/// An `admin` is an owner everywhere. An account with the server role
-/// `viewer` is never more than a viewer of a space, whatever a rule says:
-/// that role may only open spaces.
-///
-/// An account whose server role this release does not know
-/// (`ServerRole::Unknown`) has no role in any space, ownership and rules
-/// included. A rule whose role is `SpaceRole::Unknown` gives nothing.
-pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
-    match subject.role {
-        ServerRole::Unknown => return None,
-        ServerRole::Admin => return Some(SpaceRole::Owner),
-        _ => {}
-    }
-    let owned = (space.owner_id == subject.user_id).then_some(SpaceRole::Owner);
-    let granted = space
-        .rules
-        .iter()
-        .filter(|rule| match rule.principal {
-            Principal::User(id) => id == subject.user_id,
-            Principal::Group(id) => subject.groups.contains(&id),
-        })
-        .map(|rule| rule.role)
-        .filter(|role| *role != SpaceRole::Unknown);
-    let best = owned.into_iter().chain(granted).max_by_key(|r| rank(*r))?;
-    Some(match subject.role {
-        ServerRole::Viewer => SpaceRole::Viewer,
-        _ => best,
-    })
-}
-
-/// The role the rules of a space give a user by name, directly or
-/// through one of `groups`, ignoring ownership and the `admin` role: what
-/// a list of recipients means by a role (C10). An account with the server
-/// role `viewer` is never more than a viewer. An account whose server role
-/// this release does not know has none, and a rule whose role it does not
-/// know is skipped.
-pub fn named_role(
-    user: UserId,
-    role: ServerRole,
-    groups: &[GroupId],
-    rules: &[AccessRule],
-) -> Option<SpaceRole> {
-    if role == ServerRole::Unknown {
-        return None;
-    }
-    let best = rules
-        .iter()
-        .filter(|rule| match rule.principal {
-            Principal::User(id) => id == user,
-            Principal::Group(id) => groups.contains(&id),
-        })
-        .map(|rule| rule.role)
-        .filter(|role| *role != SpaceRole::Unknown)
-        .max_by_key(|r| rank(*r))?;
-    Some(match role {
-        ServerRole::Viewer => SpaceRole::Viewer,
-        _ => best,
-    })
-}
-
-fn at_least(subject: &Subject, space: &SpaceAccess<'_>, needed: SpaceRole) -> bool {
-    space_role(subject, space).is_some_and(|role| rank(role) >= rank(needed))
-}
-
-/// The subject as it would be without the `admin` role, for asking what its
-/// own access reaches (the dashboard's token needs a fresh sign-in for the
-/// rest, DB-25 (3)). Any other role is left as it is.
-pub fn without_admin_role(subject: &Subject) -> Subject {
-    let mut plain = subject.clone();
-    if plain.role == ServerRole::Admin {
-        plain.role = ServerRole::Publisher;
-    }
-    plain
-}
-
-/// Whether the visitor may open the space and see it in lists. An account
-/// whose server role this release does not know is a visitor who signed in
-/// as none: only a public space opens.
-pub fn may_open(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
-    let who = match who {
-        Who::User(subject) if subject.role == ServerRole::Unknown => Who::Anonymous,
-        other => other,
-    };
-    match (space.visibility, who) {
-        (Visibility::Public, _) => true,
-        (_, Who::Anonymous) => false,
-        (Visibility::AllUsers, Who::User(_)) => true,
-        (Visibility::Private, Who::User(subject)) => space_role(subject, space).is_some(),
-    }
-}
-
-/// Whether the subject may upload bundles, deploy, roll back and restart,
-/// and read the space's deployments, logs and events.
-pub fn may_deploy(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
-    at_least(subject, space, SpaceRole::Collaborator)
-}
-
-/// Whether the subject may change the space's settings and secrets.
-pub fn may_change_settings(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
-    at_least(subject, space, SpaceRole::Collaborator)
-}
-
-/// Whether the subject may read and change the space's access rules and
-/// visibility, and delete the space.
-pub fn may_manage_access(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
-    at_least(subject, space, SpaceRole::Owner)
-}
-
-/// Whether the subject may manage users, groups and others' tokens, and
-/// read the server's status.
-pub fn may_administer(subject: &Subject) -> bool {
-    subject.role == ServerRole::Admin
-}
-
-/// Whether the subject may create spaces.
-pub fn may_create_space(subject: &Subject) -> bool {
-    matches!(subject.role, ServerRole::Admin | ServerRole::Publisher)
-}
-
-/// The permissions the subject holds in the space.
-///
-/// Today's decisions, stated as permissions. Piece AC4 replaces the body
-/// with the evaluation of §3 of the roles design; the signature stays.
+/// The permissions the subject holds in the space (section 3, steps 5 and
+/// 6, with what a visitor holds).
 pub fn space_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet {
-    let mut held = PermSet::EMPTY;
-    if may_open(Who::User(subject), space) {
-        held = held.union(PermSet::of(&[Perm::SpaceOpen, Perm::SpaceRunsRead]));
-    }
-    if may_deploy(subject, space) {
-        held = held.union(PermSet::of(&[
-            Perm::SpaceDeploy,
-            Perm::SpaceLogsRead,
-            Perm::SpaceDeploymentsRead,
-            Perm::SpaceSettingsRead,
-            Perm::SpaceOutputsRead,
-            Perm::SpaceRunsStart,
-        ]));
-    }
-    if may_change_settings(subject, space) {
-        held = held.union(PermSet::of(&[
-            Perm::SpaceSettingsEdit,
-            Perm::SpaceScheduleEdit,
-            Perm::SpaceSecretsEdit,
-        ]));
-    }
-    if may_manage_access(subject, space) {
-        held = held.union(PermSet::of(&[
-            Perm::SpaceAccessRead,
-            Perm::SpaceAccessManage,
-            Perm::SpaceAddressesManage,
-            Perm::SpaceNotificationsManage,
-            Perm::SpaceDelete,
-        ]));
-    }
-    held
+    power(subject).in_space(
+        subject
+            .roles
+            .granted(subject.user_id, &subject.groups, space),
+        space,
+    )
 }
 
 /// The server permissions the subject holds. Every enabled account holds
 /// the three account permissions, whatever its server role.
-///
-/// Today's decisions, stated as permissions. Piece AC4 replaces the body
-/// with the evaluation of §3 of the roles design; the signature stays.
 pub fn server_permissions(subject: &Subject) -> PermSet {
-    let mut held = PermSet::of(&[Perm::AccountRead, Perm::AccountEdit, Perm::AccountTokens]);
-    if may_create_space(subject) {
-        held = held.with(Perm::ServerSpacesCreate);
+    power(subject).server
+}
+
+/// Whether the subject holds `admin`, directly or through a group.
+pub fn holds_admin(subject: &Subject) -> bool {
+    power(subject).admin
+}
+
+/// The subject as it is without a fresh sign-in, for asking what its own
+/// access reaches (the dashboard's token needs a fresh sign-in for the
+/// rest, DB-25 (3)).
+pub fn limited(subject: &Subject) -> Subject {
+    Subject {
+        limited: true,
+        ..subject.clone()
     }
-    if may_administer(subject) {
-        held = held.union(PermSet::kind(Kind::Server));
+}
+
+/// Whether the subject holds anything beyond its limited power: a
+/// permission that comes only from an every-space role, or a server
+/// permission but `server.spaces.create`.
+pub fn beyond_limited(subject: &Subject) -> bool {
+    subject
+        .roles
+        .power(subject.role, &subject.groups)
+        .beyond_limited()
+}
+
+/// The highest of the seeded roles `owner`, `collaborator` and `viewer`
+/// whose current set, in `roles`, is within `held`. `None` when `held` is
+/// empty or no seeded role fits.
+fn highest_role(roles: &RoleSnapshot, held: PermSet) -> Option<SpaceRole> {
+    if held.is_empty() {
+        return None;
     }
-    held
+    [
+        (SpaceRole::Owner, "owner"),
+        (SpaceRole::Collaborator, "collaborator"),
+        (SpaceRole::Viewer, "viewer"),
+    ]
+    .into_iter()
+    .find(|(_, key)| {
+        roles
+            .space(key)
+            .is_some_and(|entry| !entry.perms.is_empty() && held.is_superset(entry.perms))
+    })
+    .map(|(role, _)| role)
+}
+
+/// The role the subject has in the space (AC-29): with `h` what its
+/// ownership and rules give within its reach, and its every-space role,
+/// the highest seeded space role whose current set `h` holds. Absent when
+/// visibility alone gives access.
+pub fn my_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
+    let power = power(subject);
+    let given = subject
+        .roles
+        .granted_without_visibility(subject.user_id, &subject.groups, space);
+    highest_role(&subject.roles, (given & power.reach) | power.every_space)
+}
+
+/// What the rules of the space give the subject by name, directly or
+/// through its groups, within its reach: no ownership, no visibility and no
+/// every-space role. For the lists of recipients.
+pub fn named_permissions(subject: &Subject, rules: &[AccessRule]) -> PermSet {
+    subject
+        .roles
+        .rules_set(subject.user_id, &subject.groups, rules)
+        & power(subject).reach
 }
 
 /// The spaces the visitor may see, in the order given. Each space comes
@@ -238,7 +183,14 @@ where
 {
     spaces
         .into_iter()
-        .filter(|(space, rules)| may_open(who, &SpaceAccess::of(space, rules)))
+        .filter(|(space, rules)| {
+            let access = SpaceAccess::of(space, rules);
+            match who {
+                Who::Anonymous => visitor_permissions(&access),
+                Who::User(subject) => space_permissions(subject, &access),
+            }
+            .contains(Perm::SpaceOpen)
+        })
         .map(|(space, _)| space)
         .collect()
 }
@@ -246,7 +198,53 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openseat_store::model::Principal;
     use openseat_types::id::SpaceId;
+
+    // What the nine role checks of before the evaluation answered, asked of
+    // the evaluation, for the table of this module.
+
+    fn role_in(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
+        my_role(subject, space)
+    }
+
+    fn opens(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
+        match who {
+            Who::Anonymous => visitor_permissions(space),
+            Who::User(subject) => space_permissions(subject, space),
+        }
+        .contains(Perm::SpaceOpen)
+    }
+
+    fn deploys(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        space_permissions(subject, space).contains(Perm::SpaceDeploy)
+    }
+
+    fn changes_settings(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        space_permissions(subject, space).contains(Perm::SpaceSettingsEdit)
+    }
+
+    fn manages_access(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        space_permissions(subject, space).contains(Perm::SpaceAccessManage)
+    }
+
+    fn administers(subject: &Subject) -> bool {
+        holds_admin(subject)
+    }
+
+    fn creates_space(subject: &Subject) -> bool {
+        server_permissions(subject).contains(Perm::ServerSpacesCreate)
+    }
+
+    fn named_highest(
+        user: UserId,
+        role: ServerRole,
+        groups: &[GroupId],
+        rules: &[AccessRule],
+    ) -> Option<SpaceRole> {
+        let subject = Subject::seeded(user, role, groups.to_vec());
+        highest_role(&subject.roles, named_permissions(&subject, rules))
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Grant {
@@ -341,11 +339,7 @@ mod tests {
                     Visibility::AllUsers,
                     Visibility::Public,
                 ] {
-                    let subject = Subject {
-                        user_id: UserId::new(),
-                        role,
-                        groups: vec![GroupId::new(), group],
-                    };
+                    let subject = Subject::seeded(UserId::new(), role, vec![GroupId::new(), group]);
                     // Rules for somebody else and for a group the subject
                     // is not in are always present and must never count.
                     let mut rules = vec![
@@ -371,34 +365,26 @@ mod tests {
                     };
                     let case = format!("{role:?} {grant:?} {via:?} {visibility:?}");
 
-                    assert_eq!(space_role(&subject, &space), expected, "{case}");
+                    assert_eq!(role_in(&subject, &space), expected, "{case}");
                     let open = visibility != Visibility::Private || expected.is_some();
-                    assert_eq!(may_open(Who::User(&subject), &space), open, "{case}");
+                    assert_eq!(opens(Who::User(&subject), &space), open, "{case}");
                     assert_eq!(
-                        may_open(Who::Anonymous, &space),
+                        opens(Who::Anonymous, &space),
                         visibility == Visibility::Public,
                         "{case}"
                     );
                     let collaborator =
                         matches!(expected, Some(SpaceRole::Collaborator | SpaceRole::Owner));
-                    assert_eq!(may_deploy(&subject, &space), collaborator, "{case}");
+                    assert_eq!(deploys(&subject, &space), collaborator, "{case}");
+                    assert_eq!(changes_settings(&subject, &space), collaborator, "{case}");
                     assert_eq!(
-                        may_change_settings(&subject, &space),
-                        collaborator,
-                        "{case}"
-                    );
-                    assert_eq!(
-                        may_manage_access(&subject, &space),
+                        manages_access(&subject, &space),
                         expected == Some(SpaceRole::Owner),
                         "{case}"
                     );
+                    assert_eq!(administers(&subject), role == ServerRole::Admin, "{case}");
                     assert_eq!(
-                        may_administer(&subject),
-                        role == ServerRole::Admin,
-                        "{case}"
-                    );
-                    assert_eq!(
-                        may_create_space(&subject),
+                        creates_space(&subject),
                         role != ServerRole::Viewer,
                         "{case}"
                     );
@@ -424,11 +410,7 @@ mod tests {
                     Visibility::AllUsers,
                     Visibility::Public,
                 ] {
-                    let subject = Subject {
-                        user_id: UserId::new(),
-                        role: ServerRole::Unknown,
-                        groups: vec![group],
-                    };
+                    let subject = Subject::seeded(UserId::new(), ServerRole::Unknown, vec![group]);
                     let mut rules = vec![];
                     if let Grant::Rule(granted) = grant {
                         let principal = match via {
@@ -448,23 +430,20 @@ mod tests {
                         rules: &rules,
                     };
                     let case = format!("{grant:?} {via:?} {visibility:?}");
-                    assert_eq!(space_role(&subject, &space), None, "{case}");
+                    assert_eq!(role_in(&subject, &space), None, "{case}");
                     assert_eq!(
-                        may_open(Who::User(&subject), &space),
+                        opens(Who::User(&subject), &space),
                         visibility == Visibility::Public,
                         "{case}"
                     );
                     assert!(
-                        !may_deploy(&subject, &space) && !may_change_settings(&subject, &space),
+                        !deploys(&subject, &space) && !changes_settings(&subject, &space),
                         "{case}"
                     );
-                    assert!(!may_manage_access(&subject, &space), "{case}");
-                    assert!(
-                        !may_administer(&subject) && !may_create_space(&subject),
-                        "{case}"
-                    );
+                    assert!(!manages_access(&subject, &space), "{case}");
+                    assert!(!administers(&subject) && !creates_space(&subject), "{case}");
                     assert_eq!(
-                        named_role(
+                        named_highest(
                             subject.user_id,
                             ServerRole::Unknown,
                             &subject.groups,
@@ -482,11 +461,7 @@ mod tests {
     fn a_rule_with_an_unknown_role_gives_nothing_directly_or_through_a_group() {
         let space_id = SpaceId::new();
         let group = GroupId::new();
-        let subject = Subject {
-            user_id: UserId::new(),
-            role: ServerRole::Publisher,
-            groups: vec![group],
-        };
+        let subject = Subject::seeded(UserId::new(), ServerRole::Publisher, vec![group]);
         let rules = vec![
             rule(
                 space_id,
@@ -502,10 +477,10 @@ mod tests {
             visibility,
             rules: &rules,
         };
-        assert_eq!(space_role(&subject, &access), None);
-        assert!(!may_open(Who::User(&subject), &access));
+        assert_eq!(role_in(&subject, &access), None);
+        assert!(!opens(Who::User(&subject), &access));
         assert_eq!(
-            named_role(
+            named_highest(
                 subject.user_id,
                 ServerRole::Publisher,
                 &subject.groups,
@@ -522,9 +497,9 @@ mod tests {
             visibility,
             rules: &rules,
         };
-        assert_eq!(space_role(&subject, &access), Some(SpaceRole::Viewer));
+        assert_eq!(role_in(&subject, &access), Some(SpaceRole::Viewer));
         assert_eq!(
-            named_role(
+            named_highest(
                 subject.user_id,
                 ServerRole::Publisher,
                 &subject.groups,
@@ -536,21 +511,17 @@ mod tests {
 
     #[test]
     fn visibility_never_grants_more_than_opening() {
-        let subject = Subject {
-            user_id: UserId::new(),
-            role: ServerRole::Publisher,
-            groups: vec![],
-        };
+        let subject = Subject::seeded(UserId::new(), ServerRole::Publisher, vec![]);
         for visibility in [Visibility::AllUsers, Visibility::Public] {
             let space = SpaceAccess {
                 owner_id: UserId::new(),
                 visibility,
                 rules: &[],
             };
-            assert!(may_open(Who::User(&subject), &space));
-            assert!(!may_deploy(&subject, &space));
-            assert!(!may_change_settings(&subject, &space));
-            assert!(!may_manage_access(&subject, &space));
+            assert!(opens(Who::User(&subject), &space));
+            assert!(!deploys(&subject, &space));
+            assert!(!changes_settings(&subject, &space));
+            assert!(!manages_access(&subject, &space));
         }
     }
 
@@ -558,11 +529,7 @@ mod tests {
     fn the_highest_of_several_rules_wins() {
         let space_id = SpaceId::new();
         let group = GroupId::new();
-        let subject = Subject {
-            user_id: UserId::new(),
-            role: ServerRole::Publisher,
-            groups: vec![group],
-        };
+        let subject = Subject::seeded(UserId::new(), ServerRole::Publisher, vec![group]);
         let rules = [
             rule(
                 space_id,
@@ -576,6 +543,72 @@ mod tests {
             visibility: Visibility::Private,
             rules: &rules,
         };
-        assert_eq!(space_role(&subject, &space), Some(SpaceRole::Collaborator));
+        assert_eq!(role_in(&subject, &space), Some(SpaceRole::Collaborator));
+    }
+
+    /// The nine role checks that the evaluation replaced are defined and
+    /// called nowhere in the crates: whoever asks what an account may do
+    /// asks the evaluation for its permissions. The kept copies of the
+    /// oracle (`oracle.rs`) and the port `AccessDecider::may_open` (a
+    /// method of its own, never called as `access::may_open`) are the
+    /// exceptions.
+    #[test]
+    fn the_old_role_functions_are_gone() {
+        const NAMES: [&str; 9] = [
+            "space_role",
+            "named_role",
+            "may_open",
+            "may_deploy",
+            "may_change_settings",
+            "may_manage_access",
+            "may_administer",
+            "may_create_space",
+            "without_admin_role",
+        ];
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        let mut dirs = vec![];
+        for entry in std::fs::read_dir(&crates).unwrap() {
+            let src = entry.unwrap().path().join("src");
+            if src.is_dir() {
+                dirs.push(src);
+            }
+        }
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.extension().is_none_or(|e| e != "rs") || file == "oracle.rs" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                // Only what comes before the tests of a file is the file:
+                // the tests may name the old words, as this one does.
+                let text = text.split("#[cfg(test)]").next().unwrap().to_owned();
+                for name in NAMES {
+                    let mut patterns = vec![
+                        format!("access::{name}("),
+                        format!("rules::{name}("),
+                        format!("use crate::access::{name}"),
+                    ];
+                    if name != "may_open" {
+                        patterns.push(format!("fn {name}("));
+                    }
+                    for pattern in patterns {
+                        if text.contains(&pattern) {
+                            found.push(format!("{}: `{pattern}`", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "the old role functions are back: {found:#?}"
+        );
     }
 }

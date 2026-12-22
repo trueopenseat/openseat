@@ -1404,6 +1404,12 @@ async fn build_app(
             config::auth_config(&config),
         )
         .map_err(|e| format!("sign-in cannot be set up: {}", e.message))?;
+        // Every check decides by the roles in memory, and the work that
+        // starts when the Hub recovers (mail, following, rebuilds) is
+        // checked too: read them before anything else starts (AC4).
+        auth.load_roles()
+            .await
+            .map_err(|e| format!("cannot read the roles from the database: {}", e.message))?;
         if let Some(metrics) = &metrics {
             auth.set_host_metrics(metrics.clone());
         }
@@ -1708,6 +1714,7 @@ async fn build_app(
                 sender,
                 recipients: Arc::new(
                     openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
+                        .with_roles(auth.role_view())
                         .with_unverified(!config.email.verified_addresses_only),
                 ),
                 compose: Arc::new(openseat_mail::compose),
@@ -2981,6 +2988,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         })
     };
     let access_watch = tokio::spawn(watch_per_user_access(Arc::clone(&app)));
+    let role_watch = tokio::spawn(app.auth.watch_roles(openseat_auth::permissions::ROLE_POLL));
     // What a node does while it drains (piece 5.2e1).
     let draining = crate::drain::start(&app);
     let log_export = match telemetry.line_sink() {
@@ -3031,6 +3039,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             let _ = stop.send(true);
             cleaner.abort();
             access_watch.abort();
+            role_watch.abort();
             if let Some(task) = &draining {
                 task.abort();
             }
@@ -3050,6 +3059,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let _ = serving.await;
     cleaner.abort();
     access_watch.abort();
+    role_watch.abort();
     if let Some(task) = &draining {
         task.abort();
     }

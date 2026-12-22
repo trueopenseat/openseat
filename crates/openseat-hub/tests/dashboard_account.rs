@@ -368,15 +368,23 @@ fn a_token_is_made_on_the_page_only_with_the_password_typed_again() {
     assert!(again.contains("<dd>one</dd>"), "{again}");
     // It was used just now, so the list shows a time for it.
     assert!(again.contains("<dt>Last used</dt>"), "{again}");
-    let used = w.api("GET", "/api/v1/tokens", &w.pat, None).json();
-    let mine = used["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["label"] == "one")
-        .unwrap()
-        .clone();
-    assert!(mine["last_used_at"].is_string(), "{mine}");
+    // The Hub writes that time behind the answer, so it may come a moment later.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mine = loop {
+        let used = w.api("GET", "/api/v1/tokens", &w.pat, None).json();
+        let mine = used["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["label"] == "one")
+            .unwrap()
+            .clone();
+        if mine["last_used_at"].is_string() {
+            break mine;
+        }
+        assert!(std::time::Instant::now() < until, "{mine}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     let id = mine["id"].as_str().unwrap().to_owned();
 
     // Scopes, a space, an expiry, a label: each refused when it is wrong.
