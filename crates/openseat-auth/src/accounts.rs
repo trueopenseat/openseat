@@ -4,10 +4,9 @@
 //! issuer, and the linking of identities by an administrator.
 
 use crate::admin::{not_found, require};
-use crate::permissions::Act;
-use openseat_types::permissions::Perm;
 use crate::device::Approved;
 use crate::flow::{Flow, Reauthentication};
+use crate::permissions::Act;
 use crate::provider::{
     External, ExternalIdentity, LOCAL_PROVIDER, MAX_SUBJECT_BYTES, ProviderStatus,
 };
@@ -18,6 +17,7 @@ use openseat_store::repo::{Store, StoreError};
 use openseat_types::config::{CreateAccounts, ProviderConfig, ProviderKind};
 use openseat_types::event::Event;
 use openseat_types::id::{GroupId, UserId};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -869,8 +869,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(mut user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
-        self.require_target_within(actor, user.id, &user.name, Act::Identity, "user.link_identity")
-            .await?;
+        self.require_target_within(
+            actor,
+            user.id,
+            &user.name,
+            Act::Identity,
+            "user.link_identity",
+        )
+        .await?;
         if provider == LOCAL_PROVIDER || !self.inner.providers.iter().any(|p| p.id() == provider) {
             let known: Vec<&str> = self.inner.providers.iter().map(|p| p.id()).collect();
             return Err(Error::new(
@@ -947,8 +953,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
-        self.require_target_within(actor, user.id, &user.name, Act::Identity, "user.unlink_identity")
-            .await?;
+        self.require_target_within(
+            actor,
+            user.id,
+            &user.name,
+            Act::Identity,
+            "user.unlink_identity",
+        )
+        .await?;
         let identities = store.list_identities(user.id).await.map_err(db)?;
         let Some(found) = identities.into_iter().find(|i| i.id == identity) else {
             return Ok(());

@@ -3,8 +3,8 @@
 //! event.
 
 use crate::access::{self, SpaceAccess};
-use crate::permissions::Act;
 use crate::local::{ONE_TIME_PASSWORD_LIFE, OneTimePassword};
+use crate::permissions::Act;
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
     AccessRule, Group, LOCAL_SOURCE, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
@@ -125,8 +125,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<OneTimePassword> {
         require(actor, Perm::ServerUsersManage)?;
         if let Some(target) = self.inner.store.user(user).await.map_err(db)? {
-            self.require_target_within(actor, user, &target.name, Act::Identity, "user.reset_password")
-                .await?;
+            self.require_target_within(
+                actor,
+                user,
+                &target.name,
+                Act::Identity,
+                "user.reset_password",
+            )
+            .await?;
         }
         let store = &self.inner.store;
         let Some(mut user) = store.user(user).await.map_err(db)? else {
@@ -522,8 +528,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         // AC-18: a rule added or changed gives a role the actor holds in
         // the space, and a rule changed or removed holds none beyond it.
-        let here =
-            access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current));
+        let here = access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current));
         let name = space.name.to_string();
         for (principal, role) in rules {
             let was = current.iter().find(|r| r.principal == *principal);

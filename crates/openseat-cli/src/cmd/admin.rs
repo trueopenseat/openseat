@@ -268,6 +268,16 @@ enum GroupsCommand {
         #[arg(required = true, value_name = "USER")]
         users: Vec<String>,
     },
+    /// Give a group a server role, or take its role away.
+    Role {
+        name: String,
+        /// The name of a server role.
+        #[arg(value_name = "ROLE", conflicts_with = "none")]
+        role: Option<String>,
+        /// Take the group's role away.
+        #[arg(long)]
+        none: bool,
+    },
     /// Delete a group.
     Delete {
         name: String,
@@ -585,6 +595,7 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
                 Ok(GroupBody {
                     name: g.name.clone(),
                     members,
+                    role: None,
                 })
             },
         )
@@ -606,9 +617,15 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
                 let rows: Vec<_> = page
                     .items
                     .iter()
-                    .map(|g| vec![g.name.clone(), g.members.join(",")])
+                    .map(|g| {
+                        vec![
+                            g.name.clone(),
+                            g.role.clone().unwrap_or_else(|| "-".to_owned()),
+                            g.members.join(","),
+                        ]
+                    })
                     .collect();
-                table(&["NAME", "MEMBERS"], &rows);
+                table(&["NAME", "ROLE", "MEMBERS"], &rows);
             });
             return Ok(());
         }
@@ -616,7 +633,11 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
         GroupsCommand::Create { name, members } => client.call(
             Method::Post,
             groups::CREATE.path,
-            &GroupBody { name, members },
+            &GroupBody {
+                name,
+                members,
+                role: None,
+            },
             None,
         )?,
         GroupsCommand::Add { name, users } => {
@@ -625,6 +646,30 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
         GroupsCommand::Remove { name, users } => {
             change_members(&name, &|members| members.retain(|m| !users.contains(m)))?
         }
+        GroupsCommand::Role { name, role, none } => {
+            let new = match (role, none) {
+                (Some(role), false) => Some(role),
+                (None, true) => None,
+                _ => {
+                    return Err(Failure::usage(
+                        "Give the name of a server role, or `--none` to take the role away.",
+                    ));
+                }
+            };
+            update(
+                &client,
+                Method::Put,
+                &group_path(&name),
+                |g: &Group| g.revision,
+                |g| {
+                    Ok(GroupBody {
+                        name: g.name.clone(),
+                        members: g.members.clone(),
+                        role: Some(new.clone()),
+                    })
+                },
+            )?
+        }
         GroupsCommand::Delete { name, yes } => {
             confirm_delete(&format!("the group `{name}`"), yes)?;
             return delete(ctx, &client, &group_path(&name), &format!("group {name}"));
@@ -632,6 +677,10 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
     };
     ctx.out.emit(&group, || {
         println!("group:   {}", output::clean(&group.name));
+        println!(
+            "role:    {}",
+            output::clean(group.role.as_deref().unwrap_or("none"))
+        );
         println!("members: {}", output::clean(&group.members.join(", ")));
     });
     Ok(())

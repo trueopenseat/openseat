@@ -4382,7 +4382,7 @@ fn roles_mock() -> Mock {
     let mut owner = a_role("space", "owner", &["*"], 1);
     owner["locked"] = true.into();
     owner["seeded"] = true.into();
-    let roles = vec![
+    let roles = [
         admin,
         a_role("server", "viewer", &[], 1),
         a_role("space", "collaborator", &["space.open", "space.deploy"], 2),
@@ -4720,4 +4720,62 @@ fn roles_permissions_prints_the_catalogue_by_kind() {
     assert!(server < space, "servers first: {ran:#?}");
     assert!(ran.stdout.contains("change"), "{ran:#?}");
     assert!(ran.stdout.contains("Change the secrets."), "{ran:#?}");
+}
+
+#[test]
+fn groups_role_sends_the_group_as_read_with_the_role_and_the_revision() {
+    let mock = Mock::start(|r| {
+        let group = |role: Option<&str>| {
+            let mut group = serde_json::json!({
+                "id": "0193a5b0-0000-7000-8000-000000000002", "name": "support",
+                "members": ["alice"], "revision": 4,
+                "created_at": "2026-11-29T12:00:00.000Z",
+                "updated_at": "2026-11-29T12:00:00.000Z"
+            });
+            if let Some(role) = role {
+                group["role"] = role.into();
+            }
+            group
+        };
+        if r.is("GET", "/api/v1/groups/support") {
+            return json(200, &group(None));
+        }
+        if r.is("PUT", "/api/v1/groups/support") {
+            let body: serde_json::Value = r.json();
+            return json(200, &group(body["role"].as_str()));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "groups", "role", "support", "log-watcher"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("log-watcher"), "{ran:#?}");
+    let sent = &mock.calls("PUT", "/api/v1/groups/support")[0];
+    assert_eq!(sent.header("if-match"), Some("4"));
+    let body: openseat_types::api::groups::GroupBody = sent.json();
+    assert_eq!(body.role, Some(Some("log-watcher".to_owned())));
+    assert_eq!(body.members, ["alice"]);
+    // `--none` sends `null`, which takes the role away.
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "groups", "role", "support", "--none"]),
+        "",
+    )
+    .expect(0);
+    let body: serde_json::Value = mock.calls("PUT", "/api/v1/groups/support")[1].json();
+    assert!(
+        body["role"].is_null() && body.get("role").is_some(),
+        "{body}"
+    );
+    // Neither a role nor `--none` is a mistake of the command.
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "groups", "role", "support"]),
+        "",
+    )
+    .expect(2);
 }

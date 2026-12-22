@@ -71,12 +71,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         code: ErrorCode,
         message: String,
     ) -> Error {
-        let allowed = self.inner.denied_events.note(
-            &actor.user.id.to_string(),
-            self.now(),
-            DENIED_WINDOW,
-            1,
-        );
+        let allowed =
+            self.inner
+                .denied_events
+                .note(&actor.user.id.to_string(), self.now(), DENIED_WINDOW, 1);
         if allowed.record {
             self.record(self.event_by("role.denied", actor).detail(json!({
                 "act": act,
@@ -177,11 +175,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Whether the account would still hold `admin` with `group` taken
     /// away from what it holds (it leaves the group, or the group's role is
     /// not `admin` any more).
-    pub(crate) fn admin_without(
-        &self,
-        actor: &Principal,
-        group: GroupId,
-    ) -> bool {
+    pub(crate) fn admin_without(&self, actor: &Principal, group: GroupId) -> bool {
         let groups: Vec<GroupId> = actor
             .groups
             .iter()
@@ -266,7 +260,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         for space in store.list_spaces().await.map_err(db)? {
             for rule in store.list_access_rules(space.id).await.map_err(db)? {
                 if rule.principal == openseat_store::model::Principal::Group(group.id) {
-                    let here = mine.spaces.get(&space.id).copied().unwrap_or(PermSet::EMPTY);
+                    let here = mine
+                        .spaces
+                        .get(&space.id)
+                        .copied()
+                        .unwrap_or(PermSet::EMPTY);
                     self.require_give_space(actor, here, rule.role, "group.members", &group.name)?;
                 }
             }
@@ -334,7 +332,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     ));
                 }
                 let parsed = ServerRole::parse(&row.key).ok_or_else(|| {
-                    Error::new(ErrorCode::RoleInvalid, "The role cannot be given to a group.")
+                    Error::new(
+                        ErrorCode::RoleInvalid,
+                        "The role cannot be given to a group.",
+                    )
                 })?;
                 self.require_give_server(actor, parsed, "group.role", &target)?;
                 Some(row)

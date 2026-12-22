@@ -346,7 +346,7 @@ mod tests {
             "/api/v1/roles/server/a%20b"
         );
         assert_eq!(PERMISSIONS.path, "/api/v1/permissions");
-        assert!(UPDATE.if_match);
-        assert!(!DELETE.if_match);
+        const { assert!(UPDATE.if_match) };
+        const { assert!(!DELETE.if_match) };
     }
 }

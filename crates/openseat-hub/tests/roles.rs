@@ -528,3 +528,74 @@ async fn a_rebuild_shows_a_reader_no_space_it_cannot_open() {
     assert!(held(admin_id).await);
     let _ = reader;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_holds_a_server_role_named_in_its_body() {
+    let f = fixture().await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "support", "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    assert_eq!(made.json()["role"], "publisher");
+    // A body without `role` keeps it; `null` takes it away.
+    let kept = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        made.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": []}),
+    )
+    .await;
+    assert_eq!(kept.outcome(), (200, None), "{:?}", kept.json());
+    assert_eq!(kept.json()["role"], "publisher");
+    let cleared = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        kept.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": [], "role": null}),
+    )
+    .await;
+    assert_eq!(cleared.outcome(), (200, None), "{:?}", cleared.json());
+    assert!(cleared.json().get("role").is_none(), "{:?}", cleared.json());
+    // A role that is no server role is refused and changes nothing.
+    let refused = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        cleared.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": [], "role": "nobody"}),
+    )
+    .await;
+    assert_eq!(
+        refused.outcome(),
+        (400, Some("role.not_found")),
+        "{:?}",
+        refused.json()
+    );
+    // `admin` is refused while groups may not hold it.
+    let refused = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        cleared.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": [], "role": "admin"}),
+    )
+    .await;
+    assert_eq!(
+        refused.outcome().1,
+        Some("role.invalid"),
+        "{:?}",
+        refused.json()
+    );
+}

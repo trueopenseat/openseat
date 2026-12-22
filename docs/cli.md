@@ -675,6 +675,7 @@ set it, and does not send it back.
 | `admin groups create <NAME> [--member <USER>]...` | Create a group. |
 | `admin groups add <NAME> <USER>...` | Add users to a group. Not for a group that belongs to a sign-in provider; nor is `remove`. |
 | `admin groups remove <NAME> <USER>...` | Remove users from a group. |
+| `admin groups role <NAME> <ROLE>`, `admin groups role <NAME> --none` | Give a group a server role by name, or take its role away. `admin` counts only while `auth.groups_may_hold_admin` is on. |
 | `admin groups delete <NAME>` | Delete a group. |
 | `admin roles list [--kind server\|space]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups and rules. |
 | `admin roles show <NAME> [--kind server\|space]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles) and its holders. A name that both kinds have, such as `viewer`, needs `--kind`; without it the command refuses with exit code 2 and sends nothing. |

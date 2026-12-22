@@ -249,7 +249,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let expires_at = self.check_expiry(expires_at)?;
         let owner = match new.user {
             Some(other) if other != actor.user.id => {
-                crate::admin::require(actor, openseat_types::permissions::Perm::ServerTokensManage)?;
+                crate::admin::require(
+                    actor,
+                    openseat_types::permissions::Perm::ServerTokensManage,
+                )?;
                 let user = self.inner.store.user(other).await.map_err(db)?;
                 let user = user.filter(|u| !u.disabled).ok_or_else(|| {
                     Error::new(

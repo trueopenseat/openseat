@@ -890,7 +890,10 @@ pub(crate) mod tests {
         assert!(missing.0.contains(Perm::ServerRolesManage), "{missing}");
         // A publisher lacks the manager's server permissions.
         let missing = may_give_server(&publisher, &entry(K4)).unwrap_err();
-        assert!(missing.to_string().contains("server.users.manage"), "{missing}");
+        assert!(
+            missing.to_string().contains("server.users.manage"),
+            "{missing}"
+        );
         // The reach counts: the auditor's every-space `viewer` set is within a
         // publisher's reach but not within nothing.
         assert!(may_give_server(&publisher, &entry(K3)).is_err());
