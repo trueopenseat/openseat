@@ -1,0 +1,1118 @@
+//! Creating, editing and deleting roles (design `roles.md`, §4 and §10).
+//!
+//! Only an account that holds `server.roles.manage`, and a credential whose
+//! scope covers it, changes a role. Each change is checked here and then
+//! written by the store in one transaction; the snapshot of this node is
+//! swapped before the call returns, and the other nodes read the new
+//! access revision at their next poll.
+
+use crate::admin::{not_found, require};
+use crate::{Auth, Principal, db};
+use openseat_store::model::{MAX_ROLES_PER_KIND, MemberState, RolePerms, RoleRow, RoleUse};
+use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::roles::{MAX_ROLE_DESCRIPTION, check_role_name};
+use openseat_types::permissions::{Class, Kind, Perm, PermSet, RoleKind};
+use openseat_types::release::ROLES_SERIAL;
+use openseat_types::{Error, ErrorCode, Result};
+use serde_json::json;
+
+/// A role to make. Names, not keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRole {
+    pub kind: RoleKind,
+    pub name: String,
+    pub description: String,
+    pub permissions: Vec<String>,
+    /// A server role's reach: a space role's name, or `*`. The space role
+    /// `viewer` when absent.
+    pub reach: Option<String>,
+    pub every_space: Option<String>,
+}
+
+/// A partial change to a role: a field that is `None` is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleChange {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub permissions: Option<Vec<String>>,
+    pub reach: Option<String>,
+    /// `Some(None)` clears the every-space role.
+    pub every_space: Option<Option<String>>,
+}
+
+/// What a delete moved to the replacement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    pub users: u64,
+    pub groups: u64,
+    pub rules: u64,
+}
+
+fn invalid(why: impl Into<String>) -> Error {
+    Error::new(ErrorCode::RoleInvalid, why)
+}
+
+fn kind_text(kind: RoleKind) -> &'static str {
+    match kind {
+        RoleKind::Server => "server",
+        RoleKind::Space => "space",
+    }
+}
+
+fn plural(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The permissions of a role, as sorted names.
+fn names(set: PermSet) -> Vec<&'static str> {
+    set.names()
+}
+
+/// The permissions a role of `kind` may hold: the kind's own.
+fn own_kind(kind: RoleKind) -> Kind {
+    match kind {
+        RoleKind::Server => Kind::Server,
+        RoleKind::Space => Kind::Space,
+    }
+}
+
+/// Checks 5 of the order: each name is a permission of this release, of the
+/// kind of the role, and not reserved.
+fn parse_permissions(kind: RoleKind, given: &[String]) -> Result<PermSet> {
+    let mut set = PermSet::EMPTY;
+    for name in given {
+        let Ok(perm) = name.parse::<Perm>() else {
+            return Err(Error::new(
+                ErrorCode::RolePermissionUnknown,
+                format!(
+                    "`{name}` is not a permission. `openseat admin roles permissions` lists them."
+                ),
+            ));
+        };
+        if perm.kind() != own_kind(kind) {
+            return Err(invalid(format!(
+                "`{name}` is a permission of another kind: a {} role holds {} permissions only.",
+                kind_text(kind),
+                kind_text(kind)
+            )));
+        }
+        if perm.entry().reserved {
+            return Err(Error::new(
+                ErrorCode::RolePermissionReserved,
+                format!(
+                    "`{name}` is held by the role `admin` only and cannot be given to another \
+                     role. Remove it from the list."
+                ),
+            ));
+        }
+        set = set.with(perm);
+    }
+    Ok(set)
+}
+
+impl<S: Store + Clone + 'static> Auth<S> {
+    /// Refuses while a live member runs a release that cannot read roles
+    /// made here (AC-27).
+    async fn require_roles_readable_everywhere(&self) -> Result<()> {
+        let members = self.inner.store.members().await.map_err(db)?;
+        let old: Vec<String> = members
+            .iter()
+            .map(|(member, _)| member)
+            .filter(|m| {
+                m.ended_at.is_none()
+                    && !matches!(m.state, MemberState::Gone | MemberState::Left)
+                    && m.release.serial < ROLES_SERIAL
+            })
+            .map(|m| format!("`{}`", m.name))
+            .collect();
+        if old.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::RoleClusterMixed,
+            format!(
+                "node {} runs a release that cannot read roles made here; finish the upgrade of \
+                 every node, then try again",
+                old.join(", node ")
+            ),
+        ))
+    }
+
+    /// The key a space role of this name has, or `role.not_found`.
+    async fn space_role_key(&self, name: &str) -> Result<RoleRow> {
+        match self
+            .inner
+            .store
+            .role_by_name(RoleKind::Space, name)
+            .await
+            .map_err(db)?
+        {
+            Some(row) => Ok(row),
+            None => Err(Error::new(
+                ErrorCode::RoleNotFound,
+                format!("There is no space role named `{name}`."),
+            )),
+        }
+    }
+
+    /// Checks 6 to 8 of the order over what the role will be, and answers
+    /// the keys of its reach and its every-space role.
+    async fn shape_role(
+        &self,
+        kind: RoleKind,
+        permissions: PermSet,
+        reach: Option<&str>,
+        every_space: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>)> {
+        if kind == RoleKind::Space {
+            if !permissions.contains(Perm::SpaceOpen) {
+                return Err(invalid(
+                    "A space role must hold `space.open`: a grant that cannot open the space \
+                     grants nothing.",
+                ));
+            }
+            if reach.is_some() || every_space.is_some() {
+                return Err(invalid(
+                    "A space role has no reach and no every-space role. They belong to server roles.",
+                ));
+            }
+            return Ok((None, None));
+        }
+        let reach_key = match reach.unwrap_or("viewer") {
+            "*" => "*".to_owned(),
+            name => self.space_role_key(name).await?.key,
+        };
+        let every_key = match every_space {
+            None => None,
+            Some(name) => {
+                let row = self.space_role_key(name).await?;
+                let set = row.permissions.set(RoleKind::Space);
+                if !set
+                    .difference(PermSet::all().of_class(Class::Read))
+                    .is_empty()
+                {
+                    return Err(invalid(format!(
+                        "The every-space role of a role other than `admin` may hold read \
+                         permissions only, and `{name}` holds more. Choose another role, or \
+                         give `{name}` read permissions only."
+                    )));
+                }
+                Some(row.key)
+            }
+        };
+        if permissions.contains(Perm::ServerSpacesCreate)
+            && reach_key != "*"
+            && reach_key != "owner"
+        {
+            return Err(Error::new(
+                ErrorCode::RoleReachTooNarrow,
+                "A role that holds `server.spaces.create` must reach `owner` or `*`: whoever \
+                 creates a space becomes its owner and must be able to manage it.",
+            ));
+        }
+        Ok((Some(reach_key), every_key))
+    }
+
+    /// Makes a role. The actor must hold `server.roles.manage`.
+    pub async fn create_role(&self, actor: &Principal, new: NewRole) -> Result<RoleRow> {
+        require(actor, Perm::ServerRolesManage)?;
+        self.require_roles_readable_everywhere().await?;
+        check_role_name(&new.name).map_err(|why| invalid(format!("`{}`: {why}.", new.name)))?;
+        if new.description.chars().count() > MAX_ROLE_DESCRIPTION {
+            return Err(invalid(format!(
+                "A description has at most {MAX_ROLE_DESCRIPTION} characters."
+            )));
+        }
+        let permissions = parse_permissions(new.kind, &new.permissions)?;
+        let (reach, every_space) = self
+            .shape_role(
+                new.kind,
+                permissions,
+                new.reach.as_deref(),
+                new.every_space.as_deref(),
+            )
+            .await?;
+        let now = self.now();
+        let row = RoleRow {
+            kind: new.kind,
+            key: uuid::Uuid::now_v7().to_string(),
+            name: new.name,
+            description: new.description,
+            permissions: RolePerms::Set(permissions),
+            reach,
+            every_space,
+            locked: false,
+            seeded: false,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let written = match self.inner.store.insert_role(&row).await {
+            Ok(written) => written,
+            Err(StoreError::TooMany) => return Err(too_many(row.kind)),
+            Err(e) => return Err(db(e)),
+        };
+        self.roles_changed(written.access_revision).await?;
+        self.record(self.event_by("role.created", actor).detail(json!({
+            "kind": kind_text(row.kind),
+            "key": row.key,
+            "name": row.name,
+            "permissions": names(permissions),
+            "reach": self.role_name_of(&row.reach).await,
+            "every_space": self.role_name_of(&row.every_space).await,
+        })));
+        Ok(RoleRow {
+            revision: written.revision,
+            ..row
+        })
+    }
+
+    /// The name of the space role a key names, `*` as it is, `null` for none.
+    async fn role_name_of(&self, key: &Option<String>) -> serde_json::Value {
+        match key.as_deref() {
+            None => serde_json::Value::Null,
+            Some("*") => json!("*"),
+            Some(key) => match self.inner.store.role(RoleKind::Space, key).await {
+                Ok(Some(row)) => json!(row.name),
+                _ => json!(key),
+            },
+        }
+    }
+
+    /// Changes a role. `revision` is the revision the caller read.
+    pub async fn update_role(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        revision: i64,
+        change: RoleChange,
+    ) -> Result<RoleRow> {
+        require(actor, Perm::ServerRolesManage)?;
+        self.require_roles_readable_everywhere().await?;
+        let store = &self.inner.store;
+        let Some(old) = store.role_by_name(kind, name).await.map_err(db)? else {
+            return Err(not_found("role with this name"));
+        };
+        if old.locked {
+            return Err(locked(&old));
+        }
+        let renamed = change.name.as_deref().filter(|n| *n != old.name);
+        if old.seeded && renamed.is_some() {
+            return Err(seeded(&old, "renamed"));
+        }
+        if let Some(new_name) = renamed {
+            check_role_name(new_name).map_err(|why| invalid(format!("`{new_name}`: {why}.")))?;
+        }
+        if let Some(text) = &change.description
+            && text.chars().count() > MAX_ROLE_DESCRIPTION
+        {
+            return Err(invalid(format!(
+                "A description has at most {MAX_ROLE_DESCRIPTION} characters."
+            )));
+        }
+        let old_perms = old.permissions.set(kind);
+        let permissions = match &change.permissions {
+            Some(given) => parse_permissions(kind, given)?,
+            None => old_perms,
+        };
+        let reach_name = match &change.reach {
+            Some(name) => Some(name.clone()),
+            None => match old.reach.as_deref() {
+                None => None,
+                Some("*") => Some("*".to_owned()),
+                Some(key) => Some(
+                    store
+                        .role(RoleKind::Space, key)
+                        .await
+                        .map_err(db)?
+                        .map_or_else(|| key.to_owned(), |r| r.name),
+                ),
+            },
+        };
+        let every_name = match &change.every_space {
+            Some(set) => set.clone(),
+            None => match old.every_space.as_deref() {
+                None => None,
+                Some(key) => Some(
+                    store
+                        .role(RoleKind::Space, key)
+                        .await
+                        .map_err(db)?
+                        .map_or_else(|| key.to_owned(), |r| r.name),
+                ),
+            },
+        };
+        // A role as it stands keeps a reach or every-space role it already
+        // has even where today's rule would not allow it (a seeded role of
+        // an earlier release); only what is changed is checked anew.
+        let (reach, every_space) = if kind == RoleKind::Server
+            && change.reach.is_none()
+            && change.every_space.is_none()
+            && change.permissions.is_none()
+        {
+            (old.reach.clone(), old.every_space.clone())
+        } else {
+            self.shape_role(
+                kind,
+                permissions,
+                reach_name.as_deref(),
+                every_name.as_deref(),
+            )
+            .await?
+        };
+        if kind == RoleKind::Space
+            && change.permissions.is_some()
+            && !permissions.contains(Perm::SpaceOpen)
+        {
+            return Err(invalid("A space role must hold `space.open`."));
+        }
+        let now = self.now();
+        let mut row = old.clone();
+        if let Some(new_name) = renamed {
+            row.name = new_name.to_owned();
+        }
+        if let Some(text) = change.description {
+            row.description = text;
+        }
+        row.permissions = RolePerms::Set(permissions);
+        row.reach = reach;
+        row.every_space = every_space;
+        row.revision = revision;
+        row.updated_at = now;
+        let written = match store.update_role(&row).await {
+            Ok(written) => written,
+            Err(StoreError::TooMany) => return Err(too_many(kind)),
+            Err(e) => return Err(db(e)),
+        };
+        self.roles_changed(written.access_revision).await?;
+        let held = store.role_use(kind, &row.key).await.map_err(db)?;
+        self.record(self.event_by("role.updated", actor).detail(json!({
+            "kind": kind_text(kind),
+            "key": row.key,
+            "name": { "old": old.name, "new": row.name },
+            "permissions": {
+                "added": names(permissions.difference(old_perms)),
+                "removed": names(old_perms.difference(permissions)),
+            },
+            "reach": {
+                "old": self.role_name_of(&old.reach).await,
+                "new": self.role_name_of(&row.reach).await,
+            },
+            "every_space": {
+                "old": self.role_name_of(&old.every_space).await,
+                "new": self.role_name_of(&row.every_space).await,
+            },
+            "holders": holders(&held),
+        })));
+        Ok(RoleRow {
+            revision: written.revision,
+            ..row
+        })
+    }
+
+    /// Deletes a role. What holds it is moved to `replace_with`, a role of
+    /// the same kind; without one, a role in use is refused.
+    pub async fn delete_role(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        replace_with: Option<&str>,
+    ) -> Result<Moved> {
+        require(actor, Perm::ServerRolesManage)?;
+        let store = &self.inner.store;
+        let Some(role) = store.role_by_name(kind, name).await.map_err(db)? else {
+            return Err(not_found("role with this name"));
+        };
+        if role.locked {
+            return Err(locked(&role));
+        }
+        if role.seeded {
+            return Err(seeded(&role, "deleted"));
+        }
+        let held = store.role_use(kind, &role.key).await.map_err(db)?;
+        let in_use = held.users + held.groups + held.rules > 0 || !held.named_by.is_empty();
+        let replacement = match replace_with {
+            None => {
+                if in_use {
+                    return Err(self.in_use(&role, &held).await);
+                }
+                None
+            }
+            Some(other) => {
+                let Some(other) = store.role_by_name(kind, other).await.map_err(db)? else {
+                    return Err(Error::new(
+                        ErrorCode::RoleNotFound,
+                        format!("There is no {} role named `{other}`.", kind_text(kind)),
+                    ));
+                };
+                if other.key == role.key {
+                    return Err(invalid("A role cannot replace itself."));
+                }
+                Some(other)
+            }
+        };
+        let access_revision = store
+            .delete_role(
+                kind,
+                &role.key,
+                role.revision,
+                replacement.as_ref().map(|r| r.key.as_str()),
+                self.now(),
+            )
+            .await
+            .map_err(db)?;
+        self.roles_changed(access_revision).await?;
+        let moved = if replacement.is_some() {
+            Moved {
+                users: held.users,
+                groups: held.groups,
+                rules: held.rules,
+            }
+        } else {
+            Moved::default()
+        };
+        self.record(self.event_by("role.deleted", actor).detail(json!({
+            "kind": kind_text(kind),
+            "key": role.key,
+            "name": role.name,
+            "replacement": replacement.as_ref().map(|r| r.name.clone()),
+            "moved": { "users": moved.users, "groups": moved.groups, "rules": moved.rules },
+        })));
+        Ok(moved)
+    }
+
+    async fn in_use(&self, role: &RoleRow, held: &RoleUse) -> Error {
+        let mut parts = Vec::new();
+        if held.users > 0 {
+            parts.push(plural(held.users, "account", "accounts"));
+        }
+        if held.groups > 0 {
+            parts.push(plural(held.groups, "group", "groups"));
+        }
+        if held.rules > 0 {
+            parts.push(format!(
+                "{} in {}",
+                plural(held.rules, "rule", "rules"),
+                plural(held.spaces, "space", "spaces")
+            ));
+        }
+        let mut named = Vec::new();
+        for (kind, key) in &held.named_by {
+            let name = match self.inner.store.role(*kind, key).await {
+                Ok(Some(row)) => row.name,
+                _ => key.clone(),
+            };
+            named.push(format!("the {} role `{name}`", kind_text(*kind)));
+        }
+        let mut why = Vec::new();
+        if !parts.is_empty() {
+            why.push(format!("held by {}", parts.join(", ")));
+        }
+        if !named.is_empty() {
+            why.push(format!("named by {}", named.join(", ")));
+        }
+        Error::new(
+            ErrorCode::RoleInUse,
+            format!(
+                "The {} role `{}` is in use: {}. Delete it with a replacement (`--replace-with`), \
+                 or change what uses it first.",
+                kind_text(role.kind),
+                role.name,
+                why.join("; ")
+            ),
+        )
+    }
+}
+
+fn holders(held: &RoleUse) -> serde_json::Value {
+    json!({
+        "users": held.users, "groups": held.groups, "rules": held.rules, "spaces": held.spaces,
+    })
+}
+
+fn locked(role: &RoleRow) -> Error {
+    Error::new(
+        ErrorCode::RoleLocked,
+        format!(
+            "The role `{}` holds every permission and cannot be changed or deleted. To give \
+             less, make another role with a smaller set.",
+            role.name
+        ),
+    )
+}
+
+fn seeded(role: &RoleRow, what: &str) -> Error {
+    Error::new(
+        ErrorCode::RoleSeeded,
+        format!(
+            "The role `{}` comes with the Hub and cannot be {what}. You may change its \
+             permissions, or make a new role.",
+            role.name
+        ),
+    )
+}
+
+fn too_many(kind: RoleKind) -> Error {
+    Error::new(
+        ErrorCode::RoleTooMany,
+        format!(
+            "The Hub holds at most {MAX_ROLES_PER_KIND} {} roles, the seeded ones included. \
+             Delete a role that nobody holds, then try again.",
+            kind_text(kind)
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Hub, hub};
+    use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
+    use openseat_store::repo::{MemberRepo, RoleRepo};
+    use openseat_store::testing_roles::{self, KeyAt};
+    use openseat_types::api::tokens::TokenScope;
+    use openseat_types::project::Visibility;
+    use openseat_types::release::ROLES_SERIAL;
+    use openseat_types::{ErrorCode, permissions::RoleKind};
+
+    fn new_role(kind: RoleKind, name: &str, perms: &[&str]) -> NewRole {
+        NewRole {
+            kind,
+            name: name.to_owned(),
+            description: String::new(),
+            permissions: perms.iter().map(|p| (*p).to_owned()).collect(),
+            reach: None,
+            every_space: None,
+        }
+    }
+
+    async fn admin(hub: &Hub) -> crate::Principal {
+        let adm = hub.user("adm", ServerRole::Admin).await;
+        hub.principal(&adm).await
+    }
+
+    const LOG_READER: &[&str] = &["space.open", "space.logs.read", "space.deployments.read"];
+
+    #[tokio::test]
+    async fn a_role_is_made_edited_and_deleted_with_its_events() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        let made = hub
+            .auth
+            .create_role(&adm, new_role(RoleKind::Space, "log-reader", LOG_READER))
+            .await
+            .unwrap();
+        assert!(uuid::Uuid::parse_str(&made.key).is_ok(), "{}", made.key);
+        assert_eq!(made.revision, 1);
+        // The snapshot holds it at once.
+        let roles = hub.auth.roles().unwrap();
+        assert!(roles.space_by_name("log-reader").is_some());
+        let created = hub.events.details("role.created");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["name"], "log-reader");
+        assert_eq!(created[0]["key"], made.key);
+        assert_eq!(created[0]["kind"], "space");
+        assert_eq!(
+            created[0]["permissions"],
+            serde_json::json!(["space.deployments.read", "space.logs.read", "space.open"])
+        );
+
+        let mut more: Vec<String> = LOG_READER.iter().map(|p| (*p).to_owned()).collect();
+        more.push("space.secrets.edit".to_owned());
+        let edited = hub
+            .auth
+            .update_role(
+                &adm,
+                RoleKind::Space,
+                "log-reader",
+                1,
+                RoleChange {
+                    permissions: Some(more),
+                    ..RoleChange::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.revision, 2);
+        let updated = hub.events.details("role.updated");
+        assert_eq!(
+            updated[0]["permissions"]["added"],
+            serde_json::json!(["space.secrets.edit"])
+        );
+        assert_eq!(updated[0]["permissions"]["removed"], serde_json::json!([]));
+        assert_eq!(updated[0]["holders"]["rules"], 0);
+
+        let renamed = hub
+            .auth
+            .update_role(
+                &adm,
+                RoleKind::Space,
+                "log-reader",
+                2,
+                RoleChange {
+                    name: Some("log-auditor".to_owned()),
+                    ..RoleChange::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "log-auditor");
+        assert_eq!(
+            hub.events.details("role.updated")[1]["name"]["new"],
+            "log-auditor"
+        );
+        assert!(
+            hub.auth
+                .roles()
+                .unwrap()
+                .space_by_name("log-auditor")
+                .is_some()
+        );
+        assert!(
+            hub.auth
+                .roles()
+                .unwrap()
+                .space_by_name("log-reader")
+                .is_none()
+        );
+
+        let moved = hub
+            .auth
+            .delete_role(&adm, RoleKind::Space, "log-auditor", None)
+            .await
+            .unwrap();
+        assert_eq!(moved, Moved::default());
+        assert_eq!(hub.events.count("role.deleted"), 1);
+        assert!(
+            hub.auth
+                .roles()
+                .unwrap()
+                .space_by_name("log-auditor")
+                .is_none()
+        );
+        assert!(
+            hub.store
+                .role(RoleKind::Space, &made.key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    async fn refused(
+        hub: &Hub,
+        adm: &crate::Principal,
+        what: &str,
+        code: ErrorCode,
+        result: openseat_types::Result<impl std::fmt::Debug>,
+    ) {
+        let error = result.expect_err(what);
+        assert_eq!(error.code, code, "{what}: {error}");
+        let _ = (hub, adm);
+    }
+
+    #[tokio::test]
+    async fn what_the_design_refuses_is_refused_and_changes_nothing() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        let before = hub.store.access_revision().await.unwrap();
+        let a = &adm;
+        let h = &hub;
+        let auth = &hub.auth;
+        refused(
+            h,
+            a,
+            "no space.open",
+            ErrorCode::RoleInvalid,
+            auth.create_role(
+                a,
+                new_role(RoleKind::Space, "no-open", &["space.logs.read"]),
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "reserved",
+            ErrorCode::RolePermissionReserved,
+            auth.create_role(
+                a,
+                new_role(RoleKind::Server, "sneaky", &["server.roles.manage"]),
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "unknown",
+            ErrorCode::RolePermissionUnknown,
+            auth.create_role(
+                a,
+                new_role(RoleKind::Space, "typo", &["space.open", "space.nope"]),
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "other kind",
+            ErrorCode::RoleInvalid,
+            auth.create_role(
+                a,
+                new_role(
+                    RoleKind::Space,
+                    "mixed",
+                    &["space.open", "server.status.read"],
+                ),
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "edit admin",
+            ErrorCode::RoleLocked,
+            auth.update_role(
+                a,
+                RoleKind::Server,
+                "admin",
+                1,
+                RoleChange {
+                    description: Some("x".into()),
+                    ..RoleChange::default()
+                },
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "edit owner",
+            ErrorCode::RoleLocked,
+            auth.update_role(
+                a,
+                RoleKind::Space,
+                "owner",
+                1,
+                RoleChange {
+                    description: Some("x".into()),
+                    ..RoleChange::default()
+                },
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "delete admin",
+            ErrorCode::RoleLocked,
+            auth.delete_role(a, RoleKind::Server, "admin", None).await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "rename collaborator",
+            ErrorCode::RoleSeeded,
+            auth.update_role(
+                a,
+                RoleKind::Space,
+                "collaborator",
+                1,
+                RoleChange {
+                    name: Some("builder".into()),
+                    ..RoleChange::default()
+                },
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "delete viewer",
+            ErrorCode::RoleSeeded,
+            auth.delete_role(a, RoleKind::Space, "viewer", None).await,
+        )
+        .await;
+        for bad in ["Deployer", "-x", "x-", "", "unknown", "owner", "log reader"] {
+            refused(
+                h,
+                a,
+                bad,
+                ErrorCode::RoleInvalid,
+                auth.create_role(a, new_role(RoleKind::Space, bad, &["space.open"]))
+                    .await,
+            )
+            .await;
+        }
+        let mut long = new_role(RoleKind::Space, "long-one", &["space.open"]);
+        long.description = "d".repeat(201);
+        refused(
+            h,
+            a,
+            "description",
+            ErrorCode::RoleInvalid,
+            auth.create_role(a, long).await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "publisher narrowed",
+            ErrorCode::RoleReachTooNarrow,
+            auth.update_role(
+                a,
+                RoleKind::Server,
+                "publisher",
+                1,
+                RoleChange {
+                    reach: Some("viewer".into()),
+                    ..RoleChange::default()
+                },
+            )
+            .await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "creator without reach",
+            ErrorCode::RoleReachTooNarrow,
+            auth.create_role(
+                a,
+                new_role(RoleKind::Server, "maker", &["server.spaces.create"]),
+            )
+            .await,
+        )
+        .await;
+        let mut greedy = new_role(RoleKind::Server, "greedy", &["server.status.read"]);
+        greedy.every_space = Some("collaborator".into());
+        refused(
+            h,
+            a,
+            "every-space beyond read",
+            ErrorCode::RoleInvalid,
+            auth.create_role(a, greedy).await,
+        )
+        .await;
+        let mut lost = new_role(RoleKind::Server, "lost", &["server.status.read"]);
+        lost.reach = Some("nowhere".into());
+        refused(
+            h,
+            a,
+            "reach names no role",
+            ErrorCode::RoleNotFound,
+            auth.create_role(a, lost).await,
+        )
+        .await;
+        refused(
+            h,
+            a,
+            "no such role",
+            ErrorCode::RequestNotFound,
+            auth.update_role(a, RoleKind::Space, "ghost", 1, RoleChange::default())
+                .await,
+        )
+        .await;
+        assert_eq!(hub.store.access_revision().await.unwrap(), before);
+
+        // The limit: seeded roles count.
+        let seeded = hub
+            .store
+            .list_roles()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.kind == RoleKind::Space)
+            .count();
+        for i in 0..(openseat_store::model::MAX_ROLES_PER_KIND - seeded) {
+            auth.create_role(
+                a,
+                new_role(RoleKind::Space, &format!("r-{i}"), &["space.open"]),
+            )
+            .await
+            .unwrap();
+        }
+        refused(
+            h,
+            a,
+            "one more",
+            ErrorCode::RoleTooMany,
+            auth.create_role(a, new_role(RoleKind::Space, "one-more", &["space.open"]))
+                .await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_role_in_use_is_moved_to_its_replacement() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        let reader = hub
+            .auth
+            .create_role(&adm, new_role(RoleKind::Space, "log-reader", LOG_READER))
+            .await
+            .unwrap();
+        let mut auditor = new_role(RoleKind::Server, "auditor", &[]);
+        auditor.every_space = Some("log-reader".into());
+        hub.auth.create_role(&adm, auditor).await.unwrap();
+        // Two rules in one space hold the role.
+        let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+        let space = hub.space("sales", &owner, Visibility::Private).await;
+        let (one, two) = (
+            hub.user("vwr", ServerRole::Viewer).await,
+            hub.user("vwr2", ServerRole::Viewer).await,
+        );
+        for user in [&one, &two] {
+            hub.grant(&space, RulePrincipal::User(user.id), SpaceRole::Viewer)
+                .await;
+            testing_roles::write_key(
+                &hub.store,
+                KeyAt::Rule {
+                    space: space.id,
+                    principal: RulePrincipal::User(user.id),
+                },
+                &reader.key,
+            )
+            .await
+            .unwrap();
+        }
+        let error = hub
+            .auth
+            .delete_role(&adm, RoleKind::Space, "log-reader", None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleInUse);
+        let text = error.to_string();
+        assert!(text.contains("auditor"), "{text}");
+        assert!(text.contains("2 rules in 1 space"), "{text}");
+        // Change the role that names it, then delete with a replacement.
+        let auditor = hub
+            .store
+            .role_by_name(RoleKind::Server, "auditor")
+            .await
+            .unwrap()
+            .unwrap();
+        hub.auth
+            .update_role(
+                &adm,
+                RoleKind::Server,
+                "auditor",
+                auditor.revision,
+                RoleChange {
+                    every_space: Some(Some("viewer".into())),
+                    ..RoleChange::default()
+                },
+            )
+            .await
+            .unwrap();
+        let moved = hub
+            .auth
+            .delete_role(&adm, RoleKind::Space, "log-reader", Some("viewer"))
+            .await
+            .unwrap();
+        assert_eq!(
+            moved,
+            Moved {
+                users: 0,
+                groups: 0,
+                rules: 2
+            }
+        );
+        for user in [&one, &two] {
+            let key = testing_roles::stored_key(
+                &hub.store,
+                KeyAt::Rule {
+                    space: space.id,
+                    principal: RulePrincipal::User(user.id),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(key.as_deref(), Some("viewer"));
+        }
+        let deleted = hub.events.details("role.deleted");
+        assert_eq!(deleted[0]["replacement"], "viewer");
+        assert_eq!(deleted[0]["moved"]["rules"], 2);
+        // A replacement of the other kind is no role of this kind.
+        let error = hub
+            .auth
+            .delete_role(&adm, RoleKind::Server, "auditor", Some("nowhere"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleNotFound);
+    }
+
+    #[tokio::test]
+    async fn only_an_administrator_manages_roles_and_never_while_an_older_member_is_live() {
+        let hub = hub().await;
+        let plain = hub.user("pub-plain", ServerRole::Publisher).await;
+        let plain = hub.principal(&plain).await;
+        let error = hub
+            .auth
+            .create_role(&plain, new_role(RoleKind::Space, "x", &["space.open"]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthForbidden);
+        assert!(error.to_string().contains("server.roles.manage"), "{error}");
+
+        let adm = admin(&hub).await;
+        let mut scoped = adm.clone();
+        scoped.scopes = Some(vec![TokenScope::Read, TokenScope::RUN]);
+        let error = hub
+            .auth
+            .create_role(&scoped, new_role(RoleKind::Space, "x", &["space.open"]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthForbidden);
+
+        let made = hub
+            .auth
+            .create_role(&adm, new_role(RoleKind::Space, "doomed", &["space.open"]))
+            .await
+            .unwrap();
+        let node = hub.member_of_release(ROLES_SERIAL - 1).await;
+        let error = hub
+            .auth
+            .create_role(&adm, new_role(RoleKind::Space, "x", &["space.open"]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleClusterMixed);
+        assert!(error.to_string().contains("node `old-node`"), "{error}");
+        let error = hub
+            .auth
+            .update_role(
+                &adm,
+                RoleKind::Space,
+                "doomed",
+                made.revision,
+                RoleChange {
+                    description: Some("y".into()),
+                    ..RoleChange::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleClusterMixed);
+        // A delete is allowed.
+        hub.auth
+            .delete_role(&adm, RoleKind::Space, "doomed", None)
+            .await
+            .unwrap();
+        // The member ended: a create is allowed.
+        assert!(hub.store.leave_member(&node, false).await.unwrap());
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Space, "x", &["space.open"]))
+            .await
+            .unwrap();
+    }
+}

@@ -24,6 +24,8 @@ pub mod proof;
 pub mod provider;
 pub mod recipients;
 pub mod review;
+mod roles;
+pub use roles::{Moved, NewRole, RoleChange};
 pub mod saml;
 pub mod saml_flow;
 pub mod session;
@@ -170,6 +172,8 @@ pub struct AuthConfig {
     /// `extensions.connect.enabled`: whether tokens of Posit Connect's
     /// form may be created and used (on the extension's routes only).
     pub connect_tokens: bool,
+    /// `auth.groups_may_hold_admin`: whether a group's `admin` role counts.
+    pub groups_may_hold_admin: bool,
 }
 
 /// The most passwords hashed at once, however many processors there are.
@@ -202,6 +206,7 @@ impl AuthConfig {
             providers: Vec::new(),
             token_max_lifetime: Duration::from_secs(365 * 24 * 60 * 60),
             connect_tokens: false,
+            groups_may_hold_admin: false,
         }
     }
 }
@@ -466,7 +471,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let dummy_hash = hasher.hash(&random_value()?)?;
         let roles = Arc::new(RoleWatch::new(
             i64::try_from(config.max_stale.max(config.cache_ttl).as_millis()).unwrap_or(i64::MAX),
-            false,
+            config.groups_may_hold_admin,
         ));
         let cache = AccessCache::new(
             StoreSource(store.clone()),

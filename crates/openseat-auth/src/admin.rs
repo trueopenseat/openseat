@@ -60,6 +60,26 @@ pub(crate) fn require_admin(actor: &Principal) -> Result<()> {
     }
 }
 
+/// Refuses unless the actor holds the server permission `perm` and the
+/// credential's scope covers it.
+pub(crate) fn require(actor: &Principal, perm: Perm) -> Result<()> {
+    let holds = access::server_permissions(&actor.subject()).contains(perm);
+    let covered = openseat_types::permissions::ScopeGrant::of_scopes(actor.scopes.as_deref())
+        .covers(None)
+        .contains(perm);
+    if holds && covered {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::AuthForbidden,
+            format!(
+                "You need the permission `{perm}` to do this, with a token whose scope covers \
+                 it. Ask an administrator."
+            ),
+        ))
+    }
+}
+
 /// A group of a sign-in provider is changed at the provider: refused for
 /// the change of its members.
 pub fn require_local_group(group: &Group) -> Result<()> {
