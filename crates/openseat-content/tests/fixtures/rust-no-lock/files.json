@@ -1,0 +1,14 @@
+{
+  "files": [
+    {
+      "path": "Cargo.toml"
+    },
+    {
+      "path": "src/main.rs"
+    }
+  ],
+  "contents": {
+    "Cargo.toml": "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    "src/main.rs": "fn main() {}\n"
+  }
+}

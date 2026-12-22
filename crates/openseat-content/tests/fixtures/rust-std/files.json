@@ -1,0 +1,18 @@
+{
+  "files": [
+    {
+      "path": "Cargo.toml"
+    },
+    {
+      "path": "Cargo.lock"
+    },
+    {
+      "path": "src/main.rs"
+    }
+  ],
+  "contents": {
+    "Cargo.toml": "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.85\"\n",
+    "Cargo.lock": "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n",
+    "src/main.rs": "fn main() {}\n"
+  }
+}

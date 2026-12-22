@@ -201,6 +201,14 @@ See the status and the known limitations in the [README](./README.md).
   data or runtime directory is found above it by device and inode, as a bind
   mount of it would be.
 
+- New built-in types `rust` (a web service) and `script-rust` (a job), and
+  `rust_cargo(...)` for definitions, an environment for a program that
+  Cargo builds from `Cargo.lock`. The types read the choices from
+  `[runtime]`: `package`, `bin`, `features`, `default_features`, `profile`,
+  `rust`, `vendor` and, for the service, `health`. `rust` is detected by a
+  web framework in `[dependencies]`. A Rust environment takes no `build`
+  steps.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the
