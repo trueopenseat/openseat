@@ -536,44 +536,72 @@ fn disk_interval() -> Duration {
 /// A directory of the Hub's own user without the modes to read it is
 /// given `u+rwx` first.
 pub(crate) fn measure_tree(dir: &Path) -> u64 {
+    measure_with(dir, &mut || {})
+}
+
+/// [`measure_tree`], with `between` called after each directory entry is
+/// looked at and before it is opened, where a test changes it.
+///
+/// An entry that was a directory and is a link or a file when it is looked
+/// at again makes the measure unsettled: something swaps it while the walk
+/// runs. The whole tree is then walked once more at once. A swap that
+/// happened once passes; the measure that is unsettled twice is over the
+/// limit, as a swap in a loop is the only way to hide a tree from a walk.
+fn measure_with(dir: &Path, between: &mut dyn FnMut()) -> u64 {
     use rustix::fs::CWD;
     let me = rustix::process::geteuid().as_raw();
-    let root = match open_directory(CWD, dir.as_os_str(), me) {
-        Ok(Some(fd)) => fd,
-        Ok(None) => return 0,
-        Err(()) => return u64::MAX,
-    };
-    let Ok(stat) = rustix::fs::fstat(&root) else {
-        return u64::MAX;
-    };
-    let mut total = 0u64;
-    match walk(root, stat.st_dev, me, &mut total) {
-        Ok(()) => total,
-        Err(()) => u64::MAX,
+    for _ in 0..2 {
+        let root = match open_directory(CWD, dir.as_os_str(), me) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return 0,
+            Err(_) => return u64::MAX,
+        };
+        let Ok(stat) = rustix::fs::fstat(&root) else {
+            return u64::MAX;
+        };
+        let mut total = 0u64;
+        let mut unsettled = false;
+        match walk(root, stat.st_dev, me, &mut total, &mut unsettled, between) {
+            Ok(()) if !unsettled => return total,
+            Ok(()) => {}
+            Err(()) => return u64::MAX,
+        }
     }
+    u64::MAX
+}
+
+/// Why a directory could not be opened.
+#[derive(Debug, PartialEq, Eq)]
+enum Open {
+    /// It is a link or a file now: it was a directory when its name was
+    /// read, and something changed it since. Looked at once more.
+    Swapped,
+    /// Anything else, even after its own owner's modes were widened.
+    Failed,
 }
 
 /// Opens a directory by name without following a link. `Ok(None)`: it is
-/// gone. `Err`: it cannot be opened, even after its own owner's modes were
-/// widened.
+/// gone.
 fn open_directory(
     parent: impl rustix::fd::AsFd,
     name: &std::ffi::OsStr,
     me: u32,
-) -> std::result::Result<Option<rustix::fd::OwnedFd>, ()> {
+) -> std::result::Result<Option<rustix::fd::OwnedFd>, Open> {
     use rustix::fs::{Mode, OFlags, openat};
     use rustix::io::Errno;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(&parent, name, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fd)),
         Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(Open::Swapped),
         Err(Errno::ACCESS) => {
             // Its owner may widen it: look at it without reading it.
             let path_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let held = openat(&parent, name, path_flags, Mode::empty()).map_err(|_| ())?;
-            let stat = rustix::fs::fstat(&held).map_err(|_| ())?;
+            let held =
+                openat(&parent, name, path_flags, Mode::empty()).map_err(|_| Open::Failed)?;
+            let stat = rustix::fs::fstat(&held).map_err(|_| Open::Failed)?;
             if stat.st_uid != me {
-                return Err(());
+                return Err(Open::Failed);
             }
             let through = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held));
             let mode = Mode::from_raw_mode(stat.st_mode & 0o7777) | Mode::RWXU;
@@ -583,12 +611,12 @@ fn open_directory(
                 mode,
                 rustix::fs::AtFlags::empty(),
             )
-            .map_err(|_| ())?;
+            .map_err(|_| Open::Failed)?;
             openat(&parent, name, flags, Mode::empty())
                 .map(Some)
-                .map_err(|_| ())
+                .map_err(|_| Open::Failed)
         }
-        Err(_) => Err(()),
+        Err(_) => Err(Open::Failed),
     }
 }
 
@@ -598,6 +626,8 @@ fn walk(
     device: u64,
     me: u32,
     total: &mut u64,
+    unsettled: &mut bool,
+    between: &mut dyn FnMut(),
 ) -> std::result::Result<(), ()> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, fchmod, fstat, statat};
     use rustix::io::Errno;
@@ -621,23 +651,45 @@ fn walk(
         }
     }
     for name in names {
-        let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(Errno::NOENT) => continue,
-            Err(_) => return Err(()),
-        };
-        if stat.st_dev != device {
-            continue;
-        }
-        *total = total.saturating_add(
-            u64::try_from(stat.st_blocks)
+        // An entry that turns into a link or a file between its name being
+        // read and its being opened is looked at once more, so that a build
+        // that swaps directories does not stop by chance.
+        for attempt in 0..2 {
+            let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => break,
+                Err(_) => return Err(()),
+            };
+            if stat.st_dev != device {
+                break;
+            }
+            let size = u64::try_from(stat.st_blocks)
                 .unwrap_or(0)
-                .saturating_mul(512),
-        );
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-            && let Some(child) = open_directory(&fd, name.as_os_str(), me)?
-        {
-            walk(child, device, me, total)?;
+                .saturating_mul(512);
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                if attempt == 1 {
+                    // A directory a moment ago.
+                    *unsettled = true;
+                } else {
+                    *total = total.saturating_add(size);
+                }
+                break;
+            }
+            between();
+            match open_directory(&fd, name.as_os_str(), me) {
+                Ok(Some(child)) => {
+                    *total = total.saturating_add(size);
+                    walk(child, device, me, total, unsettled, between)?;
+                    break;
+                }
+                Ok(None) => break,
+                Err(Open::Swapped) if attempt == 0 => {}
+                Err(Open::Swapped) => {
+                    *unsettled = true;
+                    break;
+                }
+                Err(_) => return Err(()),
+            }
         }
     }
     Ok(())
@@ -3263,6 +3315,66 @@ mod tests {
         );
         spec.bundle = None;
         assert!(extra_steps(&spec, env_dir).is_err());
+    }
+
+    /// A tree with the directory `d` (holding 1 MB) and the file `f`.
+    fn swappable() -> (tempfile::TempDir, impl Fn() + Send + 'static) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/big"), vec![1u8; 1_000_000]).unwrap();
+        std::fs::write(dir.path().join("f"), b"").unwrap();
+        let (a, b) = (dir.path().join("d"), dir.path().join("f"));
+        let swap = move || {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &a,
+                rustix::fs::CWD,
+                &b,
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .unwrap();
+        };
+        (dir, swap)
+    }
+
+    #[test]
+    fn a_swap_that_happens_once_passes_and_one_in_a_loop_stops_the_build() {
+        // Once: the walk is unsettled, walks again, and counts the tree.
+        let (dir, swap) = swappable();
+        let mut calls = 0;
+        let size = measure_with(dir.path(), &mut || {
+            calls += 1;
+            if calls == 1 {
+                swap();
+            }
+        });
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+        // At every look at an entry: over any limit.
+        let (dir, swap) = swappable();
+        assert_eq!(measure_with(dir.path(), &mut || swap()), u64::MAX);
+        // No swap: the plain figure.
+        let (dir, _) = swappable();
+        let size = measure_tree(dir.path());
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn a_tree_swapped_by_another_thread_in_a_loop_is_measured_without_hanging() {
+        let (dir, swap) = swappable();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let swapper = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                swap();
+            }
+        });
+        let started = Instant::now();
+        for _ in 0..200 {
+            measure_tree(dir.path());
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
