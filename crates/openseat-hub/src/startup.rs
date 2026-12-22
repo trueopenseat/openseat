@@ -2951,6 +2951,12 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     if let Err(e) = openseat_store::repo::ReviewRepo::empty_running_reviews(&app.store).await {
         tracing::warn!("reviews that were left running were not emptied: {e}");
     }
+    // Every check decides by the roles in memory: read them before the
+    // first request can come (AC4).
+    app.auth
+        .load_roles()
+        .await
+        .map_err(|e| format!("cannot read the roles from the database: {}", e.message))?;
     let address = app.config.server.listen;
     let tcp = tokio::net::TcpListener::bind(address).await.map_err(|e| {
         format!("cannot listen on {address}: {e}. Change `server.listen`, or free the port.")
@@ -2981,6 +2987,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         })
     };
     let access_watch = tokio::spawn(watch_per_user_access(Arc::clone(&app)));
+    let role_watch = tokio::spawn(app.auth.watch_roles(openseat_auth::permissions::ROLE_POLL));
     // What a node does while it drains (piece 5.2e1).
     let draining = crate::drain::start(&app);
     let log_export = match telemetry.line_sink() {
@@ -3031,6 +3038,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             let _ = stop.send(true);
             cleaner.abort();
             access_watch.abort();
+            role_watch.abort();
             if let Some(task) = &draining {
                 task.abort();
             }
@@ -3050,6 +3058,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let _ = serving.await;
     cleaner.abort();
     access_watch.abort();
+    role_watch.abort();
     if let Some(task) = &draining {
         task.abort();
     }

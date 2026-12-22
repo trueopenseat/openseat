@@ -90,7 +90,7 @@ pub struct Hub {
     pub clock: Arc<ManualClock>,
     pub events: Arc<Recorder>,
     pub signer: Arc<dyn Signer>,
-    _dir: tempfile::TempDir,
+    dir: Arc<tempfile::TempDir>,
 }
 
 pub fn addr(text: &str) -> IpAddr {
@@ -144,13 +144,37 @@ pub async fn hub_with(config: AuthConfig) -> Hub {
         clock,
         events,
         signer,
-        _dir: dir,
+        dir: Arc::new(dir),
     }
 }
 
 impl Hub {
     pub fn now(&self) -> Millis {
         self.clock.now()
+    }
+
+    /// Another `Auth` over the same store, with its own cache and its own
+    /// watch of the roles, as a second member of a cluster has.
+    pub fn second_member(&self) -> Hub {
+        let keys = Keys::load_or_create(&self.dir.path().join("keys")).unwrap();
+        let events = Arc::new(Recorder::default());
+        let auth = Auth::new(
+            self.store.clone(),
+            Arc::clone(&self.signer),
+            keys.sealer(),
+            events.clone(),
+            self.clock.clone(),
+            config(),
+        )
+        .unwrap();
+        Hub {
+            auth,
+            store: self.store.clone(),
+            clock: Arc::clone(&self.clock),
+            events,
+            signer: Arc::clone(&self.signer),
+            dir: Arc::clone(&self.dir),
+        }
     }
 
     /// An account whose password is [`PASSWORD`].

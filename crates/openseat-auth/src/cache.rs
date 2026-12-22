@@ -9,6 +9,7 @@
 
 use crate::access::{self, SpaceAccess, Subject, Who};
 use crate::local::is_change_token;
+use crate::permissions::{RoleSnapshot, RoleWatch};
 use crate::session::{TOUCH_INTERVAL, session_expiry};
 use crate::{Auth, Clock};
 use openseat_store::model::{
@@ -266,6 +267,8 @@ pub struct AccessCache<D> {
     fetch_delay: Mutex<Option<Duration>>,
     /// The tokens whose use is being recorded, one write each at most.
     touching: Arc<Mutex<std::collections::HashSet<TokenId>>>,
+    /// The snapshot of the roles. Without one, the seeded roles decide.
+    roles: Option<Arc<RoleWatch>>,
 }
 
 fn millis(d: Duration) -> Millis {
@@ -299,6 +302,22 @@ impl<D: AccessSource> AccessCache<D> {
             fetch_cap: None,
             fetch_delay: Mutex::new(None),
             touching: Arc::default(),
+            roles: None,
+        }
+    }
+
+    /// Gives the cache the watch of the roles it decides by.
+    pub fn with_roles(mut self, roles: Arc<RoleWatch>) -> Self {
+        self.roles = Some(roles);
+        self
+    }
+
+    /// The snapshot of the roles to decide by now, or `None` when it is
+    /// too old to use (the database has not answered for `access.max_stale`).
+    pub fn roles_now(&self) -> Option<Arc<RoleSnapshot>> {
+        match &self.roles {
+            Some(watch) => watch.current(self.clock.now()),
+            None => Some(RoleSnapshot::seeded()),
         }
     }
 

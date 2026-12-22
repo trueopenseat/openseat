@@ -4895,3 +4895,58 @@ async fn set_access_refuses_a_role_this_release_does_not_know_before_it_writes_a
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_applies_here_at_once_and_on_another_member_within_five_seconds() {
+    use crate::permissions::ROLE_POLL;
+    use openseat_store::model::RolePerms;
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::{Perm, RoleKind};
+
+    let first = hub().await;
+    let second = first.second_member();
+    let watching = tokio::spawn(second.auth.watch_roles(ROLE_POLL));
+    for round in 0..10 {
+        let adding = round % 2 == 0;
+        let mut row = first
+            .store
+            .role(RoleKind::Space, "viewer")
+            .await
+            .unwrap()
+            .unwrap();
+        let RolePerms::Set(set) = row.permissions else {
+            panic!("the viewer role holds a set");
+        };
+        row.permissions = RolePerms::Set(if adding {
+            set.with(Perm::SpaceLogsRead)
+        } else {
+            set.without(Perm::SpaceLogsRead)
+        });
+        let written = first.store.update_role(&row).await.unwrap();
+        first
+            .auth
+            .roles_changed(written.access_revision)
+            .await
+            .unwrap();
+        let held = |h: &Hub| {
+            h.auth
+                .roles()
+                .unwrap()
+                .space("viewer")
+                .unwrap()
+                .perms
+                .contains(Perm::SpaceLogsRead)
+        };
+        assert_eq!(held(&first), adding, "round {round}: here, at once");
+        let mut waited = 0;
+        while held(&second) != adding {
+            assert!(
+                waited < 50,
+                "round {round}: the other member did not follow"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            waited += 1;
+        }
+    }
+    watching.abort();
+}

@@ -49,6 +49,7 @@ mod tests;
 use crate::access::Subject;
 use crate::cache::{AccessCache, Decider, StoreSource, TokenLookup};
 use crate::local::{HashParams, Hasher};
+use crate::permissions::{RoleSnapshot, RoleWatch};
 use crate::provider::{External, ProviderSetup};
 use openseat_secrets::Sealer;
 use openseat_store::model::{Group, Millis, ServerRole, User};
@@ -430,6 +431,8 @@ pub(crate) struct Inner<S> {
     pub(crate) evictions: device::Evictions,
     /// The provider of host accounts, if one is configured.
     pub(crate) pam: Option<pam::Host>,
+    /// The snapshot of the roles every check evaluates from.
+    pub(crate) roles: Arc<RoleWatch>,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -457,6 +460,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<Self> {
         let hasher = Hasher::new(config.hash);
         let dummy_hash = hasher.hash(&random_value()?)?;
+        let roles = Arc::new(RoleWatch::new(
+            i64::try_from(config.max_stale.max(config.cache_ttl).as_millis()).unwrap_or(i64::MAX),
+            false,
+        ));
         let cache = AccessCache::new(
             StoreSource(store.clone()),
             Arc::clone(&clock),
@@ -466,7 +473,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
         .with_fetch_cap(config.fetch_timeout)
         .with_session_max(config.session_max)
-        .with_host_wide_sessions(config.space_origins.host_wide_sessions());
+        .with_host_wide_sessions(config.space_origins.host_wide_sessions())
+        .with_roles(Arc::clone(&roles));
         let pam = pam::Host::build(config.providers.iter().map(|s| &s.config));
         let providers = External::build(
             std::mem::take(&mut config.providers),
@@ -491,6 +499,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 refusal_events: limit::EventCap::default(),
                 evictions: device::Evictions::default(),
                 pam,
+                roles,
                 config,
             }),
         })
@@ -499,6 +508,74 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The view of access the proxy uses.
     pub fn decider(&self) -> Arc<dyn AccessDecider> {
         Arc::new(Decider::new(self.clone()))
+    }
+
+    /// The snapshot of the roles to decide by. Fails with
+    /// `storage.database_unavailable` when the database has not answered
+    /// for `access.max_stale` and what was read last is too old to use.
+    pub fn roles(&self) -> Result<Arc<RoleSnapshot>> {
+        self.inner.roles.current(self.now()).ok_or_else(|| {
+            Error::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                "The Hub cannot read the roles from the database, and what it read last is too \
+                 old to use. Try again when the database answers.",
+            )
+        })
+    }
+
+    /// Reads the roles from the database and swaps the snapshot. Drops the
+    /// cached accounts and groups. Answers the access revision now held.
+    pub async fn load_roles(&self) -> Result<i64> {
+        let revision = self
+            .inner
+            .roles
+            .load(&self.inner.store, self.now())
+            .await
+            .map_err(db)?;
+        self.inner.cache.invalidate_groups();
+        Ok(revision)
+    }
+
+    /// Call it after a write of a role or a group's role committed, with
+    /// the access revision the write answered: it loads the roles when the
+    /// snapshot held is older.
+    pub async fn roles_changed(&self, access_revision: i64) -> Result<()> {
+        if self.inner.roles.held().revision() < access_revision {
+            self.load_roles().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the access revision every `every`, for ever, and loads the
+    /// roles when it changed, as a change made on another member is seen.
+    /// Spawn it once.
+    pub fn watch_roles(
+        &self,
+        every: Duration,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let auth = self.clone();
+        async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let was_failing = auth.inner.roles.failing();
+                let swapped = auth.inner.roles.poll(&auth.inner.store, auth.now()).await;
+                if swapped {
+                    auth.inner.cache.invalidate_groups();
+                }
+                match (was_failing, auth.inner.roles.failing()) {
+                    (false, true) => tracing::warn!(
+                        "roles.poll_failed: the Hub cannot read the access revision. The roles \
+                         it read last are used until access.max_stale."
+                    ),
+                    (true, false) => tracing::info!(
+                        "roles.poll_resumed: the Hub reads the access revision again."
+                    ),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The access cache, for the API to invalidate after a change it made
