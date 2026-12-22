@@ -1091,10 +1091,8 @@ pub(super) async fn build(
     let fetch_started = Instant::now();
     let fetch_ended: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
     let compile_mark: Arc<std::sync::Mutex<u64>> = Arc::default();
-    let rewrite_failed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     let sandboxed = runner.sandboxed();
     let close = {
-        let failed_cell = Arc::clone(&rewrite_failed);
         let (proxy_cell, report_cell) = (Arc::clone(&proxy_cell), Arc::clone(&report_cell));
         let (fetch_ended, compile_mark) = (Arc::clone(&fetch_ended), Arc::clone(&compile_mark));
         let (log_path, cargo_home, hosts) = (
@@ -1129,18 +1127,31 @@ pub(super) async fn build(
             // writes nothing there: the compile unit has no network and
             // Cargo is told `--frozen`, so the fetch's configuration is
             // never used for a connection.
-            let counted = if sandboxed {
-                Ok((0, 0))
+            let (rewritten, counted) = if sandboxed {
+                (Ok(()), Ok((0, 0)))
             } else {
-                blocking(move || {
-                    if let Err(e) = rewrite_config(&home, &again) {
-                        *failed_cell.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(e.kind().to_string());
-                    }
-                    fetched(&home)
+                let both = blocking(move || {
+                    (
+                        rewrite_config(&home, &again).map_err(|e| e.kind().to_string()),
+                        fetched(&home),
+                    )
                 })
-                .await
+                .await;
+                match both {
+                    Ok((rewritten, counted)) => (rewritten, Ok(counted)),
+                    Err(e) => (Err(e.message.clone()), Err(e)),
+                }
             };
+            // The compile must not run on a configuration that still names
+            // the proxy and allows the network: the build ends here.
+            if let Err(why) = rewritten {
+                return Err(Error::new(
+                    ErrorCode::RestorePackageBuildFailed,
+                    format!(
+                        "the Hub could not close the build's network for the compile ({why}); nothing was built"
+                    ),
+                ));
+            }
             let line = if vendored {
                 "fetch    none: vendored".to_owned()
             } else if sandboxed {
@@ -1170,15 +1181,10 @@ pub(super) async fn build(
             let _ = logs::append_line(&log_path, "compile  network closed");
             *compile_mark.lock().unwrap_or_else(|e| e.into_inner()) =
                 std::fs::metadata(&log_path).map_or(0, |m| m.len());
-        }) as crate::backend::BoxFuture<'_, ()>
+            Ok(())
+        }) as crate::backend::BoxFuture<'_, Result<()>>
     };
     let outcome = runner.run_two_phases(fetch.as_ref(), &compile, close).await;
-    // The compile must not have run on a configuration that still names the
-    // proxy and allows the network: the build ends here, whatever it said.
-    let rewrite_error = rewrite_failed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
     // A fetch that failed never ran `close`: the proxy is stopped here.
     if let Some(proxy) = proxy_cell.lock().await.take() {
         let report = proxy.stop().await;
@@ -1195,14 +1201,6 @@ pub(super) async fn build(
         .clone()
         .unwrap_or_default();
 
-    if let Some(why) = rewrite_error {
-        return Err(Error::new(
-            ErrorCode::RestorePackageBuildFailed,
-            format!(
-                "the Hub could not close the build's network for the compile ({why}); nothing was built"
-            ),
-        ));
-    }
     match outcome?.plain() {
         super::BuildOutcome::Succeeded => {}
         super::BuildOutcome::TimedOut => {
@@ -2309,7 +2307,8 @@ mod tests {
             Box::pin(async move {
                 closed.fetch_add(1, Ordering::SeqCst);
                 std::fs::write(mark, "closed").unwrap();
-            }) as crate::backend::BoxFuture<'static, ()>
+                Ok(())
+            }) as crate::backend::BoxFuture<'static, Result<()>>
         };
         // The compile starts after `close` has finished.
         let mark = dir.join("mark");
@@ -2370,7 +2369,7 @@ mod tests {
         let compile = sh(dir, "c", "sleep 10", 2000);
         let started = Instant::now();
         let done = LocalRunner
-            .run_two_phases(Some(&fetch), &compile, Box::pin(async {}))
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_eq!(done, BuildOutcome::TimedOut);
@@ -2430,5 +2429,23 @@ mod tests {
         std::fs::remove_dir_all(env.join("bin")).unwrap();
         std::os::unix::fs::symlink("/bin", env.join("bin")).unwrap();
         assert!(only_the_program(&env, "app").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_close_that_fails_ends_the_build_and_the_compile_never_starts() {
+        use super::super::{BuildRunner, LocalRunner};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let fetch = sh(dir, "fetch", "true", 5000);
+        let compile = sh(dir, "compile", "touch compiled", 5000);
+        let close =
+            Box::pin(async { Err(Error::new(ErrorCode::RestorePackageBuildFailed, "no close")) })
+                as crate::backend::BoxFuture<'static, Result<()>>;
+        let e = LocalRunner
+            .run_two_phases(Some(&fetch), &compile, close)
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, "no close");
+        assert!(!dir.join("compiled").exists());
     }
 }

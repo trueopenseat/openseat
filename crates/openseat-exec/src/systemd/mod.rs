@@ -1146,7 +1146,7 @@ impl BuildRunner for HelperRunner {
         &self,
         fetch: Option<&BuildJob>,
         compile: &BuildJob,
-        close: crate::backend::BoxFuture<'_, ()>,
+        close: crate::backend::BoxFuture<'_, Result<()>>,
     ) -> Result<BuildOutcome> {
         // The helper's version is found first: a helper of an earlier
         // release cannot read the request, and says `invalid` with no id.
@@ -1176,8 +1176,12 @@ impl BuildRunner for HelperRunner {
         for (job, step) in phases {
             if step == 1 {
                 // The proxy is stopped, and its directory goes with it.
-                if let Some(close) = close.take() {
-                    close.await;
+                if let Some(close) = close.take()
+                    && let Err(e) = close.await
+                {
+                    // The compile never starts after a close that failed.
+                    cleanup().await;
+                    return Err(e);
                 }
                 if Instant::now() >= deadline {
                     cleanup().await;
@@ -3149,7 +3153,8 @@ mod tests {
                 } else {
                     "close elsewhere"
                 });
-            }) as crate::backend::BoxFuture<'static, ()>
+                Ok(())
+            }) as crate::backend::BoxFuture<'static, Result<()>>
         };
         // Both phases: Prepare once, Fetch, close, Compile, Finish once.
         let (f, helper) = rust_fixture([ok, ok], u32::MAX);
@@ -3286,7 +3291,7 @@ mod tests {
         let compile = rust_job(&f.layout, RustPhase::Compile);
         let started = Instant::now();
         let outcome = runner
-            .run_two_phases(Some(&fetch), &compile, Box::pin(async {}))
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_eq!(outcome, BuildOutcome::TimedOut);
@@ -3312,7 +3317,7 @@ mod tests {
         compile.timeout = Duration::from_secs(60);
         let started = Instant::now();
         let outcome = runner
-            .run_two_phases(Some(&fetch), &compile, Box::pin(async {}))
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_eq!(outcome, BuildOutcome::TimedOut);
@@ -3331,7 +3336,7 @@ mod tests {
             rust_job(&f.layout, RustPhase::Compile),
         );
         let e = runner
-            .run_two_phases(Some(&fetch), &compile, Box::pin(async {}))
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable);

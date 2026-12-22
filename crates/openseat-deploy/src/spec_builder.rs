@@ -282,8 +282,8 @@ fn refuse_no_interpreter(plan: &EnvironmentPlan, interpreter: &Path) -> Result<(
     );
     if needs && interpreter.as_os_str().is_empty() {
         return Err(internal(
-            "the environment of a Python or R bundle has no interpreter recorded; it must be \
-             built again",
+            "the environment of a Python or R bundle has no interpreter recorded. Deploy the version again, so that its \
+             environment is built again",
         ));
     }
     Ok(())

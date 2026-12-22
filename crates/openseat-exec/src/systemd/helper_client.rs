@@ -138,6 +138,8 @@ pub struct HelperClient {
     /// The names of the installation's units: the stop time of a unit
     /// depends on its kind.
     prefix: Prefix,
+    /// Whether the helper has answered a request of version 7.
+    reads_rust: std::sync::atomic::AtomicBool,
 }
 
 impl Default for HelperClient {
@@ -154,6 +156,7 @@ impl HelperClient {
             timeout: Duration::from_secs(30),
             next_id: AtomicU64::new(1),
             prefix: Prefix::default(),
+            reads_rust: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -237,11 +240,20 @@ impl HelperClient {
     /// earlier helper answers it in its own version ([`HelperError::OlderHelper`])
     /// and is `false`; any other failure says nothing about the helper.
     pub async fn can_build_rust(&self) -> std::result::Result<bool, HelperError> {
+        // A helper that answered once keeps its release until it is
+        // restarted; the answer is forgotten when any request meets an
+        // earlier version.
+        if self.reads_rust.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
         match self
             .call_in(Operation::List, RUST_PROTOCOL_VERSION, self.timeout)
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                self.reads_rust.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
             Err(e) if e.is_unsupported_version() => Ok(false),
             Err(other) => Err(other),
         }
@@ -326,6 +338,7 @@ impl HelperClient {
             // A helper that does not know the request's version, or its
             // operation, answers in its own version.
             if response.version < version {
+                self.reads_rust.store(false, Ordering::Relaxed);
                 return Err(HelperError::OlderHelper(format!(
                     "`{name}` needs protocol version {version}, and the helper answered in \
                      version {}",
@@ -1158,5 +1171,20 @@ mod tests {
             .unwrap_err();
         assert!(err.is_busy(), "{err}");
         assert!(!err.is_unsupported_version(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_reads_version_seven_is_asked_once() {
+        let helper = FakeHelper::start(Arc::new(|_| Outcome::Ok { reply: Reply::Done }));
+        let client = HelperClient::new(&helper.socket);
+        assert!(client.can_build_rust().await.unwrap());
+        assert!(client.can_build_rust().await.unwrap());
+        assert_eq!(helper.requests.lock().unwrap().len(), 1);
+        // An earlier helper is asked every time.
+        let old = FakeHelper::speaking(Arc::new(|_| Outcome::Ok { reply: Reply::Done }), 6);
+        let client = HelperClient::new(&old.socket);
+        assert!(!client.can_build_rust().await.unwrap());
+        assert!(!client.can_build_rust().await.unwrap());
+        assert_eq!(old.requests.lock().unwrap().len(), 2);
     }
 }

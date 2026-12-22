@@ -750,7 +750,7 @@ pub trait BuildRunner: Send + Sync {
         &self,
         fetch: Option<&BuildJob>,
         compile: &BuildJob,
-        close: BoxFuture<'_, ()>,
+        close: BoxFuture<'_, Result<()>>,
     ) -> impl Future<Output = Result<BuildOutcome>> + Send {
         let _ = (fetch, compile, close);
         async {
@@ -855,7 +855,7 @@ impl BuildRunner for LocalRunner {
         &self,
         fetch: Option<&BuildJob>,
         compile: &BuildJob,
-        close: BoxFuture<'_, ()>,
+        close: BoxFuture<'_, Result<()>>,
     ) -> Result<BuildOutcome> {
         // One deadline for both phases: the compile has what is left.
         let deadline = Instant::now() + fetch.map_or(compile.timeout, |f| f.timeout);
@@ -869,7 +869,7 @@ impl BuildRunner for LocalRunner {
                 }
             }
         }
-        close.await;
+        close.await?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(BuildOutcome::TimedOut);
