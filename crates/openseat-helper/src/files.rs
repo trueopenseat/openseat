@@ -28,7 +28,7 @@ use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// A user and a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +108,25 @@ pub fn open_root(path: &Path) -> Result<OwnedFd> {
         Mode::empty(),
     )
     .map_err(|e| failed("open the directory", path.as_os_str(), e))
+}
+
+/// The place an open directory really has, with no link in it, as the
+/// kernel gives it for the handle. A directory that was removed or moved
+/// out of the file system's view is refused.
+pub fn real_path(fd: impl AsFd) -> Result<PathBuf> {
+    let name = format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&fd.as_fd())
+    );
+    let path = std::fs::read_link(&name)
+        .map_err(|e| FileError::Failed(format!("cannot read the place of a directory: {e}")))?;
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(FileError::Failed(
+            "a directory has no place in the file system".to_owned(),
+        ))
+    }
 }
 
 /// Opens the directory `name` inside `parent`. A link is refused.

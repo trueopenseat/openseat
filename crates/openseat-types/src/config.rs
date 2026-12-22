@@ -666,6 +666,10 @@ pub struct BuildsConfig {
     pub cpu: f64,
     pub memory: ByteSize,
     pub timeout: Duration,
+    /// The limits of a Rust build, which has its own table; not written
+    /// while every key has its default.
+    #[serde(skip_serializing_if = "RustBuildsConfig::is_default")]
+    pub rust: RustBuildsConfig,
 }
 
 impl Default for BuildsConfig {
@@ -675,8 +679,81 @@ impl Default for BuildsConfig {
             cpu: 4.0,
             memory: ByteSize::from_gib(8),
             timeout: Duration::from_mins(30),
+            rust: RustBuildsConfig::default(),
         }
     }
+}
+
+/// The `[builds.rust]` table: the limits of a Rust build. `memory` and `cpu`
+/// are read from `[builds]` when they are not set here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RustBuildsConfig {
+    /// How long one build may take, both of its steps together.
+    pub timeout: Duration,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<ByteSize>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_cpu"
+    )]
+    pub cpu: Option<f64>,
+    /// The most a build may write to its scratch directory and its
+    /// environment together. Measured every 15 seconds, so a soft limit.
+    pub disk: ByteSize,
+    /// How many Rust builds run at once.
+    pub concurrent: u32,
+}
+
+impl Default for RustBuildsConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_mins(60),
+            memory: None,
+            cpu: None,
+            disk: ByteSize::from_gib(20),
+            concurrent: 1,
+        }
+    }
+}
+
+/// What a Rust build may use, with `memory` and `cpu` taken from `[builds]`
+/// where `[builds.rust]` does not set them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectiveRustBuilds {
+    pub timeout: Duration,
+    pub memory: ByteSize,
+    pub cpu: f64,
+    pub disk: ByteSize,
+    pub concurrent: u32,
+}
+
+impl RustBuildsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The limits a Rust build runs with.
+    pub fn effective(&self, builds: &BuildsConfig) -> EffectiveRustBuilds {
+        EffectiveRustBuilds {
+            timeout: self.timeout,
+            memory: self.memory.unwrap_or(builds.memory),
+            cpu: self.cpu.unwrap_or(builds.cpu),
+            disk: self.disk,
+            concurrent: self.concurrent,
+        }
+    }
+}
+
+/// Reads an optional number the way `builds.cpu` is read.
+fn optional_cpu<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    struct Number(f64);
+    impl<'de> Deserialize<'de> for Number {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::units::float::deserialize(d).map(Number)
+        }
+    }
+    Ok(Option::<Number>::deserialize(d)?.map(|n| n.0))
 }
 
 /// The `[repositories]` table.
@@ -3949,6 +4026,32 @@ impl HubConfig {
             "builds.timeout",
             "must be greater than 0",
         )?;
+        let r = &b.rust;
+        ensure(
+            r.concurrent >= 1,
+            "builds.rust.concurrent",
+            "must be at least 1",
+        )?;
+        ensure(
+            r.disk.as_bytes() >= ByteSize::from_gib(1).as_bytes(),
+            "builds.rust.disk",
+            "must be at least 1GiB",
+        )?;
+        ensure(
+            r.timeout >= Duration::from_mins(1),
+            "builds.rust.timeout",
+            "must be at least 1m",
+        )?;
+        if let Some(memory) = r.memory {
+            ensure(
+                memory.as_bytes() > 0,
+                "builds.rust.memory",
+                "must be greater than 0",
+            )?;
+        }
+        if let Some(cpu) = r.cpu {
+            positive_cpu("builds.rust.cpu", cpu)?;
+        }
         absolute("tools.uv", &self.tools.uv)?;
         ensure(
             !self.tools.renv_version.is_empty()
@@ -6893,6 +6996,59 @@ path = "/usr/bin/python3.12"
     }
 
     #[test]
+    fn rust_build_limits_fall_back_to_the_builds_table() {
+        let effective = |text: &str| {
+            let config = HubConfig::parse(text).unwrap();
+            config.builds.rust.effective(&config.builds)
+        };
+        let gib = ByteSize::from_gib;
+        assert_eq!(
+            effective(MINIMAL),
+            EffectiveRustBuilds {
+                timeout: Duration::from_mins(60),
+                memory: gib(8),
+                cpu: 4.0,
+                disk: gib(20),
+                concurrent: 1,
+            }
+        );
+        let text = format!("{MINIMAL}\n[builds]\nmemory = \"16GiB\"\ncpu = 8\n");
+        let wide = effective(&text);
+        assert_eq!((wide.memory, wide.cpu), (gib(16), 8.0));
+        let text = format!(
+            "{text}\n[builds.rust]\nmemory = \"12GiB\"\ncpu = 2.5\ndisk = \"30GiB\"\n\
+             concurrent = 2\ntimeout = \"2h\"\n"
+        );
+        let own = effective(&text);
+        assert_eq!(
+            own,
+            EffectiveRustBuilds {
+                timeout: Duration::from_mins(120),
+                memory: gib(12),
+                cpu: 2.5,
+                disk: gib(30),
+                concurrent: 2,
+            }
+        );
+        // What is set is written back, and read again.
+        let config = HubConfig::parse(&text).unwrap();
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&written).unwrap().builds, config.builds);
+        for (line, key) in [
+            ("concurrent = 0", "builds.rust.concurrent"),
+            ("disk = \"512MiB\"", "builds.rust.disk"),
+            ("timeout = \"30s\"", "builds.rust.timeout"),
+            ("memory = \"0B\"", "builds.rust.memory"),
+            ("cpu = 0", "builds.rust.cpu"),
+            ("cpu = nan", "builds.rust.cpu"),
+            ("flags = 1", "unknown field"),
+        ] {
+            let error = error_of(&with("builds.rust", line));
+            assert!(error.contains(key), "{line}: {error}");
+        }
+    }
+
+    #[test]
     fn a_configuration_without_rust_keys_serialises_as_before() {
         let config = HubConfig::parse(MINIMAL).unwrap();
         let text = toml::to_string(&config).unwrap();
@@ -6911,6 +7067,7 @@ path = "/usr/bin/python3.12"
             serde_json::to_string(&InterpretersConfig::default()).unwrap(),
             r#"{"python":[],"r":[]}"#
         );
+        assert!(!text.contains("builds.rust"), "{text}");
         assert_eq!(config.repositories.cargo, DEFAULT_CARGO_REPOSITORY);
         // A named repository is written back.
         let named = HubConfig::parse(&with(

@@ -208,6 +208,17 @@ See the status and the known limitations in the [README](./README.md).
   build whose directory holds a `.cargo` configuration or a linked Cargo
   home.
 
+- New table `[builds.rust]` with `timeout` (`1h`), `memory` and `cpu` (both
+  taken from `[builds]` when not set), `disk` (`20GiB`) and `concurrent`
+  (`1`). The helper starts a Rust build's two units with these limits,
+  and with the toolchain of `[[interpreters.rust]]` shown read-only. A
+  toolchain's directory must hold `lib/rustlib` (so `/etc/openseat` or a
+  home directory is refused), and it is checked through its open handle: a
+  link that leads into the Hub's data or runtime directory is refused as
+  the directory itself is. The disk measure looks once more at a directory
+  that turns into a link or a file while it is walked, before it stops the
+  build.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

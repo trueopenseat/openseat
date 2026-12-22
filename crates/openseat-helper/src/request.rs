@@ -36,12 +36,13 @@ use crate::launch;
 use crate::log::{Event, Log, Record};
 use crate::mounted;
 use crate::systemd::{Systemd, SystemdError, stop_with_grace};
-use crate::unit::{self, BuildParams, Handles, Host, InstanceParams};
+use crate::unit::{self, BuildParams, Handles, Host, InstanceParams, RustUnit};
 use crate::users;
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
-    Procedure, Reply, Request, Response, ValidationContext, is_supported_version,
+    Procedure, Reply, Request, Response, ValidationContext, check_rust_start, is_supported_version,
+    toolchain_dir_refused,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, Prefix, SOCKET_NAME};
@@ -69,6 +70,8 @@ pub struct Policy {
     pub build_cpu: f64,
     pub build_memory: u64,
     pub build_timeout: Duration,
+    /// The limits of a Rust build (`[builds.rust]`).
+    pub rust: openseat_types::config::EffectiveRustBuilds,
     pub uv: PathBuf,
     pub r_repository: Option<String>,
     pub r_platform: String,
@@ -184,6 +187,7 @@ impl Policy {
             .python
             .iter()
             .chain(&config.interpreters.r)
+            .chain(&config.interpreters.rust)
             .map(|i| i.path.clone())
             .collect();
         Ok(Self {
@@ -200,6 +204,7 @@ impl Policy {
             build_cpu: config.builds.cpu,
             build_memory: config.builds.memory.as_bytes(),
             build_timeout: config.builds.timeout.as_std(),
+            rust: config.builds.rust.effective(&config.builds),
             uv: config.tools.uv.clone(),
             r_repository: config.repositories.r.clone(),
             r_platform: config.repositories.r_platform.clone(),
@@ -1127,11 +1132,36 @@ impl Helper {
             .map_err(|e| {
                 Refusal::refused(format!("{}; ask for `prepare_build` first", e.message))
             })?;
-        if *procedure == Procedure::RustCargo || rust.is_some() {
-            check_no_cargo_config(&build_dir)?;
-            // F6 starts the two units here.
-            return Err(Refusal::refused("this helper does not build Rust yet"));
-        }
+        // A Rust build: the checked selection and the toolchain's directory,
+        // opened here and held until the build's unit is done with it.
+        let rust_toolchain = match (procedure, rust) {
+            (Procedure::RustCargo, Some(start)) => {
+                check_no_cargo_config(&build_dir)?;
+                if !steps.is_empty() || bundle_path.is_some() {
+                    return Err(Refusal::invalid(
+                        "a Rust build takes no steps and no bundle",
+                    ));
+                }
+                check_rust_start(
+                    start,
+                    interpreter_path,
+                    &[layout.data_dir(), layout.run_dir()],
+                )
+                .map_err(Refusal::invalid)?;
+                Some((start, self.open_toolchain(&start.toolchain_dir, &data)?))
+            }
+            (Procedure::RustCargo, None) => {
+                return Err(Refusal::invalid(
+                    "a Rust build names its selection in `rust`",
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(Refusal::invalid(
+                    "`rust` belongs to the Rust procedure only",
+                ));
+            }
+            _ => None,
+        };
         let environment = files::open_beneath(
             &data,
             &Path::new("envs").join(key_component(environment_key)),
@@ -1237,6 +1267,26 @@ impl Helper {
             Some((path, fd)) => Some(mounted::checked(path, fd)?),
             None => None,
         };
+        let rust_unit = match &rust_toolchain {
+            Some((start, fd)) => Some(RustUnit {
+                start,
+                toolchain: mounted::checked(&start.toolchain_dir, fd)?,
+                jobs: policy.rust.cpu.ceil().clamp(1.0, f64::from(u16::MAX)) as u32,
+                disk_bytes: policy.rust.disk.as_bytes(),
+                // The names of the Hub's other registries are not sent yet.
+                registries: &[],
+            }),
+            None => None,
+        };
+        let (cpu, memory_bytes, timeout) = if rust_unit.is_some() {
+            (
+                policy.rust.cpu,
+                policy.rust.memory.as_bytes(),
+                policy.rust.timeout.as_std(),
+            )
+        } else {
+            (policy.build_cpu, policy.build_memory, policy.build_timeout)
+        };
         let unit = unit::build(
             &policy.host,
             &BuildParams {
@@ -1249,9 +1299,9 @@ impl Helper {
                 proxy_port: *proxy_port,
                 proxy_socket: &proxy_socket,
                 proxy_dir: mounted::checked(&proxy_socket_dir, &proxy_dir)?,
-                cpu: policy.build_cpu,
-                memory_bytes: policy.build_memory,
-                timeout: policy.build_timeout,
+                cpu,
+                memory_bytes,
+                timeout,
                 uv: &policy.uv,
                 r_repository: policy.r_repository.as_deref(),
                 r_platform: &policy.r_platform,
@@ -1259,7 +1309,7 @@ impl Helper {
                 steps,
                 bundle: bundle_checked,
                 resolve: None,
-                rust: None,
+                rust: rust_unit,
             },
         )
         .map_err(Refusal::refused)?;
@@ -1268,6 +1318,7 @@ impl Helper {
         // the checked directories stay open for as long as it may run.
         let mut held = vec![build_dir, environment, proxy_dir];
         held.extend(bundle.map(|(_, fd)| fd));
+        held.extend(rust_toolchain.map(|(_, fd)| fd));
         self.hold(&unit.name, held);
         let started = self.systemd.start(
             &unit,
@@ -1283,6 +1334,35 @@ impl Helper {
         }
         started?;
         Ok(Reply::Done)
+    }
+
+    /// Opens the directory of a Rust toolchain for a build's unit. The
+    /// directory is the operator's own, so it is opened as `open_root`
+    /// does, and what it really is is read from the open handle: a link
+    /// that leads into the Hub's data or runtime directory is refused as
+    /// the directory itself is. It must hold `lib/rustlib`, as a plain
+    /// directory in a plain directory, which every toolchain has; a
+    /// directory of any other kind, such as `/etc/openseat`, or a home from
+    /// `~/bin/cargo`, is not shown to a build.
+    fn open_toolchain(&self, dir: &Path, data: &OwnedFd) -> Done<OwnedFd> {
+        let layout = &self.policy.layout;
+        let toolchain = files::open_root(dir)?;
+        let run = files::open_root(layout.run_dir())?;
+        let real = files::real_path(&toolchain)?;
+        let (real_data, real_run) = (files::real_path(data)?, files::real_path(&run)?);
+        if let Some(why) = toolchain_dir_refused(&real, &[&real_data, &real_run]) {
+            return Err(Refusal::refused(why));
+        }
+        let missing = || {
+            Refusal::refused(format!(
+                "the toolchain's directory `{}` has no `lib/rustlib`; name the directory above \
+                 `bin` of a Rust toolchain",
+                dir.display()
+            ))
+        };
+        let lib = files::open_dir(&toolchain, OsStr::new("lib")).map_err(|_| missing())?;
+        files::open_dir(&lib, OsStr::new("rustlib")).map_err(|_| missing())?;
+        Ok(toolchain)
     }
 
     /// Starts the unit of a resolution: the sandbox of a build, with the
