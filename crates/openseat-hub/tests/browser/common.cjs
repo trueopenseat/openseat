@@ -148,18 +148,28 @@ async function openTab(page, label) {
     await parts.getByRole('link', { name: label, exact: true }).click();
     return;
   }
-  const row = () => page.locator('nav.more:not([hidden])').getByRole('link', { name: label, exact: true });
-  if (!(await row().count())) {
+  const row = page.locator('nav.more:not([hidden])').getByRole('link', { name: label, exact: true });
+  if (!(await row.count())) {
     await parts.getByRole('link', { name: part, exact: true }).click();
     await parts.locator('a[aria-current]').filter({ hasText: part }).waitFor();
   }
-  // A part that holds one screen has no second row: the part was the screen.
-  if (await row().count()) await row().click();
+  // A part with one screen has no second row: the part was the screen. Any
+  // other part has the row, and the link must be in it.
+  if (await page.locator('nav.more:not([hidden])').count()) {
+    await row.waitFor();
+    await row.click();
+  }
 }
 
-// The words of every link of the parts of a space, hidden rows included.
-function tabsOfSpace(page) {
-  return page.evaluate(() => Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a, nav.more a')).map((a) => a.textContent));
+// The parts of a space, and, apart from them, the screens each holds (the
+// links of the second rows, those of the parts not shown included). A part may
+// share its name with a screen (Access, Settings, Logs): the two lists keep them
+// apart.
+function partsOfSpace(page) {
+  return page.evaluate(() => Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a')).map((a) => a.textContent));
+}
+function screensOfSpace(page) {
+  return page.evaluate(() => Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
 }
 
-module.exports = { openTab, tabsOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };
+module.exports = { openTab, partsOfSpace, screensOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };

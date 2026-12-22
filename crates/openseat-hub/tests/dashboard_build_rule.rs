@@ -655,6 +655,47 @@ fn the_icons_are_drawn_from_fixed_shapes() {
         let n = text.matches("http://www.w3.org/2000/svg").count();
         assert_eq!(n, usize::from(name == "dom.ts"), "{name}");
     }
+    // `icon` sets two attributes on the svg and no more, and the drawings are
+    // literals: no call, no sum, no template.
+    let body = flat
+        .split("functionicon(")
+        .nth(1)
+        .and_then(|rest| rest.split("returnsvg;").next())
+        .expect("the icon function");
+    assert_eq!(body.matches("svg.setAttribute(").count(), 2, "{body}");
+    assert!(body.contains("svg.setAttribute(\"viewBox\",\"0 0 24 24\")"));
+    assert!(body.contains("svg.setAttribute(\"aria-hidden\",\"true\")"));
+    let table = flat
+        .split("constICONS={")
+        .nth(1)
+        .and_then(|rest| rest.split("}satisfies").next())
+        .expect("the table of icons");
+    for bad in ["(", ")", "+", "`", "=>"] {
+        assert!(!table.contains(bad), "the table of icons holds `{bad}`");
+    }
+}
+
+/// `aria-hidden` is for a tile or an avatar: a span, and `"true"`.
+#[test]
+fn aria_hidden_is_true_and_on_a_span_only() {
+    for (name, text) in sources() {
+        let flat = squashed(&lex(&text));
+        let mut from = 0;
+        while let Some(at) = flat[from..].find("\"aria-hidden\":") {
+            let at = from + at;
+            from = at + 1;
+            let before = &flat[..at];
+            let start = before.rfind("h(").expect("a call of h");
+            assert!(
+                before[start..].starts_with("h(\"span\",{") && !before[start..].contains('}'),
+                "{name}: aria-hidden on something that is not a span"
+            );
+            assert!(
+                flat[at..].starts_with("\"aria-hidden\":\"true\""),
+                "{name}: aria-hidden is not true"
+            );
+        }
+    }
 }
 
 /// Ways to make markup, code, an address or a handler from text, written to

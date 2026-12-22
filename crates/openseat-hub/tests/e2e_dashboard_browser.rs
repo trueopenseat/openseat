@@ -1103,6 +1103,8 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
     assert!(seen["other_row_buttons"].as_i64().unwrap() >= 3, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert_eq!(seen["other_links"], 0, "{seen}");
+    // The count means something: an administrator has the nine links.
+    assert_eq!(seen["admin_links"], 9, "{seen}");
     // Nothing but reviews, and the token's own exchange, was asked of the Hub.
     for post in seen["posts"].as_array().unwrap() {
         let post = post.as_str().unwrap();
@@ -1716,6 +1718,29 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
     );
     // A viewer of a script has the Runs and Parameters tabs and not Schedule, sees the
     // run and its log, and no button and no value.
+    // The parts are one list and the screens another: a part may share its
+    // name with a screen. A viewer of a script is drawn the parts that hold a
+    // screen it may open: Logs, Versions and the like are refused to it.
+    let parts = |value: &serde_json::Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        parts(&seen["viewer_parts"]),
+        ["Overview", "Deploys", "Access", "Settings"],
+        "{seen}"
+    );
+    for kind in ["service", "document", "script"] {
+        assert_eq!(
+            parts(&seen["parts"][kind]),
+            ["Overview", "Deploys", "Logs", "Access", "Settings"],
+            "{kind}: {seen}"
+        );
+    }
     let viewer = tabs("viewer_tabs");
     assert!(viewer.contains(&"Runs".to_owned()), "{seen}");
     assert!(
@@ -2413,12 +2438,12 @@ fn an_empty_list_says_why_and_what_to_do() {
 
     // The header names the state once.
     let header = |state: &str| seen[format!("header_{state}")].as_str().unwrap().to_owned();
-    assert!(header("failed").starts_with("failed Open "), "{seen}");
+    assert!(header("failed").starts_with("failed "), "{seen}");
     assert!(
-        header("starting").starts_with("starting The first instance is starting. Open "),
+        header("starting").starts_with("starting The first instance is starting. "),
         "{seen}"
     );
-    assert!(header("serving").starts_with("serving Open "), "{seen}");
+    assert!(header("serving").starts_with("serving "), "{seen}");
     // What the browser objected to is what the script made the Hub give: the
     // 409 of a space with no source (the code the screen reads as empty), and
     // the three parts a reader of a space may not open.
@@ -2534,8 +2559,22 @@ fn every_refusal_of_a_screen_is_announced_and_two_in_one_screen_both() {
         all.contains("Parameters are resting.") && all.contains("Variants are resting."),
         "{seen}"
     );
-    // Three refusals of the Hub, 503 each.
-    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 3]);
+    // The Overview's two cards each say their refusal, in the card and aloud.
+    let spoken = seen["overview_alert"].as_array().unwrap().len();
+    assert_eq!(spoken, 2, "{seen}");
+    let cards = seen["overview_cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2, "{seen}");
+    let said = cards
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(
+        said.contains("Instances are resting.") && said.contains("Lines are resting."),
+        "{seen}"
+    );
+    // Five refusals of the Hub, 503 each.
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 5]);
 }
 
 #[test]

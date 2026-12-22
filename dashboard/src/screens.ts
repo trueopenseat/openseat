@@ -485,17 +485,15 @@ const PARTS: [string, string, string[]][] = [
   ["access", "Access", ["access", "addresses"]],
   ["settings", "Settings", ["settings", "params", "secrets", "integrations", "mail", "notify"]],
 ];
-// The screens the Hub refuses to a reader, and the two it shows to a reader but
-// that are a place to change things: the links of those are drawn for who may
-// change them. (An address typed by hand still opens each of them.)
-const READ_BY_MAKERS = ["versions", "deployments", "source", "mail"];
-const CHANGED_BY_OWNERS = ["addresses"];
+// The screens the Hub refuses to a reader: their links are drawn for who may
+// open them. (An address typed by hand still shows the Hub's refusal.)
+const READ_BY_MAKERS = ["versions", "deployments", "source", "logs"];
 
 function partsOf(space: SpaceRow, name: string, tab: string): HTMLElement[] {
   const maker = mayRun(space);
   const drawn = tabsOf(space)
     .map(([key]) => key)
-    .filter((key) => key === tab || ((maker || !READ_BY_MAKERS.includes(key)) && (isOwner(space) || !CHANGED_BY_OWNERS.includes(key))));
+    .filter((key) => key === tab || ((maker || !READ_BY_MAKERS.includes(key))));
   const labelOf = (key: string): string => TABS.find(([k]) => k === key)?.[1] ?? key;
   const links = PARTS.map(([key, label, keys]) => ({ key, label, tabs: keys.filter((k) => drawn.includes(k)) })).filter(
     (part) => part.tabs.length > 0,
@@ -510,7 +508,7 @@ function partsOf(space: SpaceRow, name: string, tab: string): HTMLElement[] {
       ...links.map((part) =>
         h(
           "a",
-          { href: route("spaces", name, part.tabs[0] ?? "status"), "aria-current": part === current ? "page" : false },
+          { href: route("spaces", name, part.tabs[0] ?? "status"), "aria-current": part === current ? "true" : false },
           part.label,
         ),
       ),
@@ -529,6 +527,15 @@ function partsOf(space: SpaceRow, name: string, tab: string): HTMLElement[] {
       ),
     );
   return [nav, ...rows];
+}
+
+// The address as plain text: its host. The button beside the header is the link.
+function addressText(address: string): Kid {
+  const checked = checkedHref(address);
+  if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+    return null;
+  }
+  return h("span", { class: "m" }, bdi(new URL(checked).host));
 }
 
 // The button that opens the app itself, when it has an address.
@@ -580,14 +587,15 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
         h(
           "div",
           null,
-          h("h1", null, bdi(space.name)),
+          h("h1", null, bdi(space.title === null || space.title === "" ? space.name : space.title)),
           h(
             "p",
             { class: "sub" },
             stateMark(space.state),
             " ",
             ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]),
-            addressLink(space.url),
+            space.title === null || space.title === "" ? null : h("span", { class: "m" }, bdi(space.name), " \u00b7 "),
+            addressText(space.url),
           ),
         ),
       ),
@@ -702,7 +710,7 @@ async function latestLines(mine: number, holder: HTMLElement, name: string): Pro
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, ...failureParts(e));
+      stopped(holder, e);
     }
   }
 }
@@ -719,7 +727,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       ...fact("State", words(space.state)),
       ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)),
       ...fact("Title", space.title === null ? "None" : bdi(space.title)),
-      ...fact("Last changed", when(space.updated_at)),
+      ...fact("Last changed", whenShort(space.updated_at)),
     ),
   );
   const access = card(
@@ -747,6 +755,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     );
     return;
   }
+  const count = h("span", { class: "mt" }, "");
   const instances = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
   const lines = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
   const pods = h("div", null);
@@ -755,7 +764,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     h(
       "div",
       { class: "g" },
-      h("div", null, card("Instances", link(route("spaces", name, "logs"), "Log"), instances), card("Latest log lines", link(route("spaces", name, "logs"), "Open the log"), lines)),
+      h("div", null, card("Instances", count, instances), card("Latest log lines", link(route("spaces", name, "logs"), "Open the log"), lines)),
       h("div", null, running, access),
     ),
     pods,
@@ -769,6 +778,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       return;
     }
     const rows = itemsOf(answer);
+    mount(count, String(rows.length) + " running");
     if (rows.length === 0) {
       mount(
         instances,
@@ -792,7 +802,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
               "div",
               { class: "x" },
               h("span", { class: "nm", title: i.id }, "Instance " + shortId(i.id)),
-              h("span", { class: "mt" }, "Version " + String(i.version) + " \u00b7 started " + when(i.started_at)),
+              h("span", { class: "mt" }, "Version " + String(i.version) + " \u00b7 started " + whenShort(i.started_at)),
               slotBars(i.slots_in_use, i.slots),
             ),
             stateMark(i.state),
@@ -804,7 +814,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     mount(pods, podsTable(rows));
   } catch (e) {
     if (!stale(mine)) {
-      mount(instances, ...failureParts(e));
+      stopped(instances, e);
     }
   }
 }

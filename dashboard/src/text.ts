@@ -57,6 +57,12 @@ function when(stamp: string | null | undefined): string {
   return m === null ? visible(cut(stamp, 40)) : (m[1] ?? "") + " " + (m[2] ?? "") + " UTC";
 }
 
+// The same without the seconds, for a card or a row where space is short.
+function whenShort(stamp: string | null | undefined): string {
+  const full = when(stamp);
+  return full.replace(/(\d\d:\d\d):\d\d UTC$/, "$1 UTC");
+}
+
 // What a state of a space says beyond the chip that names it: nothing for a
 // state the chip says well enough (serving, failed), a sentence for the rest.
 function spaceStateWords(state: string): string {

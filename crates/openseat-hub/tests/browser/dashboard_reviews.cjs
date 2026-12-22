@@ -44,7 +44,7 @@ run([], async (browser, out, step) => {
     await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   };
   const tabs = (page) => page.evaluate(() =>
-    Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a, nav.more a')).map((a) => a.textContent));
+    Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
   const buttons = (page) => page.evaluate(() =>
     Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).map((b) => b.textContent));
 

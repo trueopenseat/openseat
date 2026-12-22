@@ -230,7 +230,7 @@ function tile(title, name) {
 }
 function markCurrent(el, current) {
     if (current) {
-        el.setAttribute("aria-current", "page");
+        el.setAttribute("aria-current", "true");
     }
     else {
         el.removeAttribute("aria-current");
@@ -282,6 +282,10 @@ function when(stamp) {
     }
     const m = TIME.exec(stamp);
     return m === null ? visible(cut(stamp, 40)) : (m[1] ?? "") + " " + (m[2] ?? "") + " UTC";
+}
+function whenShort(stamp) {
+    const full = when(stamp);
+    return full.replace(/(\d\d:\d\d):\d\d UTC$/, "$1 UTC");
 }
 function spaceStateWords(state) {
     switch (state) {
@@ -1090,20 +1094,26 @@ const PARTS = [
     ["access", "Access", ["access", "addresses"]],
     ["settings", "Settings", ["settings", "params", "secrets", "integrations", "mail", "notify"]],
 ];
-const READ_BY_MAKERS = ["versions", "deployments", "source", "mail"];
-const CHANGED_BY_OWNERS = ["addresses"];
+const READ_BY_MAKERS = ["versions", "deployments", "source", "logs"];
 function partsOf(space, name, tab) {
     const maker = mayRun(space);
     const drawn = tabsOf(space)
         .map(([key]) => key)
-        .filter((key) => key === tab || ((maker || !READ_BY_MAKERS.includes(key)) && (isOwner(space) || !CHANGED_BY_OWNERS.includes(key))));
+        .filter((key) => key === tab || ((maker || !READ_BY_MAKERS.includes(key))));
     const labelOf = (key) => TABS.find(([k]) => k === key)?.[1] ?? key;
     const links = PARTS.map(([key, label, keys]) => ({ key, label, tabs: keys.filter((k) => drawn.includes(k)) })).filter((part) => part.tabs.length > 0);
     const current = links.find((part) => part.tabs.includes(tab));
-    const nav = h("nav", { "aria-label": "Parts of the space" }, h("div", { class: "tabs" }, ...links.map((part) => h("a", { href: route("spaces", name, part.tabs[0] ?? "status"), "aria-current": part === current ? "page" : false }, part.label))));
+    const nav = h("nav", { "aria-label": "Parts of the space" }, h("div", { class: "tabs" }, ...links.map((part) => h("a", { href: route("spaces", name, part.tabs[0] ?? "status"), "aria-current": part === current ? "true" : false }, part.label))));
     const rows = links
         .map((part) => h("nav", { class: "more", "aria-label": "More of " + part.label, hidden: part !== current || part.tabs.length < 2 }, ...part.tabs.map((key) => h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, labelOf(key)))));
     return [nav, ...rows];
+}
+function addressText(address) {
+    const checked = checkedHref(address);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    return h("span", { class: "m" }, bdi(new URL(checked).host));
 }
 function openApp(space) {
     const checked = checkedHref(space.url);
@@ -1138,7 +1148,7 @@ async function spaceScreen(mine, name, tab, id) {
     const shownTab = TABS.find(([key]) => key === tab);
     setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
     const open = openApp(space);
-    mount(view, h("a", { href: route(), class: "crumb" }, icon("back"), "All spaces"), h("div", { class: "top" }, h("div", { class: "head" }, tile(space.title, space.name), h("div", null, h("h1", null, bdi(space.name)), h("p", { class: "sub" }, stateMark(space.state), " ", ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]), addressLink(space.url)))), open), ...partsOf(space, name, tab), body);
+    mount(view, h("a", { href: route(), class: "crumb" }, icon("back"), "All spaces"), h("div", { class: "top" }, h("div", { class: "head" }, tile(space.title, space.name), h("div", null, h("h1", null, bdi(space.title === null || space.title === "" ? space.name : space.title)), h("p", { class: "sub" }, stateMark(space.state), " ", ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]), space.title === null || space.title === "" ? null : h("span", { class: "m" }, bdi(space.name), " \u00b7 "), addressText(space.url)))), open), ...partsOf(space, name, tab), body);
     switch (tab) {
         case "versions":
             await versionsTab(mine, body, space, name);
@@ -1224,22 +1234,23 @@ async function latestLines(mine, holder, name) {
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(holder, ...failureParts(e));
+            stopped(holder, e);
         }
     }
 }
 async function statusTab(mine, body, space, name) {
     const maker = mayRun(space);
-    const running = card("Running now", null, h("dl", null, ...fact("Version", space.active_version === null ? "None" : String(space.active_version)), ...fact("State", words(space.state)), ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)), ...fact("Title", space.title === null ? "None" : bdi(space.title)), ...fact("Last changed", when(space.updated_at))));
+    const running = card("Running now", null, h("dl", null, ...fact("Version", space.active_version === null ? "None" : String(space.active_version)), ...fact("State", words(space.state)), ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)), ...fact("Title", space.title === null ? "None" : bdi(space.title)), ...fact("Last changed", whenShort(space.updated_at))));
     const access = card("Who can open it", null, h("dl", null, ...fact("Visible to", words(space.visibility)), ...fact("Owner", bdi(space.owner)), ...fact("Your role", space.my_role ? words(space.my_role) : "None")));
     if (!maker) {
         mount(body, h("div", { class: "g" }, card("Instances", null, h("p", { class: "quiet" }, "Only a collaborator or the owner of the space sees its instances.")), h("div", null, running, access)));
         return;
     }
+    const count = h("span", { class: "mt" }, "");
     const instances = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
     const lines = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
     const pods = h("div", null);
-    mount(body, h("div", { class: "g" }, h("div", null, card("Instances", link(route("spaces", name, "logs"), "Log"), instances), card("Latest log lines", link(route("spaces", name, "logs"), "Open the log"), lines)), h("div", null, running, access)), pods);
+    mount(body, h("div", { class: "g" }, h("div", null, card("Instances", count, instances), card("Latest log lines", link(route("spaces", name, "logs"), "Open the log"), lines)), h("div", null, running, access)), pods);
     void latestLines(mine, lines, name);
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances");
@@ -1247,16 +1258,17 @@ async function statusTab(mine, body, space, name) {
             return;
         }
         const rows = itemsOf(answer);
+        mount(count, String(rows.length) + " running");
         if (rows.length === 0) {
             mount(instances, emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space))));
             return;
         }
-        mount(instances, h("ul", null, ...rows.map((i) => h("li", { class: "li" }, h("div", { class: "x" }, h("span", { class: "nm", title: i.id }, "Instance " + shortId(i.id)), h("span", { class: "mt" }, "Version " + String(i.version) + " \u00b7 started " + when(i.started_at)), slotBars(i.slots_in_use, i.slots)), stateMark(i.state), link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id)))))));
+        mount(instances, h("ul", null, ...rows.map((i) => h("li", { class: "li" }, h("div", { class: "x" }, h("span", { class: "nm", title: i.id }, "Instance " + shortId(i.id)), h("span", { class: "mt" }, "Version " + String(i.version) + " \u00b7 started " + whenShort(i.started_at)), slotBars(i.slots_in_use, i.slots)), stateMark(i.state), link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id)))))));
         mount(pods, podsTable(rows));
     }
     catch (e) {
         if (!stale(mine)) {
-            mount(instances, ...failureParts(e));
+            stopped(instances, e);
         }
     }
 }
@@ -3623,8 +3635,10 @@ const SIDE_ADMIN = [
     ["status", "pulse", "Server status"],
 ];
 function markSide() {
-    const parts = routeParts() ?? [];
-    const place = parts[0] === "admin" ? route("admin", parts[1] ?? "users") : route();
+    const parts = routeParts() ?? ["?"];
+    const first = parts[0] ?? "";
+    const known = first === "" || first === "spaces" || first === "admin";
+    const place = !known ? "" : first === "admin" ? route("admin", parts[1] ?? "users") : route();
     const links = document.querySelectorAll("#top a.n");
     links.forEach((el) => {
         if (el instanceof HTMLElement) {

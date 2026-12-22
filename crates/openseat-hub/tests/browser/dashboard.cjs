@@ -72,7 +72,7 @@ run([], async (browser, out, step) => {
 
   // A space's page.
   await spaceLink(page, input.space).click();
-  await page.getByRole('heading', { name: input.space }).waitFor();
+  await page.locator('#view .head h1').waitFor();
   step('the space page');
   out.status_url = page.url();
   out.status_text = await page.evaluate(() => document.getElementById('view').innerText);
@@ -108,7 +108,7 @@ run([], async (browser, out, step) => {
   // The token is old: the next call renews it first.
   await page.evaluate(() => { endsAt = 0; });
   await openTab(page, 'Status');
-  await page.getByRole('heading', { name: input.space }).waitFor();
+  await page.locator('#view .head h1').waitFor();
   await page.getByRole('heading', { name: 'Instances' }).waitFor();
   await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   step('after a renewal the page still reads');
@@ -174,7 +174,7 @@ run([], async (browser, out, step) => {
   });
   await tripStarted;
   await page.waitForFunction(() => window.__lost === undefined);
-  await page.getByRole('heading', { name: input.space }).waitFor();
+  await page.locator('#view .head h1').waitFor();
   await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   await page.unroute(renewalPattern);
   out.lost = {

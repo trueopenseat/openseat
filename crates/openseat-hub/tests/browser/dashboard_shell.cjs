@@ -457,6 +457,20 @@ async function alerts(browser, out, step) {
   });
   out.params_alert = await page.evaluate(() => Array.from(document.querySelectorAll('#alert p')).map((p) => p.textContent));
   step('refusals are announced');
+  // The two cards of the Overview that ask the Hub fail: both are said, and
+  // each card shows its own words.
+  await refuse('**/api/v1/spaces/' + input.space + '/instances*', 'Instances are resting.');
+  await refuse('**/api/v1/spaces/' + input.space + '/logs*', 'Lines are resting.');
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space; }, input.space);
+  await page.waitForFunction(() => {
+    const t = document.getElementById('alert').textContent;
+    return t.includes('Instances are resting.') && t.includes('Lines are resting.');
+  });
+  out.overview_alert = await page.evaluate(() => Array.from(document.querySelectorAll('#alert p')).map((p) => p.textContent));
+  out.overview_cards = await page.evaluate(() => Array.from(document.querySelectorAll('#tab .card .problem')).map((p) => p.textContent));
+  step('the overview announces its refusals');
   await context.close();
   normalised(out);
 }

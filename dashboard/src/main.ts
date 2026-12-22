@@ -53,8 +53,11 @@ const SIDE_ADMIN: [string, IconName, string][] = [
 
 // Marks the link of the screen that is shown (`aria-current`).
 function markSide(): void {
-  const parts = routeParts() ?? [];
-  const place = parts[0] === "admin" ? route("admin", parts[1] ?? "users") : route();
+  // Only a screen that exists marks its entry: "Not found" marks none.
+  const parts = routeParts() ?? ["?"];
+  const first = parts[0] ?? "";
+  const known = first === "" || first === "spaces" || first === "admin";
+  const place = !known ? "" : first === "admin" ? route("admin", parts[1] ?? "users") : route();
   const links = document.querySelectorAll("#top a.n");
   links.forEach((el) => {
     if (el instanceof HTMLElement) {

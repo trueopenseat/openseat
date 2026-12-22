@@ -243,3 +243,16 @@ nav > .seg { margin: 8px 0 12px; display: inline-flex; }
 #tab > h2:first-child { margin-bottom: 6px; }
 .scroll table { min-width: 36rem; }
 td, th { min-width: auto; }
+.seg, nav > .seg { overflow-x: auto; max-width: 100%; }
+.seg > *, .seg a, .seg button, .seg label, .seg li { flex: none; }
+nav > .seg { display: flex; }
+
+.wordmark { min-height: 24px; }
+.skip:focus { display: inline-block; min-height: 24px; padding: 2px 6px; }
+.problem a, #alert a { display: inline-block; min-height: 24px; }
+.card .problem { margin: 4px 18px 18px; }
+@media (forced-colors: active) {
+  .log, .log.tall { border: 1px solid; }
+  .seg a[aria-current], .seg button[aria-current] { border: 2px solid; font-weight: 700; }
+  .more a[aria-current], .side a.n[aria-current] { border: 2px solid; }
+}

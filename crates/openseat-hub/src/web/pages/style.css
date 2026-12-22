@@ -35,9 +35,9 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
 .info { background: var(--tint); color: var(--ink); font-weight: 400; }
 .warn { margin: 0 0 1rem; padding: 0.6rem 0.8rem; border: 1px solid var(--bad-fg); border-radius: 10px; color: var(--bad-fg); font-size: 0.85rem; }
 .or { margin: 1.4rem 0 0; font-size: 0.9rem; color: var(--mute); }
-a.choice { display: flex; align-items: center; justify-content: center; min-height: 42px; margin-top: 0.6rem; padding: 0 14px; text-align: center; border: 1px solid var(--line2); border-radius: 9px; background: var(--card); color: var(--ink); font-weight: 560; text-decoration: none; }
+a.choice { display: flex; align-items: center; justify-content: center; min-height: 42px; margin-top: 0.6rem; padding: 0 14px; text-align: center; border: 1px solid var(--edge); border-radius: 9px; background: var(--card); color: var(--ink); font-weight: 560; text-decoration: none; }
 a.choice:hover { border-color: var(--accent); }
-button.deny { margin-top: 0.6rem; background: var(--card); color: var(--ink); border: 1px solid var(--line2); }
+button.deny { margin-top: 0.6rem; background: var(--card); color: var(--ink); border: 1px solid var(--edge); }
 dl { margin: 0 0 1rem; }
 dt { margin-top: 0.7rem; font-size: 0.8rem; color: var(--mute); }
 dd { margin: 0; overflow-wrap: anywhere; }

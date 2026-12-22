@@ -12,7 +12,7 @@
 //   service, document, script  the names of the three spaces
 'use strict';
 
-const { run, watchConsole, enter, openTab } = require('./common.cjs');
+const { run, watchConsole, enter, openTab, partsOfSpace } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -36,16 +36,18 @@ run([], async (browser, out, step) => {
     await page.getByRole('heading', { name: space, level: 1 }).waitFor();
   };
   const tabs = (page) => page.evaluate(() =>
-    Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a, nav.more a')).map((a) => a.textContent));
+    Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
   const idle = (page) => page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   const buttons = (page) => page.evaluate(() =>
     Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).map((b) => b.textContent));
 
   const owner = await open(input.owner);
   out.tabs = {};
+  out.parts = {};
   for (const kind of ['service', 'document', 'script']) {
     await go(owner.page, input[kind]);
     out.tabs[kind] = await tabs(owner.page);
+    out.parts[kind] = await partsOfSpace(owner.page);
   }
   step('the tabs of each kind');
   // A service has no runs screen to go to by its address either.
@@ -74,6 +76,7 @@ run([], async (browser, out, step) => {
   const viewer = await open(input.viewer);
   await go(viewer.page, input.script);
   out.viewer_tabs = await tabs(viewer.page);
+  out.viewer_parts = await partsOfSpace(viewer.page);
   await openTab(viewer.page, 'Runs');
   await viewer.page.getByRole('cell', { name: 'succeeded' }).waitFor();
   out.viewer_runs = await viewer.page.evaluate(() => document.getElementById('tab').innerText);

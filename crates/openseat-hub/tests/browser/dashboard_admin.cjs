@@ -59,6 +59,7 @@ run([], async (browser, out, step) => {
 
   // ---- the fresh sign-in ---------------------------------------------------
   await enter(page, input.dashboard + '/');
+  out.admin_links = await page.locator('#top a[href^="#/admin/"]').count();
   await page.getByRole('link', { name: 'Users', exact: true }).first().click();
   await page.getByRole('heading', { name: 'Administration', level: 1 }).waitFor();
   await page.getByRole('button', { name: 'Sign in again', exact: true }).waitFor();
@@ -147,7 +148,7 @@ run([], async (browser, out, step) => {
   const other = await open(browser, input.other, out);
   await enter(other.page, input.dashboard + '/');
   await other.page.getByRole('heading', { name: 'Spaces', level: 1 }).waitFor();
-  out.other_links = await other.page.getByRole('link', { name: 'Administration' }).count();
+  out.other_links = await other.page.locator('#top a[href^="#/admin/"]').count();
   await other.page.goto(input.dashboard + '/#/admin/users');
   await other.page.getByRole('heading', { name: 'Not found', level: 1 }).waitFor();
   step('a person who is not an administrator is shown no administration');

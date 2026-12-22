@@ -296,7 +296,7 @@ function tile(title: string | null, name: string): HTMLElement {
 // Marks a link as the screen that is shown, or not.
 function markCurrent(el: HTMLElement, current: boolean): void {
   if (current) {
-    el.setAttribute("aria-current", "page");
+    el.setAttribute("aria-current", "true");
   } else {
     el.removeAttribute("aria-current");
   }
