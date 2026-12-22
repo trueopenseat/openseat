@@ -6,7 +6,7 @@ fits a project. `plan` returns how a bundle is restored, launched and
 checked. A definition reads only the bundle and the type settings, and
 changes nothing.
 
-This release loads eleven built-in types. Five are services, which keep
+This release loads thirteen built-in types. Six are services, which keep
 instances running:
 
 | Type | Version of the definition | Slot unit | Default `slots_per_instance` |
@@ -15,9 +15,10 @@ instances running:
 | `plumber` | 0.1.0 | request | 1 |
 | `shiny-python` | 1.0.0 | session | 20 |
 | `shiny-r` | 1.0.0 | session | 20 |
+| `rust` | 1.0.0 | request | 100 |
 | `streamlit` | 0.1.0 | session | 10 |
 
-Six are jobs, which run to completion; see [Job types](#job-types) and
+Seven are jobs, which run to completion; see [Job types](#job-types) and
 [jobs.md](./jobs.md):
 
 | Type | Version of the definition | What it is |
@@ -25,6 +26,7 @@ Six are jobs, which run to completion; see [Job types](#job-types) and
 | `script-python` | 1.0.0 | A Python script. |
 | `script-r` | 1.0.0 | An R script. |
 | `script-bash` | 1.0.0 | A shell script. |
+| `script-rust` | 1.0.0 | A Rust program. |
 | `quarto` | 1.0.0 | A Quarto document or project, rendered to HTML. |
 | `rmarkdown` | 1.0.0 | An R Markdown document, rendered to HTML. |
 | `static` | 1.0.0 | Finished files, such as HTML pages, served as they are. |
@@ -313,6 +315,35 @@ not served. The working directory is the directory of the entrypoint.
 per instance, because R serves one request at a time. WebSocket connections
 are not allowed.
 
+## `rust`
+
+A Rust web program, built by Cargo from `Cargo.lock`.
+
+*   **Detects:** a `Cargo.toml` whose `[dependencies]` name `axum`,
+    `actix-web`, `warp`, `poem`, `salvo` or `hyper`, by the name of the
+    dependency or by its `package` key. The package at the top and the
+    members of `[workspace] members` are read; `exclude` is not. The
+    lockfile is not read.
+*   **Needs:** `Cargo.toml` and `Cargo.lock` at the top of the bundle.
+    Without them: `plan.lockfile_missing`. A workspace with no package of
+    its own needs `package`; a package with more than one program needs
+    `bin`. Otherwise: `plan.invalid_project_file`, which lists the choices.
+*   **Runs:** `{env}/bin/<bin>`. The program listens on the Unix socket
+    named by the variable `OPENSEAT_SOCKET`.
+*   **Settings in `[runtime]`:** `package`, `bin`, `features` (names
+    separated by commas), `default_features` (`true` or `false`),
+    `profile` (`release` by default; `test` and `bench` are refused),
+    `rust` (the toolchain), `vendor` (a directory of the bundle) and
+    `health`. Without `rust` the toolchain is the `channel` of
+    `rust-toolchain.toml` or `rust-toolchain`, else the `rust-version` of
+    the package, else the newest one listed.
+*   **Readiness:** `GET /` every 500 milliseconds until the answer is 200,
+    204, 301, 302, 303, 307, 308, 401, 403 or 404. With `health`, that path
+    must answer 200, and is checked every 10 seconds while the instance
+    runs.
+*   **Slots:** one slot is one request in progress, 100 for each instance.
+    WebSocket connections are allowed.
+
 ## Job types
 
 A job has no socket, no health check and no slots. Its plan names the
@@ -348,6 +379,16 @@ named `main.py`.
     system the sandbox shows, `/usr` and little else.
 *   **Runs:** `/bin/bash ./<entrypoint>`.
 *   **Settings in `[runtime]`:** `entrypoint` (default `main.sh`).
+*   **Parameters:** one variable each, `OPENSEAT_PARAM_<name>`.
+
+### `script-rust`
+
+*   **Detects:** a `Cargo.toml`. It is offered below the service types: a
+    `Cargo.toml` that names a web framework says more.
+*   **Needs:** `Cargo.lock`, and a choice of `package` and `bin` as
+    [`rust`](#rust) does.
+*   **Runs:** `{env}/bin/<bin>`, built by Cargo from the lockfile.
+*   **Settings in `[runtime]`:** the same as `rust`, without `health`.
 *   **Parameters:** one variable each, `OPENSEAT_PARAM_<name>`.
 
 ### `quarto`

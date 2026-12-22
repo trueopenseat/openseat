@@ -98,13 +98,18 @@ fn bundle_members(builder: &mut GlobalsBuilder) {
             ));
         }
         let pattern = Pattern::parse(pattern);
-        let mut found: Vec<String> = host
-            .listing()
-            .files
-            .iter()
-            .filter(|entry| pattern.matches(&entry.path))
-            .map(|entry| entry.path.clone())
-            .collect();
+        let prefix = pattern.literal_prefix();
+        let mut found: Vec<String> = Vec::new();
+        for (n, entry) in host.listing().files.iter().enumerate() {
+            // The cost of a glob is files times pattern times path length:
+            // the clock is looked at every thousand files.
+            if n % 1000 == 0 {
+                host.check_time()?;
+            }
+            if entry.path.starts_with(&prefix) && pattern.matches(&entry.path) {
+                found.push(entry.path.clone());
+            }
+        }
         found.sort();
         host.charge(found.iter().map(|p| p.len() as u64 + 32).sum())?;
         Ok(found)
@@ -349,6 +354,18 @@ enum Token {
 }
 
 impl Pattern {
+    /// The text every path that fits must begin with: the literal
+    /// characters before the first wildcard.
+    fn literal_prefix(&self) -> String {
+        self.0
+            .iter()
+            .map_while(|token| match token {
+                Token::Literal(c) => Some(*c),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn parse(pattern: &str) -> Pattern {
         let chars: Vec<char> = pattern.chars().collect();
         let mut tokens = Vec::new();

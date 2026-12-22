@@ -555,6 +555,10 @@ fn empty_host_data(data: &Path) {
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
             if is_dir && HOST_DATA_DIRS.contains(&name.as_str()) {
                 clear(&path, &format!("{name}/"));
+            } else if is_dir && name == "probes" {
+                // The probe runs' own, owned by their users: the Hub's user
+                // can neither open nor remove it.
+                continue;
             } else if is_dir {
                 // Environments and bundles are read-only.
                 let _ = Command::new("chmod")
@@ -1918,6 +1922,47 @@ pub fn project(hub: &Hub, fixture_name: &str, name: &str) -> PathBuf {
             std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
         }
     }
+    dir
+}
+
+/// Copies a tree, directories and all.
+pub fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A copy of a fixture of the repository's `tests/fixtures` in a project
+/// directory named after the space, with its project file: the schema
+/// line, the space's name and type, and `more` (further tables).
+pub fn typed_project(
+    hub: &Hub,
+    fixture_name: &str,
+    space: &str,
+    content_type: &str,
+    more: &str,
+) -> PathBuf {
+    let dir = hub.dir.path().join("projects").join(space);
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(fixture_name),
+        &dir,
+    );
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!(
+            "schema_version = 1\n\n[space]\nname = \"{space}\"\ntype = \"{content_type}\"\n{more}"
+        ),
+    )
+    .unwrap();
     dir
 }
 

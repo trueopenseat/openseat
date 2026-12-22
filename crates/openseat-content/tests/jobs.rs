@@ -584,3 +584,37 @@ fn the_job_types_are_listed_as_jobs_without_a_slot_unit() {
     assert_eq!(service.kind, "service");
     assert!(service.slot_unit.is_some());
 }
+
+#[test]
+fn a_rust_script_runs_its_program_with_its_parameters() {
+    use openseat_content::SpaceInfo;
+    use openseat_types::plan::ParamDelivery;
+    use openseat_types::project::ProjectFile;
+    let bundle = common::bundle("rust-std");
+    assert_eq!(detected(&bundle), ["script-rust"]);
+    let plan = job("script-rust", &bundle, &[]);
+    assert_eq!(command(&plan), ["/envs/e1/bin/hello"]);
+    assert!(matches!(
+        plan.environment,
+        Some(EnvironmentPlan::RustCargo { ref bin, .. }) if bin == "hello"
+    ));
+    assert_eq!(plan.params, None);
+    assert_eq!(plan.outputs, None);
+    assert_eq!(plan.run.workdir, Workdir::Bundle);
+    assert!(!plan.run_on_deploy && !plan.run.loopback);
+
+    // With a parameter declared, it arrives as a variable, and nothing else changes.
+    let text = "schema_version = 1\n[space]\nname = \"demo\"\ntype = \"script-rust\"\n\
+                [params.region]\ntype = \"string\"\ndefault = \"EMEA\"\n";
+    let space = SpaceInfo {
+        params: ProjectFile::parse(text).unwrap().params().unwrap(),
+        ..space()
+    };
+    let with = all_types()
+        .plan("script-rust", &bundle, &runtime(&[]), &space, &platform())
+        .unwrap()
+        .into_job();
+    with.validate().unwrap();
+    assert_eq!(with.params, Some(ParamDelivery::Env));
+    assert_eq!(with.run, plan.run);
+}

@@ -289,6 +289,25 @@ impl Host {
         Ok(())
     }
 
+    /// Looks at the clock and the abandon flag. Work done inside one call,
+    /// such as a glob over a long listing, calls this now and then, because
+    /// the evaluator itself looks only every thousand calls. An error means
+    /// the time limit is reached.
+    pub fn check_time(&self) -> Result<(), ScriptFault> {
+        if let Some(message) = self.limit_hit.borrow().clone() {
+            return Err(ScriptFault(message));
+        }
+        if self.abandoned.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
+            let message = format!(
+                "the evaluation ran longer than {} ms",
+                self.limits.eval_timeout.as_millis()
+            );
+            *self.limit_hit.borrow_mut() = Some(message.clone());
+            return Err(ScriptFault(message));
+        }
+        Ok(())
+    }
+
     fn memory_message(&self) -> String {
         format!(
             "the evaluation used more than {} MiB of memory",

@@ -113,6 +113,72 @@
   },
   {
     "api_version": 1,
+    "definition_version": "1.0.0",
+    "file": "rust.star",
+    "kind": "service",
+    "load_error": null,
+    "name": "rust",
+    "origin": "builtin",
+    "settings": [
+      {
+        "default": null,
+        "doc": "the program to run, when the package has more than one",
+        "name": "bin",
+        "type": "string"
+      },
+      {
+        "default": "true",
+        "doc": "whether the package's default features are on",
+        "name": "default_features",
+        "type": "bool"
+      },
+      {
+        "default": null,
+        "doc": "Cargo features to turn on, separated by commas",
+        "name": "features",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "a path the instance answers 200 to, checked while it runs",
+        "name": "health",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "the package to build, in a workspace",
+        "name": "package",
+        "type": "string"
+      },
+      {
+        "default": "release",
+        "doc": "the Cargo profile",
+        "name": "profile",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "the toolchain: a version, a constraint such as >=1.85, stable, beta or nightly-YYYY-MM-DD",
+        "name": "rust",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "a directory of the bundle that holds the vendored sources",
+        "name": "vendor",
+        "type": "path"
+      }
+    ],
+    "slot_unit": "request",
+    "unstable": [
+      "health = http_get(...)",
+      "rust_cargo(...)",
+      "setting(type = \"bool\")"
+    ],
+    "verified": true
+  },
+  {
+    "api_version": 1,
     "definition_version": "1.1.0",
     "file": "script-bash.star",
     "kind": "job",
@@ -181,6 +247,65 @@
     ],
     "slot_unit": null,
     "unstable": [],
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
+    "file": "script-rust.star",
+    "kind": "job",
+    "load_error": null,
+    "name": "script-rust",
+    "origin": "builtin",
+    "settings": [
+      {
+        "default": null,
+        "doc": "the program to run, when the package has more than one",
+        "name": "bin",
+        "type": "string"
+      },
+      {
+        "default": "true",
+        "doc": "whether the package's default features are on",
+        "name": "default_features",
+        "type": "bool"
+      },
+      {
+        "default": null,
+        "doc": "Cargo features to turn on, separated by commas",
+        "name": "features",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "the package to build, in a workspace",
+        "name": "package",
+        "type": "string"
+      },
+      {
+        "default": "release",
+        "doc": "the Cargo profile",
+        "name": "profile",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "the toolchain: a version, a constraint such as >=1.85, stable, beta or nightly-YYYY-MM-DD",
+        "name": "rust",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "a directory of the bundle that holds the vendored sources",
+        "name": "vendor",
+        "type": "path"
+      }
+    ],
+    "slot_unit": null,
+    "unstable": [
+      "rust_cargo(...)",
+      "setting(type = \"bool\")"
+    ],
     "verified": true
   },
   {
