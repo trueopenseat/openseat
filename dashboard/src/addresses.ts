@@ -51,7 +51,10 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
     mount(
       holder,
       rows.length === 0
-        ? h("p", null, "The space has no address.")
+        ? emptyState(
+            "The space has no address.",
+            ...(owner ? ["Add one here, or with ", command("openseat addresses add"), "."] : []),
+          )
         : table(
             ["Address", "Kind", "Names the space", "Certificate", "Link", "Action"],
             rows.map((a) => [
@@ -67,7 +70,7 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -77,7 +80,7 @@ function addressActions(name: string, at: string, address: AddressData, message:
   const buttons: Kid[] = [];
   if (!address.primary) {
     buttons.push(
-      on(h("button", { type: "button", "aria-label": "Make " + label + " the address that names the space" }, "Make primary"), {
+      on(h("button", { type: "button", "aria-label": "Make primary: " + label + " names the space" }, "Make primary"), {
         click: () => {
           void reviewChange(name, { kind: "address_primary", value: address.value }, at, message);
         },
@@ -86,7 +89,7 @@ function addressActions(name: string, at: string, address: AddressData, message:
   }
   if (address.kind === "alias" || address.kind === "domain") {
     buttons.push(
-      on(h("button", { type: "button", "aria-label": "Take " + label + " off the space" }, "Take off"), {
+      on(h("button", { type: "button", "aria-label": "Take off the space: " + label }, "Take off"), {
         click: () => {
           void reviewChange(name, { kind: "address_remove", value: address.value }, at, message);
         },

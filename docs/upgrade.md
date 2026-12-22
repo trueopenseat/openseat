@@ -752,6 +752,26 @@ are running are ended: stop every node of such a cluster, then start them
 again on the new build. Definition files must be identical on every node,
 and a `content-types reload` is refused where the other nodes have others.
 
+### The dashboard stays as it was (FE-37)
+
+An upgrade does not turn the dashboard on. The package copies its example
+configuration only when there is no configuration yet, and a configuration
+with no `[dashboard]` table keeps the dashboard off, so an installation that
+had none still has none, and signing in lands where it did. To turn it on, make
+a DNS record for a name beside the Hub's, make sure the certificate in
+`server.tls_cert` names it, and add three lines to `hub.toml`:
+
+```toml
+[dashboard]
+enabled = true
+host = "dashboard.<your hub_host>"
+```
+
+`openseat-hub check` warns when the certificate does not name the host. A
+Kubernetes release turns it on the same way, through `hub.extraConfig`; the
+chart never does it for you, because it writes the configuration again at
+every upgrade.
+
 ### Provider setting `fresh_sign_in` (dashboard D2a)
 
 No migration. One rule for which provider may be asked to sign a person in

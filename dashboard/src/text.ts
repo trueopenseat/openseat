@@ -57,7 +57,8 @@ function when(stamp: string | null | undefined): string {
   return m === null ? visible(cut(stamp, 40)) : (m[1] ?? "") + " " + (m[2] ?? "") + " UTC";
 }
 
-// What a state of a space says, in words.
+// What a state of a space says beyond the chip that names it: nothing for a
+// state the chip says well enough (serving, failed), a sentence for the rest.
 function spaceStateWords(state: string): string {
   switch (state) {
     case "not_deployed":
@@ -67,7 +68,7 @@ function spaceStateWords(state: string): string {
     case "starting":
       return "The first instance is starting.";
     case "serving":
-      return "Serving.";
+      return "";
     case "at_capacity":
       return "Every slot is in use and no further instance may start.";
     case "crash_loop":
@@ -75,10 +76,39 @@ function spaceStateWords(state: string): string {
     case "platform_changed":
       return "Its environment was built for another platform. Deploy it again.";
     default:
-      return visible(cut(state.replace(/_/g, " "), 40));
+      // The chip beside the words already names the state; say it once.
+      return "";
   }
 }
 
 function words(state: string): string {
   return visible(cut(state.replace(/_/g, " "), 40));
+}
+
+// The page of the documentation that explains the Hub's error codes. Each
+// code has an entry whose anchor is the code without its dot (`auth.forbidden`
+// is `authforbidden`), as GitHub and the site make them. `dev` is the
+// documentation of the newest source; a release names its own version.
+const TROUBLESHOOTING = "https://trueopenseat.github.io/openseat/dev/reference/troubleshooting/#";
+
+// What a code of the Hub looks like: an area, a dot and a reason.
+const CODE_FORM = /^[a-z0-9_]{1,40}\.[a-z0-9_]{1,40}$/;
+
+function codeAnchor(code: string): string {
+  return code.replace(".", "");
+}
+
+// What to do about a refusal, in a sentence that follows the Hub's message.
+// One hint at most: by the code first, then by the status.
+function hintFor(status: number, code: string): string | null {
+  switch (code) {
+    case "auth.fresh_signin_required":
+      return "This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen.";
+    case "auth.review_required":
+      return "This change needs a review, which this screen does not make.";
+    case "review.object_changed":
+      return "Someone changed it meanwhile. Open the screen again and make the change once more.";
+    default:
+      return status === 401 ? "Sign in again to go on." : null;
+  }
 }

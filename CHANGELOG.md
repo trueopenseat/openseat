@@ -28,6 +28,65 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   gives every heading GitHub's id, rewrites relative links and turns alerts
   into callouts, and fails on a document nobody placed or a broken link.
 
+### The dashboard, piece FE-P1
+- axe-core checks the dashboard's screens in both colour schemes at 320 and
+  1280 pixels, in a weekly job (`docs/dashboard-accessibility.md`, which also
+  lists the checks a person makes). It found, and the dashboard now fixes:
+  buttons whose name did not hold their visible words, logs that were labelled
+  without a role, a list inside an alert, and a table's hidden word that made
+  the page scroll sideways at 320 pixels.
+- An empty list offers a person only what they may do: a reader of a space is
+  not told to deploy or to set something. The header of a space says its state
+  once. A reader sees a note, not a refusal, where the instances would be.
+  Small targets (the header's links, a checkbox's label, a list's links) are
+  at least 24 by 24 pixels, and a second error is announced without the first.
+
+- The dashboard wears the colours and fonts of the site theme
+  (`tokens.css`, release 0.2.0). Its own colours are gone, so it follows
+  the system's light or dark choice with the theme's palette. Status chips
+  take the theme's four state colours: ok, busy, bad and everything else.
+  The word and the mark stay on each chip. `dashboard/static/theme.toml`
+  names the release and holds the checksum of the copy; a test fails when
+  they differ. The Hub serves `tokens.css` as a third file of the page.
+- The product is "OpenSeat" and the application "OpenSeat dashboard" in the
+  page, its title and its heading. The header shows the theme's wordmark
+  (the name, its pronunciation and "Dashboard"); on a narrow screen the label
+  and then the pronunciation are hidden from sight and stay for screen
+  readers. Each screen sets the title of the tab, such as `Logs · sales ·
+  OpenSeat dashboard`; foreign text in it is made visible and cut. An address
+  that no screen has now shows "Not found".
+- The page holds its frame from the first paint: a polite region for notes
+  (`#note`) and an assertive one (`#alert`, hidden from sight), and they are
+  never replaced. When a screen cannot be drawn, the Hub's words are shown in
+  its place and put in the assertive region once, so that a screen reader says
+  them once. After a review, the keyboard goes to its outcome.
+- A refusal of the Hub is shown with its message, its code in brackets and
+  the code as a link to its entry in the documentation site's page of error
+  codes. A code that is not of the form `area.reason` stays text. A few
+  refusals add a sentence that says what to do: a sign-in within the last 15
+  minutes, a change that needs a review, an object changed meanwhile, and a
+  sign-in that ended. The sentences that replaced the Hub's message now
+  follow it.
+- An empty list says why it is empty and what to do about it, in one
+  paragraph each, with the command in code where there is one (`openseat
+  deploy`, `openseat run`, `openseat secrets set` and the like). Who cannot
+  do the thing is told who can. A test checks every command named against
+  the command reference.
+- The log of one instance has a header with what the instance is: its id,
+  version, state, slots in use, start time, whether it runs the current
+  settings, and where the Hub says so its pod and node. The note names the
+  instance that is followed.
+- The log can be filtered by stream: two checkboxes, Standard output and
+  Standard error. The Hub's own lines always show. They act together with the
+  search, on the lines loaded.
+- The configuration written for a new installation turns the dashboard on, with
+  the name `dashboard.hub.example.com` to change together with
+  `server.hub_host` (it needs a DNS record and a place in the certificate).
+  A configuration with no `[dashboard]` table keeps it off, so an upgrade
+  changes nothing. The name `dashboard.<hub host>` is no longer warned of,
+  except over plain HTTP; a Hub that kept the example's name is warned. The
+  Kubernetes chart still leaves it off and says how to turn it on.
+
 ### Fixes
 
 - `GET /api/v1/admin/backends` (`openseat admin backends`) no longer hangs

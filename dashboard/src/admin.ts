@@ -32,6 +32,8 @@ function roleWords(role: string): string {
 // else, and the Hub refuses their calls all the same.
 let administrator = false;
 let signedInName = "";
+// The role of the signed-in person, as the Hub names it ("publisher", "admin").
+let signedInRole = "";
 
 function mayAdminister(): boolean {
   return administrator;
@@ -143,7 +145,7 @@ async function usersScreen(mine: number, body: HTMLElement): Promise<void> {
   const rows: UserRow[] = [];
   let next: string | null = null;
   const draw = (): void => {
-    mount(holder, rows.length === 0 ? h("p", null, "There are no users.") : usersTable(rows, at, message));
+    mount(holder, rows.length === 0 ? emptyState("There are no users.", "Create one here, or with ", command("openseat admin users create"), ".") : usersTable(rows, at, message));
     more.hidden = next === null;
   };
   const page = async (): Promise<void> => {
@@ -158,7 +160,7 @@ async function usersScreen(mine: number, body: HTMLElement): Promise<void> {
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };
@@ -202,8 +204,8 @@ function userActions(user: UserRow, at: string, message: HTMLElement): HTMLEleme
     button("Make " + roleWords(r), { kind: "user_role", name: user.name, role: r }),
   );
   return h(
-    "span",
-    null,
+    "div",
+    { class: "actions" },
     ...roles,
     user.disabled
       ? button("Enable", { kind: "user_enable", name: user.name })
@@ -252,7 +254,7 @@ async function groupsScreen(mine: number, body: HTMLElement): Promise<void> {
   const rows: GroupRow[] = [];
   let next: string | null = null;
   const draw = (): void => {
-    mount(holder, rows.length === 0 ? h("p", null, "There are no groups.") : groupsTable(rows, at, message));
+    mount(holder, rows.length === 0 ? emptyState("There are no groups.", "Create one here, or with ", command("openseat admin groups create"), ".") : groupsTable(rows, at, message));
     more.hidden = next === null;
   };
   const page = async (): Promise<void> => {
@@ -267,7 +269,7 @@ async function groupsScreen(mine: number, body: HTMLElement): Promise<void> {
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };

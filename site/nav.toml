@@ -33,6 +33,7 @@ pages = [
   { doc = "docs/account-pages.md", nav_title = "Account pages" },
   { doc = "docs/dashboard.md", nav_title = "The dashboard" },
   { doc = "docs/dashboard-token.md", nav_title = "The dashboard's token" },
+  { doc = "docs/dashboard-accessibility.md", nav_title = "Dashboard accessibility" },
   { doc = "docs/reviews.md", nav_title = "Reviews" },
 ]
 

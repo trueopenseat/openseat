@@ -200,7 +200,7 @@ run([], async (browser, out, step) => {
     });
   });
   await enter(second, input.dashboard + '/');
-  await second.getByText('The Hub did not give the dashboard a sign-in').waitFor();
+  await second.locator('#view').getByText('The Hub did not give the dashboard a sign-in').waitFor();
   await second.waitForTimeout(500);
   out.loop = {
     trips: trips.length,
