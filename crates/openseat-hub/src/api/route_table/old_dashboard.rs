@@ -91,6 +91,7 @@ pub fn table() -> &'static [Entry] {
         ],
         Rule::ReadAsAdmin => [t_instances::LIST],
         Rule::AdminRead => [
+            t_integrations::DISCOVER,
             t_users::LIST,
             t_users::GET,
             t_groups::LIST,

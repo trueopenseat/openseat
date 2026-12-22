@@ -1820,6 +1820,18 @@ than `oauth2`; a field of another template; a missing `base_url` (gitlab) or
 `authorize_url`, `token_url` and `userinfo_url` (oauth2). The message names
 the rule. See [integrations.md](integrations.md).
 
+### `integration.discovery_failed`
+
+HTTP 502. Fault: operator.
+
+The Hub could not read the metadata of the service at the discovery address
+you gave: the service did not answer within 5 seconds, answered with
+something other than a JSON document of at most 256 KiB, redirected (the Hub
+follows no redirect), named another issuer than the address, or left out an
+https `authorization_endpoint` or `token_endpoint`. The message says which.
+Check the address, or give the full address of the metadata document, or
+fill the addresses in by hand. Nothing was stored.
+
 ### `integration.kind_mismatch`
 
 HTTP 400. Fault: caller.

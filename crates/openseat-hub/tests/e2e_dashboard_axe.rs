@@ -41,12 +41,22 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         use openseat_store::conformance::runs::run;
         use openseat_store::conformance::{bundle, deployment, version};
         use openseat_store::model::{AccessRule, Principal, Space, SpaceKind, SpaceRole};
-        use openseat_store::repo::{AccessRepo, DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+        use openseat_store::repo::{
+            AccessRepo, DeploymentRepo, IntegrationRepo, RunRepo, SpaceRepo, UserRepo,
+        };
         use openseat_types::api::runs::RunState;
         use openseat_types::id::SpaceId;
         use openseat_types::plan::{JobMark, JobPlan, PLAN_VERSION, RunPlan, VersionPlan, Workdir};
         use openseat_types::settings::SpaceSettings;
         let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+        // An integration, so that the Integrations screen has a row to manage.
+        hub.app
+            .store
+            .insert_integration(&openseat_store::conformance::integrations::integration(
+                "gh",
+            ))
+            .await
+            .unwrap();
         // The service: a version and a deployment, so that its tables have rows.
         let service = hub.app.store.space(id).await.unwrap().unwrap();
         let bundle_of = bundle(&service, &"a".repeat(64));
