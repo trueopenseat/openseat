@@ -28,6 +28,28 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   gives every heading GitHub's id, rewrites relative links and turns alerts
   into callouts, and fails on a document nobody placed or a broken link.
 
+### The dashboard, piece FE-P1b
+- The dashboard has a new layout (theme 0.3.0): a sidebar with Spaces and, for
+  an administrator, the parts of the administration (a bar at the top below
+  820 pixels); the Hub's own pages (sign-in, account, review, consent, the
+  plain list) wear the same colours, cards and buttons, still without script.
+- The list of spaces shows a tile, the title, the type and name, the state, the
+  version and the day of the last change, and an Open button. Search is the
+  Hub's own (`q`), as is Mine (`owner`); Running and Needs attention choose
+  among the rows loaded, and the summary says "on this page" while more wait.
+  A publisher's "Deploy an app" shows the `openseat deploy` command.
+- A space has five parts: Overview, Deploys, Logs, Access and Settings, each
+  with a second row of the screens it holds. Every address of before still
+  works. A part or a link that the Hub would refuse to the person is not
+  drawn: Versions, Deployments, Source and Mail for a reader, Access and
+  Addresses for who does not own the space. The Overview shows the instances
+  with their slots, the latest log lines (one plain call, no stream), what
+  runs now and who can open it, and asks only for what the person may read.
+- The log is dark in both schemes, with a switch for the instance, a search
+  that marks each hit, and switches for the output and the errors.
+- Icons are drawn by `dom.ts` from fixed shapes. The build rule lets `dom.ts`
+  alone call `createElementNS`, and a test fixes the shapes and the attributes.
+
 ### The dashboard, piece FE-P1
 - axe-core checks the dashboard's screens in both colour schemes at 320 and
   1280 pixels, in a weekly job (`docs/dashboard-accessibility.md`, which also

@@ -14,7 +14,7 @@
 //                   the owner is driven, and only what the part says is read
 'use strict';
 
-const { run, watchConsole } = require('./common.cjs');
+const { run, watchConsole, openTab, signedInVisit } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -33,18 +33,18 @@ run([], async (browser, out, step) => {
         out.posts.push(r.method() + ' ' + r.url().slice(input.hub.length));
       }
     });
-    await page.goto(input.dashboard + '/#/spaces/' + input.space);
+    await signedInVisit(page, input.dashboard + '/#/spaces/' + input.space);
     await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
     return { context, page };
   };
   const tabs = (page) => page.evaluate(() =>
-    Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a')).map((a) => a.textContent));
+    Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
   const idle = (page) => page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   const text = (page) => page.evaluate(() => document.getElementById('tab').innerText);
   const buttons = (page) => page.evaluate(() =>
     Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).map((b) => b.textContent));
   const notifications = async (page) => {
-    await page.getByRole('link', { name: 'Notifications', exact: true }).click();
+    await openTab(page, 'Notifications');
     await page.getByRole('heading', { name: 'Notifications', level: 2 }).waitFor();
     await idle(page);
   };

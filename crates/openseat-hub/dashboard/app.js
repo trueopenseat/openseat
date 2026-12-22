@@ -5,7 +5,7 @@ const TAGS = [
     "summary", "table", "tbody", "td", "th", "thead", "tr", "ul",
 ];
 const ATTRIBUTES = [
-    "aria-busy", "aria-current", "aria-label", "aria-live", "aria-selected", "class", "disabled",
+    "aria-busy", "aria-current", "aria-hidden", "aria-label", "aria-live", "aria-selected", "class", "disabled",
     "hidden", "href", "id", "open", "placeholder", "rel", "role", "scope", "tabindex", "title",
     "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
 ];
@@ -127,6 +127,115 @@ function focusNode(el) {
     el.setAttribute("tabindex", "-1");
     el.focus();
 }
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const SVG_SHAPES = ["circle", "path", "rect"];
+const SVG_ATTRIBUTES = ["cx", "cy", "d", "height", "r", "rx", "width", "x", "y"];
+const ICONS = {
+    grid: [
+        ["rect", { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 14, y: 14, width: 7, height: 7, rx: 1.5 }],
+    ],
+    users: [
+        ["circle", { cx: 9, cy: 8, r: 3.5 }],
+        ["path", { d: "M2.5 20c.6-3.6 3-5.5 6.5-5.5s5.9 1.9 6.5 5.5M16 5a3.2 3.2 0 0 1 0 6M18.5 14.8c1.8.8 2.8 2.5 3 5" }],
+    ],
+    user: [
+        ["circle", { cx: 12, cy: 8, r: 4 }],
+        ["path", { d: "M4 21c.8-4 3.8-6 8-6s7.2 2 8 6" }],
+    ],
+    plug: [["path", { d: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4" }]],
+    server: [
+        ["rect", { x: 3, y: 4, width: 18, height: 7, rx: 2 }],
+        ["rect", { x: 3, y: 13, width: 18, height: 7, rx: 2 }],
+        ["path", { d: "M7 7.5h.01M7 16.5h.01" }],
+    ],
+    list: [["path", { d: "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" }]],
+    find: [
+        ["circle", { cx: 11, cy: 11, r: 7 }],
+        ["path", { d: "m20 20-4-4" }],
+    ],
+    out: [["path", { d: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" }]],
+    back: [["path", { d: "m15 5-7 7 7 7" }]],
+    git: [
+        ["circle", { cx: 6, cy: 5, r: 2.5 }],
+        ["circle", { cx: 6, cy: 19, r: 2.5 }],
+        ["circle", { cx: 18, cy: 9, r: 2.5 }],
+        ["path", { d: "M6 7.5v9M18 11.5c0 3-6 2-11 5.5" }],
+    ],
+    up: [["path", { d: "M12 16V4M7 9l5-5 5 5M4 20h16" }]],
+    key: [
+        ["circle", { cx: 8, cy: 15, r: 4 }],
+        ["path", { d: "m11 12 9-9M16 7l3 3" }],
+    ],
+    gear: [
+        ["path", { d: "M4 7h10M18 7h2M4 17h2M10 17h10" }],
+        ["circle", { cx: 16, cy: 7, r: 2 }],
+        ["circle", { cx: 8, cy: 17, r: 2 }],
+    ],
+    bell: [["path", { d: "M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4" }]],
+    mail: [
+        ["rect", { x: 3, y: 5, width: 18, height: 14, rx: 2 }],
+        ["path", { d: "m4 7 8 6 8-6" }],
+    ],
+    link: [["path", { d: "M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1" }]],
+    layers: [["path", { d: "m12 3 9 5-9 5-9-5zM3 13l9 5 9-5" }]],
+    file: [["path", { d: "M6 3h8l4 4v14H6zM14 3v4h4M9 13h6M9 17h6" }]],
+    pulse: [["path", { d: "M3 12h4l3-7 4 14 3-7h4" }]],
+    play: [["path", { d: "M7 4v16l13-8z" }]],
+    clock: [
+        ["circle", { cx: 12, cy: 12, r: 9 }],
+        ["path", { d: "M12 7v5l3 2" }],
+    ],
+    group: [
+        ["circle", { cx: 8, cy: 9, r: 3 }],
+        ["circle", { cx: 17, cy: 10, r: 2.5 }],
+        ["path", { d: "M2.5 19c.5-3 2.7-4.5 5.5-4.5s5 1.5 5.5 4.5M15 15c2.8-.5 5.5.5 6.5 4" }],
+    ],
+};
+function icon(name) {
+    const drawing = ICONS[name];
+    const svg = document.createElementNS(SVG_NAMESPACE, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [shape, attrs] of drawing) {
+        if (!SVG_SHAPES.includes(shape)) {
+            throw new Error("a shape that is not on the list");
+        }
+        const part = document.createElementNS(SVG_NAMESPACE, shape);
+        for (const attribute of SVG_ATTRIBUTES) {
+            const value = attrs[attribute];
+            if (value !== undefined) {
+                part.setAttribute(attribute, String(value));
+            }
+        }
+        svg.appendChild(part);
+    }
+    return svg;
+}
+const TILE_CLASSES = 8;
+function initials(text) {
+    const words = Array.from(text.matchAll(/[\p{L}\p{N}]+/gu), (m) => m[0]);
+    const letters = words.slice(0, 2).map((w) => Array.from(w)[0] ?? "");
+    return letters.join("").toUpperCase();
+}
+function tile(title, name) {
+    let sum = 0;
+    for (const ch of name) {
+        sum = (sum * 31 + (ch.codePointAt(0) ?? 0)) % 997;
+    }
+    const label = initials(title === null || title === "" ? name : title);
+    return h("span", { class: "tile t" + String(sum % TILE_CLASSES), "aria-hidden": "true" }, label === "" ? "?" : label);
+}
+function markCurrent(el, current) {
+    if (current) {
+        el.setAttribute("aria-current", "true");
+    }
+    else {
+        el.removeAttribute("aria-current");
+    }
+}
 function whenTheRouteChanges(run) {
     window.addEventListener("hashchange", run);
 }
@@ -173,6 +282,10 @@ function when(stamp) {
     }
     const m = TIME.exec(stamp);
     return m === null ? visible(cut(stamp, 40)) : (m[1] ?? "") + " " + (m[2] ?? "") + " UTC";
+}
+function whenShort(stamp) {
+    const full = when(stamp);
+    return full.replace(/(\d\d:\d\d):\d\d UTC$/, "$1 UTC");
 }
 function spaceStateWords(state) {
     switch (state) {
@@ -784,32 +897,83 @@ function table(head, rows) {
 function stateMark(state) {
     return h("span", { class: "state", "data-state": state }, words(state));
 }
+const LIST_FILTERS = [
+    ["all", "All"],
+    ["running", "Running"],
+    ["attention", "Needs attention"],
+    ["mine", "Mine"],
+];
+const RUNNING_STATES = ["starting", "serving", "at_capacity", "ready", "running"];
+const ATTENTION_STATES = ["crash_loop", "platform_changed", "at_capacity"];
+function fitsFilter(row, filter) {
+    switch (filter) {
+        case "running":
+            return RUNNING_STATES.includes(row.state);
+        case "attention":
+            return ATTENTION_STATES.includes(row.state);
+        default:
+            return true;
+    }
+}
+function listSummary(rows, shown, filter, more) {
+    const noun = (n) => String(n) + (n === 1 ? " space" : " spaces");
+    const attention = rows.filter((r) => ATTENTION_STATES.includes(r.state)).length;
+    let text = noun(rows.length) + (more ? " on this page so far." : ".");
+    if (filter === "running" || filter === "attention") {
+        text = String(shown) + " of " + noun(rows.length) + " loaded" + (more ? " (on this page so far)." : ".");
+    }
+    if (attention > 0 && filter !== "attention") {
+        text += " " + String(attention) + (attention === 1 ? " needs attention." : " need attention.");
+    }
+    return text;
+}
 async function listScreen(mine) {
     const view = root();
     mount(view, h("h1", null, "Spaces"), h("p", { "aria-busy": "true" }, "Loading."));
-    const rows = [];
+    let rows = [];
     let next = null;
+    let filter = "all";
+    let query = "";
+    let generation = 0;
     const more = h("button", { type: "button", hidden: true }, "Load more");
     const holder = h("div", null);
+    const sub = h("p", { class: "sub", "aria-live": "polite" }, "");
+    const search = h("input", { type: "text", id: "find", placeholder: "Search spaces", "aria-label": "Search spaces", autocomplete: "off" });
+    const filters = LIST_FILTERS.map(([key, label]) => on(h("button", { type: "button" }, label), {
+        click: () => {
+            filter = key;
+            void load();
+        },
+    }));
+    const markFilters = () => {
+        filters.forEach((b, i) => markCurrent(b, LIST_FILTERS[i]?.[0] === filter));
+    };
     const draw = () => {
-        const body = rows.length === 0
-            ? mayPublish()
+        const shown = rows.filter((r) => fitsFilter(r, filter));
+        let body;
+        if (rows.length === 0 && query === "" && filter !== "mine") {
+            body = mayPublish()
                 ? emptyState("You have no spaces.", ...deployLine())
-                : emptyState("You have no spaces.", "Ask the owner of a space to give you access.")
-            : spacesTable(rows);
+                : emptyState("You have no spaces.", "Ask the owner of a space to give you access.");
+        }
+        else if (shown.length === 0) {
+            body = emptyState("No space matches.", next === null ? "Change the search or the filter." : "More spaces are on the next page: load more to look further.");
+        }
+        else {
+            body = spacesList(shown);
+        }
         mount(holder, body);
+        mount(sub, listSummary(rows, shown.length, filter, next !== null));
+        markFilters();
         more.hidden = next === null;
     };
-    on(more, {
-        click: () => {
-            void page();
-        },
-    });
-    const page = async () => {
+    const fetchPage = async (mineGeneration) => {
         try {
             const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-            const answer = await call("/api/v1/spaces?limit=50" + after);
-            if (stale(mine)) {
+            const q = query === "" ? "" : "&q=" + encodeURIComponent(query);
+            const owner = filter === "mine" ? "&owner=" + encodeURIComponent(signedInName) : "";
+            const answer = await call("/api/v1/spaces?limit=50" + after + q + owner);
+            if (stale(mine) || mineGeneration !== generation) {
                 return;
             }
             rows.push(...answer.items);
@@ -817,22 +981,55 @@ async function listScreen(mine) {
             draw();
         }
         catch (e) {
-            if (!stale(mine)) {
+            if (!stale(mine) && mineGeneration === generation) {
                 stopped(holder, e);
             }
         }
     };
-    mount(view, h("h1", null, "Spaces"), holder, more);
-    await page();
+    let loadedFor = "";
+    const load = async () => {
+        const key = (filter === "mine" ? "mine" : "") + "|" + query;
+        if (key === loadedFor && rows.length > 0) {
+            draw();
+            return;
+        }
+        loadedFor = key;
+        generation += 1;
+        rows = [];
+        next = null;
+        await fetchPage(generation);
+    };
+    on(more, {
+        click: () => {
+            void fetchPage(generation);
+        },
+    });
+    on(search, {
+        input: () => {
+            query = search.value.trim();
+            void load();
+        },
+    });
+    const publish = mayPublish()
+        ? h("details", { class: "deploy" }, h("summary", { class: "btn p" }, icon("up"), "Deploy an app"), h("div", { class: "card" }, h("p", null, "Deploy from the folder of the project:"), h("p", null, command("openseat deploy")), h("p", { class: "sub" }, "The command line signs in once, and then deploys the folder.")))
+        : null;
+    mount(view, h("div", { class: "top" }, h("div", null, h("h1", null, "Spaces"), sub), publish), h("div", { class: "bar" }, h("div", { class: "find" }, icon("find"), search), h("div", { class: "seg", role: "group", "aria-label": "Show" }, ...filters)), holder, more);
+    markFilters();
+    await load();
 }
-function spacesTable(rows) {
-    return table(["Name", "Title", "State", "Your role", "Address"], rows.map((s) => [
-        link(route("spaces", s.name), bdi(s.name)),
-        s.title === null ? "" : bdi(s.title),
-        stateMark(s.state),
-        s.my_role ? words(s.my_role) : "",
-        addressLink(s.url),
-    ]));
+function spacesList(rows) {
+    return h("ul", { class: "card" }, ...rows.map((s) => {
+        const open = addressLink(s.url) === null ? null : openButton(s);
+        return h("li", { class: "row" }, tile(s.title, s.name), h("div", null, h("a", { href: route("spaces", s.name), class: "nm-link" }, h("span", { class: "nm" }, bdi(s.title === null || s.title === "" ? s.name : s.title))), h("span", { class: "mt" }, words(s.type), " · ", bdi(s.name))), h("div", null, stateMark(s.state)), h("div", { class: "h" }, h("span", { class: "nm" }, s.active_version === null ? "Nothing deployed" : "Version " + String(s.active_version)), h("span", { class: "mt" }, "Changed " + when(s.updated_at).slice(0, 10))), h("div", null, open));
+    }));
+}
+function openButton(space) {
+    const checked = checkedHref(space.url);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    const name = space.title === null || space.title === "" ? space.name : space.title;
+    return h("a", { href: checked, class: "btn s", "aria-label": "Open " + visible(cut(name, 100)) }, "Open");
 }
 const TABS = [
     ["status", "Status"],
@@ -855,25 +1052,40 @@ const DOCUMENT_TYPES = ["quarto", "rmarkdown", "static"];
 function isDocument(space) {
     return space.kind === "job" && DOCUMENT_TYPES.includes(space.type);
 }
+const READERS = {
+    status: "all",
+    versions: "maker",
+    settings: "maker",
+    secrets: "maker",
+    access: "owner",
+    integrations: "maker",
+    deployments: "maker",
+    logs: "maker",
+    runs: "job",
+    schedule: "jobmaker",
+    params: "job",
+    addresses: "owner",
+    source: "maker",
+    mail: "maker",
+    notify: "maker",
+};
 function tabsOf(space) {
     const job = space.kind === "job";
     const maker = mayRun(space);
     return TABS.filter(([key]) => {
-        switch (key) {
-            case "runs":
-            case "params":
+        switch (READERS[key]) {
+            case "all":
+                return true;
+            case "job":
                 return job;
-            case "schedule":
-                return job && maker;
-            case "notify":
-            case "settings":
-            case "secrets":
-            case "integrations":
+            case "maker":
                 return maker;
-            case "access":
+            case "jobmaker":
+                return job && maker;
+            case "owner":
                 return isOwner(space);
             default:
-                return true;
+                return false;
         }
     });
 }
@@ -889,6 +1101,40 @@ async function roleIn(space) {
     catch {
         return null;
     }
+}
+const PARTS = [
+    ["overview", "Overview", ["status"]],
+    ["deploys", "Deploys", ["versions", "deployments", "source", "runs", "schedule"]],
+    ["logs", "Logs", ["logs"]],
+    ["access", "Access", ["access", "addresses"]],
+    ["settings", "Settings", ["settings", "params", "secrets", "integrations", "mail", "notify"]],
+];
+function partsOf(space, name, tab) {
+    const drawn = tabsOf(space).map(([key]) => key);
+    if (!drawn.includes(tab)) {
+        drawn.push(tab);
+    }
+    const labelOf = (key) => TABS.find(([k]) => k === key)?.[1] ?? key;
+    const links = PARTS.map(([key, label, keys]) => ({ key, label, tabs: keys.filter((k) => drawn.includes(k)) })).filter((part) => part.tabs.length > 0);
+    const current = links.find((part) => part.tabs.includes(tab));
+    const nav = h("nav", { "aria-label": "Parts of the space" }, h("div", { class: "tabs" }, ...links.map((part) => h("a", { href: route("spaces", name, part.tabs[0] ?? "status"), "aria-current": part === current ? "true" : false }, part.label))));
+    const rows = links
+        .map((part) => h("nav", { class: "more", "aria-label": "More of " + part.label, hidden: part !== current || part.tabs.length < 2 }, ...part.tabs.map((key) => h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, labelOf(key)))));
+    return [nav, ...rows];
+}
+function addressText(address) {
+    const checked = checkedHref(address);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    return h("span", { class: "m" }, bdi(new URL(checked).host));
+}
+function openApp(space) {
+    const checked = checkedHref(space.url);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    return h("a", { href: checked, class: "btn p" }, "Open app", icon("out"));
 }
 async function spaceScreen(mine, name, tab, id) {
     const view = root();
@@ -915,8 +1161,8 @@ async function spaceScreen(mine, name, tab, id) {
     }
     const shownTab = TABS.find(([key]) => key === tab);
     setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
-    const tabs = h("nav", { "aria-label": "Parts of the space" }, h("ul", { class: "tabs" }, ...shown.map(([key, label]) => h("li", null, h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label)))));
-    mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]), addressLink(space.url)), tabs, body);
+    const open = openApp(space);
+    mount(view, h("a", { href: route(), class: "crumb" }, icon("back"), "All spaces"), h("div", { class: "top" }, h("div", { class: "head" }, tile(space.title, space.name), h("div", null, h("h1", null, bdi(space.title === null || space.title === "" ? space.name : space.title)), h("p", { class: "sub" }, stateMark(space.state), " ", ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]), space.title === null || space.title === "" ? null : h("span", { class: "m" }, bdi(space.name), " \u00b7 "), addressText(space.url)))), open), ...partsOf(space, name, tab), body);
     switch (tab) {
         case "versions":
             await versionsTab(mine, body, space, name);
@@ -974,41 +1220,69 @@ async function spaceScreen(mine, name, tab, id) {
             await statusTab(mine, body, space, name);
     }
 }
+function card(title, more, ...kids) {
+    return h("section", { class: "card" }, h("header", null, h("h2", null, title), more), ...kids);
+}
+function slotBars(used, total) {
+    const count = Math.max(0, Math.min(total, 12));
+    const bars = [];
+    for (let i = 0; i < count; i += 1) {
+        bars.push(h("span", { class: i < used ? "f" : "" }));
+    }
+    return h("span", { class: "slots", role: "img", "aria-label": String(used) + " of " + String(total) + " slots in use" }, ...bars);
+}
+function fact(label, value) {
+    return [h("dt", null, label), h("dd", null, value)];
+}
+async function latestLines(mine, holder, name) {
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?limit=8");
+        if (stale(mine)) {
+            return;
+        }
+        if (answer.items.length === 0) {
+            mount(holder, h("p", { class: "quiet" }, "No line yet. Lines appear here when an instance writes them."));
+            return;
+        }
+        mount(holder, h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Latest log lines" }, ...answer.items.map((line) => h("span", null, h("span", { class: "at" }, when(line.at).slice(11, 19) + " "), h("span", { class: line.stream === "stderr" ? "err" : "" }, lineText(line.text)), "\n"))));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            stopped(holder, e);
+        }
+    }
+}
 async function statusTab(mine, body, space, name) {
-    const facts = h("dl", null, h("dt", null, "Owner"), h("dd", null, bdi(space.owner)), h("dt", null, "Title"), h("dd", null, space.title === null ? "None" : bdi(space.title)), h("dt", null, "Type"), h("dd", null, space.type === "" ? "None yet" : bdi(space.type)), h("dt", null, "Visible to"), h("dd", null, words(space.visibility)), h("dt", null, "Active version"), h("dd", null, space.active_version === null ? "None" : String(space.active_version)), h("dt", null, "Last changed"), h("dd", null, when(space.updated_at)));
-    if (!mayRun(space)) {
-        mount(body, facts, h("h2", null, "Instances"), h("p", null, "Only a collaborator or the owner of the space sees its instances."));
+    const maker = mayRun(space);
+    const running = card("Running now", null, h("dl", null, ...fact("Version", space.active_version === null ? "None" : String(space.active_version)), ...fact("State", words(space.state)), ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)), ...fact("Title", space.title === null ? "None" : bdi(space.title)), ...fact("Last changed", whenShort(space.updated_at))));
+    const access = card("Who can open it", null, h("dl", null, ...fact("Visible to", words(space.visibility)), ...fact("Owner", bdi(space.owner)), ...fact("Your role", space.my_role ? words(space.my_role) : "None")));
+    if (!maker) {
+        mount(body, h("div", { class: "g" }, card("Instances", null, h("p", { class: "quiet" }, "Only a collaborator or the owner of the space sees its instances.")), h("div", null, running, access)));
         return;
     }
-    mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
+    const count = h("span", { class: "mt" }, "");
+    const instances = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
+    const lines = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
+    const pods = h("div", null);
+    mount(body, h("div", { class: "g" }, h("div", null, card("Instances", count, instances), card("Latest log lines", link(route("spaces", name, "logs"), "Open the log"), lines)), h("div", null, running, access)), pods);
+    void latestLines(mine, lines, name);
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances");
         if (stale(mine)) {
             return;
         }
         const rows = itemsOf(answer);
-        const counts = new Map();
-        for (const i of rows) {
-            const key = "Version " + String(i.version) + ", " + words(i.state);
-            counts.set(key, (counts.get(key) ?? 0) + 1);
+        mount(count, String(rows.length) + " running");
+        if (rows.length === 0) {
+            mount(instances, emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space))));
+            return;
         }
-        const summary = rows.length === 0
-            ? emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space)))
-            : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
-        mount(body, facts, h("h2", null, "Instances"), summary, rows.length === 0
-            ? null
-            : table(["Instance", "Version", "State", "Slots in use", "Started", "Log"], rows.map((i) => [
-                h("span", { title: i.id }, shortId(i.id)),
-                String(i.version),
-                stateMark(i.state),
-                String(i.slots_in_use) + " of " + String(i.slots),
-                when(i.started_at),
-                link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id))),
-            ])), podsTable(rows));
+        mount(instances, h("ul", null, ...rows.map((i) => h("li", { class: "li" }, h("div", { class: "x" }, h("span", { class: "nm", title: i.id }, "Instance " + shortId(i.id)), h("span", { class: "mt" }, "Version " + String(i.version) + " \u00b7 started " + whenShort(i.started_at)), slotBars(i.slots_in_use, i.slots)), stateMark(i.state), link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id)))))));
+        mount(pods, podsTable(rows));
     }
     catch (e) {
         if (!stale(mine)) {
-            stopped(body, e, facts, h("h2", null, "Instances"));
+            stopped(instances, e);
         }
     }
 }
@@ -1114,7 +1388,7 @@ async function deploymentTab(mine, body, name, id) {
     }
     const back = link(route("spaces", name, "deployments"), "All deployments");
     const phases = h("ol", { class: "phases" });
-    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Deployment log" });
+    const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": "Deployment log" });
     const result = h("p", { "aria-live": "polite" }, "Following the log.");
     mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
     const controller = new AbortController();
@@ -1150,6 +1424,25 @@ async function deploymentTab(mine, body, name, id) {
         }
     }
 }
+function lineNode(line, needle) {
+    if (needle === "" && line.stream !== "stderr") {
+        return line.text + "\n";
+    }
+    const kids = [];
+    if (needle === "") {
+        kids.push(line.text);
+    }
+    else {
+        let from = 0;
+        for (let at = line.text.indexOf(needle); at >= 0; at = line.text.indexOf(needle, from)) {
+            kids.push(line.text.slice(from, at), h("span", { class: "hit" }, needle));
+            from = at + needle.length;
+        }
+        kids.push(line.text.slice(from));
+    }
+    kids.push("\n");
+    return h("span", { class: line.stream === "stderr" ? "err" : "" }, ...kids);
+}
 function logView(pre, cap, empty) {
     const lines = [];
     let waiting = [];
@@ -1168,7 +1461,7 @@ function logView(pre, cap, empty) {
         waiting = [];
         for (const line of batch) {
             if (matches(line)) {
-                add(pre, line.text + "\n");
+                add(pre, lineNode(line, needle));
             }
         }
         while (pre.childNodes.length > cap && pre.firstChild !== null) {
@@ -1197,7 +1490,7 @@ function logView(pre, cap, empty) {
             needle = text;
             hidden = away;
             waiting = [];
-            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line.text + "\n"));
+            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => lineNode(line, needle)));
             showEmpty();
         },
     };
@@ -1246,7 +1539,7 @@ async function logsTab(mine, body, name, instance) {
     if (stale(mine)) {
         return;
     }
-    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
+    const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
     const note = h("p", { "aria-live": "polite" }, "Connecting.");
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
     const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
@@ -1271,7 +1564,7 @@ async function logsTab(mine, body, name, instance) {
     on(search, { input: refilter });
     on(outBox, { click: refilter });
     on(errBox, { click: refilter });
-    const streams = h("div", { role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
+    const streams = h("div", { class: "seg", role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
     const controller = new AbortController();
     stopCurrent = () => controller.abort();
     const stop = on(h("button", { type: "button" }, "Stop following"), {
@@ -1282,10 +1575,10 @@ async function logsTab(mine, body, name, instance) {
     if (instance !== null && !(rows ?? []).some((i) => i.id === instance)) {
         options.push(choice(instance, shortId(instance)));
     }
-    const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", null, choice(null, "All instances"), ...options));
+    const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", { class: "seg" }, choice(null, "All instances"), ...options));
     const shown = instance === null ? undefined : (rows ?? []).find((i) => i.id === instance);
     const header = shown === undefined ? null : instanceHeader(shown);
-    mount(body, h("h2", null, "Logs"), chooser, header, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), streams, note, empty, log);
+    mount(body, h("h2", null, "Logs"), chooser, header, h("div", { class: "bar" }, h("label", { class: "find" }, icon("find"), h("span", { class: "visually-hidden" }, "Find in the lines loaded "), search), streams, stop), note, empty, log);
     const run = async () => {
         try {
             mount(note, instance === null
@@ -1332,6 +1625,7 @@ function notFound() {
 async function show() {
     screenCount += 1;
     const mine = screenCount;
+    markSide();
     const note = document.getElementById("note");
     if (note !== null) {
         mount(note);
@@ -2586,9 +2880,6 @@ const ADMIN_PARTS = [
     ["events", "Event log"],
     ["status", "Server status"],
 ];
-function adminNav(current) {
-    return h("nav", { "aria-label": "Parts of the administration" }, h("ul", { class: "tabs" }, ...ADMIN_PARTS.map(([key, label]) => h("li", null, h("a", { href: route("admin", key), "aria-current": key === current ? "page" : false }, label)))));
-}
 async function adminScreen(mine, part) {
     const view = root();
     if (!mayAdminister()) {
@@ -2597,7 +2888,7 @@ async function adminScreen(mine, part) {
     }
     const body = h("div", null);
     const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
-    mount(view, h("h1", null, "Administration"), adminNav(known), body);
+    mount(view, h("h1", null, "Administration"), body);
     switch (known) {
         case "groups":
             await groupsScreen(mine, body);
@@ -3343,12 +3634,39 @@ function hubFromPage() {
 function wordmark() {
     return h("a", { href: route(), class: "wordmark" }, h("span", { class: "wordmark-name" }, "OpenSeat"), h("span", { class: "wordmark-ipa", role: "img", "aria-label": "pronounced open seat" }, "/əu.pən'si:t/"), h("span", { class: "product" }, "Dashboard"));
 }
+function sideLink(href, iconName, text) {
+    return h("a", { href, class: "n", "aria-label": text }, icon(iconName), h("span", null, text));
+}
+const SIDE_ADMIN = [
+    ["users", "user", "Users"],
+    ["groups", "group", "Groups"],
+    ["integrations", "plug", "Integrations"],
+    ["backends", "server", "Backends"],
+    ["nodes", "layers", "Nodes"],
+    ["images", "gear", "Images"],
+    ["types", "file", "Content types"],
+    ["events", "list", "Event log"],
+    ["status", "pulse", "Server status"],
+];
+function markSide() {
+    const parts = routeParts() ?? ["?"];
+    const first = parts[0] ?? "";
+    const known = first === "" || first === "spaces" || first === "admin";
+    const place = !known ? "" : first === "admin" ? route("admin", parts[1] ?? "users") : route();
+    const links = document.querySelectorAll("#top a.n");
+    links.forEach((el) => {
+        if (el instanceof HTMLElement) {
+            const href = el.getAttribute("href");
+            markCurrent(el, href === place);
+        }
+    });
+}
 function frame(user, admin) {
     const top = document.getElementById("top");
     if (top === null) {
         return;
     }
-    mount(top, h("header", { class: "top" }, on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
+    mount(top, on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
         click: (event) => {
             event.preventDefault();
             const main = document.getElementById("main");
@@ -3356,7 +3674,8 @@ function frame(user, admin) {
                 focusNode(main);
             }
         },
-    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))));
+    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), admin ? h("p", { class: "label" }, "Administration") : null, ...(admin ? SIDE_ADMIN.map(([key, name, text]) => sideLink(route("admin", key), name, text)) : [])), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
+    markSide();
 }
 function problem(text, retry) {
     const view = document.getElementById("view");

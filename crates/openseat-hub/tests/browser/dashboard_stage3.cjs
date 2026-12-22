@@ -13,7 +13,7 @@
 //   space      the name of the job space the person owns
 'use strict';
 
-const { run, watchConsole, enter } = require('./common.cjs');
+const { run, watchConsole, enter, spaceLink, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -34,7 +34,7 @@ run([], async (browser, out, step) => {
     }
   });
   const tab = async (name) => {
-    await page.getByRole('link', { name, exact: true }).click();
+    await openTab(page, name);
     await page.getByRole('heading', { name, level: 2 }).waitFor();
     await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   };
@@ -55,7 +55,7 @@ run([], async (browser, out, step) => {
   };
 
   await enter(page, input.dashboard + '/');
-  await page.getByRole('link', { name: input.space, exact: true }).click();
+  await spaceLink(page, input.space).click();
   await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
 
   // ---- addresses -----------------------------------------------------------

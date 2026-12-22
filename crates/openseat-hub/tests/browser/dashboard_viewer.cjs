@@ -12,7 +12,7 @@
 //   service, document, script  the names of the three spaces
 'use strict';
 
-const { run, watchConsole, enter } = require('./common.cjs');
+const { run, watchConsole, enter, openTab, partsOfSpace } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -36,16 +36,18 @@ run([], async (browser, out, step) => {
     await page.getByRole('heading', { name: space, level: 1 }).waitFor();
   };
   const tabs = (page) => page.evaluate(() =>
-    Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a')).map((a) => a.textContent));
+    Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
   const idle = (page) => page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   const buttons = (page) => page.evaluate(() =>
     Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).map((b) => b.textContent));
 
   const owner = await open(input.owner);
   out.tabs = {};
+  out.parts = {};
   for (const kind of ['service', 'document', 'script']) {
     await go(owner.page, input[kind]);
     out.tabs[kind] = await tabs(owner.page);
+    out.parts[kind] = await partsOfSpace(owner.page);
   }
   step('the tabs of each kind');
   // A service has no runs screen to go to by its address either.
@@ -56,7 +58,7 @@ run([], async (browser, out, step) => {
   step('a service has no runs by address');
   // A document: the button to render, and no field for a value.
   await go(owner.page, input.document);
-  await owner.page.getByRole('link', { name: 'Runs', exact: true }).click();
+  await openTab(owner.page, 'Runs');
   await owner.page.getByRole('button', { name: 'Start a run', exact: true }).waitFor();
   await idle(owner.page);
   out.document_fields = await owner.page.getByLabel(/^Value of /).count();
@@ -64,7 +66,7 @@ run([], async (browser, out, step) => {
   step('a document takes no values');
   // A script of the owner: values are shown, with the buttons.
   await go(owner.page, input.script);
-  await owner.page.getByRole('link', { name: 'Runs', exact: true }).click();
+  await openTab(owner.page, 'Runs');
   await owner.page.getByRole('cell', { name: 'succeeded' }).waitFor();
   await owner.page.getByRole('row', { name: /succeeded/ }).getByRole('link', { name: 'Open' }).click();
   await owner.page.locator('#tab').getByText('Parameters', { exact: true }).waitFor();
@@ -74,7 +76,8 @@ run([], async (browser, out, step) => {
   const viewer = await open(input.viewer);
   await go(viewer.page, input.script);
   out.viewer_tabs = await tabs(viewer.page);
-  await viewer.page.getByRole('link', { name: 'Runs', exact: true }).click();
+  out.viewer_parts = await partsOfSpace(viewer.page);
+  await openTab(viewer.page, 'Runs');
   await viewer.page.getByRole('cell', { name: 'succeeded' }).waitFor();
   out.viewer_runs = await viewer.page.evaluate(() => document.getElementById('tab').innerText);
   out.viewer_runs_buttons = await buttons(viewer.page);
@@ -85,7 +88,7 @@ run([], async (browser, out, step) => {
   out.viewer_run = await viewer.page.evaluate(() => document.getElementById('tab').innerText);
   out.viewer_run_buttons = await buttons(viewer.page);
   // Its Parameters tab shows the variants and asks for no declaration.
-  await viewer.page.getByRole('link', { name: 'Parameters', exact: true }).click();
+  await openTab(viewer.page, 'Parameters');
   await viewer.page.getByRole('heading', { name: 'Parameters', level: 2 }).waitFor();
   await idle(viewer.page);
   out.viewer_params = await viewer.page.evaluate(() => document.getElementById('tab').innerText);
