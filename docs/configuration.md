@@ -265,9 +265,14 @@ What the Hub does in this mode:
 ## `[dashboard]`
 
 The dashboard is a web application that the Hub serves on a host name of its
-own, a different browser origin from the Hub's. This release serves a
-placeholder page there; the dashboard itself comes later. It is off unless
-both keys below are set.
+own, a different browser origin from the Hub's. A configuration with no
+`[dashboard]` table keeps it off. The file written for a new installation
+([`packaging/hub.toml.example`](../packaging/hub.toml.example)) has the table
+with `enabled = true` and `host = "dashboard.hub.example.com"`: change the
+name together with `server.hub_host`, give it a DNS record of its own, and
+use a certificate that names it. Set `enabled = false` for a Hub without the
+dashboard. The container image and the Kubernetes chart keep it off; see
+[install.md](install.md) and [upgrade.md](upgrade.md).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -284,9 +289,14 @@ The Hub refuses to start, and `openseat-hub check` reports, when `host`:
 *   is set with `enabled = true` in `content.mode = "same-origin"`, where
     spaces share the Hub's host.
 
-The Hub warns when `host` is a name under `server.hub_host`. Use a name
-beside the Hub's, for example `dashboard.example.com` for
-`hub.example.com`.
+The Hub warns when `host` is a name under `server.hub_host`, except
+`dashboard.<server.hub_host>` itself when cookies are not set over plain HTTP
+(`server.allow_insecure_cookies` is `false`): the cookies are then `__Host-`
+cookies, which a name above them cannot set or read. Over plain HTTP that name
+is warned of too. It also warns when the dashboard is on, `host` is still a
+name under `example.com` and `server.hub_host` is not: the example's name was
+not changed. `openseat-hub check` warns when the certificate in
+`server.tls_cert` does not name `host`.
 
 What you provide: a DNS name that reaches the Hub, and a certificate. The
 Hub serves the dashboard with its own certificate (`server.tls_cert`), which

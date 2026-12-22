@@ -253,7 +253,7 @@ fn the_placeholder_page_carries_the_policy_and_its_files_are_hashed_and_kept() {
             );
         }
     }
-    assert_eq!(seen, 2, "{html}");
+    assert_eq!(seen, 3, "{html}");
     // Nothing else is served.
     for path in [
         "/assets/app.0000000000000000.js",

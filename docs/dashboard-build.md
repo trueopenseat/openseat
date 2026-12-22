@@ -3,24 +3,47 @@
 The dashboard is a web application served by the Hub on its own host name
 (`[dashboard]` in [configuration.md](configuration.md#dashboard)). Its source is
 TypeScript in `dashboard/src/` of the repository. What a browser gets are
-three files, made from it and kept in the repository so that building the Hub
+four files, made from it and kept in the repository so that building the Hub
 needs no Node:
 
 | File | Made from |
 | --- | --- |
 | `crates/openseat-hub/dashboard/app.js` | `dashboard/src/*.ts`, by `tsc` |
+| `crates/openseat-hub/dashboard/tokens.css` | `dashboard/static/tokens.css`, copied |
 | `crates/openseat-hub/dashboard/app.css` | `dashboard/static/app.css`, copied |
 | `crates/openseat-hub/dashboard/index.html` | `dashboard/static/index.html`, copied |
 
 The Hub embeds them in its binary and serves them under hashed names with the
 policy of decision DB-21. This page is for whoever changes the dashboard.
 
+## The theme
+
+`dashboard/static/tokens.css` is a copy of the file of that name in the
+theme repository (`site-theme`). `dashboard/static/theme.toml` records the
+theme's version, the full commit and the SHA-256 of the copy, and a test
+(`the_themes_tokens_are_the_release_the_record_names`) fails when the copy and
+the record differ. To take a new release, copy the file, renew the three
+values, and rebuild. `app.css` holds no colour of its own: every colour is a
+`var(--os-...)` of the theme, which another test enforces. The dashboard
+follows the system's light or dark choice.
+
+## The page's frame
+
+`dashboard/static/index.html` holds the frame of every screen from the first
+paint: `#top` (the header, drawn after sign-in), then `main` with `#note` (a
+polite region, `role="status"`), `#alert` (an assertive region, `role="alert"`,
+hidden from sight) and `#view` (the screen). The code never replaces `main`,
+`#note` or `#alert`; it empties them. A screen that cannot be drawn calls
+`stopped(place, error)`, which shows the words in its place, with no role,
+and writes them to `#alert`: a screen reader says them once. The paragraph of a
+form that reports its own result stays a polite region of its own.
+
 ## Rebuilding
 
 ```
 cd dashboard
 npm ci --ignore-scripts
-node build.mjs            # make the three files
+node build.mjs            # make the four files
 node build.mjs --check    # fail if the files in the repository differ
 ```
 

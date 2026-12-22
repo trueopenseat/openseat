@@ -66,7 +66,7 @@ function reviewWords(review: { state?: string; error?: string | null; changes_ma
 
 // Shows how the review the browser came back from ended, in the place the
 // frame keeps for notes.
-async function showReviewOutcome(id: string): Promise<void> {
+async function showReviewOutcome(id: string, mine: number): Promise<void> {
   const place = document.getElementById("note");
   if (place === null) {
     return;
@@ -75,10 +75,18 @@ async function showReviewOutcome(id: string): Promise<void> {
     const review = await call<{ state?: string; error?: string | null; changes_made?: number | null; changes_total?: number | null }>(
       "/api/v1/reviews/" + encodeURIComponent(id),
     );
+    if (stale(mine)) {
+      return;
+    }
     mount(place, h("p", { class: "note" }, reviewWords(review)));
   } catch (e) {
+    if (stale(mine)) {
+      return;
+    }
     mount(place, failed(e));
   }
+  // The outcome is what the person came back for: the keyboard goes to it.
+  focusNode(place);
 }
 
 // Prepares a review of one change to the space, and sends the browser to the
@@ -95,7 +103,7 @@ async function reviewChange(space: string, change: object, at: string, message: 
       mount(message, "The Hub's answer was not a review the dashboard can send you to.");
     }
   } catch (e) {
-    mount(message, failureText(e));
+    mount(message, ...failureParts(e));
   }
 }
 
@@ -111,7 +119,11 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
   const form = scheduleForm(name, at, message);
   const draw = (data: ScheduleData | null): void => {
     if (data === null) {
-      mount(holder, h("p", null, "No schedule is set."), mayRun(space) ? form : null);
+      mount(
+        holder,
+        emptyState("No schedule is set.", ...(mayRun(space) ? ["Set one here, or with ", command("openseat schedule"), "."] : [])),
+        mayRun(space) ? form : null,
+      );
       return;
     }
     const paused = data.state === "paused";
@@ -151,7 +163,7 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
                     mount(message, paused ? "The schedule is resumed." : "The schedule is paused.");
                     draw(answer);
                   } catch (e) {
-                    mount(message, failureText(e));
+                    mount(message, ...failureParts(e));
                   }
                 })();
               },
@@ -178,7 +190,7 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
     if ((e as Partial<ApiFailure>).code === "schedule.not_set") {
       draw(null);
     } else {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }
@@ -266,7 +278,12 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       mount(
         declared,
         keys.length === 0
-          ? h("p", null, "The active version declares no parameters.")
+          ? emptyState(
+              "The active version declares no parameters.",
+              "Declare them in the project file under ",
+              command("[params]"),
+              ", then deploy again.",
+            )
           : table(
               ["Name", "Type", "Default", "Choices"],
               keys.map((key) => {
@@ -282,7 +299,7 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       );
     } catch (e) {
       if (!stale(mine)) {
-        mount(declared, failed(e));
+        stopped(declared, e);
       }
     }
   };
@@ -295,7 +312,12 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       mount(
         variants,
         answer.length === 0
-          ? h("p", null, "This space has no variants.")
+          ? emptyState(
+            "This space has no variants.",
+            "Declare them in the project file under ",
+            command("[variants.<name>]"),
+            ", then deploy again.",
+          )
           : table(
               ["Name", "Values", "Schedule", "Serves", "Address", "Action"],
               answer.map((v) => [
@@ -328,7 +350,7 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       );
     } catch (e) {
       if (!stale(mine)) {
-        mount(variants, failed(e));
+        stopped(variants, e);
       }
     }
   };
@@ -346,7 +368,7 @@ function valuesText(values: { [name: string]: unknown }): string {
 function variantActions(base: string, name: string, variant: VariantData, message: HTMLElement, redraw: () => void): HTMLElement {
   const query = "?variant=" + encodeURIComponent(variant.name);
   const buttons: Kid[] = [
-    on(h("button", { type: "button", "aria-label": "Render the variant " + visible(cut(variant.name, 60)) + " now" }, "Render now"), {
+    on(h("button", { type: "button", "aria-label": "Render now: the variant " + visible(cut(variant.name, 60)) }, "Render now"), {
       click: () => {
         void startRun(name, { variant: variant.name }, message);
       },
@@ -369,7 +391,7 @@ function variantActions(base: string, name: string, variant: VariantData, messag
                 mount(message, "The schedule of the variant is " + (paused ? "resumed." : "paused."));
                 redraw();
               } catch (e) {
-                mount(message, failureText(e));
+                mount(message, ...failureParts(e));
               }
             })();
           },

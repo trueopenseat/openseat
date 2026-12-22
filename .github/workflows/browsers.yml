@@ -41,3 +41,28 @@ jobs:
           npx playwright install ${{ matrix.browser }}
       - name: Dashboard browser tests
         run: cargo test -p openseat-hub --locked --test e2e_dashboard_browser
+
+  # axe-core over the dashboard's screens (FE-P1): both colour schemes, 320 and
+  # 1280 pixels. Chromium only; the program is skipped without the variable.
+  axe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      OPENSEAT_TEST_AXE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: browsers
+      - name: Install Playwright
+        run: |
+          npm install --global playwright@1.63.0
+          echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
+          sudo env "PATH=$PATH" npx playwright install-deps chromium
+          npx playwright install chromium
+      - name: Install axe-core
+        run: npm ci --ignore-scripts
+        working-directory: crates/openseat-hub/tests/browser
+      - name: Axe over the dashboard
+        run: cargo test -p openseat-hub --locked --test e2e_dashboard_axe

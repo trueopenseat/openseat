@@ -1,6 +1,6 @@
-// Builds the dashboard: `tsc` over src/ makes out/app.js; that, the style
-// sheet and the page are copied to crates/openseat-hub/dashboard/, where the
-// Hub embeds them. `--check` builds to a temporary place and fails if the
+// Builds the dashboard: `tsc` over src/ makes out/app.js; that, the two style
+// sheets (the theme's tokens and the dashboard's own) and the page are copied
+// to crates/openseat-hub/dashboard/, where the Hub embeds them. `--check` builds to a temporary place and fails if the
 // copies in the repository differ.
 //
 // The one tool is the pinned `typescript` of package-lock.json, installed
@@ -28,6 +28,7 @@ rmSync(join(here, "out"), { recursive: true, force: true });
 execFileSync(process.execPath, [tsc, "-p", here], { stdio: "inherit" });
 const files = [
   [join(here, "out", "app.js"), "app.js"],
+  [join(here, "static", "tokens.css"), "tokens.css"],
   [join(here, "static", "app.css"), "app.css"],
   [join(here, "static", "index.html"), "index.html"],
 ];

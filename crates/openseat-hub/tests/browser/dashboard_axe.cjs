@@ -1,0 +1,149 @@
+// Runs axe-core over the screens of the dashboard (FE-P1, K9), in both colour
+// schemes, at 320 and at 1280 pixels. It reports; the Rust test decides. See
+// e2e_dashboard_axe.rs. The policy is not what is tested here, so the browser
+// is told to leave the page's policy aside (`bypassCSP`) for axe's own script.
+//
+// Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
+//   hub        the Hub's origin
+//   dashboard  the dashboard's origin
+//   admin      the session cookie, "name=value", of an administrator who owns
+//              the spaces `service` and `job`
+//   reader     the session cookie of a person with no space
+//   service    the name of a service space with a version and a deployment
+//   job        the name of a job space with a run
+'use strict';
+
+const fs = require('fs');
+const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
+
+const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
+const AXE = fs.readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
+const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
+const ADMIN_PARTS = ['users', 'groups', 'integrations', 'backends', 'nodes', 'images', 'types', 'events', 'status'];
+
+const INSTANCE = '3f2a19c0-1111-4222-8333-444455556666';
+
+function cors() {
+  return { 'access-control-allow-origin': input.dashboard };
+}
+
+async function context(browser, cookie, scheme, width) {
+  const made = await browser.newContext({
+    viewport: { width, height: 800 },
+    colorScheme: scheme,
+    bypassCSP: true,
+  });
+  made.setDefaultTimeout(30000);
+  const eq = cookie.indexOf('=');
+  await made.addCookies([{ name: cookie.slice(0, eq), value: cookie.slice(eq + 1), url: input.hub }]);
+  return made;
+}
+
+// The one instance of the service, and a short log of it: the Hub's answers
+// for them are made here, since a test Hub runs nothing.
+async function instanceRoutes(page) {
+  await page.route(input.hub + '/api/v1/spaces/' + input.service + '/instances*', (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    return route.fulfill({
+      status: 200, contentType: 'application/json', headers: cors(),
+      body: JSON.stringify({ items: [{ id: INSTANCE, version: 1, state: 'serving', slots_in_use: 1, slots: 4, started_at: '2026-12-22T10:00:00Z', spec_current: true }], next: null }),
+    });
+  });
+  await page.route(input.hub + '/api/v1/spaces/' + input.service + '/logs*', (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    const line = (stream, text) => 'event: line\ndata: ' + JSON.stringify({ at: '2026-12-22T10:00:01Z', instance: INSTANCE, stream, text }) + '\n\n';
+    return route.fulfill({ status: 200, headers: { ...cors(), 'content-type': 'text/event-stream' }, body: line('stdout', 'ready') + line('stderr', 'a warning') });
+  });
+}
+
+async function settle(page) {
+  await page.waitForFunction(() => document.querySelector('[aria-busy="true"]') === null);
+  await page.waitForTimeout(150);
+}
+
+async function go(page, hash) {
+  await page.evaluate((h) => { window.location.hash = h; }, hash);
+  await page.waitForFunction((h) => window.location.hash === h, hash);
+  await page.locator('#view h1, #view h2, #view .problem').first().waitFor();
+  await settle(page);
+}
+
+async function check(page, out, address, scheme, width) {
+  await page.addScriptTag({ content: AXE });
+  const found = await page.evaluate(async (tags) => {
+    const result = await window.axe.run(document, { runOnly: { type: 'tag', values: tags } });
+    return result.violations.map((v) => ({ rule: v.id, impact: v.impact, targets: v.nodes.map((n) => n.target.join(' ')).slice(0, 5), nodes: v.nodes.length }));
+  }, TAGS);
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  out.screens += 1;
+  for (const f of found) out.findings.push({ ...f, address, scheme, width });
+  if (overflow > 0) {
+    const wide = await page.evaluate(() => Array.from(document.querySelectorAll('body *'))
+      .filter((e) => e.closest('.scroll') === null && e.getBoundingClientRect().right > document.documentElement.clientWidth + 1)
+      .slice(0, 4)
+      .map((e) => e.tagName.toLowerCase() + (e.className ? '.' + e.className : '') + ' ' + e.textContent.slice(0, 50)));
+    out.scrolls.push({ address, scheme, width, overflow, wide });
+  }
+}
+
+// The hrefs a page shows that match a selector, as hashes.
+const hashes = (page, selector) => page.evaluate((s) => Array.from(document.querySelectorAll(s)).map((a) => a.getAttribute('href')), selector);
+
+async function visit(browser, out, cookie, scheme, width, body) {
+  const made = await context(browser, cookie, scheme, width);
+  const page = await made.newPage();
+  watchConsole(page, out);
+  page.on('pageerror', (e) => out.console_errors.push('pageerror: ' + String(e)));
+  page.on('requestfailed', (r) => {
+    const why = (r.failure() || {}).errorText;
+    if (!endedByThePage(why)) out.console_errors.push('failed: ' + r.url() + ' ' + why);
+  });
+  await instanceRoutes(page);
+  await enter(page, input.dashboard + '/');
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await settle(page);
+  await body(page, (address) => check(page, out, address, scheme, width));
+  await made.close();
+}
+
+run([], async (browser, out, step) => {
+  out.findings = [];
+  out.scrolls = [];
+  out.screens = 0;
+  out.addresses = new Set();
+  for (const scheme of ['light', 'dark']) {
+    for (const width of [320, 1280]) {
+      // The list without spaces.
+      await visit(browser, out, input.reader, scheme, width, async (page, axe) => {
+        await axe('#/ (no space)');
+      });
+      await visit(browser, out, input.admin, scheme, width, async (page, axe) => {
+        const seen = async (hash) => {
+          out.addresses.add(hash);
+          await go(page, hash);
+          await axe(hash);
+        };
+        await axe('#/ (spaces)');
+        // Every part of a service and of a job, as the page offers them.
+        for (const space of [input.service, input.job]) {
+          await go(page, '#/spaces/' + space);
+          for (const href of await hashes(page, 'ul.tabs a')) await seen(href);
+        }
+        // One run, one deployment, the log of one instance.
+        await go(page, '#/spaces/' + input.job + '/runs');
+        const runLink = (await hashes(page, '#view a[href*="/runs/"]'))[0];
+        if (runLink) await seen(runLink);
+        await go(page, '#/spaces/' + input.service + '/deployments');
+        const deployLink = (await hashes(page, '#view a[href*="/deployments/"]'))[0];
+        if (deployLink) await seen(deployLink);
+        await seen('#/spaces/' + input.service + '/logs/' + INSTANCE);
+        // Administration, and the screens that say no.
+        for (const part of ADMIN_PARTS) await seen('#/admin/' + part);
+        await seen('#/nowhere');
+        await seen('#/spaces/not-there');
+      });
+    }
+  }
+  out.addresses = Array.from(out.addresses).sort();
+  step('axe');
+});

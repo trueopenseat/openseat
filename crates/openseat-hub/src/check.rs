@@ -4843,4 +4843,39 @@ mod tests {
         assert_eq!(problems, 0, "{out}");
         assert!(!config.server.keys_dir.exists(), "check made keys");
     }
+
+    /// [FE-37] `check` warns when the certificate of `server.tls_cert` does not
+    /// name the dashboard's host, and says nothing when it does.
+    #[tokio::test]
+    async fn a_certificate_without_the_dashboards_name_is_warned_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |stem: &str, names: &[&str]| {
+            let made = rcgen::generate_simple_self_signed(
+                names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let cert = dir.path().join(format!("{stem}.pem"));
+            std::fs::write(&cert, made.cert.pem()).unwrap();
+            cert
+        };
+        let mut config = HubConfig::parse(include_str!("../../openseat-types/hub.example.toml"))
+            .expect("the example parses");
+        let host = config.dashboard.served_host().expect("on").to_owned();
+        let db = DbRead::Sqlite(dir.path().join("none.db"));
+        let lines = |config: &HubConfig| {
+            let mut out = String::new();
+            let mut problems = 0;
+            let config = config.clone();
+            let db = &db;
+            async move {
+                check_dashboard(&mut out, &config, db, &mut problems).await;
+                out
+            }
+        };
+        let words = format!("does not name `{host}`");
+        config.server.tls_cert = Some(write("hub-only", &["hub.example.com"]));
+        assert!(lines(&config).await.contains(&words));
+        config.server.tls_cert = Some(write("both", &["hub.example.com", host.as_str()]));
+        assert!(!lines(&config).await.contains(&words));
+    }
 }

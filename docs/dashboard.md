@@ -20,7 +20,10 @@ shows what the API answers for the signed-in person, and does nothing the API
 would refuse them: a button is shown only to a collaborator or an owner of the space (a
 space seen only through its visibility, or by an administrator with no role of
 its own, has none), and where the API
-refuses all the same, its code and message are shown. The server's list of
+refuses all the same, its message and its code are shown. The code is a link to
+its entry in the documentation site's page of error codes (the link sends no referrer), and a few refusals add a sentence that says what to
+do. A code that is not of the form `area.reason` is shown as text. The
+server's list of
 features (`GET /meta`) holds `notifications` when the operator turned them on, which
 the Notifications part uses to say that they are off; no part is hidden by it.
 A viewer of a script or a document sees its Runs, which the Hub lets
@@ -44,6 +47,20 @@ know, or one that has ended, the Hub's answer is shown with a link back to
 All instances. When the followed instance ends, the note under the list says
 "This instance has ended." The log of an instance that has already ended is
 not shown.
+
+The log of one instance has a header between the list and the search. It says
+which instance this is: its whole id, its version, its state, the slots in use
+("1 of 4") and when it started. It says whether the instance runs the space's
+current settings or older ones (it is replaced when it ends), when the Hub
+says. Where the Hub gives them, it also names the pod and the node (the node
+is shown to administrators). The header is a picture of the moment the screen
+was opened and is not refreshed. The note under it says which instance is
+followed. All instances has no header.
+
+Two checkboxes, **Standard output** and **Standard error**, both checked,
+choose which streams of the instances show. A line the Hub wrote itself always
+shows. The boxes and the search act together on the lines already loaded; the
+Hub is not asked again.
 
 ### Runs
 
@@ -250,6 +267,12 @@ An administrator sees **Administration** in the frame, with **Users** and
 **Groups**. Nobody else sees the link, and the address `#/admin/...` is "Not
 found" for them (the Hub refuses their calls all the same, with
 `auth.forbidden`).
+
+**Empty lists.** A list with nothing in it says why, in its first sentence, and
+below it what to do: the command that makes the thing (named in code), or who
+may make it ("A collaborator or the owner can start one."). The commands are
+those of the [command reference](cli.md). A person who may not make the thing
+is not told to.
 
 **The sign-in again.** An administrator's reads (the users, a user, the groups,
 a group, a user's identities) are answered to a dashboard token only if its
