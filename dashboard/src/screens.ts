@@ -81,6 +81,28 @@ function root(): HTMLElement {
   return el;
 }
 
+// The tab's title is the name of the product's application, behind what the
+// screen is. Every part is foreign text or may be: it is cut and made visible.
+const APPLICATION = "OpenSeat dashboard";
+
+function setTitle(...parts: string[]): void {
+  document.title = [...parts.map((part) => visible(cut(part, 80))), APPLICATION].join(" \u00b7 ");
+}
+
+// The parts of a screen's title, from its address.
+function titleOf(parts: string[]): string[] {
+  const [first, name, tab] = parts;
+  if (first === "admin") {
+    const known = ADMIN_PARTS.find(([key]) => key === (name ?? "users"));
+    return [known === undefined ? "Users" : known[1], "Administration"];
+  }
+  if (first === "spaces" && name !== undefined) {
+    const label = TABS.find(([key]) => key === (tab ?? "status"));
+    return [label === undefined ? "Status" : label[1], name];
+  }
+  return ["Spaces"];
+}
+
 function failureText(e: unknown): string {
   const f = e as Partial<ApiFailure>;
   // Two refusals of the dashboard's token that are no fault of the request.
@@ -773,6 +795,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
 // ---- the route -------------------------------------------------------------
 
 function notFound(): void {
+  setTitle("Not found");
   mount(root(), h("h1", null, "Not found"), h("p", null, "There is no such screen. "), link(route(), "All spaces"));
 }
 
@@ -789,12 +812,15 @@ async function show(): Promise<void> {
     stopCurrent = null;
   }
   const parts = routeParts();
-  if (parts === null) {
+  // An address the dashboard has no screen for is no screen. The first part
+  // is empty (the list), `spaces` or `admin`.
+  if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin"].includes(parts[0]))) {
     notFound();
     focusHeading();
     return;
   }
   const [first, name, tab, id] = parts;
+  setTitle(...titleOf(parts));
   if (first === "admin") {
     await adminScreen(mine, name ?? "users");
   } else if (first === "spaces" && name !== undefined) {

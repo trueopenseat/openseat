@@ -684,6 +684,22 @@ function root() {
     }
     return el;
 }
+const APPLICATION = "OpenSeat dashboard";
+function setTitle(...parts) {
+    document.title = [...parts.map((part) => visible(cut(part, 80))), APPLICATION].join(" \u00b7 ");
+}
+function titleOf(parts) {
+    const [first, name, tab] = parts;
+    if (first === "admin") {
+        const known = ADMIN_PARTS.find(([key]) => key === (name ?? "users"));
+        return [known === undefined ? "Users" : known[1], "Administration"];
+    }
+    if (first === "spaces" && name !== undefined) {
+        const label = TABS.find(([key]) => key === (tab ?? "status"));
+        return [label === undefined ? "Status" : label[1], name];
+    }
+    return ["Spaces"];
+}
 function failureText(e) {
     const f = e;
     if (f.code === "auth.fresh_signin_required") {
@@ -1193,6 +1209,7 @@ async function logsTab(mine, body, name, instance) {
     void run();
 }
 function notFound() {
+    setTitle("Not found");
     mount(root(), h("h1", null, "Not found"), h("p", null, "There is no such screen. "), link(route(), "All spaces"));
 }
 async function show() {
@@ -1207,12 +1224,13 @@ async function show() {
         stopCurrent = null;
     }
     const parts = routeParts();
-    if (parts === null) {
+    if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin"].includes(parts[0]))) {
         notFound();
         focusHeading();
         return;
     }
     const [first, name, tab, id] = parts;
+    setTitle(...titleOf(parts));
     if (first === "admin") {
         await adminScreen(mine, name ?? "users");
     }
@@ -3191,12 +3209,15 @@ function hubFromPage() {
         return null;
     }
 }
+function wordmark() {
+    return h("a", { href: route(), class: "wordmark" }, h("span", { class: "wordmark-name" }, "OpenSeat"), h("span", { class: "wordmark-ipa", role: "img", "aria-label": "pronounced open seat" }, "/əu.pən'si:t/"), h("span", { class: "product" }, "Dashboard"));
+}
 function frame(user, admin) {
     const app = document.getElementById("app");
     if (app === null) {
         return;
     }
-    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), link(route(), "Open Seat"), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))), h("main", { id: "main" }, h("div", { id: "note", role: "status" }), h("div", { id: "view" })));
+    mount(app, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))), h("main", { id: "main" }, h("div", { id: "note", role: "status" }), h("div", { id: "view" })));
 }
 function problem(text, retry) {
     const app = document.getElementById("app");
@@ -3204,7 +3225,7 @@ function problem(text, retry) {
         return;
     }
     clearAttempts();
-    mount(app, h("main", { id: "main" }, h("h1", null, "Open Seat dashboard"), h("p", { role: "alert", class: "problem" }, text), retry
+    mount(app, h("main", { id: "main" }, h("h1", null, "OpenSeat dashboard"), h("p", { role: "alert", class: "problem" }, text), retry
         ? on(h("button", { type: "button" }, "Sign in again"), {
             click: () => {
                 void goThroughTheHub();

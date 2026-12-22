@@ -15,6 +15,11 @@ h3 { font-size: 1rem; margin: 1rem 0 0.25rem; }
   display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; align-items: center;
   padding: 0.5rem 1rem; border-bottom: 1px solid var(--os-line);
 }
+.wordmark { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.6rem; color: var(--os-fg); text-decoration: none; }
+.wordmark-name { font-family: var(--os-serif); font-size: 1.35rem; font-weight: 700; }
+.wordmark-ipa { font-family: var(--os-ipa); font-size: 0.95rem; color: var(--os-muted); }
+.wordmark .product { font-size: 0.9rem; font-weight: 600; color: var(--os-muted); border-left: 1px solid var(--os-line-strong); padding-left: 0.6rem; }
+.wordmark:hover .wordmark-name { text-decoration: underline; text-decoration-thickness: 2px; }
 .skip { position: absolute; left: -999px; }
 .skip:focus { position: static; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -73,6 +78,12 @@ summary { cursor: pointer; }
   background: var(--os-chip); border: 1px solid var(--os-line); border-radius: 6px;
   padding: 0.5rem; max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   font: 0.85rem/1.4 var(--os-mono);
+}
+@media (max-width: 24rem) {
+  .wordmark .product { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+@media (max-width: 22.5rem) {
+  .wordmark-ipa { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 @media (max-width: 40rem) {
   dl { grid-template-columns: 1fr; }

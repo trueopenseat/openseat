@@ -2051,3 +2051,83 @@ fn the_dashboard_counts_the_tokens_life_by_expires_in_and_assumes_five_minutes_w
     );
     assert_eq!(seen["assumed"]["renewals"], json!([]), "{seen}");
 }
+
+#[test]
+fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "names",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "admin": hub.cookie_of("admin"),
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+
+    // The wordmark is a link to the first screen with three spans, as the
+    // theme makes them, and nothing else.
+    let wordmark = &seen["wordmark"];
+    assert_eq!(wordmark["href"], "#/", "{seen}");
+    assert_eq!(wordmark["text_nodes"], 0, "{seen}");
+    let kids = wordmark["children"].as_array().expect("the wordmark");
+    assert_eq!(kids.len(), 3, "{seen}");
+    let want = [
+        ("wordmark-name", None, None, "OpenSeat"),
+        (
+            "wordmark-ipa",
+            Some("img"),
+            Some("pronounced open seat"),
+            "/\u{259}u.p\u{259}n'si:t/",
+        ),
+        ("product", None, None, "Dashboard"),
+    ];
+    for (kid, (class, role, label, text)) in kids.iter().zip(want) {
+        assert_eq!(kid["tag"], "SPAN", "{kid}");
+        assert_eq!(kid["class"], class, "{kid}");
+        assert_eq!(kid["role"].as_str(), role, "{kid}");
+        assert_eq!(kid["label"].as_str(), label, "{kid}");
+        assert_eq!(kid["text"], text, "{kid}");
+    }
+
+    // A title for each screen.
+    let titles = &seen["titles"];
+    assert_eq!(titles["#/"], "Spaces \u{b7} OpenSeat dashboard", "{seen}");
+    assert_eq!(
+        titles["#/spaces/report/logs"], "Logs \u{b7} report \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(
+        titles["#/admin/groups"], "Groups \u{b7} Administration \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(
+        titles["#/nowhere/at/all"], "Not found \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    // Foreign text in a title is made visible: no control character.
+    let hostile = titles["#/spaces/%1b%5b31m"].as_str().unwrap();
+    assert!(
+        hostile.chars().all(|c| !c.is_control()) && hostile.contains('\u{241b}'),
+        "{hostile:?}"
+    );
+
+    // At 320 px the pronunciation is one pixel wide and still named, and the
+    // page does not scroll sideways.
+    let narrow = &seen["at_320"];
+    assert_eq!(narrow["ipa_width"], 1.0, "{seen}");
+    assert_eq!(narrow["ipa_label"], "pronounced open seat", "{seen}");
+    assert_eq!(narrow["product_width"], 1.0, "{seen}");
+    assert_eq!(narrow["overflow"], 0, "{seen}");
+}

@@ -37,6 +37,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   The word and the mark stay on each chip. `dashboard/static/theme.toml`
   names the release and holds the checksum of the copy; a test fails when
   they differ. The Hub serves `tokens.css` as a third file of the page.
+- The product is "OpenSeat" and the application "OpenSeat dashboard" in the
+  page, its title and its heading. The header shows the theme's wordmark
+  (the name, its pronunciation and "Dashboard"); on a narrow screen the label
+  and then the pronunciation are hidden from sight and stay for screen
+  readers. Each screen sets the title of the tab, such as `Logs · sales ·
+  OpenSeat dashboard`; foreign text in it is made visible and cut. An address
+  that no screen has now shows "Not found".
 
 ### Fixes
 

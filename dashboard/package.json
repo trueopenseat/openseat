@@ -2,7 +2,7 @@
   "name": "openseat-dashboard",
   "version": "0.0.0",
   "private": true,
-  "description": "The Open Seat dashboard. No runtime dependency: the browser gets the files that tsc makes from src/.",
+  "description": "The OpenSeat dashboard. No runtime dependency: the browser gets the files that tsc makes from src/.",
   "license": "UNLICENSED",
   "scripts": {
     "build": "node build.mjs",

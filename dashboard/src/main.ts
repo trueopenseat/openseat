@@ -20,6 +20,18 @@ function hubFromPage(): string | null {
   }
 }
 
+// The name, as the theme's wordmark makes it: a link to the first screen with
+// the name, its pronunciation (read out in words) and the product's label.
+function wordmark(): HTMLElement {
+  return h(
+    "a",
+    { href: route(), class: "wordmark" },
+    h("span", { class: "wordmark-name" }, "OpenSeat"),
+    h("span", { class: "wordmark-ipa", role: "img", "aria-label": "pronounced open seat" }, "/əu.pən'si:t/"),
+    h("span", { class: "product" }, "Dashboard"),
+  );
+}
+
 function frame(user: string, admin: boolean): void {
   const app = document.getElementById("app");
   if (app === null) {
@@ -31,7 +43,7 @@ function frame(user: string, admin: boolean): void {
       "header",
       { class: "top" },
       h("a", { href: "#main", class: "skip" }, "Skip to the content"),
-      link(route(), "Open Seat"),
+      wordmark(),
       h(
         "nav",
         { "aria-label": "The dashboard" },
@@ -63,7 +75,7 @@ function problem(text: string, retry: boolean): void {
     h(
       "main",
       { id: "main" },
-      h("h1", null, "Open Seat dashboard"),
+      h("h1", null, "OpenSeat dashboard"),
       h("p", { role: "alert", class: "problem" }, text),
       retry
         ? on(h("button", { type: "button" }, "Sign in again"), {
