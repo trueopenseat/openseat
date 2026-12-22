@@ -84,6 +84,29 @@ impl DbRead {
         Ok((records, groups))
     }
 
+    /// The names of the server roles, or `None` where the database has none
+    /// yet.
+    async fn server_role_names(&self) -> Result<Option<Vec<String>>, String> {
+        use openseat_store::repo::RoleRepo;
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_server_role_names(path)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let roles = self
+            .store()?
+            .list_roles()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Some(
+            roles
+                .into_iter()
+                .filter(|r| r.kind == openseat_types::permissions::RoleKind::Server)
+                .map(|r| r.name)
+                .collect(),
+        ))
+    }
+
     /// The kind of the address of a space with this value, if there is
     /// one.
     async fn address_kind(&self, value: &str) -> Result<Option<String>, String> {
@@ -605,6 +628,19 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
 
 /// Who can sign in, and whether each provider can be used: its client
 /// secret, what the database recorded about it, and whether it answers.
+/// The problem of a provider whose `default_role` names no server role of
+/// the database, if it has one. `names` is `None` where the database has no
+/// roles yet (the Hub makes `viewer` and `publisher` at its start).
+fn default_role_problem(provider: &str, name: &str, names: Option<&[String]>) -> Option<String> {
+    let names = names?;
+    if names.iter().any(|n| n == name) || matches!(name, "viewer" | "publisher") {
+        return None;
+    }
+    Some(format!(
+        "provider {provider}: default_role {name} is not a server role"
+    ))
+}
+
 /// A provider that does not answer is reported and is not a problem of
 /// the configuration: the Hub starts and serves without it.
 async fn check_sign_in(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
@@ -635,6 +671,7 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, db: &DbRead, proble
         );
     }
     let (records, groups) = facts.unwrap_or_default();
+    let role_names = db.server_role_names().await.unwrap_or(None);
     for setup in config::auth_config(config).providers {
         let provider = setup.config.clone();
         let _ = writeln!(
@@ -663,6 +700,12 @@ async fn check_sign_in(out: &mut String, config: &HubConfig, db: &DbRead, proble
                     provider.id
                 );
             }
+        }
+        if let Some(line) =
+            default_role_problem(&provider.id, &provider.default_role, role_names.as_deref())
+        {
+            *problems += 1;
+            let _ = writeln!(out, "    PROBLEM: {line}");
         }
         let recorded = records
             .iter()
@@ -3410,6 +3453,25 @@ fn trusted_proxies_line(config: &HubConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_reports_a_default_role_that_names_no_role() {
+        let names = [
+            "admin".to_owned(),
+            "viewer".to_owned(),
+            "log-auditors".to_owned(),
+        ];
+        let problem =
+            |name: &str, names: Option<&[String]>| default_role_problem("corp", name, names);
+        assert_eq!(problem("log-auditors", Some(&names)), None);
+        assert_eq!(problem("publisher", Some(&names)), None);
+        assert_eq!(
+            problem("auditors", Some(&names)).as_deref(),
+            Some("provider corp: default_role auditors is not a server role")
+        );
+        // A database with no roles yet is not asked.
+        assert_eq!(problem("auditors", None), None);
+    }
 
     /// [6.4-D] `recover_lost_locks = 1` fails `check`; 0 passes, and a
     /// value that cannot be read is a problem too (C89).

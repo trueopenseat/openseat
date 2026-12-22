@@ -182,6 +182,46 @@ impl SqliteStore {
         read
     }
 
+    /// The names of the server roles, read as [`Self::read_provider_facts`]
+    /// reads. `None` for a database that does not exist or that has no
+    /// roles yet: the Hub makes the seeded roles at its start.
+    pub async fn read_server_role_names(
+        path: &std::path::Path,
+    ) -> StoreResult<Option<Vec<String>>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_roles: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'roles'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_roles == 0 {
+                return Ok(None);
+            }
+            let names: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM roles WHERE kind = 'server' ORDER BY name")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(map_error)?;
+            Ok(Some(names))
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
+    }
+
     /// How many enabled accounts of the database at `path` have an email
     /// address that is not verified, and so get no mail unless the
     /// operator allows it. Read as [`Self::read_provider_facts`] reads; 0

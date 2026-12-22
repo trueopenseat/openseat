@@ -645,7 +645,7 @@ accounts only.
 | `email_claim` | text | `"email"` | The claim with the email address. It is stored with a created account and never used to find an account. |
 | `groups_claim` | text | `"groups"` | The claim with the list of the user's groups at the provider. |
 | `create_accounts` | text or list | `"never"` | `"never"`, `"always"` (not with `oauth2`), or a list of provider groups whose members get an account at their first sign-in. |
-| `default_role` | text | `"viewer"` | The role of a created account: `"viewer"` or `"publisher"`. |
+| `default_role` | text | `"viewer"` | The name of the server role a created account gets: any server role but `admin`, such as `"publisher"` or a role made with `openseat admin roles`. A name that is no server role makes the account a `viewer`, and `openseat-hub check` reports it. A role named here is neither renamed nor deleted (`role.in_use`). |
 | `group_map` | table | empty | Provider group = Hub group. A Hub group may be named by one provider only. |
 | `fresh_sign_in` | boolean | `false` | `oidc` and `saml` only. Whether the account pages may send a person to this provider to prove who they are again, to make a token (see [account-pages.md](./account-pages.md)). Turn it on only after you tested that the provider signs a person in again when asked (`prompt=login` and `max_age=0`, or `ForceAuthn`) and reports when. Off, an account that signs in only here makes tokens with the command line. Local accounts and `pam` accounts always prove it with their password. |
 

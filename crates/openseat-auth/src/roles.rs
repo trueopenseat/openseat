@@ -304,6 +304,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if let Some(new_name) = renamed {
             check_role_name(new_name).map_err(|why| invalid(format!("`{new_name}`: {why}.")))?;
         }
+        if let Some(_new) = renamed {
+            self.refuse_while_a_default(&old, "renamed")?;
+        }
         if let Some(text) = &change.description
             && text.chars().count() > MAX_ROLE_DESCRIPTION
         {
@@ -431,6 +434,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if role.seeded {
             return Err(seeded(&role, "deleted"));
         }
+        self.refuse_while_a_default(&role, "deleted")?;
         let held = store.role_use(kind, &role.key).await.map_err(db)?;
         let in_use = held.users + held.groups + held.rules > 0 || !held.named_by.is_empty();
         let replacement = match replace_with {
@@ -481,6 +485,32 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "moved": { "users": moved.users, "groups": moved.groups, "rules": moved.rules },
         })));
         Ok(moved)
+    }
+
+    /// A server role that a provider of this node names as `default_role` is
+    /// neither renamed nor deleted: the configuration would name nothing.
+    /// Moving the holders does not help, so `replace_with` does not lift it.
+    fn refuse_while_a_default(&self, role: &RoleRow, what: &str) -> Result<()> {
+        if role.kind != RoleKind::Server {
+            return Ok(());
+        }
+        let Some(provider) = self
+            .inner
+            .providers
+            .iter()
+            .find(|p| p.config.default_role == role.name)
+        else {
+            return Ok(());
+        };
+        Err(Error::new(
+            ErrorCode::RoleInUse,
+            format!(
+                "The server role `{}` is the `default_role` of the sign-in provider `{}`, so it \
+                 cannot be {what}. Change `default_role` in the Hub's configuration first.",
+                role.name,
+                provider.id()
+            ),
+        ))
     }
 
     async fn in_use(&self, role: &RoleRow, held: &RoleUse) -> Error {
@@ -568,7 +598,7 @@ fn too_many(kind: RoleKind) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Hub, hub};
+    use crate::testing::{Hub, hub, hub_with_provider};
     use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
     use openseat_store::repo::{MemberRepo, RoleRepo};
     use openseat_store::testing_roles::{self, KeyAt};
@@ -1050,6 +1080,54 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::RoleNotFound);
+    }
+
+    #[tokio::test]
+    async fn a_role_a_default_role_names_is_neither_deleted_nor_renamed() {
+        let hub = hub_with_provider("log-auditors").await;
+        let adm = admin(&hub).await;
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Server, "log-auditors", &[]))
+            .await
+            .unwrap();
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Server, "other-auditors", &[]))
+            .await
+            .unwrap();
+        // Neither the delete (with or without a replacement) nor the rename.
+        for replace in [None, Some("other-auditors")] {
+            let error = hub
+                .auth
+                .delete_role(&adm, RoleKind::Server, "log-auditors", replace)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::RoleInUse);
+            assert!(error.message.contains("`corp`"), "{}", error.message);
+        }
+        let rename = RoleChange {
+            name: Some("auditors".into()),
+            ..RoleChange::default()
+        };
+        let error = hub
+            .auth
+            .update_role(&adm, RoleKind::Server, "log-auditors", 1, rename)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleInUse);
+        assert!(error.message.contains("`corp`"), "{}", error.message);
+        // A change that keeps the name is fine, and so is any other role.
+        let edit = RoleChange {
+            description: Some("Reads logs.".into()),
+            ..RoleChange::default()
+        };
+        hub.auth
+            .update_role(&adm, RoleKind::Server, "log-auditors", 1, edit)
+            .await
+            .unwrap();
+        hub.auth
+            .delete_role(&adm, RoleKind::Server, "other-auditors", None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

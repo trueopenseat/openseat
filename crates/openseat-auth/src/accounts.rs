@@ -13,7 +13,7 @@ use crate::session::SignIn;
 use crate::{Auth, Principal, db};
 use openseat_store::model::{Group, Identity, IdentityId, Millis, ServerRole, User};
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::config::{CreateAccounts, CreatedRole, ProviderConfig, ProviderKind};
+use openseat_types::config::{CreateAccounts, ProviderConfig, ProviderKind};
 use openseat_types::event::Event;
 use openseat_types::id::{GroupId, UserId};
 use openseat_types::{Error, ErrorCode, Result};
@@ -610,6 +610,35 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(user)
     }
 
+    /// The role of an account this provider makes: the role of the name its
+    /// `default_role` gives. Never `admin`, and a `viewer` when no server
+    /// role has the name (logged once per provider and name).
+    fn created_role(&self, provider: &External) -> ServerRole {
+        let name = provider.config.default_role.as_str();
+        let found = self
+            .roles()
+            .ok()
+            .and_then(|roles| roles.server_by_name(name).map(|entry| entry.key.clone()))
+            // An account's role is a key the store can hold; `admin` is
+            // never given this way, whatever the name was.
+            .and_then(|key| ServerRole::parse(&key))
+            .filter(|role| *role != ServerRole::Admin && *role != ServerRole::Unknown);
+        match found {
+            Some(role) => role,
+            None => {
+                if provider.note_default_missing(name) {
+                    tracing::warn!(
+                        "role.default_missing: the provider {} names the default role {:?}, \
+                         which is not a server role. The account was made a viewer.",
+                        provider.id(),
+                        name
+                    );
+                }
+                ServerRole::Viewer
+            }
+        }
+    }
+
     async fn create_account(
         &self,
         provider: &External,
@@ -654,10 +683,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(taken(&name));
         }
         let now = self.now();
-        let role = match provider.config.default_role {
-            CreatedRole::Viewer => ServerRole::Viewer,
-            CreatedRole::Publisher => ServerRole::Publisher,
-        };
+        let role = self.created_role(provider);
         let email = identity
             .email
             .as_deref()
@@ -1014,6 +1040,48 @@ pub(crate) fn signed_in_just_now(auth_time: Option<i64>, now: Millis) -> bool {
 #[cfg(test)]
 mod tests {
     use super::account_name;
+    use crate::provider::ExternalIdentity;
+    use crate::testing::{addr, hub_with_provider};
+    use openseat_store::model::ServerRole;
+    use openseat_store::repo::UserRepo;
+
+    fn identity(name: &str) -> ExternalIdentity {
+        ExternalIdentity {
+            provider: "corp".into(),
+            subject: name.into(),
+            display_name: None,
+            email: None,
+            email_verified: false,
+            username: Some(name.into()),
+            groups: None,
+            auth_time: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_gives_the_default_role_by_name_and_viewer_when_it_is_missing() {
+        for (default_role, expected) in [
+            ("publisher", ServerRole::Publisher),
+            ("viewer", ServerRole::Viewer),
+            // No role of this name: a viewer, and said once.
+            ("log-auditors", ServerRole::Viewer),
+        ] {
+            let hub = hub_with_provider(default_role).await;
+            let provider = hub.auth.provider("corp").unwrap().clone();
+            let user = hub
+                .auth
+                .account_of(&provider, &identity("ada"), addr("203.0.113.5"))
+                .await
+                .unwrap();
+            assert_eq!(user.role, expected, "{default_role}");
+            let stored = hub.store.user_by_name("ada").await.unwrap().unwrap();
+            assert_eq!(stored.role, expected, "{default_role}");
+            assert!(
+                provider.note_default_missing("log-auditors") == (default_role != "log-auditors")
+            );
+            assert!(!provider.note_default_missing("log-auditors"));
+        }
+    }
 
     #[test]
     fn an_account_name_is_made_from_what_the_provider_reports() {

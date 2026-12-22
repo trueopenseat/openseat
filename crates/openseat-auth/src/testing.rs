@@ -122,6 +122,26 @@ pub async fn hub() -> Hub {
     hub_with(config()).await
 }
 
+/// A Hub with one `oidc` provider, `corp`, that creates every account and
+/// gives them the role named `default_role`.
+pub async fn hub_with_provider(default_role: &str) -> Hub {
+    let config: openseat_types::config::ProviderConfig =
+        serde_json::from_value(serde_json::json!({
+            "id": "corp", "name": "Example Corp", "type": "oidc",
+            "issuer": "https://idp.example.test", "client_id": "hub",
+            "client_secret_file": "/nonexistent",
+            "create_accounts": "always", "default_role": default_role,
+        }))
+        .unwrap();
+    let mut auth = self::config();
+    auth.providers.push(crate::provider::ProviderSetup {
+        config,
+        client_secret: Ok("secret".to_owned()),
+        metadata: None,
+    });
+    hub_with(auth).await
+}
+
 pub async fn hub_with(config: AuthConfig) -> Hub {
     let dir = tempfile::tempdir().unwrap();
     let store = openseat_store::testing_postgres::store_at(&dir.path().join("hub.db"), T0).await;

@@ -2411,13 +2411,23 @@ impl<'de> Deserialize<'de> for CreateAccounts {
     }
 }
 
-/// The server role of an account created at first sign-in. Never `admin`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CreatedRole {
-    #[default]
-    Viewer,
-    Publisher,
+/// The name of the server role an account made at first sign-in gets, when
+/// the provider does not say: `viewer`.
+fn default_created_role() -> String {
+    "viewer".to_owned()
+}
+
+/// Whether `name` may be a provider's `default_role`: a server role's name,
+/// but never `admin`. Whether a role of that name exists is not known here;
+/// `check` reports it.
+pub fn check_default_role(name: &str) -> Result<(), String> {
+    if name == "admin" {
+        return Err("`admin` cannot be the role of a created account".to_owned());
+    }
+    if matches!(name, "viewer" | "publisher") {
+        return Ok(());
+    }
+    crate::api::roles::check_role_name(name).map_err(str::to_owned)
 }
 
 fn default_provider_scopes() -> Vec<String> {
@@ -2479,8 +2489,10 @@ pub struct ProviderConfig {
     pub groups_claim: String,
     #[serde(default)]
     pub create_accounts: CreateAccounts,
-    #[serde(default)]
-    pub default_role: CreatedRole,
+    /// The name of a server role, never `admin`. A name that is no server
+    /// role makes the account a `viewer`.
+    #[serde(default = "default_created_role")]
+    pub default_role: String,
     /// Provider group value to Hub group name. Values not listed are
     /// ignored.
     #[serde(default)]
@@ -4506,6 +4518,15 @@ impl HubConfig {
                 }
             }
             check_accounts_and_groups(provider, &mut mapped)?;
+            rule(
+                &key("default_role"),
+                check_default_role(&provider.default_role).map_err(|why| {
+                    format!(
+                        "`{}` cannot be the role of a created account: {why}",
+                        provider.default_role
+                    )
+                }),
+            )?;
         }
         Ok(())
     }
@@ -5944,7 +5965,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(corp.subject_claim(), "sub");
         assert_eq!(corp.recorded_issuer(), "https://login.example.com");
         assert_eq!(corp.create_accounts, CreateAccounts::Never);
-        assert_eq!(corp.default_role, CreatedRole::Viewer);
+        assert_eq!(corp.default_role, "viewer");
         assert_eq!(corp.group_map["data-team"], "data");
         assert_eq!(code.kind, ProviderKind::Oauth2);
         assert_eq!(code.subject_claim(), "id");
@@ -6042,6 +6063,27 @@ path = "/usr/bin/python3.12"
             err.contains("default_role") || err.contains("admin"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_default_role_names_any_server_role_but_admin() {
+        for name in ["viewer", "publisher", "log-auditors"] {
+            let config = HubConfig::parse(&with_provider(&format!(
+                "{OIDC}default_role = \"{name}\"\n"
+            )))
+            .unwrap();
+            assert_eq!(config.auth.providers[0].default_role, name);
+        }
+        for name in ["admin", "Bad", "has space", "collaborator", ""] {
+            let err = provider_error(&format!("{OIDC}default_role = \"{name}\"\n"));
+            assert!(
+                err.contains("auth.providers[corp].default_role"),
+                "{name}: {err}"
+            );
+        }
+        // Left out, it is `viewer`, and it is written as before.
+        let config = HubConfig::parse(&with_provider(OIDC)).unwrap();
+        assert_eq!(config.auth.providers[0].default_role, "viewer");
     }
 
     #[test]
