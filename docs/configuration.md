@@ -507,12 +507,14 @@ token_file = "/etc/openseat/corp.token"
 ```
 
 The token file is root's, a regular file (not a link), with mode `0600`.
-Its directories, up to `/`, are root's and cannot be written by the group or others. Only the helper reads it: it gives the token to the fetch step of a build
-as a systemd credential, never as an environment variable, and the compile
-step has none. The helper refuses a build whose token file is not like
-that, and says which file and what is wrong. The index host must be in
-`allowed_hosts`. A `process` backend cannot keep the token from the build,
-and refuses a build that needs one (from F13).
+Its directories, up to `/`, are root's, are not links, and cannot be
+written by the group or others. Only the helper reads it: it gives the
+token to the fetch step of a build as a systemd credential, never as an
+environment variable, and the compile step has none. The helper refuses a
+build whose token file is not like that, and says which file and what is
+wrong. The index host must be in `allowed_hosts`. A `process` backend
+cannot keep the token from the build, and refuses a build that needs one
+(from F13).
 
 ## `[[interpreters.python]]` and `[[interpreters.r]]`
 

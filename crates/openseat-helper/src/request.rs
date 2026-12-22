@@ -3012,19 +3012,21 @@ fn check_token_file(file: &Path, dirs_from: &Path) -> std::result::Result<(), St
     // Every directory above it is root's and cannot be written by the
     // group or others, as `sshd` asks of a key's directories: otherwise
     // the file could be replaced between this check and its reading.
-    let parent = file
-        .parent()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .ok_or_else(|| {
-            format!(
-                "cannot find the directory of the token file {}",
-                file.display()
-            )
-        })?;
-    let from = std::fs::canonicalize(dirs_from).unwrap_or_else(|_| dirs_from.to_path_buf());
-    for dir in parent.ancestors().filter(|d| d.starts_with(&from)) {
+    // The path is walked as it is configured, and a link in it is refused:
+    // a user who owns a directory could point it somewhere else later.
+    for dir in file
+        .ancestors()
+        .skip(1)
+        .filter(|d| d.starts_with(dirs_from))
+    {
         let meta = std::fs::symlink_metadata(dir)
             .map_err(|e| format!("cannot look at the directory {}: {e}", dir.display()))?;
+        if meta.is_symlink() {
+            return Err(format!(
+                "the directory {} above the token file is a link",
+                dir.display()
+            ));
+        }
         if !meta.is_dir() {
             return Err(format!("{} is not a directory", dir.display()));
         }
@@ -3142,6 +3144,35 @@ mod arm_refusal_tests {
             check_token_file(&token, &inner).unwrap();
         }
         mode(top.path(), 0o700);
+    }
+
+    #[test]
+    fn a_linked_directory_on_the_way_to_a_token_file_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let top = tempfile::tempdir().unwrap();
+        let real = top.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let token = real.join("corp.token");
+        std::fs::write(&token, "secret\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(top.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = top.path().join("link");
+        symlink(&real, &link).unwrap();
+        let why = check_token_file(&link.join("corp.token"), top.path()).unwrap_err();
+        assert!(why.contains("link") && why.contains("is a link"), "{why}");
+        // In the middle of a longer path as well.
+        std::fs::create_dir(real.join("deep")).unwrap();
+        std::fs::set_permissions(real.join("deep"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(real.join("deep/corp.token"), "s\n").unwrap();
+        std::fs::set_permissions(
+            real.join("deep/corp.token"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let why = check_token_file(&link.join("deep/corp.token"), top.path()).unwrap_err();
+        assert!(why.contains("is a link"), "{why}");
     }
 
     #[test]
