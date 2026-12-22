@@ -15,11 +15,11 @@
 
 use crate::access::{self, SpaceAccess, Subject};
 use crate::db;
-use crate::permissions::{RoleSnapshot, RoleWatch};
+use crate::permissions::{RoleSnapshot, RoleView};
 use openseat_store::model::{Principal, ServerRole, User};
 use openseat_store::repo::Store;
 use openseat_types::Result;
-use openseat_types::id::{GroupId, SpaceId, UserId};
+use openseat_types::id::{SpaceId, UserId};
 use openseat_types::mail::{Address, MailRole, Recipient};
 use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::ports::{PortFuture, Recipients};
@@ -30,7 +30,7 @@ use std::sync::Arc;
 pub struct StoreRecipients<S> {
     store: Arc<S>,
     unverified: bool,
-    roles: Option<Arc<RoleWatch>>,
+    roles: Option<RoleView>,
 }
 
 impl<S: Store> StoreRecipients<S> {
@@ -45,15 +45,16 @@ impl<S: Store> StoreRecipients<S> {
 
     /// Decides by the snapshot of the roles of `roles`; without it, by the
     /// seeded roles.
-    pub fn with_roles(mut self, roles: Arc<RoleWatch>) -> Self {
+    pub fn with_roles(mut self, roles: RoleView) -> Self {
         self.roles = Some(roles);
         self
     }
 
-    fn snapshot(&self) -> Arc<RoleSnapshot> {
-        self.roles
-            .as_ref()
-            .map_or_else(RoleSnapshot::seeded, |watch| watch.held())
+    fn snapshot(&self) -> Result<Arc<RoleSnapshot>> {
+        match &self.roles {
+            Some(view) => view.snapshot(),
+            None => Ok(RoleSnapshot::seeded()),
+        }
     }
 
     /// With `true`, names users at addresses that are not verified too.
@@ -91,45 +92,54 @@ impl<S: Store> StoreRecipients<S> {
         }
         let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
         // Every user a rule names, with the groups through which it does.
-        let mut named: BTreeMap<UserId, (User, Vec<GroupId>)> = BTreeMap::new();
+        let mut named: BTreeMap<UserId, User> = BTreeMap::new();
         for rule in &rules {
             match rule.principal {
                 Principal::User(id) => {
                     if !named.contains_key(&id)
                         && let Some(user) = self.store.user(id).await.map_err(db)?
                     {
-                        named.insert(id, (user, Vec::new()));
+                        named.insert(id, user);
                     }
                 }
                 Principal::Group(group) => {
                     for member in self.store.list_group_members(group).await.map_err(db)? {
-                        named
-                            .entry(member.id)
-                            .or_insert_with(|| (member, Vec::new()))
-                            .1
-                            .push(group);
+                        named.entry(member.id).or_insert(member);
                     }
                 }
             }
         }
         // The lists split by `space.deploy`: what the rules give an
         // account within its reach decides which list it is on.
-        let roles = self.snapshot();
+        let roles = self.snapshot()?;
         let wanted = |held: PermSet| match role {
             MailRole::Collaborators => held.contains(Perm::SpaceDeploy),
             MailRole::Viewers => !held.is_empty() && !held.contains(Perm::SpaceDeploy),
             MailRole::Owner => false,
         };
-        let mut found: Vec<(String, Recipient)> = named
-            .values()
+        // Every group of the account counts, not only those a rule names: a
+        // server role and its reach come from all of them.
+        let mut found: Vec<(String, Recipient)> = Vec::new();
+        for user in named.values() {
             // The owner is the entry `owner`, not one of the others.
-            .filter(|(user, _)| user.id != space.owner_id)
-            .filter(|(user, groups)| {
-                let subject = Subject::new(user.id, user.role, groups.clone(), roles.clone());
-                wanted(access::named_permissions(&subject, &rules))
-            })
-            .filter_map(|(user, _)| self.recipient(user).map(|r| (user.name.clone(), r)))
-            .collect();
+            if user.id == space.owner_id {
+                continue;
+            }
+            let groups = self
+                .store
+                .list_groups_of_user(user.id)
+                .await
+                .map_err(db)?
+                .into_iter()
+                .map(|g| g.id)
+                .collect();
+            let subject = Subject::new(user.id, user.role, groups, roles.clone());
+            if wanted(access::named_permissions(&subject, &rules))
+                && let Some(recipient) = self.recipient(user)
+            {
+                found.push((user.name.clone(), recipient));
+            }
+        }
         found.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(found.into_iter().map(|(_, r)| r).collect())
     }
@@ -151,7 +161,7 @@ impl<S: Store> StoreRecipients<S> {
             .into_iter()
             .map(|g| g.id)
             .collect();
-        let subject = Subject::new(user.id, user.role, groups, self.snapshot());
+        let subject = Subject::new(user.id, user.role, groups, self.snapshot()?);
         let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
         let held = access::space_permissions(&subject, &SpaceAccess::of(&space, &rules));
         if !held.contains(Perm::SpaceDeploy) {
@@ -203,6 +213,7 @@ mod tests {
     use crate::testing::*;
     use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
     use openseat_store::repo::{MailRepo, UserRepo};
+    use openseat_types::id::GroupId;
     use openseat_types::project::Visibility;
 
     async fn with_address(hub: &Hub, name: &str, role: ServerRole) -> User {
@@ -460,7 +471,7 @@ mod tests {
         let space = hub.space("sales", &owner, Visibility::Private).await;
         hub.grant(&space, RulePrincipal::Group(support.id), SpaceRole::Viewer)
             .await;
-        let roles = hub.auth.role_watch();
+        let roles = hub.auth.role_view();
         let recipients = StoreRecipients::new(Arc::new(hub.store.clone())).with_roles(roles);
         let listed = |role| {
             let recipients = &recipients;
@@ -489,5 +500,78 @@ mod tests {
             .unwrap();
         assert_eq!(listed(MailRole::Collaborators).await, ["reader"]);
         assert!(listed(MailRole::Viewers).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_group_of_an_account_counts_for_its_reach_not_only_those_a_rule_names() {
+        use openseat_store::repo::RoleRepo;
+        use openseat_types::permissions::RoleKind;
+
+        let hub = hub().await;
+        let owner = with_address(&hub, "owner", ServerRole::Publisher).await;
+        let reader = with_address(&hub, "reader", ServerRole::Viewer).await;
+        let writers = hub.group("writers", &[&reader]).await;
+        let space = hub.space("sales", &owner, Visibility::Private).await;
+        hub.grant(
+            &space,
+            RulePrincipal::Group(writers.id),
+            SpaceRole::Collaborator,
+        )
+        .await;
+        let recipients =
+            StoreRecipients::new(Arc::new(hub.store.clone())).with_roles(hub.auth.role_view());
+        let listed = |role| {
+            let recipients = &recipients;
+            let space = space.id;
+            async move { names(&recipients.resolve_now(space, role).await.unwrap()) }
+        };
+        // A viewer's reach holds the collaborator rule down to a viewer.
+        assert_eq!(listed(MailRole::Viewers).await, ["reader"]);
+        assert!(listed(MailRole::Collaborators).await.is_empty());
+
+        // Another group, which no rule names, gives the server role
+        // `publisher`, whose reach is every space: a collaborator now.
+        let publishers = hub.group("publishers", &[&reader]).await;
+        let held = hub
+            .store
+            .role(RoleKind::Server, "publisher")
+            .await
+            .unwrap()
+            .unwrap();
+        let written = hub
+            .store
+            .set_group_server_role(
+                publishers.id,
+                publishers.revision,
+                Some(("publisher", held.revision)),
+                0,
+            )
+            .await
+            .unwrap();
+        hub.auth
+            .roles_changed(written.access_revision)
+            .await
+            .unwrap();
+        assert_eq!(listed(MailRole::Collaborators).await, ["reader"]);
+        assert!(listed(MailRole::Viewers).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn roles_that_cannot_be_used_are_an_error_to_try_again_not_an_empty_list() {
+        use crate::permissions::{RoleView, RoleWatch};
+        let hub = hub().await;
+        let owner = with_address(&hub, "owner", ServerRole::Publisher).await;
+        let space = hub.space("sales", &owner, Visibility::Private).await;
+        // A watch that was never loaded has nothing that may be used.
+        let view = RoleView::new(Arc::new(RoleWatch::new(60_000, false)), hub.clock.clone());
+        let recipients = StoreRecipients::new(Arc::new(hub.store.clone())).with_roles(view);
+        let err = recipients
+            .resolve_now(space.id, MailRole::Collaborators)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            openseat_types::ErrorCode::StorageDatabaseUnavailable
+        );
     }
 }

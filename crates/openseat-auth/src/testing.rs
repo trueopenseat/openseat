@@ -138,6 +138,7 @@ pub async fn hub_with(config: AuthConfig) -> Hub {
         config,
     )
     .unwrap();
+    auth.load_roles().await.unwrap();
     Hub {
         auth,
         store,
@@ -155,7 +156,7 @@ impl Hub {
 
     /// Another `Auth` over the same store, with its own cache and its own
     /// watch of the roles, as a second member of a cluster has.
-    pub fn second_member(&self) -> Hub {
+    pub async fn second_member(&self) -> Hub {
         let keys = Keys::load_or_create(&self.dir.path().join("keys")).unwrap();
         let events = Arc::new(Recorder::default());
         let auth = Auth::new(
@@ -167,6 +168,7 @@ impl Hub {
             config(),
         )
         .unwrap();
+        auth.load_roles().await.unwrap();
         Hub {
             auth,
             store: self.store.clone(),

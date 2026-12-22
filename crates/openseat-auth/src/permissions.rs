@@ -267,7 +267,12 @@ impl RoleSnapshot {
     /// Step 5 of section 3: what the account is granted in the space, by
     /// ownership, by the rules that name it or one of its groups, and by
     /// visibility. Not yet bounded by reach.
-    pub fn granted(&self, user: UserId, groups: &[GroupId], space: &SpaceAccess<'_>) -> PermSet {
+    pub(crate) fn granted(
+        &self,
+        user: UserId,
+        groups: &[GroupId],
+        space: &SpaceAccess<'_>,
+    ) -> PermSet {
         let mut granted = self.granted_without_visibility(user, groups, space);
         if matches!(space.visibility, Visibility::AllUsers | Visibility::Public) {
             granted = granted | self.space_set("viewer");
@@ -277,7 +282,7 @@ impl RoleSnapshot {
 
     /// As [`RoleSnapshot::granted`], without what visibility gives: for
     /// `my_role`, which is absent when visibility alone gives access.
-    pub fn granted_without_visibility(
+    pub(crate) fn granted_without_visibility(
         &self,
         user: UserId,
         groups: &[GroupId],
@@ -293,7 +298,7 @@ impl RoleSnapshot {
     /// What the rules of the space give the account by name, directly or
     /// through a group: no ownership and no visibility. For the mail lists
     /// and for `named_permissions`.
-    pub fn granted_by_name(
+    pub(crate) fn granted_by_name(
         &self,
         user: UserId,
         groups: &[GroupId],
@@ -303,7 +308,12 @@ impl RoleSnapshot {
     }
 
     /// The sets of the rules that name `user` or one of `groups`.
-    pub fn rules_set(&self, user: UserId, groups: &[GroupId], rules: &[AccessRule]) -> PermSet {
+    pub(crate) fn rules_set(
+        &self,
+        user: UserId,
+        groups: &[GroupId],
+        rules: &[AccessRule],
+    ) -> PermSet {
         rules
             .iter()
             .filter(|rule| match rule.principal {
@@ -410,31 +420,43 @@ impl<S: Store> RoleSource for S {
 /// How many times a read is repeated when the revision moves under it.
 const TORN_READS: usize = 3;
 
+/// The longest one poll may take, whatever the database does (SQLite waits
+/// for its lock without a limit of its own).
+const POLL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 struct WatchState {
     snapshot: Arc<RoleSnapshot>,
     /// The time of the last good read. While the last poll failed, the
     /// first failure stands in when there was no good read.
     last_good: Option<Millis>,
     failing: bool,
+    /// Whether the roles were read from the database once. Until then the
+    /// seeded snapshot stands in and nothing is decided by it.
+    loaded: bool,
 }
 
 /// The snapshot a node holds, with the time of its last good read.
 pub struct RoleWatch {
     state: RwLock<WatchState>,
+    /// Held across a read and the swap of what it read, so that a read made
+    /// earlier is never swapped in after one made later.
+    reading: tokio::sync::Mutex<()>,
     max_stale: Millis,
     admin_by_group: bool,
 }
 
 impl RoleWatch {
-    /// Holds the seeded snapshot, which is never stale before the first
-    /// load or poll.
+    /// Holds the seeded snapshot, which answers nothing ([`RoleWatch::current`]
+    /// is `None`) until the first load.
     pub fn new(max_stale: Millis, admin_by_group: bool) -> RoleWatch {
         RoleWatch {
             state: RwLock::new(WatchState {
                 snapshot: RoleSnapshot::seeded(),
                 last_good: None,
                 failing: false,
+                loaded: false,
             }),
+            reading: tokio::sync::Mutex::new(()),
             max_stale,
             admin_by_group,
         }
@@ -454,6 +476,11 @@ impl RoleWatch {
     /// snapshot whose two revisions agree, and answers the revision now
     /// held.
     pub async fn load(&self, source: &impl RoleSource, now: Millis) -> StoreResult<i64> {
+        let _reading = self.reading.lock().await;
+        self.load_held(source, now).await
+    }
+
+    async fn load_held(&self, source: &impl RoleSource, now: Millis) -> StoreResult<i64> {
         for _ in 0..TORN_READS {
             let before = source.access_revision().await?;
             let (rows, groups) = source.roles().await?;
@@ -471,6 +498,7 @@ impl RoleWatch {
             state.snapshot = snapshot;
             state.last_good = Some(now);
             state.failing = false;
+            state.loaded = true;
             return Ok(after);
         }
         Err(StoreError::Conflict)
@@ -479,23 +507,43 @@ impl RoleWatch {
     /// Reads the revision. A good read sets the time; a revision other than
     /// the held one loads. True when it swapped.
     pub async fn poll(&self, source: &impl RoleSource, now: Millis) -> bool {
+        let _reading = self.reading.lock().await;
+        match tokio::time::timeout(POLL_LIMIT, self.poll_held(source, now)).await {
+            Ok(swapped) => swapped,
+            // A database that does not answer in time is a failed poll.
+            Err(_) => {
+                self.mark_failed(now);
+                false
+            }
+        }
+    }
+
+    async fn poll_held(&self, source: &impl RoleSource, now: Millis) -> bool {
         match source.access_revision().await {
             Err(_) => {
                 self.mark_failed(now);
                 false
             }
             Ok(revision) => {
-                if revision == self.held().revision() {
+                if self.read().loaded && revision == self.held().revision() {
                     let mut state = self.write();
                     state.last_good = Some(now);
                     state.failing = false;
                     return false;
                 }
-                match self.load(source, now).await {
+                match self.load_held(source, now).await {
                     Ok(_) => true,
                     // The database answers, but the revision keeps moving:
-                    // the next poll reads again.
-                    Err(StoreError::Conflict) => false,
+                    // the next poll reads again. It counts as a failure,
+                    // for the roles are not read.
+                    Err(StoreError::Conflict) => {
+                        tracing::warn!(
+                            "roles.poll_conflict: the access revision moved during each of \
+                             {TORN_READS} reads. The next poll reads again."
+                        );
+                        self.mark_failed(now);
+                        false
+                    }
                     Err(_) => {
                         self.mark_failed(now);
                         false
@@ -523,10 +571,13 @@ impl RoleWatch {
         self.read().failing
     }
 
-    /// The snapshot, or `None` when the last poll failed and the last good
-    /// read is older than `max_stale`.
+    /// The snapshot, or `None` before the first load, and when the last
+    /// poll failed and the last good read is older than `max_stale`.
     pub fn current(&self, now: Millis) -> Option<Arc<RoleSnapshot>> {
         let state = self.read();
+        if !state.loaded {
+            return None;
+        }
         let stale = state.failing
             && state
                 .last_good
@@ -537,6 +588,39 @@ impl RoleWatch {
     /// Whether `current` would refuse at `now`.
     pub fn is_stale(&self, now: Millis) -> bool {
         self.current(now).is_none()
+    }
+}
+
+/// The error of a node that has no roles it may use: before its first read,
+/// or when what it read last is older than `access.max_stale`.
+pub(crate) fn roles_unavailable() -> openseat_types::Error {
+    openseat_types::Error::new(
+        openseat_types::ErrorCode::StorageDatabaseUnavailable,
+        "The Hub cannot read the roles from the database, and what it read last is too \
+         old to use. Try again when the database answers.",
+    )
+}
+
+/// The watch with the clock it goes by, for the parts that decide off a
+/// request: following and the mail lists. They ask for the snapshot at the
+/// time of each decision, and get an error that is tried again when there is
+/// none that may be used.
+#[derive(Clone)]
+pub struct RoleView {
+    watch: Arc<RoleWatch>,
+    clock: Arc<dyn crate::Clock>,
+}
+
+impl RoleView {
+    pub(crate) fn new(watch: Arc<RoleWatch>, clock: Arc<dyn crate::Clock>) -> RoleView {
+        RoleView { watch, clock }
+    }
+
+    /// The snapshot, or `storage.database_unavailable`.
+    pub fn snapshot(&self) -> openseat_types::Result<Arc<RoleSnapshot>> {
+        self.watch
+            .current(self.clock.now())
+            .ok_or_else(roles_unavailable)
     }
 }
 
@@ -934,13 +1018,81 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_watch_answers_nothing_before_its_first_load() {
+        let fake = Fake::new();
+        let watch = RoleWatch::new(300_000, false);
+        assert!(watch.current(0).is_none());
+        assert!(watch.is_stale(0));
+        watch.load(&fake, 0).await.unwrap();
+        assert!(watch.current(0).is_some());
+    }
+
+    /// Two reads of the roles, the first slow: the one that began later is
+    /// the one that stays, as when a change and a poll meet.
+    struct Ordered {
+        revisions: Mutex<Vec<i64>>,
+        calls: Mutex<usize>,
+        first: Vec<RoleRow>,
+        second: Vec<RoleRow>,
+    }
+
+    impl RoleSource for Ordered {
+        fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>> {
+            Box::pin(async move {
+                let mut queue = self.revisions.lock().unwrap();
+                Ok(if queue.len() > 1 {
+                    queue.remove(0)
+                } else {
+                    queue[0]
+                })
+            })
+        }
+
+        fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>> {
+            Box::pin(async move {
+                let call = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                if call == 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    Ok((self.first.clone(), Vec::new()))
+                } else {
+                    Ok((self.second.clone(), Vec::new()))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_read_is_never_swapped_in_after_a_newer_one() {
+        let source = Ordered {
+            revisions: Mutex::new(vec![1, 1, 2, 2]),
+            calls: Mutex::new(0),
+            first: seeded_rows(),
+            second: custom_rows(),
+        };
+        let watch = RoleWatch::new(300_000, false);
+        let (a, b) = tokio::join!(watch.load(&source, 0), async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            watch.load(&source, 1).await
+        });
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(watch.held().revision(), 2);
+        assert!(watch.held().server(K3).is_some());
+    }
+
+    #[tokio::test]
     async fn the_snapshot_is_served_until_max_stale_and_then_refused() {
         const MINUTE: Millis = 60_000;
         let fake = Fake::new();
         let watch = RoleWatch::new(5 * MINUTE, false);
-        // A watch that never polled is never stale.
-        assert!(watch.current(10_000 * MINUTE).is_some());
-        assert!(!watch.poll(&fake, 0).await);
+        // A watch that was not loaded answers nothing; the first poll loads.
+        assert!(watch.current(0).is_none());
+        assert!(watch.poll(&fake, 0).await);
+        assert!(watch.current(0).is_some());
         *fake.revision_fail.lock().unwrap() = true;
         assert!(!watch.poll(&fake, MINUTE).await);
         assert!(watch.failing());

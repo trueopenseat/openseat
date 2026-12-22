@@ -30,7 +30,7 @@ pub fn set_up(app: &Arc<App>) {
         }),
         guard: Arc::new(
             openseat_auth::follow::StoreFollowGuard::new(Arc::new(app.store.clone()), max_idle)
-                .with_roles(app.auth.role_watch()),
+                .with_roles(app.auth.role_view()),
         ),
         interval: sources.poll_interval.as_std(),
     });

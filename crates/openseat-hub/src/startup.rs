@@ -1404,6 +1404,12 @@ async fn build_app(
             config::auth_config(&config),
         )
         .map_err(|e| format!("sign-in cannot be set up: {}", e.message))?;
+        // Every check decides by the roles in memory, and the work that
+        // starts when the Hub recovers (mail, following, rebuilds) is
+        // checked too: read them before anything else starts (AC4).
+        auth.load_roles()
+            .await
+            .map_err(|e| format!("cannot read the roles from the database: {}", e.message))?;
         if let Some(metrics) = &metrics {
             auth.set_host_metrics(metrics.clone());
         }
@@ -1708,7 +1714,7 @@ async fn build_app(
                 sender,
                 recipients: Arc::new(
                     openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
-                        .with_roles(auth.role_watch())
+                        .with_roles(auth.role_view())
                         .with_unverified(!config.email.verified_addresses_only),
                 ),
                 compose: Arc::new(openseat_mail::compose),
@@ -2952,12 +2958,6 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     if let Err(e) = openseat_store::repo::ReviewRepo::empty_running_reviews(&app.store).await {
         tracing::warn!("reviews that were left running were not emptied: {e}");
     }
-    // Every check decides by the roles in memory: read them before the
-    // first request can come (AC4).
-    app.auth
-        .load_roles()
-        .await
-        .map_err(|e| format!("cannot read the roles from the database: {}", e.message))?;
     let address = app.config.server.listen;
     let tcp = tokio::net::TcpListener::bind(address).await.map_err(|e| {
         format!("cannot listen on {address}: {e}. Change `server.listen`, or free the port.")

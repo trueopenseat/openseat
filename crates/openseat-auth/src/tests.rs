@@ -4905,7 +4905,7 @@ async fn a_change_applies_here_at_once_and_on_another_member_within_five_seconds
     use openseat_types::permissions::{Perm, RoleKind};
 
     let first = hub().await;
-    let second = first.second_member();
+    let second = first.second_member().await;
     let watching = tokio::spawn(second.auth.watch_roles(ROLE_POLL));
     for round in 0..10 {
         let adding = round % 2 == 0;

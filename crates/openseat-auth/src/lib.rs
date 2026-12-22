@@ -518,19 +518,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// `storage.database_unavailable` when the database has not answered
     /// for `access.max_stale` and what was read last is too old to use.
     pub fn roles(&self) -> Result<Arc<RoleSnapshot>> {
-        self.inner.roles.current(self.now()).ok_or_else(|| {
-            Error::new(
-                ErrorCode::StorageDatabaseUnavailable,
-                "The Hub cannot read the roles from the database, and what it read last is too \
-                 old to use. Try again when the database answers.",
-            )
-        })
+        self.inner
+            .roles
+            .current(self.now())
+            .ok_or_else(permissions::roles_unavailable)
     }
 
     /// Whether the account holds `admin`, directly or through a group:
     /// what a token's `admin` scope asks of its owner. The groups are read
     /// only when the snapshot lets a group give `admin`.
     pub async fn user_holds_admin(&self, user: &User) -> Result<bool> {
+        if user.disabled {
+            return Ok(false);
+        }
         if user.role == ServerRole::Admin {
             return Ok(true);
         }
@@ -583,8 +583,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The watch the snapshot is held in, for the parts of the Hub that
     /// decide off a request (the mail lists and following).
-    pub fn role_watch(&self) -> Arc<RoleWatch> {
-        Arc::clone(&self.inner.roles)
+    pub fn role_view(&self) -> permissions::RoleView {
+        permissions::RoleView::new(Arc::clone(&self.inner.roles), Arc::clone(&self.inner.clock))
     }
 
     /// Reads the roles from the database and swaps the snapshot. Drops the
