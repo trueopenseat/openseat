@@ -152,17 +152,19 @@ impl EnvironmentRepo for SqliteStore {
         &self,
         cutoff: Millis,
     ) -> StoreResult<Vec<Environment>> {
-        let text = format!(
-            "SELECT * FROM environments
+        // The words are fixed identifiers: no quoting beyond the marks.
+        let known = format!("[\"{}\"]", EnvironmentKind::known_words().join("\",\""));
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM environments
                  WHERE last_used_at < ?
-                   AND kind IN ({})
+                   AND kind IN (SELECT value FROM json_each(?))
                    AND NOT EXISTS
                        (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
                  ORDER BY last_used_at, id",
-            EnvironmentKind::known_sql_list()
-        );
-        fetch_list(
-            sqlx::query(&text).bind(cutoff),
+            )
+            .bind(cutoff)
+            .bind(known),
             &self.readers,
             environment_from,
         )

@@ -282,7 +282,8 @@ See the status and the known limitations in the [README](./README.md).
   there is no migration, and `environments.kind` stays plain text.
   A run of such an environment is refused with the same text, and a start
   that takes over the work of an ended member leaves its claim and its tree
-  alone. The list of the kinds the clean-up looks at comes from one place.
+  alone. The kinds the clean-up looks at come from one list, which both
+  stores bind into their query.
 - `openseat-hub detect-interpreters` looks at a Rust toolchain's library as
   the helper does: `lib` must hold `rustlib`, and `lib` and each
   shared library in it (`*.so`, `*.so.*`) are checked at their real places.

@@ -593,14 +593,13 @@ impl EnvironmentKind {
         EnvironmentKind::RustCargo,
     ];
 
-    /// The known words as an SQL list, `'python_uv', 'r_renv', ...`, for a
-    /// query that must leave out the rows of a kind a newer release wrote.
-    pub fn known_sql_list() -> String {
+    /// The known words, for a query that must leave out the rows of a kind
+    /// a newer release wrote. It is bound, not written into the text.
+    pub fn known_words() -> Vec<String> {
         Self::KNOWN
             .iter()
-            .map(|kind| format!("'{}'", kind.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .map(|kind| kind.as_str().to_owned())
+            .collect()
     }
 
     /// The word, for display only: `unknown` for `Unknown`. A write uses
@@ -2963,7 +2962,7 @@ mod environment_kind_tests {
             assert_eq!(EnvironmentKind::KNOWN.contains(&kind), known, "{kind:?}");
             assert_eq!(kind.is_known(), known);
             assert_eq!(
-                EnvironmentKind::known_sql_list().contains(&format!("'{}'", kind.as_str())),
+                EnvironmentKind::known_words().contains(&kind.as_str().to_owned()),
                 known,
                 "{kind:?}"
             );
