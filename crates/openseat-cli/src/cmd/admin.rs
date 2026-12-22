@@ -42,6 +42,11 @@ enum AdminCommand {
         #[command(subcommand)]
         command: GroupsCommand,
     },
+    /// Roles: the permissions a server or a space role holds.
+    Roles {
+        #[command(subcommand)]
+        command: super::roles::RolesCommand,
+    },
     /// Tokens of any user.
     Tokens {
         #[command(subcommand)]
@@ -1586,6 +1591,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
     match args.command {
         AdminCommand::Users { command } => users(ctx, command),
         AdminCommand::Groups { command } => groups(ctx, command),
+        AdminCommand::Roles { command } => super::roles::run(ctx, command),
         AdminCommand::Status => status(ctx),
         AdminCommand::Backends { command } => backends(ctx, command),
         AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),

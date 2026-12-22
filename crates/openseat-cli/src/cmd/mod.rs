@@ -10,6 +10,7 @@ pub mod login;
 pub mod mail;
 pub mod notify;
 pub mod params;
+pub mod roles;
 pub mod runs;
 pub mod schedule;
 pub mod space;

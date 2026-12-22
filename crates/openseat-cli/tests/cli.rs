@@ -4356,3 +4356,368 @@ fn admin_status_says_what_it_did_not_read() {
     }
     assert!(!ran.stdout.contains("NOT available"), "{ran:#?}");
 }
+
+// ----- openseat admin roles (AC5, task H4) -----
+
+fn a_role(kind: &str, name: &str, perms: &[&str], revision: i64) -> serde_json::Value {
+    let mut role = serde_json::json!({
+        "kind": kind, "name": name, "key": name, "description": "",
+        "permissions": perms, "locked": false, "seeded": false, "revision": revision,
+        "holders": {"users": 1, "groups": 2, "rules": 3, "spaces": 2},
+    });
+    if kind == "server" {
+        role["reach"] = "viewer".into();
+    }
+    role
+}
+
+/// A Hub with the six seeded roles and one custom space role, and the
+/// catalogue's first lines.
+fn roles_mock() -> Mock {
+    let mut admin = a_role("server", "admin", &["*"], 1);
+    admin["locked"] = true.into();
+    admin["seeded"] = true.into();
+    admin["reach"] = "*".into();
+    admin["every_space"] = "owner".into();
+    let mut owner = a_role("space", "owner", &["*"], 1);
+    owner["locked"] = true.into();
+    owner["seeded"] = true.into();
+    let roles = vec![
+        admin,
+        a_role("server", "viewer", &[], 1),
+        a_role("space", "collaborator", &["space.open", "space.deploy"], 2),
+        a_role("space", "log-reader", &["space.logs.read", "space.open"], 3),
+        owner,
+        a_role("space", "viewer", &["space.open", "space.runs.read"], 1),
+    ];
+    let catalogue = serde_json::json!({"items": [
+        {"name": "space.open", "kind": "space", "class": "read", "description": "Open the space."},
+        {"name": "space.logs.read", "kind": "space", "class": "read", "description": "Read the logs."},
+        {"name": "space.secrets.edit", "kind": "space", "class": "change", "description": "Change the secrets."},
+        {"name": "server.status.read", "kind": "server", "class": "read", "description": "Read the status."},
+    ], "next": null});
+    Mock::start(move |r| {
+        if r.is("GET", "/api/v1/permissions") {
+            return json(200, &catalogue);
+        }
+        if r.is("GET", "/api/v1/roles") {
+            let kind = r.query.strip_prefix("kind=");
+            let items: Vec<_> = roles
+                .iter()
+                .filter(|role| kind.is_none_or(|k| role["kind"] == k))
+                .collect();
+            return json(200, &serde_json::json!({"items": items, "next": null}));
+        }
+        if let Some(rest) = r.path.strip_prefix("/api/v1/roles/") {
+            let (kind, name) = rest.split_once('/').unwrap();
+            let found = roles
+                .iter()
+                .find(|role| role["kind"] == kind && role["name"] == name);
+            return match (r.method.as_str(), found) {
+                ("GET", Some(role)) => json(200, role),
+                ("PATCH", Some(role)) => {
+                    let mut edited = role.clone();
+                    edited["revision"] = (role["revision"].as_i64().unwrap() + 1).into();
+                    json(200, &edited)
+                }
+                ("DELETE", Some(_)) => json(
+                    200,
+                    &serde_json::json!({"users": 1, "groups": 2, "rules": 3}),
+                ),
+                _ => error(ErrorCode::RequestNotFound, "no such role"),
+            };
+        }
+        if r.is("POST", "/api/v1/roles") {
+            let body: serde_json::Value = r.json();
+            let mut made = a_role(
+                body["kind"].as_str().unwrap(),
+                body["name"].as_str().unwrap(),
+                &[],
+                1,
+            );
+            made["permissions"] = body["permissions"].clone();
+            return json(201, &made);
+        }
+        None
+    })
+}
+
+#[test]
+fn roles_list_prints_each_role_with_its_kind_count_and_holders() {
+    let mock = roles_mock();
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "roles", "list"]), "").expect(0);
+    let line = |name: &str, kind: &str| {
+        ran.stdout
+            .lines()
+            .find(|l| l.split_whitespace().take(2).eq([name, kind]))
+            .unwrap_or_else(|| panic!("{name} {kind}: {ran:#?}"))
+            .to_owned()
+    };
+    assert!(
+        ran.stdout.lines().next().unwrap().contains("HOLDERS"),
+        "{ran:#?}"
+    );
+    assert!(line("admin", "server").contains(" all "), "{ran:#?}");
+    assert!(line("log-reader", "space").contains(" 2 "), "{ran:#?}");
+    assert!(
+        line("log-reader", "space").contains("1 account, 2 groups, 3 rules"),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "list", "--kind", "server"]),
+        "",
+    )
+    .expect(0);
+    assert!(!ran.stdout.contains("log-reader"), "{ran:#?}");
+    assert_eq!(
+        mock.calls("GET", "/api/v1/roles").last().unwrap().query,
+        "kind=server"
+    );
+}
+
+#[test]
+fn a_name_of_both_kinds_needs_the_kind() {
+    let mock = roles_mock();
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "show", "viewer"]),
+        "",
+    )
+    .expect(2);
+    assert!(
+        ran.all().contains(
+            "`viewer` is a server role and a space role. Say which with `--kind server` or `--kind space`."
+        ),
+        "{ran:#?}"
+    );
+    assert!(
+        mock.requests().iter().all(|r| r.method == "GET"),
+        "nothing is sent"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "show", "viewer", "--kind", "space"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("space.runs.read"), "{ran:#?}");
+    // A name of one kind needs no `--kind`; its permissions show with their descriptions.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "show", "log-reader"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("space.logs.read"), "{ran:#?}");
+    assert!(ran.stdout.contains("Read the logs."), "{ran:#?}");
+    assert!(ran.stdout.contains("2 groups"), "{ran:#?}");
+}
+
+#[test]
+fn roles_create_from_another_role_starts_from_its_set() {
+    let mock = roles_mock();
+    let home = Home::new();
+    run(
+        home.signed_in(&mock).args([
+            "admin",
+            "roles",
+            "create",
+            "deployer",
+            "--kind",
+            "space",
+            "--from",
+            "collaborator",
+            "--permission",
+            "space.logs.read",
+            "--description",
+            "Deploys.",
+        ]),
+        "",
+    )
+    .expect(0);
+    let sent = mock.calls("POST", "/api/v1/roles");
+    let body: openseat_types::api::roles::CreateRole = sent[0].json();
+    assert_eq!(body.name, "deployer");
+    assert_eq!(body.description, "Deploys.");
+    assert_eq!(
+        body.permissions,
+        ["space.deploy", "space.logs.read", "space.open"]
+    );
+    assert_eq!(body.reach, None);
+    // A server role takes a reach and an every-space role.
+    run(
+        home.signed_in(&mock).args([
+            "admin",
+            "roles",
+            "create",
+            "auditor",
+            "--kind",
+            "server",
+            "--reach",
+            "viewer",
+            "--every-space",
+            "viewer",
+            "--permission",
+            "server.status.read",
+        ]),
+        "",
+    )
+    .expect(0);
+    let body: openseat_types::api::roles::CreateRole =
+        mock.calls("POST", "/api/v1/roles")[1].json();
+    assert_eq!(body.reach.as_deref(), Some("viewer"));
+    assert_eq!(body.every_space.as_deref(), Some("viewer"));
+    // The role to copy must be of the same kind: the kind decides which is read.
+    let ran = run(
+        home.signed_in(&mock).args([
+            "admin", "roles", "create", "copy", "--kind", "space", "--from", "admin",
+        ]),
+        "",
+    );
+    assert_ne!(ran.code, 0, "{ran:#?}");
+}
+
+#[test]
+fn roles_edit_shows_the_change_asks_and_sends_the_revision_read() {
+    let mock = roles_mock();
+    let home = Home::new();
+    let args = [
+        "admin",
+        "roles",
+        "edit",
+        "log-reader",
+        "--add",
+        "space.secrets.edit",
+        "--remove",
+        "space.logs.read",
+    ];
+    let ran = run(home.signed_in(&mock).args(args), "n\n").expect(2);
+    assert!(ran.all().contains("space.secrets.edit"), "{ran:#?}");
+    assert!(ran.all().contains("Change the secrets."), "{ran:#?}");
+    assert!(ran.all().contains("space.logs.read"), "{ran:#?}");
+    assert!(ran.all().contains("2 groups"), "{ran:#?}");
+    assert!(ran.all().contains("Change the role? [y/N]"), "{ran:#?}");
+    assert!(
+        mock.calls("PATCH", "/api/v1/roles/space/log-reader")
+            .is_empty()
+    );
+    run(home.signed_in(&mock).args(args), "y\n").expect(0);
+    let sent = &mock.calls("PATCH", "/api/v1/roles/space/log-reader")[0];
+    assert_eq!(sent.header("if-match"), Some("3"));
+    let body: openseat_types::api::roles::UpdateRole = sent.json();
+    assert_eq!(
+        body.permissions.unwrap(),
+        ["space.open", "space.secrets.edit"]
+    );
+    assert_eq!(body.name, None);
+    // A rename and the every-space role cleared, without asking.
+    let ran = run(
+        home.signed_in(&mock).args([
+            "admin",
+            "roles",
+            "edit",
+            "log-reader",
+            "--rename",
+            "log-auditor",
+            "-y",
+        ]),
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout.contains("log-auditor") || ran.stdout.contains("log-reader"),
+        "{ran:#?}"
+    );
+    let body: openseat_types::api::roles::UpdateRole =
+        mock.calls("PATCH", "/api/v1/roles/space/log-reader")[1].json();
+    assert_eq!(body.name.as_deref(), Some("log-auditor"));
+    assert_eq!(body.permissions, None);
+    // Nothing to change is a mistake of the command.
+    run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "edit", "log-reader", "-y"]),
+        "",
+    )
+    .expect(2);
+    // A locked role is not edited, and nothing is sent.
+    let ran = run(
+        home.signed_in(&mock).args([
+            "admin",
+            "roles",
+            "edit",
+            "admin",
+            "--add",
+            "server.status.read",
+            "-y",
+        ]),
+        "",
+    )
+    .expect(2);
+    assert!(ran.all().contains("cannot be changed"), "{ran:#?}");
+    assert_eq!(mock.calls("PATCH", "/api/v1/roles/server/admin").len(), 0);
+}
+
+#[test]
+fn roles_delete_lists_the_holders_and_asks_first() {
+    let mock = roles_mock();
+    let home = Home::new();
+    let args = [
+        "admin",
+        "roles",
+        "delete",
+        "log-reader",
+        "--replace-with",
+        "viewer",
+    ];
+    let ran = run(home.signed_in(&mock).args(args), "n\n").expect(2);
+    assert!(
+        ran.all().contains("1 account, 2 groups, 3 rules"),
+        "{ran:#?}"
+    );
+    assert!(ran.all().contains("`viewer`"), "{ran:#?}");
+    assert!(
+        mock.calls("DELETE", "/api/v1/roles/space/log-reader")
+            .is_empty()
+    );
+    let ran = run(home.signed_in(&mock).args(args).arg("-y"), "").expect(0);
+    let sent = &mock.calls("DELETE", "/api/v1/roles/space/log-reader")[0];
+    assert_eq!(sent.query, "replace_with=viewer");
+    assert!(
+        ran.stdout
+            .contains("Moved 1 account, 2 groups and 3 rules to `viewer`"),
+        "{ran:#?}"
+    );
+    // `--json` prints what the API answered.
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "delete", "log-reader", "-y", "--json"]),
+        "",
+    )
+    .expect(0);
+    let moved: openseat_types::api::roles::Moved = ran.parse();
+    assert_eq!(moved.rules, 3);
+    assert_eq!(
+        mock.calls("DELETE", "/api/v1/roles/space/log-reader")[1].query,
+        ""
+    );
+}
+
+#[test]
+fn roles_permissions_prints_the_catalogue_by_kind() {
+    let mock = roles_mock();
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "permissions"]),
+        "",
+    )
+    .expect(0);
+    let server = ran.stdout.find("server.status.read").expect("server");
+    let space = ran.stdout.find("space.logs.read").expect("space");
+    assert!(server < space, "servers first: {ran:#?}");
+    assert!(ran.stdout.contains("change"), "{ran:#?}");
+    assert!(ran.stdout.contains("Change the secrets."), "{ran:#?}");
+}

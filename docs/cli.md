@@ -676,6 +676,12 @@ set it, and does not send it back.
 | `admin groups add <NAME> <USER>...` | Add users to a group. Not for a group that belongs to a sign-in provider; nor is `remove`. |
 | `admin groups remove <NAME> <USER>...` | Remove users from a group. |
 | `admin groups delete <NAME>` | Delete a group. |
+| `admin roles list [--kind server\|space]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups and rules. |
+| `admin roles show <NAME> [--kind server\|space]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles) and its holders. A name that both kinds have, such as `viewer`, needs `--kind`; without it the command refuses with exit code 2 and sends nothing. |
+| `admin roles create <NAME> --kind server\|space [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--description <TEXT>]` | Make a role. `--from` starts from the permissions of a role of the same kind. |
+| `admin roles edit <NAME> [--kind ...] [--add <PERMISSION>]... [--remove <PERMISSION>]... [--rename <NAME>] [--reach <ROLE>] [--every-space <ROLE> \| --no-every-space] [--description <TEXT>] [-y]` | Change a role. It shows each permission added or removed and who the role reaches, then asks `Change the role? [y/N]`. The change is sent with the revision that was read, so a role changed by someone else meanwhile is refused with `conflict.revision`. |
+| `admin roles delete <NAME> [--kind ...] [--replace-with <ROLE>] [-y]` | Delete a role. It lists the holders and asks first. A role that is held is refused unless `--replace-with` names a role of the same kind that takes them. |
+| `admin roles permissions` | The permissions a role may hold, server permissions first, with their class and description. |
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |

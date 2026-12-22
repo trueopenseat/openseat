@@ -1,6 +1,6 @@
 //! Roles and the permission catalogue (design `roles.md`, §8).
 
-use super::{Method, Route, path};
+use super::{Method, QueryBuilder, Route, path};
 use crate::permissions::{Class, Kind, RoleKind};
 use serde::{Deserialize, Serialize};
 
@@ -30,11 +30,7 @@ pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/roles/{kind}/{name
 
 /// The path of one role.
 pub fn role_path(kind: RoleKind, name: &str) -> String {
-    let kind = match kind {
-        RoleKind::Server => "server",
-        RoleKind::Space => "space",
-    };
-    path(&GET, &[kind, name])
+    path(&GET, &[kind_word(kind), name])
 }
 
 /// The longest description of a role, in characters.
@@ -93,6 +89,22 @@ pub struct RoleListQuery {
     pub kind: Option<RoleKind>,
 }
 
+impl RoleListQuery {
+    pub fn to_query(&self) -> String {
+        QueryBuilder::new()
+            .opt("kind", self.kind.map(kind_word).as_ref())
+            .finish()
+    }
+}
+
+/// The word of a kind of role, as paths and queries write it.
+pub fn kind_word(kind: RoleKind) -> &'static str {
+    match kind {
+        RoleKind::Server => "server",
+        RoleKind::Space => "space",
+    }
+}
+
 /// The body of `POST /roles`. Names, not keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +150,14 @@ pub struct DeleteRoleQuery {
     /// A role of the same kind that takes every account, group and rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_with: Option<String>,
+}
+
+impl DeleteRoleQuery {
+    pub fn to_query(&self) -> String {
+        QueryBuilder::new()
+            .opt("replace_with", self.replace_with.as_ref())
+            .finish()
+    }
 }
 
 /// What a delete moved to the replacement.
