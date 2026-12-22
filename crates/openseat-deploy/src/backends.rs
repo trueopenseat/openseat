@@ -574,6 +574,21 @@ pub(crate) fn closed(name: &str, asked: bool) -> Error {
     .with_detail(json!({ "backend": name }))
 }
 
+/// The refusal of anything that would build on, run or replace an
+/// environment of a kind a newer release wrote (the store reads it as
+/// `Unknown` and keeps it).
+pub(crate) fn environment_not_understood(key: &str) -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "the environment `{}` was made by a newer release: this release does not know its \
+             kind, so it does not build, run or delete it (node.version_unavailable). Upgrade \
+             this node, or deploy again with a bundle this release can build",
+            key.escape_default()
+        ),
+    )
+}
+
 /// The refusal of anything that would act on the contents of a version this
 /// release cannot read (C13, §7): its plan, settings or parameters hold
 /// stand-ins, never real values.

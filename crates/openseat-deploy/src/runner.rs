@@ -4224,6 +4224,10 @@ impl<S: Store + 'static> Deployer<S> {
                         ),
                     )
                 })?;
+                // A kind a newer release wrote is not run from.
+                if !row.kind.is_known() {
+                    return Err(crate::backends::environment_not_understood(&row.key));
+                }
                 // The tree the row records (C97).
                 Some(self.tree_of(&row).await?)
             }
