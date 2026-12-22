@@ -78,6 +78,9 @@ pub struct Policy {
     pub renv_version: String,
     /// The private Cargo registries (`repositories.cargo_registries`).
     pub cargo_registries: Vec<openseat_types::config::CargoRegistryConfig>,
+    /// The directory from which the parents of a token file are checked:
+    /// `/`, so that every one is. Only a test names another.
+    pub token_dirs_from: PathBuf,
     /// The directories of the configured tools.
     pub tools: Vec<PathBuf>,
     /// The longest a run may be given.
@@ -212,6 +215,7 @@ impl Policy {
             r_platform: config.repositories.r_platform.clone(),
             renv_version: config.tools.renv_version.clone(),
             cargo_registries: config.repositories.cargo_registries.clone(),
+            token_dirs_from: PathBuf::from("/"),
             tools: config
                 .tools
                 .installed
@@ -1383,7 +1387,7 @@ impl Helper {
             let file = registry.token_file.as_ref().ok_or_else(|| {
                 Refusal::refused(format!("the registry `{name}` has no `token_file`"))
             })?;
-            check_token_file(file).map_err(Refusal::refused)?;
+            check_token_file(file, &self.policy.token_dirs_from).map_err(Refusal::refused)?;
             found.push((name.clone(), file.clone()));
         }
         Ok(found)
@@ -2973,7 +2977,7 @@ pub(crate) fn check_no_cargo_config(scratch: impl AsFd) -> Result<(), Refusal> {
 /// Whether `file` can be the token of a registry: a regular file that is
 /// not a link, root's, and readable by root alone. The problem is told in
 /// words, naming the file.
-fn check_token_file(file: &Path) -> std::result::Result<(), String> {
+fn check_token_file(file: &Path, dirs_from: &Path) -> std::result::Result<(), String> {
     use rustix::fs::{FileType, Mode, OFlags};
     let fd = rustix::fs::open(
         file,
@@ -3005,6 +3009,38 @@ fn check_token_file(file: &Path) -> std::result::Result<(), String> {
             stat.st_mode & 0o7777
         ));
     }
+    // Every directory above it is root's and cannot be written by the
+    // group or others, as `sshd` asks of a key's directories: otherwise
+    // the file could be replaced between this check and its reading.
+    let parent = file
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .ok_or_else(|| {
+            format!(
+                "cannot find the directory of the token file {}",
+                file.display()
+            )
+        })?;
+    let from = std::fs::canonicalize(dirs_from).unwrap_or_else(|_| dirs_from.to_path_buf());
+    for dir in parent.ancestors().filter(|d| d.starts_with(&from)) {
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("cannot look at the directory {}: {e}", dir.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", dir.display()));
+        }
+        if std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
+            return Err(format!(
+                "the directory {} above the token file is not owned by root",
+                dir.display()
+            ));
+        }
+        if std::os::unix::fs::MetadataExt::mode(&meta) & 0o022 != 0 {
+            return Err(format!(
+                "the directory {} above the token file can be written by its group or by others",
+                dir.display()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -3022,11 +3058,11 @@ mod arm_refusal_tests {
             .unwrap()
             .st_uid;
         if owner == 0 {
-            check_token_file(&token).unwrap();
+            check_token_file(&token, dir.path()).unwrap();
         }
         for mode in [0o640, 0o604, 0o660, 0o400, 0o700] {
             std::fs::set_permissions(&token, std::fs::Permissions::from_mode(mode)).unwrap();
-            let why = check_token_file(&token).unwrap_err();
+            let why = check_token_file(&token, dir.path()).unwrap_err();
             assert!(
                 why.contains("corp.token") && why.contains("0600"),
                 "{mode:o}: {why}"
@@ -3036,23 +3072,76 @@ mod arm_refusal_tests {
         // Another owner.
         if owner == 0 {
             std::os::unix::fs::chown(&token, Some(12345), None).unwrap();
-            let why = check_token_file(&token).unwrap_err();
+            let why = check_token_file(&token, dir.path()).unwrap_err();
             assert!(why.contains("corp.token") && why.contains("root"), "{why}");
             std::os::unix::fs::chown(&token, Some(0), None).unwrap();
         } else {
-            let why = check_token_file(&token).unwrap_err();
+            let why = check_token_file(&token, dir.path()).unwrap_err();
             assert!(why.contains("root"), "{why}");
         }
         // A link, a directory and a missing file.
         let link = dir.path().join("link.token");
         symlink(&token, &link).unwrap();
-        assert!(check_token_file(&link).unwrap_err().contains("link.token"));
-        assert!(check_token_file(dir.path()).is_err());
         assert!(
-            check_token_file(&dir.path().join("none"))
+            check_token_file(&link, dir.path())
+                .unwrap_err()
+                .contains("link.token")
+        );
+        assert!(check_token_file(dir.path(), dir.path()).is_err());
+        assert!(
+            check_token_file(&dir.path().join("none"), dir.path())
                 .unwrap_err()
                 .contains("none")
         );
+    }
+
+    #[test]
+    fn the_directories_above_a_token_file_must_be_roots_and_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = tempfile::tempdir().unwrap();
+        let inner = top.path().join("conf");
+        std::fs::create_dir(&inner).unwrap();
+        let token = inner.join("corp.token");
+        std::fs::write(&token, "secret\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mode = |dir: &Path, m: u32| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        mode(top.path(), 0o755);
+        mode(&inner, 0o755);
+        let root = files::stat_fd(files::open_root(top.path()).unwrap())
+            .unwrap()
+            .st_uid
+            == 0;
+        if root {
+            check_token_file(&token, top.path()).unwrap();
+        }
+        for (dir, m) in [
+            (inner.as_path(), 0o775),
+            (inner.as_path(), 0o757),
+            (top.path(), 0o777),
+        ] {
+            mode(dir, m);
+            let why = check_token_file(&token, top.path()).unwrap_err();
+            assert!(
+                why.contains(&dir.display().to_string()) && why.contains("written"),
+                "{m:o}: {why}"
+            );
+            mode(dir, 0o755);
+        }
+        if root {
+            std::os::unix::fs::chown(&inner, Some(12345), None).unwrap();
+            let why = check_token_file(&token, top.path()).unwrap_err();
+            assert!(
+                why.contains("conf") && why.contains("not owned by root"),
+                "{why}"
+            );
+            std::os::unix::fs::chown(&inner, Some(0), None).unwrap();
+            // The directories above where the check starts are not looked at.
+            mode(top.path(), 0o777);
+            check_token_file(&token, &inner).unwrap();
+        }
+        mode(top.path(), 0o700);
     }
 
     #[test]

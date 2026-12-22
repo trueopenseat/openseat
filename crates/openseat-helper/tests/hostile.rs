@@ -1934,6 +1934,7 @@ fn a_registry_token_reaches_the_fetch_unit_as_a_credential_and_unknown_names_are
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     let world = World::with(|policy| {
         policy.interpreters.push(good.1.clone());
+        policy.token_dirs_from = secrets.path().to_path_buf();
         policy.cargo_registries = vec![
             openseat_types::config::CargoRegistryConfig {
                 name: "corp".into(),
