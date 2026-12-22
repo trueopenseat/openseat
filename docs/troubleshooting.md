@@ -416,6 +416,72 @@ HTTP 400. Fault: caller.
 
 The request names a role that this Hub does not know. A server role is `viewer`, `publisher` or `admin`; a space role is `viewer`, `collaborator` or `owner`. A command line of an older release shows a role made by a newer Hub as `unknown`, and cannot write it back: change that role with the newer release.
 
+### `role.locked`
+
+HTTP 409. Fault: caller.
+
+The role `admin` or `owner` holds every permission and cannot be changed or deleted. To give less, make another role with a smaller set and give that one.
+
+### `role.seeded`
+
+HTTP 409. Fault: caller.
+
+The six roles that come with the Hub (`viewer`, `publisher` and `admin` for the server; `viewer`, `collaborator` and `owner` for a space) keep their names and cannot be deleted. You may change the permissions of `viewer`, `publisher` and `collaborator`. To have a role of another name, make a new one.
+
+### `role.in_use`
+
+HTTP 409. Fault: caller.
+
+The role is held by an account, a group or a rule, is named as the reach or the every-space role of another role, or is the `default_role` of a sign-in provider. The message says which. Move the holders first, or delete the role with `--replace-with <role>` to move them in one step.
+
+### `role.too_many`
+
+HTTP 409. Fault: caller.
+
+The Hub holds at most 64 roles of each kind, the six that come with it included. Delete a role that nobody holds, then try again.
+
+### `role.cluster_mixed`
+
+HTTP 409. Fault: operator.
+
+A node of the cluster runs a release that cannot read roles made here. Finish the rolling upgrade, so that every node runs the new release, and try again.
+
+### `role.invalid`
+
+HTTP 400. Fault: caller.
+
+The role, or the name or text given for it, breaks a rule. The message says which: a name has 1 to 32 lower-case letters, digits and `-`, starts with a letter and does not end with `-`; a description has at most 200 characters; a space role must hold `space.open`; the permissions must be of the kind of the role; an every-space role of a role other than `admin` may hold read permissions only; a group may hold `admin` only while `auth.groups_may_hold_admin` is on. Change what the message names.
+
+### `role.permission_unknown`
+
+HTTP 400. Fault: caller.
+
+The role names a permission that this release does not have. `openseat admin roles permissions` lists them. Check the spelling.
+
+### `role.permission_reserved`
+
+HTTP 400. Fault: caller.
+
+The permission is held by the role `admin` only and cannot be given to another role. Remove it from the list.
+
+### `role.reach_too_narrow`
+
+HTTP 400. Fault: caller.
+
+A role that holds `server.spaces.create` must reach `owner` or `*`, because whoever creates a space becomes its owner and must be able to manage it. Set the reach of the role to `owner`, or take `server.spaces.create` from it.
+
+### `role.not_held`
+
+HTTP 403. Fault: caller.
+
+You cannot give a role that holds a permission you do not hold yourself, where it applies. The message names the permissions that you lack. Ask an administrator, or someone who holds them.
+
+### `role.target_exceeds`
+
+HTTP 403. Fault: caller.
+
+The account or group holds more than you do, so only an administrator can do this. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions only. Ask an administrator.
+
 ## Requests
 
 ### `request.invalid`

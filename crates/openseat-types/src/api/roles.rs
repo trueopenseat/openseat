@@ -1,0 +1,332 @@
+//! Roles and the permission catalogue (design `roles.md`, §8).
+
+use super::{Method, Route, path};
+use crate::permissions::{Class, Kind, RoleKind};
+use serde::{Deserialize, Serialize};
+
+/// `GET /permissions`. `account.read`. Answers `200` with a list of
+/// [`PermissionOut`], in the order of the catalogue.
+pub const PERMISSIONS: Route = Route::new(Method::Get, "/api/v1/permissions");
+
+/// `GET /roles`. `account.read`. Query [`RoleListQuery`]; answers `200` with
+/// a list of [`Role`], server roles first, each kind by name. `holders` is
+/// present for a caller who holds `server.users.read`.
+pub const LIST: Route = Route::new(Method::Get, "/api/v1/roles");
+
+/// `GET /roles/{kind}/{name}`. `account.read`. Answers `200` with [`Role`].
+pub const GET: Route = Route::new(Method::Get, "/api/v1/roles/{kind}/{name}");
+
+/// `POST /roles`. `server.roles.manage`. Body [`CreateRole`]; answers `201`
+/// with [`Role`].
+pub const CREATE: Route = Route::new(Method::Post, "/api/v1/roles");
+
+/// `PATCH /roles/{kind}/{name}`. `server.roles.manage`. Takes `If-Match`
+/// with the revision. Body [`UpdateRole`]; answers `200` with [`Role`].
+pub const UPDATE: Route = Route::new(Method::Patch, "/api/v1/roles/{kind}/{name}").with_if_match();
+
+/// `DELETE /roles/{kind}/{name}`. `server.roles.manage`. Query
+/// [`DeleteRoleQuery`]; answers `200` with [`Moved`].
+pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/roles/{kind}/{name}");
+
+/// The path of one role.
+pub fn role_path(kind: RoleKind, name: &str) -> String {
+    let kind = match kind {
+        RoleKind::Server => "server",
+        RoleKind::Space => "space",
+    };
+    path(&GET, &[kind, name])
+}
+
+/// The longest description of a role, in characters.
+pub const MAX_ROLE_DESCRIPTION: usize = 200;
+
+/// The longest name of a role, in bytes.
+pub const MAX_ROLE_NAME: usize = 32;
+
+/// One line of the permission catalogue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionOut {
+    pub name: String,
+    pub kind: Kind,
+    pub class: Class,
+    pub description: String,
+}
+
+/// How many accounts, groups, rules and spaces hold a role. (Tokens that
+/// follow a role are counted from the release that makes them.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleHolders {
+    pub users: u64,
+    pub groups: u64,
+    pub rules: u64,
+    pub spaces: u64,
+}
+
+/// A role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Role {
+    pub kind: RoleKind,
+    pub name: String,
+    /// The role's key: a seeded word or a UUID. It never changes.
+    pub key: String,
+    pub description: String,
+    /// Sorted permission names; `["*"]` for a locked role.
+    pub permissions: Vec<String>,
+    /// A server role's reach: the name of a space role, or `*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+    /// The name of the space role a server role gives in every space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_space: Option<String>,
+    pub locked: bool,
+    pub seeded: bool,
+    pub revision: i64,
+    /// Only for a caller who holds `server.users.read`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holders: Option<RoleHolders>,
+}
+
+/// The query of `GET /roles`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleListQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RoleKind>,
+}
+
+/// The body of `POST /roles`. Names, not keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRole {
+    pub kind: RoleKind,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub permissions: Vec<String>,
+    /// A server role's reach. The space role `viewer` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_space: Option<String>,
+}
+
+/// The body of `PATCH /roles/{kind}/{name}`: a field that is absent is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRole {
+    /// A new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The whole new set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+    /// `null` clears the every-space role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::clearable::deserialize"
+    )]
+    pub every_space: Option<Option<String>>,
+}
+
+/// The query of `DELETE /roles/{kind}/{name}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRoleQuery {
+    /// A role of the same kind that takes every account, group and rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_with: Option<String>,
+}
+
+/// What a delete moved to the replacement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    pub users: u64,
+    pub groups: u64,
+    pub rules: u64,
+}
+
+/// Whether `name` may be the name of a role (AC-21). The error says the
+/// rule that failed. The six seeded words are refused here too: a seeded
+/// role keeps its name.
+pub fn check_role_name(name: &str) -> Result<(), &'static str> {
+    const RULE: &str = "a role name has 1 to 32 lower-case letters, digits and `-`, starts with a letter and does not end with `-`";
+    if name.is_empty() || name.len() > MAX_ROLE_NAME {
+        return Err(RULE);
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() || bytes[bytes.len() - 1] == b'-' {
+        return Err(RULE);
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(RULE);
+    }
+    if is_uuid_text(name) {
+        return Err("a role name is not a UUID");
+    }
+    if matches!(name, "unknown" | "other") {
+        return Err("`unknown` and `other` are reserved words");
+    }
+    if matches!(
+        name,
+        "viewer" | "publisher" | "admin" | "collaborator" | "owner"
+    ) {
+        return Err("the seeded role names are reserved");
+    }
+    Ok(())
+}
+
+/// Whether the text is a UUID in the short or the long form.
+fn is_uuid_text(text: &str) -> bool {
+    let hex = |c: char| c.is_ascii_hexdigit();
+    match text.len() {
+        32 => text.chars().all(hex),
+        36 => text.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => hex(c),
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+    use crate::permissions::{Class, Kind, RoleKind};
+    use serde_json::json;
+
+    #[test]
+    fn role_names_follow_ac_21() {
+        for ok in ["log-reader", "a", "a1-b2", &"x".repeat(32)] {
+            assert!(check_role_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "Deployer",
+            "-x",
+            "x-",
+            "",
+            &"x".repeat(33),
+            "unknown",
+            "other",
+            "*",
+            "owner",
+            "admin",
+            "viewer",
+            "publisher",
+            "collaborator",
+            "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62",
+            "log reader",
+            "lög",
+            "1abc",
+        ] {
+            assert!(check_role_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_role_and_its_bodies_round_trip() {
+        // A locked server role: every permission, reach "*", every space
+        // "owner", and no holders field.
+        round_trip(
+            &Role {
+                kind: RoleKind::Server,
+                name: "admin".into(),
+                key: "admin".into(),
+                description: "Everything.".into(),
+                permissions: vec!["*".into()],
+                reach: Some("*".into()),
+                every_space: Some("owner".into()),
+                locked: true,
+                seeded: true,
+                revision: 1,
+                holders: None,
+            },
+            json!({
+                "kind": "server", "name": "admin", "key": "admin",
+                "description": "Everything.", "permissions": ["*"],
+                "reach": "*", "every_space": "owner",
+                "locked": true, "seeded": true, "revision": 1
+            }),
+        );
+        round_trip(
+            &Role {
+                kind: RoleKind::Space,
+                name: "log-reader".into(),
+                key: "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62".into(),
+                description: String::new(),
+                permissions: vec!["space.logs.read".into(), "space.open".into()],
+                reach: None,
+                every_space: None,
+                locked: false,
+                seeded: false,
+                revision: 4,
+                holders: Some(RoleHolders {
+                    users: 1,
+                    groups: 2,
+                    rules: 3,
+                    spaces: 2,
+                }),
+            },
+            json!({
+                "kind": "space", "name": "log-reader",
+                "key": "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62",
+                "description": "", "permissions": ["space.logs.read", "space.open"],
+                "locked": false, "seeded": false, "revision": 4,
+                "holders": {"users": 1, "groups": 2, "rules": 3, "spaces": 2}
+            }),
+        );
+        let create = json!({
+            "kind": "server", "name": "auditor", "permissions": [], "reach": "viewer"
+        });
+        let body: CreateRole = serde_json::from_value(create.clone()).unwrap();
+        assert_eq!(body.description, "");
+        assert_eq!(body.every_space, None);
+        refuses_unknown::<CreateRole>(create);
+        // `{}` keeps every field; `null` clears the every-space role.
+        let keeps: UpdateRole = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(keeps, UpdateRole::default());
+        let clears: UpdateRole = serde_json::from_value(json!({"every_space": null})).unwrap();
+        assert_eq!(clears.every_space, Some(None));
+        let sets: UpdateRole = serde_json::from_value(json!({"every_space": "viewer"})).unwrap();
+        assert_eq!(sets.every_space, Some(Some("viewer".into())));
+        assert_eq!(serde_json::to_value(&keeps).unwrap(), json!({}));
+        assert_eq!(
+            serde_json::to_value(&clears).unwrap(),
+            json!({"every_space": null})
+        );
+        refuses_unknown::<UpdateRole>(json!({}));
+    }
+
+    #[test]
+    fn the_catalogue_entry_and_the_paths_are_as_written() {
+        round_trip(
+            &PermissionOut {
+                name: "space.open".into(),
+                kind: Kind::Space,
+                class: Class::Read,
+                description: "Open the space.".into(),
+            },
+            json!({
+                "name": "space.open", "kind": "space", "class": "read",
+                "description": "Open the space."
+            }),
+        );
+        assert_eq!(
+            role_path(RoleKind::Space, "log-reader"),
+            "/api/v1/roles/space/log-reader"
+        );
+        assert_eq!(
+            role_path(RoleKind::Server, "a b"),
+            "/api/v1/roles/server/a%20b"
+        );
+        assert_eq!(PERMISSIONS.path, "/api/v1/permissions");
+        assert!(UPDATE.if_match);
+        assert!(!DELETE.if_match);
+    }
+}

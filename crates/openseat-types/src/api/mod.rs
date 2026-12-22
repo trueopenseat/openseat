@@ -31,6 +31,7 @@ pub mod nodes;
 pub mod params;
 pub mod rebuilds;
 pub mod reviews;
+pub mod roles;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;

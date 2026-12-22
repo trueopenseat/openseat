@@ -2644,6 +2644,16 @@ pub struct AuthSection {
     /// The longest a token may live from its creation, of either form
     /// (stage 3b). At least one day.
     pub token_max_lifetime: Duration,
+    /// Whether a group may hold the server role `admin`. A group's members
+    /// are set by its provider at each sign-in, so this hands the highest
+    /// power to whoever controls that group. Every node must have the same
+    /// value.
+    #[serde(skip_serializing_if = "is_false")]
+    pub groups_may_hold_admin: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for AuthSection {
@@ -2653,6 +2663,7 @@ impl Default for AuthSection {
             session_max: Duration::from_secs(7 * 24 * 3600),
             providers: Vec::new(),
             token_max_lifetime: Duration::from_secs(365 * 24 * 3600),
+            groups_may_hold_admin: false,
         }
     }
 }
@@ -6272,6 +6283,27 @@ path = "/usr/bin/python3.12"
         ] {
             assert!(!is_loopback_http_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn groups_may_hold_admin_is_off_by_default_and_not_written() {
+        let default = HubConfig::default();
+        assert!(!default.auth.groups_may_hold_admin);
+        let written = toml::to_string(&default).unwrap();
+        assert!(!written.contains("groups_may_hold_admin"), "{written}");
+        let on = HubConfig::parse(&format!(
+            "{}\n[auth]\ngroups_may_hold_admin = true\n",
+            minimal()
+        ))
+        .unwrap();
+        assert!(on.auth.groups_may_hold_admin);
+        let written = toml::to_string(&on).unwrap();
+        assert!(
+            written.contains("groups_may_hold_admin = true"),
+            "{written}"
+        );
+        let again = HubConfig::parse(&written).unwrap();
+        assert!(again.auth.groups_may_hold_admin);
     }
 
     #[test]

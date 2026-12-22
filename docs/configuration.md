@@ -623,6 +623,7 @@ Who may sign in, and how. The guide is [sign-in.md](./sign-in.md).
 | `local` | text | `"all"` | Who may sign in with a local password. `"all"`: every account that has one. `"admin_only"`: accounts with the `admin` role only; for others a password is refused with `auth.invalid_credentials`. |
 | `session_max` | duration | `"7d"` | The longest a sign-in session lasts, counted from the sign-in. Between 5 minutes and 30 days. A session also ends after 12 hours without use, as before. |
 | `token_max_lifetime` | duration | `"365d"` | The longest a token created from now on may live, at least one day. A token asked for with a later expiry is refused with `request.invalid`; a default expiry, and the tokens of `openseat login`, are cut to it. Tokens that exist already keep their expiry. |
+| `groups_may_hold_admin` | boolean | `false` | Whether a group may hold the server role `admin`. A group's members are set by its provider at each sign-in, so this hands the Hub's highest power to whoever controls that group. Every node must have the same value. |
 
 ### `[[auth.providers]]`
 

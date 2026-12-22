@@ -65,6 +65,17 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | Code | HTTP | Fault |
 | --- | --- | --- |
 | [`role.not_found`](../troubleshooting.md#rolenot_found) | 400 | caller |
+| [`role.locked`](../troubleshooting.md#rolelocked) | 409 | caller |
+| [`role.seeded`](../troubleshooting.md#roleseeded) | 409 | caller |
+| [`role.in_use`](../troubleshooting.md#rolein_use) | 409 | caller |
+| [`role.too_many`](../troubleshooting.md#roletoo_many) | 409 | caller |
+| [`role.cluster_mixed`](../troubleshooting.md#rolecluster_mixed) | 409 | operator |
+| [`role.invalid`](../troubleshooting.md#roleinvalid) | 400 | caller |
+| [`role.permission_unknown`](../troubleshooting.md#rolepermission_unknown) | 400 | caller |
+| [`role.permission_reserved`](../troubleshooting.md#rolepermission_reserved) | 400 | caller |
+| [`role.reach_too_narrow`](../troubleshooting.md#rolereach_too_narrow) | 400 | caller |
+| [`role.not_held`](../troubleshooting.md#rolenot_held) | 403 | caller |
+| [`role.target_exceeds`](../troubleshooting.md#roletarget_exceeds) | 403 | caller |
 
 ## conflict
 
