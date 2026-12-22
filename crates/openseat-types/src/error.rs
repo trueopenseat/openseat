@@ -106,6 +106,7 @@ codes! {
     RestoreRepositoryUnreachable => "restore.repository_unreachable", None, Operator;
     RestoreTimeout => "restore.timeout", None, Operator;
     RestoreDiskLimit => "restore.disk_limit", None, Bundle;
+    RestoreDiskLow => "restore.disk_low", None, Operator;
     InstanceReadinessTimeout => "instance.readiness_timeout", None, Bundle;
     InstanceExitedAtStart => "instance.exited_at_start", None, Bundle;
     InstanceOomKilled => "instance.oom_killed", None, Bundle;
@@ -423,7 +424,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 190);
+        assert_eq!(seen.len(), 191);
     }
 
     #[test]

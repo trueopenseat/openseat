@@ -909,6 +909,25 @@ fn fetched(cargo_home: &Path) -> (u64, u64) {
     (crates, bytes)
 }
 
+/// Gives the jobs of a build the disk limit and the watch of the `process`
+/// backend. A sandbox is measured by its helper, so its jobs get neither.
+fn arm_disk_watch<'a>(
+    jobs: impl Iterator<Item = &'a mut super::BuildJob>,
+    sandboxed: bool,
+    limit: u64,
+    env_dir: &Path,
+    peak: &super::Peak,
+) {
+    if sandboxed {
+        return;
+    }
+    let watch = super::DiskWatch::new(env_dir.to_path_buf(), peak.clone());
+    for job in jobs {
+        job.disk_limit = Some(limit);
+        job.watch = Some(watch.clone());
+    }
+}
+
 /// The error of a build that was stopped for time, memory or disk. Each
 /// says which key of `[builds.rust]` to change.
 fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Error {
@@ -916,15 +935,16 @@ fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Erro
         super::BuildOutcome::OutOfMemory { .. } => Error::new(
             ErrorCode::RestorePackageBuildFailed,
             format!(
-                "the Rust build ran out of memory (builds.rust.memory, {} GiB). Use fewer codegen-units or no lto in the release profile, or ask the operator to raise the key",
+                "the Rust build ran out of memory (builds.rust.memory, {}). Use fewer codegen-units or no lto in the release profile, or ask the operator to raise the key",
                 gib(limits.memory)
             ),
         )
         .with_detail(serde_json::json!({ "cause": "out_of_memory" })),
+        super::BuildOutcome::DiskLow { .. } => disk_low_error(),
         super::BuildOutcome::DiskLimit { .. } => Error::new(
             ErrorCode::RestoreDiskLimit,
             format!(
-                "the Rust build wrote more than {} GiB (builds.rust.disk), or the disk had too little free space, and it was stopped; the build log says which. Remove large build dependencies, or ask the operator to raise the key or to free space",
+                "the Rust build wrote more than {} (builds.rust.disk). Remove large build dependencies, or ask the operator to raise the key",
                 gib(limits.disk)
             ),
         ),
@@ -940,11 +960,22 @@ fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Erro
 
 /// A limit in GiB as the messages say it.
 fn gib(bytes: u64) -> String {
-    if bytes.is_multiple_of(1 << 30) {
-        (bytes >> 30).to_string()
+    if bytes < (1 << 30) {
+        format!("{} MiB", bytes >> 20)
+    } else if bytes.is_multiple_of(1 << 30) {
+        format!("{} GiB", bytes >> 30)
     } else {
-        format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
+        format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
     }
+}
+
+/// The error of a disk with too little free space: the operator's.
+fn disk_low_error() -> Error {
+    Error::new(
+        ErrorCode::RestoreDiskLow,
+        "the disk the Rust build works on has too little free space (less than 1 GiB or 5 % of the disk, whichever is smaller), so the build was stopped or not begun. The operator frees space on the disk of the data directory",
+    )
+    .with_detail(serde_json::json!({ "cause": "low_free_space" }))
 }
 
 /// A time limit as the messages say it.
@@ -1022,6 +1053,16 @@ pub(super) async fn build(
     if let Some(parent) = env_dir.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| fs_error("cannot create the environments directory", e))?;
+    }
+    // A nearly full disk is no place to begin: nothing is fetched on it.
+    let (scratch_disk, env_disk) = (
+        dirs.root.clone(),
+        env_dir.parent().unwrap_or(env_dir).to_path_buf(),
+    );
+    let full = blocking(move || super::disk_is_low(&scratch_disk) || super::disk_is_low(&env_disk))
+        .await?;
+    if full {
+        return Err(disk_low_error());
     }
 
     let log = |line: &str| {
@@ -1124,16 +1165,13 @@ pub(super) async fn build(
     // `builds.rust.disk`; a sandbox is measured by its helper.
     let peak = super::Peak::default();
     let (mut fetch, mut compile) = (fetch, compile);
-    if !runner.sandboxed() {
-        let watch = super::DiskWatch {
-            environment: env_dir.to_path_buf(),
-            peak: peak.clone(),
-        };
-        for job in fetch.iter_mut().chain(std::iter::once(&mut compile)) {
-            job.disk_limit = Some(settings.rust_limits.disk);
-            job.watch = Some(watch.clone());
-        }
-    }
+    arm_disk_watch(
+        fetch.iter_mut().chain(std::iter::once(&mut compile)),
+        runner.sandboxed(),
+        settings.rust_limits.disk,
+        env_dir,
+        &peak,
+    );
 
     // The build writes to its log file; the sink hears it from there.
     let forwarded = Arc::new(AtomicU64::new(0));
@@ -1270,7 +1308,8 @@ pub(super) async fn build(
         super::BuildOutcome::Succeeded => {}
         stopped @ (super::BuildOutcome::TimedOut
         | super::BuildOutcome::OutOfMemory { .. }
-        | super::BuildOutcome::DiskLimit { .. }) => {
+        | super::BuildOutcome::DiskLimit { .. }
+        | super::BuildOutcome::DiskLow { .. }) => {
             return Err(stop_error(&stopped, limits));
         }
         super::BuildOutcome::Failed { step, code } => {
@@ -1317,9 +1356,9 @@ pub(super) async fn build(
         let shown = if most == u64::MAX {
             "unknown".to_owned()
         } else {
-            format!("{:.1}", most as f64 / (1u64 << 30) as f64)
+            gib(most)
         };
-        format!("; peak scratch {shown} GiB")
+        format!("; peak scratch {shown}")
     };
     let line = format!(
         "compile  {compiled} crates in {} min {} s{scratch_text}",
@@ -2528,5 +2567,44 @@ mod tests {
         assert_eq!(limits.jobs(), 4);
         assert_eq!(RustLimits { cpu: 0.2, ..limits }.jobs(), 1);
         assert_eq!(RustLimits { cpu: 2.5, ..limits }.jobs(), 3);
+    }
+
+    #[test]
+    fn process_jobs_are_measured_and_sandboxed_jobs_are_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job = || sh(tmp.path(), "x", "true", 1000);
+        let peak = super::super::Peak::default();
+        let (mut a, mut b) = (job(), job());
+        arm_disk_watch(
+            [&mut a, &mut b].into_iter(),
+            false,
+            1 << 30,
+            tmp.path(),
+            &peak,
+        );
+        assert_eq!(a.disk_limit, Some(1 << 30));
+        let watch = b.watch.as_ref().unwrap();
+        assert_eq!(watch.environment, tmp.path());
+        assert_eq!(watch.peak, peak);
+        let mut c = job();
+        arm_disk_watch(std::iter::once(&mut c), true, 1 << 30, tmp.path(), &peak);
+        assert_eq!((c.disk_limit, c.watch), (None, None));
+    }
+
+    #[test]
+    fn small_limits_are_said_in_mebibytes_and_a_low_disk_is_the_operators() {
+        assert_eq!(gib(256 << 20), "256 MiB");
+        assert_eq!(gib(3 << 30), "3 GiB");
+        assert_eq!(gib(1 << 29 | 1 << 30), "1.5 GiB");
+        let low = stop_error(
+            &super::super::BuildOutcome::DiskLow { step: 1 },
+            &super::super::RustLimits::default(),
+        );
+        assert_eq!(low.code, ErrorCode::RestoreDiskLow);
+        assert_eq!(
+            low.detail,
+            Some(serde_json::json!({ "cause": "low_free_space" }))
+        );
+        assert!(low.message.contains("frees space"));
     }
 }

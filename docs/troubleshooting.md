@@ -819,12 +819,23 @@ Hub's data directory to a place where no directory above it holds one.
 HTTP none. Fault: bundle.
 
 A Rust build wrote more than `builds.rust.disk` into its scratch directory
-and its environment together, or the disk it works on had less free space
-than the reserve (1 GiB or 5 % of the disk, whichever is smaller), and it was
-stopped. The limit is measured every 15 seconds, so a build may pass it by a
-little before it is stopped. A directory of the build that could not be read
-is counted as over the limit. Remove large build dependencies, or ask the
-operator to raise `builds.rust.disk` or to free space on the disk.
+and its environment together, and it was stopped. The limit is measured every
+15 seconds, so a build may pass it by a little before it is stopped. A
+directory of the build that could not be read is counted as over the limit.
+Remove large build dependencies, or ask the operator to raise
+`builds.rust.disk`.
+
+### `restore.disk_low`
+
+HTTP none. Fault: operator.
+
+The disk a Rust build works on, or the one its environment is made on, had
+less free space than the reserve (1 GiB or 5 % of the disk, whichever is
+smaller). The build was not begun, or it was stopped. The detail `cause` is
+`low_free_space`. The operator frees space on the disk of the data directory
+and the deploy is tried again. On the `systemd` backend the helper stops a
+build for a low disk with the same status as for its size limit, so that
+case is told as `restore.disk_limit`; the build log says which it was.
 
 ### `restore.interpreter_unavailable`
 

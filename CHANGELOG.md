@@ -263,6 +263,13 @@ See the status and the known limitations in the [README](./README.md).
   against `builds.rust.disk`, and also stops a build when the disk has less
   than 1 GiB or 5 % free, as the helper does. The build log's compile line
   gives the peak scratch size.
+- `builds.rust.timeout` is one deadline for the fetch and the compile
+  together, and `builds.rust.memory` (or `builds.memory` where it is not set)
+  must be at least 256MiB. A Rust build is not begun on a disk that has less
+  free than the reserve (1 GiB or 5 %), and is stopped when it falls below it
+  on the scratch directory's disk or the environment's. That is the new code
+  `restore.disk_low`, for the operator, with the detail `cause` set to
+  `low_free_space`. Limits under 1 GiB are said in MiB.
 
 ### Dashboard: the Kubernetes views
 

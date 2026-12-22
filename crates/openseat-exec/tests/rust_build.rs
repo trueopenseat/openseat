@@ -97,6 +97,7 @@ async fn rust_std_is_built_on_process_into_one_program() {
     assert!(log.contains("fetch    "), "{log}");
     assert!(log.contains("compile  network closed"), "{log}");
     assert!(log.contains("binary   rust-std,"), "{log}");
+    assert!(log.contains("peak scratch "), "{log}");
     assert!(log.contains("ELF "), "{log}");
     // The lines the Hub writes name no path.
     for line in log.lines().filter(|l| {

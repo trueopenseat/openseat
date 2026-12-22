@@ -470,10 +470,30 @@ impl Eq for Peak {}
 
 /// The environment directory a build's disk measure counts with the scratch
 /// directory (`builds.rust.disk` is for both), and the peak it saw.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DiskWatch {
     pub environment: PathBuf,
     pub peak: Peak,
+    /// Whether the disk a directory is on is too full; a test puts its own.
+    pub low: fn(&Path) -> bool,
+}
+
+impl PartialEq for DiskWatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.environment == other.environment && self.peak == other.peak
+    }
+}
+
+impl Eq for DiskWatch {}
+
+impl DiskWatch {
+    pub fn new(environment: PathBuf, peak: Peak) -> Self {
+        Self {
+            environment,
+            peak,
+            low: disk_is_low,
+        }
+    }
 }
 
 /// The free space below which a build is stopped: 1 GiB or 5 % of the
@@ -484,7 +504,7 @@ pub fn reserve_for(total: u64) -> u64 {
 
 /// Whether the disk `dir` is on has less free than its reserve.
 #[allow(clippy::useless_conversion)] // the fields are not `u64` on every platform
-fn disk_is_low(dir: &Path) -> bool {
+pub fn disk_is_low(dir: &Path) -> bool {
     let Ok(stat) = rustix::fs::statvfs(dir) else {
         return false;
     };
@@ -575,6 +595,11 @@ pub enum BuildOutcome {
     DiskLimit {
         step: usize,
     },
+    /// The disk the build works on had less free than its reserve, and the
+    /// build was stopped (or not begun): the operator's to put right.
+    DiskLow {
+        step: usize,
+    },
     /// The build was ended for want of memory.
     OutOfMemory {
         step: usize,
@@ -588,6 +613,7 @@ impl BuildOutcome {
         match self {
             BuildOutcome::Failed { code, .. } => BuildOutcome::Failed { step: phase, code },
             BuildOutcome::DiskLimit { .. } => BuildOutcome::DiskLimit { step: phase },
+            BuildOutcome::DiskLow { .. } => BuildOutcome::DiskLow { step: phase },
             BuildOutcome::OutOfMemory { .. } => BuildOutcome::OutOfMemory { step: phase },
             other => other,
         }
@@ -597,9 +623,9 @@ impl BuildOutcome {
     /// for the callers that know no more about it.
     fn plain(self) -> Self {
         match self {
-            BuildOutcome::DiskLimit { step } | BuildOutcome::OutOfMemory { step } => {
-                BuildOutcome::Failed { step, code: None }
-            }
+            BuildOutcome::DiskLimit { step }
+            | BuildOutcome::DiskLow { step }
+            | BuildOutcome::OutOfMemory { step } => BuildOutcome::Failed { step, code: None },
             other => other,
         }
     }
@@ -1043,13 +1069,23 @@ impl BuildRunner for LocalRunner {
                         _ = ticker.tick(), if job.disk_limit.is_some() => {
                             let limit = job.disk_limit.unwrap_or(u64::MAX);
                             let scratch = scratch_of(&job.workdir).to_path_buf();
-                            let environment = job.watch.as_ref().map(|w| w.environment.clone());
+                            let watch = job.watch.clone();
                             let (size, low) = tokio::task::spawn_blocking(move || {
                                 let mut size = measure_tree(&scratch);
-                                if let Some(environment) = &environment {
-                                    size = size.saturating_add(measure_tree(environment));
+                                let mut low = disk_is_low(&scratch);
+                                if let Some(watch) = &watch {
+                                    size = size.saturating_add(measure_tree(&watch.environment));
+                                    low = (watch.low)(&scratch);
+                                    // The environment's disk too, which may be
+                                    // another one: its directory may not be
+                                    // made yet, so its parent is looked at.
+                                    let place = watch
+                                        .environment
+                                        .parent()
+                                        .unwrap_or(&watch.environment);
+                                    low = low || (watch.low)(place);
                                 }
-                                (size, disk_is_low(&scratch))
+                                (size, low)
                             })
                             .await
                             .unwrap_or((0, false));
@@ -1078,6 +1114,7 @@ impl BuildRunner for LocalRunner {
                     } else {
                         format!("{:.1}", limit as f64 / (1u64 << 30) as f64)
                     };
+                    let low = size.is_none();
                     let line = if size.is_none() {
                         "openseat: the disk has too little free space (less than 1 GiB or \
                          5 %); the build is stopped"
@@ -1093,6 +1130,9 @@ impl BuildRunner for LocalRunner {
                         )
                     };
                     let _ = logs::append_line(&job.log, &line);
+                    if low {
+                        return Ok(BuildOutcome::DiskLow { step: n });
+                    }
                     return Ok(BuildOutcome::DiskLimit { step: n });
                 }
             };
@@ -2010,7 +2050,9 @@ impl EnvBuilder {
                     ),
                 ));
             }
-            BuildOutcome::DiskLimit { .. } | BuildOutcome::OutOfMemory { .. } => {
+            BuildOutcome::DiskLimit { .. }
+            | BuildOutcome::DiskLow { .. }
+            | BuildOutcome::OutOfMemory { .. } => {
                 unreachable!("`plain` turned them into a failure")
             }
             BuildOutcome::Failed { step, code } => {
@@ -2183,7 +2225,9 @@ impl EnvBuilder {
                 let tail = log_tail(log_path, 4096);
                 return Err(classify_failure(step, code, &tail, &report));
             }
-            BuildOutcome::DiskLimit { .. } | BuildOutcome::OutOfMemory { .. } => {
+            BuildOutcome::DiskLimit { .. }
+            | BuildOutcome::DiskLow { .. }
+            | BuildOutcome::OutOfMemory { .. } => {
                 unreachable!("`plain` turned them into a failure")
             }
         }
@@ -3642,10 +3686,7 @@ mod tests {
             bundle: None,
             // Each alone is under the limit; together they are over it.
             disk_limit: Some(1_200_000),
-            watch: Some(DiskWatch {
-                environment,
-                peak: peak.clone(),
-            }),
+            watch: Some(DiskWatch::new(environment, peak.clone())),
             rust: None,
         };
         let outcome = LocalRunner.run(&job).await.unwrap();
@@ -5824,5 +5865,54 @@ mod tests {
         // Turns are shared by the clones.
         assert!(slots.shared_with(&slots.clone()));
         assert!(!slots.shared_with(&BuildSlots::with_rust(2, 1)));
+    }
+
+    #[tokio::test]
+    async fn a_build_on_a_nearly_full_disk_is_stopped_as_disk_low() {
+        DISK_MEASURE_MS.store(50, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("scratch/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "").unwrap();
+        let mut watch = DiskWatch::new(dir.path().join("env"), Peak::default());
+        // Only the environment's disk is full.
+        watch.low = |place| place.ends_with("tmp-env-disk") || place == Path::new("/nonesuch");
+        let envs = dir.path().join("tmp-env-disk");
+        watch.environment = envs.join("env");
+        let job = BuildJob {
+            build_id: BuildId::new(),
+            kind: EnvKind::RustCargo,
+            environment_key: "a".repeat(64),
+            interpreter: "/usr/bin/cargo".into(),
+            proxy_port: 0,
+            steps: vec![BuildStep {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 5".into()],
+            }],
+            env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            workdir: project,
+            log: log.clone(),
+            timeout: Duration::from_secs(30),
+            extra: Vec::new(),
+            bundle: None,
+            disk_limit: Some(1 << 30),
+            watch: Some(watch),
+            rust: None,
+        };
+        let started = Instant::now();
+        let outcome = LocalRunner.run(&job).await.unwrap();
+        assert_eq!(outcome, BuildOutcome::DiskLow { step: 0 });
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.contains("too little free space"), "{said}");
+    }
+
+    #[test]
+    fn the_reserve_is_a_gibibyte_or_a_twentieth_of_the_disk() {
+        assert_eq!(reserve_for(100 << 30), 1 << 30);
+        assert_eq!(reserve_for(10 << 30), (10 << 30) / 20);
+        assert_eq!(reserve_for(0), 0);
+        assert!(!disk_is_low(Path::new("/nonexistent-place")));
     }
 }

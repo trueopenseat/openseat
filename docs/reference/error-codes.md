@@ -120,6 +120,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`restore.repository_unreachable`](../troubleshooting.md#restorerepository_unreachable) | none | operator |
 | [`restore.timeout`](../troubleshooting.md#restoretimeout) | none | operator |
 | [`restore.disk_limit`](../troubleshooting.md#restoredisk_limit) | none | bundle |
+| [`restore.disk_low`](../troubleshooting.md#restoredisk_low) | none | operator |
 | [`restore.build_note_unknown`](../troubleshooting.md#restorebuild_note_unknown) | none | operator |
 
 ## instance

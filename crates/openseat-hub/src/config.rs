@@ -607,6 +607,32 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn rust_limits_fall_back_to_the_builds_table_and_use_their_own_when_set() {
+        let gib = |n: u64| n << 30;
+        let plain = build_settings(&access_text("", "[builds]\ncpu = 6\nmemory = \"12GiB\"\n"));
+        assert_eq!(plain.rust_limits.cpu, 6.0);
+        assert_eq!(plain.rust_limits.memory, gib(12));
+        assert_eq!(plain.rust_limits.jobs(), 6);
+        assert_eq!(plain.rust_limits.disk, gib(20));
+        assert_eq!(
+            plain.rust_limits.timeout,
+            std::time::Duration::from_secs(3600)
+        );
+        let own = build_settings(&access_text(
+            "",
+            "[builds]\ncpu = 6\n[builds.rust]\ncpu = 1.5\nmemory = \"2GiB\"\ndisk = \"3GiB\"\ntimeout = \"2h\"\n",
+        ));
+        assert_eq!(own.rust_limits.cpu, 1.5);
+        assert_eq!(own.rust_limits.jobs(), 2);
+        assert_eq!(own.rust_limits.memory, gib(2));
+        assert_eq!(own.rust_limits.disk, gib(3));
+        assert_eq!(
+            own.rust_limits.timeout,
+            std::time::Duration::from_secs(7200)
+        );
+    }
+
     fn access_text(server: &str, tail: &str) -> HubConfig {
         HubConfig::parse(&format!(
             "[server]\nhub_host = \"hub.example.com\"\n{server}\n[content]\nmode = \"subdomain\"\n\

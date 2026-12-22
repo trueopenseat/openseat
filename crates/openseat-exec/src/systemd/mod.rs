@@ -1377,6 +1377,12 @@ impl HelperRunner {
                 Ok(info) => match info.state {
                     UnitState::Exited => return Ok(BuildOutcome::Succeeded),
                     UnitState::Failed => {
+                        // A unit found failed once the one deadline has
+                        // passed was ended by it, or by the stop that came
+                        // with it: the limit is what is told.
+                        if Instant::now() >= deadline && !info.oom_killed {
+                            return Ok(BuildOutcome::TimedOut);
+                        }
                         return Ok(if info.oom_killed {
                             BuildOutcome::OutOfMemory { step }
                         } else if info.exit_code
@@ -3855,5 +3861,22 @@ mod tests {
             .await
             .unwrap();
         assert!(f.backend.cached_owners().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_unit_found_failed_after_the_deadline_is_a_timeout() {
+        use openseat_types::helper_protocol::RustPhase;
+        let failed: RustEnd = (UnitState::Failed, Some(143), false);
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        let (f, helper) = rust_fixture([failed, ok], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let mut fetch = rust_job(&f.layout, RustPhase::Fetch);
+        fetch.timeout = Duration::ZERO;
+        let compile = rust_job(&f.layout, RustPhase::Compile);
+        let outcome = runner
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BuildOutcome::TimedOut);
     }
 }
