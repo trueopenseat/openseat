@@ -1839,6 +1839,7 @@ fn rust_start(
             features: Vec::new(),
             default_features: true,
             profile: "release".into(),
+            registry_credentials: Vec::new(),
         }),
     }
 }
@@ -1920,6 +1921,84 @@ fn a_rust_build_unit_takes_the_rust_limits_and_the_listed_toolchain() {
     let text = format!("{commands:?}");
     assert!(text.contains("watch-disk") && text.contains(&(7u64 << 30).to_string()));
     assert!(text.contains(&good.1.to_string_lossy().into_owned()));
+}
+
+#[test]
+fn a_registry_token_reaches_the_fetch_unit_as_a_credential_and_unknown_names_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = tempfile::tempdir().unwrap();
+    let good = rust_toolchain(tools.path(), "rust-1.97.0", true);
+    let secrets = tempfile::tempdir().unwrap();
+    let token = secrets.path().join("corp.token");
+    std::fs::write(&token, "secret\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let world = World::with(|policy| {
+        policy.interpreters.push(good.1.clone());
+        policy.cargo_registries = vec![
+            openseat_types::config::CargoRegistryConfig {
+                name: "corp".into(),
+                index: "sparse+https://crates.example.test/".into(),
+                token_file: Some(token.clone()),
+            },
+            openseat_types::config::CargoRegistryConfig {
+                name: "open".into(),
+                index: "sparse+https://open.example.test/".into(),
+                token_file: None,
+            },
+        ];
+    });
+    let (build, key, dir) = hub_build(&world, "Cargo.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+    let with = |names: &[&str]| {
+        let mut operation = rust_start(build, &key, &dir, &good, RustPhase::Fetch);
+        if let Operation::StartBuild {
+            rust: Some(rust), ..
+        } = &mut operation
+        {
+            rust.registry_credentials = names.iter().map(|n| (*n).to_owned()).collect();
+        }
+        operation
+    };
+    // A name that is not configured, and one that has no token file.
+    world.refused(
+        with(&["nowhere"]),
+        Refused,
+        "not in `repositories.cargo_registries`",
+    );
+    world.refused(with(&["open"]), Refused, "no `token_file`");
+    // A file that anyone else can read.
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+    world.refused(with(&["corp"]), Refused, "0600");
+    assert!(world.started().is_empty());
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    world.done(with(&["corp"]));
+    let started = world.started();
+    let unit = &started[0].unit;
+    assert_eq!(
+        unit.get("LoadCredential"),
+        Some(&Value::Credentials(vec![(
+            "cargo-registry-corp".into(),
+            token.to_string_lossy().into_owned()
+        )]))
+    );
+    // Both configured names lose their provider variable, named or not.
+    let Some(Value::List(unset)) = unit.get("UnsetEnvironment") else {
+        panic!()
+    };
+    assert!(
+        unset
+            .iter()
+            .any(|n| n == "CARGO_REGISTRIES_CORP_CREDENTIAL_PROVIDER")
+    );
+    assert!(
+        unset
+            .iter()
+            .any(|n| n == "CARGO_REGISTRIES_OPEN_CREDENTIAL_PROVIDER")
+    );
 }
 
 #[test]

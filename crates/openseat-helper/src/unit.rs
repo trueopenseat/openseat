@@ -174,6 +174,9 @@ pub enum Value {
     TmpFs(Vec<(String, String)>),
     /// `a(ss)`: a device path and the access allowed to it.
     Devices(Vec<(String, String)>),
+    /// `a(ss)`: the name of a credential and the file systemd reads it
+    /// from (`LoadCredential`).
+    Credentials(Vec<(String, String)>),
     /// `a(iayu)`.
     Nets(Vec<Net>),
     /// `h`.
@@ -1448,6 +1451,9 @@ pub struct RustUnit<'a> {
     /// `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER` for each, and the unit
     /// removes it.
     pub registries: &'a [String],
+    /// The private registries whose tokens the fetch step is given: each
+    /// name and the file of its token. Empty for the compile step.
+    pub credentials: &'a [(String, PathBuf)],
 }
 
 /// The directory of `target/` that a profile builds into.
@@ -2067,6 +2073,20 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             "UnsetEnvironment",
             Value::List(rust_unset(&rust.start.host, rust.registries)),
         ));
+        // A token is a credential of the unit, read by systemd as root and
+        // shown to the unit's user in its credentials directory: never an
+        // environment variable, and not in the compile step.
+        if !compile_only && !rust.credentials.is_empty() {
+            properties.push(prop(
+                "LoadCredential",
+                Value::Credentials(
+                    rust.credentials
+                        .iter()
+                        .map(|(name, file)| (format!("cargo-registry-{name}"), path_text(file)))
+                        .collect(),
+                ),
+            ));
+        }
     }
     properties.extend(sandbox(
         p.user,
@@ -2208,7 +2228,9 @@ pub fn render<'a>(
                     .map(|b| (b.source.clone(), b.destination.clone(), b.optional, MS_REC))
                     .collect::<Vec<_>>(),
             ),
-            Value::TmpFs(pairs) | Value::Devices(pairs) => V::from(pairs.clone()),
+            Value::TmpFs(pairs) | Value::Devices(pairs) | Value::Credentials(pairs) => {
+                V::from(pairs.clone())
+            }
             Value::Nets(nets) => V::from(
                 nets.iter()
                     .map(|n| match n.address {
@@ -3850,6 +3872,7 @@ mod tests {
             features: Vec::new(),
             default_features: true,
             profile: "release".into(),
+            registry_credentials: Vec::new(),
         }
     }
 
@@ -3862,6 +3885,7 @@ mod tests {
             jobs: 4,
             disk_bytes: 20 << 30,
             registries: &[],
+            credentials: &[],
         });
         build(&host(), &params)
     }

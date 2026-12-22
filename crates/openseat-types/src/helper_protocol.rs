@@ -38,8 +38,12 @@ use std::path::{Component, Path, PathBuf};
 /// directory (stage 5, piece 5.2b1). Version 6 added `set_deadline`
 /// (stage 5, piece 5.2d2, C91). Version 7 added the procedure `rust_cargo`
 /// with its phases, and instances and runs whose environment has no
-/// interpreter (Rust design, RS-10).
-pub const PROTOCOL_VERSION: u32 = 7;
+/// interpreter (Rust design, RS-10). Version 8 added the credentials of
+/// private Cargo registries to the fetch step of a Rust build.
+pub const PROTOCOL_VERSION: u32 = 8;
+
+/// The version that added `RustStart::registry_credentials`.
+pub const CREDENTIALS_PROTOCOL_VERSION: u32 = 8;
 
 /// The version that added the procedure `rust_cargo`, and instances and
 /// runs without an interpreter.
@@ -139,6 +143,22 @@ pub struct RustStart {
     pub features: Vec<String>,
     pub default_features: bool,
     pub profile: String,
+    /// The names of the private registries whose tokens the fetch step is
+    /// given (version 8). The helper finds each in its own configuration;
+    /// the compile step has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry_credentials: Vec<String>,
+}
+
+/// The most registries whose tokens one fetch step is given.
+pub const MAX_REGISTRY_CREDENTIALS: usize = 16;
+
+/// Whether `name` can be the name of a private Cargo registry.
+pub fn registry_name_refused(name: &str) -> Option<String> {
+    if name == "crates-io" {
+        return Some("`registry_credentials` names `crates-io`, which has no token".to_owned());
+    }
+    crate::plan::rust_name_refused("registry_credentials", name)
 }
 
 /// The directory a toolchain is shown as: the directory above `bin` for a
@@ -224,7 +244,26 @@ pub fn check_rust_start(
     for feature in &start.features {
         refused("features", feature)?;
     }
-    refused("profile", &start.profile)
+    refused("profile", &start.profile)?;
+    if !start.registry_credentials.is_empty() {
+        if start.phase != RustPhase::Fetch {
+            return Err("only the fetch step is given registry credentials".to_owned());
+        }
+        if start.registry_credentials.len() > MAX_REGISTRY_CREDENTIALS {
+            return Err(format!(
+                "more than {MAX_REGISTRY_CREDENTIALS} registry credentials"
+            ));
+        }
+        for (n, name) in start.registry_credentials.iter().enumerate() {
+            if let Some(why) = registry_name_refused(name) {
+                return Err(why);
+            }
+            if start.registry_credentials[..n].contains(name) {
+                return Err(format!("the registry `{name}` is named twice"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The fixed list of operations.
@@ -956,6 +995,13 @@ impl Operation {
 
     /// Whether the request holds what version 7 added: a Rust build, or an
     /// instance or a run whose environment has no interpreter.
+    fn has_registry_credentials(&self) -> bool {
+        matches!(
+            self,
+            Operation::StartBuild { rust: Some(rust), .. } if !rust.registry_credentials.is_empty()
+        )
+    }
+
     fn needs_rust_version(&self) -> bool {
         match self {
             Operation::StartBuild {
@@ -982,6 +1028,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
             op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => PREVIOUS_PROTOCOL_VERSION,
@@ -995,6 +1042,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
             op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => OLDEST_PROTOCOL_VERSION,
@@ -1997,8 +2045,51 @@ mod tests {
                 features: vec!["serde/derive".into()],
                 default_features: true,
                 profile: "release".into(),
+                registry_credentials: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn registry_credentials_go_with_the_fetch_phase_only() {
+        let with = |phase: RustPhase, names: &[&str]| {
+            let mut operation = rust_build(phase);
+            if let Operation::StartBuild {
+                rust: Some(rust), ..
+            } = &mut operation
+            {
+                rust.registry_credentials = names.iter().map(|n| (*n).to_owned()).collect();
+            }
+            operation
+        };
+        let ok = with(RustPhase::Fetch, &["corp"]);
+        assert_eq!(ok.version(), CREDENTIALS_PROTOCOL_VERSION);
+        assert_eq!(ok.introduced_in(), 8);
+        ok.validate(&rust_ctx()).unwrap();
+        // The field is left out when empty, so that version 7 is as it was.
+        let plain = with(RustPhase::Fetch, &[]);
+        assert_eq!(plain.version(), RUST_PROTOCOL_VERSION);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("registry_credentials")
+        );
+        plain.validate(&rust_ctx()).unwrap();
+        for (phase, names) in [
+            (RustPhase::Compile, &["corp"][..]),
+            (RustPhase::Fetch, &["--x"]),
+            (RustPhase::Fetch, &["crates-io"]),
+            (RustPhase::Fetch, &["a b"]),
+            (RustPhase::Fetch, &["corp", "corp"]),
+        ] {
+            assert!(
+                with(phase, names).validate(&rust_ctx()).is_err(),
+                "{names:?}"
+            );
+        }
+        let many: Vec<String> = (0..17).map(|n| format!("r{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(with(RustPhase::Fetch, &many).validate(&rust_ctx()).is_err());
     }
 
     #[test]
@@ -2582,7 +2673,7 @@ mod tests {
         assert_eq!(names.len(), 16, "one of every operation before version 4");
         assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
         assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
         for (op, version, introduced) in operations {
             let name = op.name();
             assert_eq!(op.version(), version, "{name}");

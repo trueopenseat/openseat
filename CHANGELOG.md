@@ -200,6 +200,10 @@ See the status and the known limitations in the [README](./README.md).
   build for now. A toolchain's directory is also refused when the Hub's
   data or runtime directory is found above it by device and inode, as a bind
   mount of it would be.
+- A Rust build can use a private Cargo registry. `[[repositories.cargo_registries]]` lists
+  each with its `name`, its `index` and an optional `token_file` (root's, mode 0600). The helper
+  gives the token to the fetch step only, as a systemd credential, and `shim cargo-credential
+  <name>` prints it for Cargo. The helper protocol is version 8.
 
 ### Dashboard: the Kubernetes views
 

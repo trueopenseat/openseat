@@ -76,6 +76,8 @@ pub struct Policy {
     pub r_repository: Option<String>,
     pub r_platform: String,
     pub renv_version: String,
+    /// The private Cargo registries (`repositories.cargo_registries`).
+    pub cargo_registries: Vec<openseat_types::config::CargoRegistryConfig>,
     /// The directories of the configured tools.
     pub tools: Vec<PathBuf>,
     /// The longest a run may be given.
@@ -209,6 +211,7 @@ impl Policy {
             r_repository: config.repositories.r.clone(),
             r_platform: config.repositories.r_platform.clone(),
             renv_version: config.tools.renv_version.clone(),
+            cargo_registries: config.repositories.cargo_registries.clone(),
             tools: config
                 .tools
                 .installed
@@ -1276,14 +1279,25 @@ impl Helper {
             Some((path, fd)) => Some(mounted::checked(path, fd)?),
             None => None,
         };
+        // Every registry of the configuration loses its provider variable;
+        // the tokens go to the fetch unit of the registries the Hub names.
+        let registry_names: Vec<String> = policy
+            .cargo_registries
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let credentials = match &rust_toolchain {
+            Some((start, _)) => self.registry_credentials(&start.registry_credentials)?,
+            None => Vec::new(),
+        };
         let rust_unit = match &rust_toolchain {
             Some((start, fd)) => Some(RustUnit {
                 start,
                 toolchain: mounted::checked(&start.toolchain_dir, fd)?,
                 jobs: policy.rust.cpu.ceil().clamp(1.0, f64::from(u16::MAX)) as u32,
                 disk_bytes: policy.rust.disk.as_bytes(),
-                // The names of the Hub's other registries are not sent yet.
-                registries: &[],
+                registries: &registry_names,
+                credentials: &credentials,
             }),
             None => None,
         };
@@ -1347,6 +1361,32 @@ impl Helper {
         }
         started?;
         Ok(Reply::Done)
+    }
+
+    /// The token files of the registries a fetch step is given: each name
+    /// found in the configuration, and its file checked. The files are
+    /// read by systemd, never by the helper, and never named in a reply
+    /// beyond the refusal that says what is wrong with one.
+    fn registry_credentials(&self, names: &[String]) -> Done<Vec<(String, PathBuf)>> {
+        let mut found = Vec::new();
+        for name in names {
+            let registry = self
+                .policy
+                .cargo_registries
+                .iter()
+                .find(|r| &r.name == name)
+                .ok_or_else(|| {
+                    Refusal::refused(format!(
+                        "the registry `{name}` is not in `repositories.cargo_registries`"
+                    ))
+                })?;
+            let file = registry.token_file.as_ref().ok_or_else(|| {
+                Refusal::refused(format!("the registry `{name}` has no `token_file`"))
+            })?;
+            check_token_file(file).map_err(Refusal::refused)?;
+            found.push((name.clone(), file.clone()));
+        }
+        Ok(found)
     }
 
     /// Opens the directory of a Rust toolchain for a build's unit. The
@@ -2930,8 +2970,90 @@ pub(crate) fn check_no_cargo_config(scratch: impl AsFd) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether `file` can be the token of a registry: a regular file that is
+/// not a link, root's, and readable by root alone. The problem is told in
+/// words, naming the file.
+fn check_token_file(file: &Path) -> std::result::Result<(), String> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let fd = rustix::fs::open(
+        file,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        rustix::io::Errno::LOOP => format!("the token file {} is a link", file.display()),
+        rustix::io::Errno::NOENT => format!("the token file {} does not exist", file.display()),
+        e => format!("cannot open the token file {}: {e}", file.display()),
+    })?;
+    let stat = files::stat_fd(&fd).map_err(|e| e.to_string())?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "the token file {} is not a regular file",
+            file.display()
+        ));
+    }
+    if stat.st_uid != 0 {
+        return Err(format!(
+            "the token file {} is not owned by root",
+            file.display()
+        ));
+    }
+    if stat.st_mode & 0o7777 != 0o600 {
+        return Err(format!(
+            "the token file {} must have mode 0600, and has {:04o}",
+            file.display(),
+            stat.st_mode & 0o7777
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod arm_refusal_tests {
+
+    #[test]
+    fn a_token_file_that_is_not_roots_alone_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("corp.token");
+        std::fs::write(&token, "secret\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = files::stat_fd(files::open_root(dir.path()).unwrap())
+            .unwrap()
+            .st_uid;
+        if owner == 0 {
+            check_token_file(&token).unwrap();
+        }
+        for mode in [0o640, 0o604, 0o660, 0o400, 0o700] {
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(mode)).unwrap();
+            let why = check_token_file(&token).unwrap_err();
+            assert!(
+                why.contains("corp.token") && why.contains("0600"),
+                "{mode:o}: {why}"
+            );
+        }
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Another owner.
+        if owner == 0 {
+            std::os::unix::fs::chown(&token, Some(12345), None).unwrap();
+            let why = check_token_file(&token).unwrap_err();
+            assert!(why.contains("corp.token") && why.contains("root"), "{why}");
+            std::os::unix::fs::chown(&token, Some(0), None).unwrap();
+        } else {
+            let why = check_token_file(&token).unwrap_err();
+            assert!(why.contains("root"), "{why}");
+        }
+        // A link, a directory and a missing file.
+        let link = dir.path().join("link.token");
+        symlink(&token, &link).unwrap();
+        assert!(check_token_file(&link).unwrap_err().contains("link.token"));
+        assert!(check_token_file(dir.path()).is_err());
+        assert!(
+            check_token_file(&dir.path().join("none"))
+                .unwrap_err()
+                .contains("none")
+        );
+    }
 
     #[test]
     fn a_rust_build_is_refused_when_the_scratch_holds_a_cargo_directory() {

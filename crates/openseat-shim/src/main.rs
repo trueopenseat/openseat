@@ -11,6 +11,7 @@
 //! shim probe [--out <file>] ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
 //!          | connect <socket>... | net <addr:port>... | links | userns | limits
 //!          | procs | signal | stay <s> | seq <probe> [+ <probe>]...
+//! shim cargo-credential <name>
 //! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
 //! ```
 //!
@@ -24,7 +25,7 @@
 //! unblocks the signals and then becomes the command. The binary is static (musl) and built with
 //! `panic = "abort"`; it is written not to panic on anything it reads.
 
-use openseat_shim::{exec, launcher, signals};
+use openseat_shim::{cargo_credential, exec, launcher, signals};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -67,7 +68,7 @@ mod json {
     }
 }
 
-const USAGE: &str = "usage: shim exec|relay|maint|probe|selftest ...; see the shim's documentation";
+const USAGE: &str = "usage: shim exec|relay|maint|probe|selftest|cargo-credential ...; see the shim's documentation";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -98,6 +99,7 @@ fn main() -> ExitCode {
         Some("maint") => maint::run(rest),
         Some("probe") => probe::run(rest),
         Some("selftest") => selftest::run(rest),
+        Some("cargo-credential") => cargo_credential::run(rest),
         // Internal: how `exec`, `relay` and `selftest` start a command.
         Some("start") => signals::start(rest),
         // Internal: how the launcher of a content pod starts a command and
