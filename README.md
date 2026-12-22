@@ -16,8 +16,8 @@ installs and configures the Hub.
 ## Status
 
 **Not released.** You build from source, or build the package yourself.
-The code implements stage 1 of the specification and part of stages 2a, 2b
-and 3a; none of it is released.
+The code implements stages 1 and 2a of the specification and part of
+stages 2b and 3a; none of it is released.
 
 *   **The `systemd` backend is the one for real use.** `openseat-hub check`
     has the helper attempt every forbidden action on the host at hand, and
