@@ -145,7 +145,7 @@ async function settingsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
                     "div",
                     { class: "actions" },
                     on(
-                      h("button", { type: "button", "aria-label": "Review removing the variable " + visible(cut(key.slice(ENV_PREFIX.length), 100)) }, "Remove"),
+                      h("button", { type: "button", "aria-label": "Remove the variable " + visible(cut(key.slice(ENV_PREFIX.length), 100)) }, "Remove"),
                       {
                         click: () => {
                           void reviewChange(name, { kind: "settings", unset: [key] }, at, message);
@@ -197,7 +197,7 @@ function settingRow(k: SettingKey, now: unknown, change: boolean, name: string, 
   if (k.kind === "flag") {
     for (const enable of [true, false]) {
       buttons.push(
-        on(h("button", { type: "button", "aria-label": "Review turning " + label + (enable ? " on" : " off") }, enable ? "Turn on" : "Turn off"), {
+        on(h("button", { type: "button", "aria-label": (enable ? "Turn on " : "Turn off ") + label }, enable ? "Turn on" : "Turn off"), {
           click: () => {
             void reviewChange(name, { kind: "settings", settings: nestedSetting(k.key, enable) }, at, message);
           },
@@ -208,7 +208,7 @@ function settingRow(k: SettingKey, now: unknown, change: boolean, name: string, 
     const field = h("input", { type: "text", placeholder: k.hint, "aria-label": "New value of " + label });
     input = field;
     buttons.push(
-      on(h("button", { type: "button", "aria-label": "Review changing " + label }, "Review the change"), {
+      on(h("button", { type: "button", "aria-label": "Review the change to " + label }, "Review the change"), {
         click: () => {
           const made = settingValue(k.kind, (field as HTMLInputElement).value);
           if ("problem" in made) {
@@ -222,7 +222,7 @@ function settingRow(k: SettingKey, now: unknown, change: boolean, name: string, 
   }
   if (now !== undefined) {
     buttons.push(
-      on(h("button", { type: "button", "aria-label": "Review returning " + label + " to its default" }, "Return to default"), {
+      on(h("button", { type: "button", "aria-label": "Return to default: " + label }, "Return to default"), {
         click: () => {
           void reviewChange(name, { kind: "settings", unset: [k.key] }, at, message);
         },
@@ -298,7 +298,7 @@ async function secretsTab(mine: number, body: HTMLElement, space: SpaceRow, name
               h("code", null, visible(cut(s.name, 100))),
               when(s.updated_at),
               change
-                ? on(h("button", { type: "button", "aria-label": "Review deleting the secret " + visible(cut(s.name, 100)) }, "Delete"), {
+                ? on(h("button", { type: "button", "aria-label": "Delete the secret " + visible(cut(s.name, 100)) }, "Delete"), {
                     click: () => {
                       void reviewChange(name, { kind: "secret_delete", name: s.name }, at, message);
                     },

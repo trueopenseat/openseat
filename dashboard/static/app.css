@@ -39,7 +39,9 @@ ul.tabs a[aria-current="page"] { border-bottom: 3px solid var(--os-link); font-w
 /* Targets that stand alone are at least 24 by 24 px (WCAG 2.2, 2.5.8): the
    header's links, the links in a table cell or a list, and a checkbox's label. */
 #top a, #view td > a, #view ul a, label:has(> input[type="checkbox"]) { display: inline-block; min-height: 24px; }
-.scroll { overflow-x: auto; max-width: 100%; }
+/* Positioned, so that a visually hidden word inside a wide table is clipped with
+   it and does not widen the page. */
+.scroll { position: relative; overflow-x: auto; max-width: 100%; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--os-line); vertical-align: top; }
 th { color: var(--os-muted); font-weight: 600; white-space: nowrap; }

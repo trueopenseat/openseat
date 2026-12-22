@@ -597,9 +597,8 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     assert_eq!(seen["final_storage"], "{}", "{seen}");
     // The only things the browser objected to are the Hub's refusals that
     // the screens asked for and showed, by status: a schedule not set (2
-    // x 404), a schedule that is not valid (1 x 400), and the reads of a
-    // space the person sees only through its visibility, which the Hub
-    // refuses (4 x 403: no role, no run list, no schedule, no parameters).
+    // x 404) and a schedule that is not valid (1 x 400). A space the person
+    // sees only through its visibility asks for nothing the Hub would refuse.
     let mut errors: Vec<String> = seen["console_errors"]
         .as_array()
         .unwrap()
@@ -612,11 +611,9 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     };
     let mut expected = vec![
         refused("400 (Bad Request)"),
-        // The space seen only through its visibility: its Status tab asks for
-        // the instances, which the Hub shows to collaborators only (DB-36
-        // leaves that read alone); its Schedule and Parameters tabs are not
-        // shown, so they ask nothing.
-        refused("403 (Forbidden)"),
+        // The space seen only through its visibility: its Status tab does not
+        // ask for the instances, which the Hub shows to collaborators only, and
+        // its Schedule and Parameters tabs are not shown, so they ask nothing.
         refused("404 (Not Found)"),
         refused("404 (Not Found)"),
     ];
@@ -1758,19 +1755,10 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
         "{seen}"
     );
     // The viewer opens the Status tab twice (the space, and the address of a
-    // Schedule tab that is not shown, which falls back to Status); each asks
-    // for the instances, which the Hub shows to collaborators only. Nothing
-    // else is refused.
-    let errors = seen["console_errors"].as_array().unwrap();
-    let forbidden =
-        "Failed to load resource: the server responded with a status of 403 (Forbidden)";
-    if reports_refusals(&seen) {
-        assert_eq!(errors.len(), 2, "{seen}");
-    }
-    assert!(
-        errors.iter().all(|e| e.as_str() == Some(forbidden)),
-        "{seen}"
-    );
+    // Schedule tab that is not shown, which falls back to Status). The Hub shows
+    // the instances to collaborators only, so the page does not ask for them,
+    // and nothing is refused.
+    assert_eq!(seen["console_errors"], json!([]), "{seen}");
 }
 
 /// Whether the browser of this run says on its console that the Hub refused

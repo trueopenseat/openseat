@@ -132,12 +132,12 @@ run([], async (browser, out, step) => {
   await tab('Versions');
   out.versions_before = await text();
   out.version_buttons = await buttons(page);
-  await page.getByRole('button', { name: 'Review rolling back to version 3', exact: true }).click();
+  await page.getByRole('button', { name: 'Roll back to version 3', exact: true }).click();
   await page.getByText(/backend\.mismatch/).waitFor();
   out.rollback_refused_here = page.url().startsWith(input.dashboard);
   out.rollback_refused = await text();
   step('a rollback the route would refuse is refused when prepared');
-  await page.getByRole('button', { name: 'Review rolling back to version 1', exact: true }).click();
+  await page.getByRole('button', { name: 'Roll back to version 1', exact: true }).click();
   await agree('rollback_review', false, BEGUN);
   out.rollback_back_on_versions = /#\/spaces\/[^/]+\/versions$/.test(out.rollback_review_at);
   step('a rollback is agreed to on the Hub and comes back to the versions');
@@ -149,11 +149,11 @@ run([], async (browser, out, step) => {
   await tab('Settings');
   out.settings_before = await text();
   await page.getByLabel('New value of capacity.max_instances', { exact: true }).fill('lots');
-  await page.getByRole('button', { name: 'Review changing capacity.max_instances', exact: true }).click();
+  await page.getByRole('button', { name: 'Review the change to capacity.max_instances', exact: true }).click();
   await page.getByText('capacity.max_instances: Give a whole number.').waitFor();
   out.settings_malformed_here = page.url().includes('/settings');
   await page.getByLabel('New value of capacity.max_instances', { exact: true }).fill('3');
-  await page.getByRole('button', { name: 'Review changing capacity.max_instances', exact: true }).click();
+  await page.getByRole('button', { name: 'Review the change to capacity.max_instances', exact: true }).click();
   await agree('settings_review', false, ANY);
   const shown = (key) => page.evaluate((k) =>
     Array.from(document.querySelectorAll('#tab tr'))
@@ -162,12 +162,12 @@ run([], async (browser, out, step) => {
   await until('settings', async () => (await shown('capacity.max_instances')) === '3');
   out.settings_after = await shown('capacity.max_instances');
   step('a setting of the first strength is changed by a review');
-  await page.getByRole('button', { name: 'Review returning capacity.max_instances to its default', exact: true }).click();
+  await page.getByRole('button', { name: 'Return to default: capacity.max_instances', exact: true }).click();
   await agree('settings_unset_review', false, ANY);
   await until('settings', async () => (await shown('capacity.max_instances')) === 'Default');
   step('a setting returns to its default by a review');
   await page.getByLabel('New value of resources.network', { exact: true }).fill('deny');
-  await page.getByRole('button', { name: 'Review changing resources.network', exact: true }).click();
+  await page.getByRole('button', { name: 'Review the change to resources.network', exact: true }).click();
   await agree('settings_strong_review', true, ANY);
   await until('settings', async () => (await shown('resources.network')) === 'deny');
   step('a setting that needs the password is agreed to with it');
@@ -193,7 +193,7 @@ run([], async (browser, out, step) => {
   await until('secrets', async () => (await text()).includes('API_KEY'));
   out.secrets_after = await text();
   step('a secret is set by a strong review and its value is shown nowhere');
-  await page.getByRole('button', { name: 'Review deleting the secret API_KEY', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete the secret API_KEY', exact: true }).click();
   await agree('secret_delete_review', false, ANY);
   await until('secrets', async () => !(await text()).includes('API_KEY'));
   step('a secret is deleted by a review');
@@ -201,7 +201,7 @@ run([], async (browser, out, step) => {
   // ---- access --------------------------------------------------------------
   await until('access', async () => true);
   out.access_before = await text();
-  await page.getByRole('button', { name: 'Review making the space All users', exact: true }).click();
+  await page.getByRole('button', { name: 'Make it all users: review making the space All users', exact: true }).click();
   await agree('access_visibility_review', true, MADE);
   await page.getByText('All users. Everyone').waitFor();
   out.access_visibility_after = await text();
@@ -219,10 +219,10 @@ run([], async (browser, out, step) => {
   await page.getByRole('cell', { name: input.group, exact: true }).waitFor();
   out.access_after = await text();
   step('a user and a group are given roles by strong reviews');
-  await page.getByRole('button', { name: 'Review making ' + input.user + ' a collaborator', exact: true }).click();
+  await page.getByRole('button', { name: 'Make collaborator: review making ' + input.user + ' a collaborator', exact: true }).click();
   await agree('access_role_review', true, MADE);
-  await page.getByRole('button', { name: 'Review making ' + input.user + ' a viewer', exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Review taking away the rule of ' + input.group, exact: true }).click();
+  await page.getByRole('button', { name: 'Make viewer: review making ' + input.user + ' a viewer', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Take away the rule of ' + input.group, exact: true }).click();
   await agree('access_away_review', true, MADE);
   await page.getByRole('cell', { name: input.group, exact: true }).waitFor({ state: 'detached' });
   out.access_end = await text();

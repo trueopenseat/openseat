@@ -583,7 +583,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
               v.source ? bdi(sourceText(v.source)) : "",
               v.interpreter_version === null ? "" : bdi(v.interpreter_version),
               change && !v.active && !v.not_understood
-                ? on(h("button", { type: "button", "aria-label": "Review rolling back to version " + String(v.number) }, "Roll back"), {
+                ? on(h("button", { type: "button", "aria-label": "Roll back to version " + String(v.number) }, "Roll back"), {
                     click: () => {
                       const rollback: { kind: string; version: number; keep_settings?: boolean } = { kind: "rollback", version: v.number };
                       if ((keep as HTMLInputElement).checked) {
@@ -659,7 +659,7 @@ async function deploymentTab(mine: number, body: HTMLElement, name: string, id: 
   }
   const back = link(route("spaces", name, "deployments"), "All deployments");
   const phases = h("ol", { class: "phases" });
-  const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Deployment log" });
+  const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Deployment log" });
   const result = h("p", { "aria-live": "polite" }, "Following the log.");
   mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
   const controller = new AbortController();
@@ -827,7 +827,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
   if (stale(mine)) {
     return;
   }
-  const log = h("pre", { class: "log", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
+  const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
   const note = h("p", { "aria-live": "polite" }, "Connecting.");
   const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
   const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");

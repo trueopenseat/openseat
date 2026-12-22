@@ -152,7 +152,7 @@ run([], async (browser, out, step) => {
   await page.getByText('The schedule of the variant is resumed.').waitFor();
   step('a variant\'s schedule is paused and resumed');
   const before = await page.evaluate(() => document.querySelector('#tab p[aria-live]').textContent);
-  await page.getByRole('button', { name: /^Render the variant apac/ }).click();
+  await page.getByRole('button', { name: /^Render now: the variant apac/ }).click();
   await page.waitForFunction((was) => /runs\/[^/]+$/.test(window.location.hash)
     || document.querySelector('#tab p[aria-live]').textContent !== was, before);
   await page.locator('#tab').waitFor();

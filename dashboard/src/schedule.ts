@@ -369,7 +369,7 @@ function valuesText(values: { [name: string]: unknown }): string {
 function variantActions(base: string, name: string, variant: VariantData, message: HTMLElement, redraw: () => void): HTMLElement {
   const query = "?variant=" + encodeURIComponent(variant.name);
   const buttons: Kid[] = [
-    on(h("button", { type: "button", "aria-label": "Render the variant " + visible(cut(variant.name, 60)) + " now" }, "Render now"), {
+    on(h("button", { type: "button", "aria-label": "Render now: the variant " + visible(cut(variant.name, 60)) }, "Render now"), {
       click: () => {
         void startRun(name, { variant: variant.name }, message);
       },

@@ -73,7 +73,7 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         "div",
         { class: "actions" },
         ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) =>
-          on(h("button", { type: "button", "aria-label": "Review making the space " + label }, "Make it " + label.toLowerCase()), {
+          on(h("button", { type: "button", "aria-label": "Make it " + label.toLowerCase() + ": review making the space " + label }, "Make it " + label.toLowerCase()), {
             click: () => ask((now) => ({ visibility: key, rules: now.rules })),
           }),
         ),
@@ -110,7 +110,7 @@ function ruleActions(rule: AccessRuleData, ask: Ask): HTMLElement {
   const buttons: Kid[] = ["viewer", "collaborator"]
     .filter((role) => role !== rule.role)
     .map((role) =>
-      on(h("button", { type: "button", "aria-label": "Review making " + label + " a " + role }, "Make " + role), {
+      on(h("button", { type: "button", "aria-label": "Make " + role + ": review making " + label + " a " + role }, "Make " + role), {
         click: () => {
           ask((now) => ({
             visibility: now.visibility,
@@ -120,7 +120,7 @@ function ruleActions(rule: AccessRuleData, ask: Ask): HTMLElement {
       }),
     );
   buttons.push(
-    on(h("button", { type: "button", "aria-label": "Review taking away the rule of " + label }, "Take away"), {
+    on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
       click: () => {
         ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) }));
       },

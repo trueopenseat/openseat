@@ -1,0 +1,8 @@
+{
+  "name": "openseat-browser-tests",
+  "private": true,
+  "description": "A tool of the browser tests: nothing of it is served or shipped.",
+  "devDependencies": {
+    "axe-core": "4.14.1"
+  }
+}

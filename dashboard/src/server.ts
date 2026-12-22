@@ -934,7 +934,7 @@ async function statusScreen(mine: number, body: HTMLElement): Promise<void> {
       holder,
       s.warnings.length === 0
         ? h("p", null, "No warnings.")
-        : h("ul", { role: "alert", class: "problem" }, ...s.warnings.map((w) => h("li", null, visible(cut(w, 400))))),
+        : h("div", { role: "alert", class: "problem" }, h("ul", null, ...s.warnings.map((w) => h("li", null, visible(cut(w, 400)))))),
       h("h3", null, "The Hub"),
       table(
         ["Part", "Value"],

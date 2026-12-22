@@ -29,6 +29,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   into callouts, and fails on a document nobody placed or a broken link.
 
 ### The dashboard, piece FE-P1
+- axe-core checks the dashboard's screens in both colour schemes at 320 and
+  1280 pixels, in a weekly job (`docs/dashboard-accessibility.md`, which also
+  lists the checks a person makes). It found, and the dashboard now fixes:
+  buttons whose name did not hold their visible words, logs that were labelled
+  without a role, a list inside an alert, and a table's hidden word that made
+  the page scroll sideways at 320 pixels.
 - An empty list offers a person only what they may do: a reader of a space is
   not told to deploy or to set something. The header of a space says its state
   once. A reader sees a note, not a refusal, where the instances would be.

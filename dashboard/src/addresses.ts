@@ -80,7 +80,7 @@ function addressActions(name: string, at: string, address: AddressData, message:
   const buttons: Kid[] = [];
   if (!address.primary) {
     buttons.push(
-      on(h("button", { type: "button", "aria-label": "Make " + label + " the address that names the space" }, "Make primary"), {
+      on(h("button", { type: "button", "aria-label": "Make primary: " + label + " names the space" }, "Make primary"), {
         click: () => {
           void reviewChange(name, { kind: "address_primary", value: address.value }, at, message);
         },
@@ -89,7 +89,7 @@ function addressActions(name: string, at: string, address: AddressData, message:
   }
   if (address.kind === "alias" || address.kind === "domain") {
     buttons.push(
-      on(h("button", { type: "button", "aria-label": "Take " + label + " off the space" }, "Take off"), {
+      on(h("button", { type: "button", "aria-label": "Take off the space: " + label }, "Take off"), {
         click: () => {
           void reviewChange(name, { kind: "address_remove", value: address.value }, at, message);
         },

@@ -221,7 +221,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
   const facts = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
   const result = h("p", { "aria-live": "polite" }, "Following the log.");
-  const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Run log" });
+  const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Run log" });
   mount(body, back, h("h2", null, "Run"), facts, message, h("h3", null, "Log"), result, log);
   const draw = (run: RunRow): void => {
     const rows: Kid[] = [

@@ -1058,7 +1058,7 @@ async function versionsTab(mine, body, space, name) {
                 v.source ? bdi(sourceText(v.source)) : "",
                 v.interpreter_version === null ? "" : bdi(v.interpreter_version),
                 change && !v.active && !v.not_understood
-                    ? on(h("button", { type: "button", "aria-label": "Review rolling back to version " + String(v.number) }, "Roll back"), {
+                    ? on(h("button", { type: "button", "aria-label": "Roll back to version " + String(v.number) }, "Roll back"), {
                         click: () => {
                             const rollback = { kind: "rollback", version: v.number };
                             if (keep.checked) {
@@ -1114,7 +1114,7 @@ async function deploymentTab(mine, body, name, id) {
     }
     const back = link(route("spaces", name, "deployments"), "All deployments");
     const phases = h("ol", { class: "phases" });
-    const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Deployment log" });
+    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Deployment log" });
     const result = h("p", { "aria-live": "polite" }, "Following the log.");
     mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
     const controller = new AbortController();
@@ -1246,7 +1246,7 @@ async function logsTab(mine, body, name, instance) {
     if (stale(mine)) {
         return;
     }
-    const log = h("pre", { class: "log", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
+    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
     const note = h("p", { "aria-live": "polite" }, "Connecting.");
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
     const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
@@ -1516,7 +1516,7 @@ async function runTab(mine, body, space, name, id) {
     const facts = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     const message = h("p", { "aria-live": "polite" });
     const result = h("p", { "aria-live": "polite" }, "Following the log.");
-    const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Run log" });
+    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Run log" });
     mount(body, back, h("h2", null, "Run"), facts, message, h("h3", null, "Log"), result, log);
     const draw = (run) => {
         const rows = [
@@ -1835,7 +1835,7 @@ function valuesText(values) {
 function variantActions(base, name, variant, message, redraw) {
     const query = "?variant=" + encodeURIComponent(variant.name);
     const buttons = [
-        on(h("button", { type: "button", "aria-label": "Render the variant " + visible(cut(variant.name, 60)) + " now" }, "Render now"), {
+        on(h("button", { type: "button", "aria-label": "Render now: the variant " + visible(cut(variant.name, 60)) }, "Render now"), {
             click: () => {
                 void startRun(name, { variant: variant.name }, message);
             },
@@ -1910,14 +1910,14 @@ function addressActions(name, at, address, message) {
     const label = visible(cut(address.value, 60));
     const buttons = [];
     if (!address.primary) {
-        buttons.push(on(h("button", { type: "button", "aria-label": "Make " + label + " the address that names the space" }, "Make primary"), {
+        buttons.push(on(h("button", { type: "button", "aria-label": "Make primary: " + label + " names the space" }, "Make primary"), {
             click: () => {
                 void reviewChange(name, { kind: "address_primary", value: address.value }, at, message);
             },
         }));
     }
     if (address.kind === "alias" || address.kind === "domain") {
-        buttons.push(on(h("button", { type: "button", "aria-label": "Take " + label + " off the space" }, "Take off"), {
+        buttons.push(on(h("button", { type: "button", "aria-label": "Take off the space: " + label }, "Take off"), {
             click: () => {
                 void reviewChange(name, { kind: "address_remove", value: address.value }, at, message);
             },
@@ -2257,7 +2257,7 @@ async function settingsTab(mine, body, space, name) {
                 h("code", null, visible(cut(key.slice(ENV_PREFIX.length), 100))),
                 h("code", null, valueText(set[key])),
                 change
-                    ? h("div", { class: "actions" }, on(h("button", { type: "button", "aria-label": "Review removing the variable " + visible(cut(key.slice(ENV_PREFIX.length), 100)) }, "Remove"), {
+                    ? h("div", { class: "actions" }, on(h("button", { type: "button", "aria-label": "Remove the variable " + visible(cut(key.slice(ENV_PREFIX.length), 100)) }, "Remove"), {
                         click: () => {
                             void reviewChange(name, { kind: "settings", unset: [key] }, at, message);
                         },
@@ -2284,7 +2284,7 @@ function settingRow(k, now, change, name, at, message) {
     let input = null;
     if (k.kind === "flag") {
         for (const enable of [true, false]) {
-            buttons.push(on(h("button", { type: "button", "aria-label": "Review turning " + label + (enable ? " on" : " off") }, enable ? "Turn on" : "Turn off"), {
+            buttons.push(on(h("button", { type: "button", "aria-label": (enable ? "Turn on " : "Turn off ") + label }, enable ? "Turn on" : "Turn off"), {
                 click: () => {
                     void reviewChange(name, { kind: "settings", settings: nestedSetting(k.key, enable) }, at, message);
                 },
@@ -2294,7 +2294,7 @@ function settingRow(k, now, change, name, at, message) {
     else {
         const field = h("input", { type: "text", placeholder: k.hint, "aria-label": "New value of " + label });
         input = field;
-        buttons.push(on(h("button", { type: "button", "aria-label": "Review changing " + label }, "Review the change"), {
+        buttons.push(on(h("button", { type: "button", "aria-label": "Review the change to " + label }, "Review the change"), {
             click: () => {
                 const made = settingValue(k.kind, field.value);
                 if ("problem" in made) {
@@ -2306,7 +2306,7 @@ function settingRow(k, now, change, name, at, message) {
         }));
     }
     if (now !== undefined) {
-        buttons.push(on(h("button", { type: "button", "aria-label": "Review returning " + label + " to its default" }, "Return to default"), {
+        buttons.push(on(h("button", { type: "button", "aria-label": "Return to default: " + label }, "Return to default"), {
             click: () => {
                 void reviewChange(name, { kind: "settings", unset: [k.key] }, at, message);
             },
@@ -2348,7 +2348,7 @@ async function secretsTab(mine, body, space, name) {
                 h("code", null, visible(cut(s.name, 100))),
                 when(s.updated_at),
                 change
-                    ? on(h("button", { type: "button", "aria-label": "Review deleting the secret " + visible(cut(s.name, 100)) }, "Delete"), {
+                    ? on(h("button", { type: "button", "aria-label": "Delete the secret " + visible(cut(s.name, 100)) }, "Delete"), {
                         click: () => {
                             void reviewChange(name, { kind: "secret_delete", name: s.name }, at, message);
                         },
@@ -2418,7 +2418,7 @@ async function accessTab(mine, body, space, name) {
                 }
             })();
         };
-        mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, bdi(space.owner), " has every role, with no rule.")), h("div", { class: "actions" }, ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) => on(h("button", { type: "button", "aria-label": "Review making the space " + label }, "Make it " + label.toLowerCase()), {
+        mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, bdi(space.owner), " has every role, with no rule.")), h("div", { class: "actions" }, ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) => on(h("button", { type: "button", "aria-label": "Make it " + label.toLowerCase() + ": review making the space " + label }, "Make it " + label.toLowerCase()), {
             click: () => ask((now) => ({ visibility: key, rules: now.rules })),
         }))), h("h3", null, "Rules"), data.rules.length === 0
             ? emptyState("No rule gives a user or a group a role.", "Give one here, or with ", command("openseat access grant"), ".")
@@ -2442,7 +2442,7 @@ function ruleActions(rule, ask) {
     const label = visible(cut(rule.principal, 60));
     const buttons = ["viewer", "collaborator"]
         .filter((role) => role !== rule.role)
-        .map((role) => on(h("button", { type: "button", "aria-label": "Review making " + label + " a " + role }, "Make " + role), {
+        .map((role) => on(h("button", { type: "button", "aria-label": "Make " + role + ": review making " + label + " a " + role }, "Make " + role), {
         click: () => {
             ask((now) => ({
                 visibility: now.visibility,
@@ -2450,7 +2450,7 @@ function ruleActions(rule, ask) {
             }));
         },
     }));
-    buttons.push(on(h("button", { type: "button", "aria-label": "Review taking away the rule of " + label }, "Take away"), {
+    buttons.push(on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
         click: () => {
             ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) }));
         },
@@ -3294,7 +3294,7 @@ async function statusScreen(mine, body) {
         const unread = (part) => (s.unknown ?? []).includes(part);
         mount(holder, s.warnings.length === 0
             ? h("p", null, "No warnings.")
-            : h("ul", { role: "alert", class: "problem" }, ...s.warnings.map((w) => h("li", null, visible(cut(w, 400))))), h("h3", null, "The Hub"), table(["Part", "Value"], [
+            : h("div", { role: "alert", class: "problem" }, h("ul", null, ...s.warnings.map((w) => h("li", null, visible(cut(w, 400)))))), h("h3", null, "The Hub"), table(["Part", "Value"], [
             pair("Version", bdi(s.versions.hub)),
             pair("Api versions", bdi(s.versions.api.join(", "))),
             pair("Project schemas", bdi(s.versions.project_schema.join(", "))),
