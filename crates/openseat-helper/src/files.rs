@@ -118,8 +118,11 @@ pub fn real_path(fd: impl AsFd) -> Result<PathBuf> {
         "/proc/self/fd/{}",
         std::os::fd::AsRawFd::as_raw_fd(&fd.as_fd())
     );
-    let path = std::fs::read_link(&name)
-        .map_err(|e| FileError::Failed(format!("cannot read the place of a directory: {e}")))?;
+    let path = std::fs::read_link(&name).map_err(|e| {
+        FileError::Failed(format!(
+            "cannot read the place of a directory: {e}; the helper needs `/proc` mounted"
+        ))
+    })?;
     if path.is_absolute() {
         Ok(path)
     } else {

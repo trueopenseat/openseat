@@ -192,8 +192,14 @@ See the status and the known limitations in the [README](./README.md).
   home directory is refused), and it is checked through its open handle: a
   link that leads into the Hub's data or runtime directory is refused as
   the directory itself is. The disk measure looks once more at a directory
-  that turns into a link or a file while it is walked, before it stops the
-  build.
+  that turns into a link or a file while it is walked, and when that
+  happens again on a second walk of the whole tree (a swap in a loop) it
+  stops the build. The compile step of a Rust build needs no proxy
+  directory. `builds.rust.concurrent` may not be greater than
+  `builds.concurrent`, and `builds.rust.timeout` applies to each step of a
+  build for now. A toolchain's directory is also refused when the Hub's
+  data or runtime directory is found above it by device and inode, as a bind
+  mount of it would be.
 
 ### Dashboard: the Kubernetes views
 

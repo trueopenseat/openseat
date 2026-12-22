@@ -689,7 +689,8 @@ impl Default for BuildsConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RustBuildsConfig {
-    /// How long one build may take, both of its steps together.
+    /// How long one step of a build may take, the fetch and the compile
+    /// each; for now they are not one deadline.
     pub timeout: Duration,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<ByteSize>,
@@ -4033,6 +4034,11 @@ impl HubConfig {
             "must be at least 1",
         )?;
         ensure(
+            r.concurrent <= b.concurrent,
+            "builds.rust.concurrent",
+            "must not be greater than builds.concurrent, which is every build at once",
+        )?;
+        ensure(
             r.disk.as_bytes() >= ByteSize::from_gib(1).as_bytes(),
             "builds.rust.disk",
             "must be at least 1GiB",
@@ -6996,6 +7002,27 @@ path = "/usr/bin/python3.12"
     }
 
     #[test]
+    fn the_builds_table_at_its_defaults_is_written_as_it_always_was() {
+        let defaults = BuildsConfig::default();
+        assert_eq!(
+            serde_json::to_string(&defaults).unwrap(),
+            r#"{"concurrent":2,"cpu":4.0,"memory":"8GiB","timeout":"30m"}"#
+        );
+        assert_eq!(
+            toml::to_string(&defaults).unwrap(),
+            "concurrent = 2\ncpu = 4.0\nmemory = \"8GiB\"\ntimeout = \"30m\"\n"
+        );
+        // The Rust table is written once something in it differs.
+        let mut own = defaults;
+        own.rust.disk = ByteSize::from_gib(30);
+        let text = toml::to_string(&own).unwrap();
+        assert!(
+            text.contains("[rust]") && text.contains("disk = \"30GiB\""),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn rust_build_limits_fall_back_to_the_builds_table() {
         let effective = |text: &str| {
             let config = HubConfig::parse(text).unwrap();
@@ -7036,6 +7063,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(HubConfig::parse(&written).unwrap().builds, config.builds);
         for (line, key) in [
             ("concurrent = 0", "builds.rust.concurrent"),
+            ("concurrent = 3", "builds.concurrent"),
             ("disk = \"512MiB\"", "builds.rust.disk"),
             ("timeout = \"30s\"", "builds.rust.timeout"),
             ("memory = \"0B\"", "builds.rust.memory"),

@@ -1404,9 +1404,11 @@ pub struct BuildParams<'a> {
     pub proxy_port: u16,
     /// The Unix socket of the build's proxy, in a directory of its own
     /// that the unit sees read-only.
-    pub proxy_socket: &'a Path,
-    /// That directory.
-    pub proxy_dir: Checked<'a>,
+    /// Absent only for the compile step of a Rust build, which has no
+    /// network and no proxy.
+    pub proxy_socket: Option<&'a Path>,
+    /// That directory; absent when the socket is.
+    pub proxy_dir: Option<Checked<'a>>,
     pub cpu: f64,
     pub memory_bytes: u64,
     pub timeout: Duration,
@@ -1859,12 +1861,15 @@ fn with_relay(
     p: &BuildParams<'_>,
     command: Exec,
     step: Option<(usize, &openseat_types::plan::PlanStep)>,
-) -> Exec {
+) -> Result<Exec, String> {
     let launcher = path_text(&host.launcher);
+    let (Some(socket), Some(_)) = (p.proxy_socket, p.proxy_dir) else {
+        return Err("a build with a network has a proxy".to_owned());
+    };
     let mut relay = vec![
         "relay".to_owned(),
         p.proxy_port.to_string(),
-        path_text(p.proxy_socket),
+        path_text(socket),
     ];
     // One of the plan's own steps: the relay names it in the log and
     // sets its variables beneath the unit's.
@@ -1884,15 +1889,16 @@ fn with_relay(
     relay.extend(command.argv);
     // systemd makes the mounts anew for every command of a unit, so every
     // command checks them.
-    let mut checked = vec![p.build_dir, p.environment, p.proxy_dir];
+    let mut checked = vec![p.build_dir, p.environment];
+    checked.extend(p.proxy_dir);
     checked.extend(p.bundle);
     checked.extend(p.rust.as_ref().map(|rust| rust.toolchain));
     let argv = checked_program(host, &checked, relay);
-    Exec {
+    Ok(Exec {
         path: launcher,
         argv,
         flags: command.flags,
-    }
+    })
 }
 
 /// The unit of an environment build. Fails only when the configuration
@@ -1953,7 +1959,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
                 commands
                     .into_iter()
                     .map(|command| with_relay(host, p, command, None))
-                    .collect()
+                    .collect::<Result<_, _>>()?
             }
         }
         None if p.procedure == Procedure::RustCargo => {
@@ -1962,7 +1968,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         None => build_commands(p)?
             .into_iter()
             .map(|command| with_relay(host, p, command, None))
-            .collect(),
+            .collect::<Result<_, _>>()?,
     };
     for (n, step) in p.steps.iter().enumerate() {
         let command = Exec {
@@ -1970,7 +1976,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             argv: step.command.clone(),
             flags: vec!["no-env-expand".to_owned()],
         };
-        commands.push(with_relay(host, p, command, Some((n + 1, step))));
+        commands.push(with_relay(host, p, command, Some((n + 1, step)))?);
     }
     let root = interpreter_root(p.interpreter);
     // A Rust build has no use for uv.
@@ -1984,8 +1990,10 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     }
     // The directory of the proxy's socket, and nothing else of the
     // runtime directory. The second phase of a Rust build has no proxy.
-    if !compile_only {
-        extra.push(p.proxy_dir.path);
+    if let Some(proxy_dir) = &p.proxy_dir
+        && !compile_only
+    {
+        extra.push(proxy_dir.path);
     }
     if let Some(root) = &root {
         extra.push(root);
@@ -3043,12 +3051,14 @@ mod tests {
             interpreter: Path::new("/opt/R/4.4.1/bin/R"),
             procedure,
             proxy_port: 3128,
-            proxy_socket: Path::new("/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p"),
-            proxy_dir: dir(
+            proxy_socket: Some(Path::new(
+                "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p",
+            )),
+            proxy_dir: Some(dir(
                 "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001",
                 25,
                 23,
-            ),
+            )),
             cpu: 4.0,
             memory_bytes: 8 << 30,
             timeout: Duration::from_secs(1800),
