@@ -89,7 +89,7 @@ pub fn measure_tree(dir: &Path) -> u64 {
     let root = match open_directory(CWD, dir.as_os_str(), me) {
         Ok(Some(fd)) => fd,
         Ok(None) => return 0,
-        Err(()) => return u64::MAX,
+        Err(_) => return u64::MAX,
     };
     let Ok(stat) = rustix::fs::fstat(&root) else {
         return u64::MAX;
@@ -101,27 +101,38 @@ pub fn measure_tree(dir: &Path) -> u64 {
     }
 }
 
+/// Why a directory could not be opened.
+#[derive(Debug, PartialEq, Eq)]
+enum Open {
+    /// It is a link or a file now: it was a directory when its name was
+    /// read, and something changed it since. Looked at once more.
+    Swapped,
+    /// Anything else, even after its own owner's modes were widened.
+    Failed,
+}
+
 /// Opens a directory by name without following a link. `Ok(None)`: it is
-/// gone. `Err`: it cannot be opened, even after its own owner's modes were
-/// widened.
+/// gone.
 fn open_directory(
     parent: impl rustix::fd::AsFd,
     name: &std::ffi::OsStr,
     me: u32,
-) -> Result<Option<rustix::fd::OwnedFd>, ()> {
+) -> Result<Option<rustix::fd::OwnedFd>, Open> {
     use rustix::fs::{Mode, OFlags, openat};
     use rustix::io::Errno;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(&parent, name, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fd)),
         Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(Open::Swapped),
         Err(Errno::ACCESS) => {
             // Its owner may widen it: look at it without reading it.
             let path_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let held = openat(&parent, name, path_flags, Mode::empty()).map_err(|_| ())?;
-            let stat = rustix::fs::fstat(&held).map_err(|_| ())?;
+            let held =
+                openat(&parent, name, path_flags, Mode::empty()).map_err(|_| Open::Failed)?;
+            let stat = rustix::fs::fstat(&held).map_err(|_| Open::Failed)?;
             if stat.st_uid != me {
-                return Err(());
+                return Err(Open::Failed);
             }
             let through = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held));
             let mode = Mode::from_raw_mode(stat.st_mode & 0o7777) | Mode::RWXU;
@@ -131,12 +142,12 @@ fn open_directory(
                 mode,
                 rustix::fs::AtFlags::empty(),
             )
-            .map_err(|_| ())?;
+            .map_err(|_| Open::Failed)?;
             openat(&parent, name, flags, Mode::empty())
                 .map(Some)
-                .map_err(|_| ())
+                .map_err(|_| Open::Failed)
         }
-        Err(_) => Err(()),
+        Err(_) => Err(Open::Failed),
     }
 }
 
@@ -164,23 +175,35 @@ fn walk(fd: rustix::fd::OwnedFd, device: u64, me: u32, total: &mut u64) -> Resul
         }
     }
     for name in names {
-        let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(Errno::NOENT) => continue,
-            Err(_) => return Err(()),
-        };
-        if stat.st_dev != device {
-            continue;
-        }
-        *total = total.saturating_add(
-            u64::try_from(stat.st_blocks)
+        // An entry that turns into a link or a file between its name being
+        // read and its being opened is looked at once more, so that a build
+        // that swaps directories does not stop by chance.
+        for attempt in 0..2 {
+            let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => break,
+                Err(_) => return Err(()),
+            };
+            if stat.st_dev != device {
+                break;
+            }
+            let size = u64::try_from(stat.st_blocks)
                 .unwrap_or(0)
-                .saturating_mul(512),
-        );
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-            && let Some(child) = open_directory(&fd, name.as_os_str(), me)?
-        {
-            walk(child, device, me, total)?;
+                .saturating_mul(512);
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                *total = total.saturating_add(size);
+                break;
+            }
+            match open_directory(&fd, name.as_os_str(), me) {
+                Ok(Some(child)) => {
+                    *total = total.saturating_add(size);
+                    walk(child, device, me, total)?;
+                    break;
+                }
+                Ok(None) => break,
+                Err(Open::Swapped) if attempt == 0 => {}
+                Err(_) => return Err(()),
+            }
         }
     }
     Ok(())
@@ -387,6 +410,30 @@ mod tests {
             std::fs::metadata(&odd).unwrap().permissions().mode() & 0o700,
             0o700
         );
+    }
+
+    #[test]
+    fn a_name_that_is_a_link_or_a_file_is_told_from_one_that_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).unwrap();
+        let parent = rustix::fs::open(
+            dir.path(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let me = rustix::process::geteuid().as_raw();
+        for name in ["file", "link"] {
+            let got = open_directory(&parent, std::ffi::OsStr::new(name), me);
+            assert_eq!(got.err(), Some(Open::Swapped), "{name}");
+        }
+        assert!(matches!(
+            open_directory(&parent, std::ffi::OsStr::new("gone"), me),
+            Ok(None)
+        ));
+        // A link or a file in the tree is counted as itself, and is no failure.
+        assert!(measure_tree(dir.path()) < u64::MAX);
     }
 
     #[test]
