@@ -478,14 +478,37 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// The backends of the spaces a rebuild by image would take now, for
     /// the protections the API checks first (C141(6)).
-    pub async fn backends_of_image_rebuild(&self, image: &str) -> Result<BTreeSet<String>> {
+    /// Only spaces `by` may open count: a space it cannot open is as good as
+    /// absent.
+    pub async fn backends_of_image_rebuild(
+        &self,
+        image: &str,
+        by: UserId,
+    ) -> Result<BTreeSet<String>> {
         let mut on = BTreeSet::new();
         for space in self.spaces_on_older_image(image).await? {
+            if !self.rebuild_may_name(by, &space).await? {
+                continue;
+            }
             if let Some((backend, _)) = self.image_of_active(&space).await? {
                 on.insert(backend);
             }
         }
         Ok(on)
+    }
+
+    /// Whether a rebuild by `by` may name the space: false when the account
+    /// cannot open it, and then the space must answer as one that does not
+    /// exist. Without a check set, every space may be named.
+    pub async fn rebuild_may_name(&self, by: UserId, space: &Space) -> Result<bool> {
+        let Some(check) = self.inner.may_rebuild.get() else {
+            return Ok(true);
+        };
+        match check.may_rebuild(by, Some(space.id)).await {
+            Some(RebuildMay::CannotOpen) => Ok(false),
+            Some(_) => Ok(true),
+            None => Err(StoreError::Unavailable("the roles cannot be read".to_owned()).into()),
+        }
     }
 
     /// Why a space is not rebuilt, if it is not. Asked when the rebuild

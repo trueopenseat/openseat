@@ -814,6 +814,8 @@ mod tests {
         // `admin` now; reviews ask the evaluation when they carry it out
         // (the review's own rule for a person's sign-in).
         ("mod.rs", "rules::holds_admin(&p.subject())"),
+        // These two are access checks, kept by hand: changes of accounts,
+        // groups, integrations and backends are admin-only until AC5.
         ("reviews.rs", "rules::holds_admin(&caller.p.subject())"),
         ("reviews.rs", "rules::holds_admin(&person.subject())"),
         // The name of a server role in the words of a review's change.

@@ -642,7 +642,9 @@ async fn a_write_is_allowed_when_a_group_lifts_the_reach_that_held_a_rule_down()
     };
     assert_eq!(write().await, 403);
     group_with_role(&f, "publishers", vwr_id, "publisher").await;
-    assert_ne!(write().await, 403);
+    // The check lets the write through: the secret is not set, so the
+    // answer is the handler's own, not found.
+    assert_eq!(write().await, 404);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -701,6 +703,87 @@ async fn a_rebuild_asks_for_space_deploy_in_each_space_through_the_hub() {
         .await
         .unwrap();
     assert_eq!(passed.spaces[0].reason.as_deref(), Some(NO_ACTIVE_VERSION));
+}
+
+/// A rebuild names no space its caller cannot open: through the Hub a hidden
+/// space answers exactly as one that does not exist, in each refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_through_the_hub_answers_for_a_hidden_space_as_for_a_missing_one() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "secret").await;
+    // An account made an administrator for its token, and a publisher after.
+    let made = send(
+        &f,
+        "POST",
+        "/api/v1/users",
+        &f.admin,
+        serde_json::json!({"name": "pub-plain", "role": "admin"}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token = token_for(&f.app, "pub-plain", &otp, true).await;
+    let mut user = f
+        .app
+        .store
+        .user_by_name("pub-plain")
+        .await
+        .unwrap()
+        .unwrap();
+    let plain_id = user.id;
+    user.role = openseat_store::model::ServerRole::Publisher;
+    f.app.store.update_user(&user).await.unwrap();
+    insert_server_role(
+        &f,
+        K5,
+        "rebuilder",
+        PermSet::of(&[Perm::ServerRebuildsManage]),
+        None,
+    )
+    .await;
+    group_with_role(&f, "rebuilders", plain_id, K5).await;
+    for body in [
+        |name: &str| serde_json::json!({"spaces": [name], "to_backend": "zzz"}),
+        |name: &str| serde_json::json!({"spaces": [name]}),
+    ] {
+        let hidden = send(
+            &f,
+            "POST",
+            "/api/v1/admin/rebuilds",
+            &token,
+            body("secret").to_string(),
+        )
+        .await;
+        let missing = send(
+            &f,
+            "POST",
+            "/api/v1/admin/rebuilds",
+            &token,
+            body("nowhere").to_string(),
+        )
+        .await;
+        // The route lets this caller in, so the answers are the handler's.
+        assert_ne!(
+            missing.status,
+            StatusCode::FORBIDDEN,
+            "{:?}",
+            missing.json()
+        );
+        assert_eq!(hidden.status, missing.status, "{:?}", hidden.json());
+        assert_eq!(hidden.error, missing.error);
+        // The names differ, so the texts are compared with the name taken out.
+        let text = |a: &Answer, name: &str| {
+            a.json()["message"]
+                .as_str()
+                .expect("a message")
+                .replace(name, "NAME")
+        };
+        assert_eq!(text(&hidden, "secret"), text(&missing, "nowhere"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

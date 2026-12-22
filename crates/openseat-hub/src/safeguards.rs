@@ -983,18 +983,19 @@ impl openseat_deploy::rebuild::MayRebuild for RebuildCheck {
         Box::pin(async move {
             // A Hub that is going away cannot say.
             let app = self.app.upgrade()?;
-            let allowed = app
-                .auth
-                .user_holds_server_permission(user, Perm::ServerRebuildsManage)
-                .await
-                .ok()?;
-            if !allowed {
+            let Some((server, in_space)) = app.auth.user_permissions_now(user, space).await.ok()?
+            else {
+                return Some(RebuildMay::NotAtAll);
+            };
+            if !server.contains(Perm::ServerRebuildsManage) {
                 return Some(RebuildMay::NotAtAll);
             }
-            let Some(space) = space else {
+            if space.is_none() {
                 return Some(RebuildMay::Yes);
-            };
-            let held = app.auth.user_space_permissions(user, space).await.ok()??;
+            }
+            // A space that is gone (deleted during a rebuild) is one the
+            // account cannot open.
+            let held = in_space.unwrap_or(openseat_types::permissions::PermSet::EMPTY);
             Some(if !held.contains(Perm::SpaceOpen) {
                 RebuildMay::CannotOpen
             } else if !held.contains(Perm::SpaceDeploy) {

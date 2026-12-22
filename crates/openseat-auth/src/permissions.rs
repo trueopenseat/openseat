@@ -448,6 +448,8 @@ pub struct RoleWatch {
     reading: tokio::sync::Mutex<()>,
     max_stale: Millis,
     admin_by_group: bool,
+    /// The longest a load or a poll may take, the wait for the lock included.
+    limit: std::time::Duration,
 }
 
 impl RoleWatch {
@@ -464,7 +466,14 @@ impl RoleWatch {
             reading: tokio::sync::Mutex::new(()),
             max_stale,
             admin_by_group,
+            limit: POLL_LIMIT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_limit(mut self, limit: std::time::Duration) -> RoleWatch {
+        self.limit = limit;
+        self
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, WatchState> {
@@ -481,8 +490,22 @@ impl RoleWatch {
     /// snapshot whose two revisions agree, and answers the revision now
     /// held.
     pub async fn load(&self, source: &impl RoleSource, now: Millis) -> StoreResult<i64> {
-        let _reading = self.reading.lock().await;
-        self.load_held(source, now).await
+        // The wait for the lock and the read share one limit: a read that
+        // hangs is a failed read, and the snapshot may go stale.
+        match tokio::time::timeout(self.limit, async {
+            let _reading = self.reading.lock().await;
+            self.load_held(source, now).await
+        })
+        .await
+        {
+            Ok(done) => done,
+            Err(_) => {
+                self.mark_failed(now);
+                Err(StoreError::Unavailable(
+                    "the roles were not read in time".to_owned(),
+                ))
+            }
+        }
     }
 
     async fn load_held(&self, source: &impl RoleSource, now: Millis) -> StoreResult<i64> {
@@ -512,8 +535,11 @@ impl RoleWatch {
     /// Reads the revision. A good read sets the time; a revision other than
     /// the held one loads. True when it swapped.
     pub async fn poll(&self, source: &impl RoleSource, now: Millis) -> bool {
-        let _reading = self.reading.lock().await;
-        match tokio::time::timeout(POLL_LIMIT, self.poll_held(source, now)).await {
+        let limited = async {
+            let _reading = self.reading.lock().await;
+            self.poll_held(source, now).await
+        };
+        match tokio::time::timeout(self.limit, limited).await {
             Ok(swapped) => swapped,
             // A database that does not answer in time is a failed poll.
             Err(_) => {
@@ -1032,35 +1058,27 @@ pub(crate) mod tests {
         assert!(watch.current(0).is_some());
     }
 
-    /// Two reads of the roles, the first slow: the one that began later is
-    /// the one that stays, as when a change and a poll meet.
+    tokio::task_local! {
+        /// Which of two readers asks: 1 is the slow one that began first.
+        static READER: u8;
+    }
+
+    /// Two reads of the roles: the first slow and consistent at revision 1,
+    /// the second fast and consistent at 2. The one that began later is the
+    /// one that must stay, as when a change and a poll meet.
     struct Ordered {
-        revisions: Mutex<Vec<i64>>,
-        calls: Mutex<usize>,
         first: Vec<RoleRow>,
         second: Vec<RoleRow>,
     }
 
     impl RoleSource for Ordered {
         fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>> {
-            Box::pin(async move {
-                let mut queue = self.revisions.lock().unwrap();
-                Ok(if queue.len() > 1 {
-                    queue.remove(0)
-                } else {
-                    queue[0]
-                })
-            })
+            Box::pin(async move { Ok(if READER.get() == 1 { 1 } else { 2 }) })
         }
 
         fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>> {
             Box::pin(async move {
-                let call = {
-                    let mut calls = self.calls.lock().unwrap();
-                    *calls += 1;
-                    *calls
-                };
-                if call == 1 {
+                if READER.get() == 1 {
                     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                     Ok((self.first.clone(), Vec::new()))
                 } else {
@@ -1073,20 +1091,51 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_older_read_is_never_swapped_in_after_a_newer_one() {
         let source = Ordered {
-            revisions: Mutex::new(vec![1, 1, 2, 2]),
-            calls: Mutex::new(0),
             first: seeded_rows(),
             second: custom_rows(),
         };
         let watch = RoleWatch::new(300_000, false);
-        let (a, b) = tokio::join!(watch.load(&source, 0), async {
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            watch.load(&source, 1).await
-        });
+        let (a, b) = tokio::join!(
+            READER.scope(1, watch.load(&source, 0)),
+            READER.scope(2, async {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                watch.load(&source, 1).await
+            })
+        );
         a.unwrap();
         b.unwrap();
         assert_eq!(watch.held().revision(), 2);
         assert!(watch.held().server(K3).is_some());
+    }
+
+    /// A source that never answers.
+    struct Hung;
+
+    impl RoleSource for Hung {
+        fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_hangs_is_a_failed_one_and_the_snapshot_goes_stale() {
+        const MINUTE: Millis = 60_000;
+        let fake = Fake::new();
+        let watch =
+            RoleWatch::new(5 * MINUTE, false).with_limit(std::time::Duration::from_millis(50));
+        watch.load(&fake, 0).await.unwrap();
+        assert!(watch.current(0).is_some());
+        // A poll that hangs ends at its limit and counts as a failure.
+        assert!(!watch.poll(&Hung, MINUTE).await);
+        assert!(watch.failing());
+        // A load that hangs is an error and a failure too.
+        assert!(watch.load(&Hung, 2 * MINUTE).await.is_err());
+        assert!(watch.current(3 * MINUTE).is_some());
+        assert!(watch.current(7 * MINUTE).is_none());
     }
 
     #[tokio::test]

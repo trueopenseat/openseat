@@ -6,7 +6,7 @@ use super::{ApiResult, Caller, Json, accepted, invalid, not_found, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_store::repo::{BackendRepo, SpaceRepo};
+use openseat_store::repo::SpaceRepo;
 use openseat_types::api::rebuilds::RebuildRequest;
 use openseat_types::id::RebuildId;
 use openseat_types::{Error, ErrorCode};
@@ -31,7 +31,7 @@ pub async fn create(
     // three operations is the deployer's check (`request.invalid`,
     // "moves need a kind that supports them"), with the move's others.
     if let Some(to) = &body.to_backend {
-        refuse_unless_both_move(&app, &body, to).await?;
+        refuse_unless_both_move(&app, &caller, &body, to).await?;
     }
     let backends: BTreeSet<String> = if let Some(to) = &body.to_backend {
         BTreeSet::from([to.clone()])
@@ -43,18 +43,11 @@ pub async fn create(
         // The backends that hold a space the rebuild by image takes, and
         // no other (C141(6)). Its refusals (`backend.image_unknown`, …)
         // come from the deployer's choice itself.
-        app.deployer.backends_of_image_rebuild(image).await?
-    } else if body.all {
-        app.store.space_counts().await?.into_keys().collect()
+        app.deployer
+            .backends_of_image_rebuild(image, caller.user_id())
+            .await?
     } else {
-        let mut on = BTreeSet::new();
-        for name in &body.spaces {
-            // A space that does not exist is refused by the rebuild.
-            if let Some(space) = app.store.space_by_name(name.as_str()).await? {
-                on.insert(app.backend_of(&space));
-            }
-        }
-        on
+        reached_backends(&app, &caller, &body).await?
     };
     for backend in backends {
         // A space on a backend that is no longer configured, or on a
@@ -83,21 +76,48 @@ pub async fn create(
     Ok(accepted(&rebuild))
 }
 
+/// The backends of the spaces a rebuild by this caller would name, for `all`
+/// or by name. A space the caller cannot open counts as one that does not
+/// exist: it adds no backend, so no refusal tells of it.
+async fn reached_backends(
+    app: &App,
+    caller: &Caller,
+    body: &RebuildRequest,
+) -> ApiResult<BTreeSet<String>> {
+    let spaces = if body.all {
+        app.store.list_spaces().await?
+    } else {
+        let mut named = Vec::new();
+        for name in &body.spaces {
+            if let Some(space) = app.store.space_by_name(name.as_str()).await? {
+                named.push(space);
+            }
+        }
+        named
+    };
+    let mut on = BTreeSet::new();
+    for space in spaces {
+        if app
+            .deployer
+            .rebuild_may_name(caller.user_id(), &space)
+            .await?
+        {
+            on.insert(app.backend_of(&space));
+        }
+    }
+    Ok(on)
+}
+
 /// `400` `request.invalid` unless the target and the backend of every
 /// space the request names, or of every space for `all`, implement the
 /// three operations of a move (C57): `systemd` and `podman` do (4.3-K).
-async fn refuse_unless_both_move(app: &App, body: &RebuildRequest, to: &str) -> ApiResult<()> {
-    let mut names: BTreeSet<String> = if body.all {
-        app.store.space_counts().await?.into_keys().collect()
-    } else {
-        let mut on = BTreeSet::new();
-        for name in &body.spaces {
-            if let Some(space) = app.store.space_by_name(name.as_str()).await? {
-                on.insert(app.backend_of(&space));
-            }
-        }
-        on
-    };
+async fn refuse_unless_both_move(
+    app: &App,
+    caller: &Caller,
+    body: &RebuildRequest,
+    to: &str,
+) -> ApiResult<()> {
+    let mut names = reached_backends(app, caller, body).await?;
     names.insert(to.to_owned());
     for name in names {
         let moves = match app.backends.get(&name) {

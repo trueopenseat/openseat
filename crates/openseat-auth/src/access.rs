@@ -586,7 +586,9 @@ mod tests {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
-                // Only what comes before the tests of a file is the file.
+                // Only what comes before the tests of a file is the file:
+                // the tests may name the old words, as this one does.
+                let text = text.split("#[cfg(test)]").next().unwrap().to_owned();
                 for name in NAMES {
                     let mut patterns = vec![
                         format!("access::{name}("),
@@ -597,9 +599,7 @@ mod tests {
                         patterns.push(format!("fn {name}("));
                     }
                     for pattern in patterns {
-                        if text.contains(&pattern)
-                            && !text.contains("fn the_old_role_functions_are_gone")
-                        {
+                        if text.contains(&pattern) {
                             found.push(format!("{}: `{pattern}`", path.display()));
                         }
                     }
