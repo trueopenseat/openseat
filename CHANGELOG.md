@@ -252,6 +252,17 @@ See the status and the known limitations in the [README](./README.md).
   which has no proxy; the Hub sends none. The host tests of Rust builds
   need `OPENSEAT_HOST_WORK` outside the checkout (the script refuses a
   directory below a `.cargo` configuration).
+- A Rust build uses the limits of `[builds.rust]` as its own: one time
+  limit (`builds.rust.timeout`) for the fetch and the compile together, and
+  `--jobs` from `builds.rust.cpu`. A build that is stopped says which key to
+  change: `restore.timeout` names `builds.rust.timeout`; a build killed for
+  memory is `restore.package_build_failed` with the cause `out_of_memory`
+  and names `builds.rust.memory`; a build stopped for disk is the new
+  `restore.disk_limit` and names `builds.rust.disk`. On the `process`
+  backend the Hub counts the scratch directory and the environment together
+  against `builds.rust.disk`, and also stops a build when the disk has less
+  than 1 GiB or 5 % free, as the helper does. The build log's compile line
+  gives the peak scratch size.
 
 ### Dashboard: the Kubernetes views
 

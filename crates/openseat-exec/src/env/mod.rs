@@ -305,6 +305,41 @@ pub fn platform_changed(record: &EnvRecord, now: &Platform) -> bool {
                 .is_some_and(|libc| now.libc.as_ref() != Some(libc)))
 }
 
+/// What one Rust build may use: the keys of `[builds.rust]` with `memory`
+/// and `cpu` taken from `[builds]` where it does not set them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RustLimits {
+    /// One time limit for the fetch and the compile together.
+    pub timeout: Duration,
+    /// The processors the build may use; Cargo is told `--jobs` of its
+    /// ceiling.
+    pub cpu: f64,
+    /// Bytes of memory.
+    pub memory: u64,
+    /// Bytes of disk for the scratch directory and the environment together.
+    pub disk: u64,
+}
+
+impl Eq for RustLimits {}
+
+impl Default for RustLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(60 * 60),
+            cpu: 4.0,
+            memory: 8 << 30,
+            disk: 20 << 30,
+        }
+    }
+}
+
+impl RustLimits {
+    /// The jobs of one Cargo: the ceiling of the processors, at least one.
+    pub fn jobs(&self) -> usize {
+        (self.cpu.ceil().clamp(1.0, 65_535.0)) as usize
+    }
+}
+
 /// Server settings that builds need.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildSettings {
@@ -330,6 +365,8 @@ pub struct BuildSettings {
     pub max_concurrent: usize,
     /// How many of them may be Rust builds (`builds.rust.concurrent`).
     pub max_rust_concurrent: usize,
+    /// What one Rust build may use (`[builds.rust]`).
+    pub rust_limits: RustLimits,
     /// The backend kind, which is part of every key.
     pub backend: String,
     /// Variables added to every build's environment by the operator, such
@@ -363,6 +400,7 @@ impl Default for BuildSettings {
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,
             max_rust_concurrent: 1,
+            rust_limits: RustLimits::default(),
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
             python_scripts: Vec::new(),
@@ -410,9 +448,49 @@ pub struct BuildJob {
     /// disk. Set for a Rust build only; the `process` backend measures it
     /// (`builds.rust.disk`), and the helper's `watch-disk` does on `systemd`.
     pub disk_limit: Option<u64>,
+    /// What the `process` backend measures besides the scratch directory,
+    /// and where it leaves the largest figure it saw.
+    pub watch: Option<DiskWatch>,
     /// What a sandbox that holds the commands needs of a Rust build: the
     /// phase, the toolchain and the selection. `None` for every other kind.
     pub rust: Option<openseat_types::helper_protocol::RustStart>,
+}
+
+/// The largest size a build's directories had at one of the measures.
+#[derive(Clone, Debug, Default)]
+pub struct Peak(pub Arc<AtomicU64>);
+
+impl PartialEq for Peak {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Peak {}
+
+/// The environment directory a build's disk measure counts with the scratch
+/// directory (`builds.rust.disk` is for both), and the peak it saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskWatch {
+    pub environment: PathBuf,
+    pub peak: Peak,
+}
+
+/// The free space below which a build is stopped: 1 GiB or 5 % of the
+/// disk, whichever is smaller (the helper's rule).
+pub fn reserve_for(total: u64) -> u64 {
+    (1u64 << 30).min(total / 20)
+}
+
+/// Whether the disk `dir` is on has less free than its reserve.
+#[allow(clippy::useless_conversion)] // the fields are not `u64` on every platform
+fn disk_is_low(dir: &Path) -> bool {
+    let Ok(stat) = rustix::fs::statvfs(dir) else {
+        return false;
+    };
+    let unit = u64::from(stat.f_frsize);
+    let free = stat.f_bavail.saturating_mul(unit);
+    free < reserve_for(stat.f_blocks.saturating_mul(unit))
 }
 
 /// Gives a planned environment the extra build steps of a plan.
@@ -965,12 +1043,24 @@ impl BuildRunner for LocalRunner {
                         _ = ticker.tick(), if job.disk_limit.is_some() => {
                             let limit = job.disk_limit.unwrap_or(u64::MAX);
                             let scratch = scratch_of(&job.workdir).to_path_buf();
-                            let size =
-                                tokio::task::spawn_blocking(move || measure_tree(&scratch))
-                                    .await
-                                    .unwrap_or(0);
+                            let environment = job.watch.as_ref().map(|w| w.environment.clone());
+                            let (size, low) = tokio::task::spawn_blocking(move || {
+                                let mut size = measure_tree(&scratch);
+                                if let Some(environment) = &environment {
+                                    size = size.saturating_add(measure_tree(environment));
+                                }
+                                (size, disk_is_low(&scratch))
+                            })
+                            .await
+                            .unwrap_or((0, false));
+                            if let Some(watch) = &job.watch {
+                                watch.peak.0.fetch_max(size, Ordering::Relaxed);
+                            }
+                            if low {
+                                break Err(None);
+                            }
                             if size > limit {
-                                break Err(size);
+                                break Err(Some(size));
                             }
                         }
                     }
@@ -988,7 +1078,11 @@ impl BuildRunner for LocalRunner {
                     } else {
                         format!("{:.1}", limit as f64 / (1u64 << 30) as f64)
                     };
-                    let line = if size == u64::MAX {
+                    let line = if size.is_none() {
+                        "openseat: the disk has too little free space (less than 1 GiB or \
+                         5 %); the build is stopped"
+                            .to_owned()
+                    } else if size == Some(u64::MAX) {
                         "openseat: a directory of the build could not be read, so its size is not \
                      known; it is stopped"
                             .to_owned()
@@ -1879,6 +1973,7 @@ impl EnvBuilder {
             extra: Vec::new(),
             bundle: None,
             disk_limit: None,
+            watch: None,
             rust: None,
         };
 
@@ -3496,6 +3591,7 @@ mod tests {
             extra: Vec::new(),
             bundle: None,
             disk_limit: limit,
+            watch: None,
             rust: None,
         };
         let script = "head -c 4000000 /dev/zero > big; sleep 5";
@@ -3509,6 +3605,52 @@ mod tests {
         let outcome = LocalRunner.run(&job(None, quick)).await.unwrap();
         assert_eq!(outcome, BuildOutcome::Succeeded);
         assert!(measure_tree(dir.path()) >= 4_000_000);
+    }
+
+    #[tokio::test]
+    async fn the_environment_counts_with_the_scratch_and_the_peak_is_kept() {
+        DISK_MEASURE_MS.store(50, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("scratch/project");
+        let environment = dir.path().join("env");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&environment).unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "").unwrap();
+        let peak = Peak::default();
+        let job = BuildJob {
+            build_id: BuildId::new(),
+            kind: EnvKind::RustCargo,
+            environment_key: "a".repeat(64),
+            interpreter: "/usr/bin/cargo".into(),
+            proxy_port: 0,
+            steps: vec![BuildStep {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "head -c 800000 /dev/zero > big; head -c 800000 /dev/zero > {}/big; sleep 5",
+                        environment.display()
+                    ),
+                ],
+            }],
+            env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            workdir: project.clone(),
+            log,
+            timeout: Duration::from_secs(30),
+            extra: Vec::new(),
+            bundle: None,
+            // Each alone is under the limit; together they are over it.
+            disk_limit: Some(1_200_000),
+            watch: Some(DiskWatch {
+                environment,
+                peak: peak.clone(),
+            }),
+            rust: None,
+        };
+        let outcome = LocalRunner.run(&job).await.unwrap();
+        assert_eq!(outcome, BuildOutcome::DiskLimit { step: 0 });
+        assert!(peak.0.load(Ordering::Relaxed) >= 1_600_000);
     }
 
     #[tokio::test]
@@ -3536,6 +3678,7 @@ mod tests {
             extra,
             bundle: Some(dir.path().to_path_buf()),
             disk_limit: None,
+            watch: None,
             rust: None,
         };
         let good = job(vec![

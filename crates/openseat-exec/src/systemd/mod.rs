@@ -2988,6 +2988,7 @@ mod tests {
             log: layout.data_dir().join("build.log"),
             timeout: Duration::from_secs(5),
             disk_limit: None,
+            watch: None,
             rust: None,
         }
     }

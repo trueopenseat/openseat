@@ -764,6 +764,11 @@ status and what the step wrote. The step's whole command is in the Hub's
 log, where the deployment began. That is for the operator who wrote the definition, unless
 the step reads a file of the project that is missing or wrong.
 
+A Rust build that was killed because it ran out of memory is this code too,
+and its message names `builds.rust.memory`. The detail `cause` is
+`out_of_memory`. Use fewer codegen units or no `lto` in the release profile,
+or ask the operator to raise the key.
+
 ### `restore.unsupported_source`
 
 HTTP none. Fault: bundle.
@@ -809,6 +814,18 @@ its working directory, so that file would change the build, also while it
 fetches. The message names the file. The operator removes it, or moves the
 Hub's data directory to a place where no directory above it holds one.
 
+### `restore.disk_limit`
+
+HTTP none. Fault: bundle.
+
+A Rust build wrote more than `builds.rust.disk` into its scratch directory
+and its environment together, or the disk it works on had less free space
+than the reserve (1 GiB or 5 % of the disk, whichever is smaller), and it was
+stopped. The limit is measured every 15 seconds, so a build may pass it by a
+little before it is stopped. A directory of the build that could not be read
+is counted as over the limit. Remove large build dependencies, or ask the
+operator to raise `builds.rust.disk` or to free space on the disk.
+
 ### `restore.interpreter_unavailable`
 
 HTTP none. Fault: operator.
@@ -843,7 +860,9 @@ HTTP none. Fault: operator.
 
 The build took longer than `builds.timeout`. Deploy again: what was
 downloaded may be cached. If it repeats, the operator raises
-`builds.timeout`, or `builds.cpu` and `builds.memory`.
+`builds.timeout`, or `builds.cpu` and `builds.memory`. A Rust build has its
+own limit, `builds.rust.timeout`, for the fetch and the compile together; the
+message says which key to raise.
 
 ### `restore.build_note_unknown`
 

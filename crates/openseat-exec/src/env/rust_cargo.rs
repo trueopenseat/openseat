@@ -652,10 +652,11 @@ fn job_of(
         env,
         workdir: dirs.project.clone(),
         log: log.to_path_buf(),
-        timeout: settings.timeout,
+        timeout: settings.rust_limits.timeout,
         extra: Vec::new(),
         bundle: None,
         disk_limit: None,
+        watch: None,
         rust: Some(rust_start(rust, phase)),
     }
 }
@@ -908,6 +909,54 @@ fn fetched(cargo_home: &Path) -> (u64, u64) {
     (crates, bytes)
 }
 
+/// The error of a build that was stopped for time, memory or disk. Each
+/// says which key of `[builds.rust]` to change.
+fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Error {
+    match outcome {
+        super::BuildOutcome::OutOfMemory { .. } => Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            format!(
+                "the Rust build ran out of memory (builds.rust.memory, {} GiB). Use fewer codegen-units or no lto in the release profile, or ask the operator to raise the key",
+                gib(limits.memory)
+            ),
+        )
+        .with_detail(serde_json::json!({ "cause": "out_of_memory" })),
+        super::BuildOutcome::DiskLimit { .. } => Error::new(
+            ErrorCode::RestoreDiskLimit,
+            format!(
+                "the Rust build wrote more than {} GiB (builds.rust.disk), or the disk had too little free space, and it was stopped; the build log says which. Remove large build dependencies, or ask the operator to raise the key or to free space",
+                gib(limits.disk)
+            ),
+        ),
+        _ => Error::new(
+            ErrorCode::RestoreTimeout,
+            format!(
+                "the Rust build did not finish within {} (builds.rust.timeout). Raise the key, or look at the build log for what it was doing",
+                minutes(limits.timeout)
+            ),
+        ),
+    }
+}
+
+/// A limit in GiB as the messages say it.
+fn gib(bytes: u64) -> String {
+    if bytes.is_multiple_of(1 << 30) {
+        (bytes >> 30).to_string()
+    } else {
+        format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
+    }
+}
+
+/// A time limit as the messages say it.
+fn minutes(limit: std::time::Duration) -> String {
+    let secs = limit.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} minutes", secs / 60)
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
 fn mib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -1065,11 +1114,26 @@ pub(super) async fn build(
         return Err(fs_error("cannot write the Cargo configuration", e));
     }
 
-    let jobs = std::thread::available_parallelism().map_or(1, usize::from);
+    let jobs = settings.rust_limits.jobs();
     let fetch = proxy
         .as_ref()
         .and_then(|_| fetch_job(spec, &dirs, proxy_port, settings, log_path));
     let compile = compile_job(spec, &dirs, settings, log_path, jobs).ok_or_else(not_built_yet)?;
+    // Where the Hub measures the build itself (`process`), it counts the
+    // scratch directory and the environment together against
+    // `builds.rust.disk`; a sandbox is measured by its helper.
+    let peak = super::Peak::default();
+    let (mut fetch, mut compile) = (fetch, compile);
+    if !runner.sandboxed() {
+        let watch = super::DiskWatch {
+            environment: env_dir.to_path_buf(),
+            peak: peak.clone(),
+        };
+        for job in fetch.iter_mut().chain(std::iter::once(&mut compile)) {
+            job.disk_limit = Some(settings.rust_limits.disk);
+            job.watch = Some(watch.clone());
+        }
+    }
 
     // The build writes to its log file; the sink hears it from there.
     let forwarded = Arc::new(AtomicU64::new(0));
@@ -1201,16 +1265,13 @@ pub(super) async fn build(
         .clone()
         .unwrap_or_default();
 
-    match outcome?.plain() {
+    let limits = &settings.rust_limits;
+    match outcome? {
         super::BuildOutcome::Succeeded => {}
-        super::BuildOutcome::TimedOut => {
-            return Err(Error::new(
-                ErrorCode::RestoreTimeout,
-                format!(
-                    "the build did not finish within {} seconds. Raise `builds.rust.timeout`, or look at the build log for what it was doing",
-                    settings.timeout.as_secs()
-                ),
-            ));
+        stopped @ (super::BuildOutcome::TimedOut
+        | super::BuildOutcome::OutOfMemory { .. }
+        | super::BuildOutcome::DiskLimit { .. }) => {
+            return Err(stop_error(&stopped, limits));
         }
         super::BuildOutcome::Failed { step, code } => {
             let tail = super::log_tail(log_path, 4096);
@@ -1220,12 +1281,6 @@ pub(super) async fn build(
                 ProxyReport::default()
             };
             return Err(rust_failure(step, code, &tail, &report));
-        }
-        super::BuildOutcome::DiskLimit { .. } | super::BuildOutcome::OutOfMemory { .. } => {
-            return Err(Error::new(
-                ErrorCode::RestorePackageBuildFailed,
-                "the build was stopped",
-            ));
         }
     }
 
@@ -1257,12 +1312,14 @@ pub(super) async fn build(
         let size = tokio::task::spawn_blocking(move || super::measure_tree(&scratch))
             .await
             .unwrap_or(0);
-        let gib = if size == u64::MAX {
+        // The largest figure of the measures during the build, and this one.
+        let most = size.max(peak.0.load(Ordering::Relaxed));
+        let shown = if most == u64::MAX {
             "unknown".to_owned()
         } else {
-            format!("{:.1}", size as f64 / (1u64 << 30) as f64)
+            format!("{:.1}", most as f64 / (1u64 << 30) as f64)
         };
-        format!("; scratch {gib} GiB")
+        format!("; peak scratch {shown} GiB")
     };
     let line = format!(
         "compile  {compiled} crates in {} min {} s{scratch_text}",
@@ -2292,6 +2349,7 @@ mod tests {
             extra: Vec::new(),
             bundle: None,
             disk_limit: None,
+            watch: None,
             rust: None,
         }
     }
@@ -2447,5 +2505,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.message, "no close");
         assert!(!dir.join("compiled").exists());
+    }
+
+    #[test]
+    fn the_end_of_a_rust_build_names_the_key_to_change() {
+        use super::super::{BuildOutcome, RustLimits};
+        let limits = RustLimits::default();
+        let time = stop_error(&BuildOutcome::TimedOut, &limits);
+        assert_eq!(time.code, ErrorCode::RestoreTimeout);
+        assert!(time.message.contains("60 minutes (builds.rust.timeout)"));
+        let memory = stop_error(&BuildOutcome::OutOfMemory { step: 1 }, &limits);
+        assert_eq!(memory.code, ErrorCode::RestorePackageBuildFailed);
+        assert!(memory.message.contains("builds.rust.memory, 8 GiB"));
+        assert!(!memory.message.contains("vendor"));
+        assert_eq!(
+            memory.detail,
+            Some(serde_json::json!({ "cause": "out_of_memory" }))
+        );
+        let disk = stop_error(&BuildOutcome::DiskLimit { step: 1 }, &limits);
+        assert_eq!(disk.code, ErrorCode::RestoreDiskLimit);
+        assert!(disk.message.contains("20 GiB (builds.rust.disk)"));
+        assert_eq!(limits.jobs(), 4);
+        assert_eq!(RustLimits { cpu: 0.2, ..limits }.jobs(), 1);
+        assert_eq!(RustLimits { cpu: 2.5, ..limits }.jobs(), 3);
     }
 }

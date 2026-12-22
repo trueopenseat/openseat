@@ -485,6 +485,15 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
         max_rust_concurrent: config.builds.rust.concurrent as usize,
+        rust_limits: {
+            let rust = config.builds.rust.effective(&config.builds);
+            openseat_exec::env::RustLimits {
+                timeout: rust.timeout.as_std(),
+                cpu: rust.cpu,
+                memory: rust.memory.as_bytes(),
+                disk: rust.disk.as_bytes(),
+            }
+        },
         backend: backend.to_owned(),
         extra_env: build_env_from(&config.default_backend().kind, |name| {
             std::env::var(name).ok()
