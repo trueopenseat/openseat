@@ -19,6 +19,7 @@ pub mod oidc;
 #[cfg(any(test, feature = "testing"))]
 pub mod oracle;
 pub mod pam;
+pub mod permissions;
 pub mod proof;
 pub mod provider;
 pub mod recipients;

@@ -215,7 +215,9 @@ pub mod reference {
         let role = server(subject.role);
         let reach = role.map_or(PermSet::EMPTY, SeededRole::reach_set);
         let every = role.map_or(PermSet::EMPTY, SeededRole::every_space_set);
-        (granted & reach) | every
+        // A signed-in account is never below a visitor (AC4, Notes 19): a
+        // role this release does not know still opens a public space.
+        (granted & reach) | every | visitor_permissions(space)
     }
 
     /// What somebody not signed in holds in the space.
@@ -415,6 +417,28 @@ mod tests {
             Some(grid::IN.parse().unwrap()),
             Some(grid::OTHER.parse().unwrap()),
         ]
+    }
+
+    #[test]
+    fn the_seeded_snapshot_evaluates_as_the_reference_for_every_case() {
+        let roles = crate::permissions::RoleSnapshot::seeded();
+        for case in grid::cases() {
+            let (s, a) = (&case.subject, case.space.access());
+            let power = roles.power(s.role, &s.groups);
+            let l = &case.label;
+            assert_eq!(power.server, reference::server_permissions(s.role), "{l}");
+            assert_eq!(
+                power.in_space(roles.granted(s.user_id, &s.groups, &a), &a),
+                reference::space_permissions(s, &a),
+                "{l}"
+            );
+            let named = roles.granted_by_name(s.user_id, &s.groups, &a) & power.reach;
+            assert_eq!(
+                named,
+                reference::named_permissions(s.user_id, s.role, &s.groups, a.rules),
+                "{l}"
+            );
+        }
     }
 
     #[test]
