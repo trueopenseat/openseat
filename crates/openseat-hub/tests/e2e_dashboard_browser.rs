@@ -2224,7 +2224,7 @@ fn the_live_regions_are_there_from_the_first_paint_and_are_kept_across_screens()
     // What the test provoked: the blocked script (twice, as the request and as
     // the console says it), the 404 of a space that is not there and the 503 it
     // made the Hub give.
-    let mut expected = vec![
+    let expected = vec![
         "failed: /assets/app.js net::ERR_FAILED".to_owned(),
         "Failed to load resource: net::ERR_FAILED".to_owned(),
         refused("404 (Not Found)"),
@@ -2291,7 +2291,7 @@ fn a_refusal_shows_the_hubs_message_its_code_and_a_link_to_its_entry() {
     );
     assert_eq!(fresh["buttons"], json!(["Sign in again"]), "{seen}");
     // The four refusals the script made the Hub give: two 403 and two 500.
-    let mut expected = vec![
+    let expected = vec![
         refused("403 (Forbidden)"),
         refused("403 (Forbidden)"),
         refused("500 (Internal Server Error)"),
