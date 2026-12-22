@@ -378,9 +378,8 @@ pub fn watch_disk(
     peak = peak.max(measure());
     // For the Hub's log, which cannot read the build user's directories.
     let (crates, bytes) = fetched_crates(dirs);
-    if crates > 0 {
-        eprintln!("openseat: fetched {crates} crates, {bytes} bytes");
-    }
+    // Always: a Hub that finds no such line knows the helper is older.
+    eprintln!("openseat: fetched {crates} crates, {bytes} bytes");
     eprintln!("openseat: peak scratch {peak}");
     status
 }

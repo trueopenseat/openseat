@@ -274,19 +274,6 @@ See the status and the known limitations in the [README](./README.md).
   directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
   and its spec names no interpreter. The spec hash still covers the toolchain
   the version was built with, so a new toolchain is a new hash.
-- New built-in types `rust` (a web service) and `script-rust` (a job), and
-  `rust_cargo(...)` for definitions, an environment for a program that
-  Cargo builds from `Cargo.lock`. The types read the choices from
-  `[runtime]`: `package`, `bin`, `features`, `default_features`, `profile`,
-  `rust`, `vendor` and, for the service, `health`. `rust` is detected by a
-  web framework in `[dependencies]`. A Rust environment takes no `build`
-  steps.
-- A Rust deployment waits until every node of a cluster runs this release.
-  While a node of an earlier release is a member, a deployment of Rust
-  content, and a rollback to a version of it, is refused with the new code
-  `plan.cluster_mixed` (HTTP 409), naming the nodes; finish the upgrade and
-  deploy again.
-
 - A Rust build can use a private Cargo registry.
   `[[repositories.cargo_registries]]` lists each one with its `name`, its
   `index` and an optional `token_file` (root's, mode 0600, in directories
@@ -294,7 +281,6 @@ See the status and the known limitations in the [README](./README.md).
   token to the fetch step only, as a systemd credential, and
   `shim cargo-credential <name>` prints it for Cargo. The helper protocol
   is version 8.
-
 - A Rust project can bring its dependencies in a vendor directory
   (`[runtime] vendor`). The build then uses no network at all: the Hub
   writes the Cargo configuration so that crates.io, every git source of the
@@ -308,6 +294,18 @@ See the status and the known limitations in the [README](./README.md).
   the lockfile's checksums, only the mirror's host is needed at plan, and a
   download host the mirror names that is not allowed fails the fetch with
   `restore.repository_denied` and names that host.
+- New built-in types `rust` (a web service) and `script-rust` (a job), and
+  `rust_cargo(...)` for definitions, an environment for a program that
+  Cargo builds from `Cargo.lock`. The types read the choices from
+  `[runtime]`: `package`, `bin`, `features`, `default_features`, `profile`,
+  `rust`, `vendor` and, for the service, `health`. `rust` is detected by a
+  web framework in `[dependencies]`. A Rust environment takes no `build`
+  steps.
+- A Rust deployment waits until every node of a cluster runs this release.
+  While a node of an earlier release is a member, a deployment of Rust
+  content, and a rollback to a version of it, is refused with the new code
+  `plan.cluster_mixed` (HTTP 409), naming the nodes; finish the upgrade and
+  deploy again.
 
 - Rust builds can fetch crates from the private registries listed in
   `[[repositories.cargo_registries]]`. The Hub writes the registry's index

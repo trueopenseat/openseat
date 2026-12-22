@@ -364,8 +364,9 @@ pub struct BuildSettings {
     /// The program Cargo asks for a private registry's token. Never set
     /// from the configuration: a test of the whole flow names its own.
     pub credential_shim: String,
-    /// The ports a Rust build's own proxy lets Cargo connect to. Port 443
-    /// outside tests, which cannot bind it.
+    /// The ports a Rust build's own proxy lets Cargo connect to. It applies
+    /// on the `process` backend only, and exists for tests, which cannot
+    /// bind port 443. A port below 1024 other than 443 is refused.
     pub proxy_ports: Vec<u16>,
     /// The time limit of one build.
     pub timeout: Duration,

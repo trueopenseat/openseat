@@ -542,6 +542,35 @@ async fn a_download_host_the_proxy_refuses_fails_the_fetch_naming_it() {
     assert!(e.message.contains("during the fetch"), "{}", e.message);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_privileged_proxy_port_is_refused() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_privileged_proxy_port_is_refused") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    let b = EnvBuilder::new(
+        Layout::new(tmp.path().join("data"), tmp.path().join("run")),
+        BuildSettings {
+            rust: vec![Interpreter {
+                version: toolchain.release.clone(),
+                path: toolchain.cargo.clone(),
+            }],
+            proxy_ports: vec![443, 80],
+            ..BuildSettings::default()
+        },
+    );
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let e = b
+        .prepare(spec, LogSink::discard(), &LocalRunner)
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("privileged port 80"), "{}", e.message);
+}
+
 /// The shim built in this workspace. A shim a test run has built next to
 /// the tests is used as it is. Otherwise it is built once into a directory
 /// of its own under `CARGO_TARGET_TMPDIR`, never into the target directory
