@@ -129,18 +129,22 @@ pub async fn put(
 ) -> ApiResult<Response> {
     let group = by_name(&app, &name).await?;
     let members = member_ids(&app, &body.members).await?;
-    let mut group = app
-        .auth
-        .update_group(&caller.p, group.id, revision, &body.name, &members)
-        .await?;
+    // The role is set first: a role that cannot be given leaves the group
+    // as it was read, members included.
+    let mut revision = revision;
     if let Some(role) = &body.role
         && *role != role_name(&app, group.id).await?
     {
-        group = app
+        revision = app
             .auth
-            .set_group_role(&caller.p, group.id, group.revision, role.as_deref())
-            .await?;
+            .set_group_role(&caller.p, group.id, revision, role.as_deref())
+            .await?
+            .revision;
     }
+    let group = app
+        .auth
+        .update_group(&caller.p, group.id, revision, &body.name, &members)
+        .await?;
     Ok(ok(&group_out(&app, group).await?))
 }
 

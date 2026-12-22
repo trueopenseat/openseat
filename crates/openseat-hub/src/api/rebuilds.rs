@@ -158,7 +158,7 @@ pub async fn get(
     let mut shown = Vec::with_capacity(rebuild.spaces.len());
     for entry in std::mem::take(&mut rebuild.spaces) {
         let may = match app.store.space_by_name(entry.space.as_str()).await? {
-            Some(space) => may_open(&app, &caller, &space).await?,
+            Some(space) => opens_now(&app, &caller, &space).await?,
             // A space that is gone cannot be opened by anybody.
             None => false,
         };
@@ -171,7 +171,7 @@ pub async fn get(
 }
 
 /// Whether the caller holds `space.open` in the space, by its roles now.
-pub async fn may_open(
+pub async fn opens_now(
     app: &App,
     caller: &Caller,
     space: &openseat_store::model::Space,
