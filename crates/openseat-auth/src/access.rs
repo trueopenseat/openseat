@@ -183,66 +183,16 @@ where
 {
     spaces
         .into_iter()
-        .filter(|(space, rules)| may_open(who, &SpaceAccess::of(space, rules)))
+        .filter(|(space, rules)| {
+            let access = SpaceAccess::of(space, rules);
+            match who {
+                Who::Anonymous => visitor_permissions(&access),
+                Who::User(subject) => space_permissions(subject, &access),
+            }
+            .contains(Perm::SpaceOpen)
+        })
         .map(|(space, _)| space)
         .collect()
-}
-
-// The functions below are the old role checks, as wrappers over the
-// evaluation. Each is kept until the Hub's callers are moved (AC4, Task G5).
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
-    my_role(subject, space)
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn named_role(
-    user: UserId,
-    role: ServerRole,
-    groups: &[GroupId],
-    rules: &[AccessRule],
-) -> Option<SpaceRole> {
-    let subject = Subject::seeded(user, role, groups.to_vec());
-    highest_role(&subject.roles, named_permissions(&subject, rules))
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn without_admin_role(subject: &Subject) -> Subject {
-    limited(subject)
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn may_open(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
-    match who {
-        Who::Anonymous => visitor_permissions(space).contains(Perm::SpaceOpen),
-        Who::User(subject) => space_permissions(subject, space).contains(Perm::SpaceOpen),
-    }
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn may_deploy(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
-    space_permissions(subject, space).contains(Perm::SpaceDeploy)
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn may_change_settings(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
-    space_permissions(subject, space).contains(Perm::SpaceSettingsEdit)
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn may_manage_access(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
-    space_permissions(subject, space).contains(Perm::SpaceAccessManage)
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn may_administer(subject: &Subject) -> bool {
-    holds_admin(subject)
-}
-
-/// Kept until the Hub's callers are moved (AC4, Task G5).
-pub fn may_create_space(subject: &Subject) -> bool {
-    server_permissions(subject).contains(Perm::ServerSpacesCreate)
 }
 
 #[cfg(test)]
@@ -250,6 +200,51 @@ mod tests {
     use super::*;
     use openseat_store::model::Principal;
     use openseat_types::id::SpaceId;
+
+    // What the nine role checks of before the evaluation answered, asked of
+    // the evaluation, for the table of this module.
+
+    fn role_in(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
+        my_role(subject, space)
+    }
+
+    fn opens(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
+        match who {
+            Who::Anonymous => visitor_permissions(space),
+            Who::User(subject) => space_permissions(subject, space),
+        }
+        .contains(Perm::SpaceOpen)
+    }
+
+    fn deploys(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        space_permissions(subject, space).contains(Perm::SpaceDeploy)
+    }
+
+    fn changes_settings(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        space_permissions(subject, space).contains(Perm::SpaceSettingsEdit)
+    }
+
+    fn manages_access(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        space_permissions(subject, space).contains(Perm::SpaceAccessManage)
+    }
+
+    fn administers(subject: &Subject) -> bool {
+        holds_admin(subject)
+    }
+
+    fn creates_space(subject: &Subject) -> bool {
+        server_permissions(subject).contains(Perm::ServerSpacesCreate)
+    }
+
+    fn named_highest(
+        user: UserId,
+        role: ServerRole,
+        groups: &[GroupId],
+        rules: &[AccessRule],
+    ) -> Option<SpaceRole> {
+        let subject = Subject::seeded(user, role, groups.to_vec());
+        highest_role(&subject.roles, named_permissions(&subject, rules))
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Grant {
@@ -370,34 +365,26 @@ mod tests {
                     };
                     let case = format!("{role:?} {grant:?} {via:?} {visibility:?}");
 
-                    assert_eq!(space_role(&subject, &space), expected, "{case}");
+                    assert_eq!(role_in(&subject, &space), expected, "{case}");
                     let open = visibility != Visibility::Private || expected.is_some();
-                    assert_eq!(may_open(Who::User(&subject), &space), open, "{case}");
+                    assert_eq!(opens(Who::User(&subject), &space), open, "{case}");
                     assert_eq!(
-                        may_open(Who::Anonymous, &space),
+                        opens(Who::Anonymous, &space),
                         visibility == Visibility::Public,
                         "{case}"
                     );
                     let collaborator =
                         matches!(expected, Some(SpaceRole::Collaborator | SpaceRole::Owner));
-                    assert_eq!(may_deploy(&subject, &space), collaborator, "{case}");
+                    assert_eq!(deploys(&subject, &space), collaborator, "{case}");
+                    assert_eq!(changes_settings(&subject, &space), collaborator, "{case}");
                     assert_eq!(
-                        may_change_settings(&subject, &space),
-                        collaborator,
-                        "{case}"
-                    );
-                    assert_eq!(
-                        may_manage_access(&subject, &space),
+                        manages_access(&subject, &space),
                         expected == Some(SpaceRole::Owner),
                         "{case}"
                     );
+                    assert_eq!(administers(&subject), role == ServerRole::Admin, "{case}");
                     assert_eq!(
-                        may_administer(&subject),
-                        role == ServerRole::Admin,
-                        "{case}"
-                    );
-                    assert_eq!(
-                        may_create_space(&subject),
+                        creates_space(&subject),
                         role != ServerRole::Viewer,
                         "{case}"
                     );
@@ -443,23 +430,20 @@ mod tests {
                         rules: &rules,
                     };
                     let case = format!("{grant:?} {via:?} {visibility:?}");
-                    assert_eq!(space_role(&subject, &space), None, "{case}");
+                    assert_eq!(role_in(&subject, &space), None, "{case}");
                     assert_eq!(
-                        may_open(Who::User(&subject), &space),
+                        opens(Who::User(&subject), &space),
                         visibility == Visibility::Public,
                         "{case}"
                     );
                     assert!(
-                        !may_deploy(&subject, &space) && !may_change_settings(&subject, &space),
+                        !deploys(&subject, &space) && !changes_settings(&subject, &space),
                         "{case}"
                     );
-                    assert!(!may_manage_access(&subject, &space), "{case}");
-                    assert!(
-                        !may_administer(&subject) && !may_create_space(&subject),
-                        "{case}"
-                    );
+                    assert!(!manages_access(&subject, &space), "{case}");
+                    assert!(!administers(&subject) && !creates_space(&subject), "{case}");
                     assert_eq!(
-                        named_role(
+                        named_highest(
                             subject.user_id,
                             ServerRole::Unknown,
                             &subject.groups,
@@ -493,10 +477,10 @@ mod tests {
             visibility,
             rules: &rules,
         };
-        assert_eq!(space_role(&subject, &access), None);
-        assert!(!may_open(Who::User(&subject), &access));
+        assert_eq!(role_in(&subject, &access), None);
+        assert!(!opens(Who::User(&subject), &access));
         assert_eq!(
-            named_role(
+            named_highest(
                 subject.user_id,
                 ServerRole::Publisher,
                 &subject.groups,
@@ -513,9 +497,9 @@ mod tests {
             visibility,
             rules: &rules,
         };
-        assert_eq!(space_role(&subject, &access), Some(SpaceRole::Viewer));
+        assert_eq!(role_in(&subject, &access), Some(SpaceRole::Viewer));
         assert_eq!(
-            named_role(
+            named_highest(
                 subject.user_id,
                 ServerRole::Publisher,
                 &subject.groups,
@@ -534,10 +518,10 @@ mod tests {
                 visibility,
                 rules: &[],
             };
-            assert!(may_open(Who::User(&subject), &space));
-            assert!(!may_deploy(&subject, &space));
-            assert!(!may_change_settings(&subject, &space));
-            assert!(!may_manage_access(&subject, &space));
+            assert!(opens(Who::User(&subject), &space));
+            assert!(!deploys(&subject, &space));
+            assert!(!changes_settings(&subject, &space));
+            assert!(!manages_access(&subject, &space));
         }
     }
 
@@ -559,6 +543,30 @@ mod tests {
             visibility: Visibility::Private,
             rules: &rules,
         };
-        assert_eq!(space_role(&subject, &space), Some(SpaceRole::Collaborator));
+        assert_eq!(role_in(&subject, &space), Some(SpaceRole::Collaborator));
+    }
+
+    /// The nine role checks that the evaluation replaced are not defined
+    /// again in this module: whoever asks what an account may do asks the
+    /// evaluation for its permissions.
+    #[test]
+    fn the_old_role_functions_are_gone() {
+        let source = include_str!("access.rs");
+        // Only what comes before the tests is the module itself.
+        let module = source.split("#[cfg(test)]").next().unwrap();
+        for name in [
+            "space_role",
+            "named_role",
+            "may_open",
+            "may_deploy",
+            "may_change_settings",
+            "may_manage_access",
+            "may_administer",
+            "may_create_space",
+            "without_admin_role",
+        ] {
+            let defined = format!("fn {name}(");
+            assert!(!module.contains(&defined), "`{name}` is defined again");
+        }
     }
 }

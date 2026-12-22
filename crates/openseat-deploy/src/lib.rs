@@ -220,6 +220,9 @@ pub(crate) struct Inner<S> {
     /// Asked before a space moves: whether its target is unprotected while
     /// the safeguards apply (C50, C114).
     pub(crate) unprotected_check: std::sync::OnceLock<UnprotectedCheck>,
+    /// Asked before each space of a rebuild: whether the account that
+    /// started it may still rebuild.
+    pub(crate) may_rebuild: std::sync::OnceLock<Arc<dyn rebuild::MayRebuild>>,
     /// Set once the task that polls followed sources was started.
     pub(crate) follow_started: std::sync::atomic::AtomicBool,
     pub(crate) follow_state: Mutex<follower::FollowState>,
@@ -489,6 +492,7 @@ impl<S: Store + 'static> Deployer<S> {
                 follow: std::sync::OnceLock::new(),
                 public_check: std::sync::RwLock::new(None),
                 unprotected_check: std::sync::OnceLock::new(),
+                may_rebuild: std::sync::OnceLock::new(),
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
                 follow_look: tokio::sync::Mutex::new(()),
@@ -551,6 +555,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// while the safeguards apply (C114). Only the first call counts.
     pub fn set_unprotected_check(&self, check: UnprotectedCheck) {
         let _ = self.inner.unprotected_check.set(check);
+    }
+
+    /// Sets what a rebuild asks of the account that started it, before each
+    /// of its spaces. Only the first call counts.
+    pub fn set_may_rebuild(&self, check: Arc<dyn rebuild::MayRebuild>) {
+        let _ = self.inner.may_rebuild.set(check);
     }
 
     /// Uploads and where bundles are on disk.

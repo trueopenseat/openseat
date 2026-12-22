@@ -485,6 +485,47 @@ mod tests {
         assert_eq!(grid::scope_sets().len(), 65);
     }
 
+    use crate::access::Subject;
+    use openseat_store::model::AccessRule;
+    use openseat_types::id::GroupId;
+    use openseat_types::permissions::PermSet;
+
+    /// The permission asked of the evaluation, as a check was asked before.
+    fn holds(s: &Subject, a: &SpaceAccess<'_>, perm: Perm) -> bool {
+        access::space_permissions(s, a).contains(perm)
+    }
+
+    fn opens(who: Who<'_>, a: &SpaceAccess<'_>) -> bool {
+        match who {
+            Who::Anonymous => access::visitor_permissions(a),
+            Who::User(s) => access::space_permissions(s, a),
+        }
+        .contains(Perm::SpaceOpen)
+    }
+
+    /// The highest seeded space role whose set the account is named for.
+    fn named_highest(
+        user: UserId,
+        role: ServerRole,
+        groups: &[GroupId],
+        rules: &[AccessRule],
+    ) -> Option<SpaceRole> {
+        let s = Subject::seeded(user, role, groups.to_vec());
+        let named: PermSet = access::named_permissions(&s, rules);
+        let seeded = crate::permissions::RoleSnapshot::seeded();
+        [
+            (SpaceRole::Owner, "owner"),
+            (SpaceRole::Collaborator, "collaborator"),
+            (SpaceRole::Viewer, "viewer"),
+        ]
+        .into_iter()
+        .find(|(_, key)| {
+            let set = seeded.space(key).map(|e| e.perms).unwrap();
+            !named.is_empty() && named.is_superset(set)
+        })
+        .map(|(role, _)| role)
+    }
+
     #[test]
     fn the_kept_copies_follow_the_functions_in_use_for_a_role_this_release_does_not_know() {
         for case in grid::cases() {
@@ -503,31 +544,35 @@ mod tests {
                     rules: &rules,
                 };
                 let l = format!("{server:?} {}", case.label);
-                assert_eq!(kept::space_role(&s, &a), access::space_role(&s, &a), "{l}");
+                assert_eq!(kept::space_role(&s, &a), access::my_role(&s, &a), "{l}");
                 assert_eq!(
                     kept::may_open(Who::User(&s), &a),
-                    access::may_open(Who::User(&s), &a),
+                    opens(Who::User(&s), &a),
                     "{l}"
                 );
-                assert_eq!(kept::may_deploy(&s, &a), access::may_deploy(&s, &a), "{l}");
+                assert_eq!(
+                    kept::may_deploy(&s, &a),
+                    holds(&s, &a, Perm::SpaceDeploy),
+                    "{l}"
+                );
                 assert_eq!(
                     kept::may_manage_access(&s, &a),
-                    access::may_manage_access(&s, &a),
+                    holds(&s, &a, Perm::SpaceAccessManage),
                     "{l}"
                 );
-                assert_eq!(kept::may_administer(&s), access::may_administer(&s), "{l}");
+                assert_eq!(kept::may_administer(&s), access::holds_admin(&s), "{l}");
                 assert_eq!(
                     kept::may_create_space(&s),
-                    access::may_create_space(&s),
+                    access::server_permissions(&s).contains(Perm::ServerSpacesCreate),
                     "{l}"
                 );
                 assert_eq!(
                     kept::named_role(s.user_id, s.role, &s.groups, &rules),
-                    access::named_role(s.user_id, s.role, &s.groups, &rules),
+                    named_highest(s.user_id, s.role, &s.groups, &rules),
                     "{l}"
                 );
                 if server == ServerRole::Unknown {
-                    assert_eq!(access::space_role(&s, &a), None, "{l}");
+                    assert_eq!(access::my_role(&s, &a), None, "{l}");
                     // Only the three permissions every enabled account holds
                     // (AC-44): the account still signs in and may read and
                     // edit itself and make its own tokens, but its role
@@ -543,32 +588,36 @@ mod tests {
         for case in grid::cases() {
             let (s, a) = (&case.subject, case.space.access());
             let l = &case.label;
-            assert_eq!(kept::space_role(s, &a), access::space_role(s, &a), "{l}");
+            assert_eq!(kept::space_role(s, &a), access::my_role(s, &a), "{l}");
             assert_eq!(
                 kept::may_open(Who::User(s), &a),
-                access::may_open(Who::User(s), &a),
+                opens(Who::User(s), &a),
                 "{l}"
             );
             assert_eq!(
                 kept::may_open(Who::Anonymous, &a),
-                access::may_open(Who::Anonymous, &a),
+                opens(Who::Anonymous, &a),
                 "{l}"
             );
-            assert_eq!(kept::may_deploy(s, &a), access::may_deploy(s, &a), "{l}");
+            assert_eq!(
+                kept::may_deploy(s, &a),
+                holds(s, &a, Perm::SpaceDeploy),
+                "{l}"
+            );
             assert_eq!(
                 kept::may_change_settings(s, &a),
-                access::may_change_settings(s, &a),
+                holds(s, &a, Perm::SpaceSettingsEdit),
                 "{l}"
             );
             assert_eq!(
                 kept::may_manage_access(s, &a),
-                access::may_manage_access(s, &a),
+                holds(s, &a, Perm::SpaceAccessManage),
                 "{l}"
             );
-            assert_eq!(kept::may_administer(s), access::may_administer(s), "{l}");
+            assert_eq!(kept::may_administer(s), access::holds_admin(s), "{l}");
             assert_eq!(
                 kept::may_create_space(s),
-                access::may_create_space(s),
+                access::server_permissions(s).contains(Perm::ServerSpacesCreate),
                 "{l}"
             );
             // The subject without a fresh sign-in is the old one with the
@@ -588,7 +637,7 @@ mod tests {
             let groups = &s.groups;
             assert_eq!(
                 kept::named_role(s.user_id, s.role, groups, &case.space.rules),
-                access::named_role(s.user_id, s.role, groups, &case.space.rules),
+                named_highest(s.user_id, s.role, groups, &case.space.rules),
                 "{l}"
             );
         }

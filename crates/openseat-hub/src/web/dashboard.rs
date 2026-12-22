@@ -234,7 +234,7 @@ async fn fresh_person(
     };
     // Only an administrator has anything to prove here: the proof opens
     // nothing for anyone else.
-    if !openseat_auth::access::may_administer(&p.subject()) {
+    if !openseat_auth::access::holds_admin(&p.subject()) {
         return Err(fresh_page(
             app,
             ctx,

@@ -1131,6 +1131,67 @@ async fn a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_drive
     );
 }
 
+/// A Hub gives the deployer what decides whether the account that started a
+/// rebuild may go on: an account that is no administrator but holds the
+/// permission through a group goes on, and one the check refuses is skipped
+/// with the text of the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_goes_on_while_the_check_it_is_given_allows_the_account_and_stops_when_it_does_not()
+ {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// What the check answers: 0 yes, 1 no, 2 cannot say.
+    struct Check(Arc<AtomicU8>);
+    impl openseat_deploy::rebuild::MayRebuild for Check {
+        fn may_rebuild(
+            &self,
+            _user: UserId,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>>
+        {
+            let answer = self.0.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match answer {
+                    0 => Some(true),
+                    1 => Some(false),
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    // An account that is no administrator at all.
+    let mut user = hub.store.user(admin).await.unwrap().unwrap();
+    user.role = ServerRole::Viewer;
+    hub.store.update_user(&user).await.unwrap();
+    deployed(&hub, "a").await;
+    deployed(&hub, "b").await;
+    let answer = Arc::new(AtomicU8::new(0));
+    hub.deployer
+        .set_may_rebuild(Arc::new(Check(Arc::clone(&answer))));
+    let first = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&ended(&hub, first.id).await, "a"),
+        RebuildSpaceState::Succeeded
+    );
+    answer.store(1, Ordering::SeqCst);
+    let second = hub
+        .deployer
+        .start_rebuild(admin, named(&["b"]))
+        .await
+        .unwrap();
+    let second = ended(&hub, second.id).await;
+    assert_eq!(state_of(&second, "b"), RebuildSpaceState::Skipped);
+    assert_eq!(second.spaces[0].reason.as_deref(), Some(NO_LONGER_ADMIN));
+    assert!(NO_LONGER_ADMIN.contains("no longer allowed to rebuild"));
+}
+
 /// An administrator who is demoted or disabled during a rebuild deploys
 /// no further space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4744,8 +4744,9 @@ const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
 
 #[tokio::test]
 async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
-    use crate::access::{SpaceAccess, Who, may_create_space, may_open};
+    use crate::access::{SpaceAccess, server_permissions, space_permissions};
     use openseat_store::testing_roles::{self, KeyAt};
+    use openseat_types::permissions::Perm;
     let hub = hub().await;
     let carol = hub.user("carol", ServerRole::Publisher).await;
     let mine = hub.space("mine", &carol, Visibility::Private).await;
@@ -4783,12 +4784,12 @@ async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
     let err = crate::admin::require_admin(&principal).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
     let subject = principal.subject();
-    assert!(!may_create_space(&subject));
+    assert!(!server_permissions(&subject).contains(Perm::ServerSpacesCreate));
     let no_rules = [];
     for (space, opens) in [(&mine, false), (&open, false), (&shown, true)] {
         let access = SpaceAccess::of(space, &no_rules);
         assert_eq!(
-            may_open(Who::User(&subject), &access),
+            space_permissions(&subject, &access).contains(Perm::SpaceOpen),
             opens,
             "{}",
             space.name
@@ -5019,7 +5020,7 @@ async fn a_groups_server_role_reaches_its_members_and_leaves_with_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_proxy_opens_a_private_space_by_an_every_space_role() {
     use crate::permissions::tests::{K3, row};
-    use openseat_store::repo::{GroupRepo, RoleRepo};
+    use openseat_store::repo::RoleRepo;
     use openseat_types::permissions::{PermSet, RoleKind};
 
     let hub = hub().await;

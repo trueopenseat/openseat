@@ -59,7 +59,7 @@ use openseat_types::api::meta::Addressing;
 use openseat_types::api::tokens::{Needed, TokenForm, TokenScope, is_connect_token_shape};
 use openseat_types::config::LocalSignIn;
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{SessionId, SpaceName, TokenId};
+use openseat_types::id::{SessionId, SpaceName, TokenId, UserId};
 use openseat_types::ports::{AccessDecider, Signer};
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
@@ -530,7 +530,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Whether the account holds `admin`, directly or through a group:
     /// what a token's `admin` scope asks of its owner. The groups are read
     /// only when the snapshot lets a group give `admin`.
-    pub(crate) async fn user_holds_admin(&self, user: &User) -> Result<bool> {
+    pub async fn user_holds_admin(&self, user: &User) -> Result<bool> {
         if user.role == ServerRole::Admin {
             return Ok(true);
         }
@@ -550,6 +550,35 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(access::holds_admin(&Subject::new(
             user.id, user.role, groups, roles,
         )))
+    }
+
+    /// Whether the enabled account `user` holds the server permission
+    /// `perm` now, by its own role or through a group. `Ok(false)` for an
+    /// account that is gone or disabled. An error when the database or the
+    /// roles cannot be read.
+    pub async fn user_holds_server_permission(
+        &self,
+        user: UserId,
+        perm: openseat_types::permissions::Perm,
+    ) -> Result<bool> {
+        let Some(user) = self.inner.store.user(user).await.map_err(db)? else {
+            return Ok(false);
+        };
+        if user.disabled {
+            return Ok(false);
+        }
+        let roles = self.roles()?;
+        let groups = self
+            .inner
+            .store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject::new(user.id, user.role, groups, roles);
+        Ok(access::server_permissions(&subject).contains(perm))
     }
 
     /// The watch the snapshot is held in, for the parts of the Hub that

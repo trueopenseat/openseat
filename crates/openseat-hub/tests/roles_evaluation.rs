@@ -536,3 +536,72 @@ async fn a_followed_log_stream_ends_after_its_role_loses_the_permission() {
     assert!(!ends(kept, Duration::from_secs(1)).await);
     assert_eq!(open(plain).await.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn users_me_lists_the_accounts_permissions() {
+    let f = fixture().await;
+    let (_plain, _) = account(&f, "pub-plain", "publisher").await;
+    let (vwr, vwr_id) = account(&f, "vwr", "viewer").await;
+    let names = |me: serde_json::Value| -> Vec<String> {
+        me["permissions"]
+            .as_array()
+            .map(|all| all.iter().map(|p| p.as_str().unwrap().to_owned()).collect())
+            .unwrap_or_default()
+    };
+    let me = |token: String| {
+        let f = &f;
+        async move { names(get(f, "/api/v1/users/me", &token).await.json()) }
+    };
+    let account_perms = ["account.edit", "account.read", "account.tokens"];
+
+    // The administrator holds every server and account permission.
+    let held = me(f.admin.clone()).await;
+    let mut every: Vec<String> = PermSet::kind(openseat_types::permissions::Kind::Server)
+        .names()
+        .into_iter()
+        .chain(account_perms)
+        .map(str::to_owned)
+        .collect();
+    every.sort();
+    assert_eq!(held, every);
+
+    // A viewer holds the three account permissions; in the group
+    // `publishers` it holds what a publisher holds.
+    assert_eq!(me(vwr.clone()).await, account_perms);
+    group_with_role(&f, "publishers", vwr_id, "publisher").await;
+    let held = me(vwr).await;
+    let mut want: Vec<String> = account_perms.iter().map(|p| (*p).to_owned()).collect();
+    want.push("server.spaces.create".to_owned());
+    want.sort();
+    assert_eq!(held, want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_goes_on_for_a_holder_of_the_permission_by_a_group() {
+    let f = fixture().await;
+    let (_, plain_id) = account(&f, "pub-plain", "publisher").await;
+    let holds = || async {
+        f.app
+            .auth
+            .user_holds_server_permission(plain_id, Perm::ServerRebuildsManage)
+            .await
+            .unwrap()
+    };
+    assert!(!holds().await);
+    insert_server_role(
+        &f,
+        K5,
+        "rebuilder",
+        PermSet::of(&[Perm::ServerRebuildsManage]),
+        None,
+    )
+    .await;
+    group_with_role(&f, "rebuilders", plain_id, K5).await;
+    assert!(holds().await);
+    // The Hub gives the deployer the same answer: the account that holds
+    // the permission through a group is not skipped as "no longer allowed".
+    let mut user = f.app.store.user(plain_id).await.unwrap().unwrap();
+    user.disabled = true;
+    f.app.store.update_user(&user).await.unwrap();
+    assert!(!holds().await, "a disabled account rebuilds nothing");
+}

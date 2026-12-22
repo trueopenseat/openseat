@@ -16,7 +16,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_store::model::Principal as RulePrincipal;
-use openseat_store::model::ServerRole;
 use openseat_store::model::SpaceRole;
 use openseat_store::model::{self, Space};
 use openseat_store::repo::{
@@ -250,14 +249,14 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
     }
     people.sort();
     groups.sort();
-    let administrators = app
-        .store
-        .list_users()
-        .await
-        .map_err(Error::from)?
-        .iter()
-        .filter(|u| u.role == ServerRole::Admin && !u.disabled)
-        .count();
+    // The enabled accounts that hold `admin`, directly or through a group
+    // whose role the snapshot gives.
+    let mut administrators = 0;
+    for user in app.store.list_users().await.map_err(Error::from)? {
+        if !user.disabled && app.auth.user_holds_admin(&user).await? {
+            administrators += 1;
+        }
+    }
     Ok(Controllers {
         people,
         groups,

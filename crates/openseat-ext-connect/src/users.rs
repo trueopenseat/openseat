@@ -8,8 +8,24 @@ use openseat_types::api::users::{ME, User};
 use serde_json::{Value, json};
 
 /// Connect's role for a Hub role.
+///
+/// By what the account holds when the Hub says it (`permissions`), so that
+/// an account that holds a role through a group is named as it acts:
+/// `administrator` if it may manage roles (reserved to `admin`),
+/// `publisher` if it may create spaces, `viewer` otherwise. An older Hub
+/// sends no permissions, and then the role of the account decides.
 fn user_role(user: &User) -> &'static str {
     use openseat_types::api::ServerRole;
+    if !user.permissions.is_empty() {
+        let holds = |name: &str| user.permissions.iter().any(|p| p == name);
+        return if holds("server.roles.manage") {
+            "administrator"
+        } else if holds("server.spaces.create") {
+            "publisher"
+        } else {
+            "viewer"
+        };
+    }
     match user.role {
         ServerRole::Admin => "administrator",
         ServerRole::Publisher => "publisher",
@@ -88,5 +104,47 @@ mod tests {
         assert_eq!(user_role(&user), "viewer");
         user.role = ServerRole::Admin;
         assert_eq!(user_role(&user), "administrator");
+    }
+
+    #[test]
+    fn connect_names_roles_by_what_the_account_holds() {
+        let mut user: User = serde_json::from_value(json!({
+            "id": "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61",
+            "name": "dana",
+            "email": null,
+            "role": "viewer",
+            "disabled": false,
+            "must_change_password": false,
+            "groups": [],
+            "revision": 1,
+            "created_at": "2026-11-29T12:00:00Z",
+            "updated_at": "2026-11-29T12:00:00Z"
+        }))
+        .unwrap();
+        let mut named = |held: &[&str]| {
+            user.permissions = held.iter().map(|p| (*p).to_owned()).collect();
+            user_role(&user)
+        };
+        let account = ["account.read", "account.tokens", "account.edit"];
+        let with = |more: &[&'static str]| -> Vec<&'static str> {
+            account.iter().chain(more).copied().collect()
+        };
+        assert_eq!(
+            named(&with(&["server.roles.manage", "server.spaces.create"])),
+            "administrator"
+        );
+        assert_eq!(named(&with(&["server.spaces.create"])), "publisher");
+        assert_eq!(
+            named(&with(&[
+                "server.users.read",
+                "server.users.manage",
+                "server.spaces.create"
+            ])),
+            "publisher"
+        );
+        assert_eq!(named(&with(&[])), "viewer");
+        // An older Hub sends no permissions: the role decides.
+        user.role = ServerRole::Admin;
+        assert_eq!(named(&[]), "administrator");
     }
 }

@@ -954,6 +954,35 @@ pub fn connect_deployer(app: &Arc<App>) {
             // can no longer judge.
             None => true,
         }));
+    app.deployer.set_may_rebuild(Arc::new(RebuildCheck {
+        app: Arc::downgrade(app),
+    }));
+}
+
+/// Whether the account that started a rebuild may still rebuild: it is
+/// enabled and holds `server.rebuilds.manage` by a role, directly or
+/// through a group.
+struct RebuildCheck {
+    app: std::sync::Weak<App>,
+}
+
+impl openseat_deploy::rebuild::MayRebuild for RebuildCheck {
+    fn may_rebuild(
+        &self,
+        user: openseat_types::id::UserId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>> {
+        Box::pin(async move {
+            // A Hub that is going away cannot say.
+            let app = self.app.upgrade()?;
+            app.auth
+                .user_holds_server_permission(
+                    user,
+                    openseat_types::permissions::Perm::ServerRebuildsManage,
+                )
+                .await
+                .ok()
+        })
+    }
 }
 
 #[cfg(test)]

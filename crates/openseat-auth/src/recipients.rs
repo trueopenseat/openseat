@@ -199,7 +199,7 @@ impl<S: Store> Recipients for StoreRecipients<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::named_role;
+    use crate::access::{Subject, named_permissions};
     use crate::testing::*;
     use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
     use openseat_store::repo::{MailRepo, UserRepo};
@@ -423,18 +423,27 @@ mod tests {
             rule(RulePrincipal::Group(group), SpaceRole::Viewer),
             rule(RulePrincipal::User(user), SpaceRole::Collaborator),
         ];
-        assert_eq!(named_role(user, ServerRole::Admin, &[], &[]), None);
-        assert_eq!(
-            named_role(user, ServerRole::Publisher, &[group], &rules),
-            Some(SpaceRole::Collaborator)
+        // What the rules name for the account, as the seeded roles give it.
+        let seeded = |key: &str| {
+            crate::permissions::RoleSnapshot::seeded()
+                .space(key)
+                .map(|entry| entry.perms)
+                .unwrap()
+        };
+        let named = |user, role, groups: &[GroupId]| {
+            named_permissions(&Subject::seeded(user, role, groups.to_vec()), &rules)
+        };
+        assert!(
+            named_permissions(&Subject::seeded(user, ServerRole::Admin, vec![]), &[]).is_empty()
         );
         assert_eq!(
-            named_role(user, ServerRole::Viewer, &[group], &rules),
-            Some(SpaceRole::Viewer)
+            named(user, ServerRole::Publisher, &[group]),
+            seeded("collaborator")
         );
+        assert_eq!(named(user, ServerRole::Viewer, &[group]), seeded("viewer"));
         assert_eq!(
-            named_role(UserId::new(), ServerRole::Publisher, &[group], &rules),
-            Some(SpaceRole::Viewer)
+            named(UserId::new(), ServerRole::Publisher, &[group]),
+            seeded("viewer")
         );
     }
 

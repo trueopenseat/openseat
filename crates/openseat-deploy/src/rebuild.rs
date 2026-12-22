@@ -94,11 +94,20 @@ pub(crate) const PAUSES: [Duration; 4] = [
 /// Why a space still waiting when a rebuild is cancelled is skipped.
 pub const CANCELLED: &str = "the rebuild was cancelled";
 
-/// Why a space is skipped once the administrator who started the rebuild
-/// may no longer deploy as one.
-pub const NO_LONGER_ADMIN: &str = "the account that started the rebuild is no longer an \
-     enabled administrator: it was deleted, disabled or demoted, or its role is one this \
-     release does not know";
+/// Whether an account may still rebuild: it exists, is enabled, and holds
+/// the permission `server.rebuilds.manage` by its roles now. `None` when
+/// the database or the roles cannot be read.
+pub trait MayRebuild: Send + Sync {
+    fn may_rebuild(
+        &self,
+        user: UserId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>>;
+}
+
+/// Why a space is skipped once the account that started the rebuild may no
+/// longer rebuild.
+pub const NO_LONGER_ADMIN: &str = "the account that started the rebuild is no longer allowed \
+     to rebuild: it was deleted or disabled, or no role of it gives the permission any more";
 
 /// Why a space with an integration attached as `owner` is skipped.
 pub const OWNER_INTEGRATION: &str = "an integration is attached as `owner`: after a rebuild \
@@ -1020,14 +1029,28 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 return Ok(());
             };
-            // The account that asked for it must still be an enabled
-            // administrator's.
+            // The account that asked for it must still be enabled and hold
+            // the permission to rebuild. A Hub gives the check
+            // ([`Deployer::set_may_rebuild`]); without one, an enabled
+            // administrator is the account that may.
             let by = match row.requested_by {
-                Some(user) => store
-                    .user(user)
-                    .await?
-                    .filter(|u| u.role == ServerRole::Admin && !u.disabled)
-                    .map(|u| u.id),
+                Some(user) => match self.inner.may_rebuild.get() {
+                    Some(check) => match check.may_rebuild(user).await {
+                        Some(true) => Some(user),
+                        Some(false) => None,
+                        None => {
+                            return Err(StoreError::Unavailable(
+                                "the roles cannot be read".to_owned(),
+                            )
+                            .into());
+                        }
+                    },
+                    None => store
+                        .user(user)
+                        .await?
+                        .filter(|u| u.role == ServerRole::Admin && !u.disabled)
+                        .map(|u| u.id),
+                },
                 None => None,
             };
             let Some(by) = by else {
