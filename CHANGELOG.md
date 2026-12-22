@@ -295,6 +295,20 @@ See the status and the known limitations in the [README](./README.md).
   `shim cargo-credential <name>` prints it for Cargo. The helper protocol
   is version 8.
 
+- A Rust project can bring its dependencies in a vendor directory
+  (`[runtime] vendor`). The build then uses no network at all: the Hub
+  writes the Cargo configuration so that crates.io, every git source of the
+  lockfile and every listed alternative registry it uses are replaced by the
+  vendor directory. The Hub writes this configuration with a TOML writer, so
+  a string of the lockfile cannot add a setting such as `rustc-wrapper`.
+- On the `systemd` backend the fetch line of a Rust build again gives the
+  number of crates and their size, and the compile line gives the peak size of
+  the scratch directory. The helper reports them in the build's log.
+- A crates.io mirror in `repositories.cargo` is covered by tests: Cargo keeps
+  the lockfile's checksums, only the mirror's host is needed at plan, and a
+  download host the mirror names that is not allowed fails the fetch with
+  `restore.repository_denied` and names that host.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

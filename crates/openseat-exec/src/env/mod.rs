@@ -359,6 +359,11 @@ pub struct BuildSettings {
     pub rust: Vec<Interpreter>,
     /// `repositories.cargo`.
     pub cargo_repository: String,
+    /// The alternative registries the operator lists, besides crates.io.
+    pub cargo_registries: Vec<cargo_lock::CargoRegistry>,
+    /// The ports a Rust build's own proxy lets Cargo connect to. Port 443
+    /// outside tests, which cannot bind it.
+    pub proxy_ports: Vec<u16>,
     /// The time limit of one build.
     pub timeout: Duration,
     /// How many builds may run at once on this server.
@@ -397,6 +402,8 @@ impl Default for BuildSettings {
             r: Vec::new(),
             rust: Vec::new(),
             cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
+            cargo_registries: Vec::new(),
+            proxy_ports: vec![443],
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,
             max_rust_concurrent: 1,

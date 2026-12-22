@@ -63,6 +63,32 @@ pub struct CargoLock {
     pub packages: Vec<LockedPackage>,
 }
 
+/// A git source of the lockfile, without its commit: what a vendored build
+/// replaces.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GitSource {
+    pub url: String,
+    pub reference: GitRef,
+}
+
+impl PartialOrd for GitRef {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GitRef {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let key = |r: &GitRef| match r {
+            GitRef::Branch(v) => (0, v.clone()),
+            GitRef::Tag(v) => (1, v.clone()),
+            GitRef::Rev(v) => (2, v.clone()),
+            GitRef::Default => (3, String::new()),
+        };
+        key(self).cmp(&key(other))
+    }
+}
+
 /// A registry the operator lists besides crates.io.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CargoRegistry {
@@ -339,6 +365,46 @@ impl CargoLock {
     /// Version 4 needs Cargo 1.78 or later.
     pub fn needs_cargo_178(&self) -> bool {
         self.version == 4
+    }
+
+    /// The git sources of the lockfile, each once, in order.
+    pub fn git_sources(&self) -> Vec<GitSource> {
+        let found: BTreeSet<GitSource> = self
+            .packages
+            .iter()
+            .filter_map(|p| match &p.source {
+                Some(LockSource::Git { url, reference, .. }) => Some(GitSource {
+                    url: url.clone(),
+                    reference: reference.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        found.into_iter().collect()
+    }
+
+    /// The listed registries the lockfile takes packages from, each once,
+    /// in the order of the list. The index of each is the lockfile's own
+    /// text of its source, so that Cargo matches it as it wrote it (the
+    /// `sparse+` prefix and the trailing slash), whatever the operator
+    /// wrote.
+    pub fn used_registries(&self, listed: &[CargoRegistry]) -> Vec<CargoRegistry> {
+        listed
+            .iter()
+            .filter_map(|registry| {
+                self.packages.iter().find_map(|p| match &p.source {
+                    Some(LockSource::Registry { url })
+                        if bare_index(url) == bare_index(&registry.index) =>
+                    {
+                        Some(CargoRegistry {
+                            name: registry.name.clone(),
+                            index: url.clone(),
+                        })
+                    }
+                    _ => None,
+                })
+            })
+            .collect()
     }
 
     /// The number of packages from a registry, for the log.
