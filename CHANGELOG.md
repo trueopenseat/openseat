@@ -319,6 +319,9 @@ See the status and the known limitations in the [README](./README.md).
   and refuses such a project at plan with the new code
   `restore.private_registry_unsupported`; deploy on a `systemd` backend, or
   vendor the dependencies.
+  A `token_file` needs a `sparse+` index, at most 16 registries may have
+  one, and the registry's name in the project's `Cargo.toml` must be the
+  name in `[[repositories.cargo_registries]]`.
 
 ### Dashboard: the Kubernetes views
 

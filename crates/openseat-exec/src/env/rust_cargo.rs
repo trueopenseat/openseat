@@ -520,6 +520,10 @@ const VENDORED: &str = "vendored";
 pub struct CargoConfig<'a> {
     /// `repositories.cargo`.
     pub cargo_repository: &'a str,
+    /// The program a registry's token is asked of: the shim. `None` is
+    /// where the packages put it; only a test of the whole flow names
+    /// another.
+    pub shim: Option<&'a str>,
     /// The loopback port of the build's proxy, for the fetch phase.
     pub proxy_port: Option<u16>,
     /// A file of certificates the proxy's peers are checked against.
@@ -620,7 +624,7 @@ pub fn cargo_config(c: &CargoConfig<'_>) -> String {
                     Value::Array(
                         [
                             "cargo:token-from-stdout",
-                            openseat_types::podman::SHIM_PATH,
+                            c.shim.unwrap_or(openseat_types::podman::SHIM_PATH),
                             "cargo-credential",
                             registry.name.as_str(),
                         ]
@@ -1264,6 +1268,7 @@ pub(super) async fn build(
     let cainfo = settings.extra_env.get("SSL_CERT_FILE").cloned();
     let config = cargo_config(&CargoConfig {
         cargo_repository: &settings.cargo_repository,
+        shim: Some(&settings.credential_shim),
         proxy_port: proxy.as_ref().map(|_| proxy_port),
         cainfo: cainfo.as_deref(),
         vendor: vendor_dir.as_deref(),
@@ -1337,10 +1342,11 @@ pub(super) async fn build(
             dirs.cargo_home.clone(),
             hosts.clone(),
         );
-        let (repository, cainfo, vendor_dir) = (
+        let (repository, cainfo, vendor_dir, shim) = (
             settings.cargo_repository.clone(),
             cainfo.clone(),
             vendor_dir.clone(),
+            settings.credential_shim.clone(),
         );
         let (git_sources, used_registries) = (git_sources.clone(), used_registries.clone());
         let vendored = rust.vendor.is_some();
@@ -1355,6 +1361,7 @@ pub(super) async fn build(
             // written again without the one and with the other closed.
             let again = cargo_config(&CargoConfig {
                 cargo_repository: &repository,
+                shim: Some(&shim),
                 proxy_port: None,
                 cainfo: cainfo.as_deref(),
                 vendor: vendor_dir.as_deref(),

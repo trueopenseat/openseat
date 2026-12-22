@@ -361,6 +361,9 @@ pub struct BuildSettings {
     pub cargo_repository: String,
     /// The alternative registries the operator lists, besides crates.io.
     pub cargo_registries: Vec<cargo_lock::CargoRegistry>,
+    /// The program Cargo asks for a private registry's token. Never set
+    /// from the configuration: a test of the whole flow names its own.
+    pub credential_shim: String,
     /// The ports a Rust build's own proxy lets Cargo connect to. Port 443
     /// outside tests, which cannot bind it.
     pub proxy_ports: Vec<u16>,
@@ -403,6 +406,7 @@ impl Default for BuildSettings {
             rust: Vec::new(),
             cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
             cargo_registries: Vec::new(),
+            credential_shim: openseat_types::podman::SHIM_PATH.to_owned(),
             proxy_ports: vec![443],
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,

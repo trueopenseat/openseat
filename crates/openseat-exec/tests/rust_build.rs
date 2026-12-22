@@ -374,6 +374,35 @@ const TINYHEX_SUM: &str = "11111111111111111111111111111111111111111111111111111
 /// `config.json`, which names a download host, and one crate. Returns the
 /// PEM of its authority and its port.
 async fn stand_in_index() -> (String, u16) {
+    stand_in_with(|_| {
+        std::sync::Arc::new(|head: &str| {
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let (status, body) = match path {
+                "/index/config.json" => (
+                    "200 OK",
+                    "{\"dl\":\"https://dl.example.test/{crate}/{version}/download\",\"api\":null}".to_owned(),
+                ),
+                "/index/ti/ny/tinyhex" => (
+                    "200 OK",
+                    format!(
+                        "{{\"name\":\"tinyhex\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{TINYHEX_SUM}\",\"features\":{{}},\"yanked\":false}}\n"
+                    ),
+                ),
+                _ => ("404 Not Found", String::new()),
+            };
+            (status.to_owned(), Vec::new(), body.into_bytes())
+        })
+    })
+    .await
+}
+
+/// What a stand-in answers to a request: the status line's text, further
+/// headers and the body. It is given the request's head.
+type Answer =
+    std::sync::Arc<dyn Fn(&str) -> (String, Vec<(String, String)>, Vec<u8>) + Send + Sync>;
+
+/// The stand-in with answers of the caller's, who is told the port first.
+async fn stand_in_with(make: impl FnOnce(u16) -> Answer) -> (String, u16) {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -408,12 +437,14 @@ async fn stand_in_index() -> (String, u16) {
         )
         .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let answer = make(port);
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
             let acceptor = acceptor.clone();
+            let answer = Arc::clone(&answer);
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(stream).await else {
                     return;
@@ -427,25 +458,18 @@ async fn stand_in_index() -> (String, u16) {
                     }
                 }
                 let text = String::from_utf8_lossy(&head).into_owned();
-                let path = text.split_whitespace().nth(1).unwrap_or("").to_owned();
-                let (status, body) = match path.as_str() {
-                    "/index/config.json" => (
-                        "200 OK",
-                        "{\"dl\":\"https://dl.example.test/{crate}/{version}/download\",\"api\":null}".to_owned(),
-                    ),
-                    "/index/ti/ny/tinyhex" => (
-                        "200 OK",
-                        format!(
-                            "{{\"name\":\"tinyhex\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{TINYHEX_SUM}\",\"features\":{{}},\"yanked\":false}}\n"
-                        ),
-                    ),
-                    _ => ("404 Not Found", String::new()),
-                };
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                let (status, headers, body) = answer(&text);
+                let mut reply = format!("HTTP/1.1 {status}\r\n");
+                for (name, value) in headers {
+                    reply.push_str(&format!("{name}: {value}\r\n"));
+                }
+                reply.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
-                );
-                let _ = tls.write_all(reply.as_bytes()).await;
+                ));
+                let mut reply = reply.into_bytes();
+                reply.extend_from_slice(&body);
+                let _ = tls.write_all(&reply).await;
                 let _ = tls.shutdown().await;
             });
         }
@@ -516,4 +540,252 @@ async fn a_download_host_the_proxy_refuses_fails_the_fetch_naming_it() {
     );
     assert!(e.message.contains("dl.example.test"), "{}", e.message);
     assert!(e.message.contains("during the fetch"), "{}", e.message);
+}
+
+/// The shim built in this workspace, built now when no test run has.
+fn shim_binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let profile_dir = exe.parent().and_then(Path::parent).unwrap().to_path_buf();
+    let shim = profile_dir.join("shim");
+    if !shim.exists() {
+        let release = profile_dir.file_name().is_some_and(|n| n == "release");
+        let mut build =
+            std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        build
+            .args(["build", "--locked", "-p", "openseat-shim", "--bin", "shim"])
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
+        if release {
+            build.arg("--release");
+        }
+        let status = build.status().expect("cargo can build the shim");
+        assert!(status.success(), "the shim did not build");
+    }
+    assert!(shim.exists(), "no shim at {}", shim.display());
+    shim
+}
+
+const PRIVATE_TOKEN: &str = "tk-7f3a91c2d4e8b605";
+
+/// What a fetch from a private registry that wants a token came to.
+struct Private {
+    result: openseat_types::error::Result<()>,
+    log: String,
+    /// The `Authorization` headers the registry saw.
+    seen: Vec<String>,
+}
+
+/// A build whose one dependency is in a private sparse registry that
+/// answers 401 until it has `PRIVATE_TOKEN`, with `given` in the credential
+/// the fetch step is shown, and the shim of this workspace as the provider.
+async fn private_build(given: &str) -> Option<Private> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+    let toolchain = toolchain::toolchain_or_skip("a_private_registry_gives_cargo_its_token")?;
+    let tmp = tempfile::tempdir().unwrap();
+    // The crate the registry serves.
+    let source = tmp.path().join("crate/tinyhex-0.1.0");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(
+        source.join("Cargo.toml"),
+        "[package]\nname = \"tinyhex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("src/lib.rs"), "pub fn hex() {}\n").unwrap();
+    let packed = tmp.path().join("tinyhex-0.1.0.crate");
+    let tar = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&packed)
+        .arg("-C")
+        .arg(tmp.path().join("crate"))
+        .arg("tinyhex-0.1.0")
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    let crate_bytes = std::fs::read(&packed).unwrap();
+    let sum: String = Sha256::digest(&crate_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (authority, port) = {
+        let (seen, sum, crate_bytes) = (Arc::clone(&seen), sum.clone(), crate_bytes);
+        stand_in_with(move |port| {
+            Arc::new(move |head: &str| {
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let auth = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("authorization: ").or(l.strip_prefix("Authorization: ")))
+                    .map(|v| v.trim().to_owned());
+                if let Some(auth) = &auth {
+                    seen.lock().unwrap().push(auth.clone());
+                }
+                if auth.as_deref() != Some(PRIVATE_TOKEN) {
+                    return (
+                        "401 Unauthorized".to_owned(),
+                        vec![(
+                            "WWW-Authenticate".to_owned(),
+                            "Cargo login_url=\"https://localhost/login\"".to_owned(),
+                        )],
+                        Vec::new(),
+                    );
+                }
+                let (status, body): (&str, Vec<u8>) = match path {
+                    "/corp/config.json" => (
+                        "200 OK",
+                        format!(
+                            "{{\"dl\":\"https://localhost:{port}/dl/{{crate}}/{{version}}/download\",\"api\":null,\"auth-required\":true}}"
+                        )
+                        .into_bytes(),
+                    ),
+                    "/corp/ti/ny/tinyhex" => (
+                        "200 OK",
+                        format!(
+                            "{{\"name\":\"tinyhex\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{sum}\",\"features\":{{}},\"yanked\":false}}\n"
+                        )
+                        .into_bytes(),
+                    ),
+                    "/dl/tinyhex/0.1.0/download" => ("200 OK", crate_bytes.clone()),
+                    _ => ("404 Not Found", Vec::new()),
+                };
+                (status.to_owned(), Vec::new(), body)
+            })
+        })
+        .await
+    };
+    let index = format!("sparse+https://localhost:{port}/corp/");
+
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    let manifest = bundle.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{text}\n[dependencies]\ntinyhex = {{ version = \"0.1\", registry = \"corp\" }}\n"),
+    )
+    .unwrap();
+    let lock = std::fs::read_to_string(bundle.join("Cargo.lock")).unwrap();
+    let lock = lock.replace(
+        "name = \"rust-std\"\nversion = \"0.1.0\"\n",
+        "name = \"rust-std\"\nversion = \"0.1.0\"\ndependencies = [\n \"tinyhex\",\n]\n",
+    );
+    std::fs::write(
+        bundle.join("Cargo.lock"),
+        format!(
+            "{lock}\n[[package]]\nname = \"tinyhex\"\nversion = \"0.1.0\"\nsource = \"{index}\"\nchecksum = \"{sum}\"\n"
+        ),
+    )
+    .unwrap();
+
+    // The fetch step is shown the credential, as the helper's unit shows it.
+    let credentials = tmp.path().join("credentials");
+    std::fs::create_dir_all(&credentials).unwrap();
+    let token_file = credentials.join("cargo-registry-corp");
+    std::fs::write(&token_file, format!("{given}\n")).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let ca = tmp.path().join("ca.pem");
+    std::fs::write(&ca, authority).unwrap();
+
+    let b = EnvBuilder::new(
+        Layout::new(tmp.path().join("data"), tmp.path().join("run")),
+        BuildSettings {
+            rust: vec![Interpreter {
+                version: toolchain.release.clone(),
+                path: toolchain.cargo.clone(),
+            }],
+            cargo_registries: vec![openseat_exec::env::cargo_lock::CargoRegistry {
+                name: "corp".into(),
+                index: index.clone(),
+                token: true,
+            }],
+            credential_shim: shim_binary().to_string_lossy().into_owned(),
+            proxy_ports: vec![port],
+            allowed_hosts: vec!["localhost".into()],
+            extra_env: [
+                (
+                    "SSL_CERT_FILE".to_owned(),
+                    ca.to_string_lossy().into_owned(),
+                ),
+                (
+                    "CREDENTIALS_DIRECTORY".to_owned(),
+                    credentials.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into(),
+            timeout: Duration::from_secs(300),
+            ..BuildSettings::default()
+        },
+    )
+    .with_secrets_kept(true);
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let (sink, lines) = LogSink::collect();
+    let result = b.prepare(spec, sink, &KeepsSecrets).await.map(|_| ());
+    let log = lines.lock().unwrap().join("\n");
+    let seen = seen.lock().unwrap().clone();
+    Some(Private { result, log, seen })
+}
+
+/// The local runner, for a test that stands in for a backend that keeps
+/// the token from the build's code.
+struct KeepsSecrets;
+
+impl openseat_exec::env::BuildRunner for KeepsSecrets {
+    fn run(
+        &self,
+        job: &openseat_exec::env::BuildJob,
+    ) -> impl std::future::Future<
+        Output = openseat_types::error::Result<openseat_exec::env::BuildOutcome>,
+    > + Send {
+        LocalRunner.run(job)
+    }
+
+    fn run_two_phases(
+        &self,
+        fetch: Option<&openseat_exec::env::BuildJob>,
+        compile: &openseat_exec::env::BuildJob,
+        close: openseat_exec::backend::BoxFuture<'_, openseat_types::error::Result<()>>,
+    ) -> impl std::future::Future<
+        Output = openseat_types::error::Result<openseat_exec::env::BuildOutcome>,
+    > + Send {
+        LocalRunner.run_two_phases(fetch, compile, close)
+    }
+
+    fn keeps_secrets_from_builds(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_registry_gives_cargo_its_token_through_the_shim() {
+    let Some(done) = private_build(PRIVATE_TOKEN).await else {
+        return;
+    };
+    done.result
+        .unwrap_or_else(|e| panic!("{}\n{}", e.message, done.log));
+    // The registry was asked for the bare token, and nothing else.
+    assert!(!done.seen.is_empty(), "the registry saw no token");
+    assert!(
+        done.seen.iter().all(|a| a == PRIVATE_TOKEN),
+        "{:?}",
+        done.seen
+    );
+    // The fetch's own words are in the log, and the token is not.
+    assert!(done.log.contains("fetch"), "{}", done.log);
+    assert!(!done.log.contains(PRIVATE_TOKEN), "{}", done.log);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_token_fails_the_fetch_and_is_not_printed() {
+    const WRONG: &str = "tk-wrong-0000aaaa";
+    let Some(done) = private_build(WRONG).await else {
+        return;
+    };
+    let e = done.result.expect_err("the registry refused the token");
+    assert!(!e.message.contains(WRONG), "{}", e.message);
+    assert!(!done.log.contains(WRONG), "{}", done.log);
+    assert!(!e.message.contains(PRIVATE_TOKEN) && !done.log.contains(PRIVATE_TOKEN));
+    // The registry saw only the wrong one, and never served a crate for it.
+    assert!(done.seen.iter().all(|a| a == WRONG), "{:?}", done.seen);
 }

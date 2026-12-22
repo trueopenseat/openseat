@@ -854,6 +854,11 @@ backend cannot keep the token from the build. Use a `systemd` backend, or
 vendor the dependencies with `cargo vendor` and set `[runtime] vendor`. The
 message names the registry.
 
+The registry's name in the project's `Cargo.toml` (`registry = "<name>"`)
+must be the `name` the operator gave it in `[[repositories.cargo_registries]]`.
+The Hub writes the registry under the operator's name, and the project cannot
+use the token under another one.
+
 ### `restore.interpreter_unavailable`
 
 HTTP none. Fault: operator.

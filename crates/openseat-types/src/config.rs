@@ -4205,6 +4205,19 @@ impl HubConfig {
     fn validate_cargo_registries(&self) -> Check {
         let r = &self.repositories;
         let mut seen: Vec<(&str, &str)> = Vec::new();
+        let with_token = r
+            .cargo_registries
+            .iter()
+            .filter(|e| e.token_file.is_some())
+            .count();
+        ensure(
+            with_token <= crate::helper_protocol::MAX_REGISTRY_CREDENTIALS,
+            "repositories.cargo_registries",
+            &format!(
+                "at most {} registries may have a `token_file`; {with_token} have one",
+                crate::helper_protocol::MAX_REGISTRY_CREDENTIALS
+            ),
+        )?;
         for (n, entry) in r.cargo_registries.iter().enumerate() {
             let key = format!("repositories.cargo_registries[{n}]");
             if let Some(why) = crate::plan::rust_name_refused("name", &entry.name) {
@@ -4239,6 +4252,11 @@ impl HubConfig {
             }
             seen.push((&entry.name, &entry.index));
             if let Some(file) = &entry.token_file {
+                ensure(
+                    entry.index.starts_with("sparse+"),
+                    &format!("{key}.token_file"),
+                    "needs a sparse index: Cargo gives a token to a `sparse+https://` registry only; a `registry+https://` (git) index cannot have one",
+                )?;
                 absolute(&format!("{key}.token_file"), file)?;
                 ensure(
                     file.components().all(|c| {
@@ -7364,6 +7382,31 @@ path = "/usr/bin/python3.12"
                 "{replace:?} {extra}: {error}"
             );
         }
+        // A git index cannot have a token: Cargo gives one to a sparse index only.
+        let git = entry("token_file = \"/etc/openseat/corp.token\"\n").replacen(
+            "sparse+https://crates.example.test/",
+            "registry+https://crates.example.test/index",
+            1,
+        );
+        let error = error_of(&git);
+        assert!(error.contains("cargo_registries[0].token_file"), "{error}");
+        assert!(error.contains("sparse"), "{error}");
+        HubConfig::parse(&git.replace("token_file = \"/etc/openseat/corp.token\"\n", "")).unwrap();
+        // At most 16 registries have a token.
+        let many = |n: usize| {
+            let mut text = MINIMAL.to_owned();
+            for i in 0..n {
+                text.push_str(&format!(
+                    "\n[[repositories.cargo_registries]]\nname = \"r{i}\"\n\
+                     index = \"sparse+https://r{i}.example.test/\"\n\
+                     token_file = \"/etc/openseat/r{i}.token\"\n"
+                ));
+            }
+            text
+        };
+        HubConfig::parse(&many(16)).unwrap();
+        let error = error_of(&many(17));
+        assert!(error.contains("at most 16"), "{error}");
         // Two with one name, or one index.
         let twice =
             |second: &str| format!("{}\n[[repositories.cargo_registries]]\n{second}", entry(""));

@@ -492,6 +492,7 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
                 token: r.token_file.is_some(),
             })
             .collect(),
+        credential_shim: openseat_types::podman::SHIM_PATH.to_owned(),
         proxy_ports: vec![443],
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
