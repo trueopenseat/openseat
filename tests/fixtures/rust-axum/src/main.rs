@@ -48,10 +48,15 @@ async fn echo(upgrade: WebSocketUpgrade) -> Response {
     })
 }
 
+/// When SIGTERM came, so that the end of the program can say how long it took.
+static TERMINATED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 async fn stop() {
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
         term.recv().await;
+        let _ = TERMINATED.set(std::time::Instant::now());
+        println!("rust-axum: SIGTERM, shutting down");
     }
 }
 
@@ -70,4 +75,7 @@ async fn main() {
         .with_graceful_shutdown(stop())
         .await
         .expect("serve failed");
+    if let Some(at) = TERMINATED.get() {
+        println!("rust-axum: ended after {} ms", at.elapsed().as_millis());
+    }
 }

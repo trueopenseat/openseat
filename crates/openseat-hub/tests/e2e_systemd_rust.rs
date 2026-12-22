@@ -147,23 +147,21 @@ fn snapshot(unit: &str) -> Snapshot {
 }
 
 /// Whether the program ended on SIGTERM by itself, within the time a unit
-/// is given (`UNIT_STOP_TIME`), after which systemd sends SIGKILL. `shown`
-/// is the last look at the unit while it was loaded, `journal` what the
-/// journal says of it (empty when it cannot be read).
-fn judge_stop(shown: &Snapshot, journal: &str) -> Result<(), String> {
+/// is given (`UNIT_STOP_TIME`), after which systemd sends SIGKILL.
+///
+/// `log` is what the instance wrote: the program says when it had SIGTERM
+/// and how long it took to end, and a program that was killed says
+/// nothing of the end. `shown` is the last look at the unit while it was
+/// loaded; it is judged too when it caught the stop. The test's user
+/// cannot read the system journal, so the log is the source.
+fn judge_stop(shown: &Snapshot, log: &str) -> Result<(), String> {
+    let limit = openseat_types::helper_protocol::UNIT_STOP_TIME;
     if shown.result == "timeout" || shown.exit_status == "9" {
         return Err(format!(
             "the program was killed, not ended by SIGTERM: {shown:?}"
         ));
     }
-    if journal.contains("timed out") || journal.contains("SIGKILL") {
-        return Err(format!("the journal says the unit was killed:\n{journal}"));
-    }
-    let said_clean = journal.contains("Deactivated successfully");
-    let measured = shown.stopping > 0 && shown.stopped >= shown.stopping;
-    if measured {
-        // Exited by itself with status 0 (code 1), or killed by SIGTERM
-        // (code 2, status 15).
+    if shown.stopping > 0 && shown.stopped >= shown.stopping {
         let by_itself = shown.exit_code == "1" && shown.exit_status == "0";
         let by_term = shown.exit_code == "2" && shown.exit_status == "15";
         if shown.result != "success" || !(by_itself || by_term) {
@@ -172,31 +170,43 @@ fn judge_stop(shown: &Snapshot, journal: &str) -> Result<(), String> {
             ));
         }
         let took = Duration::from_micros(shown.stopped - shown.stopping);
-        if took > openseat_types::helper_protocol::UNIT_STOP_TIME {
+        if took > limit {
             return Err(format!(
-                "the program took {took:?} from SIGTERM to its end; a unit is given {:?}",
-                openseat_types::helper_protocol::UNIT_STOP_TIME
+                "the unit took {took:?} to stop; a unit is given {limit:?}"
             ));
         }
-        Ok(())
-    } else if said_clean {
-        // The unit was gone before it could be read; the journal has it.
-        Ok(())
-    } else {
-        Err(format!(
-            "cannot tell how the program ended: the unit was gone ({shown:?}) and the journal \
-             has nothing: {journal:?}"
-        ))
     }
+    if !log.contains("rust-axum: SIGTERM, shutting down") {
+        return Err(format!(
+            "the program did not say it had SIGTERM; its log:\n{log}"
+        ));
+    }
+    let Some(millis) = log.lines().find_map(|l| {
+        l.strip_prefix("rust-axum: ended after ")?
+            .strip_suffix(" ms")?
+            .parse::<u64>()
+            .ok()
+    }) else {
+        return Err(format!(
+            "the program did not say it had ended; its log:\n{log}"
+        ));
+    };
+    if Duration::from_millis(millis) > limit {
+        return Err(format!(
+            "the program took {millis} ms from SIGTERM to its end; a unit is given {limit:?}"
+        ));
+    }
+    Ok(())
 }
 
-fn journal_of(unit: &str) -> String {
-    let output = std::process::Command::new("journalctl")
-        .args(["-u", unit, "--no-pager", "-o", "cat"])
-        .output();
-    output
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+/// What an instance wrote, from its log file in the helper's data directory.
+fn instance_log_of(data_dir: &std::path::Path, instance: &str) -> String {
+    std::fs::read_to_string(
+        data_dir
+            .join("logs/instances")
+            .join(format!("{instance}.log")),
+    )
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -215,32 +225,33 @@ mod judging {
         }
     }
 
+    const TERM: &str = "rust-axum: SIGTERM, shutting down\n";
+
     #[test]
     fn a_program_that_ignores_sigterm_does_not_pass() {
-        judge_stop(&clean(), "").unwrap();
-        // Ended by SIGTERM itself.
+        let ended = format!("{TERM}rust-axum: ended after 40 ms\n");
+        judge_stop(&Snapshot::default(), &ended).unwrap();
+        judge_stop(&clean(), &ended).unwrap();
         let mut term = clean();
         term.exit_code = "2".into();
         term.exit_status = "15".into();
-        judge_stop(&term, "").unwrap();
-        // Killed after the unit's time, as a program that ignores SIGTERM is.
+        judge_stop(&term, &ended).unwrap();
+        // A program that ignores SIGTERM is killed after the unit's time:
+        // its log has no end, or no SIGTERM at all.
+        assert!(judge_stop(&Snapshot::default(), "").is_err());
+        assert!(judge_stop(&Snapshot::default(), TERM).is_err());
+        assert!(judge_stop(&Snapshot::default(), "rust-axum: ended after 40 ms\n").is_err());
+        let slow = format!("{TERM}rust-axum: ended after 2500 ms\n");
+        assert!(judge_stop(&Snapshot::default(), &slow).is_err());
         let mut killed = clean();
         killed.result = "timeout".into();
         killed.exit_code = "2".into();
         killed.exit_status = "9".into();
         killed.stopped = killed.stopping + 2_000_000;
-        assert!(judge_stop(&killed, "").is_err());
+        assert!(judge_stop(&killed, &ended).is_err());
         let mut late = clean();
         late.stopped = late.stopping + 2_500_000;
-        assert!(judge_stop(&late, "").is_err());
-        // Gone before it was read, and the journal says it was killed or nothing.
-        let gone = Snapshot {
-            load: "not-found".into(),
-            ..Snapshot::default()
-        };
-        assert!(judge_stop(&gone, "").is_err());
-        assert!(judge_stop(&gone, "State 'stop-sigterm' timed out. Killing.").is_err());
-        judge_stop(&gone, "Deactivated successfully.").unwrap();
+        assert!(judge_stop(&late, &ended).is_err());
     }
 }
 
@@ -416,7 +427,18 @@ fn rust_axum_is_served_on_systemd_and_ends_on_sigterm() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    judge_stop(&last_loaded, &journal_of(&old_unit)).unwrap_or_else(|why| panic!("{why}"));
+    // The program's own words are written before its end: wait for them.
+    let host = common::host_config();
+    let mut log = String::new();
+    let limit = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < limit {
+        log = instance_log_of(&host.server.data_dir, &before[0]);
+        if log.contains("rust-axum: ended after") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    judge_stop(&last_loaded, &log).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(ready_instances(&hub, space).len(), 1);
     assert_eq!(get(&hub, space, "/").text(), "hello again");
 }
