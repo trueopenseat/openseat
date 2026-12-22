@@ -65,6 +65,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   version, state, slots in use, start time, whether it runs the current
   settings, and where the Hub says so its pod and node. The note names the
   instance that is followed.
+- The log can be filtered by stream: two checkboxes, Standard output and
+  Standard error. The Hub's own lines always show. They act together with the
+  search, on the lines loaded.
 
 ### Fixes
 

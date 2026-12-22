@@ -2589,3 +2589,58 @@ fn the_log_of_one_instance_says_which_instance_it_is() {
     );
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }
+
+#[test]
+fn the_log_shows_the_streams_that_are_chosen() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_logs.cjs",
+        &json!({
+            "part": "streams",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "admin": hub.cookie_of("admin"),
+            "space": "report",
+            "hostile": TITLE,
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let lines = |key: &str| seen[key]["lines"].clone();
+    let every = json!(["stdout alpha out", "stderr beta err", "hub gamma hub"]);
+    assert_eq!(lines("all"), every, "{seen}");
+    assert_eq!(seen["all"]["group"], true, "{seen}");
+    assert_eq!(seen["all"]["checked"], json!([true, true]), "{seen}");
+    // Without standard output the other two are left, in order.
+    assert_eq!(
+        lines("no_stdout"),
+        json!(["stderr beta err", "hub gamma hub"]),
+        "{seen}"
+    );
+    assert_eq!(seen["no_stdout"]["checked"], json!([false, true]), "{seen}");
+    // The search acts together with the boxes.
+    assert_eq!(
+        lines("no_stdout_beta"),
+        json!(["stderr beta err"]),
+        "{seen}"
+    );
+    // With both boxes off the Hub's own line is left.
+    assert_eq!(lines("neither"), json!(["hub gamma hub"]), "{seen}");
+    // A word of a line that is put away finds nothing.
+    assert_eq!(lines("neither_alpha"), json!([]), "{seen}");
+    assert_eq!(seen["neither_alpha"]["nothing"], true, "{seen}");
+    assert_eq!(seen["neither"]["nothing"], false, "{seen}");
+    // Both boxes on again: every line.
+    assert_eq!(lines("both_again"), every, "{seen}");
+    // The Hub was asked for the log once.
+    assert_eq!(seen["log_requests_seen"], 1, "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}

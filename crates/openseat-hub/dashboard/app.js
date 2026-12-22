@@ -1148,7 +1148,8 @@ function logView(pre, cap, empty) {
     let waiting = [];
     let scheduled = false;
     let needle = "";
-    const matches = (line) => needle === "" || line.includes(needle);
+    let hidden = [];
+    const matches = (line) => (needle === "" || line.text.includes(needle)) && !hidden.includes(line.stream);
     const showEmpty = () => {
         if (empty !== null) {
             empty.hidden = pre.childNodes.length > 0;
@@ -1160,7 +1161,7 @@ function logView(pre, cap, empty) {
         waiting = [];
         for (const line of batch) {
             if (matches(line)) {
-                add(pre, line + "\n");
+                add(pre, line.text + "\n");
             }
         }
         while (pre.childNodes.length > cap && pre.firstChild !== null) {
@@ -1170,12 +1171,13 @@ function logView(pre, cap, empty) {
     };
     showEmpty();
     return {
-        push(line) {
-            lines.push(line);
+        push(line, stream = "") {
+            const kept = { text: line, stream };
+            lines.push(kept);
             if (lines.length > cap) {
                 lines.shift();
             }
-            waiting.push(line);
+            waiting.push(kept);
             if (waiting.length > cap) {
                 waiting.splice(0, waiting.length - cap);
             }
@@ -1184,10 +1186,11 @@ function logView(pre, cap, empty) {
                 window.requestAnimationFrame(flush);
             }
         },
-        filter(text) {
+        filter(text, away = []) {
             needle = text;
+            hidden = away;
             waiting = [];
-            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line + "\n"));
+            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line.text + "\n"));
             showEmpty();
         },
     };
@@ -1241,11 +1244,27 @@ async function logsTab(mine, body, name, instance) {
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
     const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
     const lines = logView(log, MAX_LINES, empty);
-    on(search, {
-        input: () => {
-            lines.filter(search.value);
-        },
-    });
+    const box = (id, label) => {
+        const input = h("input", { type: "checkbox", id });
+        input.checked = true;
+        return [input, h("label", null, input, " " + label)];
+    };
+    const [outBox, outLabel] = box("stream-stdout", "Standard output");
+    const [errBox, errLabel] = box("stream-stderr", "Standard error");
+    const refilter = () => {
+        const away = [];
+        if (!outBox.checked) {
+            away.push("stdout");
+        }
+        if (!errBox.checked) {
+            away.push("stderr");
+        }
+        lines.filter(search.value, away);
+    };
+    on(search, { input: refilter });
+    on(outBox, { click: refilter });
+    on(errBox, { click: refilter });
+    const streams = h("div", { role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
     const controller = new AbortController();
     stopCurrent = () => controller.abort();
     const stop = on(h("button", { type: "button" }, "Stop following"), {
@@ -1259,7 +1278,7 @@ async function logsTab(mine, body, name, instance) {
     const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", null, choice(null, "All instances"), ...options));
     const shown = instance === null ? undefined : (rows ?? []).find((i) => i.id === instance);
     const header = shown === undefined ? null : instanceHeader(shown);
-    mount(body, h("h2", null, "Logs"), chooser, header, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, empty, log);
+    mount(body, h("h2", null, "Logs"), chooser, header, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), streams, note, empty, log);
     const run = async () => {
         try {
             mount(note, instance === null
@@ -1278,7 +1297,7 @@ async function logsTab(mine, body, name, instance) {
                     return;
                 }
                 const prefix = instance === null ? shortId(String(data.instance)) + " " : "";
-                lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
+                lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text), data.stream);
             });
             if (instance === null) {
                 mount(note, "The stream ended.");

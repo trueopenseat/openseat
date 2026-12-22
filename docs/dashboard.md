@@ -57,6 +57,11 @@ is shown to administrators). The header is a picture of the moment the screen
 was opened and is not refreshed. The note under it says which instance is
 followed. All instances has no header.
 
+Two checkboxes, **Standard output** and **Standard error**, both checked,
+choose which streams of the instances show. A line the Hub wrote itself always
+shows. The boxes and the search act together on the lines already loaded; the
+Hub is not asked again.
+
 ### Runs
 
 For a script or a document; a service has no such part. Viewers read it too:

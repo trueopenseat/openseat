@@ -692,16 +692,25 @@ async function deploymentTab(mine: number, body: HTMLElement, name: string, id: 
 // from the whole log, except when the filter changes. `empty`, if given, is
 // shown while no line is.
 interface LogView {
-  push(line: string): void;
-  filter(needle: string): void;
+  push(line: string, stream?: string): void;
+  filter(needle: string, hidden?: readonly string[]): void;
+}
+
+// A line is kept with the stream it came from. It shows when it holds the
+// needle and its stream is not one of the hidden ones.
+interface KeptLine {
+  text: string;
+  stream: string;
 }
 
 function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogView {
-  const lines: string[] = [];
-  let waiting: string[] = [];
+  const lines: KeptLine[] = [];
+  let waiting: KeptLine[] = [];
   let scheduled = false;
   let needle = "";
-  const matches = (line: string): boolean => needle === "" || line.includes(needle);
+  let hidden: readonly string[] = [];
+  const matches = (line: KeptLine): boolean =>
+    (needle === "" || line.text.includes(needle)) && !hidden.includes(line.stream);
   const showEmpty = (): void => {
     if (empty !== null) {
       empty.hidden = pre.childNodes.length > 0;
@@ -713,7 +722,7 @@ function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogV
     waiting = [];
     for (const line of batch) {
       if (matches(line)) {
-        add(pre, line + "\n");
+        add(pre, line.text + "\n");
       }
     }
     while (pre.childNodes.length > cap && pre.firstChild !== null) {
@@ -723,12 +732,13 @@ function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogV
   };
   showEmpty();
   return {
-    push(line: string): void {
-      lines.push(line);
+    push(line: string, stream = ""): void {
+      const kept = { text: line, stream };
+      lines.push(kept);
       if (lines.length > cap) {
         lines.shift();
       }
-      waiting.push(line);
+      waiting.push(kept);
       if (waiting.length > cap) {
         waiting.splice(0, waiting.length - cap);
       }
@@ -737,10 +747,11 @@ function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogV
         window.requestAnimationFrame(flush);
       }
     },
-    filter(text: string): void {
+    filter(text: string, away: readonly string[] = []): void {
       needle = text;
+      hidden = away;
       waiting = [];
-      mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line + "\n"));
+      mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line.text + "\n"));
       showEmpty();
     },
   };
@@ -811,11 +822,29 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
   const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
   const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
   const lines = logView(log, MAX_LINES, empty);
-  on(search, {
-    input: () => {
-      lines.filter((search as HTMLInputElement).value);
-    },
-  });
+  // The lines of the Hub's own stream always show; the two of the instance can
+  // be put away. The search and the boxes act together on the lines loaded.
+  const box = (id: string, label: string): [HTMLInputElement, HTMLElement] => {
+    const input = h("input", { type: "checkbox", id }) as HTMLInputElement;
+    input.checked = true;
+    return [input, h("label", null, input, " " + label)];
+  };
+  const [outBox, outLabel] = box("stream-stdout", "Standard output");
+  const [errBox, errLabel] = box("stream-stderr", "Standard error");
+  const refilter = (): void => {
+    const away: string[] = [];
+    if (!outBox.checked) {
+      away.push("stdout");
+    }
+    if (!errBox.checked) {
+      away.push("stderr");
+    }
+    lines.filter((search as HTMLInputElement).value, away);
+  };
+  on(search, { input: refilter });
+  on(outBox, { click: refilter });
+  on(errBox, { click: refilter });
+  const streams = h("div", { role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
   const controller = new AbortController();
   stopCurrent = () => controller.abort();
   const stop = on(h("button", { type: "button" }, "Stop following"), {
@@ -846,6 +875,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
     chooser,
     header,
     h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop),
+    streams,
     note,
     empty,
     log,
@@ -873,7 +903,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
             return;
           }
           const prefix = instance === null ? shortId(String(data.instance)) + " " : "";
-          lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
+          lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text), data.stream);
         },
       );
       if (instance === null) {

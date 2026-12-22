@@ -120,8 +120,47 @@ async function header(browser, out, step) {
   await admin.context.close();
 }
 
+async function streams(browser, out, step) {
+  const { context, page } = await open(browser, out, input.owner, false, false);
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space + '/logs'; }, input.space);
+  await page.getByRole('heading', { name: 'Logs', level: 2 }).waitFor();
+  await page.getByText('gamma hub').waitFor();
+  const shown = () => page.evaluate(() => ({
+    lines: document.querySelector('pre.log').textContent.split('\n').filter((l) => l !== '').map((l) => l.replace(/^\S+ \S+ \S+ \S+ /, '')),
+    nothing: (() => { const e = Array.from(document.querySelectorAll('.empty')).find((n) => n.textContent.startsWith('Nothing to show.')); return e !== undefined && !e.hidden; })(),
+    group: document.querySelector('[role="group"][aria-label="Streams to show"]') !== null,
+    checked: [document.getElementById('stream-stdout').checked, document.getElementById('stream-stderr').checked],
+  }));
+  const search = async (text) => {
+    await page.locator('#search').fill(text);
+  };
+  out.all = await shown();
+  // Boxes are switched with the keyboard.
+  await page.focus('#stream-stdout');
+  await page.keyboard.press('Space');
+  out.no_stdout = await shown();
+  await search('beta');
+  out.no_stdout_beta = await shown();
+  await search('');
+  await page.focus('#stream-stderr');
+  await page.keyboard.press('Space');
+  out.neither = await shown();
+  await search('alpha');
+  out.neither_alpha = await shown();
+  await search('');
+  await page.focus('#stream-stdout');
+  await page.keyboard.press('Space');
+  await page.focus('#stream-stderr');
+  await page.keyboard.press('Space');
+  out.both_again = await shown();
+  out.log_requests_seen = out.log_requests;
+  step('the streams');
+  await context.close();
+}
+
 run([], async (browser, out, step) => {
   if (input.part === 'header') await header(browser, out, step);
+  else if (input.part === 'streams') await streams(browser, out, step);
   else throw new Error('unknown part ' + input.part);
   out.console_errors = out.console_errors.slice().sort();
 });
