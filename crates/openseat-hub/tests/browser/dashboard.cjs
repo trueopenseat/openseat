@@ -11,7 +11,7 @@
 //   title      the foreign text that space has as its title
 'use strict';
 
-const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter, spaceLink } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -49,13 +49,13 @@ run([], async (browser, out, step) => {
   // The exchange, then the list.
   await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
-  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  await spaceLink(page, input.space).waitFor();
   step('the list is shown after the exchange');
   out.landed_url = page.url();
   out.list_text = await page.evaluate(() => document.getElementById('view').innerText);
   out.title_cell = await page.evaluate((space) => {
-    const link = Array.from(document.querySelectorAll('td a')).find((a) => a.textContent === space);
-    return link ? link.closest('tr').children[1].textContent : null;
+    const row = Array.from(document.querySelectorAll('#view li.row')).find((r) => r.querySelector('.mt bdi').textContent === space);
+    return row ? row.querySelector('.nm').textContent : null;
   }, input.space);
   out.foreign_elements = await page.evaluate(() => ({
     images: document.querySelectorAll('img').length,
@@ -71,7 +71,7 @@ run([], async (browser, out, step) => {
   out.hash_after_exchange = await page.evaluate(() => window.location.hash);
 
   // A space's page.
-  await page.getByRole('link', { name: input.space, exact: true }).click();
+  await spaceLink(page, input.space).click();
   await page.getByRole('heading', { name: input.space }).waitFor();
   step('the space page');
   out.status_url = page.url();

@@ -11,7 +11,7 @@
 //   space      the name of a space the publisher has
 'use strict';
 
-const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter, spaceLink } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -136,12 +136,12 @@ async function regions(browser, out, step) {
   // With the script: the exchange, then the list.
   await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
-  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  await spaceLink(page, input.space).waitFor();
   await page.evaluate(() => {
     window.__note = document.getElementById('note');
     window.__alert = document.getElementById('alert');
   });
-  await page.getByRole('link', { name: input.space, exact: true }).click();
+  await spaceLink(page, input.space).click();
   await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
   await page.evaluate(() => { window.location.hash = '#/spaces/' + 'x'; });
   await page.evaluate(() => { window.location.hash = '#/'; });
@@ -282,7 +282,7 @@ async function empty(browser, out, step) {
     await page.evaluate((t) => { window.location.hash = '#/spaces/' + 'report' + (t === '' ? '' : '/' + t); }, tab);
     await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
     await page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
-    await page.locator('#view .empty').first().waitFor();
+    await page.locator('#view .empty').first().waitFor().catch((e) => { throw new Error('tab ' + tab + ': ' + e.message); });
     out['tab_' + (tab === '' ? 'status' : tab)] = await read(page);
   }
   step('the empty parts of a space');
@@ -335,7 +335,7 @@ async function openList(browser, out, cookie) {
   watch(page, out);
   await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
-  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  await spaceLink(page, input.space).waitFor();
   return { context, page };
 }
 

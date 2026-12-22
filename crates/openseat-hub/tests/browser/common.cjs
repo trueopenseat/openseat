@@ -129,4 +129,10 @@ async function cookies(context) {
   }));
 }
 
-module.exports = { browserName, run, watchConsole, cookies, endedByThePage, enter };
+// The link to a space in the list: the row whose second line holds the name.
+function spaceLink(page, name) {
+  const row = page.locator('#view li.row').filter({ has: page.locator('bdi', { hasText: new RegExp('^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$') }) });
+  return row.locator('a.nm-link');
+}
+
+module.exports = { spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };

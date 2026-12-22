@@ -893,32 +893,83 @@ function table(head, rows) {
 function stateMark(state) {
     return h("span", { class: "state", "data-state": state }, words(state));
 }
+const LIST_FILTERS = [
+    ["all", "All"],
+    ["running", "Running"],
+    ["attention", "Needs attention"],
+    ["mine", "Mine"],
+];
+const RUNNING_STATES = ["starting", "serving", "at_capacity", "ready", "running"];
+const ATTENTION_STATES = ["crash_loop", "platform_changed", "at_capacity"];
+function fitsFilter(row, filter) {
+    switch (filter) {
+        case "running":
+            return RUNNING_STATES.includes(row.state);
+        case "attention":
+            return ATTENTION_STATES.includes(row.state);
+        default:
+            return true;
+    }
+}
+function listSummary(rows, shown, filter, more) {
+    const noun = (n) => String(n) + (n === 1 ? " space" : " spaces");
+    const attention = rows.filter((r) => ATTENTION_STATES.includes(r.state)).length;
+    let text = noun(rows.length) + (more ? " on this page so far." : ".");
+    if (filter === "running" || filter === "attention") {
+        text = String(shown) + " of " + noun(rows.length) + " loaded" + (more ? " (on this page so far)." : ".");
+    }
+    if (attention > 0 && filter !== "attention") {
+        text += " " + String(attention) + (attention === 1 ? " needs attention." : " need attention.");
+    }
+    return text;
+}
 async function listScreen(mine) {
     const view = root();
     mount(view, h("h1", null, "Spaces"), h("p", { "aria-busy": "true" }, "Loading."));
-    const rows = [];
+    let rows = [];
     let next = null;
+    let filter = "all";
+    let query = "";
+    let generation = 0;
     const more = h("button", { type: "button", hidden: true }, "Load more");
     const holder = h("div", null);
+    const sub = h("p", { class: "sub", "aria-live": "polite" }, "");
+    const search = h("input", { type: "text", id: "find", placeholder: "Search spaces", "aria-label": "Search spaces", autocomplete: "off" });
+    const filters = LIST_FILTERS.map(([key, label]) => on(h("button", { type: "button" }, label), {
+        click: () => {
+            filter = key;
+            void load();
+        },
+    }));
+    const markFilters = () => {
+        filters.forEach((b, i) => markCurrent(b, LIST_FILTERS[i]?.[0] === filter));
+    };
     const draw = () => {
-        const body = rows.length === 0
-            ? mayPublish()
+        const shown = rows.filter((r) => fitsFilter(r, filter));
+        let body;
+        if (rows.length === 0 && query === "" && filter !== "mine") {
+            body = mayPublish()
                 ? emptyState("You have no spaces.", ...deployLine())
-                : emptyState("You have no spaces.", "Ask the owner of a space to give you access.")
-            : spacesTable(rows);
+                : emptyState("You have no spaces.", "Ask the owner of a space to give you access.");
+        }
+        else if (shown.length === 0) {
+            body = emptyState("No space matches.", next === null ? "Change the search or the filter." : "More spaces are on the next page: load more to look further.");
+        }
+        else {
+            body = spacesList(shown);
+        }
         mount(holder, body);
+        mount(sub, listSummary(rows, shown.length, filter, next !== null));
+        markFilters();
         more.hidden = next === null;
     };
-    on(more, {
-        click: () => {
-            void page();
-        },
-    });
-    const page = async () => {
+    const fetchPage = async (mineGeneration) => {
         try {
             const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-            const answer = await call("/api/v1/spaces?limit=50" + after);
-            if (stale(mine)) {
+            const q = query === "" ? "" : "&q=" + encodeURIComponent(query);
+            const owner = filter === "mine" ? "&owner=" + encodeURIComponent(signedInName) : "";
+            const answer = await call("/api/v1/spaces?limit=50" + after + q + owner);
+            if (stale(mine) || mineGeneration !== generation) {
                 return;
             }
             rows.push(...answer.items);
@@ -926,22 +977,55 @@ async function listScreen(mine) {
             draw();
         }
         catch (e) {
-            if (!stale(mine)) {
+            if (!stale(mine) && mineGeneration === generation) {
                 stopped(holder, e);
             }
         }
     };
-    mount(view, h("h1", null, "Spaces"), holder, more);
-    await page();
+    let loadedFor = "";
+    const load = async () => {
+        const key = (filter === "mine" ? "mine" : "") + "|" + query;
+        if (key === loadedFor && rows.length > 0) {
+            draw();
+            return;
+        }
+        loadedFor = key;
+        generation += 1;
+        rows = [];
+        next = null;
+        await fetchPage(generation);
+    };
+    on(more, {
+        click: () => {
+            void fetchPage(generation);
+        },
+    });
+    on(search, {
+        input: () => {
+            query = search.value.trim();
+            void load();
+        },
+    });
+    const publish = mayPublish()
+        ? h("details", { class: "deploy" }, h("summary", { class: "btn p" }, icon("up"), "Deploy an app"), h("div", { class: "card" }, h("p", null, "Deploy from the folder of the project:"), h("p", null, command("openseat deploy")), h("p", { class: "sub" }, "The command line signs in once, and then deploys the folder.")))
+        : null;
+    mount(view, h("div", { class: "top" }, h("div", null, h("h1", null, "Spaces"), sub), publish), h("div", { class: "bar" }, h("div", { class: "find" }, icon("find"), search), h("div", { class: "seg", role: "group", "aria-label": "Show" }, ...filters)), holder, more);
+    markFilters();
+    await load();
 }
-function spacesTable(rows) {
-    return table(["Name", "Title", "State", "Your role", "Address"], rows.map((s) => [
-        link(route("spaces", s.name), bdi(s.name)),
-        s.title === null ? "" : bdi(s.title),
-        stateMark(s.state),
-        s.my_role ? words(s.my_role) : "",
-        addressLink(s.url),
-    ]));
+function spacesList(rows) {
+    return h("ul", { class: "card" }, ...rows.map((s) => {
+        const open = addressLink(s.url) === null ? null : openButton(s);
+        return h("li", { class: "row" }, tile(s.title, s.name), h("div", null, h("a", { href: route("spaces", s.name), class: "nm-link" }, h("span", { class: "nm" }, bdi(s.title === null || s.title === "" ? s.name : s.title))), h("span", { class: "mt" }, words(s.type), " · ", bdi(s.name))), h("div", null, stateMark(s.state)), h("div", { class: "h" }, h("span", { class: "nm" }, s.active_version === null ? "Nothing deployed" : "Version " + String(s.active_version)), h("span", { class: "mt" }, "Changed " + when(s.updated_at).slice(0, 10))), h("div", null, open));
+    }));
+}
+function openButton(space) {
+    const checked = checkedHref(space.url);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    const name = space.title === null || space.title === "" ? space.name : space.title;
+    return h("a", { href: checked, class: "btn s", "aria-label": "Open " + visible(cut(name, 100)) }, "Open");
 }
 const TABS = [
     ["status", "Status"],

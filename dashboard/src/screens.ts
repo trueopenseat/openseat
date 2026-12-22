@@ -204,59 +204,200 @@ function stateMark(state: string): HTMLElement {
 
 // ---- the list --------------------------------------------------------------
 
+// The filters of the list. The Hub's list has its own search (`q`) and its own
+// "mine" (`owner`); the states are told apart here, on the rows that are
+// loaded, so a screen that is filtered says so when more pages wait.
+type ListFilter = "all" | "running" | "attention" | "mine";
+const LIST_FILTERS: [ListFilter, string][] = [
+  ["all", "All"],
+  ["running", "Running"],
+  ["attention", "Needs attention"],
+  ["mine", "Mine"],
+];
+const RUNNING_STATES = ["starting", "serving", "at_capacity", "ready", "running"];
+const ATTENTION_STATES = ["crash_loop", "platform_changed", "at_capacity"];
+
+function fitsFilter(row: SpaceRow, filter: ListFilter): boolean {
+  switch (filter) {
+    case "running":
+      return RUNNING_STATES.includes(row.state);
+    case "attention":
+      return ATTENTION_STATES.includes(row.state);
+    default:
+      return true;
+  }
+}
+
+// What the list says about itself, honestly: how many rows are here, and that
+// more are waiting when they are.
+function listSummary(rows: SpaceRow[], shown: number, filter: ListFilter, more: boolean): string {
+  const noun = (n: number): string => String(n) + (n === 1 ? " space" : " spaces");
+  const attention = rows.filter((r) => ATTENTION_STATES.includes(r.state)).length;
+  let text = noun(rows.length) + (more ? " on this page so far." : ".");
+  if (filter === "running" || filter === "attention") {
+    text = String(shown) + " of " + noun(rows.length) + " loaded" + (more ? " (on this page so far)." : ".");
+  }
+  if (attention > 0 && filter !== "attention") {
+    text += " " + String(attention) + (attention === 1 ? " needs attention." : " need attention.");
+  }
+  return text;
+}
+
 async function listScreen(mine: number): Promise<void> {
   const view = root();
   mount(view, h("h1", null, "Spaces"), h("p", { "aria-busy": "true" }, "Loading."));
-  const rows: SpaceRow[] = [];
+  let rows: SpaceRow[] = [];
   let next: string | null = null;
+  let filter: ListFilter = "all";
+  let query = "";
+  let generation = 0;
   const more = h("button", { type: "button", hidden: true }, "Load more");
   const holder = h("div", null);
+  const sub = h("p", { class: "sub", "aria-live": "polite" }, "");
+  const search = h("input", { type: "text", id: "find", placeholder: "Search spaces", "aria-label": "Search spaces", autocomplete: "off" });
+  const filters = LIST_FILTERS.map(([key, label]) =>
+    on(h("button", { type: "button" }, label), {
+      click: () => {
+        filter = key;
+        void load();
+      },
+    }),
+  );
+  const markFilters = (): void => {
+    filters.forEach((b, i) => markCurrent(b, LIST_FILTERS[i]?.[0] === filter));
+  };
   const draw = (): void => {
-    const body =
-      rows.length === 0
-        ? mayPublish()
-          ? emptyState("You have no spaces.", ...deployLine())
-          : emptyState("You have no spaces.", "Ask the owner of a space to give you access.")
-        : spacesTable(rows);
+    const shown = rows.filter((r) => fitsFilter(r, filter));
+    let body: HTMLElement;
+    if (rows.length === 0 && query === "" && filter !== "mine") {
+      body = mayPublish()
+        ? emptyState("You have no spaces.", ...deployLine())
+        : emptyState("You have no spaces.", "Ask the owner of a space to give you access.");
+    } else if (shown.length === 0) {
+      body = emptyState(
+        "No space matches.",
+        next === null ? "Change the search or the filter." : "More spaces are on the next page: load more to look further.",
+      );
+    } else {
+      body = spacesList(shown);
+    }
     mount(holder, body);
+    mount(sub, listSummary(rows, shown.length, filter, next !== null));
+    markFilters();
     more.hidden = next === null;
   };
-  on(more, {
-    click: () => {
-      void page();
-    },
-  });
-  const page = async (): Promise<void> => {
+  const fetchPage = async (mineGeneration: number): Promise<void> => {
     try {
       const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-      const answer = await call<Page<SpaceRow>>("/api/v1/spaces?limit=50" + after);
-      if (stale(mine)) {
+      const q = query === "" ? "" : "&q=" + encodeURIComponent(query);
+      const owner = filter === "mine" ? "&owner=" + encodeURIComponent(signedInName) : "";
+      const answer = await call<Page<SpaceRow>>("/api/v1/spaces?limit=50" + after + q + owner);
+      if (stale(mine) || mineGeneration !== generation) {
         return;
       }
       rows.push(...answer.items);
       next = answer.next;
       draw();
     } catch (e) {
-      if (!stale(mine)) {
+      if (!stale(mine) && mineGeneration === generation) {
         stopped(holder, e);
       }
     }
   };
-  mount(view, h("h1", null, "Spaces"), holder, more);
-  await page();
+  // A new search or a new owner starts the list again; the other filters only
+  // choose among the rows that are here.
+  let loadedFor = "";
+  const load = async (): Promise<void> => {
+    const key = (filter === "mine" ? "mine" : "") + "|" + query;
+    if (key === loadedFor && rows.length > 0) {
+      draw();
+      return;
+    }
+    loadedFor = key;
+    generation += 1;
+    rows = [];
+    next = null;
+    await fetchPage(generation);
+  };
+  on(more, {
+    click: () => {
+      void fetchPage(generation);
+    },
+  });
+  on(search, {
+    input: () => {
+      query = (search as HTMLInputElement).value.trim();
+      void load();
+    },
+  });
+  const publish = mayPublish()
+    ? h(
+        "details",
+        { class: "deploy" },
+        h("summary", { class: "btn p" }, icon("up"), "Deploy an app"),
+        h(
+          "div",
+          { class: "card" },
+          h("p", null, "Deploy from the folder of the project:"),
+          h("p", null, command("openseat deploy")),
+          h("p", { class: "sub" }, "The command line signs in once, and then deploys the folder."),
+        ),
+      )
+    : null;
+  mount(
+    view,
+    h("div", { class: "top" }, h("div", null, h("h1", null, "Spaces"), sub), publish),
+    h(
+      "div",
+      { class: "bar" },
+      h("div", { class: "find" }, icon("find"), search),
+      h("div", { class: "seg", role: "group", "aria-label": "Show" }, ...filters),
+    ),
+    holder,
+    more,
+  );
+  markFilters();
+  await load();
 }
 
-function spacesTable(rows: SpaceRow[]): HTMLElement {
-  return table(
-    ["Name", "Title", "State", "Your role", "Address"],
-    rows.map((s) => [
-      link(route("spaces", s.name), bdi(s.name)),
-      s.title === null ? "" : bdi(s.title),
-      stateMark(s.state),
-      s.my_role ? words(s.my_role) : "",
-      addressLink(s.url),
-    ]),
+function spacesList(rows: SpaceRow[]): HTMLElement {
+  return h(
+    "ul",
+    { class: "card" },
+    ...rows.map((s) => {
+      const open = addressLink(s.url) === null ? null : openButton(s);
+      return h(
+        "li",
+        { class: "row" },
+        tile(s.title, s.name),
+        h(
+          "div",
+          null,
+          h("a", { href: route("spaces", s.name), class: "nm-link" }, h("span", { class: "nm" }, bdi(s.title === null || s.title === "" ? s.name : s.title))),
+          h("span", { class: "mt" }, words(s.type), " · ", bdi(s.name)),
+        ),
+        h("div", null, stateMark(s.state)),
+        h(
+          "div",
+          { class: "h" },
+          h("span", { class: "nm" }, s.active_version === null ? "Nothing deployed" : "Version " + String(s.active_version)),
+          h("span", { class: "mt" }, "Changed " + when(s.updated_at).slice(0, 10)),
+        ),
+        h("div", null, open),
+      );
+    }),
   );
+}
+
+// The button that opens the app itself: a link to its address, which the page
+// checks before it draws it. Its name says which app.
+function openButton(space: SpaceRow): HTMLElement | null {
+  const checked = checkedHref(space.url);
+  if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+    return null;
+  }
+  const name = space.title === null || space.title === "" ? space.name : space.title;
+  return h("a", { href: checked, class: "btn s", "aria-label": "Open " + visible(cut(name, 100)) }, "Open");
 }
 
 // ---- a space ---------------------------------------------------------------
