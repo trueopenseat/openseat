@@ -13,7 +13,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::{Request, Response};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -103,6 +104,9 @@ pub struct State {
     pub documents: HashMap<String, (u16, String, Option<String>)>,
     /// How long a metadata document waits before it is answered.
     pub document_delay_ms: u64,
+    /// Paths (with their query) answered in chunks with no length given,
+    /// as a service that streams its answer does.
+    pub chunked: HashSet<String>,
 }
 
 pub struct StandIn {
@@ -218,6 +222,20 @@ fn reply(status: u16, body: impl Into<Bytes>, content_type: &str) -> Response<Fu
         .header("content-type", content_type)
         .body(Full::new(body.into()))
         .unwrap()
+}
+
+/// The same answer as chunks of 8 KiB with no `Content-Length`.
+async fn in_chunks(response: Response<Full<Bytes>>) -> Response<BoxBody<Bytes, Infallible>> {
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let frames: Vec<Result<hyper::body::Frame<Bytes>, Infallible>> = bytes
+        .chunks(8192)
+        .map(|c| Ok(hyper::body::Frame::data(Bytes::copy_from_slice(c))))
+        .collect();
+    Response::from_parts(
+        parts,
+        StreamBody::new(futures_util::stream::iter(frames)).boxed(),
+    )
 }
 
 fn json(status: u16, value: serde_json::Value) -> Response<Full<Bytes>> {
@@ -340,6 +358,7 @@ impl StandIn {
             downloads_unavailable: false,
             documents: HashMap::new(),
             document_delay_ms: 0,
+            chunked: HashSet::new(),
         }));
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let shared = Arc::clone(&state);
@@ -365,7 +384,20 @@ impl StandIn {
                         };
                         let service = hyper::service::service_fn(move |req| {
                             let state = Arc::clone(&state);
-                            async move { Ok::<_, Infallible>(handle(state, port, req).await) }
+                            async move {
+                                let target = req
+                                    .uri()
+                                    .path_and_query()
+                                    .map(|p| p.as_str().to_owned())
+                                    .unwrap_or_default();
+                                let response = handle(Arc::clone(&state), port, req).await;
+                                let chunked = state.lock().unwrap().chunked.contains(&target);
+                                Ok::<_, Infallible>(if chunked {
+                                    in_chunks(response).await
+                                } else {
+                                    response.map(|body| body.boxed())
+                                })
+                            }
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(hyper_util::rt::TokioIo::new(tls), service)

@@ -237,6 +237,9 @@ run([], async (browser, out, step) => {
   // is not offered for it.
   await page.locator('#attach-integration-' + input.integration).check();
   out.attach_as_service_disabled = await page.locator('#attach-as-service').isDisabled();
+  // The owner's token is for a job; this space is a service, so it is not offered.
+  out.attach_as_owner_disabled = await page.locator('#attach-as-owner').isDisabled();
+  out.attach_as_owner_help = await page.locator('label:has(#attach-as-owner)').innerText();
   out.attach_as_viewer_checked = await page.locator('#attach-as-viewer').isChecked();
   await page.getByRole('button', { name: 'Review attaching it', exact: true }).click();
   await agree('attach_review', true, MADE);

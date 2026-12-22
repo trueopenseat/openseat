@@ -94,7 +94,11 @@ run([], async (browser, out, step) => {
   // ---- problems are said under their fields, and the first is focused -------
   await page.locator('#new-integration-name').fill('');
   await page.locator('#new-integration-review').click();
-  out.problem_message = await page.locator('#integrations-message').innerText();
+  out.problem_message = await page.locator('#integration-panel #new-integration-note').innerText();
+  out.step_headings = await page.evaluate(() => ({
+    panel: document.querySelectorAll('#integration-panel h3').length,
+    steps: document.querySelectorAll('#integration-panel h4').length,
+  }));
   out.problem_focus = await page.evaluate(() => document.activeElement.id);
   out.problem_fields = await page.evaluate(() =>
     Array.from(document.querySelectorAll('#integration-panel [aria-invalid="true"]')).map((i) => ({
@@ -119,7 +123,8 @@ run([], async (browser, out, step) => {
 
   // ---- discovery: the fields are filled from the answer ----------------------
   const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
-  await page.route('**/api/v1/integrations/discover?*', async (route) => {
+  let answerNo = 1;
+  await page.route('**/api/v1/integration-discovery?*', async (route) => {
     if (route.request().method() === 'OPTIONS') {
       await route.fulfill({ status: 204, headers: cors });
       return;
@@ -129,7 +134,13 @@ run([], async (browser, out, step) => {
       status: 200,
       headers: cors,
       contentType: 'application/json',
-      body: JSON.stringify({
+      body: JSON.stringify(answerNo === 2 ? {
+        issuer: 'https://other.example.test',
+        authorize_url: 'https://other.example.test/authorize',
+        token_url: 'https://other.example.test/token',
+        scopes_supported: ['openid'],
+        client_credentials: true,
+      } : {
         issuer: 'https://git.example.test',
         authorize_url: 'https://git.example.test/authorize',
         token_url: 'https://git.example.test/token',
@@ -155,10 +166,29 @@ run([], async (browser, out, step) => {
     name_field: await value('new-integration-name-field'),
     scopes: await value('new-integration-scopes'),
   };
-  out.discover_message = await page.locator('#integrations-message').innerText();
+  out.discover_message = await page.locator('#integration-panel #new-integration-find-note').innerText();
   out.offered = await page.locator('#new-integration-offered-read').isVisible();
   out.discover_error_cleared = await page.locator('#new-integration-discover-err').isHidden();
   out.credentials_note = await page.locator('#new-integration-creds').innerText();
+  // A second discovery empties what its answer leaves out, and offers its own scopes.
+  answerNo = 2;
+  await page.locator('#new-integration-discover').fill('https://other.example.test');
+  await page.locator('#new-integration-find').click();
+  await page.waitForFunction(() => document.getElementById('new-integration-token').value.includes('other'));
+  out.second_discovery = {
+    authorize: await value('new-integration-authorize'),
+    userinfo: await value('new-integration-userinfo'),
+    revoke: await value('new-integration-revoke'),
+    id_field: await value('new-integration-id-field'),
+    name_field: await value('new-integration-name-field'),
+    offered_read: await page.locator('#new-integration-offered-read').count(),
+    message: await page.locator('#integration-panel #new-integration-find-note').innerText(),
+  };
+  answerNo = 1;
+  await page.locator('#new-integration-discover').fill('https://git.example.test');
+  await page.locator('#new-integration-find').click();
+  await page.waitForFunction(() => document.getElementById('new-integration-userinfo').value !== '');
+  await page.locator('#new-integration-offered-read').waitFor();
   // A scope offered is ticked into the field, and typed into the field it is ticked.
   await page.locator('#new-integration-offered-read').check();
   await page.locator('#new-integration-offered-write').check();
@@ -187,6 +217,13 @@ run([], async (browser, out, step) => {
   out.manage_panel = await view();
   out.manage_redirect = await page.locator('#manage-redirect').inputValue();
   out.manage_focus = await page.evaluate(() => document.activeElement.textContent);
+  out.manage_headings = await page.evaluate(() => ({
+    panel: document.querySelectorAll('#integration-panel h3').length,
+    parts: Array.from(document.querySelectorAll('#integration-panel h4')).map((h) => h.textContent),
+    // The sentence about what cannot change comes after the facts it speaks of.
+    note_after_facts: !!(document.querySelector('#integration-panel dl').compareDocumentPosition(
+      Array.from(document.querySelectorAll('#integration-panel .help')).find((p) => p.textContent.startsWith('These cannot change'))) & Node.DOCUMENT_POSITION_FOLLOWING),
+  }));
   await page.locator('#manage-display').fill('Git of the corporation');
   await page.locator('#manage-secret').fill('REPLACEMENT-secret-2');
   await page.getByRole('button', { name: 'Review the change', exact: true }).click();
@@ -199,6 +236,7 @@ run([], async (browser, out, step) => {
   await manage.click();
   await page.getByRole('button', { name: 'Review the change', exact: true }).click();
   await page.getByText('Nothing is different from what the integration has.').waitFor();
+  out.manage_note_in_panel = await page.locator('#integration-panel #manage-note').innerText();
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   out.focus_back = await page.evaluate(() => document.activeElement.getAttribute('aria-label'));
   step('a change of nothing is not prepared');
@@ -210,7 +248,12 @@ run([], async (browser, out, step) => {
   await page.locator('#new-integration-secret').fill('y');
   await page.getByRole('button', { name: 'Review and create', exact: true }).click();
   await page.getByText(/already an integration named/).waitFor();
+  out.refused_in_panel = await page.locator('#integration-panel #new-integration-note').innerText();
   out.refused_here = page.url().startsWith(input.dashboard);
+  // A message goes with its panel: closed and opened again, the panel has none.
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await add.click();
+  out.note_after_reopen = await page.locator('#new-integration-note').innerText();
   step('a name taken is refused when prepared');
 
   // ---- a delete --------------------------------------------------------------

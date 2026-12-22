@@ -18,15 +18,15 @@ pub const LIST: Route = Route::new(Method::Get, "/api/v1/integrations");
 /// `integration.invalid`, or `409` `conflict.name_taken`.
 pub const CREATE: Route = Route::new(Method::Post, "/api/v1/integrations");
 
-/// `GET /integrations/discover?url=`. `admin`, scope `admin`. Query
+/// `GET /integration-discovery?url=`. `admin`, scope `admin`. Query
 /// [`DiscoverIntegration`]; answers `200` with [`DiscoveredIntegration`],
 /// `400` `integration.invalid` for an address that is not usable, or `502`
 /// `integration.discovery_failed` when the service cannot be read or its
 /// document is not usable. Reads the service's metadata and stores nothing.
 /// It is a `GET` because it only reads, and the dashboard's token may read
-/// with `GET` alone. The name `discover` is therefore not a usable
-/// integration name.
-pub const DISCOVER: Route = Route::new(Method::Get, "/api/v1/integrations/discover");
+/// with `GET` alone. It lies beside `/integrations/{name}`, not under it,
+/// so that no integration name can collide with it.
+pub const DISCOVER: Route = Route::new(Method::Get, "/api/v1/integration-discovery");
 
 /// `GET /integrations/{name}`. Any user, scope `read`. Answers `200` with
 /// [`Integration`] or `404` `integration.not_found`.

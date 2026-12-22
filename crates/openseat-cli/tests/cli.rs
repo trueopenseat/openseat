@@ -4356,3 +4356,116 @@ fn admin_status_says_what_it_did_not_read() {
     }
     assert!(!ran.stdout.contains("NOT available"), "{ran:#?}");
 }
+
+// ---- admin integrations create --discover ----
+
+fn discovered_answer() -> serde_json::Value {
+    serde_json::json!({
+        "issuer": "https://id.example.com/realms/x",
+        "authorize_url": "https://id.example.com/a",
+        "token_url": "https://tokens.example.com/t",
+        "userinfo_url": "https://id.example.com/u",
+        "account_id_field": "sub",
+        "scopes_supported": ["openid"],
+        "client_credentials": false,
+    })
+}
+
+fn integration_answer() -> serde_json::Value {
+    serde_json::json!({
+        "name": "corp", "display_name": "corp", "template": "oauth2", "kind": "user",
+        "client_id": "cid", "scopes": [],
+        "redirect_uri": "https://hub.example.com/auth/integrations/corp/callback",
+        "created_at": "2026-12-22T12:00:00Z",
+    })
+}
+
+fn discover_mock() -> Mock {
+    Mock::start(|r| {
+        if r.is("GET", "/api/v1/integration-discovery") {
+            return json(200, &discovered_answer());
+        }
+        if r.is("POST", "/api/v1/integrations") {
+            return json(201, &integration_answer());
+        }
+        None
+    })
+}
+
+fn discover_args(secret: &Path) -> Vec<&std::ffi::OsStr> {
+    let mut args: Vec<&std::ffi::OsStr> = [
+        "admin",
+        "integrations",
+        "create",
+        "corp",
+        "--template",
+        "oauth2",
+        "--client-id",
+        "cid",
+        "--discover",
+        "https://id.example.com/realms/x",
+        "--client-secret-file",
+    ]
+    .iter()
+    .map(|a| std::ffi::OsStr::new(*a))
+    .collect();
+    args.push(secret.as_os_str());
+    args
+}
+
+#[test]
+fn discover_reads_the_secret_file_before_asking_the_hub_anything() {
+    let mock = discover_mock();
+    let home = Home::new();
+    let missing = home.path().join("no-such-secret");
+    let ran = run(home.signed_in(&mock).args(discover_args(&missing)), "").expect(2);
+    assert!(ran.stderr.contains("cannot read"), "{ran:#?}");
+    assert!(mock.requests().is_empty(), "{:?}", mock.requests());
+}
+
+#[test]
+fn discover_shows_what_was_found_and_creates_nothing_without_yes_when_not_asked_on_a_terminal() {
+    let mock = discover_mock();
+    let home = Home::new();
+    let secret = home.path().join("secret");
+    fs::write(&secret, "the-secret\n").unwrap();
+    // Standard input here is a pipe, not a terminal: nobody can be asked.
+    let ran = run(home.signed_in(&mock).args(discover_args(&secret)), "y\n").expect(2);
+    for shown in [
+        "https://id.example.com/a",
+        "https://tokens.example.com/t",
+        "Warning: the token address is on another host than the issuer's",
+        "run the command again with --yes",
+    ] {
+        assert!(ran.stderr.contains(shown), "{shown}: {ran:#?}");
+    }
+    assert!(
+        !ran.stderr.contains("the-secret") && !ran.stdout.contains("the-secret"),
+        "{ran:#?}"
+    );
+    assert!(mock.calls("POST", "/api/v1/integrations").is_empty());
+    assert_eq!(mock.calls("GET", "/api/v1/integration-discovery").len(), 1);
+}
+
+#[test]
+fn discover_with_yes_creates_with_the_addresses_found_and_the_flags_win() {
+    let mock = discover_mock();
+    let home = Home::new();
+    let secret = home.path().join("secret");
+    fs::write(&secret, "the-secret\n").unwrap();
+    let mut args = discover_args(&secret);
+    args.extend(
+        ["--yes", "--token-url", "https://own.example.com/t"]
+            .iter()
+            .map(|a| std::ffi::OsStr::new(*a)),
+    );
+    run(home.signed_in(&mock).args(args), "").expect(0);
+    let sent = mock.calls("POST", "/api/v1/integrations");
+    assert_eq!(sent.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert_eq!(body["authorize_url"], "https://id.example.com/a");
+    assert_eq!(body["token_url"], "https://own.example.com/t");
+    assert_eq!(body["userinfo_url"], "https://id.example.com/u");
+    assert_eq!(body["account_id_field"], "sub");
+    assert_eq!(body["client_secret"], "the-secret");
+}

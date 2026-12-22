@@ -1,6 +1,6 @@
 "use strict";
 const TAGS = [
-    "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "fieldset", "h1", "h2", "h3",
+    "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "fieldset", "h1", "h2", "h3", "h4",
     "header", "input", "label", "legend", "li", "main", "nav", "ol", "p", "pre", "section", "span",
     "summary", "table", "tbody", "td", "th", "thead", "tr", "ul",
 ];
@@ -2837,10 +2837,11 @@ function attachForm(space, name, at, message, listed) {
     const typed = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" });
     let integration = "";
     let as = "viewer";
+    const notJob = space.kind !== undefined && space.kind !== "job";
     const ASES = [
         ["viewer", "Viewers", attachedWords("viewer")],
         ["service", "The service", attachedWords("service")],
-        ["owner", "The owner", attachedWords("owner")],
+        ["owner", "The owner", notJob ? "Not offered: only a job can use its owner's token, and this space is a " + visible(space.kind ?? "") + "." : attachedWords("owner")],
     ];
     const pick = (id, on) => {
         const radio = document.getElementById(id);
@@ -2852,7 +2853,7 @@ function attachForm(space, name, at, message, listed) {
         for (const [key] of ASES) {
             const radio = document.getElementById("attach-as-" + key);
             if (radio instanceof HTMLInputElement) {
-                radio.disabled = found !== undefined && (key === "service") !== (found.kind === "service");
+                radio.disabled = (key === "owner" && notJob) || (found !== undefined && (key === "service") !== (found.kind === "service"));
             }
         }
         if (found !== undefined) {
@@ -2868,9 +2869,14 @@ function attachForm(space, name, at, message, listed) {
             integration = v;
             allow(listed.find((i) => i.name === v));
         });
-    return h("details", null, h("summary", null, "Attach an integration"), h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."), which, choices("Acts as", "attach-as", ASES, as, (v) => {
+    const asGroup = choices("Acts as", "attach-as", ASES, as, (v) => {
         as = v;
-    }), h("p", { class: "actions" }, on(h("button", { type: "button", class: "p" }, "Review attaching it"), {
+    });
+    const ownerRadio = asGroup.querySelector("#attach-as-owner");
+    if (notJob && ownerRadio instanceof HTMLInputElement) {
+        ownerRadio.disabled = true;
+    }
+    return h("details", null, h("summary", null, "Attach an integration"), h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."), which, asGroup, h("p", { class: "actions" }, on(h("button", { type: "button", class: "p" }, "Review attaching it"), {
         click: () => {
             const chosen = listed === null || listed.length === 0 ? typed.value.trim() : integration;
             if (chosen === "") {
@@ -3144,7 +3150,7 @@ function nameProblem(name) {
     if (name === "") {
         return "Give the integration a name.";
     }
-    if (!NAME_RULE.test(name) || name.endsWith("-") || name === "discover") {
+    if (!NAME_RULE.test(name) || name.endsWith("-")) {
         return "Use lower-case letters, digits and -, beginning with a letter, at most 40.";
     }
     return null;
@@ -3217,6 +3223,9 @@ function closePanel(host, opener) {
 function redirectFor(name) {
     return getHubOrigin() + "/auth/integrations/" + (name === "" ? "<name>" : encodeURIComponent(name)) + "/callback";
 }
+function note(id) {
+    return h("p", { "aria-live": "polite", id });
+}
 function copyField(label, id, value, message) {
     const input = h("input", { type: "text", id, value, readonly: true });
     const copy = on(h("button", { type: "button", "aria-label": "Copy " + label.toLowerCase() }, "Copy"), {
@@ -3233,19 +3242,18 @@ function copyField(label, id, value, message) {
 async function integrationsScreen(mine, body) {
     const at = route("admin", "integrations");
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-    const message = h("p", { "aria-live": "polite", id: "integrations-message" });
     const panel = h("div", { id: "integration-panel" });
     const add = on(h("button", { type: "button", class: "p" }, "Add an integration"), {
-        click: () => openPanel(panel, addPanel(at, message, () => closePanel(panel, add))),
+        click: () => openPanel(panel, addPanel(at, () => closePanel(panel, add))),
     });
-    mount(body, h("h2", null, "Integrations"), h("p", null, "An integration lets people connect their account at another service, such as GitHub, GitLab or a company login. Every change is agreed to on a page of the Hub, which never shows the client secret."), h("p", null, add), panel, message, holder);
+    mount(body, h("h2", null, "Integrations"), h("p", null, "An integration lets people connect their account at another service, such as GitHub, GitLab or a company login. Every change is agreed to on a page of the Hub, which never shows the client secret."), h("p", { class: "actions" }, add), panel, holder);
     try {
         const answer = await call("/api/v1/integrations");
         if (stale(mine)) {
             return;
         }
         const rows = itemsOf(answer);
-        mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Choose Add an integration above to register the first one.") : integrationsTable(rows, at, message, panel));
+        mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Choose Add an integration above to register the first one.") : integrationsTable(rows, at, panel));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -3256,12 +3264,12 @@ async function integrationsScreen(mine, body) {
 function serviceName(i) {
     return i.template === "github" ? "GitHub" : i.template === "gitlab" ? "GitLab" : "OAuth 2";
 }
-function integrationsTable(rows, at, message, panel) {
+function integrationsTable(rows, at, panel) {
     const head = ["Name", "Service", "Who connects"];
     const shown = rows.some((i) => i.connections !== undefined);
     return table(shown ? [...head, "Connections", "Manage"] : [...head, "Manage"], rows.map((i) => {
         const manage = on(h("button", { type: "button", "aria-label": "Manage " + visible(cut(i.name, 60)) }, "Manage"), {
-            click: () => openPanel(panel, managePanel(i, at, message, () => closePanel(panel, manage))),
+            click: () => openPanel(panel, managePanel(i, at, () => closePanel(panel, manage))),
         });
         return [
             h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, bdi(i.name))),
@@ -3272,8 +3280,11 @@ function integrationsTable(rows, at, message, panel) {
         ];
     }));
 }
-function managePanel(i, at, message, close) {
-    const [redirect] = copyField("Redirect address", "manage-redirect", i.redirect_uri, message);
+function managePanel(i, at, close) {
+    const copied = note("manage-copy-note");
+    const message = note("manage-note");
+    const removal = note("manage-delete-note");
+    const [redirect] = copyField("Redirect address", "manage-redirect", i.redirect_uri, copied);
     const e = i.endpoints;
     const facts = [
         ["Client id", i.client_id],
@@ -3310,15 +3321,18 @@ function managePanel(i, at, message, close) {
             });
         },
     });
-    return h("section", { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) }, h("h3", null, "Manage ", bdi(i.display_name)), redirect, h("p", { class: "help" }, "Enter the redirect address at the service. The facts above cannot change: delete the integration and add it again for other addresses."), h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))), h("h3", null, "Change"), display.box, scopes.box, secret.box, h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })), h("h3", null, "Delete"), h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens."), h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, message) })));
+    return h("section", { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) }, h("h3", null, "Manage ", bdi(i.display_name)), redirect, copied, h("p", { class: "help" }, "Enter the redirect address at the service."), h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))), h("p", { class: "help" }, "These cannot change: delete the integration and add it again for other addresses."), h("h4", null, "Change"), display.box, scopes.box, secret.box, h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })), message, h("h4", null, "Delete"), h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens."), h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, removal) })), removal);
 }
-function addPanel(at, message, close) {
+function addPanel(at, close) {
+    const copied = note("new-integration-copy-note");
+    const findNote = note("new-integration-find-note");
+    const message = note("new-integration-note");
     let service = "github";
     let kind = "user";
     const c = (label, id, help, type = "text") => control(label, "new-integration-" + id, type, help);
     const name = c("Name", "name", "Lower-case letters, digits and -, beginning with a letter, at most 40.");
     const display = c("Display name (optional)", "display", "Shown on pages. The name, if left empty.");
-    const [redirectBox, redirect, copy] = copyField("Redirect address", "new-integration-redirect", redirectFor(""), message);
+    const [redirectBox, redirect, copy] = copyField("Redirect address", "new-integration-redirect", redirectFor(""), copied);
     const hint = h("p", { class: "help" });
     const clientId = c("Client id", "client", null);
     const secret = c("Client secret", "secret", "The Hub seals it and never shows it again.", "password");
@@ -3337,8 +3351,8 @@ function addPanel(at, message, close) {
     const who = choices("Who connects", "new-integration-kind", [["user", "Each user connects their own account", ""], ["service", "One shared identity for the Hub (client credentials)", ""]], kind, (v) => {
         kind = v;
     });
-    const stepHead = h("h3", null);
-    const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), authorize.box, token.box, userinfo.box, revoke.box, h("details", null, h("summary", null, "Advanced"), idField.box, nameField.box), who, creds);
+    const stepHead = h("h4", null);
+    const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), findNote, authorize.box, token.box, userinfo.box, revoke.box, h("details", null, h("summary", null, "Advanced"), idField.box, nameField.box), who, creds);
     const details = h("li", null, stepHead, base.box, oauth);
     const checks = [];
     const sync = () => {
@@ -3371,13 +3385,13 @@ function addPanel(at, message, close) {
         flag(discover, problem);
         if (problem !== null) {
             discover.input.focus();
-            mount(message, "Nothing was filled in: " + problem);
+            mount(findNote, "Nothing was filled in: " + problem);
             return;
         }
         find.disabled = true;
-        mount(message, "Reading the service.");
+        mount(findNote, "Reading the service.");
         try {
-            const found = await call("/api/v1/integrations/discover?url=" + encodeURIComponent(url));
+            const found = await call("/api/v1/integration-discovery?url=" + encodeURIComponent(url));
             const given = [
                 [authorize, found.authorize_url],
                 [token, found.token_url],
@@ -3388,11 +3402,9 @@ function addPanel(at, message, close) {
             ];
             let count = 0;
             for (const [ctl, value] of given) {
-                if (value !== undefined) {
-                    ctl.input.value = value;
-                    flag(ctl, null);
-                    count += 1;
-                }
+                ctl.input.value = value ?? "";
+                flag(ctl, null);
+                count += value === undefined ? 0 : 1;
             }
             const empty = scopesOf(scopes.input).length === 0;
             checks.length = 0;
@@ -3414,11 +3426,11 @@ function addPanel(at, message, close) {
             sync();
             mount(creds, found.client_credentials ? "" : "This service does not say it offers client credentials.");
             flag(discover, null);
-            mount(message, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + " fields, " + String(found.scopes_supported.length) + " scopes offered. Check them, then review and create.");
+            mount(findNote, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + (count === 1 ? " field, " : " fields, ") + String(found.scopes_supported.length) + (found.scopes_supported.length === 1 ? " scope" : " scopes") + " offered. Check them, then review and create.");
         }
         catch (e) {
             flag(discover, failureText(e));
-            mount(message, "The service could not be read, so nothing was changed. " + failureText(e));
+            mount(findNote, "The service could not be read, so nothing was changed. " + failureText(e));
         }
         finally {
             find.disabled = false;
@@ -3481,10 +3493,10 @@ function addPanel(at, message, close) {
             secret.input.value = "";
         });
     };
-    return h("section", { class: "card panel", "aria-label": "Add an integration" }, h("h3", null, "Add an integration"), h("ol", { class: "steps" }, h("li", null, h("h3", null, "Choose the service"), choices("Service", "new-integration-service", SERVICES.map(([k, title, line]) => [k, title, line]), service, (v) => {
+    return h("section", { class: "card panel", "aria-label": "Add an integration" }, h("h3", null, "Add an integration"), h("ol", { class: "steps" }, h("li", null, h("h4", null, "Choose the service"), choices("Service", "new-integration-service", SERVICES.map(([k, title, line]) => [k, title, line]), service, (v) => {
         service = v;
         show();
-    })), h("li", null, h("h3", null, "Name it"), name.box, display.box), h("li", null, h("h3", null, "Register the Hub at the service"), redirectBox, hint), h("li", null, h("h3", null, "Paste what the service gave you"), clientId.box, secret.box), details, h("li", null, h("h3", null, "Scopes"), scopes.box, offered)), h("p", { class: "actions" }, on(h("button", { type: "button", class: "p", id: "new-integration-review" }, "Review and create"), { click: review }), on(h("button", { type: "button" }, "Cancel"), { click: close })));
+    })), h("li", null, h("h4", null, "Name it"), name.box, display.box), h("li", null, h("h4", null, "Register the Hub at the service"), redirectBox, copied, hint), h("li", null, h("h4", null, "Paste what the service gave you"), clientId.box, secret.box), details, h("li", null, h("h4", null, "Scopes"), scopes.box, offered)), h("p", { class: "actions" }, on(h("button", { type: "button", class: "p", id: "new-integration-review" }, "Review and create"), { click: review }), on(h("button", { type: "button" }, "Cancel"), { click: close })), message);
 }
 function levelWords(level) {
     const detail = level.from ?? level.limit ?? level.reason;

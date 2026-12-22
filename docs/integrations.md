@@ -170,7 +170,7 @@ ca_file = "/etc/openseat/tls/internal-ca.pem"
 | --- | --- | --- |
 | `GET /api/v1/integrations` | any user | The integrations; `connections` for administrators. |
 | `POST /api/v1/integrations` | admin | `201`, or `400` `integration.invalid`, `409` `conflict.name_taken`. |
-| `GET /api/v1/integrations/discover?url=` | admin | The issuer or the address of the metadata document. `200` with the addresses, scopes and fields found, or `400` `integration.invalid`, `502` `integration.discovery_failed`. Stores nothing. |
+| `GET /api/v1/integration-discovery?url=` | admin | The issuer or the address of the metadata document. `200` with the addresses, scopes and fields found, or `400` `integration.invalid`, `502` `integration.discovery_failed`. Stores nothing. |
 | `GET /api/v1/integrations/{name}` | any user | `200`, or `404` `integration.not_found`. |
 | `PATCH /api/v1/integrations/{name}` | admin | `display_name`, `client_secret`, `scopes`; another field is `400` `request.invalid`. |
 | `DELETE /api/v1/integrations/{name}` | admin | `204`. |

@@ -150,7 +150,7 @@ run([], async (browser, out, step) => {
         }
         await page.locator('#new-integration-review').click();
         await axe('#/admin/integrations (add, with problems)');
-        await page.route(input.hub + '/api/v1/integrations/discover*', (route) => {
+        await page.route(input.hub + '/api/v1/integration-discovery*', (route) => {
           if (route.request().method() === 'OPTIONS') return route.continue();
           return route.fulfill({
             status: 200, contentType: 'application/json', headers: cors(),

@@ -7,7 +7,7 @@
 // calls that would, in every other file.
 
 const TAGS = [
-  "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "fieldset", "h1", "h2", "h3",
+  "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "fieldset", "h1", "h2", "h3", "h4",
   "header", "input", "label", "legend", "li", "main", "nav", "ol", "p", "pre", "section", "span",
   "summary", "table", "tbody", "td", "th", "thead", "tr", "ul",
 ] as const;

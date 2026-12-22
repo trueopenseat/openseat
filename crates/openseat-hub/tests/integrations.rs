@@ -2051,7 +2051,7 @@ async fn discover(f: &Fixture, url: &str) -> (u16, serde_json::Value) {
     as_admin(
         f,
         "GET",
-        &format!("/api/v1/integrations/discover{}", query.to_query()),
+        &format!("/api/v1/integration-discovery{}", query.to_query()),
         None,
     )
     .await
@@ -2171,6 +2171,24 @@ async fn discovery_refuses_a_document_that_is_not_what_it_should_be() {
     big["padding"] = serde_json::json!("x".repeat(300 * 1024));
     serve(&f, OIDC, 200, &big.to_string(), None);
     failed(discover(&f, &asked).await, "oversized");
+    // The same with no length given: the cap holds while reading. Without
+    // it this valid document would be taken.
+    serve(&f, OIDC, 200, &big.to_string(), None);
+    f.si.with(|s| {
+        s.chunked.insert(OIDC.to_owned());
+    });
+    failed(discover(&f, &asked).await, "oversized, in chunks");
+    let mut small = doc(&base);
+    small["padding"] = serde_json::json!("x".repeat(100 * 1024));
+    serve(&f, OIDC, 200, &small.to_string(), None);
+    let (status, body) = discover(&f, &asked).await;
+    assert_eq!(
+        status, 200,
+        "a chunked answer within the cap is read: {body}"
+    );
+    f.si.with(|s| {
+        s.chunked.clear();
+    });
     // A remote body is never repeated.
     serve(&f, OIDC, 500, "SECRET-REMOTE-TEXT", None);
     let shown = failed(discover(&f, &asked).await, "a failing service");
@@ -2226,7 +2244,7 @@ async fn discovery_follows_no_redirect_and_takes_only_https_addresses() {
     let (status, body) = as_admin(
         &f,
         "GET",
-        "/api/v1/integrations/discover?url=https%3A%2F%2Fa.example.com&extra=1",
+        "/api/v1/integration-discovery?url=https%3A%2F%2Fa.example.com&extra=1",
         None,
     )
     .await;
@@ -2258,7 +2276,7 @@ async fn discovery_ends_within_five_seconds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_integration_named_discover_is_refused_and_the_route_keeps_its_methods() {
+async fn an_integration_named_discover_can_be_created_read_changed_and_deleted() {
     let f = fixture().await;
     let (status, body) = as_admin(
         &f,
@@ -2267,11 +2285,31 @@ async fn an_integration_named_discover_is_refused_and_the_route_keeps_its_method
         Some(serde_json::json!({"name": "discover", "template": "github", "client_id": "c", "client_secret": "s"})),
     )
     .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = as_admin(&f, "GET", "/api/v1/integrations/discover", None).await;
+    assert_eq!(
+        (status, body["name"].as_str()),
+        (200, Some("discover")),
+        "{body}"
+    );
+    let (status, body) = as_admin(
+        &f,
+        "PATCH",
+        "/api/v1/integrations/discover",
+        Some(serde_json::json!({"display_name": "Changed"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["display_name"], "Changed");
+    let (status, body) = as_admin(&f, "DELETE", "/api/v1/integrations/discover", None).await;
+    assert_eq!(status, 204, "{body}");
+    let (status, _) = as_admin(&f, "GET", "/api/v1/integrations/discover", None).await;
+    assert_eq!(status, 404);
+    // The discovery route is its own, and still answers.
+    let (status, body) = discover(&f, "https://10.20.30.40/").await;
     assert_eq!(
         (status, body["code"].as_str()),
         (400, Some("integration.invalid")),
         "{body}"
     );
-    let (status, body) = as_admin(&f, "GET", "/api/v1/integrations/o2", None).await;
-    assert_eq!(status, 200, "{body}");
 }

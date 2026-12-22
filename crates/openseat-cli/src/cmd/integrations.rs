@@ -72,6 +72,10 @@ pub enum AdminIntegrationsCommand {
         /// A scope every connection asks for; repeat for more.
         #[arg(long = "scope", value_name = "SCOPE")]
         scopes: Vec<String>,
+        /// With `--discover`: take what the service names without asking.
+        /// Without it the addresses found are shown and you are asked.
+        #[arg(long)]
+        yes: bool,
     },
     /// Change the display name, the client secret or the scopes. New
     /// scopes make every user connect again.
@@ -226,6 +230,57 @@ fn read_secret(path: &Path) -> Result<Sensitive> {
     Ok(Sensitive::new(text))
 }
 
+/// The host (and port) of an https address, in lower case.
+fn authority(address: &str) -> Option<String> {
+    let rest = address.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest[..end].rsplit('@').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// What the Hub read from the service, for the administrator to check, and
+/// a warning for each address on another host than the issuer's.
+fn discovered_lines(found: &DiscoveredIntegration) -> Vec<String> {
+    let mut lines = vec![format!(
+        "The service {} names:",
+        output::clean(&found.issuer)
+    )];
+    let mut add = |label: &str, value: Option<&str>| {
+        if let Some(value) = value {
+            lines.push(format!("  {label:<19}{}", output::clean(value)));
+        }
+    };
+    add("authorize address", Some(&found.authorize_url));
+    add("token address", Some(&found.token_url));
+    add("user-info address", found.userinfo_url.as_deref());
+    add("revoke address", found.revoke_url.as_deref());
+    add("account id field", found.account_id_field.as_deref());
+    add("account name field", found.account_name_field.as_deref());
+    if !found.scopes_supported.is_empty() {
+        lines.push(format!(
+            "  offered scopes     {}",
+            output::clean(&found.scopes_supported.join(" "))
+        ));
+    }
+    let issuer = authority(&found.issuer);
+    for (label, address) in [
+        ("authorize", Some(&found.authorize_url)),
+        ("token", Some(&found.token_url)),
+        ("user-info", found.userinfo_url.as_ref()),
+        ("revoke", found.revoke_url.as_ref()),
+    ] {
+        if let Some(address) = address
+            && authority(address) != issuer
+        {
+            lines.push(format!(
+                "Warning: the {label} address is on another host than the issuer's. Users \
+                 will be sent there to sign in, and the Hub will send it the client secret."
+            ));
+        }
+    }
+    lines
+}
+
 fn print_integration(i: &Integration) {
     println!("integration:  {}", output::clean(&i.name));
     println!("display name: {}", output::clean(&i.display_name));
@@ -250,6 +305,14 @@ fn print_integration(i: &Integration) {
 }
 
 pub fn admin(ctx: &Ctx, command: AdminIntegrationsCommand) -> Result<()> {
+    // The secret of a new integration is read first: a missing file is
+    // known before the Hub is asked anything, discovery included.
+    let mut new_secret = match &command {
+        AdminIntegrationsCommand::Create {
+            client_secret_file, ..
+        } => Some(read_secret(client_secret_file)?),
+        _ => None,
+    };
     let client = ctx.client()?;
     let shown: Integration = match command {
         AdminIntegrationsCommand::List => {
@@ -287,7 +350,11 @@ pub fn admin(ctx: &Ctx, command: AdminIntegrationsCommand) -> Result<()> {
             client_id,
             client_secret_file,
             scopes,
+            yes,
         } => {
+            let client_secret = new_secret
+                .take()
+                .ok_or_else(|| Failure::usage("the client secret was not read"))?;
             if let Some(url) = discover {
                 if template != Template::Oauth2 {
                     return Err(Failure::usage("`--discover` is for `--template oauth2`"));
@@ -297,6 +364,21 @@ pub fn admin(ctx: &Ctx, command: AdminIntegrationsCommand) -> Result<()> {
                     integrations::DISCOVER.path,
                     DiscoverIntegration { url }.to_query()
                 ))?;
+                for line in discovered_lines(&found) {
+                    eprintln!("{line}");
+                }
+                let secret_on_stdin = client_secret_file == Path::new("-");
+                if !yes {
+                    if secret_on_stdin || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        return Err(Failure::usage(
+                            "the addresses above come from the service and nothing was created; \
+                             check them and run the command again with --yes",
+                        ));
+                    }
+                    if !output::confirm("Create the integration with these addresses?") {
+                        return Err(Failure::usage("not confirmed; nothing was created"));
+                    }
+                }
                 authorize_url.get_or_insert(found.authorize_url);
                 token_url.get_or_insert(found.token_url);
                 if userinfo_url.is_none() {
@@ -328,7 +410,7 @@ pub fn admin(ctx: &Ctx, command: AdminIntegrationsCommand) -> Result<()> {
                     account_id_field,
                     account_name_field,
                     client_id,
-                    client_secret: read_secret(&client_secret_file)?,
+                    client_secret,
                     scopes,
                 },
                 None,
@@ -822,6 +904,43 @@ pub fn source(ctx: &Ctx, args: SourceArgs) -> Result<()> {
 mod tests {
     use super::*;
     use openseat_types::Error;
+
+    fn found() -> DiscoveredIntegration {
+        DiscoveredIntegration {
+            issuer: "https://id.example.com/realms/x".to_owned(),
+            authorize_url: "https://id.example.com/a".to_owned(),
+            token_url: "https://id.example.com/t".to_owned(),
+            userinfo_url: None,
+            revoke_url: None,
+            account_id_field: Some("sub".to_owned()),
+            account_name_field: None,
+            scopes_supported: vec!["openid".to_owned()],
+            client_credentials: false,
+        }
+    }
+
+    #[test]
+    fn the_discovered_addresses_are_listed_and_another_host_is_warned_about() {
+        let mut one = found();
+        one.token_url = "https://ID.example.com/t".to_owned();
+        let lines = discovered_lines(&one);
+        assert!(
+            lines.iter().any(|l| l.contains("token address")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.starts_with("Warning")), "{lines:?}");
+        one.token_url = "https://other.example.com/t".to_owned();
+        one.revoke_url = Some("https://id.example.com:8443/r".to_owned());
+        let lines = discovered_lines(&one);
+        let warned: Vec<_> = lines.iter().filter(|l| l.starts_with("Warning")).collect();
+        assert_eq!(warned.len(), 2, "{lines:?}");
+        assert!(warned[0].contains("token"), "{warned:?}");
+        assert!(warned[1].contains("revoke"), "{warned:?}");
+        assert_eq!(
+            authority("https://u@Host.example.com:8/x?y"),
+            Some("host.example.com:8".to_owned())
+        );
+    }
 
     #[test]
     fn a_hub_without_the_route_of_sources_is_named_as_older() {

@@ -91,10 +91,13 @@ function attachForm(space: SpaceRow, name: string, at: string, message: HTMLElem
   const typed = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" }) as HTMLInputElement;
   let integration = "";
   let as = "viewer";
+  // The owner's token is for a job; a space of another kind is refused (the
+  // space's own answer says its kind).
+  const notJob = space.kind !== undefined && space.kind !== "job";
   const ASES: [string, string, string][] = [
     ["viewer", "Viewers", attachedWords("viewer")],
     ["service", "The service", attachedWords("service")],
-    ["owner", "The owner", attachedWords("owner")],
+    ["owner", "The owner", notJob ? "Not offered: only a job can use its owner's token, and this space is a " + visible(space.kind ?? "") + "." : attachedWords("owner")],
   ];
   const pick = (id: string, on: boolean): void => {
     const radio = document.getElementById(id);
@@ -106,7 +109,7 @@ function attachForm(space: SpaceRow, name: string, at: string, message: HTMLElem
     for (const [key] of ASES) {
       const radio = document.getElementById("attach-as-" + key);
       if (radio instanceof HTMLInputElement) {
-        radio.disabled = found !== undefined && (key === "service") !== (found.kind === "service");
+        radio.disabled = (key === "owner" && notJob) || (found !== undefined && (key === "service") !== (found.kind === "service"));
       }
     }
     if (found !== undefined) {
@@ -129,15 +132,20 @@ function attachForm(space: SpaceRow, name: string, at: string, message: HTMLElem
             allow(listed.find((i) => i.name === v));
           },
         );
+  const asGroup = choices("Acts as", "attach-as", ASES, as, (v) => {
+    as = v;
+  });
+  const ownerRadio = asGroup.querySelector("#attach-as-owner");
+  if (notJob && ownerRadio instanceof HTMLInputElement) {
+    ownerRadio.disabled = true;
+  }
   return h(
     "details",
     null,
     h("summary", null, "Attach an integration"),
     h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."),
     which,
-    choices("Acts as", "attach-as", ASES, as, (v) => {
-      as = v;
-    }),
+    asGroup,
     h(
       "p",
       { class: "actions" },

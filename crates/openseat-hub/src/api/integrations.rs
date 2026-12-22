@@ -31,10 +31,7 @@ fn bad(message: impl Into<String>) -> Error {
 /// Whether an integration's name is usable in a path: lower-case letters,
 /// digits and `-`, beginning with a letter, at most 40.
 pub fn name_problem(name: &str) -> Option<String> {
-    // `POST /integrations/discover` is a route of its own; a name that is
-    // the same word would be unreachable by `GET` and the other methods.
-    let ok = name != "discover"
-        && !name.is_empty()
+    let ok = !name.is_empty()
         && name.len() <= 40
         && name.as_bytes()[0].is_ascii_lowercase()
         && !name.ends_with('-')
@@ -122,7 +119,7 @@ pub async fn get(
     Ok(ok(&integration_out(&app, &i, count)))
 }
 
-/// `GET /integrations/discover?url=`: reads the metadata of the service at the
+/// `GET /integration-discovery?url=`: reads the metadata of the service at the
 /// address and answers what the form of an `oauth2` integration takes from
 /// it. Stores nothing.
 pub async fn discover(

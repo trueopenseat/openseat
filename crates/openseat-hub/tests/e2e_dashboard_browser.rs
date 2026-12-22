@@ -1481,7 +1481,7 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
     assert!(text("discover_http").contains("https://"), "{seen}");
     assert_eq!(
         seen["discover_request"],
-        "/api/v1/integrations/discover?url=https%3A%2F%2Fgit.example.test",
+        "/api/v1/integration-discovery?url=https%3A%2F%2Fgit.example.test",
         "only the https address was asked: {seen}"
     );
     assert_eq!(
@@ -1508,6 +1508,38 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         text("credentials_note").contains("client credentials"),
         "{seen}"
     );
+    assert_eq!(
+        seen["second_discovery"],
+        json!({
+            "authorize": "https://other.example.test/authorize",
+            "userinfo": "",
+            "revoke": "",
+            "id_field": "",
+            "name_field": "",
+            "offered_read": 0,
+            "message": "Filled in from https://other.example.test: 2 fields, 1 scope offered. Check them, then review and create.",
+        }),
+        "what the second answer leaves out is emptied: {seen}"
+    );
+    assert_eq!(
+        seen["step_headings"],
+        json!({"panel": 1, "steps": 6}),
+        "{seen}"
+    );
+    assert_eq!(
+        seen["manage_headings"],
+        json!({"panel": 1, "parts": ["Change", "Delete"], "note_after_facts": true}),
+        "{seen}"
+    );
+    assert!(
+        text("manage_note_in_panel").starts_with("Nothing is different"),
+        "{seen}"
+    );
+    assert!(
+        text("refused_in_panel").contains("already an integration named"),
+        "the message is under the button, in the panel: {seen}"
+    );
+    assert_eq!(seen["note_after_reopen"], "", "{seen}");
     assert_eq!(seen["scopes_ticked"], "openid read write", "{seen}");
     assert_eq!(seen["write_unticked"], false, "{seen}");
     assert_eq!(seen["read_still_ticked"], true, "{seen}");
@@ -2174,6 +2206,11 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
     );
     assert_eq!(seen["attach_as_service_disabled"], true, "{seen}");
     assert_eq!(seen["attach_as_viewer_checked"], true, "{seen}");
+    assert_eq!(seen["attach_as_owner_disabled"], true, "{seen}");
+    assert!(
+        text("attach_as_owner_help").contains("only a job can use its owner's token"),
+        "{seen}"
+    );
     assert!(text("integrations_after").contains("gh"), "{seen}");
     assert!(
         text("integrations_before").contains("No integration"),

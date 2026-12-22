@@ -28,7 +28,7 @@ interface IntegrationRow {
   connections?: number;
 }
 
-// What `POST /integrations/discover` answers: only what the form takes.
+// What `GET /integration-discovery` answers: only what the form takes.
 interface Discovered {
   issuer: string;
   authorize_url: string;
@@ -55,7 +55,7 @@ function nameProblem(name: string): string | null {
   if (name === "") {
     return "Give the integration a name.";
   }
-  if (!NAME_RULE.test(name) || name.endsWith("-") || name === "discover") {
+  if (!NAME_RULE.test(name) || name.endsWith("-")) {
     return "Use lower-case letters, digits and -, beginning with a letter, at most 40.";
   }
   return null;
@@ -154,6 +154,12 @@ function redirectFor(name: string): string {
   return getHubOrigin() + "/auth/integrations/" + (name === "" ? "<name>" : encodeURIComponent(name)) + "/callback";
 }
 
+// A live message that belongs to one place of a panel, right under the
+// button that causes it; it goes with the panel when the panel closes.
+function note(id: string): HTMLElement {
+  return h("p", { "aria-live": "polite", id });
+}
+
 // A read-only address with a button that copies it; if copying is refused,
 // the text is selected and the person told.
 function copyField(label: string, id: string, value: string, message: HTMLElement): [HTMLElement, HTMLInputElement, HTMLButtonElement] {
@@ -176,18 +182,16 @@ function copyField(label: string, id: string, value: string, message: HTMLElemen
 async function integrationsScreen(mine: number, body: HTMLElement): Promise<void> {
   const at = route("admin", "integrations");
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-  const message = h("p", { "aria-live": "polite", id: "integrations-message" });
   const panel = h("div", { id: "integration-panel" });
   const add = on(h("button", { type: "button", class: "p" }, "Add an integration"), {
-    click: () => openPanel(panel, addPanel(at, message, () => closePanel(panel, add))),
+    click: () => openPanel(panel, addPanel(at, () => closePanel(panel, add))),
   });
   mount(
     body,
     h("h2", null, "Integrations"),
     h("p", null, "An integration lets people connect their account at another service, such as GitHub, GitLab or a company login. Every change is agreed to on a page of the Hub, which never shows the client secret."),
-    h("p", null, add),
+    h("p", { class: "actions" }, add),
     panel,
-    message,
     holder,
   );
   try {
@@ -196,7 +200,7 @@ async function integrationsScreen(mine: number, body: HTMLElement): Promise<void
       return;
     }
     const rows = itemsOf(answer);
-    mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Choose Add an integration above to register the first one.") : integrationsTable(rows, at, message, panel));
+    mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Choose Add an integration above to register the first one.") : integrationsTable(rows, at, panel));
   } catch (e) {
     if (!stale(mine)) {
       stopped(holder, e);
@@ -208,14 +212,14 @@ function serviceName(i: IntegrationRow): string {
   return i.template === "github" ? "GitHub" : i.template === "gitlab" ? "GitLab" : "OAuth 2";
 }
 
-function integrationsTable(rows: IntegrationRow[], at: string, message: HTMLElement, panel: HTMLElement): HTMLElement {
+function integrationsTable(rows: IntegrationRow[], at: string, panel: HTMLElement): HTMLElement {
   const head = ["Name", "Service", "Who connects"];
   const shown = rows.some((i) => i.connections !== undefined);
   return table(
     shown ? [...head, "Connections", "Manage"] : [...head, "Manage"],
     rows.map((i) => {
       const manage = on(h("button", { type: "button", "aria-label": "Manage " + visible(cut(i.name, 60)) }, "Manage"), {
-        click: () => openPanel(panel, managePanel(i, at, message, () => closePanel(panel, manage))),
+        click: () => openPanel(panel, managePanel(i, at, () => closePanel(panel, manage))),
       });
       return [
         h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, bdi(i.name))),
@@ -229,8 +233,11 @@ function integrationsTable(rows: IntegrationRow[], at: string, message: HTMLElem
 }
 
 // Changes and removal of one integration. What it points at cannot change.
-function managePanel(i: IntegrationRow, at: string, message: HTMLElement, close: () => void): HTMLElement {
-  const [redirect] = copyField("Redirect address", "manage-redirect", i.redirect_uri, message);
+function managePanel(i: IntegrationRow, at: string, close: () => void): HTMLElement {
+  const copied = note("manage-copy-note");
+  const message = note("manage-note");
+  const removal = note("manage-delete-note");
+  const [redirect] = copyField("Redirect address", "manage-redirect", i.redirect_uri, copied);
   const e = i.endpoints;
   const facts: [string, string | undefined][] = [
     ["Client id", i.client_id],
@@ -272,27 +279,34 @@ function managePanel(i: IntegrationRow, at: string, message: HTMLElement, close:
     { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) },
     h("h3", null, "Manage ", bdi(i.display_name)),
     redirect,
-    h("p", { class: "help" }, "Enter the redirect address at the service. The facts above cannot change: delete the integration and add it again for other addresses."),
+    copied,
+    h("p", { class: "help" }, "Enter the redirect address at the service."),
     h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))),
-    h("h3", null, "Change"),
+    h("p", { class: "help" }, "These cannot change: delete the integration and add it again for other addresses."),
+    h("h4", null, "Change"),
     display.box,
     scopes.box,
     secret.box,
     h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })),
-    h("h3", null, "Delete"),
+    message,
+    h("h4", null, "Delete"),
     h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens."),
-    h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, message) })),
+    h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, removal) })),
+    removal,
   );
 }
 
 // The panel that registers one integration, as steps from the top down.
-function addPanel(at: string, message: HTMLElement, close: () => void): HTMLElement {
+function addPanel(at: string, close: () => void): HTMLElement {
+  const copied = note("new-integration-copy-note");
+  const findNote = note("new-integration-find-note");
+  const message = note("new-integration-note");
   let service = "github";
   let kind = "user";
   const c = (label: string, id: string, help: string | null, type: "text" | "password" = "text"): Ctl => control(label, "new-integration-" + id, type, help);
   const name = c("Name", "name", "Lower-case letters, digits and -, beginning with a letter, at most 40.");
   const display = c("Display name (optional)", "display", "Shown on pages. The name, if left empty.");
-  const [redirectBox, redirect, copy] = copyField("Redirect address", "new-integration-redirect", redirectFor(""), message);
+  const [redirectBox, redirect, copy] = copyField("Redirect address", "new-integration-redirect", redirectFor(""), copied);
   const hint = h("p", { class: "help" });
   const clientId = c("Client id", "client", null);
   const secret = c("Client secret", "secret", "The Hub seals it and never shows it again.", "password");
@@ -311,8 +325,8 @@ function addPanel(at: string, message: HTMLElement, close: () => void): HTMLElem
   const who = choices("Who connects", "new-integration-kind", [["user", "Each user connects their own account", ""], ["service", "One shared identity for the Hub (client credentials)", ""]], kind, (v) => {
     kind = v;
   });
-  const stepHead = h("h3", null);
-  const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), authorize.box, token.box, userinfo.box, revoke.box, h("details", null, h("summary", null, "Advanced"), idField.box, nameField.box), who, creds);
+  const stepHead = h("h4", null);
+  const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), findNote, authorize.box, token.box, userinfo.box, revoke.box, h("details", null, h("summary", null, "Advanced"), idField.box, nameField.box), who, creds);
   const details = h("li", null, stepHead, base.box, oauth);
   const checks: [string, HTMLInputElement][] = [];
   const sync = (): void => {
@@ -346,13 +360,13 @@ function addPanel(at: string, message: HTMLElement, close: () => void): HTMLElem
     flag(discover, problem);
     if (problem !== null) {
       discover.input.focus();
-      mount(message, "Nothing was filled in: " + problem);
+      mount(findNote, "Nothing was filled in: " + problem);
       return;
     }
     find.disabled = true;
-    mount(message, "Reading the service.");
+    mount(findNote, "Reading the service.");
     try {
-      const found = await call<Discovered>("/api/v1/integrations/discover?url=" + encodeURIComponent(url));
+      const found = await call<Discovered>("/api/v1/integration-discovery?url=" + encodeURIComponent(url));
       const given: [Ctl, string | undefined][] = [
         [authorize, found.authorize_url],
         [token, found.token_url],
@@ -361,13 +375,13 @@ function addPanel(at: string, message: HTMLElement, close: () => void): HTMLElem
         [idField, found.account_id_field],
         [nameField, found.account_name_field],
       ];
+      // What the answer leaves out is emptied, so that nothing of an earlier
+      // service stays in the form.
       let count = 0;
       for (const [ctl, value] of given) {
-        if (value !== undefined) {
-          ctl.input.value = value;
-          flag(ctl, null);
-          count += 1;
-        }
+        ctl.input.value = value ?? "";
+        flag(ctl, null);
+        count += value === undefined ? 0 : 1;
       }
       const empty = scopesOf(scopes.input).length === 0;
       checks.length = 0;
@@ -401,10 +415,10 @@ function addPanel(at: string, message: HTMLElement, close: () => void): HTMLElem
       sync();
       mount(creds, found.client_credentials ? "" : "This service does not say it offers client credentials.");
       flag(discover, null);
-      mount(message, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + " fields, " + String(found.scopes_supported.length) + " scopes offered. Check them, then review and create.");
+      mount(findNote, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + (count === 1 ? " field, " : " fields, ") + String(found.scopes_supported.length) + (found.scopes_supported.length === 1 ? " scope" : " scopes") + " offered. Check them, then review and create.");
     } catch (e) {
       flag(discover, failureText(e));
-      mount(message, "The service could not be read, so nothing was changed. " + failureText(e));
+      mount(findNote, "The service could not be read, so nothing was changed. " + failureText(e));
     } finally {
       find.disabled = false;
     }
@@ -475,15 +489,15 @@ function addPanel(at: string, message: HTMLElement, close: () => void): HTMLElem
     h(
       "ol",
       { class: "steps" },
-      h("li", null, h("h3", null, "Choose the service"), choices("Service", "new-integration-service", SERVICES.map(([k, title, line]) => [k, title, line]), service, (v) => {
+      h("li", null, h("h4", null, "Choose the service"), choices("Service", "new-integration-service", SERVICES.map(([k, title, line]) => [k, title, line]), service, (v) => {
         service = v;
         show();
       })),
-      h("li", null, h("h3", null, "Name it"), name.box, display.box),
-      h("li", null, h("h3", null, "Register the Hub at the service"), redirectBox, hint),
-      h("li", null, h("h3", null, "Paste what the service gave you"), clientId.box, secret.box),
+      h("li", null, h("h4", null, "Name it"), name.box, display.box),
+      h("li", null, h("h4", null, "Register the Hub at the service"), redirectBox, copied, hint),
+      h("li", null, h("h4", null, "Paste what the service gave you"), clientId.box, secret.box),
       details,
-      h("li", null, h("h3", null, "Scopes"), scopes.box, offered),
+      h("li", null, h("h4", null, "Scopes"), scopes.box, offered),
     ),
     h(
       "p",
@@ -491,6 +505,7 @@ function addPanel(at: string, message: HTMLElement, close: () => void): HTMLElem
       on(h("button", { type: "button", class: "p", id: "new-integration-review" }, "Review and create"), { click: review }),
       on(h("button", { type: "button" }, "Cancel"), { click: close }),
     ),
+    message,
   );
 }
 

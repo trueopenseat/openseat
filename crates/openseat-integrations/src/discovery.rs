@@ -10,7 +10,7 @@
 //! the document itself is never shown, and no error repeats what the remote
 //! side said.
 
-use crate::http::{CallError, Outbound, Url, shown};
+use crate::http::{CallError, Outbound, Url, same_origin, shown, unreachable};
 use openseat_types::api::integrations::DiscoveredIntegration;
 use serde_json::Value;
 use std::time::Duration;
@@ -21,7 +21,9 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(5);
 pub const MAX_DOCUMENT: usize = 256 * 1024;
 /// The most scopes handed back, and the longest one.
 const MAX_SCOPES: usize = 100;
-const MAX_SCOPE_LEN: usize = 255;
+const MAX_SCOPE_LEN: usize = 128;
+/// The longest address handed back, in bytes.
+const MAX_ADDRESS: usize = 2048;
 
 /// Why discovery gave nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,10 +67,12 @@ async fn fetch(out: &Outbound, url: &Url) -> Result<Value, DiscoverError> {
         CallError::Refused(why) => DiscoverError::Invalid(why),
         _ => failed("the service could not be reached"),
     })?;
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| failed("the service could not be reached"))?;
+    // A name that resolves to a private address is refused by the
+    // connector, as a literal private address is by `check`.
+    let mut response = request.send().await.map_err(|e| match unreachable(e) {
+        CallError::Refused(why) => DiscoverError::Invalid(why),
+        _ => failed("the service could not be reached"),
+    })?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(failed(&format!("it answered {status}")));
@@ -100,15 +104,26 @@ fn text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
     doc.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
-/// An address of the document, if it is https with a host.
-fn https_address(doc: &Value, key: &str) -> Option<String> {
-    let value = text(doc, key)?;
+/// An address from a document, parsed: ASCII graphic characters only (so
+/// no control character and no Unicode, a Unicode host is refused, not
+/// converted), at most [`MAX_ADDRESS`] bytes, https with a host and no
+/// user name. What is handed back is the parsed form.
+fn address(value: &str) -> Option<Url> {
+    if value.len() > MAX_ADDRESS || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
     let url = Url::parse(value).ok()?;
     (url.scheme() == "https"
         && url.host_str().is_some()
         && url.username().is_empty()
-        && url.password().is_none())
-    .then(|| value.to_owned())
+        && url.password().is_none()
+        && url.as_str().len() <= MAX_ADDRESS)
+        .then_some(url)
+}
+
+/// An address of the document, if it is a usable https address.
+fn https_address(doc: &Value, key: &str) -> Option<String> {
+    address(text(doc, key)?).map(|url| url.as_str().to_owned())
 }
 
 fn list<'a>(doc: &'a Value, key: &str) -> Vec<&'a str> {
@@ -126,11 +141,29 @@ fn read(
     at: &Url,
 ) -> Result<DiscoveredIntegration, DiscoverError> {
     let failed = |why: &str| DiscoverError::Failed(format!("{}: {why}", shown(at)));
-    let named = text(doc, "issuer").ok_or_else(|| failed("the document names no issuer"))?;
-    if let Some(wanted) = issuer
-        && named.trim_end_matches('/') != wanted.trim_end_matches('/')
-    {
-        return Err(failed("the document names another issuer than the address"));
+    let named = text(doc, "issuer")
+        .ok_or_else(|| failed("the document names no issuer"))
+        .and_then(|t| {
+            address(t)
+                .filter(|u| u.query().is_none() && u.fragment().is_none())
+                .ok_or_else(|| failed("the document's issuer is not a usable https address"))
+        })?;
+    let named_text = named.as_str().trim_end_matches('/').to_owned();
+    match issuer {
+        Some(wanted) => {
+            if named_text != wanted.trim_end_matches('/') {
+                return Err(failed("the document names another issuer than the address"));
+            }
+        }
+        // The address given was the document's own: its issuer must be
+        // the same service.
+        None => {
+            if !same_origin(&named, at) {
+                return Err(failed(
+                    "the document's issuer is not on the host of its address",
+                ));
+            }
+        }
     }
     let authorize_url = https_address(doc, "authorization_endpoint")
         .ok_or_else(|| failed("the document has no https authorization_endpoint"))?;
@@ -158,7 +191,7 @@ fn read(
         }
     }
     Ok(DiscoveredIntegration {
-        issuer: named.to_owned(),
+        issuer: named_text,
         account_id_field: userinfo_url.as_ref().map(|_| "sub".to_owned()),
         authorize_url,
         token_url,
@@ -176,6 +209,11 @@ pub async fn discover(
     out: &Outbound,
     address: &str,
 ) -> Result<DiscoveredIntegration, DiscoverError> {
+    if address.len() > MAX_ADDRESS {
+        return Err(DiscoverError::Invalid(
+            "the discovery address is too long".to_owned(),
+        ));
+    }
     let url = Url::parse(address.trim())
         .map_err(|_| DiscoverError::Invalid("the discovery address is not a URL".to_owned()))?;
     if url.scheme() != "https" {
@@ -279,5 +317,97 @@ mod tests {
             found.account_name_field.as_deref(),
             Some("preferred_username")
         );
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_a_private_address_is_refused_and_not_retried() {
+        let out = Outbound::new(&crate::http::OutboundConfig {
+            allow_private_hosts: Vec::new(),
+            private_hosts_key: None,
+            proxy: None,
+            extra_roots: None,
+        })
+        .unwrap();
+        for address in ["https://127.0.0.1:9/x", "https://localhost:9/x"] {
+            let found = discover(&out, address).await;
+            assert!(
+                matches!(found, Err(DiscoverError::Invalid(_))),
+                "{address}: {found:?}"
+            );
+        }
+    }
+
+    fn document() -> Value {
+        json!({
+            "issuer": "https://id.example.com",
+            "authorization_endpoint": "https://id.example.com/a",
+            "token_endpoint": "https://id.example.com/t",
+        })
+    }
+
+    #[test]
+    fn an_address_that_is_too_long_or_has_odd_characters_is_not_taken() {
+        let mut doc = document();
+        doc["userinfo_endpoint"] = json!(format!("https://id.example.com/{}", "a".repeat(2048)));
+        doc["revocation_endpoint"] = json!("https://id.example.com/r\u{7}x");
+        let found = read(&doc, None, &at()).unwrap();
+        assert_eq!((found.userinfo_url, found.revoke_url), (None, None));
+        for bad in [
+            "https://id.example.com/a\nb",
+            "https://id.example.com/a b",
+            "https://id.example.com/caf\u{e9}",
+        ] {
+            let mut doc = document();
+            doc["token_endpoint"] = json!(bad);
+            assert!(read(&doc, None, &at()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_unicode_host_is_refused_not_converted() {
+        let mut doc = document();
+        doc["authorization_endpoint"] = json!("https://b\u{fc}cher.example.com/a");
+        assert!(read(&doc, None, &at()).is_err());
+        let mut doc = document();
+        doc["revocation_endpoint"] = json!("https://b\u{fc}cher.example.com/r");
+        assert_eq!(read(&doc, None, &at()).unwrap().revoke_url, None);
+    }
+
+    #[test]
+    fn what_comes_back_is_the_parsed_form() {
+        let mut doc = document();
+        doc["authorization_endpoint"] = json!("HTTPS://ID.Example.com:443/a/../b");
+        let found = read(&doc, None, &at()).unwrap();
+        assert_eq!(found.authorize_url, "https://id.example.com/b");
+    }
+
+    #[test]
+    fn the_issuer_must_be_a_usable_https_address_on_the_documents_host() {
+        for bad in [
+            "http://id.example.com",
+            "https://id.example.com/?a=1",
+            "https://other.example.com",
+            "https://id.example.com:8443",
+            "not a url",
+        ] {
+            let mut doc = document();
+            doc["issuer"] = json!(bad);
+            assert!(read(&doc, None, &at()).is_err(), "{bad}");
+        }
+        // Named by an issuer address, the document still has to match it.
+        let mut doc = document();
+        doc["issuer"] = json!("https://other.example.com");
+        assert!(read(&doc, Some("https://other.example.com/x"), &at()).is_err());
+    }
+
+    #[test]
+    fn the_scope_list_is_bounded() {
+        let mut doc = document();
+        let many: Vec<String> = (0..150).map(|n| format!("scope{n}")).collect();
+        doc["scopes_supported"] = json!(many);
+        assert_eq!(read(&doc, None, &at()).unwrap().scopes_supported.len(), 100);
+        let mut doc = document();
+        doc["scopes_supported"] = json!(["ok", "a".repeat(129), "has space", "tab\t", "caf\u{e9}"]);
+        assert_eq!(read(&doc, None, &at()).unwrap().scopes_supported, ["ok"]);
     }
 }
