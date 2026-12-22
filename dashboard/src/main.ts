@@ -42,7 +42,17 @@ function frame(user: string, admin: boolean): void {
     h(
       "header",
       { class: "top" },
-      h("a", { href: "#main", class: "skip" }, "Skip to the content"),
+      // The skip link moves the keyboard to the main part. It leaves the address
+      // alone: `#main` is no screen.
+      on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
+        click: (event) => {
+          event.preventDefault();
+          const main = document.getElementById("main");
+          if (main !== null) {
+            focusNode(main);
+          }
+        },
+      }),
       wordmark(),
       h(
         "nav",
@@ -69,6 +79,18 @@ function problem(text: string, retry: boolean): void {
     return;
   }
   clearAttempts();
+  // The problem takes the place of whatever screen was drawing: one that is
+  // still waiting for the Hub must not draw over it.
+  screenCount += 1;
+  if (stopCurrent !== null) {
+    stopCurrent();
+    stopCurrent = null;
+  }
+  const note = document.getElementById("note");
+  if (note !== null) {
+    mount(note);
+  }
+  setTitle();
   mount(
     view,
     h("h1", null, "OpenSeat dashboard"),

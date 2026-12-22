@@ -128,7 +128,7 @@ async function notifyTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         notifyCommands(name, false),
       );
     } else {
-      mount(holder, failed(shown.error));
+      stopped(holder, shown.error);
     }
     return;
   }

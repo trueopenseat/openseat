@@ -98,6 +98,7 @@ function titleOf(parts: string[]): string[] {
   }
   if (first === "spaces" && name !== undefined) {
     const label = TABS.find(([key]) => key === (tab ?? "status"));
+    // A part the space does not show is the status (see `spaceScreen`).
     return [label === undefined ? "Status" : label[1], name];
   }
   return ["Spaces"];
@@ -162,9 +163,11 @@ function failureText(e: unknown): string {
 // so nothing is said twice. `before` is what the place shows ahead of them.
 function stopped(place: Element, e: unknown, ...before: Kid[]): void {
   mount(place, ...before, failed(e));
+  // Several parts of one screen can fail: each adds its words. `show()` empties
+  // the region at the next screen.
   const alert = document.getElementById("alert");
   if (alert !== null) {
-    mount(alert, failureText(e));
+    add(alert, h("p", null, failureText(e)));
   }
 }
 
@@ -344,6 +347,9 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
     tab = "status";
     id = null;
   }
+  // The title names the part that is shown, which may not be the one asked for.
+  const shownTab = TABS.find(([key]) => key === tab);
+  setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
   const tabs = h(
     "nav",
     { "aria-label": "Parts of the space" },

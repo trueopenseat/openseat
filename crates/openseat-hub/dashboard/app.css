@@ -85,7 +85,8 @@ button { cursor: pointer; }
 .note { border-left: 3px solid var(--os-link); padding: 0.25rem 0.75rem; margin: 0.5rem 0; }
 details { margin: 0.75rem 0; }
 summary { cursor: pointer; }
-.problem { color: var(--os-bad); font-weight: 600; }
+.problem { color: var(--os-bad); font-weight: 600; overflow-wrap: anywhere; }
+.empty, .note, #note, #tab p { overflow-wrap: anywhere; }
 .log {
   background: var(--os-chip); border: 1px solid var(--os-line); border-radius: 6px;
   padding: 0.5rem; max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;

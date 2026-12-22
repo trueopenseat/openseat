@@ -33,6 +33,24 @@ const ON: &str = "[dashboard]\nenabled = true\nhost = \"dash.localhost\"\n";
 /// character that turns the text round.
 const TITLE: &str = "<img src=x onerror=\"window.__pwned=1\"><script>window.__pwned=2</script>\u{1b}[31m red \u{202e}gnp";
 
+/// What the browser objected to, sorted: the script keeps only what a test
+/// provoked on purpose, and each test names it.
+fn complaints(seen: &serde_json::Value) -> Vec<String> {
+    let mut all: Vec<String> = seen["console_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().to_owned())
+        .collect();
+    all.sort();
+    all
+}
+
+/// The browser's words for a refusal of the Hub that a screen asked for.
+fn refused(status: &str) -> String {
+    format!("Failed to load resource: the server responded with a status of {status}")
+}
+
 #[test]
 fn the_dashboard_signs_in_by_the_exchange_and_shows_a_space_with_foreign_text_as_text() {
     if skipped() {
@@ -2130,6 +2148,13 @@ fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
     assert_eq!(narrow["ipa_label"], "pronounced open seat", "{seen}");
     assert_eq!(narrow["product_width"], 1.0, "{seen}");
     assert_eq!(narrow["overflow"], 0, "{seen}");
+    // The one thing the browser objected to: the Hub's 404 for the space whose
+    // name is a control character, which the page asked for and showed.
+    assert_eq!(
+        complaints(&seen),
+        vec![refused("404 (Not Found)")],
+        "{seen}"
+    );
 }
 
 #[test]
@@ -2166,15 +2191,15 @@ fn the_live_regions_are_there_from_the_first_paint_and_are_kept_across_screens()
 
     // A refusal is in the assertive region and once in the tab, which has no
     // role of its own; the next screen clears both.
-    let refused = &seen["refused"];
+    let said = &seen["refused"];
     assert_eq!(
-        refused["alert_text"], "The Hub is resting. (server.unavailable)",
+        said["alert_text"], "The Hub is resting. (server.unavailable)",
         "{seen}"
     );
-    assert_eq!(refused["alert_role"], "alert", "{seen}");
-    assert_eq!(refused["tab_occurrences"], 1, "{seen}");
-    assert_eq!(refused["tab_alerts"], 0, "{seen}");
-    assert_eq!(refused["page_alerts"], 1, "{seen}");
+    assert_eq!(said["alert_role"], "alert", "{seen}");
+    assert_eq!(said["tab_occurrences"], 1, "{seen}");
+    assert_eq!(said["tab_alerts"], 0, "{seen}");
+    assert_eq!(said["page_alerts"], 1, "{seen}");
     let after = &seen["after_next_screen"];
     assert_eq!(after["alert_text"], "", "{seen}");
     assert_eq!(after["page_text"], false, "{seen}");
@@ -2184,7 +2209,18 @@ fn the_live_regions_are_there_from_the_first_paint_and_are_kept_across_screens()
     let back = &seen["back_from_review"];
     assert_eq!(back["active"], "note", "{seen}");
     assert_eq!(back["note_tabindex"], "-1", "{seen}");
-    assert!(!back["note_text"].as_str().unwrap().is_empty(), "{seen}");
+    assert_eq!(back["note_text"], "The change was made.", "{seen}");
+    // What the test provoked: the blocked script (twice, as the request and as
+    // the console says it), the 404 of a space that is not there and the 503 it
+    // made the Hub give.
+    let mut expected = vec![
+        "failed: /assets/app.js net::ERR_FAILED".to_owned(),
+        "Failed to load resource: net::ERR_FAILED".to_owned(),
+        refused("404 (Not Found)"),
+        refused("503 (Service Unavailable)"),
+    ];
+    expected.sort();
+    assert_eq!(complaints(&seen), expected, "{seen}");
 }
 
 #[test]
@@ -2244,6 +2280,15 @@ fn a_refusal_shows_the_hubs_message_its_code_and_a_link_to_its_entry() {
         "{seen}"
     );
     assert_eq!(fresh["buttons"], json!(["Sign in again"]), "{seen}");
+    // The four refusals the script made the Hub give: two 403 and two 500.
+    let mut expected = vec![
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("500 (Internal Server Error)"),
+        refused("500 (Internal Server Error)"),
+    ];
+    expected.sort();
+    assert_eq!(complaints(&seen), expected, "{seen}");
 }
 
 #[test]
@@ -2327,4 +2372,136 @@ fn an_empty_list_says_why_and_what_to_do() {
         "The space has no Git source. | Set one here, or with openseat source set.",
         "{seen}"
     );
+}
+
+/// Starts a Hub with one space of the publisher's and drives one part of the
+/// shell script against it.
+fn shell(part: &str) -> serde_json::Value {
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": part,
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    seen
+}
+
+#[test]
+fn the_skip_link_keeps_the_screen_and_moves_the_keyboard_to_main() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("skip");
+    let list = &seen["skip_list"];
+    assert_eq!(list["reached"], "skip", "{seen}");
+    assert_eq!(list["hash"], "#/", "{seen}");
+    assert_eq!(list["heading"], "Spaces", "{seen}");
+    assert_eq!(list["active"], "main", "{seen}");
+    let versions = &seen["skip_versions"];
+    assert_eq!(versions["hash"], "#/spaces/report/versions", "{seen}");
+    assert_eq!(versions["heading"], "report", "{seen}");
+    assert_eq!(versions["active"], "main", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn a_problem_is_not_drawn_over_by_a_screen_that_is_still_loading() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("loading");
+    let after = &seen["after_problem"];
+    let view = after["view"].as_str().unwrap();
+    assert!(view.contains("Stopped for the test."), "{seen}");
+    assert!(!view.contains("Nothing is deployed"), "{seen}");
+    assert_eq!(after["title"], "OpenSeat dashboard", "{seen}");
+    assert_eq!(after["alert"], "Stopped for the test.", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn a_review_outcome_is_said_and_one_that_comes_late_does_not_take_the_keyboard() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("review");
+    assert_eq!(seen["review_now"]["note"], "The change was made.", "{seen}");
+    assert_eq!(seen["review_now"]["active"], "note", "{seen}");
+    let late = &seen["review_late"];
+    assert_eq!(late["note"], "", "{seen}");
+    assert_eq!(late["heading"], "report", "{seen}");
+    assert_eq!(late["active"], "H1:", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn every_refusal_of_a_screen_is_announced_and_two_in_one_screen_both() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("alerts");
+    assert_eq!(
+        seen["notify_alert"], "Notify is resting. (server.unavailable)",
+        "{seen}"
+    );
+    let both = seen["params_alert"].as_array().unwrap();
+    assert_eq!(both.len(), 2, "{seen}");
+    let all = both
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(
+        all.contains("Parameters are resting.") && all.contains("Variants are resting."),
+        "{seen}"
+    );
+    // Three refusals of the Hub, 503 each.
+    assert_eq!(
+        complaints(&seen),
+        vec![refused("503 (Service Unavailable)"); 3],
+        "{seen}"
+    );
+}
+
+#[test]
+fn a_long_code_wraps_at_320_pixels() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("long");
+    assert_eq!(seen["long_code"]["links"], 1, "{seen}");
+    assert!(
+        seen["long_code"]["overflow"].as_i64().unwrap() <= 0,
+        "{seen}"
+    );
+    assert_eq!(
+        complaints(&seen),
+        vec![refused("500 (Internal Server Error)")],
+        "{seen}"
+    );
+}
+
+#[test]
+fn a_part_a_space_does_not_show_is_titled_as_the_part_that_is() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("title");
+    let runs = &seen["service_runs"];
+    assert_eq!(
+        runs["title"], "Status \u{b7} report \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(runs["tab"], "Instances", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }

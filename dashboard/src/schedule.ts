@@ -71,12 +71,19 @@ async function showReviewOutcome(id: string): Promise<void> {
   if (place === null) {
     return;
   }
+  const mine = screenCount;
   try {
     const review = await call<{ state?: string; error?: string | null; changes_made?: number | null; changes_total?: number | null }>(
       "/api/v1/reviews/" + encodeURIComponent(id),
     );
+    if (stale(mine)) {
+      return;
+    }
     mount(place, h("p", { class: "note" }, reviewWords(review)));
   } catch (e) {
+    if (stale(mine)) {
+      return;
+    }
     mount(place, failed(e));
   }
   // The outcome is what the person came back for: the keyboard goes to it.

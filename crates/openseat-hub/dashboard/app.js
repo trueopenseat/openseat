@@ -768,7 +768,7 @@ function stopped(place, e, ...before) {
     mount(place, ...before, failed(e));
     const alert = document.getElementById("alert");
     if (alert !== null) {
-        mount(alert, failureText(e));
+        add(alert, h("p", null, failureText(e)));
     }
 }
 function failed(e) {
@@ -910,6 +910,8 @@ async function spaceScreen(mine, name, tab, id) {
         tab = "status";
         id = null;
     }
+    const shownTab = TABS.find(([key]) => key === tab);
+    setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
     const tabs = h("nav", { "aria-label": "Parts of the space" }, h("ul", { class: "tabs" }, ...shown.map(([key, label]) => h("li", null, h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label)))));
     mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", spaceStateWords(space.state), " ", addressLink(space.url)), tabs, body);
     switch (tab) {
@@ -1598,11 +1600,18 @@ async function showReviewOutcome(id) {
     if (place === null) {
         return;
     }
+    const mine = screenCount;
     try {
         const review = await call("/api/v1/reviews/" + encodeURIComponent(id));
+        if (stale(mine)) {
+            return;
+        }
         mount(place, h("p", { class: "note" }, reviewWords(review)));
     }
     catch (e) {
+        if (stale(mine)) {
+            return;
+        }
         mount(place, failed(e));
     }
     focusNode(place);
@@ -2081,7 +2090,7 @@ async function notifyTab(mine, body, space, name) {
             mount(holder, offNote, emptyState("The space has no notification. When a run or a deployment of it ends, nobody is told.", ...(isOwner(space) ? ["Set one with ", command("openseat notify"), "."] : [])), notifyCommands(name, false));
         }
         else {
-            mount(holder, failed(shown.error));
+            stopped(holder, shown.error);
         }
         return;
     }
@@ -3286,7 +3295,15 @@ function frame(user, admin) {
     if (top === null) {
         return;
     }
-    mount(top, h("header", { class: "top" }, h("a", { href: "#main", class: "skip" }, "Skip to the content"), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))));
+    mount(top, h("header", { class: "top" }, on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
+        click: (event) => {
+            event.preventDefault();
+            const main = document.getElementById("main");
+            if (main !== null) {
+                focusNode(main);
+            }
+        },
+    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))));
 }
 function problem(text, retry) {
     const view = document.getElementById("view");
@@ -3294,6 +3311,16 @@ function problem(text, retry) {
         return;
     }
     clearAttempts();
+    screenCount += 1;
+    if (stopCurrent !== null) {
+        stopCurrent();
+        stopCurrent = null;
+    }
+    const note = document.getElementById("note");
+    if (note !== null) {
+        mount(note);
+    }
+    setTitle();
     mount(view, h("h1", null, "OpenSeat dashboard"), h("p", { class: "problem" }, text), retry
         ? on(h("button", { type: "button" }, "Sign in again"), {
             click: () => {

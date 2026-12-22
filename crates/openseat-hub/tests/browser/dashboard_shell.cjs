@@ -97,6 +97,7 @@ async function names(browser, out, step) {
   out.titles['#/admin/groups'] = await apage.title();
   step('the administrator\'s title');
   await admin.close();
+  normalised(out);
 }
 
 // The answer of the Hub to a call of the dashboard, made by the script. The
@@ -174,7 +175,7 @@ async function regions(browser, out, step) {
   // is there.
   await page.route('**/api/v1/reviews/*', (route) => {
     if (route.request().method() === 'OPTIONS') return route.continue();
-    return route.fulfill(answer(200, { state: 'completed', changes_made: 1, changes_total: 1 }));
+    return route.fulfill(answer(200, { state: 'done' }));
   });
   await page.evaluate(() => {
     window.sessionStorage.setItem('openseat.dashboard.review', JSON.stringify({ id: 'back1', at: '#/', made: Date.now() }));
@@ -189,6 +190,7 @@ async function regions(browser, out, step) {
   }));
   step('back from a review');
   await context.close();
+  normalised(out);
 }
 
 async function errors(browser, out, step) {
@@ -227,6 +229,7 @@ async function errors(browser, out, step) {
   await seeIt('fresh', 403, { code: 'auth.fresh_signin_required', message: 'Sign in first.' });
   step('refusals with their codes');
   await context.close();
+  normalised(out);
 }
 
 async function empty(browser, out, step) {
@@ -263,10 +266,177 @@ async function empty(browser, out, step) {
   await context.close();
 }
 
+// The console's complaints without what changes from run to run: the port of
+// the dashboard and the hash in the name of its script.
+function normalised(out) {
+  out.console_errors = out.console_errors
+    .map((e) => e.replace(/https?:\/\/[^/\s]+/g, '').replace(/app\.[0-9a-f]+\.js/, 'app.js'))
+    .sort();
+}
+
+async function openList(browser, out, cookie) {
+  const context = await signedIn(browser, cookie || input.cookie);
+  const page = await context.newPage();
+  watch(page, out);
+  await enter(page, input.dashboard + '/');
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  return { context, page };
+}
+
+// Puts the keyboard on the skip link and presses Enter on it.
+async function skipByKeyboard(page) {
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.focus('a.skip');
+  const reached = await page.evaluate(() => document.activeElement.className);
+  await page.keyboard.press('Enter');
+  return page.evaluate((reached_) => ({
+    reached: reached_,
+    hash: window.location.hash,
+    heading: document.querySelector('h1').textContent,
+    active: document.activeElement.id,
+  }), reached);
+}
+
+async function skip(browser, out, step) {
+  const { context, page } = await openList(browser, out);
+  out.skip_list = await skipByKeyboard(page);
+  await page.evaluate(() => { window.location.hash = '#/spaces/report/versions'; });
+  await page.getByRole('heading', { name: 'Versions', level: 2 }).waitFor();
+  out.skip_versions = await skipByKeyboard(page);
+  step('the skip link');
+  await context.close();
+  normalised(out);
+}
+
+async function loading(browser, out, step) {
+  const { context, page } = await openList(browser, out);
+  await page.route('**/api/v1/spaces/' + input.space, async (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    await new Promise((r) => setTimeout(r, 1500));
+    return route.continue();
+  });
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space; }, input.space);
+  await page.waitForTimeout(300);
+  await page.evaluate(() => problem('Stopped for the test.', false));
+  await page.waitForTimeout(2500);
+  out.after_problem = await page.evaluate(() => ({
+    view: document.getElementById('view').innerText,
+    title: document.title,
+    alert: document.getElementById('alert').textContent,
+  }));
+  step('a problem is not drawn over');
+  await context.close();
+  normalised(out);
+}
+
+async function review(browser, out, step) {
+  const { context, page } = await openList(browser, out);
+  const outcome = (delay) => async (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+    return route.fulfill(answer(200, { state: 'done' }));
+  };
+  const back = () => page.evaluate(() => {
+    window.sessionStorage.setItem('openseat.dashboard.review', JSON.stringify({ id: 'back1', at: '#/', made: Date.now() }));
+  });
+  // The outcome comes at once: it is said, and the keyboard is there.
+  await page.route('**/api/v1/reviews/*', outcome(0));
+  await back();
+  await enter(page, input.dashboard + '/');
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.getByText('The change was made.').waitFor();
+  out.review_now = await page.evaluate(() => ({ active: document.activeElement.id, note: document.getElementById('note').textContent }));
+  await page.unroute('**/api/v1/reviews/*');
+  // The outcome comes late, after the person moved on: it is not shown, and
+  // the keyboard stays where the new screen put it.
+  await page.route('**/api/v1/reviews/*', outcome(1500));
+  await back();
+  await enter(page, input.dashboard + '/');
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space; }, input.space);
+  await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
+  await page.waitForTimeout(2500);
+  out.review_late = await page.evaluate(() => ({
+    active: document.activeElement.tagName + ':' + document.activeElement.id,
+    note: document.getElementById('note').textContent,
+    heading: document.querySelector('h1').textContent,
+  }));
+  step('a review outcome');
+  await context.close();
+  normalised(out);
+}
+
+async function alerts(browser, out, step) {
+  const { context, page } = await openList(browser, out);
+  const refuse = (pattern, text) => page.route(pattern, (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    return route.fulfill(answer(503, { code: 'server.unavailable', message: text }));
+  });
+  await refuse('**/api/v1/spaces/' + input.space + '/notify', 'Notify is resting.');
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space + '/notify'; }, input.space);
+  await page.waitForFunction(() => document.getElementById('alert').textContent.includes('Notify is resting.'));
+  out.notify_alert = await page.evaluate(() => document.getElementById('alert').textContent);
+  // A job's parameters and variants fail together: both are said.
+  await page.route('**/api/v1/spaces/' + input.space, async (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    body.kind = 'job';
+    return route.fulfill({ response, json: body });
+  });
+  await refuse('**/api/v1/spaces/' + input.space + '/params', 'Parameters are resting.');
+  await refuse('**/api/v1/spaces/' + input.space + '/variants', 'Variants are resting.');
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space + '/params'; }, input.space);
+  await page.waitForFunction(() => {
+    const t = document.getElementById('alert').textContent;
+    return t.includes('Parameters are resting.') && t.includes('Variants are resting.');
+  });
+  out.params_alert = await page.evaluate(() => Array.from(document.querySelectorAll('#alert p')).map((p) => p.textContent));
+  step('refusals are announced');
+  await context.close();
+  normalised(out);
+}
+
+async function long(browser, out, step) {
+  const { context, page } = await openList(browser, out);
+  const code = 'a'.repeat(40) + '.' + 'b'.repeat(40);
+  await page.route('**/api/v1/spaces/' + input.space + '/versions*', (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    return route.fulfill(answer(500, { code, message: 'x'.repeat(300) }));
+  });
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space + '/versions'; }, input.space);
+  await page.waitForFunction(() => document.querySelector('#tab .problem') !== null);
+  out.long_code = await page.evaluate(() => ({ overflow: document.documentElement.scrollWidth - 320, links: document.querySelectorAll('#tab .problem a').length }));
+  step('a long code at 320 pixels');
+  await context.close();
+  normalised(out);
+}
+
+async function service_title(browser, out, step) {
+  const { context, page } = await openList(browser, out);
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space + '/runs'; }, input.space);
+  await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#tab h2') !== null);
+  out.service_runs = await page.evaluate(() => ({ title: document.title, tab: document.querySelector('#tab h2').textContent }));
+  step('the title of the part that is shown');
+  await context.close();
+  normalised(out);
+}
+
 run([], async (browser, out, step) => {
   if (input.part === 'names') await names(browser, out, step);
   else if (input.part === 'regions') await regions(browser, out, step);
   else if (input.part === 'errors') await errors(browser, out, step);
   else if (input.part === 'empty') await empty(browser, out, step);
+  else if (input.part === 'skip') await skip(browser, out, step);
+  else if (input.part === 'loading') await loading(browser, out, step);
+  else if (input.part === 'review') await review(browser, out, step);
+  else if (input.part === 'alerts') await alerts(browser, out, step);
+  else if (input.part === 'long') await long(browser, out, step);
+  else if (input.part === 'title') await service_title(browser, out, step);
   else throw new Error('unknown part ' + input.part);
 });
