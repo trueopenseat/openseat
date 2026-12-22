@@ -764,9 +764,9 @@ fn the_documents_of_the_repository_gather_with_no_broken_link() {
     gather(&options(&dir, "dev")).unwrap();
     let content = dir.join("site/content");
     let count = |d: &str| std::fs::read_dir(content.join(d)).unwrap().count();
-    // Every document is a page: 37 files, one of them held, one an alias,
-    // and the README, changelog, security and hub.toml pages.
-    assert_eq!(count("start"), 5, "the index and four pages");
+    // Every document is a page: Every file of docs/, one of them held, one an alias,
+    // and the landing page, changelog, security and hub.toml pages.
+    assert_eq!(count("start"), 6, "the index and five pages");
     assert!(content.join("project/changelog/unreleased.md").is_file());
     assert!(content.join("reference/hub-toml.md").is_file());
     assert!(!content.join("reference/permissions.md").exists(), "held");
@@ -928,8 +928,8 @@ fn real_repository_with(name: &str, extra_doc: &str) -> PathBuf {
     let nav = std::fs::read_to_string(repo.join("site/nav.toml"))
         .unwrap()
         .replace(
-            "  { readme = \"Known limitations\" },\n",
-            "  { readme = \"Known limitations\" },\n  { doc = \"docs/zz-links.md\" },\n",
+            "  { doc = \"docs/status.md\", nav_title = \"Status\" },\n",
+            "  { doc = \"docs/status.md\", nav_title = \"Status\" },\n  { doc = \"docs/zz-links.md\" },\n",
         );
     std::fs::write(dir.join("site/nav.toml"), nav).unwrap();
     dir

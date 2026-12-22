@@ -6,9 +6,10 @@ id = "start"
 title = "Get started"
 pages = [
   { doc = "docs/install.md", nav_title = "Install" },
+  { doc = "docs/status.md", nav_title = "Status" },
   { doc = "docs/from-connect.md", nav_title = "Coming from Posit Connect" },
   { doc = "docs/platforms.md", nav_title = "Platforms" },
-  { readme = "Known limitations" },
+  { doc = "docs/known-limitations.md", nav_title = "Known limitations" },
 ]
 
 [[section]]
@@ -73,9 +74,9 @@ pages = [
   { special = "security" },
   { doc = "docs/security-review.md", nav_title = "Security review" },
   { doc = "docs/performance.md", nav_title = "Performance" },
-  { readme = "Building and testing" },
-  { readme = "The crates" },
-  { readme = "The dependency rule" },
+  { doc = "docs/building-and-testing.md", nav_title = "Building and testing" },
+  { doc = "docs/the-crates.md", nav_title = "The crates" },
+  { doc = "docs/the-dependency-rule.md", nav_title = "The dependency rule" },
   { doc = "docs/dashboard-build.md", nav_title = "Building the dashboard" },
   { special = "rust-api" },
 ]
