@@ -249,6 +249,43 @@ async fn a_cargo_configuration_above_the_data_directory_refuses_the_build() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configuration_above_a_linked_data_directory_is_found() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_configuration_above_a_linked_data")
+    else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    // The data directory is reached through a link; the file lies above its
+    // real place and not above the link.
+    let real = tmp.path().join("real/deeper/data");
+    std::fs::create_dir_all(&real).unwrap();
+    let linked = tmp.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    std::fs::create_dir_all(tmp.path().join("real/.cargo")).unwrap();
+    std::fs::write(tmp.path().join("real/.cargo/config"), "[build]\njobs = 1\n").unwrap();
+    let b = EnvBuilder::new(
+        Layout::new(linked, tmp.path().join("run")),
+        BuildSettings {
+            rust: vec![Interpreter {
+                version: toolchain.release.clone(),
+                path: toolchain.cargo.clone(),
+            }],
+            ..BuildSettings::default()
+        },
+    );
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let e = b
+        .prepare(spec, LogSink::discard(), &LocalRunner)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreCargoConfigAbove, "{}", e.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bin_the_build_does_not_make_is_said() {
     let Some(toolchain) = toolchain::toolchain_or_skip("a_bin_the_build_does_not_make") else {
         return;

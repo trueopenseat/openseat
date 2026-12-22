@@ -769,6 +769,16 @@ pub(crate) fn rust_failure(
     error
 }
 
+/// Writes `cargo-home/config.toml` anew: to a file beside it, then renamed
+/// over the old one, so that Cargo never reads half of it.
+fn rewrite_config(cargo_home: &Path, text: &str) -> std::io::Result<()> {
+    let temporary = cargo_home.join("config.toml.new");
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, cargo_home.join("config.toml")).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
+}
+
 /// The first Cargo configuration file in `dir` or a directory above it.
 fn cargo_config_above(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find_map(|above| {
@@ -933,8 +943,15 @@ pub(super) async fn build(
     ))?;
     // Cargo reads `.cargo/config.toml` of every directory above its working
     // directory: one above the scratch would act in the fetch too.
+    // The real place of the working directory is looked at: a link in the
+    // path of the data directory must not hide what lies above its target.
     let above = dirs.project.clone();
-    if let Some(file) = blocking(move || cargo_config_above(&above)).await? {
+    let found = blocking(move || {
+        let real = std::fs::canonicalize(&above).unwrap_or(above);
+        cargo_config_above(&real)
+    })
+    .await?;
+    if let Some(file) = found {
         return Err(Error::new(
             ErrorCode::RestoreCargoConfigAbove,
             format!(
@@ -1032,7 +1049,9 @@ pub(super) async fn build(
     let fetch_started = Instant::now();
     let fetch_ended: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
     let compile_mark: Arc<std::sync::Mutex<u64>> = Arc::default();
+    let rewrite_failed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     let close = {
+        let failed_cell = Arc::clone(&rewrite_failed);
         let (proxy_cell, report_cell) = (Arc::clone(&proxy_cell), Arc::clone(&report_cell));
         let (fetch_ended, compile_mark) = (Arc::clone(&fetch_ended), Arc::clone(&compile_mark));
         let (log_path, cargo_home, hosts) = (
@@ -1064,7 +1083,10 @@ pub(super) async fn build(
             });
             let home = cargo_home.clone();
             let counted = blocking(move || {
-                let _ = std::fs::write(home.join("config.toml"), again);
+                if let Err(e) = rewrite_config(&home, &again) {
+                    *failed_cell.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(e.kind().to_string());
+                }
                 fetched(&home)
             })
             .await;
@@ -1090,6 +1112,12 @@ pub(super) async fn build(
         }) as crate::backend::BoxFuture<'_, ()>
     };
     let outcome = runner.run_two_phases(fetch.as_ref(), &compile, close).await;
+    // The compile must not have run on a configuration that still names the
+    // proxy and allows the network: the build ends here, whatever it said.
+    let rewrite_error = rewrite_failed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     // A fetch that failed never ran `close`: the proxy is stopped here.
     if let Some(proxy) = proxy_cell.lock().await.take() {
         let report = proxy.stop().await;
@@ -1106,6 +1134,14 @@ pub(super) async fn build(
         .clone()
         .unwrap_or_default();
 
+    if let Some(why) = rewrite_error {
+        return Err(Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            format!(
+                "the Hub could not close the build's network for the compile ({why}); nothing was built"
+            ),
+        ));
+    }
     match outcome?.plain() {
         super::BuildOutcome::Succeeded => {}
         super::BuildOutcome::TimedOut => {
@@ -2222,5 +2258,26 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn the_configuration_is_replaced_whole_and_a_failure_is_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("cargo-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.toml"), "old").unwrap();
+        rewrite_config(&home, "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.toml")).unwrap(),
+            "new"
+        );
+        assert!(!home.join("config.toml.new").exists());
+        // A place that cannot take the file: a directory is there.
+        std::fs::remove_file(home.join("config.toml")).unwrap();
+        std::fs::create_dir(home.join("config.toml")).unwrap();
+        assert!(rewrite_config(&home, "again").is_err());
+        assert!(!home.join("config.toml.new").exists());
+        // A home that is not there.
+        assert!(rewrite_config(&tmp.path().join("none"), "x").is_err());
     }
 }
