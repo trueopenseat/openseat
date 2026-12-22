@@ -361,8 +361,9 @@ pub struct BuildSettings {
     pub cargo_repository: String,
     /// The alternative registries the operator lists, besides crates.io.
     pub cargo_registries: Vec<cargo_lock::CargoRegistry>,
-    /// The ports a Rust build's own proxy lets Cargo connect to. Port 443
-    /// outside tests, which cannot bind it.
+    /// The ports a Rust build's own proxy lets Cargo connect to. It applies
+    /// on the `process` backend only, and exists for tests, which cannot
+    /// bind port 443. A port below 1024 other than 443 is refused.
     pub proxy_ports: Vec<u16>,
     /// The time limit of one build.
     pub timeout: Duration,

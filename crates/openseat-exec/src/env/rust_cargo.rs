@@ -1198,6 +1198,16 @@ pub(super) async fn build(
         ));
     }
 
+    if let Some(port) = settings
+        .proxy_ports
+        .iter()
+        .find(|p| **p < 1024 && **p != 443)
+    {
+        return Err(Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            format!("the build's proxy may not allow the privileged port {port}"),
+        ));
+    }
     // The proxy is for the fetch alone; a vendored build has none.
     let mut proxy = None;
     let mut proxy_port = 0;
@@ -1367,7 +1377,7 @@ pub(super) async fn build(
                     }
                     // The helper's line is missing: no figure is made up.
                     Ok(None) => format!("fetch    done{from}, {secs} s"),
-                    Err(_) => format!("fetch    0 crates{from}, 0 MiB, {secs} s"),
+                    Err(_) => format!("fetch    done{from}, {secs} s"),
                 }
             };
             let _ = logs::append_line(&log_path, &line);
@@ -2916,5 +2926,15 @@ mod tests {
         assert_eq!(reported_fetch("openseat: fetched x crates, 1 bytes"), None);
         assert_eq!(reported_peak("nothing here"), None);
         assert_eq!(reported_peak("openseat: peak scratch -1"), None);
+    }
+
+    #[test]
+    fn the_helpers_own_lines_in_the_log_change_no_classification() {
+        let tail = "openseat: fetched 3 crates, 99 bytes\nopenseat: peak scratch 1\n\
+                    error: could not compile `x`\n";
+        let report = super::super::ProxyReport::default();
+        let e = rust_failure(1, Some(101), tail, &report);
+        assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed);
+        assert!(e.message.contains("compile"), "{}", e.message);
     }
 }
