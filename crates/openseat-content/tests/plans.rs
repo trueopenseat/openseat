@@ -893,7 +893,7 @@ fn the_plan_names_the_choices_it_cannot_make() {
         assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
         // A name Cargo could read as an option is the script's fault, not a choice.
         let e = refusal("rust-std", content_type, &[("bin", "-x")]);
-        assert_eq!(e.code, ErrorCode::PlanScriptError);
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
     }
 }
 
@@ -951,5 +951,270 @@ fn a_toolchain_file_without_toml_names_its_channel_on_the_first_line() {
             "[toolchain]\ncomponents = []\n"
         )),
         None
+    );
+}
+
+/// A project of the given files, with a lockfile.
+fn cargo_project(files: &[(&str, &str)]) -> MemoryBundle {
+    files.iter().fold(
+        MemoryBundle::new().with_file("Cargo.lock", "version = 4\n"),
+        |b, (p, c)| b.with_file(*p, *c),
+    )
+}
+
+const MAIN: &str = "fn main() {}\n";
+
+fn package(name: &str, extra: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{extra}")
+}
+
+/// What a Rust type plans: the command it runs and its environment.
+fn rust_plan(
+    bundle: &MemoryBundle,
+    content_type: &str,
+    settings: &[(&str, &str)],
+) -> openseat_types::Result<Planned> {
+    common::plan_any(&all_types(), content_type, bundle, settings).map(|plan| match plan {
+        openseat_types::plan::VersionPlan::Service(plan) => Planned {
+            command: plan.launch.command,
+            environment: plan.environment,
+        },
+        openseat_types::plan::VersionPlan::Job(plan) => Planned {
+            command: plan.run.command,
+            environment: plan.environment.unwrap(),
+        },
+    })
+}
+
+#[derive(Debug)]
+struct Planned {
+    command: Vec<String>,
+    environment: EnvironmentPlan,
+}
+
+fn detected_types(bundle: &MemoryBundle) -> Vec<String> {
+    all_types()
+        .detect(bundle)
+        .into_iter()
+        .map(|m| m.content_type)
+        .collect()
+}
+
+#[test]
+fn a_member_pattern_a_dependency_table_and_a_rename_are_read_as_cargo_reads_them() {
+    // `members = ["crates/*"]`, and a dependency written as a table.
+    let wild = cargo_project(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/a/Cargo.toml", &package("a", "")),
+        ("crates/a/src/main.rs", MAIN),
+        (
+            "crates/web/Cargo.toml",
+            &package("web", "\n[dependencies.axum]\nversion = \"0.8\"\n"),
+        ),
+        ("crates/web/src/main.rs", MAIN),
+    ]);
+    assert_eq!(detected_types(&wild), ["rust", "script-rust"]);
+    let plan = rust_plan(&wild, "rust", &[("package", "web")]).unwrap();
+    assert_eq!(plan.command, ["{env}/bin/web"]);
+    // A renamed dependency, and one inherited from the workspace.
+    for dependencies in [
+        "web-lib = { package = \"axum\", version = \"0.8\" }",
+        "axum = { workspace = true }",
+        "axum.workspace = true",
+    ] {
+        let bundle = cargo_project(&[
+            (
+                "Cargo.toml",
+                &package("app", &format!("\n[dependencies]\n{dependencies}\n")),
+            ),
+            ("src/main.rs", MAIN),
+        ]);
+        assert_eq!(detected_types(&bundle)[0], "rust", "{dependencies}");
+    }
+    // `./web` and `web/` are the directory `web`.
+    for member in ["./web", "web/"] {
+        let bundle = cargo_project(&[
+            (
+                "Cargo.toml",
+                &format!("[workspace]\nmembers = [\"{member}\"]\n"),
+            ),
+            (
+                "web/Cargo.toml",
+                &package("web", "\n[dependencies]\nwarp = \"0.3\"\n"),
+            ),
+            ("web/src/main.rs", MAIN),
+        ]);
+        assert_eq!(detected_types(&bundle)[0], "rust", "{member}");
+    }
+    // A workspace of no package of its own and no member that has one.
+    let empty = cargo_project(&[("Cargo.toml", "[workspace]\nmembers = []\n")]);
+    for content_type in ["rust", "script-rust"] {
+        let e = rust_plan(&empty, content_type, &[]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    }
+    // A package of its own beside members: the root one is the default.
+    let both = cargo_project(&[
+        (
+            "Cargo.toml",
+            &format!(
+                "{}\n[workspace]\nmembers = [\"tool\"]\n",
+                package("root", "")
+            ),
+        ),
+        ("src/main.rs", MAIN),
+        ("tool/Cargo.toml", &package("tool", "")),
+        ("tool/src/main.rs", MAIN),
+    ]);
+    assert_eq!(
+        rust_plan(&both, "script-rust", &[]).unwrap().command,
+        ["{env}/bin/root"]
+    );
+    assert_eq!(
+        rust_plan(&both, "script-rust", &[("package", "tool")])
+            .unwrap()
+            .command,
+        ["{env}/bin/tool"]
+    );
+}
+
+#[test]
+fn a_bin_that_names_the_main_file_is_one_program_and_autobins_can_be_off() {
+    let main_named = cargo_project(&[
+        (
+            "Cargo.toml",
+            &package(
+                "hello",
+                "\n[[bin]]\nname = \"greeter\"\npath = \"src/main.rs\"\n",
+            ),
+        ),
+        ("src/main.rs", MAIN),
+    ]);
+    assert_eq!(
+        rust_plan(&main_named, "script-rust", &[]).unwrap().command,
+        ["{env}/bin/greeter"]
+    );
+    let off = cargo_project(&[
+        (
+            "Cargo.toml",
+            &package(
+                "hello",
+                "autobins = false\n\n[[bin]]\nname = \"one\"\npath = \"src/bin/x.rs\"\n",
+            ),
+        ),
+        ("src/main.rs", MAIN),
+        ("src/bin/x.rs", MAIN),
+        ("src/bin/y.rs", MAIN),
+    ]);
+    assert_eq!(
+        rust_plan(&off, "script-rust", &[]).unwrap().command,
+        ["{env}/bin/one"]
+    );
+    // The minimum version of the workspace.
+    let inherited = cargo_project(&[
+        (
+            "Cargo.toml",
+            &format!(
+                "{}\n[workspace.package]\nrust-version = \"1.88\"\n",
+                package("hello", "rust-version.workspace = true\n")
+            ),
+        ),
+        ("src/main.rs", MAIN),
+    ]);
+    match rust_plan(&inherited, "script-rust", &[])
+        .unwrap()
+        .environment
+    {
+        EnvironmentPlan::RustCargo { rust, .. } => assert_eq!(rust.as_deref(), Some(">=1.88")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn what_the_publisher_wrote_wrongly_is_the_publishers_to_fix() {
+    let project = |extra: &[(&str, &str)]| {
+        let mut files = vec![
+            ("Cargo.toml", package("hello", "")),
+            ("src/main.rs", MAIN.to_owned()),
+        ];
+        files.extend(extra.iter().map(|(p, c)| (*p, (*c).to_owned())));
+        files.iter().fold(
+            MemoryBundle::new().with_file("Cargo.lock", "version = 4\n"),
+            |b, (p, c)| b.with_file(*p, c.as_str()),
+        )
+    };
+    let invalid = |bundle: &MemoryBundle, settings: &[(&str, &str)], word: &str| {
+        for content_type in ["rust", "script-rust"] {
+            let e = rust_plan(bundle, content_type, settings).unwrap_err();
+            assert_eq!(
+                e.code,
+                ErrorCode::PlanInvalidProjectFile,
+                "{word}: {}",
+                e.message
+            );
+            assert!(e.message.contains(word), "{word} is not in: {}", e.message);
+        }
+    };
+    let plain = project(&[]);
+    for (settings, word) in [
+        (vec![("bin", "-x")], "`[runtime] bin`"),
+        (vec![("bin", "a b")], "`[runtime] bin`"),
+        (vec![("package", "--x")], "`[runtime] package`"),
+        (vec![("features", "a,,b")], "`[runtime] features`"),
+        (vec![("features", "a/b/c")], "`[runtime] features`"),
+        (vec![("profile", "-x")], "`[runtime] profile`"),
+        (vec![("rust", "1.9 7")], "`[runtime] rust`"),
+    ] {
+        invalid(&plain, &settings, word);
+    }
+    // A program named by a file name.
+    invalid(
+        &project(&[("src/bin/my tool.rs", MAIN)]).clone(),
+        &[("bin", "-x")],
+        "bin",
+    );
+    let odd = cargo_project(&[
+        ("Cargo.toml", &package("hello", "")),
+        ("src/bin/my tool.rs", MAIN),
+    ]);
+    invalid(&odd, &[], "src/bin/my tool.rs");
+    // A toolchain file that names a channel Cargo.toml cannot take here.
+    for (file, text, word) in [
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu \"\n",
+            "`rust-toolchain.toml` channel",
+        ),
+        (
+            "rust-toolchain",
+            "stable x\n",
+            "first line of `rust-toolchain`",
+        ),
+    ] {
+        invalid(&project(&[(file, text)]), &[], word);
+    }
+    // The health path starts with `/`.
+    let e = rust_plan(&plain, "rust", &[("health", "healthz")]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+}
+
+#[test]
+fn a_very_long_list_of_members_and_a_long_pattern_do_not_end_the_plan() {
+    let members: Vec<String> = (0..500).map(|n| format!("\"m{n}\"")).collect();
+    let long = "x".repeat(300);
+    let bundle = cargo_project(&[
+        (
+            "Cargo.toml",
+            &format!(
+                "{}\n[workspace]\nmembers = [{}, \"{long}\", \"{long}/**/y\", \"a/**\", \"../x\", \"\", \".\"]\n",
+                package("root", ""),
+                members.join(", ")
+            ),
+        ),
+        ("src/main.rs", MAIN),
+    ]);
+    assert_eq!(detected_types(&bundle), ["script-rust"]);
+    assert_eq!(
+        rust_plan(&bundle, "script-rust", &[]).unwrap().command,
+        ["{env}/bin/root"]
     );
 }
