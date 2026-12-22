@@ -54,6 +54,12 @@ async function names(browser, out, step) {
       text_nodes: Array.from(link.childNodes).filter((n) => n.nodeType === 3).length,
     };
   });
+  // The name and how it is said stand apart (a rule for the header's links once
+  // took the gap away).
+  out.wordmark_gap = await page.evaluate(() => {
+    const at = (c) => document.querySelector('.wordmark ' + c).getBoundingClientRect();
+    return at('.wordmark-ipa').left - at('.wordmark-name').right;
+  });
   step('the wordmark');
   const titles = {};
   const title = async (hash, heading) => {
