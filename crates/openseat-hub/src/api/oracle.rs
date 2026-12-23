@@ -348,6 +348,7 @@ pub(super) fn rows() -> Vec<Row> {
         server!(t_groups::PUT, ServerGroupsManage),
         server!(t_groups::DELETE, ServerGroupsManage),
         server!(t_integrations::CREATE, ServerIntegrationsManage),
+        server!(t_integrations::DISCOVER, ServerIntegrationsManage),
         server!(t_integrations::UPDATE, ServerIntegrationsManage),
         server!(t_integrations::DELETE, ServerIntegrationsManage),
         server!(t_integrations::DISCONNECT_USER, ServerIntegrationsManage),

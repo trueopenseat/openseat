@@ -1085,6 +1085,16 @@ mod tests {
         };
         assert_eq!(error.0.code, ErrorCode::AuthForbidden);
         assert!(of_person(session(ServerRole::Admin), ctx(), &integrations::CREATE).is_ok());
+        let refused = of_person(
+            session(ServerRole::Publisher),
+            ctx(),
+            &integrations::DISCOVER,
+        );
+        let Err(error) = refused else {
+            panic!("a publisher was let read a service's metadata")
+        };
+        assert_eq!(error.0.code, ErrorCode::AuthForbidden);
+        assert!(of_person(session(ServerRole::Admin), ctx(), &integrations::DISCOVER).is_ok());
         assert!(of_person(session(ServerRole::Publisher), ctx(), &tokens::LIST).is_ok());
     }
 }

@@ -550,6 +550,7 @@ async fn every_row_of_the_roles_api_refuses_a_credential_without_its_need() {
 /// permission.
 const ACCOUNT_SERVER_ROUTES: &[Route] = &[
     integrations::CREATE,
+    integrations::DISCOVER,
     integrations::UPDATE,
     integrations::DELETE,
     integrations::DISCONNECT_USER,

@@ -1,13 +1,13 @@
 "use strict";
 const TAGS = [
-    "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "h1", "h2", "h3",
-    "header", "input", "label", "li", "main", "nav", "ol", "p", "pre", "section", "span",
+    "a", "bdi", "button", "code", "dd", "details", "div", "dl", "dt", "fieldset", "h1", "h2", "h3", "h4",
+    "header", "input", "label", "legend", "li", "main", "nav", "ol", "p", "pre", "section", "span",
     "summary", "table", "tbody", "td", "th", "thead", "tr", "ul",
 ];
 const ATTRIBUTES = [
-    "aria-busy", "aria-current", "aria-label", "aria-live", "aria-selected", "class", "disabled",
-    "hidden", "href", "id", "open", "placeholder", "rel", "role", "scope", "tabindex", "title",
-    "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
+    "aria-busy", "aria-current", "aria-describedby", "aria-hidden", "aria-invalid", "aria-label", "aria-live",
+    "aria-selected", "checked", "class", "disabled", "hidden", "href", "id", "name", "open", "placeholder",
+    "readonly", "rel", "role", "scope", "tabindex", "title", "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
 ];
 const ADDRESSES = new Set(["http:", "https:"]);
 function checkedHref(href) {
@@ -65,6 +65,14 @@ function h(tag, attrs, ...kids) {
     }
     append(el, kids);
     return el;
+}
+function setAria(el, name, value) {
+    if (value === null) {
+        el.removeAttribute(name);
+    }
+    else {
+        el.setAttribute(name, value);
+    }
 }
 function append(parent, kids) {
     for (const kid of kids) {
@@ -127,6 +135,115 @@ function focusNode(el) {
     el.setAttribute("tabindex", "-1");
     el.focus();
 }
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const SVG_SHAPES = ["circle", "path", "rect"];
+const SVG_ATTRIBUTES = ["cx", "cy", "d", "height", "r", "rx", "width", "x", "y"];
+const ICONS = {
+    grid: [
+        ["rect", { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 14, y: 14, width: 7, height: 7, rx: 1.5 }],
+    ],
+    users: [
+        ["circle", { cx: 9, cy: 8, r: 3.5 }],
+        ["path", { d: "M2.5 20c.6-3.6 3-5.5 6.5-5.5s5.9 1.9 6.5 5.5M16 5a3.2 3.2 0 0 1 0 6M18.5 14.8c1.8.8 2.8 2.5 3 5" }],
+    ],
+    user: [
+        ["circle", { cx: 12, cy: 8, r: 4 }],
+        ["path", { d: "M4 21c.8-4 3.8-6 8-6s7.2 2 8 6" }],
+    ],
+    plug: [["path", { d: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4" }]],
+    server: [
+        ["rect", { x: 3, y: 4, width: 18, height: 7, rx: 2 }],
+        ["rect", { x: 3, y: 13, width: 18, height: 7, rx: 2 }],
+        ["path", { d: "M7 7.5h.01M7 16.5h.01" }],
+    ],
+    list: [["path", { d: "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" }]],
+    find: [
+        ["circle", { cx: 11, cy: 11, r: 7 }],
+        ["path", { d: "m20 20-4-4" }],
+    ],
+    out: [["path", { d: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" }]],
+    back: [["path", { d: "m15 5-7 7 7 7" }]],
+    git: [
+        ["circle", { cx: 6, cy: 5, r: 2.5 }],
+        ["circle", { cx: 6, cy: 19, r: 2.5 }],
+        ["circle", { cx: 18, cy: 9, r: 2.5 }],
+        ["path", { d: "M6 7.5v9M18 11.5c0 3-6 2-11 5.5" }],
+    ],
+    up: [["path", { d: "M12 16V4M7 9l5-5 5 5M4 20h16" }]],
+    key: [
+        ["circle", { cx: 8, cy: 15, r: 4 }],
+        ["path", { d: "m11 12 9-9M16 7l3 3" }],
+    ],
+    gear: [
+        ["path", { d: "M4 7h10M18 7h2M4 17h2M10 17h10" }],
+        ["circle", { cx: 16, cy: 7, r: 2 }],
+        ["circle", { cx: 8, cy: 17, r: 2 }],
+    ],
+    bell: [["path", { d: "M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4" }]],
+    mail: [
+        ["rect", { x: 3, y: 5, width: 18, height: 14, rx: 2 }],
+        ["path", { d: "m4 7 8 6 8-6" }],
+    ],
+    link: [["path", { d: "M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1" }]],
+    layers: [["path", { d: "m12 3 9 5-9 5-9-5zM3 13l9 5 9-5" }]],
+    file: [["path", { d: "M6 3h8l4 4v14H6zM14 3v4h4M9 13h6M9 17h6" }]],
+    pulse: [["path", { d: "M3 12h4l3-7 4 14 3-7h4" }]],
+    play: [["path", { d: "M7 4v16l13-8z" }]],
+    clock: [
+        ["circle", { cx: 12, cy: 12, r: 9 }],
+        ["path", { d: "M12 7v5l3 2" }],
+    ],
+    group: [
+        ["circle", { cx: 8, cy: 9, r: 3 }],
+        ["circle", { cx: 17, cy: 10, r: 2.5 }],
+        ["path", { d: "M2.5 19c.5-3 2.7-4.5 5.5-4.5s5 1.5 5.5 4.5M15 15c2.8-.5 5.5.5 6.5 4" }],
+    ],
+};
+function icon(name) {
+    const drawing = ICONS[name];
+    const svg = document.createElementNS(SVG_NAMESPACE, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [shape, attrs] of drawing) {
+        if (!SVG_SHAPES.includes(shape)) {
+            throw new Error("a shape that is not on the list");
+        }
+        const part = document.createElementNS(SVG_NAMESPACE, shape);
+        for (const attribute of SVG_ATTRIBUTES) {
+            const value = attrs[attribute];
+            if (value !== undefined) {
+                part.setAttribute(attribute, String(value));
+            }
+        }
+        svg.appendChild(part);
+    }
+    return svg;
+}
+const TILE_CLASSES = 8;
+function initials(text) {
+    const words = Array.from(text.matchAll(/[\p{L}\p{N}]+/gu), (m) => m[0]);
+    const letters = words.slice(0, 2).map((w) => Array.from(w)[0] ?? "");
+    return letters.join("").toUpperCase();
+}
+function tile(title, name) {
+    let sum = 0;
+    for (const ch of name) {
+        sum = (sum * 31 + (ch.codePointAt(0) ?? 0)) % 997;
+    }
+    const label = initials(title === null || title === "" ? name : title);
+    return h("span", { class: "tile t" + String(sum % TILE_CLASSES), "aria-hidden": "true" }, label === "" ? "?" : label);
+}
+function markCurrent(el, current) {
+    if (current) {
+        el.setAttribute("aria-current", "true");
+    }
+    else {
+        el.removeAttribute("aria-current");
+    }
+}
 function whenTheRouteChanges(run) {
     window.addEventListener("hashchange", run);
 }
@@ -173,6 +290,10 @@ function when(stamp) {
     }
     const m = TIME.exec(stamp);
     return m === null ? visible(cut(stamp, 40)) : (m[1] ?? "") + " " + (m[2] ?? "") + " UTC";
+}
+function whenShort(stamp) {
+    const full = when(stamp);
+    return full.replace(/(\d\d:\d\d):\d\d UTC$/, "$1 UTC");
 }
 function spaceStateWords(state) {
     switch (state) {
@@ -784,32 +905,83 @@ function table(head, rows) {
 function stateMark(state) {
     return h("span", { class: "state", "data-state": state }, words(state));
 }
+const LIST_FILTERS = [
+    ["all", "All"],
+    ["running", "Running"],
+    ["attention", "Needs attention"],
+    ["mine", "Mine"],
+];
+const RUNNING_STATES = ["starting", "serving", "at_capacity", "ready", "running"];
+const ATTENTION_STATES = ["crash_loop", "platform_changed", "at_capacity"];
+function fitsFilter(row, filter) {
+    switch (filter) {
+        case "running":
+            return RUNNING_STATES.includes(row.state);
+        case "attention":
+            return ATTENTION_STATES.includes(row.state);
+        default:
+            return true;
+    }
+}
+function listSummary(rows, shown, filter, more) {
+    const noun = (n) => String(n) + (n === 1 ? " space" : " spaces");
+    const attention = rows.filter((r) => ATTENTION_STATES.includes(r.state)).length;
+    let text = noun(rows.length) + (more ? " on this page so far." : ".");
+    if (filter === "running" || filter === "attention") {
+        text = String(shown) + " of " + noun(rows.length) + " loaded" + (more ? " (on this page so far)." : ".");
+    }
+    if (attention > 0 && filter !== "attention") {
+        text += " " + String(attention) + (attention === 1 ? " needs attention." : " need attention.");
+    }
+    return text;
+}
 async function listScreen(mine) {
     const view = root();
     mount(view, h("h1", null, "Spaces"), h("p", { "aria-busy": "true" }, "Loading."));
-    const rows = [];
+    let rows = [];
     let next = null;
+    let filter = "all";
+    let query = "";
+    let generation = 0;
     const more = h("button", { type: "button", hidden: true }, "Load more");
     const holder = h("div", null);
+    const sub = h("p", { class: "sub", "aria-live": "polite" }, "");
+    const search = h("input", { type: "text", id: "find", placeholder: "Search spaces", "aria-label": "Search spaces", autocomplete: "off" });
+    const filters = LIST_FILTERS.map(([key, label]) => on(h("button", { type: "button" }, label), {
+        click: () => {
+            filter = key;
+            void load();
+        },
+    }));
+    const markFilters = () => {
+        filters.forEach((b, i) => markCurrent(b, LIST_FILTERS[i]?.[0] === filter));
+    };
     const draw = () => {
-        const body = rows.length === 0
-            ? mayPublish()
+        const shown = rows.filter((r) => fitsFilter(r, filter));
+        let body;
+        if (rows.length === 0 && query === "" && filter !== "mine") {
+            body = mayPublish()
                 ? emptyState("You have no spaces.", ...deployLine())
-                : emptyState("You have no spaces.", "Ask the owner of a space to give you access.")
-            : spacesTable(rows);
+                : emptyState("You have no spaces.", "Ask the owner of a space to give you access.");
+        }
+        else if (shown.length === 0) {
+            body = emptyState("No space matches.", next === null ? "Change the search or the filter." : "More spaces are on the next page: load more to look further.");
+        }
+        else {
+            body = spacesList(shown);
+        }
         mount(holder, body);
+        mount(sub, listSummary(rows, shown.length, filter, next !== null));
+        markFilters();
         more.hidden = next === null;
     };
-    on(more, {
-        click: () => {
-            void page();
-        },
-    });
-    const page = async () => {
+    const fetchPage = async (mineGeneration) => {
         try {
             const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-            const answer = await call("/api/v1/spaces?limit=50" + after);
-            if (stale(mine)) {
+            const q = query === "" ? "" : "&q=" + encodeURIComponent(query);
+            const owner = filter === "mine" ? "&owner=" + encodeURIComponent(signedInName) : "";
+            const answer = await call("/api/v1/spaces?limit=50" + after + q + owner);
+            if (stale(mine) || mineGeneration !== generation) {
                 return;
             }
             rows.push(...answer.items);
@@ -817,22 +989,55 @@ async function listScreen(mine) {
             draw();
         }
         catch (e) {
-            if (!stale(mine)) {
+            if (!stale(mine) && mineGeneration === generation) {
                 stopped(holder, e);
             }
         }
     };
-    mount(view, h("h1", null, "Spaces"), holder, more);
-    await page();
+    let loadedFor = "";
+    const load = async () => {
+        const key = (filter === "mine" ? "mine" : "") + "|" + query;
+        if (key === loadedFor && rows.length > 0) {
+            draw();
+            return;
+        }
+        loadedFor = key;
+        generation += 1;
+        rows = [];
+        next = null;
+        await fetchPage(generation);
+    };
+    on(more, {
+        click: () => {
+            void fetchPage(generation);
+        },
+    });
+    on(search, {
+        input: () => {
+            query = search.value.trim();
+            void load();
+        },
+    });
+    const publish = mayPublish()
+        ? h("details", { class: "deploy" }, h("summary", { class: "btn p" }, icon("up"), "Deploy an app"), h("div", { class: "card" }, h("p", null, "Deploy from the folder of the project:"), h("p", null, command("openseat deploy")), h("p", { class: "sub" }, "The command line signs in once, and then deploys the folder.")))
+        : null;
+    mount(view, h("div", { class: "top" }, h("div", null, h("h1", null, "Spaces"), sub), publish), h("div", { class: "bar" }, h("div", { class: "find" }, icon("find"), search), h("div", { class: "seg", role: "group", "aria-label": "Show" }, ...filters)), holder, more);
+    markFilters();
+    await load();
 }
-function spacesTable(rows) {
-    return table(["Name", "Title", "State", "Your role", "Address"], rows.map((s) => [
-        link(route("spaces", s.name), bdi(s.name)),
-        s.title === null ? "" : bdi(s.title),
-        stateMark(s.state),
-        s.my_role ? words(s.my_role) : "",
-        addressLink(s.url),
-    ]));
+function spacesList(rows) {
+    return h("ul", { class: "card" }, ...rows.map((s) => {
+        const open = addressLink(s.url) === null ? null : openButton(s);
+        return h("li", { class: "row" }, tile(s.title, s.name), h("div", null, h("a", { href: route("spaces", s.name), class: "nm-link" }, h("span", { class: "nm" }, bdi(s.title === null || s.title === "" ? s.name : s.title))), h("span", { class: "mt" }, words(s.type), " · ", bdi(s.name))), h("div", null, stateMark(s.state)), h("div", { class: "h" }, h("span", { class: "nm" }, s.active_version === null ? "Nothing deployed" : "Version " + String(s.active_version)), h("span", { class: "mt" }, "Changed " + when(s.updated_at).slice(0, 10))), h("div", null, open));
+    }));
+}
+function openButton(space) {
+    const checked = checkedHref(space.url);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    const name = space.title === null || space.title === "" ? space.name : space.title;
+    return h("a", { href: checked, class: "btn s", "aria-label": "Open " + visible(cut(name, 100)) }, "Open");
 }
 const TABS = [
     ["status", "Status"],
@@ -855,25 +1060,40 @@ const DOCUMENT_TYPES = ["quarto", "rmarkdown", "static"];
 function isDocument(space) {
     return space.kind === "job" && DOCUMENT_TYPES.includes(space.type);
 }
+const READERS = {
+    status: "all",
+    versions: "maker",
+    settings: "maker",
+    secrets: "maker",
+    access: "owner",
+    integrations: "maker",
+    deployments: "maker",
+    logs: "maker",
+    runs: "job",
+    schedule: "jobmaker",
+    params: "job",
+    addresses: "owner",
+    source: "maker",
+    mail: "maker",
+    notify: "maker",
+};
 function tabsOf(space) {
     const job = space.kind === "job";
     const maker = mayRun(space);
     return TABS.filter(([key]) => {
-        switch (key) {
-            case "runs":
-            case "params":
+        switch (READERS[key]) {
+            case "all":
+                return true;
+            case "job":
                 return job;
-            case "schedule":
-                return job && maker;
-            case "notify":
-            case "settings":
-            case "secrets":
-            case "integrations":
+            case "maker":
                 return maker;
-            case "access":
+            case "jobmaker":
+                return job && maker;
+            case "owner":
                 return isOwner(space);
             default:
-                return true;
+                return false;
         }
     });
 }
@@ -889,6 +1109,40 @@ async function roleIn(space) {
     catch {
         return null;
     }
+}
+const PARTS = [
+    ["overview", "Overview", ["status"]],
+    ["deploys", "Deploys", ["versions", "deployments", "source", "runs", "schedule"]],
+    ["logs", "Logs", ["logs"]],
+    ["access", "Access", ["access", "addresses"]],
+    ["settings", "Settings", ["settings", "params", "secrets", "integrations", "mail", "notify"]],
+];
+function partsOf(space, name, tab) {
+    const drawn = tabsOf(space).map(([key]) => key);
+    if (!drawn.includes(tab)) {
+        drawn.push(tab);
+    }
+    const labelOf = (key) => TABS.find(([k]) => k === key)?.[1] ?? key;
+    const links = PARTS.map(([key, label, keys]) => ({ key, label, tabs: keys.filter((k) => drawn.includes(k)) })).filter((part) => part.tabs.length > 0);
+    const current = links.find((part) => part.tabs.includes(tab));
+    const nav = h("nav", { "aria-label": "Parts of the space" }, h("div", { class: "tabs" }, ...links.map((part) => h("a", { href: route("spaces", name, part.tabs[0] ?? "status"), "aria-current": part === current ? "true" : false }, part.label))));
+    const rows = links
+        .map((part) => h("nav", { class: "more", "aria-label": "More of " + part.label, hidden: part !== current || part.tabs.length < 2 }, ...part.tabs.map((key) => h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, labelOf(key)))));
+    return [nav, ...rows];
+}
+function addressText(address) {
+    const checked = checkedHref(address);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    return h("span", { class: "m" }, bdi(new URL(checked).host));
+}
+function openApp(space) {
+    const checked = checkedHref(space.url);
+    if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+        return null;
+    }
+    return h("a", { href: checked, class: "btn p" }, "Open app", icon("out"));
 }
 async function spaceScreen(mine, name, tab, id) {
     const view = root();
@@ -915,8 +1169,8 @@ async function spaceScreen(mine, name, tab, id) {
     }
     const shownTab = TABS.find(([key]) => key === tab);
     setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
-    const tabs = h("nav", { "aria-label": "Parts of the space" }, h("ul", { class: "tabs" }, ...shown.map(([key, label]) => h("li", null, h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label)))));
-    mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]), addressLink(space.url)), tabs, body);
+    const open = openApp(space);
+    mount(view, h("a", { href: route(), class: "crumb" }, icon("back"), "All spaces"), h("div", { class: "top" }, h("div", { class: "head" }, tile(space.title, space.name), h("div", null, h("h1", null, bdi(space.title === null || space.title === "" ? space.name : space.title)), h("p", { class: "sub" }, stateMark(space.state), " ", ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]), space.title === null || space.title === "" ? null : h("span", { class: "m" }, bdi(space.name), " \u00b7 "), addressText(space.url)))), open), ...partsOf(space, name, tab), body);
     switch (tab) {
         case "versions":
             await versionsTab(mine, body, space, name);
@@ -974,41 +1228,69 @@ async function spaceScreen(mine, name, tab, id) {
             await statusTab(mine, body, space, name);
     }
 }
+function card(title, more, ...kids) {
+    return h("section", { class: "card" }, h("header", null, h("h2", null, title), more), ...kids);
+}
+function slotBars(used, total) {
+    const count = Math.max(0, Math.min(total, 12));
+    const bars = [];
+    for (let i = 0; i < count; i += 1) {
+        bars.push(h("span", { class: i < used ? "f" : "" }));
+    }
+    return h("span", { class: "slots", role: "img", "aria-label": String(used) + " of " + String(total) + " slots in use" }, ...bars);
+}
+function fact(label, value) {
+    return [h("dt", null, label), h("dd", null, value)];
+}
+async function latestLines(mine, holder, name) {
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?limit=8");
+        if (stale(mine)) {
+            return;
+        }
+        if (answer.items.length === 0) {
+            mount(holder, h("p", { class: "quiet" }, "No line yet. Lines appear here when an instance writes them."));
+            return;
+        }
+        mount(holder, h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Latest log lines" }, ...answer.items.map((line) => h("span", null, h("span", { class: "at" }, when(line.at).slice(11, 19) + " "), h("span", { class: line.stream === "stderr" ? "err" : "" }, lineText(line.text)), "\n"))));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            stopped(holder, e);
+        }
+    }
+}
 async function statusTab(mine, body, space, name) {
-    const facts = h("dl", null, h("dt", null, "Owner"), h("dd", null, bdi(space.owner)), h("dt", null, "Title"), h("dd", null, space.title === null ? "None" : bdi(space.title)), h("dt", null, "Type"), h("dd", null, space.type === "" ? "None yet" : bdi(space.type)), h("dt", null, "Visible to"), h("dd", null, words(space.visibility)), h("dt", null, "Active version"), h("dd", null, space.active_version === null ? "None" : String(space.active_version)), h("dt", null, "Last changed"), h("dd", null, when(space.updated_at)));
-    if (!mayRun(space)) {
-        mount(body, facts, h("h2", null, "Instances"), h("p", null, "Only a collaborator or the owner of the space sees its instances."));
+    const maker = mayRun(space);
+    const running = card("Running now", null, h("dl", null, ...fact("Version", space.active_version === null ? "None" : String(space.active_version)), ...fact("State", words(space.state)), ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)), ...fact("Title", space.title === null ? "None" : bdi(space.title)), ...fact("Last changed", whenShort(space.updated_at))));
+    const access = card("Who can open it", null, h("dl", null, ...fact("Visible to", words(space.visibility)), ...fact("Owner", bdi(space.owner)), ...fact("Your role", space.my_role ? words(space.my_role) : "None")));
+    if (!maker) {
+        mount(body, h("div", { class: "g" }, card("Instances", null, h("p", { class: "quiet" }, "Only a collaborator or the owner of the space sees its instances.")), h("div", null, running, access)));
         return;
     }
-    mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
+    const count = h("span", { class: "mt" }, "");
+    const instances = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
+    const lines = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
+    const pods = h("div", null);
+    mount(body, h("div", { class: "g" }, h("div", null, card("Instances", count, instances), card("Latest log lines", link(route("spaces", name, "logs"), "Open the log"), lines)), h("div", null, running, access)), pods);
+    void latestLines(mine, lines, name);
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances");
         if (stale(mine)) {
             return;
         }
         const rows = itemsOf(answer);
-        const counts = new Map();
-        for (const i of rows) {
-            const key = "Version " + String(i.version) + ", " + words(i.state);
-            counts.set(key, (counts.get(key) ?? 0) + 1);
+        mount(count, String(rows.length) + " running");
+        if (rows.length === 0) {
+            mount(instances, emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space))));
+            return;
         }
-        const summary = rows.length === 0
-            ? emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space)))
-            : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
-        mount(body, facts, h("h2", null, "Instances"), summary, rows.length === 0
-            ? null
-            : table(["Instance", "Version", "State", "Slots in use", "Started", "Log"], rows.map((i) => [
-                h("span", { title: i.id }, shortId(i.id)),
-                String(i.version),
-                stateMark(i.state),
-                String(i.slots_in_use) + " of " + String(i.slots),
-                when(i.started_at),
-                link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id))),
-            ])), podsTable(rows));
+        mount(instances, h("ul", null, ...rows.map((i) => h("li", { class: "li" }, h("div", { class: "x" }, h("span", { class: "nm", title: i.id }, "Instance " + shortId(i.id)), h("span", { class: "mt" }, "Version " + String(i.version) + " \u00b7 started " + whenShort(i.started_at)), slotBars(i.slots_in_use, i.slots)), stateMark(i.state), link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id)))))));
+        mount(pods, podsTable(rows));
     }
     catch (e) {
         if (!stale(mine)) {
-            stopped(body, e, facts, h("h2", null, "Instances"));
+            stopped(instances, e);
         }
     }
 }
@@ -1114,7 +1396,7 @@ async function deploymentTab(mine, body, name, id) {
     }
     const back = link(route("spaces", name, "deployments"), "All deployments");
     const phases = h("ol", { class: "phases" });
-    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Deployment log" });
+    const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": "Deployment log" });
     const result = h("p", { "aria-live": "polite" }, "Following the log.");
     mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
     const controller = new AbortController();
@@ -1150,6 +1432,25 @@ async function deploymentTab(mine, body, name, id) {
         }
     }
 }
+function lineNode(line, needle) {
+    if (needle === "" && line.stream !== "stderr") {
+        return line.text + "\n";
+    }
+    const kids = [];
+    if (needle === "") {
+        kids.push(line.text);
+    }
+    else {
+        let from = 0;
+        for (let at = line.text.indexOf(needle); at >= 0; at = line.text.indexOf(needle, from)) {
+            kids.push(line.text.slice(from, at), h("span", { class: "hit" }, needle));
+            from = at + needle.length;
+        }
+        kids.push(line.text.slice(from));
+    }
+    kids.push("\n");
+    return h("span", { class: line.stream === "stderr" ? "err" : "" }, ...kids);
+}
 function logView(pre, cap, empty) {
     const lines = [];
     let waiting = [];
@@ -1168,7 +1469,7 @@ function logView(pre, cap, empty) {
         waiting = [];
         for (const line of batch) {
             if (matches(line)) {
-                add(pre, line.text + "\n");
+                add(pre, lineNode(line, needle));
             }
         }
         while (pre.childNodes.length > cap && pre.firstChild !== null) {
@@ -1197,7 +1498,7 @@ function logView(pre, cap, empty) {
             needle = text;
             hidden = away;
             waiting = [];
-            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line.text + "\n"));
+            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => lineNode(line, needle)));
             showEmpty();
         },
     };
@@ -1246,7 +1547,7 @@ async function logsTab(mine, body, name, instance) {
     if (stale(mine)) {
         return;
     }
-    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
+    const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
     const note = h("p", { "aria-live": "polite" }, "Connecting.");
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
     const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
@@ -1271,7 +1572,7 @@ async function logsTab(mine, body, name, instance) {
     on(search, { input: refilter });
     on(outBox, { click: refilter });
     on(errBox, { click: refilter });
-    const streams = h("div", { role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
+    const streams = h("div", { class: "seg", role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
     const controller = new AbortController();
     stopCurrent = () => controller.abort();
     const stop = on(h("button", { type: "button" }, "Stop following"), {
@@ -1282,10 +1583,10 @@ async function logsTab(mine, body, name, instance) {
     if (instance !== null && !(rows ?? []).some((i) => i.id === instance)) {
         options.push(choice(instance, shortId(instance)));
     }
-    const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", null, choice(null, "All instances"), ...options));
+    const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", { class: "seg" }, choice(null, "All instances"), ...options));
     const shown = instance === null ? undefined : (rows ?? []).find((i) => i.id === instance);
     const header = shown === undefined ? null : instanceHeader(shown);
-    mount(body, h("h2", null, "Logs"), chooser, header, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), streams, note, empty, log);
+    mount(body, h("h2", null, "Logs"), chooser, header, h("div", { class: "bar" }, h("label", { class: "find" }, icon("find"), h("span", { class: "visually-hidden" }, "Find in the lines loaded "), search), streams, stop), note, empty, log);
     const run = async () => {
         try {
             mount(note, instance === null
@@ -1332,6 +1633,7 @@ function notFound() {
 async function show() {
     screenCount += 1;
     const mine = screenCount;
+    markSide();
     const note = document.getElementById("note");
     if (note !== null) {
         mount(note);
@@ -2497,6 +2799,18 @@ async function integrationsTab(mine, body, space, name) {
             return;
         }
         const owner = isOwner(space);
+        let listed = null;
+        if (owner) {
+            try {
+                listed = itemsOf(await call("/api/v1/integrations"));
+            }
+            catch {
+                listed = null;
+            }
+            if (stale(mine)) {
+                return;
+            }
+        }
         mount(holder, rows.length === 0
             ? emptyState("No integration is attached to the space.", ...(owner ? ["Attach one here, or with ", command("openseat integrations attach"), "."] : []))
             : table(["Integration", "Acts as", "Attached by", "Attached", "Action"], rows.map((a) => [
@@ -2511,7 +2825,7 @@ async function integrationsTab(mine, body, space, name) {
                         },
                     })
                     : "",
-            ])), owner ? attachForm(space, name, at, message) : h("p", null, "Only the owner of the space attaches or detaches an integration."));
+            ])), owner ? attachForm(space, name, at, message, listed) : h("p", null, "Only the owner of the space attaches or detaches an integration."));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2519,26 +2833,68 @@ async function integrationsTab(mine, body, space, name) {
         }
     }
 }
-function attachForm(space, name, at, message) {
-    const which = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" });
-    const attach = (as) => {
-        const integration = which.value.trim();
-        if (integration === "") {
-            mount(message, "Give the name of the integration.");
-            return;
+function attachForm(space, name, at, message, listed) {
+    const typed = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" });
+    let integration = "";
+    let as = "viewer";
+    const notJob = space.kind !== undefined && space.kind !== "job";
+    const ASES = [
+        ["viewer", "Viewers", attachedWords("viewer")],
+        ["service", "The service", attachedWords("service")],
+        ["owner", "The owner", notJob ? "Not offered: only a job can use its owner's token, and this space is a " + visible(space.kind ?? "") + "." : attachedWords("owner")],
+    ];
+    const pick = (id, on) => {
+        const radio = document.getElementById(id);
+        if (radio instanceof HTMLInputElement) {
+            radio.checked = on;
         }
-        const change = { kind: "integration_attach", integration, as };
-        if (as === "owner") {
-            const state = space.owner_approval?.current_state;
-            if (typeof state !== "string") {
-                mount(message, "The Hub did not say what state of the space you saw.");
+    };
+    const allow = (found) => {
+        for (const [key] of ASES) {
+            const radio = document.getElementById("attach-as-" + key);
+            if (radio instanceof HTMLInputElement) {
+                radio.disabled = (key === "owner" && notJob) || (found !== undefined && (key === "service") !== (found.kind === "service"));
+            }
+        }
+        if (found !== undefined) {
+            as = found.kind === "service" ? "service" : "viewer";
+            for (const [key] of ASES) {
+                pick("attach-as-" + key, key === as);
+            }
+        }
+    };
+    const which = listed === null || listed.length === 0
+        ? h("div", { class: "field" }, h("label", null, "Integration ", typed))
+        : choices("Integration", "attach-integration", listed.map((i) => [i.name, i.display_name, i.name + ", " + (i.kind === "service" ? "one shared identity" : "each user their own")]), "", (v) => {
+            integration = v;
+            allow(listed.find((i) => i.name === v));
+        });
+    const asGroup = choices("Acts as", "attach-as", ASES, as, (v) => {
+        as = v;
+    });
+    const ownerRadio = asGroup.querySelector("#attach-as-owner");
+    if (notJob && ownerRadio instanceof HTMLInputElement) {
+        ownerRadio.disabled = true;
+    }
+    return h("details", null, h("summary", null, "Attach an integration"), h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."), which, asGroup, h("p", { class: "actions" }, on(h("button", { type: "button", class: "p" }, "Review attaching it"), {
+        click: () => {
+            const chosen = listed === null || listed.length === 0 ? typed.value.trim() : integration;
+            if (chosen === "") {
+                mount(message, "Choose the integration to attach.");
                 return;
             }
-            change.state = state;
-        }
-        void reviewChange(name, change, at, message);
-    };
-    return h("details", null, h("summary", null, "Attach an integration"), h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."), h("div", { class: "field" }, h("label", null, "Integration ", which)), h("p", null, on(h("button", { type: "button" }, "Review attaching it for viewers"), { click: () => attach("viewer") }), " ", on(h("button", { type: "button" }, "Review attaching it as the service"), { click: () => attach("service") }), " ", on(h("button", { type: "button" }, "Review attaching it as the owner's"), { click: () => attach("owner") })));
+            const change = { kind: "integration_attach", integration: chosen, as };
+            if (as === "owner") {
+                const state = space.owner_approval?.current_state;
+                if (typeof state !== "string") {
+                    mount(message, "The Hub did not say what state of the space you saw.");
+                    return;
+                }
+                change.state = state;
+            }
+            void reviewChange(name, change, at, message);
+        },
+    })));
 }
 const ROLES = ["admin", "publisher", "viewer"];
 function roleWords(role) {
@@ -2586,9 +2942,6 @@ const ADMIN_PARTS = [
     ["events", "Event log"],
     ["status", "Server status"],
 ];
-function adminNav(current) {
-    return h("nav", { "aria-label": "Parts of the administration" }, h("ul", { class: "tabs" }, ...ADMIN_PARTS.map(([key, label]) => h("li", null, h("a", { href: route("admin", key), "aria-current": key === current ? "page" : false }, label)))));
-}
 async function adminScreen(mine, part) {
     const view = root();
     if (!mayAdminister()) {
@@ -2597,7 +2950,7 @@ async function adminScreen(mine, part) {
     }
     const body = h("div", null);
     const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
-    mount(view, h("h1", null, "Administration"), adminNav(known), body);
+    mount(view, h("h1", null, "Administration"), body);
     switch (known) {
         case "groups":
             await groupsScreen(mine, body);
@@ -2787,6 +3140,21 @@ function createGroupForm(at, message) {
         },
     })));
 }
+const SERVICES = [
+    ["github", "GitHub", "GitHub.com, as an OAuth App.", "At GitHub: Settings, Developer settings, OAuth Apps, New OAuth App. Enter it as the authorization callback URL."],
+    ["gitlab", "GitLab (GitLab.com or your own)", "Users connect their GitLab account.", "At GitLab: Preferences or Admin, Applications. Enter it as the redirect URI."],
+    ["oauth2", "Another OAuth 2 or OpenID Connect service", "Its addresses are typed, or read from the service.", "In the service's client or application settings, enter it as the redirect address."],
+];
+const NAME_RULE = /^[a-z][a-z0-9-]{0,39}$/;
+function nameProblem(name) {
+    if (name === "") {
+        return "Give the integration a name.";
+    }
+    if (!NAME_RULE.test(name) || name.endsWith("-")) {
+        return "Use lower-case letters, digits and -, beginning with a letter, at most 40.";
+    }
+    return null;
+}
 function scopesOf(input) {
     return input.value
         .split(/[\s,]+/)
@@ -2795,22 +3163,97 @@ function scopesOf(input) {
 function valueOf(input) {
     return input.value.trim();
 }
-function field(label, id, kind, value = "") {
-    const input = h("input", { type: kind, id, "aria-label": label, value });
-    return [h("div", { class: "field" }, h("label", null, label + " ", input)), input];
+function control(label, id, kind, help, value = "") {
+    const attrs = {
+        type: kind,
+        id,
+        value,
+        autocomplete: kind === "password" ? "new-password" : "off",
+        "data-1p-ignore": true,
+        "data-lpignore": true,
+        ...(help === null ? {} : { "aria-describedby": id + "-help" }),
+    };
+    const input = h("input", attrs);
+    const err = h("p", { class: "err", id: id + "-err", hidden: true });
+    const box = h("div", { class: "field" }, h("label", null, h("span", null, label), input), help === null ? null : h("p", { class: "help", id: id + "-help" }, help), err);
+    return { box, input, err, id, help };
+}
+function flag(c, text) {
+    const help = c.help === null ? "" : c.id + "-help ";
+    if (text === null) {
+        mount(c.err);
+        c.err.hidden = true;
+        setAria(c.input, "aria-invalid", null);
+        setAria(c.input, "aria-describedby", c.help === null ? null : c.id + "-help");
+        return;
+    }
+    mount(c.err, text);
+    c.err.hidden = false;
+    setAria(c.input, "aria-invalid", "true");
+    setAria(c.input, "aria-describedby", help + c.id + "-err");
+}
+function choices(legend, group, choice, now, chosen) {
+    const rows = choice.map(([value, title, line]) => {
+        const radio = h("input", { type: "radio", name: group, id: group + "-" + value, checked: value === now });
+        on(radio, { input: () => chosen(value) });
+        return h("label", { class: "choice" }, radio, h("span", null, h("span", { class: "nm" }, title), line === "" ? null : h("span", { class: "help" }, line)));
+    });
+    return h("fieldset", null, h("legend", null, legend), ...rows);
+}
+function httpsProblem(text) {
+    try {
+        const url = new URL(text);
+        return url.protocol === "https:" && url.hostname !== "" ? null : "The address must begin with https://.";
+    }
+    catch {
+        return "This is not an address. It must begin with https://.";
+    }
+}
+function openPanel(host, panel) {
+    mount(host, panel);
+    const heading = panel.querySelector("h3");
+    if (heading instanceof HTMLElement) {
+        focusNode(heading);
+    }
+}
+function closePanel(host, opener) {
+    mount(host);
+    opener.focus();
+}
+function redirectFor(name) {
+    return getHubOrigin() + "/auth/integrations/" + (name === "" ? "<name>" : encodeURIComponent(name)) + "/callback";
+}
+function note(id) {
+    return h("p", { "aria-live": "polite", id });
+}
+function copyField(label, id, value, message) {
+    const input = h("input", { type: "text", id, value, readonly: true });
+    const copy = on(h("button", { type: "button", "aria-label": "Copy " + label.toLowerCase() }, "Copy"), {
+        click: () => {
+            navigator.clipboard.writeText(input.value).then(() => mount(message, "Copied the " + label.toLowerCase() + "."), () => {
+                input.focus();
+                input.select();
+                mount(message, "Copying was refused. The address is selected: press Ctrl+C.");
+            });
+        },
+    });
+    return [h("div", { class: "field" }, h("label", null, h("span", null, label), h("span", { class: "inline" }, input, copy))), input, copy];
 }
 async function integrationsScreen(mine, body) {
     const at = route("admin", "integrations");
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-    const message = h("p", { "aria-live": "polite" });
-    mount(body, h("h2", null, "Integrations"), h("p", null, "An integration is an OAuth client of another service that users connect their accounts to. Every change is a review on a page of the Hub; the client secret is sealed there and never shown."), holder, message, h("div", null, createIntegrationForm("GitHub", "github", [], at, message), createIntegrationForm("GitLab", "gitlab", ["base_url"], at, message), createIntegrationForm("another OAuth 2 service", "oauth2", ["authorize_url", "token_url", "userinfo_url", "revoke_url", "account_id_field", "account_name_field"], at, message)));
+    const panel = h("div", { id: "integration-panel" });
+    const add = on(h("button", { type: "button", class: "p" }, "Add an integration"), {
+        click: () => openPanel(panel, addPanel(at, () => closePanel(panel, add))),
+    });
+    mount(body, h("h2", null, "Integrations"), h("p", null, "An integration lets people connect their account at another service, such as GitHub, GitLab or a company login. Every change is agreed to on a page of the Hub, which never shows the client secret."), h("p", { class: "actions" }, add), panel, holder);
     try {
         const answer = await call("/api/v1/integrations");
         if (stale(mine)) {
             return;
         }
         const rows = itemsOf(answer);
-        mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Create one here.") : integrationsTable(rows, at, message));
+        mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Choose Add an integration above to register the first one.") : integrationsTable(rows, at, panel));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2818,90 +3261,242 @@ async function integrationsScreen(mine, body) {
         }
     }
 }
-function integrationsTable(rows, at, message) {
-    return table(["Name", "Display name", "Template", "Kind", "Client id", "Scopes", "Redirect address", "Actions"], rows.map((i) => [
-        bdi(i.name),
-        bdi(i.display_name),
-        i.template,
-        i.kind === "service" ? "Service (one identity)" : "Users connect their own",
-        bdi(i.client_id),
-        i.scopes.length === 0 ? "None" : bdi(i.scopes.join(" ")),
-        h("code", null, visible(cut(i.redirect_uri, 200))),
-        integrationActions(i, at, message),
-    ]));
+function serviceName(i) {
+    return i.template === "github" ? "GitHub" : i.template === "gitlab" ? "GitLab" : "OAuth 2";
 }
-function integrationActions(i, at, message) {
-    const [nameField, display] = field("Display name", "display-" + i.name, "text", i.display_name);
-    const [scopeField, scopes] = field("Scopes", "scopes-" + i.name, "text", i.scopes.join(" "));
-    const [secretField, secret] = field("New client secret (leave empty to keep it)", "secret-" + i.name, "password");
-    const change = on(h("button", { type: "button" }, "Review the change"), {
+function integrationsTable(rows, at, panel) {
+    const head = ["Name", "Service", "Who connects"];
+    const shown = rows.some((i) => i.connections !== undefined);
+    return table(shown ? [...head, "Connections", "Manage"] : [...head, "Manage"], rows.map((i) => {
+        const manage = on(h("button", { type: "button", "aria-label": "Manage " + visible(cut(i.name, 60)) }, "Manage"), {
+            click: () => openPanel(panel, managePanel(i, at, () => closePanel(panel, manage))),
+        });
+        return [
+            h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, bdi(i.name))),
+            serviceName(i),
+            i.kind === "service" ? "One shared identity" : "Each user their own",
+            ...(shown ? [i.connections === undefined ? "" : String(i.connections)] : []),
+            manage,
+        ];
+    }));
+}
+function managePanel(i, at, close) {
+    const copied = note("manage-copy-note");
+    const message = note("manage-note");
+    const removal = note("manage-delete-note");
+    const [redirect] = copyField("Redirect address", "manage-redirect", i.redirect_uri, copied);
+    const e = i.endpoints;
+    const facts = [
+        ["Client id", i.client_id],
+        ["Address of the GitLab", i.base_url],
+        ["Authorization address", e?.authorize_url],
+        ["Token address", e?.token_url],
+        ["User-info address", e?.userinfo_url],
+        ["Revocation address", e?.revoke_url],
+        ["Field holding the account id", e?.account_id_field],
+        ["Field holding the account name", e?.account_name_field],
+    ];
+    const display = control("Display name", "manage-display", "text", null, i.display_name);
+    const scopes = control("Scopes", "manage-scopes", "text", "Separated by spaces. Changing them makes every user connect again.", i.scopes.join(" "));
+    const secret = control("Replace the client secret", "manage-secret", "password", "Leave empty to keep the current one. The Hub seals the new one and never shows it.");
+    const change = on(h("button", { type: "button", class: "p" }, "Review the change"), {
         click: () => {
             const update = {};
-            if (valueOf(display) !== i.display_name) {
-                update.display_name = valueOf(display);
+            if (valueOf(display.input) !== i.display_name) {
+                update.display_name = valueOf(display.input);
             }
-            const wanted = scopesOf(scopes);
+            const wanted = scopesOf(scopes.input);
             if (wanted.slice().sort().join(" ") !== i.scopes.slice().sort().join(" ")) {
                 update.scopes = wanted;
             }
-            const given = secret.value;
-            if (given !== "") {
-                update.client_secret = given;
+            if (secret.input.value !== "") {
+                update.client_secret = secret.input.value;
             }
             if (Object.keys(update).length === 0) {
                 mount(message, "Nothing is different from what the integration has.");
                 return;
             }
             void adminReview({ kind: "integration_update", name: i.name, update }, at, message).then(() => {
-                secret.value = "";
+                secret.input.value = "";
             });
         },
     });
-    return h("span", null, h("details", null, h("summary", null, "Change " + visible(cut(i.name, 60))), nameField, scopeField, secretField, h("p", null, change)), on(h("button", { type: "button", "aria-label": "Delete " + visible(cut(i.name, 60)) }, "Delete"), {
-        click: () => {
-            void adminReview({ kind: "integration_delete", name: i.name }, at, message);
-        },
-    }));
+    return h("section", { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) }, h("h3", null, "Manage ", bdi(i.display_name)), redirect, copied, h("p", { class: "help" }, "Enter the redirect address at the service."), h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))), h("p", { class: "help" }, "These cannot change: delete the integration and add it again for other addresses."), h("h4", null, "Change"), display.box, scopes.box, secret.box, h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })), message, h("h4", null, "Delete"), h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens."), h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, removal) })), removal);
 }
-function createIntegrationForm(label, template, extra, at, message) {
-    const [nameField, name] = field("Name (lower-case letters, digits and -)", "new-integration-" + template + "-name", "text");
-    const [displayField, display] = field("Display name (optional)", "new-integration-" + template + "-display", "text");
-    const [idField, clientId] = field("Client id", "new-integration-" + template + "-client", "text");
-    const [secretField, secret] = field("Client secret", "new-integration-" + template + "-secret", "password");
-    const [scopeField, scopes] = field("Scopes", "new-integration-" + template + "-scopes", "text");
-    const inputs = {};
-    const extras = extra.map((key) => {
-        const [wrapper, input] = field(key.replace(/_/g, " "), "new-integration-" + template + "-" + key, "text");
-        inputs[key] = input;
-        return wrapper;
+function addPanel(at, close) {
+    const copied = note("new-integration-copy-note");
+    const findNote = note("new-integration-find-note");
+    const message = note("new-integration-note");
+    let service = "github";
+    let kind = "user";
+    const c = (label, id, help, type = "text") => control(label, "new-integration-" + id, type, help);
+    const name = c("Name", "name", "Lower-case letters, digits and -, beginning with a letter, at most 40.");
+    const display = c("Display name (optional)", "display", "Shown on pages. The name, if left empty.");
+    const [redirectBox, redirect, copy] = copyField("Redirect address", "new-integration-redirect", redirectFor(""), copied);
+    const hint = h("p", { class: "help" });
+    const clientId = c("Client id", "client", null);
+    const secret = c("Client secret", "secret", "The Hub seals it and never shows it again.", "password");
+    const base = c("Address of your GitLab", "base", "Leave empty for GitLab.com.");
+    const discover = c("Discovery address", "discover", "The issuer, or the address of its metadata document. Optional.");
+    const authorize = c("Authorization address", "authorize", null);
+    const token = c("Token address", "token", null);
+    const userinfo = c("User-info address (optional)", "userinfo", "Where the Hub reads whose account it is. Needed when each user connects their own.");
+    const revoke = c("Revocation address (optional)", "revoke", null);
+    const idField = c("Field holding the account id", "id-field", "Empty means sub.");
+    const nameField = c("Field holding the account name", "name-field", "Empty means preferred_username.");
+    const scopes = c("Scopes", "scopes", "Separated by spaces. Examples: repo (GitHub), read_api (GitLab). Empty asks for none.");
+    const offered = h("div", { hidden: true });
+    const creds = h("p", { class: "help", id: "new-integration-creds" });
+    const find = on(h("button", { type: "button", id: "new-integration-find" }, "Fill in from the service"), { click: () => void discovery() });
+    const who = choices("Who connects", "new-integration-kind", [["user", "Each user connects their own account", ""], ["service", "One shared identity for the Hub (client credentials)", ""]], kind, (v) => {
+        kind = v;
     });
-    const create = (kind, text) => on(h("button", { type: "button" }, text), {
-        click: () => {
-            const integration = {
-                name: valueOf(name),
-                template,
-                kind,
-                client_id: valueOf(clientId),
-                client_secret: secret.value,
-                scopes: scopesOf(scopes),
-            };
-            if (valueOf(display) !== "") {
-                integration.display_name = valueOf(display);
-            }
-            for (const key of extra) {
-                const input = inputs[key];
-                if (input !== undefined && valueOf(input) !== "") {
-                    integration[key] = valueOf(input);
-                }
-            }
-            void adminReview({ kind: "integration_create", integration }, at, message).then(() => {
-                secret.value = "";
-            });
+    const stepHead = h("h4", null);
+    const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), findNote, authorize.box, token.box, userinfo.box, revoke.box, h("details", null, h("summary", null, "Advanced"), idField.box, nameField.box), who, creds);
+    const details = h("li", null, stepHead, base.box, oauth);
+    const checks = [];
+    const sync = () => {
+        const wanted = scopesOf(scopes.input);
+        for (const [scope, box] of checks) {
+            box.checked = wanted.includes(scope);
+        }
+    };
+    on(scopes.input, { input: sync });
+    const show = () => {
+        mount(hint, (SERVICES.find(([key]) => key === service) ?? [])[3] ?? "");
+        base.box.hidden = service !== "gitlab";
+        oauth.hidden = service !== "oauth2";
+        details.hidden = service === "github";
+        mount(stepHead, service === "gitlab" ? "Your GitLab" : "The service's addresses");
+    };
+    on(name.input, {
+        input: () => {
+            const text = valueOf(name.input);
+            redirect.value = redirectFor(text);
+            copy.disabled = nameProblem(text) !== null;
+            flag(name, text === "" ? null : nameProblem(text));
         },
     });
-    return h("details", null, h("summary", null, "Register " + label), h("p", null, "You agree to the change on a page of the Hub, which does not show the secret."), nameField, displayField, idField, secretField, scopeField, ...extras, h("p", null, ...(template === "oauth2"
-        ? [create("user", "Review: users connect their own accounts"), " ", create("service", "Review: one identity of its own")]
-        : [create("user", "Review the registration")])));
+    copy.disabled = true;
+    show();
+    const discovery = async () => {
+        const url = valueOf(discover.input);
+        const problem = url === "" ? "Give the issuer or the address of the metadata document." : httpsProblem(url);
+        flag(discover, problem);
+        if (problem !== null) {
+            discover.input.focus();
+            mount(findNote, "Nothing was filled in: " + problem);
+            return;
+        }
+        find.disabled = true;
+        mount(findNote, "Reading the service.");
+        try {
+            const found = await call("/api/v1/integration-discovery?url=" + encodeURIComponent(url));
+            const given = [
+                [authorize, found.authorize_url],
+                [token, found.token_url],
+                [userinfo, found.userinfo_url],
+                [revoke, found.revoke_url],
+                [idField, found.account_id_field],
+                [nameField, found.account_name_field],
+            ];
+            let count = 0;
+            for (const [ctl, value] of given) {
+                ctl.input.value = value ?? "";
+                flag(ctl, null);
+                count += value === undefined ? 0 : 1;
+            }
+            const empty = scopesOf(scopes.input).length === 0;
+            checks.length = 0;
+            mount(offered, h("fieldset", null, h("legend", null, "Scopes the service offers"), h("div", { class: "picks" }, ...found.scopes_supported.map((scope) => {
+                const box = h("input", { type: "checkbox", id: "new-integration-offered-" + scope });
+                on(box, {
+                    input: () => {
+                        const rest = scopesOf(scopes.input).filter((s) => s !== scope);
+                        scopes.input.value = (box.checked ? [...rest, scope] : rest).join(" ");
+                    },
+                });
+                checks.push([scope, box]);
+                return h("label", { class: "pick" }, box, scope);
+            }))));
+            offered.hidden = found.scopes_supported.length === 0;
+            if (empty && found.scopes_supported.includes("openid")) {
+                scopes.input.value = "openid";
+            }
+            sync();
+            mount(creds, found.client_credentials ? "" : "This service does not say it offers client credentials.");
+            flag(discover, null);
+            mount(findNote, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + (count === 1 ? " field, " : " fields, ") + String(found.scopes_supported.length) + (found.scopes_supported.length === 1 ? " scope" : " scopes") + " offered. Check them, then review and create.");
+        }
+        catch (e) {
+            flag(discover, failureText(e));
+            mount(findNote, "The service could not be read, so nothing was changed. " + failureText(e));
+        }
+        finally {
+            find.disabled = false;
+        }
+    };
+    const review = () => {
+        const problems = [];
+        const need = (ctl, text) => {
+            flag(ctl, text);
+            if (text !== null) {
+                problems.push([ctl, text]);
+            }
+        };
+        const address = (ctl, why) => {
+            const text = valueOf(ctl.input);
+            need(ctl, text === "" ? why : httpsProblem(text));
+        };
+        need(name, nameProblem(valueOf(name.input)));
+        need(clientId, valueOf(clientId.input) === "" ? "Paste the client id the service gave you." : null);
+        need(secret, secret.input.value === "" ? "Paste the client secret the service gave you." : null);
+        if (service === "gitlab") {
+            address(base, null);
+        }
+        if (service === "oauth2") {
+            address(authorize, "Give the address where users agree.");
+            address(token, "Give the address where the Hub gets tokens.");
+            address(userinfo, kind === "user" ? "Needed to know whose account connects. Give it, or choose the shared identity." : null);
+            address(revoke, null);
+        }
+        const first = problems[0];
+        if (first !== undefined) {
+            first[0].input.focus();
+            mount(message, String(problems.length) + (problems.length === 1 ? " thing to fix: " : " things to fix; the first: ") + first[1]);
+            return;
+        }
+        const integration = {
+            name: valueOf(name.input),
+            template: service,
+            kind: service === "oauth2" ? kind : "user",
+            client_id: valueOf(clientId.input),
+            client_secret: secret.input.value,
+            scopes: scopesOf(scopes.input),
+        };
+        const own = [["display_name", display]];
+        if (service === "gitlab") {
+            own.push(["base_url", base]);
+        }
+        if (service === "oauth2") {
+            own.push(["authorize_url", authorize], ["token_url", token], ["userinfo_url", userinfo], ["revoke_url", revoke], ["account_id_field", idField], ["account_name_field", nameField]);
+        }
+        for (const [key, ctl] of own) {
+            if (valueOf(ctl.input) !== "") {
+                integration[key] = valueOf(ctl.input);
+            }
+        }
+        if (service === "gitlab" && integration.base_url === undefined) {
+            integration.base_url = "https://gitlab.com";
+        }
+        void adminReview({ kind: "integration_create", integration }, at, message).then(() => {
+            secret.input.value = "";
+        });
+    };
+    return h("section", { class: "card panel", "aria-label": "Add an integration" }, h("h3", null, "Add an integration"), h("ol", { class: "steps" }, h("li", null, h("h4", null, "Choose the service"), choices("Service", "new-integration-service", SERVICES.map(([k, title, line]) => [k, title, line]), service, (v) => {
+        service = v;
+        show();
+    })), h("li", null, h("h4", null, "Name it"), name.box, display.box), h("li", null, h("h4", null, "Register the Hub at the service"), redirectBox, copied, hint), h("li", null, h("h4", null, "Paste what the service gave you"), clientId.box, secret.box), details, h("li", null, h("h4", null, "Scopes"), scopes.box, offered)), h("p", { class: "actions" }, on(h("button", { type: "button", class: "p", id: "new-integration-review" }, "Review and create"), { click: review }), on(h("button", { type: "button" }, "Cancel"), { click: close })), message);
 }
 function levelWords(level) {
     const detail = level.from ?? level.limit ?? level.reason;
@@ -3343,12 +3938,39 @@ function hubFromPage() {
 function wordmark() {
     return h("a", { href: route(), class: "wordmark" }, h("span", { class: "wordmark-name" }, "OpenSeat"), h("span", { class: "wordmark-ipa", role: "img", "aria-label": "pronounced open seat" }, "/əu.pən'si:t/"), h("span", { class: "product" }, "Dashboard"));
 }
+function sideLink(href, iconName, text) {
+    return h("a", { href, class: "n", "aria-label": text }, icon(iconName), h("span", null, text));
+}
+const SIDE_ADMIN = [
+    ["users", "user", "Users"],
+    ["groups", "group", "Groups"],
+    ["integrations", "plug", "Integrations"],
+    ["backends", "server", "Backends"],
+    ["nodes", "layers", "Nodes"],
+    ["images", "gear", "Images"],
+    ["types", "file", "Content types"],
+    ["events", "list", "Event log"],
+    ["status", "pulse", "Server status"],
+];
+function markSide() {
+    const parts = routeParts() ?? ["?"];
+    const first = parts[0] ?? "";
+    const known = first === "" || first === "spaces" || first === "admin";
+    const place = !known ? "" : first === "admin" ? route("admin", parts[1] ?? "users") : route();
+    const links = document.querySelectorAll("#top a.n");
+    links.forEach((el) => {
+        if (el instanceof HTMLElement) {
+            const href = el.getAttribute("href");
+            markCurrent(el, href === place);
+        }
+    });
+}
 function frame(user, admin) {
     const top = document.getElementById("top");
     if (top === null) {
         return;
     }
-    mount(top, h("header", { class: "top" }, on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
+    mount(top, on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
         click: (event) => {
             event.preventDefault();
             const main = document.getElementById("main");
@@ -3356,7 +3978,8 @@ function frame(user, admin) {
                 focusNode(main);
             }
         },
-    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))));
+    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), admin ? h("p", { class: "label" }, "Administration") : null, ...(admin ? SIDE_ADMIN.map(([key, name, text]) => sideLink(route("admin", key), name, text)) : [])), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
+    markSide();
 }
 function problem(text, retry) {
     const view = document.getElementById("view");

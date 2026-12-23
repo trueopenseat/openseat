@@ -14,11 +14,51 @@ interface IntegrationRow {
   template: string;
   kind: string;
   base_url?: string;
-  endpoints?: { authorize_url?: string; token_url?: string; userinfo_url?: string };
+  endpoints?: {
+    authorize_url?: string;
+    token_url?: string;
+    userinfo_url?: string;
+    revoke_url?: string;
+    account_id_field?: string;
+    account_name_field?: string;
+  };
   client_id: string;
   scopes: string[];
   redirect_uri: string;
   connections?: number;
+}
+
+// What `GET /integration-discovery` answers: only what the form takes.
+interface Discovered {
+  issuer: string;
+  authorize_url: string;
+  token_url: string;
+  userinfo_url?: string;
+  revoke_url?: string;
+  account_id_field?: string;
+  account_name_field?: string;
+  scopes_supported: string[];
+  client_credentials: boolean;
+}
+
+// The services an integration can be of: the template, how it is named, one
+// line on it, and where the Hub is registered at it.
+const SERVICES: [string, string, string, string][] = [
+  ["github", "GitHub", "GitHub.com, as an OAuth App.", "At GitHub: Settings, Developer settings, OAuth Apps, New OAuth App. Enter it as the authorization callback URL."],
+  ["gitlab", "GitLab (GitLab.com or your own)", "Users connect their GitLab account.", "At GitLab: Preferences or Admin, Applications. Enter it as the redirect URI."],
+  ["oauth2", "Another OAuth 2 or OpenID Connect service", "Its addresses are typed, or read from the service.", "In the service's client or application settings, enter it as the redirect address."],
+];
+
+const NAME_RULE = /^[a-z][a-z0-9-]{0,39}$/;
+
+function nameProblem(name: string): string | null {
+  if (name === "") {
+    return "Give the integration a name.";
+  }
+  if (!NAME_RULE.test(name) || name.endsWith("-")) {
+    return "Use lower-case letters, digits and -, beginning with a letter, at most 40.";
+  }
+  return null;
 }
 
 // The scopes as typed: separated by spaces or commas.
@@ -32,35 +72,127 @@ function valueOf(input: HTMLElement): string {
   return (input as HTMLInputElement).value.trim();
 }
 
-// A text input with its label, in the shape the forms of the Administration have.
-function field(label: string, id: string, kind: "text" | "password", value: string = ""): [HTMLElement, HTMLElement] {
-  const input = h("input", { type: kind, id, "aria-label": label, value });
-  return [h("div", { class: "field" }, h("label", null, label + " ", input)), input];
+// A text input with its label, its help and the place of its error.
+interface Ctl {
+  box: HTMLElement;
+  input: HTMLInputElement;
+  err: HTMLElement;
+  id: string;
+  help: string | null;
+}
+
+function control(label: string, id: string, kind: "text" | "password", help: string | null, value: string = ""): Ctl {
+  const attrs: Attrs = {
+    type: kind,
+    id,
+    value,
+    autocomplete: kind === "password" ? "new-password" : "off",
+    "data-1p-ignore": true,
+    "data-lpignore": true,
+    ...(help === null ? {} : { "aria-describedby": id + "-help" }),
+  };
+  const input = h("input", attrs) as HTMLInputElement;
+  const err = h("p", { class: "err", id: id + "-err", hidden: true });
+  const box = h("div", { class: "field" }, h("label", null, h("span", null, label), input), help === null ? null : h("p", { class: "help", id: id + "-help" }, help), err);
+  return { box, input, err, id, help };
+}
+
+// Shows what is wrong with a field under it, or clears it.
+function flag(c: Ctl, text: string | null): void {
+  const help = c.help === null ? "" : c.id + "-help ";
+  if (text === null) {
+    mount(c.err);
+    c.err.hidden = true;
+    setAria(c.input, "aria-invalid", null);
+    setAria(c.input, "aria-describedby", c.help === null ? null : c.id + "-help");
+    return;
+  }
+  mount(c.err, text);
+  c.err.hidden = false;
+  setAria(c.input, "aria-invalid", "true");
+  setAria(c.input, "aria-describedby", help + c.id + "-err");
+}
+
+// A group of radio buttons that choose one of `choices` (value, title, help).
+function choices(legend: string, group: string, choice: [string, string, string][], now: string, chosen: (value: string) => void): HTMLElement {
+  const rows = choice.map(([value, title, line]) => {
+    const radio = h("input", { type: "radio", name: group, id: group + "-" + value, checked: value === now }) as HTMLInputElement;
+    on(radio, { input: () => chosen(value) });
+    return h("label", { class: "choice" }, radio, h("span", null, h("span", { class: "nm" }, title), line === "" ? null : h("span", { class: "help" }, line)));
+  });
+  return h("fieldset", null, h("legend", null, legend), ...rows);
+}
+
+// An address that is https, with a host.
+function httpsProblem(text: string): string | null {
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" && url.hostname !== "" ? null : "The address must begin with https://.";
+  } catch {
+    return "This is not an address. It must begin with https://.";
+  }
+}
+
+// Opens a panel in its place and puts the keyboard at its heading; closing it
+// puts the keyboard back on the button that opened it.
+function openPanel(host: HTMLElement, panel: HTMLElement): void {
+  mount(host, panel);
+  const heading = panel.querySelector("h3");
+  if (heading instanceof HTMLElement) {
+    focusNode(heading);
+  }
+}
+
+function closePanel(host: HTMLElement, opener: HTMLElement): void {
+  mount(host);
+  opener.focus();
+}
+
+// The address to register at the service, as the Hub makes it from its own
+// origin (the one the page was served for) and the name.
+function redirectFor(name: string): string {
+  return getHubOrigin() + "/auth/integrations/" + (name === "" ? "<name>" : encodeURIComponent(name)) + "/callback";
+}
+
+// A live message that belongs to one place of a panel, right under the
+// button that causes it; it goes with the panel when the panel closes.
+function note(id: string): HTMLElement {
+  return h("p", { "aria-live": "polite", id });
+}
+
+// A read-only address with a button that copies it; if copying is refused,
+// the text is selected and the person told.
+function copyField(label: string, id: string, value: string, message: HTMLElement): [HTMLElement, HTMLInputElement, HTMLButtonElement] {
+  const input = h("input", { type: "text", id, value, readonly: true }) as HTMLInputElement;
+  const copy = on(h("button", { type: "button", "aria-label": "Copy " + label.toLowerCase() }, "Copy"), {
+    click: () => {
+      navigator.clipboard.writeText(input.value).then(
+        () => mount(message, "Copied the " + label.toLowerCase() + "."),
+        () => {
+          input.focus();
+          input.select();
+          mount(message, "Copying was refused. The address is selected: press Ctrl+C.");
+        },
+      );
+    },
+  }) as HTMLButtonElement;
+  return [h("div", { class: "field" }, h("label", null, h("span", null, label), h("span", { class: "inline" }, input, copy))), input, copy];
 }
 
 async function integrationsScreen(mine: number, body: HTMLElement): Promise<void> {
   const at = route("admin", "integrations");
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-  const message = h("p", { "aria-live": "polite" });
+  const panel = h("div", { id: "integration-panel" });
+  const add = on(h("button", { type: "button", class: "p" }, "Add an integration"), {
+    click: () => openPanel(panel, addPanel(at, () => closePanel(panel, add))),
+  });
   mount(
     body,
     h("h2", null, "Integrations"),
-    h("p", null, "An integration is an OAuth client of another service that users connect their accounts to. Every change is a review on a page of the Hub; the client secret is sealed there and never shown."),
+    h("p", null, "An integration lets people connect their account at another service, such as GitHub, GitLab or a company login. Every change is agreed to on a page of the Hub, which never shows the client secret."),
+    h("p", { class: "actions" }, add),
+    panel,
     holder,
-    message,
-    h(
-      "div",
-      null,
-      createIntegrationForm("GitHub", "github", [], at, message),
-      createIntegrationForm("GitLab", "gitlab", ["base_url"], at, message),
-      createIntegrationForm(
-        "another OAuth 2 service",
-        "oauth2",
-        ["authorize_url", "token_url", "userinfo_url", "revoke_url", "account_id_field", "account_name_field"],
-        at,
-        message,
-      ),
-    ),
   );
   try {
     const answer = await call<Page<IntegrationRow> | IntegrationRow[]>("/api/v1/integrations");
@@ -68,7 +200,7 @@ async function integrationsScreen(mine: number, body: HTMLElement): Promise<void
       return;
     }
     const rows = itemsOf(answer);
-    mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Create one here.") : integrationsTable(rows, at, message));
+    mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Choose Add an integration above to register the first one.") : integrationsTable(rows, at, panel));
   } catch (e) {
     if (!stale(mine)) {
       stopped(holder, e);
@@ -76,118 +208,304 @@ async function integrationsScreen(mine: number, body: HTMLElement): Promise<void
   }
 }
 
-function integrationsTable(rows: IntegrationRow[], at: string, message: HTMLElement): HTMLElement {
+function serviceName(i: IntegrationRow): string {
+  return i.template === "github" ? "GitHub" : i.template === "gitlab" ? "GitLab" : "OAuth 2";
+}
+
+function integrationsTable(rows: IntegrationRow[], at: string, panel: HTMLElement): HTMLElement {
+  const head = ["Name", "Service", "Who connects"];
+  const shown = rows.some((i) => i.connections !== undefined);
   return table(
-    ["Name", "Display name", "Template", "Kind", "Client id", "Scopes", "Redirect address", "Actions"],
-    rows.map((i) => [
-      bdi(i.name),
-      bdi(i.display_name),
-      i.template,
-      i.kind === "service" ? "Service (one identity)" : "Users connect their own",
-      bdi(i.client_id),
-      i.scopes.length === 0 ? "None" : bdi(i.scopes.join(" ")),
-      h("code", null, visible(cut(i.redirect_uri, 200))),
-      integrationActions(i, at, message),
-    ]),
+    shown ? [...head, "Connections", "Manage"] : [...head, "Manage"],
+    rows.map((i) => {
+      const manage = on(h("button", { type: "button", "aria-label": "Manage " + visible(cut(i.name, 60)) }, "Manage"), {
+        click: () => openPanel(panel, managePanel(i, at, () => closePanel(panel, manage))),
+      });
+      return [
+        h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, bdi(i.name))),
+        serviceName(i),
+        i.kind === "service" ? "One shared identity" : "Each user their own",
+        ...(shown ? [i.connections === undefined ? "" : String(i.connections)] : []),
+        manage,
+      ];
+    }),
   );
 }
 
-function integrationActions(i: IntegrationRow, at: string, message: HTMLElement): HTMLElement {
-  const [nameField, display] = field("Display name", "display-" + i.name, "text", i.display_name);
-  const [scopeField, scopes] = field("Scopes", "scopes-" + i.name, "text", i.scopes.join(" "));
-  const [secretField, secret] = field("New client secret (leave empty to keep it)", "secret-" + i.name, "password");
-  const change = on(h("button", { type: "button" }, "Review the change"), {
+// Changes and removal of one integration. What it points at cannot change.
+function managePanel(i: IntegrationRow, at: string, close: () => void): HTMLElement {
+  const copied = note("manage-copy-note");
+  const message = note("manage-note");
+  const removal = note("manage-delete-note");
+  const [redirect] = copyField("Redirect address", "manage-redirect", i.redirect_uri, copied);
+  const e = i.endpoints;
+  const facts: [string, string | undefined][] = [
+    ["Client id", i.client_id],
+    ["Address of the GitLab", i.base_url],
+    ["Authorization address", e?.authorize_url],
+    ["Token address", e?.token_url],
+    ["User-info address", e?.userinfo_url],
+    ["Revocation address", e?.revoke_url],
+    ["Field holding the account id", e?.account_id_field],
+    ["Field holding the account name", e?.account_name_field],
+  ];
+  const display = control("Display name", "manage-display", "text", null, i.display_name);
+  const scopes = control("Scopes", "manage-scopes", "text", "Separated by spaces. Changing them makes every user connect again.", i.scopes.join(" "));
+  const secret = control("Replace the client secret", "manage-secret", "password", "Leave empty to keep the current one. The Hub seals the new one and never shows it.");
+  const change = on(h("button", { type: "button", class: "p" }, "Review the change"), {
     click: () => {
       const update: { display_name?: string; scopes?: string[]; client_secret?: string } = {};
-      if (valueOf(display) !== i.display_name) {
-        update.display_name = valueOf(display);
+      if (valueOf(display.input) !== i.display_name) {
+        update.display_name = valueOf(display.input);
       }
-      const wanted = scopesOf(scopes);
+      const wanted = scopesOf(scopes.input);
       if (wanted.slice().sort().join(" ") !== i.scopes.slice().sort().join(" ")) {
         update.scopes = wanted;
       }
-      const given = (secret as HTMLInputElement).value;
-      if (given !== "") {
-        update.client_secret = given;
+      if (secret.input.value !== "") {
+        update.client_secret = secret.input.value;
       }
       if (Object.keys(update).length === 0) {
         mount(message, "Nothing is different from what the integration has.");
         return;
       }
       void adminReview({ kind: "integration_update", name: i.name, update }, at, message).then(() => {
-        (secret as HTMLInputElement).value = "";
+        secret.input.value = "";
       });
     },
   });
   return h(
-    "span",
-    null,
-    h("details", null, h("summary", null, "Change " + visible(cut(i.name, 60))), nameField, scopeField, secretField, h("p", null, change)),
-    on(h("button", { type: "button", "aria-label": "Delete " + visible(cut(i.name, 60)) }, "Delete"), {
-      click: () => {
-        void adminReview({ kind: "integration_delete", name: i.name }, at, message);
-      },
-    }),
+    "section",
+    { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) },
+    h("h3", null, "Manage ", bdi(i.display_name)),
+    redirect,
+    copied,
+    h("p", { class: "help" }, "Enter the redirect address at the service."),
+    h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))),
+    h("p", { class: "help" }, "These cannot change: delete the integration and add it again for other addresses."),
+    h("h4", null, "Change"),
+    display.box,
+    scopes.box,
+    secret.box,
+    h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })),
+    message,
+    h("h4", null, "Delete"),
+    h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens."),
+    h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, removal) })),
+    removal,
   );
 }
 
-// The form that registers one integration of a template. `extra` are the
-// addresses and fields that template takes, by the names of the API.
-function createIntegrationForm(label: string, template: string, extra: string[], at: string, message: HTMLElement): HTMLElement {
-  const [nameField, name] = field("Name (lower-case letters, digits and -)", "new-integration-" + template + "-name", "text");
-  const [displayField, display] = field("Display name (optional)", "new-integration-" + template + "-display", "text");
-  const [idField, clientId] = field("Client id", "new-integration-" + template + "-client", "text");
-  const [secretField, secret] = field("Client secret", "new-integration-" + template + "-secret", "password");
-  const [scopeField, scopes] = field("Scopes", "new-integration-" + template + "-scopes", "text");
-  const inputs: { [key: string]: HTMLElement } = {};
-  const extras = extra.map((key) => {
-    const [wrapper, input] = field(key.replace(/_/g, " "), "new-integration-" + template + "-" + key, "text");
-    inputs[key] = input;
-    return wrapper;
+// The panel that registers one integration, as steps from the top down.
+function addPanel(at: string, close: () => void): HTMLElement {
+  const copied = note("new-integration-copy-note");
+  const findNote = note("new-integration-find-note");
+  const message = note("new-integration-note");
+  let service = "github";
+  let kind = "user";
+  const c = (label: string, id: string, help: string | null, type: "text" | "password" = "text"): Ctl => control(label, "new-integration-" + id, type, help);
+  const name = c("Name", "name", "Lower-case letters, digits and -, beginning with a letter, at most 40.");
+  const display = c("Display name (optional)", "display", "Shown on pages. The name, if left empty.");
+  const [redirectBox, redirect, copy] = copyField("Redirect address", "new-integration-redirect", redirectFor(""), copied);
+  const hint = h("p", { class: "help" });
+  const clientId = c("Client id", "client", null);
+  const secret = c("Client secret", "secret", "The Hub seals it and never shows it again.", "password");
+  const base = c("Address of your GitLab", "base", "Leave empty for GitLab.com.");
+  const discover = c("Discovery address", "discover", "The issuer, or the address of its metadata document. Optional.");
+  const authorize = c("Authorization address", "authorize", null);
+  const token = c("Token address", "token", null);
+  const userinfo = c("User-info address (optional)", "userinfo", "Where the Hub reads whose account it is. Needed when each user connects their own.");
+  const revoke = c("Revocation address (optional)", "revoke", null);
+  const idField = c("Field holding the account id", "id-field", "Empty means sub.");
+  const nameField = c("Field holding the account name", "name-field", "Empty means preferred_username.");
+  const scopes = c("Scopes", "scopes", "Separated by spaces. Examples: repo (GitHub), read_api (GitLab). Empty asks for none.");
+  const offered = h("div", { hidden: true });
+  const creds = h("p", { class: "help", id: "new-integration-creds" });
+  const find = on(h("button", { type: "button", id: "new-integration-find" }, "Fill in from the service"), { click: () => void discovery() }) as HTMLButtonElement;
+  const who = choices("Who connects", "new-integration-kind", [["user", "Each user connects their own account", ""], ["service", "One shared identity for the Hub (client credentials)", ""]], kind, (v) => {
+    kind = v;
   });
-  const create = (kind: string, text: string): HTMLElement =>
-    on(h("button", { type: "button" }, text), {
-      click: () => {
-        const integration: { [key: string]: unknown } = {
-          name: valueOf(name),
-          template,
-          kind,
-          client_id: valueOf(clientId),
-          client_secret: (secret as HTMLInputElement).value,
-          scopes: scopesOf(scopes),
-        };
-        if (valueOf(display) !== "") {
-          integration.display_name = valueOf(display);
-        }
-        for (const key of extra) {
-          const input = inputs[key];
-          if (input !== undefined && valueOf(input) !== "") {
-            integration[key] = valueOf(input);
-          }
-        }
-        void adminReview({ kind: "integration_create", integration }, at, message).then(() => {
-          (secret as HTMLInputElement).value = "";
-        });
-      },
+  const stepHead = h("h4", null);
+  const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), findNote, authorize.box, token.box, userinfo.box, revoke.box, h("details", null, h("summary", null, "Advanced"), idField.box, nameField.box), who, creds);
+  const details = h("li", null, stepHead, base.box, oauth);
+  const checks: [string, HTMLInputElement][] = [];
+  const sync = (): void => {
+    const wanted = scopesOf(scopes.input);
+    for (const [scope, box] of checks) {
+      box.checked = wanted.includes(scope);
+    }
+  };
+  on(scopes.input, { input: sync });
+  const show = (): void => {
+    mount(hint, (SERVICES.find(([key]) => key === service) ?? [])[3] ?? "");
+    base.box.hidden = service !== "gitlab";
+    oauth.hidden = service !== "oauth2";
+    details.hidden = service === "github";
+    mount(stepHead, service === "gitlab" ? "Your GitLab" : "The service's addresses");
+  };
+  on(name.input, {
+    input: () => {
+      const text = valueOf(name.input);
+      redirect.value = redirectFor(text);
+      copy.disabled = nameProblem(text) !== null;
+      flag(name, text === "" ? null : nameProblem(text));
+    },
+  });
+  copy.disabled = true;
+  show();
+
+  const discovery = async (): Promise<void> => {
+    const url = valueOf(discover.input);
+    const problem = url === "" ? "Give the issuer or the address of the metadata document." : httpsProblem(url);
+    flag(discover, problem);
+    if (problem !== null) {
+      discover.input.focus();
+      mount(findNote, "Nothing was filled in: " + problem);
+      return;
+    }
+    find.disabled = true;
+    mount(findNote, "Reading the service.");
+    try {
+      const found = await call<Discovered>("/api/v1/integration-discovery?url=" + encodeURIComponent(url));
+      const given: [Ctl, string | undefined][] = [
+        [authorize, found.authorize_url],
+        [token, found.token_url],
+        [userinfo, found.userinfo_url],
+        [revoke, found.revoke_url],
+        [idField, found.account_id_field],
+        [nameField, found.account_name_field],
+      ];
+      // What the answer leaves out is emptied, so that nothing of an earlier
+      // service stays in the form.
+      let count = 0;
+      for (const [ctl, value] of given) {
+        ctl.input.value = value ?? "";
+        flag(ctl, null);
+        count += value === undefined ? 0 : 1;
+      }
+      const empty = scopesOf(scopes.input).length === 0;
+      checks.length = 0;
+      mount(
+        offered,
+        h(
+          "fieldset",
+          null,
+          h("legend", null, "Scopes the service offers"),
+          h(
+            "div",
+            { class: "picks" },
+            ...found.scopes_supported.map((scope) => {
+              const box = h("input", { type: "checkbox", id: "new-integration-offered-" + scope }) as HTMLInputElement;
+              on(box, {
+                input: () => {
+                  const rest = scopesOf(scopes.input).filter((s) => s !== scope);
+                  scopes.input.value = (box.checked ? [...rest, scope] : rest).join(" ");
+                },
+              });
+              checks.push([scope, box]);
+              return h("label", { class: "pick" }, box, scope);
+            }),
+          ),
+        ),
+      );
+      offered.hidden = found.scopes_supported.length === 0;
+      if (empty && found.scopes_supported.includes("openid")) {
+        scopes.input.value = "openid";
+      }
+      sync();
+      mount(creds, found.client_credentials ? "" : "This service does not say it offers client credentials.");
+      flag(discover, null);
+      mount(findNote, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + (count === 1 ? " field, " : " fields, ") + String(found.scopes_supported.length) + (found.scopes_supported.length === 1 ? " scope" : " scopes") + " offered. Check them, then review and create.");
+    } catch (e) {
+      flag(discover, failureText(e));
+      mount(findNote, "The service could not be read, so nothing was changed. " + failureText(e));
+    } finally {
+      find.disabled = false;
+    }
+  };
+
+  const review = (): void => {
+    const problems: [Ctl, string][] = [];
+    const need = (ctl: Ctl, text: string | null): void => {
+      flag(ctl, text);
+      if (text !== null) {
+        problems.push([ctl, text]);
+      }
+    };
+    const address = (ctl: Ctl, why: string | null): void => {
+      const text = valueOf(ctl.input);
+      need(ctl, text === "" ? why : httpsProblem(text));
+    };
+    need(name, nameProblem(valueOf(name.input)));
+    need(clientId, valueOf(clientId.input) === "" ? "Paste the client id the service gave you." : null);
+    need(secret, secret.input.value === "" ? "Paste the client secret the service gave you." : null);
+    if (service === "gitlab") {
+      address(base, null);
+    }
+    if (service === "oauth2") {
+      address(authorize, "Give the address where users agree.");
+      address(token, "Give the address where the Hub gets tokens.");
+      address(userinfo, kind === "user" ? "Needed to know whose account connects. Give it, or choose the shared identity." : null);
+      address(revoke, null);
+    }
+    const first = problems[0];
+    if (first !== undefined) {
+      first[0].input.focus();
+      mount(message, String(problems.length) + (problems.length === 1 ? " thing to fix: " : " things to fix; the first: ") + first[1]);
+      return;
+    }
+    const integration: { [key: string]: unknown } = {
+      name: valueOf(name.input),
+      template: service,
+      kind: service === "oauth2" ? kind : "user",
+      client_id: valueOf(clientId.input),
+      client_secret: secret.input.value,
+      scopes: scopesOf(scopes.input),
+    };
+    const own: [string, Ctl][] = [["display_name", display]];
+    if (service === "gitlab") {
+      own.push(["base_url", base]);
+    }
+    if (service === "oauth2") {
+      own.push(["authorize_url", authorize], ["token_url", token], ["userinfo_url", userinfo], ["revoke_url", revoke], ["account_id_field", idField], ["account_name_field", nameField]);
+    }
+    for (const [key, ctl] of own) {
+      if (valueOf(ctl.input) !== "") {
+        integration[key] = valueOf(ctl.input);
+      }
+    }
+    if (service === "gitlab" && integration.base_url === undefined) {
+      integration.base_url = "https://gitlab.com";
+    }
+    void adminReview({ kind: "integration_create", integration }, at, message).then(() => {
+      secret.input.value = "";
     });
+  };
+
   return h(
-    "details",
-    null,
-    h("summary", null, "Register " + label),
-    h("p", null, "You agree to the change on a page of the Hub, which does not show the secret."),
-    nameField,
-    displayField,
-    idField,
-    secretField,
-    scopeField,
-    ...extras,
+    "section",
+    { class: "card panel", "aria-label": "Add an integration" },
+    h("h3", null, "Add an integration"),
+    h(
+      "ol",
+      { class: "steps" },
+      h("li", null, h("h4", null, "Choose the service"), choices("Service", "new-integration-service", SERVICES.map(([k, title, line]) => [k, title, line]), service, (v) => {
+        service = v;
+        show();
+      })),
+      h("li", null, h("h4", null, "Name it"), name.box, display.box),
+      h("li", null, h("h4", null, "Register the Hub at the service"), redirectBox, copied, hint),
+      h("li", null, h("h4", null, "Paste what the service gave you"), clientId.box, secret.box),
+      details,
+      h("li", null, h("h4", null, "Scopes"), scopes.box, offered),
+    ),
     h(
       "p",
-      null,
-      ...(template === "oauth2"
-        ? [create("user", "Review: users connect their own accounts"), " ", create("service", "Review: one identity of its own")]
-        : [create("user", "Review the registration")]),
+      { class: "actions" },
+      on(h("button", { type: "button", class: "p", id: "new-integration-review" }, "Review and create"), { click: review }),
+      on(h("button", { type: "button" }, "Cancel"), { click: close }),
     ),
+    message,
   );
 }
 

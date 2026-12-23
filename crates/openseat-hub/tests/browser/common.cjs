@@ -117,6 +117,15 @@ async function enter(page, url) {
   }
 }
 
+// The first visit of a signed-in person to the dashboard: `enter`, then wait
+// until the sign-in return (`#code=...&state=...`) has landed and the dashboard
+// has put its own address (`#/...`) in its place, so that the next navigation
+// is not taken for the interruption of this one.
+async function signedInVisit(page, url) {
+  await enter(page, url);
+  await page.waitForFunction(() => window.location.hash.startsWith('#/'));
+}
+
 // The cookies as the browser holds them.
 async function cookies(context) {
   return (await context.cookies()).map((c) => ({
@@ -129,4 +138,47 @@ async function cookies(context) {
   }));
 }
 
-module.exports = { browserName, run, watchConsole, cookies, endedByThePage, enter };
+// The link to a space in the list: the row whose second line holds the name.
+function spaceLink(page, name) {
+  const row = page.locator('#view li.row').filter({ has: page.locator('bdi', { hasText: new RegExp('^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$') }) });
+  return row.locator('a.nm-link');
+}
+
+// A part or a screen of a space, by the word on its link. A screen of the
+// second row is reached through its part.
+const PART_OF = {
+  Status: 'Overview', Versions: 'Deploys', Deployments: 'Deploys', Source: 'Deploys', Runs: 'Deploys', Schedule: 'Deploys',
+  Addresses: 'Access', Parameters: 'Settings', Secrets: 'Settings', Integrations: 'Settings', Mail: 'Settings', Notifications: 'Settings',
+};
+async function openTab(page, label) {
+  const parts = page.locator('nav[aria-label="Parts of the space"]');
+  const part = PART_OF[label];
+  if (part === undefined) {
+    await parts.getByRole('link', { name: label, exact: true }).click();
+    return;
+  }
+  const row = page.locator('nav.more:not([hidden])').getByRole('link', { name: label, exact: true });
+  if (!(await row.count())) {
+    await parts.getByRole('link', { name: part, exact: true }).click();
+    await parts.locator('a[aria-current]').filter({ hasText: part }).waitFor();
+  }
+  // A part with one screen has no second row: the part was the screen. Any
+  // other part has the row, and the link must be in it.
+  if (await page.locator('nav.more:not([hidden])').count()) {
+    await row.waitFor();
+    await row.click();
+  }
+}
+
+// The parts of a space, and, apart from them, the screens each holds (the
+// links of the second rows, those of the parts not shown included). A part may
+// share its name with a screen (Access, Settings, Logs): the two lists keep them
+// apart.
+function partsOfSpace(page) {
+  return page.evaluate(() => Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a')).map((a) => a.textContent));
+}
+function screensOfSpace(page) {
+  return page.evaluate(() => Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
+}
+
+module.exports = { signedInVisit, openTab, partsOfSpace, screensOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };

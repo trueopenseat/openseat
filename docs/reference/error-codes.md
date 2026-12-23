@@ -215,6 +215,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | --- | --- | --- |
 | [`integration.not_found`](../troubleshooting.md#integrationnot_found) | 404 | caller |
 | [`integration.invalid`](../troubleshooting.md#integrationinvalid) | 400 | caller |
+| [`integration.discovery_failed`](../troubleshooting.md#integrationdiscovery_failed) | 502 | operator |
 | [`integration.kind_mismatch`](../troubleshooting.md#integrationkind_mismatch) | 400 | caller |
 | [`integration.attach_refused`](../troubleshooting.md#integrationattach_refused) | 409 | caller |
 | [`integration.not_attached`](../troubleshooting.md#integrationnot_attached) | 403 | caller |

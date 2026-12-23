@@ -944,6 +944,7 @@ pub const ROUTES: &[Route] = &[
     // Stage 2b.2.
     integrations::LIST,
     integrations::CREATE,
+    integrations::DISCOVER,
     integrations::GET,
     integrations::UPDATE,
     integrations::DELETE,
@@ -1045,7 +1046,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 118);
+        assert_eq!(ROUTES.len(), 119);
     }
 
     #[test]

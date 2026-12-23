@@ -8,7 +8,7 @@ undone.
 
 ## A space's page
 
-A space's page has a part for each of: Status, Versions, Settings, Secrets,
+From piece FE-P1b a space's page has five parts, Overview, Deploys, Logs, Access and Settings, with a second row of links for what each holds; every address below still works. It had a part for each of: Status, Versions, Settings, Secrets,
 Access, Integrations, Deployments, Logs, Runs, Schedule, Parameters,
 Addresses, Source, Mail and Notifications, of which
 it shows the parts of the space's kind: a service has no Runs, Schedule or

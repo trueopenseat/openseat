@@ -1103,6 +1103,8 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
     assert!(seen["other_row_buttons"].as_i64().unwrap() >= 3, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert_eq!(seen["other_links"], 0, "{seen}");
+    // The count means something: an administrator has the nine links.
+    assert_eq!(seen["admin_links"], 9, "{seen}");
     // Nothing but reviews, and the token's own exchange, was asked of the Hub.
     for post in seen["posts"].as_array().unwrap() {
         let post = post.as_str().unwrap();
@@ -1377,10 +1379,170 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         text("integrations_after_create").contains("corp-git"),
         "{seen}"
     );
-    assert!(
-        text("integrations_after_create").contains("/auth/integrations/corp-git/callback"),
-        "the redirect address to register is shown: {seen}"
+    assert_eq!(
+        seen["manage_redirect"],
+        format!("{}/auth/integrations/corp-git/callback", hub.origin()),
+        "the redirect address to register is shown by Manage: {seen}"
     );
+    assert!(
+        text("delete_area").contains("every space source that uses it"),
+        "the delete area says what is removed: {seen}"
+    );
+    // The screen says what it is for, and the panel opens at its heading.
+    assert!(
+        text("empty_integrations").contains("Add an integration"),
+        "{seen}"
+    );
+    assert_eq!(seen["panel_focus"], "Add an integration", "{seen}");
+    assert_eq!(seen["manage_focus"], "Manage Corp Git", "{seen}");
+    assert_eq!(seen["focus_back"], "Manage corp-git", "{seen}");
+    // Choosing a service shows only the fields of that service.
+    let field = |key: &str, name: &str| seen[key][name].as_bool().unwrap();
+    assert!(
+        field("fields_github", "client") && !field("fields_github", "base"),
+        "{seen}"
+    );
+    assert!(
+        !field("fields_github", "authorize") && !field("fields_github", "discover"),
+        "{seen}"
+    );
+    assert!(
+        field("fields_gitlab", "base") && !field("fields_gitlab", "authorize"),
+        "{seen}"
+    );
+    assert!(
+        field("fields_oauth2", "authorize") && field("fields_oauth2", "discover"),
+        "{seen}"
+    );
+    assert!(
+        field("fields_oauth2", "kind") && !field("fields_oauth2", "base"),
+        "{seen}"
+    );
+    assert!(
+        !field("fields_github", "kind") && !field("fields_gitlab", "kind"),
+        "{seen}"
+    );
+    // The redirect address follows the name and is the Hub's own origin's.
+    let origin = hub.origin();
+    assert_eq!(
+        seen["redirect_empty"],
+        format!("{origin}/auth/integrations/<name>/callback"),
+        "{seen}"
+    );
+    assert_eq!(
+        seen["redirect_named"],
+        format!("{origin}/auth/integrations/corp-git/callback"),
+        "{seen}"
+    );
+    assert_eq!(seen["copy_enabled"], true, "{seen}");
+    assert_eq!(seen["copy_enabled_bad"], false, "{seen}");
+    assert_eq!(seen["name_invalid"], "true", "{seen}");
+    assert!(text("name_error").contains("lower-case letters"), "{seen}");
+    // Problems: each under its field, the first focused, the count said.
+    assert!(
+        text("problem_message")
+            .starts_with("6 things to fix; the first: Give the integration a name."),
+        "{seen}"
+    );
+    assert_eq!(seen["problem_focus"], "new-integration-name", "{seen}");
+    let problems = seen["problem_fields"].as_array().unwrap();
+    let ids: Vec<&str> = problems.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "new-integration-name",
+            "new-integration-client",
+            "new-integration-secret",
+            "new-integration-authorize",
+            "new-integration-token",
+            "new-integration-userinfo",
+        ],
+        "{seen}"
+    );
+    for p in problems {
+        let id = p["id"].as_str().unwrap();
+        assert!(
+            p["described"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{id}-err")),
+            "{seen}"
+        );
+        assert!(!p["error"].as_str().unwrap().is_empty(), "{seen}");
+    }
+    // Discovery: the Hub refused a private address and nothing changed; an
+    // address that is not https never left the page; the answer fills every
+    // field it gives, offers its scopes and prefills `openid` only.
+    assert!(
+        text("discover_refused").contains("private address"),
+        "the Hub's reason is shown: {seen}"
+    );
+    assert_eq!(seen["authorize_after_refusal"], "", "{seen}");
+    assert!(text("discover_http").contains("https://"), "{seen}");
+    assert_eq!(
+        seen["discover_request"],
+        "/api/v1/integration-discovery?url=https%3A%2F%2Fgit.example.test",
+        "only the https address was asked: {seen}"
+    );
+    assert_eq!(
+        seen["discovered"],
+        json!({
+            "authorize": "https://git.example.test/authorize",
+            "token": "https://git.example.test/token",
+            "userinfo": "https://git.example.test/user",
+            "revoke": "https://git.example.test/revoke",
+            "id_field": "sub",
+            "name_field": "preferred_username",
+            "scopes": "openid",
+        }),
+        "{seen}"
+    );
+    assert!(
+        text("discover_message")
+            .starts_with("Filled in from https://git.example.test: 6 fields, 3 scopes offered."),
+        "{seen}"
+    );
+    assert_eq!(seen["offered"], true, "{seen}");
+    assert_eq!(seen["discover_error_cleared"], true, "{seen}");
+    assert!(
+        text("credentials_note").contains("client credentials"),
+        "{seen}"
+    );
+    assert_eq!(
+        seen["second_discovery"],
+        json!({
+            "authorize": "https://other.example.test/authorize",
+            "userinfo": "",
+            "revoke": "",
+            "id_field": "",
+            "name_field": "",
+            "offered_read": 0,
+            "message": "Filled in from https://other.example.test: 2 fields, 1 scope offered. Check them, then review and create.",
+        }),
+        "what the second answer leaves out is emptied: {seen}"
+    );
+    assert_eq!(
+        seen["step_headings"],
+        json!({"panel": 1, "steps": 6}),
+        "{seen}"
+    );
+    assert_eq!(
+        seen["manage_headings"],
+        json!({"panel": 1, "parts": ["Change", "Delete"], "note_after_facts": true}),
+        "{seen}"
+    );
+    assert!(
+        text("manage_note_in_panel").starts_with("Nothing is different"),
+        "{seen}"
+    );
+    assert!(
+        text("refused_in_panel").contains("already an integration named"),
+        "the message is under the button, in the panel: {seen}"
+    );
+    assert_eq!(seen["note_after_reopen"], "", "{seen}");
+    assert_eq!(seen["scopes_ticked"], "openid read write", "{seen}");
+    assert_eq!(seen["write_unticked"], false, "{seen}");
+    assert_eq!(seen["read_still_ticked"], true, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert!(
         text("backends_screen").contains("The default backend."),
@@ -1716,6 +1878,29 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
     );
     // A viewer of a script has the Runs and Parameters tabs and not Schedule, sees the
     // run and its log, and no button and no value.
+    // The parts are one list and the screens another: a part may share its
+    // name with a screen. A viewer of a script is drawn the parts that hold a
+    // screen it may open: Logs, Versions and the like are refused to it.
+    let parts = |value: &serde_json::Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        parts(&seen["viewer_parts"]),
+        ["Overview", "Deploys", "Settings"],
+        "{seen}"
+    );
+    for kind in ["service", "document", "script"] {
+        assert_eq!(
+            parts(&seen["parts"][kind]),
+            ["Overview", "Deploys", "Logs", "Access", "Settings"],
+            "{kind}: {seen}"
+        );
+    }
     let viewer = tabs("viewer_tabs");
     assert!(viewer.contains(&"Runs".to_owned()), "{seen}");
     assert!(
@@ -2017,6 +2202,13 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
     assert!(
         text("attach_review").contains("gh")
             && text("attach_review").contains("Type your password again"),
+        "{seen}"
+    );
+    assert_eq!(seen["attach_as_service_disabled"], true, "{seen}");
+    assert_eq!(seen["attach_as_viewer_checked"], true, "{seen}");
+    assert_eq!(seen["attach_as_owner_disabled"], true, "{seen}");
+    assert!(
+        text("attach_as_owner_help").contains("only a job can use its owner's token"),
         "{seen}"
     );
     assert!(text("integrations_after").contains("gh"), "{seen}");
@@ -2412,13 +2604,23 @@ fn an_empty_list_says_why_and_what_to_do() {
     );
 
     // The header names the state once.
-    let header = |state: &str| seen[format!("header_{state}")].as_str().unwrap().to_owned();
-    assert!(header("failed").starts_with("failed Open "), "{seen}");
-    assert!(
-        header("starting").starts_with("starting The first instance is starting. Open "),
-        "{seen}"
-    );
-    assert!(header("serving").starts_with("serving Open "), "{seen}");
+    for (state, said) in [
+        ("failed", ""),
+        ("starting", "The first instance is starting. "),
+        ("serving", ""),
+    ] {
+        let header = &seen[format!("header_{state}")];
+        let host = header["host"].as_str().unwrap();
+        assert_eq!(
+            header["line"],
+            format!("{state} {said}{host}"),
+            "{state}: {seen}"
+        );
+        // The address is text, with the host; the one link to the app is the
+        // button, whose address is the one the Hub gave.
+        assert_eq!(header["address"], host, "{state}: {seen}");
+        assert_eq!(header["open_href"], header["href"], "{state}: {seen}");
+    }
     // What the browser objected to is what the script made the Hub give: the
     // 409 of a space with no source (the code the screen reads as empty), and
     // the three parts a reader of a space may not open.
@@ -2534,8 +2736,22 @@ fn every_refusal_of_a_screen_is_announced_and_two_in_one_screen_both() {
         all.contains("Parameters are resting.") && all.contains("Variants are resting."),
         "{seen}"
     );
-    // Three refusals of the Hub, 503 each.
-    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 3]);
+    // The Overview's two cards each say their refusal, in the card and aloud.
+    let spoken = seen["overview_alert"].as_array().unwrap().len();
+    assert_eq!(spoken, 2, "{seen}");
+    let cards = seen["overview_cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2, "{seen}");
+    let said = cards
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(
+        said.contains("Instances are resting.") && said.contains("Lines are resting."),
+        "{seen}"
+    );
+    // Five refusals of the Hub, 503 each.
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 5]);
 }
 
 #[test]

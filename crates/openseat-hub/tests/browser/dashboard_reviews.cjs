@@ -19,7 +19,7 @@
 //   integration     the name of an integration
 'use strict';
 
-const { run, watchConsole, enter } = require('./common.cjs');
+const { run, watchConsole, enter, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -44,7 +44,7 @@ run([], async (browser, out, step) => {
     await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   };
   const tabs = (page) => page.evaluate(() =>
-    Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a')).map((a) => a.textContent));
+    Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
   const buttons = (page) => page.evaluate(() =>
     Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).map((b) => b.textContent));
 
@@ -84,7 +84,7 @@ run([], async (browser, out, step) => {
     }
   });
   const tab = async (name) => {
-    await page.getByRole('link', { name, exact: true }).click();
+    await openTab(page, name);
     await page.getByRole('heading', { name, level: 2 }).waitFor();
     await idle(page);
   };
@@ -232,8 +232,16 @@ run([], async (browser, out, step) => {
   await tab('Integrations');
   out.integrations_before = await text();
   await page.getByText('Attach an integration', { exact: true }).click();
-  await page.locator('#attach-integration').fill(input.integration);
-  await page.getByRole('button', { name: 'Review attaching it for viewers' }).click();
+  // The integrations the Hub lists are offered to choose from; the viewers'
+  // way is the one for an integration of kind `user`, and the service's own
+  // is not offered for it.
+  await page.locator('#attach-integration-' + input.integration).check();
+  out.attach_as_service_disabled = await page.locator('#attach-as-service').isDisabled();
+  // The owner's token is for a job; this space is a service, so it is not offered.
+  out.attach_as_owner_disabled = await page.locator('#attach-as-owner').isDisabled();
+  out.attach_as_owner_help = await page.locator('label:has(#attach-as-owner)').innerText();
+  out.attach_as_viewer_checked = await page.locator('#attach-as-viewer').isChecked();
+  await page.getByRole('button', { name: 'Review attaching it', exact: true }).click();
   await agree('attach_review', true, MADE);
   await page.getByRole('cell', { name: input.integration, exact: true }).waitFor();
   out.integrations_after = await text();

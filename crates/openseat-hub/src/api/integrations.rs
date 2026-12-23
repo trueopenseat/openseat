@@ -1,7 +1,7 @@
 //! Integrations, which an administrator registers, and the connections
 //! users make to them (stage 2b).
 
-use super::{ApiResult, Caller, Json, created, no_content, not_found, ok};
+use super::{ApiResult, Caller, Json, Query, created, no_content, not_found, ok};
 use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
@@ -10,8 +10,8 @@ use openseat_store::model;
 use openseat_store::repo::{IntegrationRepo, StoreError, UserRepo};
 use openseat_types::api::Timestamp;
 use openseat_types::api::integrations::{
-    Connection, CreateIntegration, Endpoints, Integration, IntegrationKind, Template,
-    UpdateIntegration,
+    Connection, CreateIntegration, DiscoverIntegration, Endpoints, Integration, IntegrationKind,
+    Template, UpdateIntegration,
 };
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::IntegrationId;
@@ -117,6 +117,24 @@ pub async fn get(
         None
     };
     Ok(ok(&integration_out(&app, &i, count)))
+}
+
+/// `GET /integration-discovery?url=`: reads the metadata of the service at the
+/// address and answers what the form of an `oauth2` integration takes from
+/// it. Stores nothing.
+pub async fn discover(
+    State(app): State<Arc<App>>,
+    _caller: Caller,
+    Query(body): Query<DiscoverIntegration>,
+) -> ApiResult<Response> {
+    use openseat_integrations::discovery::{DiscoverError, discover};
+    match discover(app.integrations.outbound(), &body.url).await {
+        Ok(found) => Ok(ok(&found)),
+        Err(DiscoverError::Invalid(why)) => Err(bad(why).into()),
+        Err(DiscoverError::Failed(why)) => {
+            Err(Error::new(ErrorCode::IntegrationDiscoveryFailed, why).into())
+        }
+    }
 }
 
 /// Checks a request to create an integration and makes the row, without

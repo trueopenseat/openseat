@@ -140,3 +140,10 @@ needs host names (the subdomain test of `e2e_browser`, host mode, Keycloak),
 WebKit is refused with a message and its Rust test is skipped aloud; `saml_keycloak.cjs`
 trusts the Hub's certificate by its key in Chromium (a Chromium-only
 switch) and ignores certificate errors in the other browsers.
+
+## Icons
+
+`dom.ts` draws the dashboard's icons (`icon(name)`) from a table of fixed shapes
+(`circle`, `path`, `rect`) and attributes. It is the one file that may call
+`createElementNS`; the build rule counts the calls and a test fixes the lists.
+An icon is hidden from screen readers and always stands beside a word.

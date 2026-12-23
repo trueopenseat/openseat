@@ -81,20 +81,6 @@ const ADMIN_PARTS: [string, string][] = [
   ["status", "Server status"],
 ];
 
-function adminNav(current: string): HTMLElement {
-  return h(
-    "nav",
-    { "aria-label": "Parts of the administration" },
-    h(
-      "ul",
-      { class: "tabs" },
-      ...ADMIN_PARTS.map(([key, label]) =>
-        h("li", null, h("a", { href: route("admin", key), "aria-current": key === current ? "page" : false }, label)),
-      ),
-    ),
-  );
-}
-
 async function adminScreen(mine: number, part: string): Promise<void> {
   const view = root();
   if (!mayAdminister()) {
@@ -103,7 +89,7 @@ async function adminScreen(mine: number, part: string): Promise<void> {
   }
   const body = h("div", null);
   const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
-  mount(view, h("h1", null, "Administration"), adminNav(known), body);
+  mount(view, h("h1", null, "Administration"), body);
   switch (known) {
     case "groups":
       await groupsScreen(mine, body);

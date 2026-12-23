@@ -12,7 +12,7 @@
 //   space      the name of the job space the person owns
 'use strict';
 
-const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter, spaceLink, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -40,13 +40,13 @@ run([], async (browser, out, step) => {
   const view = () => page.evaluate(() => document.getElementById('view').innerText);
   const idle = () => page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   const tab = async (name, heading) => {
-    await page.getByRole('link', { name, exact: true }).click();
+    await openTab(page, name);
     await page.getByRole('heading', { name: heading, level: 2 }).waitFor();
     await idle();
   };
 
   await enter(page, input.dashboard + '/');
-  await page.getByRole('link', { name: input.space, exact: true }).click();
+  await spaceLink(page, input.space).click();
   await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
   step('the space page');
 
@@ -165,13 +165,13 @@ run([], async (browser, out, step) => {
 
   // A space seen only through its visibility: no role, so no action button.
   await enter(page, input.dashboard + '/');
-  await page.getByRole('link', { name: input.open_space, exact: true }).click();
+  await spaceLink(page, input.open_space).click();
   await page.getByRole('heading', { name: input.open_space, level: 1 }).waitFor();
   out.open_space_buttons = {};
   // Its viewer reads its runs; its schedule and parameters are for
   // collaborators, and their tabs are not shown (DB-36).
   out.open_space_tabs = await page.evaluate(() =>
-    Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a')).map((a) => a.textContent));
+    Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
   for (const [name, heading] of [['Runs', 'Runs']]) {
     await tab(name, heading);
     out.open_space_buttons[name] = await page.evaluate(() => Array.from(document.querySelectorAll('#tab button')).filter((b) => !b.hidden).length);
