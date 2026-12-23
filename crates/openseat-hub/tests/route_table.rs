@@ -399,6 +399,8 @@ struct Narrow {
     ids: Ids,
     fixture: Fixture,
     admin_read: String,
+    /// Olga's own token, with no narrower scope.
+    olga: String,
     olga_other: String,
     /// Olga's token with the scope `run:sales`: it runs in `sales` and
     /// deploys nothing there.
@@ -482,6 +484,7 @@ async fn narrow() -> Narrow {
         ids,
         fixture,
         admin_read,
+        olga,
         olga_other,
         olga_runs,
         viewer,
@@ -848,5 +851,257 @@ async fn a_head_request_is_answered_as_the_get_of_its_route() {
         let head = status("HEAD", "/api/v1/spaces/sales", token.clone()).await;
         assert_eq!(head, get, "{token:?}");
         assert_ne!(head, StatusCode::INTERNAL_SERVER_ERROR, "{token:?}");
+    }
+}
+
+/// A token of the account that made `token`, with these entries as its
+/// stored scope. A role is named by its key.
+async fn entry_token(fixture: &Fixture, token: &str, entries: &[&str]) -> String {
+    let made = json(
+        fixture,
+        "POST",
+        "/api/v1/tokens",
+        token,
+        serde_json::json!({"label": "entries", "scopes": ["read"]}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let id = made.json()["id"].as_str().unwrap().parse().unwrap();
+    openseat_store::testing_roles::write_token_scopes(&fixture.app.store, id, entries)
+        .await
+        .unwrap();
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+/// The status and the error code of a request with this token.
+async fn ask(
+    fixture: &Fixture,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+    if_match: Option<&str>,
+) -> Answer {
+    let mut headers = vec![("content-type", "application/json")];
+    if let Some(revision) = if_match {
+        headers.push(("if-match", revision));
+    }
+    let body = body.map_or_else(Body::empty, |v| Body::from(v.to_string()));
+    send(fixture, method, path, Some(token), &headers, body).await
+}
+
+async fn get(fixture: &Fixture, token: &str, path: &str) -> Answer {
+    ask(fixture, token, "GET", path, None, None).await
+}
+
+fn refused(answer: &Answer) -> bool {
+    (answer.status, answer.error.as_deref()) == (StatusCode::FORBIDDEN, Some("auth.forbidden"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_entry_reads_the_log_and_the_space_and_nothing_else() {
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let olga = n.olga.clone();
+    let made = json(
+        fixture,
+        "POST",
+        "/api/v1/spaces",
+        &olga,
+        serde_json::json!({"name": "other", "visibility": "private"}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let token = entry_token(fixture, &olga, &["space.logs.read:sales"]).await;
+    for path in ["/api/v1/spaces/sales/logs", "/api/v1/spaces/sales"] {
+        let answer = get(fixture, &token, path).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}: {:?}", answer.error);
+    }
+    // The list of spaces is an account route (`account.read`): the entry
+    // alone does not open it, and with that permission it lists the one.
+    let answer = get(fixture, &token, "/api/v1/spaces").await;
+    assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
+    let with_account =
+        entry_token(fixture, &olga, &["account.read", "space.logs.read:sales"]).await;
+    let listed = get(fixture, &with_account, "/api/v1/spaces").await.json();
+    let names: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|space| space["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["sales"]);
+    for path in [
+        "/api/v1/spaces/other/logs",
+        "/api/v1/users/me",
+        "/api/v1/tokens",
+    ] {
+        let answer = get(fixture, &token, path).await;
+        assert!(
+            refused(&answer),
+            "{path}: {} {:?}",
+            answer.status,
+            answer.error
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_needs_the_accounts_permission_too() {
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let vwr = account(fixture, "vwr", "viewer").await;
+    let token = entry_token(fixture, &vwr, &["server.users.read"]).await;
+    let answer = get(fixture, &token, "/api/v1/users").await;
+    assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
+
+    // Colin deploys in `sales` while he is a collaborator there.
+    let token = entry_token(fixture, &n.collaborator, &["space.deploy:sales"]).await;
+    let restart = async || {
+        ask(
+            fixture,
+            &token,
+            "POST",
+            &concrete(instances::RESTART.path, &n.ids),
+            Some(serde_json::json!({})),
+            None,
+        )
+        .await
+    };
+    let allowed = restart().await;
+    assert!(!refused(&allowed), "{:?}", allowed.json());
+    grant(fixture, "colin", SpaceRole::Viewer).await;
+    let answer = restart().await;
+    assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
+    let listed = get(fixture, &n.collaborator, "/api/v1/tokens").await.json();
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["label"] == "entries"),
+        "{listed}"
+    );
+    grant(fixture, "colin", SpaceRole::Collaborator).await;
+    let again = restart().await;
+    assert!(!refused(&again), "{:?}", again.json());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_acts_need_deploy_in_the_scope() {
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let olga = n.olga.clone();
+    let attachment = "/api/v1/spaces/sales/integrations/nothing-here";
+    let acts = [
+        ("PUT", attachment, Some(serde_json::json!({"as": "viewer"}))),
+        ("DELETE", attachment, None),
+        (
+            "POST",
+            "/api/v1/spaces/sales/owner-approval",
+            Some(serde_json::json!({"state": "a state"})),
+        ),
+    ];
+    for entry in [
+        "deploy:sales",
+        "space.deploy:sales",
+        "space-role:collaborator:sales",
+    ] {
+        let token = entry_token(fixture, &olga, &[entry]).await;
+        for (method, path, body) in &acts {
+            let answer = ask(fixture, &token, method, path, body.clone(), None).await;
+            assert!(!refused(&answer), "{entry}: {method} {path}");
+        }
+    }
+    let before = snapshot(fixture).await;
+    for entry in ["read", "run:sales", "space.logs.read:sales"] {
+        let token = entry_token(fixture, &olga, &[entry]).await;
+        for (method, path, body) in &acts {
+            let answer = ask(fixture, &token, method, path, body.clone(), None).await;
+            assert!(
+                refused(&answer),
+                "{entry}: {method} {path}: {} {:?}",
+                answer.status,
+                answer.error
+            );
+        }
+    }
+    assert_eq!(snapshot(fixture).await, before);
+}
+
+/// Each place that calls `holds_in` has a line here but the nodes of
+/// `GET /spaces/{name}`, which need a member of a cluster
+/// (`space_nodes_access.rs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_narrow_read_token_does_not_see_what_other_permissions_show() {
+    use openseat_store::conformance::{bundle, runs as made_runs, version};
+    use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let olga = n.olga.clone();
+    let store = &fixture.app.store;
+    let space = store.space_by_name("sales").await.unwrap().unwrap();
+    let owner = store.user_by_name("olga").await.unwrap().unwrap();
+    let files = bundle(&space, &"b".repeat(64));
+    store.insert_bundle(&files).await.unwrap();
+    let of = version(&files);
+    let of = store.insert_version(&of).await.unwrap();
+    let mut with_values = made_runs::run(&of, &owner);
+    with_values.params = serde_json::json!({"region": "north"}).as_object().cloned();
+    with_values.params_given = true;
+    store.insert_run(&with_values).await.unwrap();
+    let plain = format!("/api/v1/runs/{}", with_values.id);
+    let of_deployment = format!("/api/v1/runs/{}", n.ids.deploy_run);
+
+    let narrow = entry_token(fixture, &olga, &["space.runs.read:sales"]).await;
+    let answer = get(fixture, &narrow, &plain).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert!(answer.json()["params"].is_null(), "{:?}", answer.json());
+    let answer = get(fixture, &narrow, &of_deployment).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
+    let both = entry_token(
+        fixture,
+        &olga,
+        &["space.runs.read:sales", "space.outputs.read:sales"],
+    )
+    .await;
+    let read = entry_token(fixture, &olga, &["read"]).await;
+    for token in [&both, &read, &olga] {
+        let answer = get(fixture, token, &plain).await;
+        assert_eq!(answer.json()["params"]["region"], "north");
+        let answer = get(fixture, token, &of_deployment).await;
+        assert_eq!(answer.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_access_needs_access_manage_in_the_scope() {
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let olga = n.olga.clone();
+    let path = "/api/v1/spaces/sales/access";
+    let put = async |token: &str| {
+        let space = get(fixture, &olga, "/api/v1/spaces/sales").await.json();
+        let revision = space["revision"].to_string();
+        ask(
+            fixture,
+            token,
+            "PUT",
+            path,
+            Some(serde_json::json!({"visibility": "all_users", "rules": []})),
+            Some(&revision),
+        )
+        .await
+    };
+    let token = entry_token(fixture, &olga, &["space.deploy:sales"]).await;
+    let before = get(fixture, &olga, path).await.json();
+    let answer = put(&token).await;
+    assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
+    assert_eq!(get(fixture, &olga, path).await.json(), before);
+    for entry in ["space.access.manage:sales", "deploy"] {
+        let token = entry_token(fixture, &olga, &[entry]).await;
+        let answer = put(&token).await;
+        assert_eq!(answer.status, StatusCode::OK, "{entry}: {:?}", answer.error);
     }
 }

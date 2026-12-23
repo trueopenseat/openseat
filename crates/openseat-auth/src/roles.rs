@@ -1555,7 +1555,7 @@ mod tests {
 
         let adm = admin(&hub).await;
         let mut scoped = adm.clone();
-        scoped.scopes = Some(vec![TokenScope::Read, TokenScope::RUN]);
+        scoped.scopes = Some(vec![TokenScope::Read.into(), TokenScope::RUN.into()]);
         let error = hub
             .auth
             .create_role(&scoped, new_role(RoleKind::Space, "x", &["space.open"]))

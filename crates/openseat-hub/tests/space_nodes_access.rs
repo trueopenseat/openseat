@@ -20,6 +20,28 @@ fn nodes_seen(hub: &PlainHub, token: &str, space: &str) -> usize {
     reply.json()["nodes"].as_array().map_or(0, Vec::len)
 }
 
+/// A token of the account that made `token`, with this entry as its stored
+/// scope.
+fn entry_token(hub: &PlainHub, token: &str, entry: &str) -> String {
+    let body = serde_json::json!({"label": "entries", "scopes": ["read"]});
+    let made = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(token),
+        Some(&body.to_string()),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().parse().unwrap();
+    hub.runtime
+        .block_on(openseat_store::testing_roles::write_token_scopes(
+            &hub.app.store,
+            id,
+            &[entry],
+        ))
+        .unwrap();
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
 #[test]
 fn the_status_of_each_node_is_for_collaborators_and_above() {
     if !common::on_postgres() {
@@ -65,6 +87,17 @@ fn the_status_of_each_node_is_for_collaborators_and_above() {
             assert_eq!(seen_by_viewer, 0, "a viewer is not shown the nodes");
             assert_eq!(nodes_seen(&hub, &owner.token, "shared-app"), 1);
             assert_eq!(seen_by_collaborator, 1);
+            // A token shows the nodes only where its scope reads the log.
+            for (entry, seen) in [
+                ("space.runs.read:shared-app", 0),
+                ("space.logs.read:shared-app", 1),
+            ] {
+                let token = entry_token(&hub, &owner.token, entry);
+                hub.runtime
+                    .block_on(hub.app.store.beat(&id, Some(&published)))
+                    .unwrap();
+                assert_eq!(nodes_seen(&hub, &token, "shared-app"), seen, "{entry}");
+            }
             checked = true;
             break;
         }

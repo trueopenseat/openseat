@@ -61,10 +61,13 @@ use openseat_store::model::{Group, Millis, ServerRole, User};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::Addressing;
-use openseat_types::api::tokens::{Needed, TokenForm, TokenScope, is_connect_token_shape};
+use openseat_types::api::tokens::{
+    Needed, ScopeEntry, TokenForm, TokenScope, is_connect_token_shape,
+};
 use openseat_types::config::LocalSignIn;
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{SessionId, SpaceName, TokenId, UserId};
+use openseat_types::permissions::{Perm, ScopeGrant};
 use openseat_types::ports::{AccessDecider, Signer};
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
@@ -224,7 +227,7 @@ pub struct Principal {
     pub groups: Vec<Group>,
     /// The scopes of the token. `None` for a sign-in session, which may do
     /// whatever its user may.
-    pub scopes: Option<Vec<TokenScope>>,
+    pub scopes: Option<Vec<ScopeEntry>>,
     /// The sign-in session, when the request came with its cookie.
     pub session: Option<SessionId>,
     /// The token, when the request came with one.
@@ -356,34 +359,36 @@ impl Principal {
         )
     }
 
-    /// Whether the credential's scopes cover a request that needs `needed`
-    /// on `space`. This is only the scope: the role is checked with the
-    /// functions of [`access`].
+    /// What the credential's scope covers, with the roles of this request's
+    /// snapshot. The one way to ask.
+    pub fn grant(&self) -> ScopeGrant {
+        ScopeGrant::of_entries(self.scopes.as_deref(), self.roles.as_ref())
+    }
+
+    /// The legacy question, over the words of the scope alone: whether they
+    /// cover a request that needs `needed` on `space`. Only for the Connect
+    /// routes and the oracle; every other check asks [`Principal::grant`].
     pub fn allows(&self, needed: Needed, space: Option<&SpaceName>) -> bool {
-        match &self.scopes {
-            None => true,
-            Some(held) => TokenScope::allows(held, needed, space),
-        }
+        let Some(held) = &self.scopes else {
+            return true;
+        };
+        let words: Vec<TokenScope> = held
+            .iter()
+            .filter_map(|entry| match entry {
+                ScopeEntry::Word(word) => Some(word.clone()),
+                _ => None,
+            })
+            .collect();
+        TokenScope::allows(&words, needed, space)
     }
 
     /// Whether the credential may list, create and revoke tokens of its
-    /// user through the API: a session may, and a token whose scopes other than `run`
-    /// cover reading outside any space, as in stage 1 (`read`, `deploy`
-    /// for every space, `admin`). A token that only starts runs is handed
-    /// to a scheduler or a script; it must not be able to make itself a
-    /// longer life or revoke its owner's other tokens.
+    /// user through the API: a session may, and a token whose scope gives
+    /// `account.tokens`. A token that only starts runs is handed to a
+    /// scheduler or a script; it must not be able to make itself a longer
+    /// life or revoke its owner's other tokens.
     pub fn may_manage_tokens(&self) -> bool {
-        match &self.scopes {
-            None => true,
-            Some(held) => {
-                let without_run: Vec<TokenScope> = held
-                    .iter()
-                    .filter(|s| !matches!(s, TokenScope::Run { .. }))
-                    .cloned()
-                    .collect();
-                TokenScope::allows(&without_run, Needed::Read, None)
-            }
-        }
+        self.grant().covers(None).contains(Perm::AccountTokens)
     }
 
     /// As [`Principal::may_manage_tokens`], with `auth.forbidden` for a

@@ -934,6 +934,66 @@ mod tests {
         found
     }
 
+    /// What a credential's scope covers is asked through
+    /// `Principal::grant` only: an entry that names a permission or a role
+    /// has no legacy word. The oracles and the Connect routes are apart.
+    #[test]
+    fn scopes_are_asked_through_the_grant() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        let mut dirs: Vec<_> = std::fs::read_dir(&crates)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            // The types define the grant; the extension holds the Connect
+            // routes.
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|n| n != "openseat-types" && n != "openseat-ext-connect")
+            })
+            .map(|path| path.join("src"))
+            .collect();
+        while let Some(at) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&at) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(
+            files.len() > 200,
+            "the sources were not found: {}",
+            files.len()
+        );
+        let mut found = Vec::new();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if ["oracle.rs", "old_dashboard.rs", "tests.rs"].contains(&name.as_str()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            for pattern in ["of_scopes(", "TokenScope::allows(", ".allows(Needed::"] {
+                for line in lines_with(text, pattern) {
+                    found.push(format!("{}:{line} {pattern}", path.display()));
+                }
+            }
+        }
+        // The one place: `Principal::allows`, the legacy question itself.
+        let legacy = found
+            .iter()
+            .position(|at| at.contains("openseat-auth/src/lib.rs") && at.ends_with("::allows("));
+        if let Some(at) = legacy {
+            found.remove(at);
+        }
+        assert_eq!(found, Vec::<String>::new());
+    }
+
     #[test]
     fn no_file_of_the_api_but_the_table_checks_by_hand() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

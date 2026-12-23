@@ -11,7 +11,6 @@ use openseat_store::model::{
     SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::api::tokens::Needed;
 use openseat_types::id::{GroupId, SpaceId, UserId};
 use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
@@ -55,9 +54,7 @@ pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
 /// credential's scope covers it.
 pub(crate) fn require(actor: &Principal, perm: Perm) -> Result<()> {
     let holds = access::server_permissions(&actor.subject()).contains(perm);
-    let covered = openseat_types::permissions::ScopeGrant::of_scopes(actor.scopes.as_deref())
-        .covers(None)
-        .contains(perm);
+    let covered = actor.grant().covers(None).contains(perm);
     if holds && covered {
         Ok(())
     } else {
@@ -544,7 +541,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let allowed =
             access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current))
                 .contains(Perm::SpaceAccessManage)
-                && actor.allows(Needed::Deploy, Some(&space.name));
+                && actor
+                    .grant()
+                    .covers(Some(&space.name))
+                    .contains(Perm::SpaceAccessManage);
         if !allowed {
             return Err(Error::new(
                 ErrorCode::AuthForbidden,

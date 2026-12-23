@@ -835,7 +835,7 @@ mod tests {
             user,
             role,
             groups: Vec::new(),
-            scopes,
+            scopes: scopes.map(|words| words.into_iter().map(Into::into).collect()),
             session: None,
             token: None,
             signed_in_at: None,
@@ -863,7 +863,7 @@ mod tests {
         use openseat_types::api::tokens::TokenScope::{Admin as AdminScope, Read};
         let shows = |p: &Principal| {
             rules::holds_admin(&p.subject())
-                && openseat_types::permissions::ScopeGrant::of_scopes(p.scopes.as_deref())
+                && p.grant()
                     .covers(None)
                     .contains(openseat_types::permissions::Perm::ServerStatusRead)
         };

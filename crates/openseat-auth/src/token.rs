@@ -112,7 +112,11 @@ fn forbidden(message: &str) -> Error {
 }
 
 fn is_admin(principal: &Principal) -> bool {
-    crate::access::holds_admin(&principal.subject()) && principal.allows(Needed::Admin, None)
+    crate::admin::require(
+        principal,
+        openseat_types::permissions::Perm::ServerTokensManage,
+    )
+    .is_ok()
 }
 
 /// What an event says about a token: never its value or hash.

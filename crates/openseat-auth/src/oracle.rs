@@ -397,7 +397,7 @@ mod tests {
             },
             role: ServerRole::Publisher,
             groups: vec![],
-            scopes,
+            scopes: scopes.map(|words| words.into_iter().map(Into::into).collect()),
             session: None,
             token: None,
             signed_in_at: None,
@@ -581,6 +581,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The legacy words held as entries are asked through the grant and
+    /// decide as the old functions did.
+    #[test]
+    fn words_as_entries_decide_as_the_old_functions() {
+        let mut compared = 0;
+        for scopes in grid::scope_sets() {
+            let principal = credential(scopes.clone());
+            let grant = principal.grant();
+            for name in names() {
+                for needed in [Needed::Read, Needed::Deploy] {
+                    // What the word covers, by a permission only it gives.
+                    let perm = match needed {
+                        Needed::Read => Perm::SpaceOpen,
+                        _ => Perm::SpaceAccessManage,
+                    };
+                    let old = kept::allows_credential(scopes.as_deref(), needed, name.as_ref());
+                    let new = grant.covers(name.as_ref()).contains(perm);
+                    assert_eq!(new, old, "{scopes:?} {needed:?} {name:?}");
+                    compared += 1;
+                }
+            }
+            assert_eq!(
+                kept::may_manage_tokens(scopes.as_deref()),
+                principal.may_manage_tokens(),
+                "{scopes:?}"
+            );
+        }
+        assert_eq!(compared, 65 * 3 * 2);
     }
 
     #[test]

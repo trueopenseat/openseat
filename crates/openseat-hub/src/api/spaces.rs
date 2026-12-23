@@ -24,7 +24,7 @@ use openseat_types::api::spaces::{
 };
 use openseat_types::api::{Page, SpaceRole, Timestamp};
 use openseat_types::id::{SpaceId, UserId, VersionId};
-use openseat_types::permissions::{Perm, ScopeGrant};
+use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
@@ -475,7 +475,8 @@ pub async fn list_for(
             }
         }
         // A token limited to one space lists that space only.
-        if !ScopeGrant::of_scopes(p.scopes.as_deref())
+        if !p
+            .grant()
             .covers(Some(&space.name))
             .contains(Perm::SpaceOpen)
         {

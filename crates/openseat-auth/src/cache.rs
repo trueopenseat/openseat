@@ -18,9 +18,9 @@ use openseat_store::model::{
 use openseat_store::repo::{Store, StoreResult};
 use openseat_types::Result;
 use openseat_types::api::auth::TOKEN_PREFIX;
-use openseat_types::api::tokens::{Needed, TokenForm, TokenScope, is_connect_token_shape};
+use openseat_types::api::tokens::{ScopeEntry, TokenForm, is_connect_token_shape};
 use openseat_types::id::{ContentSessionId, SessionId, SpaceId, TokenId, UserId};
-use openseat_types::permissions::Perm;
+use openseat_types::permissions::{Perm, ScopeGrant};
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
     ContentSessionValue, Credential, HostSessionGrant, Place, PortFuture, ReturnPath, SessionScope,
@@ -193,7 +193,9 @@ struct SessionEntry {
 #[derive(Clone)]
 struct TokenEntry {
     token: Token,
-    scopes: Vec<TokenScope>,
+    /// The entries, not what they cover: an edit of a role counts at the
+    /// next request.
+    scopes: Vec<ScopeEntry>,
 }
 
 #[derive(Clone)]
@@ -212,7 +214,7 @@ struct SpaceEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoundToken {
     pub token: Token,
-    pub scopes: Vec<TokenScope>,
+    pub scopes: Vec<ScopeEntry>,
     pub user: User,
     pub groups: Vec<Group>,
 }
@@ -475,9 +477,13 @@ impl<D: AccessSource> AccessCache<D> {
         if is_change_token(&token) {
             return Ok(None);
         }
-        // A scope this release does not know makes the whole token unusable:
+        // An entry this release does not know makes the whole token unusable:
         // guessing what it meant could grant too much.
-        let scopes: Option<Vec<TokenScope>> = token.scopes.iter().map(|s| s.parse().ok()).collect();
+        let scopes: Option<Vec<ScopeEntry>> = token
+            .scopes
+            .iter()
+            .map(|s| ScopeEntry::parse_stored(s).ok())
+            .collect();
         Ok(scopes.map(|scopes| TokenEntry { token, scopes }))
     }
 
@@ -668,7 +674,7 @@ impl<D: AccessSource> AccessCache<D> {
     }
 
     /// The scopes of a token the proxy has just looked up.
-    fn cached_scopes(&self, id: TokenId) -> Option<Vec<TokenScope>> {
+    fn cached_scopes(&self, id: TokenId) -> Option<Vec<ScopeEntry>> {
         let hash = self
             .token_hashes
             .lock()
@@ -717,14 +723,8 @@ impl<D: AccessSource> AccessCache<D> {
                     return AccessDecision::Deny;
                 }
             }
-            Credential::Token { id } => {
-                let covered = self.cached_scopes(id).is_some_and(|scopes| {
-                    TokenScope::allows(&scopes, Needed::Read, Some(&entry.space.name))
-                });
-                if !covered {
-                    return AccessDecision::Deny;
-                }
-            }
+            // What a token's entries open is asked below, with the roles.
+            Credential::Token { .. } => {}
         }
         let user = match self.enabled_user(viewer.user_id).await {
             Lookup::Found(user) => user,
@@ -736,6 +736,16 @@ impl<D: AccessSource> AccessCache<D> {
         let Some(roles) = self.roles_now() else {
             return AccessDecision::Unavailable;
         };
+        if let Credential::Token { id } = viewer.credential {
+            let covered = self.cached_scopes(id).is_some_and(|scopes| {
+                ScopeGrant::of_entries(Some(&scopes), roles.as_ref())
+                    .covers(Some(&entry.space.name))
+                    .contains(Perm::SpaceOpen)
+            });
+            if !covered {
+                return AccessDecision::Deny;
+            }
+        }
         let subject = Subject::new(
             user.user.id,
             user.user.role,
