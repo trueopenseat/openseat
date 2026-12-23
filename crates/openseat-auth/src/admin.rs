@@ -7,7 +7,8 @@ use crate::local::{ONE_TIME_PASSWORD_LIFE, OneTimePassword};
 use crate::permissions::Act;
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
-    AccessRule, Group, LOCAL_SOURCE, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
+    AccessRule, Group, GroupWrite, LOCAL_SOURCE, Principal as RulePrincipal, ServerRole, Space,
+    SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::tokens::Needed;
@@ -410,10 +411,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
             name: name.to_owned(),
             source: LOCAL_SOURCE.to_owned(),
         };
-        let store = &self.inner.store;
-        store.insert_group(&group).await.map_err(db)?;
-        store
-            .set_group_members(group.id, members, now)
+        // The row and its members in one transaction.
+        self.inner
+            .store
+            .write_group(GroupWrite {
+                group: &group,
+                create: true,
+                members: Some(members),
+                role: None,
+            })
             .await
             .map_err(db)?;
         self.inner.cache.invalidate_groups();
@@ -449,11 +455,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         group.name = name.to_owned();
         group.revision = revision;
         group.updated_at = now;
-        let group = store.update_group(&group).await.map_err(db)?;
-        store
-            .set_group_members(group.id, members, now)
+        // The row and its members in one transaction.
+        let written = store
+            .write_group(GroupWrite {
+                group: &group,
+                create: false,
+                members: Some(members),
+                role: None,
+            })
             .await
             .map_err(db)?;
+        group.revision = written.revision;
         self.inner.cache.invalidate_groups();
         self.record(
             self.event_by("group.updated", actor)

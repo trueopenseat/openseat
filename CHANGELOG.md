@@ -170,7 +170,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   role deleted while it is given leaves nothing that names it. The rebuild
   of spaces leaves out of its answer a space the reader cannot open.
   `openseat-hub check` names a group that holds `admin` while the key is
-  off. Upgrade notes are in `docs/upgrade.md`.
+  off. A group's name, members and role are written together: a request
+  that fails changes nothing. A first deployment checks its project file's
+  `[access] visibility` again as it applies it, and fails when the
+  visibility the space keeps does not allow `identity = "start"`. Upgrade
+  notes are in `docs/upgrade.md`.
 
 - The database holds the roles (migration 39): the six roles of today in
   a table `roles`, a revision that moves with every change of a role, and

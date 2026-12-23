@@ -5,9 +5,9 @@
 //! the feature `testing`.
 
 use super::{T0, group};
-use crate::model::{MAX_ROLES_PER_KIND, RolePerms, RoleRow, RoleUse};
+use crate::model::{GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, RolePerms, RoleRow, RoleUse};
 use crate::repo::{GroupRepo, RoleRepo, Store, StoreError};
-use openseat_types::id::GroupId;
+use openseat_types::id::{GroupId, UserId};
 use openseat_types::permissions::{Perm, PermSet, Reach, RoleKind, SEEDED};
 
 /// A custom space role.
@@ -502,6 +502,158 @@ pub async fn a_group_holds_one_server_role_given_on_the_revisions_read<S: Store>
     store.insert_group(&plain).await.unwrap();
     store.delete_group(plain.id, plain.revision).await.unwrap();
     assert_eq!(store.access_revision().await.unwrap(), held + 1);
+}
+
+/// A group's row, members and server role are written together, or none of
+/// them is.
+pub async fn a_group_s_row_members_and_role_are_written_together<S: Store>(store: &S) {
+    use crate::conformance::user;
+    let (ada, bob) = (user("ada"), user("bob"));
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+    let before = store.access_revision().await.unwrap();
+    let support = group("support");
+    let both = [ada.id, bob.id];
+    let made = GroupWrite {
+        group: &support,
+        create: true,
+        members: Some(&both),
+        role: Some(Some(("publisher", 1))),
+    };
+    // A role changed meanwhile, or a member that is no account: no group.
+    let stale = GroupWrite {
+        role: Some(Some(("publisher", 2))),
+        ..made
+    };
+    assert_eq!(store.write_group(stale).await, Err(StoreError::Conflict));
+    let strangers = [ada.id, UserId::new()];
+    let strange = GroupWrite {
+        members: Some(&strangers),
+        ..made
+    };
+    assert!(store.write_group(strange).await.is_err());
+    assert_eq!(store.group(support.id).await.unwrap(), None);
+    assert_eq!(store.group_server_roles().await.unwrap(), []);
+    assert_eq!(store.access_revision().await.unwrap(), before);
+
+    let written = store.write_group(made).await.unwrap();
+    assert_eq!(
+        written,
+        GroupWritten {
+            revision: support.revision,
+            access_revision: Some(before + 1),
+        }
+    );
+    assert_eq!(
+        store.group(support.id).await.unwrap(),
+        Some(support.clone())
+    );
+    let members = async |s: &S| -> Vec<UserId> {
+        let listed = s.list_group_members(support.id).await.unwrap();
+        listed.into_iter().map(|u| u.id).collect()
+    };
+    assert_eq!(members(store).await, both);
+
+    let mut renamed = support.clone();
+    renamed.name = "helpers".to_owned();
+    renamed.updated_at = T0 + 1;
+    let only = [bob.id];
+    let change = GroupWrite {
+        group: &renamed,
+        create: false,
+        members: Some(&only),
+        role: Some(None),
+    };
+    // A refused write leaves the name, the members and the role.
+    let mut ahead = renamed.clone();
+    ahead.revision += 1;
+    let mut ghost = renamed.clone();
+    ghost.id = GroupId::new();
+    for (refused, why) in [
+        (
+            GroupWrite {
+                group: &ahead,
+                ..change
+            },
+            Some(StoreError::Conflict),
+        ),
+        (
+            GroupWrite {
+                group: &ghost,
+                ..change
+            },
+            Some(StoreError::NotFound),
+        ),
+        (
+            GroupWrite {
+                role: Some(Some(("publisher", 2))),
+                ..change
+            },
+            Some(StoreError::Conflict),
+        ),
+        (
+            GroupWrite {
+                members: Some(&strangers),
+                ..change
+            },
+            None,
+        ),
+    ] {
+        let answer = store.write_group(refused).await;
+        match why {
+            Some(why) => assert_eq!(answer, Err(why)),
+            None => assert!(answer.is_err()),
+        }
+    }
+    assert_eq!(
+        store.group(support.id).await.unwrap(),
+        Some(support.clone())
+    );
+    assert_eq!(members(store).await, both);
+    assert_eq!(
+        store.group_server_roles().await.unwrap(),
+        [(support.id, "publisher".to_owned())]
+    );
+    assert_eq!(store.access_revision().await.unwrap(), before + 1);
+
+    let written = store.write_group(change).await.unwrap();
+    assert_eq!(
+        written,
+        GroupWritten {
+            revision: support.revision + 1,
+            access_revision: Some(before + 2),
+        }
+    );
+    renamed.revision += 1;
+    assert_eq!(
+        store.group(support.id).await.unwrap(),
+        Some(renamed.clone())
+    );
+    assert_eq!(members(store).await, only);
+    assert_eq!(store.group_server_roles().await.unwrap(), []);
+
+    // The row and members alone: the role stays, and no revision of access
+    // moves.
+    let held = store
+        .set_group_server_role(support.id, renamed.revision, Some(("viewer", 1)), T0 + 2)
+        .await
+        .unwrap();
+    renamed.revision = held.revision;
+    renamed.updated_at = T0 + 3;
+    let alone = GroupWrite {
+        group: &renamed,
+        create: false,
+        members: Some(&both),
+        role: None,
+    };
+    let written = store.write_group(alone).await.unwrap();
+    assert_eq!(written.access_revision, None);
+    assert_eq!(members(store).await, both);
+    assert_eq!(
+        store.group_server_roles().await.unwrap(),
+        [(support.id, "viewer".to_owned())]
+    );
+    assert_eq!(store.access_revision().await.unwrap(), held.access_revision);
 }
 
 /// A custom key is given to an account and to a rule, and read back; the

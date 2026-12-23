@@ -34,8 +34,8 @@ use openseat_types::params::ParamDecls;
 use openseat_types::plan::{EnvironmentPlan, PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::{
-    EffectiveSettings, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule, check_variants,
-    with_typed_variants,
+    EffectiveSettings, Identity, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule,
+    check_variants, with_typed_variants,
 };
 use openseat_types::shared::files as shared_files;
 use serde_json::json;
@@ -1874,12 +1874,7 @@ impl<S: Store + 'static> Deployer<S> {
                 )
             })?;
         }
-        crate::change::per_user_needs_sign_in(settings.identity, visibility).map_err(|e| {
-            Error::new(
-                ErrorCode::PlanInvalidProjectFile,
-                format!("{}: {}", project::FILE_NAME, e.message),
-            )
-        })?;
+        per_user_fits(settings.identity, visibility)?;
         if let Some(asked) = project.access.visibility
             && !first
             && asked != space.visibility
@@ -2921,39 +2916,11 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
 
-        // The plan asked the check of `public` spaces; the protections it
-        // reads may have been found missing since (C50). Asked again here,
-        // where the visibility is applied: a refusal keeps the space's
-        // visibility and the deployment goes on.
-        let mut visibility = planned.project.access.visibility.filter(|_| first);
-        if visibility == Some(Visibility::Public)
-            && self.space(space_id).await?.visibility != Visibility::Public
-            && let Err(e) = self.check_public()
-        {
-            run.log.hub(&format!(
-                "{}: `[access] visibility = \"public\"` was not applied: {}; the space keeps its visibility",
-                project::FILE_NAME,
-                e.message
-            ));
-            visibility = None;
-        }
-
-        // Asked again where the visibility is applied: the deployer's roles
-        // may have changed since the plan.
-        if let Some(asked) = visibility
-            && self.space(space_id).await?.visibility != asked
-            && !self
-                .may_set_visibility(run.row.user_id, space_id, asked)
-                .await
-        {
-            run.log.hub(
-                "notice: `[access] visibility` in the project file was not applied: the \
-                 account that deployed may not open the space to everyone, or close it again; \
-                 the space keeps its visibility. An owner of the space can change it under \
-                 Access",
-            );
-            visibility = None;
-        }
+        // The visibility the project file asks for, and whether the log
+        // already says that a refusal kept the space's own.
+        let asked = planned.project.access.visibility.filter(|_| first);
+        let mut said_public = false;
+        let mut said_account = false;
 
         let mut switched = false;
         let mut before = self.space(space_id).await?;
@@ -3018,8 +2985,49 @@ impl<S: Store + 'static> Deployer<S> {
                 space.title = Some(title.clone());
             }
             // `[access]` applies only to a space that has never served.
-            if let Some(visibility) = visibility {
-                space.visibility = visibility;
+            // The plan's checks are made again here, each try against the
+            // row it has just read: the space, the deployer's roles and
+            // the Hub's protections may have changed since. A refusal
+            // keeps the space's visibility and the deployment goes on.
+            let mut apply = asked;
+            // The check of `public` spaces (C50).
+            if apply == Some(Visibility::Public)
+                && space.visibility != Visibility::Public
+                && let Err(e) = self.check_public()
+            {
+                if !std::mem::replace(&mut said_public, true) {
+                    run.log.hub(&format!(
+                        "{}: `[access] visibility = \"public\"` was not applied: {}; the space keeps its visibility",
+                        project::FILE_NAME,
+                        e.message
+                    ));
+                }
+                apply = None;
+            }
+            if let Some(to) = apply
+                && space.visibility != to
+                && !self.may_set_visibility(run.row.user_id, space_id, to).await
+            {
+                if !std::mem::replace(&mut said_account, true) {
+                    run.log.hub(
+                        "notice: `[access] visibility` in the project file was not applied: the \
+                         account that deployed may not open the space to everyone, or close it \
+                         again; the space keeps its visibility. An owner of the space can change \
+                         it under Access",
+                    );
+                }
+                apply = None;
+            }
+            if let Some(to) = apply {
+                space.visibility = to;
+            }
+            // What the space keeps has to suit the settings, as the plan
+            // requires of the visibility it expected.
+            if let Err(e) = per_user_fits(planned.settings.identity, space.visibility) {
+                // Nothing of the refused deployment stays, as when the
+                // plan refuses it.
+                let _ = inner.store.delete_version(version.id, self.now()).await;
+                return Err(e);
             }
             space.updated_at = self.now();
             // For a job the version becomes active and its output current
@@ -4975,6 +4983,17 @@ impl Drop for Locking<'_> {
             locked(self.set).remove(&id);
         }
     }
+}
+
+/// [`crate::change::per_user_needs_sign_in`] as a deployment says it: a
+/// fault of the project file.
+fn per_user_fits(identity: Identity, visibility: Visibility) -> Result<()> {
+    crate::change::per_user_needs_sign_in(identity, visibility).map_err(|e| {
+        Error::new(
+            ErrorCode::PlanInvalidProjectFile,
+            format!("{}: {}", project::FILE_NAME, e.message),
+        )
+    })
 }
 
 /// A visibility as the project file and the API write it.
