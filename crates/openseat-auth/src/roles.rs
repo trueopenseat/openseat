@@ -319,6 +319,30 @@ impl<S: Store + Clone + 'static> Auth<S> {
             Some(given) => parse_permissions(kind, given)?,
             None => old_perms,
         };
+        // AC-12: a space role that a server role (other than `admin`)
+        // reaches every space with holds read permissions only, so an edit
+        // that adds more is refused, as a choice of such a role is.
+        if kind == RoleKind::Space
+            && !permissions
+                .difference(PermSet::all().of_class(Class::Read))
+                .is_empty()
+        {
+            let snapshot = self.roles()?;
+            let holders: Vec<String> = snapshot
+                .server_roles()
+                .filter(|entry| entry.key != "admin")
+                .filter(|entry| entry.every_space_key.as_deref() == Some(old.key.as_str()))
+                .map(|entry| format!("`{}`", entry.name))
+                .collect();
+            if !holders.is_empty() {
+                return Err(invalid(format!(
+                    "`{}` is the every-space role of {}, which may hold read permissions only. \
+                     Give it read permissions only, or choose another every-space role first.",
+                    old.name,
+                    holders.join(", ")
+                )));
+            }
+        }
         let reach_name = match &change.reach {
             Some(name) => Some(name.clone()),
             None => match old.reach.as_deref() {
@@ -1192,6 +1216,77 @@ mod tests {
                 opened.revision,
                 Visibility::Private,
                 &current,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_space_role_that_reaches_every_space_cannot_be_edited_to_hold_more_than_reads() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Space, "log-reader", LOG_READER))
+            .await
+            .unwrap();
+        let mut auditor = new_role(RoleKind::Server, "auditor", &[]);
+        auditor.every_space = Some("log-reader".to_owned());
+        hub.auth.create_role(&adm, auditor).await.unwrap();
+        let mut more: Vec<String> = LOG_READER.iter().map(|p| (*p).to_owned()).collect();
+        more.push("space.deploy".to_owned());
+        let error = hub
+            .auth
+            .update_role(
+                &adm,
+                RoleKind::Space,
+                "log-reader",
+                1,
+                RoleChange {
+                    permissions: Some(more.clone()),
+                    ..RoleChange::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleInvalid, "{error}");
+        assert!(error.message.contains("`auditor`"), "{}", error.message);
+        // Nothing changed, and an edit that stays within reads is fine.
+        let unchanged = hub
+            .store
+            .role_by_name(RoleKind::Space, "log-reader")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.revision, 1);
+        let fewer: Vec<String> = LOG_READER[..2].iter().map(|p| (*p).to_owned()).collect();
+        hub.auth
+            .update_role(
+                &adm,
+                RoleKind::Space,
+                "log-reader",
+                1,
+                RoleChange {
+                    permissions: Some(fewer),
+                    ..RoleChange::default()
+                },
+            )
+            .await
+            .unwrap();
+        // A role no server role reaches every space with may hold more.
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Space, "deployer", &["space.open"]))
+            .await
+            .unwrap();
+        hub.auth
+            .update_role(
+                &adm,
+                RoleKind::Space,
+                "deployer",
+                1,
+                RoleChange {
+                    permissions: Some(more),
+                    ..RoleChange::default()
+                },
             )
             .await
             .unwrap();

@@ -12,7 +12,7 @@ use openseat_store::model::{
 };
 use openseat_store::repo::{RoleRepo, Store, StoreError, StoreResult};
 use openseat_types::id::{GroupId, UserId};
-use openseat_types::permissions::{Kind, Perm, PermSet, Reach, RoleKind, SEEDED};
+use openseat_types::permissions::{Class, Kind, Perm, PermSet, Reach, RoleKind, SEEDED};
 use openseat_types::project::Visibility;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -170,7 +170,16 @@ impl RoleSnapshot {
                 "" => PermSet::EMPTY,
                 key => resolve(key),
             };
+            // AC-12: only `admin` may reach every space with more than
+            // read permissions. A role held in the rows that holds more
+            // (an edit that an older release let through) gives its
+            // read permissions only.
             let every_space = role.every_space.as_deref().map_or(PermSet::EMPTY, &resolve);
+            let every_space = if role.key == "admin" {
+                every_space
+            } else {
+                every_space.intersection(PermSet::all().of_class(Class::Read))
+            };
             server.insert(
                 role.key.clone(),
                 ServerRoleEntry {
@@ -1092,6 +1101,41 @@ pub(crate) mod tests {
         ));
         let snap = RoleSnapshot::from_rows(&rows, &[], 2, false);
         assert!(snap.server(K5).unwrap().reach.is_empty());
+    }
+
+    #[test]
+    fn a_role_that_reaches_every_space_gives_its_read_permissions_only_unless_it_is_admin() {
+        // Rows that already hold the bad state: a space role used as the
+        // every-space role of a server role holds a permission that writes.
+        let mut rows = seeded_rows();
+        rows.push(row(
+            RoleKind::Space,
+            K2,
+            "deployer",
+            PermSet::of(&[Perm::SpaceOpen, Perm::SpaceLogsRead, Perm::SpaceDeploy]),
+            None,
+            None,
+        ));
+        rows.push(row(
+            RoleKind::Server,
+            K3,
+            "auditor",
+            PermSet::EMPTY,
+            Some("viewer"),
+            Some(K2),
+        ));
+        let snap = RoleSnapshot::from_rows(&rows, &[], 2, false);
+        assert_eq!(
+            snap.server(K3).unwrap().every_space,
+            PermSet::of(&[Perm::SpaceOpen, Perm::SpaceLogsRead])
+        );
+        // `admin` keeps the whole of its every-space role.
+        assert!(
+            snap.server("admin")
+                .unwrap()
+                .every_space
+                .contains(Perm::SpaceDeploy)
+        );
     }
 
     #[test]
