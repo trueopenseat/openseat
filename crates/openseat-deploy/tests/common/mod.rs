@@ -522,6 +522,32 @@ impl Environments for Scripted {
     }
 }
 
+/// A check of a project file's visibility with scripted answers.
+pub struct Answers {
+    left: Mutex<std::collections::VecDeque<bool>>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Answers {
+    /// How many times it was asked.
+    pub fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl openseat_deploy::MaySetVisibility for Answers {
+    fn may_set_visibility(
+        &self,
+        _: UserId,
+        _: SpaceId,
+        _: openseat_types::project::Visibility,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answer = self.left.lock().unwrap().pop_front().unwrap_or(false);
+        Box::pin(async move { answer })
+    }
+}
+
 /// The name of the one backend of these tests.
 pub const DEFAULT: &str = "default";
 
@@ -738,6 +764,9 @@ pub struct Host {
     /// Whether the deployer is given a check of `public` spaces that
     /// lets every one through, as a deployer without a Hub is (C50).
     pub allow_public: bool,
+    /// The deployer's check of a project file's visibility. There are no
+    /// accounts' roles to ask here: every one is let through.
+    pub visibility_check: Arc<dyn openseat_deploy::MaySetVisibility>,
 }
 
 /// One Hub process as far as deploying goes.
@@ -883,6 +912,7 @@ impl Hub {
             registry: Arc::new(registry),
             dispatch: DispatchOptions::default(),
             allow_public: true,
+            visibility_check: openseat_deploy::allow_visibility(),
         }
     }
 
@@ -892,6 +922,18 @@ impl Hub {
         let mut host = Self::host(Registry::builtin().unwrap()).await;
         host.dispatch = dispatch;
         Self::on(host, config)
+    }
+
+    /// A Hub whose check of a project file's visibility answers as
+    /// `answers` say, one for each time it is asked, and no after them.
+    pub async fn with_visibility_answers(answers: &[bool]) -> (Self, Arc<Answers>) {
+        let mut host = Self::host(Registry::builtin().unwrap()).await;
+        let check = Arc::new(Answers {
+            left: Mutex::new(answers.iter().copied().collect()),
+            asked: Default::default(),
+        });
+        host.visibility_check = check.clone();
+        (Self::on(host, config()), check)
     }
 
     /// A Hub whose deployer was given no check of `public` spaces.
@@ -1000,8 +1042,7 @@ impl Hub {
             layout: host.layout.clone(),
             config,
         });
-        // There are no accounts' roles to ask here.
-        deployer.set_may_set_visibility(openseat_deploy::allow_visibility());
+        deployer.set_may_set_visibility(host.visibility_check.clone());
         // A deployer without a Hub lets every space be public, and every
         // space move, explicitly.
         if host.allow_public {

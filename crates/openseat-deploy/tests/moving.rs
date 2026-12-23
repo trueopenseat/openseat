@@ -3430,6 +3430,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
             registry,
             dispatch,
             allow_public,
+            visibility_check,
         } = host;
         drop(store);
         let mut opened = None;
@@ -3457,6 +3458,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
             registry,
             dispatch,
             allow_public,
+            visibility_check,
         };
         // What waited is let go: the next Hub's calls go through.
         for op in [

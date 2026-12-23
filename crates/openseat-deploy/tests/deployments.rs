@@ -171,6 +171,99 @@ async fn deployed(
     (space, version)
 }
 
+/// A space with this visibility that was never deployed.
+async fn open_as(hub: &Hub, name: &str, visibility: Visibility) -> openseat_store::model::Space {
+    let mut space = hub.space(name).await;
+    space.visibility = visibility;
+    hub.store.update_space(&space).await.unwrap()
+}
+
+const NOT_APPLIED: &str = "`[access] visibility` in the project file was not applied";
+
+/// The check is asked again where the visibility is applied: an account
+/// that may no longer set it by then does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visibility_refused_at_the_activation_is_not_applied() {
+    let (hub, check) = Hub::with_visibility_answers(&[true, false]).await;
+    let space = hub.space("sales").await;
+    let project = project("sales", "[access]\nvisibility = \"all_users\"\n");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded);
+    assert_eq!(check.asked(), 2);
+    assert_eq!(hub.reload(space.id).await.visibility, Visibility::Private);
+    let said = hub.log_lines(begun.id);
+    assert_eq!(
+        said.iter()
+            .filter(|line| line.contains(NOT_APPLIED))
+            .count(),
+        1,
+        "{said:?}"
+    );
+}
+
+/// The row is changed between the activation's read and its write: the
+/// next try asks against the row it reads then, so a space made private
+/// meanwhile is not opened again unchecked, though the plan had nothing
+/// to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_closed_during_the_activation_is_not_opened_again_unchecked() {
+    let (hub, check) = Hub::with_visibility_answers(&[]).await;
+    let space = open_as(&hub, "sales", Visibility::AllUsers).await;
+    let project = project("sales", "[access]\nvisibility = \"all_users\"\n");
+    hub.backend.hold_prepare(true);
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    hub.store.hold("update_space", 1);
+    hub.backend.hold_prepare(false);
+    hub.until("the activation's write", || async {
+        hub.store.held("update_space") == 1
+    })
+    .await;
+    assert_eq!(check.asked(), 0);
+    // The owner's write, past the gate.
+    let mut row = hub.reload(space.id).await;
+    assert_eq!(row.active_version_id, None);
+    row.visibility = Visibility::Private;
+    hub.store.inner.update_space(&row).await.unwrap();
+    hub.store.let_go("update_space");
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded);
+    assert_eq!(check.asked(), 1);
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert!(stored.active_version_id.is_some());
+}
+
+/// The visibility a refusal keeps has to suit the settings as the plan's
+/// does: one instance per user is not activated on a public space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_at_the_activation_that_keeps_a_space_public_fails_it_for_one_instance_per_user()
+{
+    let (hub, _) = Hub::with_visibility_answers(&[true, false]).await;
+    let space = open_as(&hub, "sales", Visibility::Public).await;
+    let project = project(
+        "sales",
+        "[access]\nvisibility = \"all_users\"\n\n[session]\nidentity = \"start\"\n",
+    );
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::PlanInvalidProjectFile));
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert!(
+        error
+            .message
+            .contains("`identity = \"start\"` cannot be used on a space with"),
+        "{}",
+        error.message
+    );
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.visibility, Visibility::Public);
+    assert_eq!(stored.active_version_id, None);
+    assert!(hub.store.list_versions(space.id).await.unwrap().is_empty());
+}
+
 /// A version deleted after it is stored and before it becomes active, as
 /// a writer between the two would delete it: the deployment ends
 /// interrupted and asks to deploy again, and the version before stays
