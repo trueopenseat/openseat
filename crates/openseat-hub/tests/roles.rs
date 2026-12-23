@@ -718,6 +718,39 @@ async fn a_put_that_changes_nothing_is_refused_on_a_stale_revision() {
     );
 }
 
+/// `PUT /access` compares `If-Match` with the space it reads before any
+/// check of the body: a revision ahead is a conflict, whatever the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_of_access_on_a_revision_ahead_is_a_conflict_before_any_check() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "owner", "publisher").await;
+    let space = make_space(&f, &owner, "sales").await;
+    let body = serde_json::json!({
+        "visibility": "private",
+        "rules": [{"principal_kind": "user", "principal": "nobody", "role": "viewer"}],
+    });
+    let path = "/api/v1/spaces/sales/access";
+    let ahead = call(
+        &f,
+        "PUT",
+        path,
+        &owner,
+        Some(space.revision + 1),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(
+        ahead.outcome(),
+        (409, Some("conflict.revision")),
+        "{:?}",
+        ahead.json()
+    );
+    // At the revision read, the body is what is refused.
+    let read = call(&f, "PUT", path, &owner, Some(space.revision), body).await;
+    assert_ne!(read.outcome(), (409, Some("conflict.revision")));
+    assert!(read.status.is_client_error(), "{:?}", read.json());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_group_is_given_a_role_by_the_route() {
     let f = fixture().await;

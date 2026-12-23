@@ -296,6 +296,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(old) = store.role_by_name(kind, name).await.map_err(db)? else {
             return Err(not_found("role with this name"));
         };
+        crate::admin::at_revision(old.revision, revision)?;
         if old.locked {
             return Err(locked(&old));
         }
@@ -407,7 +408,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
         row.permissions = RolePerms::Set(permissions);
         row.reach = reach;
         row.every_space = every_space;
-        row.revision = revision;
         row.updated_at = now;
         let written = match store.update_role(&row).await {
             Ok(written) => written,

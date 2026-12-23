@@ -173,8 +173,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   off. A group's name, members and role are written together: a request
   that fails changes nothing. A first deployment checks its project file's
   `[access] visibility` again as it applies it, and fails when the
-  visibility the space keeps does not allow `identity = "start"`. Upgrade
-  notes are in `docs/upgrade.md`.
+  visibility the space keeps does not allow `identity = "start"`. A change
+  whose `If-Match` is not the revision of what it changes, ahead of it
+  included, is refused with `conflict.revision` before any other check.
+  Deleting a group, and making one with a role and members, need what
+  removing and adding those members one by one needs. Upgrade notes are in
+  `docs/upgrade.md`.
 
 - The database holds the roles (migration 39): the six roles of today in
   a table `roles`, a revision that moves with every change of a role, and

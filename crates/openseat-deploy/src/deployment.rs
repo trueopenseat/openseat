@@ -2945,6 +2945,16 @@ impl<S: Store + 'static> Deployer<S> {
                         .as_ref()
                         .is_none_or(|ends| now.backend.as_deref() == Some(&ends.to)))
         };
+        // Who the version's settings start an instance for. These are what
+        // is written, which kept settings read at the start may make other
+        // than the plan's.
+        let identity = started
+            .settings
+            .clone()
+            .or(planned.plan.defaults())
+            .session
+            .identity
+            .unwrap_or(Identity::Header);
         for attempt in 0..CAS_ATTEMPTS {
             if attempt > 0 {
                 // Another member may be writing the space's row: a
@@ -3023,7 +3033,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             // What the space keeps has to suit the settings, as the plan
             // requires of the visibility it expected.
-            if let Err(e) = per_user_fits(planned.settings.identity, space.visibility) {
+            if let Err(e) = per_user_fits(identity, space.visibility) {
                 // Nothing of the refused deployment stays, as when the
                 // plan refuses it.
                 let _ = inner.store.delete_version(version.id, self.now()).await;
