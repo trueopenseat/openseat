@@ -449,3 +449,32 @@ async fn a_name_that_cannot_be_read_after_the_write_does_not_lose_the_change() {
         hub.store.access_revision().await.unwrap()
     );
 }
+
+/// A group made with no role: each member is held to what adding one later
+/// is held to, or the actor could neither remove the member nor delete the
+/// group again.
+#[tokio::test]
+async fn a_group_made_without_a_role_takes_only_members_the_actor_may_add() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let member = hub.user("member", ServerRole::Viewer).await;
+    let members = [member.id, cast.admin.user.id];
+    for with_role in [false, true] {
+        let error = if with_role {
+            hub.auth
+                .create_group_with_role(&cast.manager, "helpers", &members, None)
+                .await
+        } else {
+            hub.auth
+                .create_group(&cast.manager, "helpers", &members)
+                .await
+        }
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleTargetExceeds, "{error}");
+        assert_eq!(hub.store.group_by_name("helpers").await.unwrap(), None);
+    }
+    hub.auth
+        .create_group(&cast.manager, "helpers", &[member.id])
+        .await
+        .unwrap();
+}

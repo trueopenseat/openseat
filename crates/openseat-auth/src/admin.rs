@@ -415,7 +415,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         check_name("group", name)?;
         self.not_a_provider_group_name(name)?;
         // A new group holds no role and is named by no rule, so its members
-        // gain nothing by it.
+        // gain nothing by it. They are still held to what adding one later
+        // is held to (AC-18): the actor must be able to take them out and
+        // to delete the group.
+        self.require_new_members(actor, members).await?;
         let now = self.now();
         let group = Group {
             id: GroupId::new(),

@@ -277,6 +277,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
+    /// Each member of a group about to be made is held to what adding one
+    /// to a group is held to (AC-18). An id of no account fails the write.
+    pub(crate) async fn require_new_members(
+        &self,
+        actor: &Principal,
+        members: &[UserId],
+    ) -> Result<()> {
+        for id in members {
+            if let Some(user) = self.inner.store.user(*id).await.map_err(db)? {
+                self.require_target_within(actor, user.id, &user.name, Act::Other, "group.members")
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// The actor may give what the group gives its members: its server
     /// role, and the role of each rule that names it, in that space.
     async fn require_group_grants(
@@ -444,14 +460,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.require_roles_readable_everywhere().await?;
         crate::admin::check_name("group", name)?;
         let planned = self.plan_group_role(actor, name, None, role).await?;
-        // Each member is held to what adding one to a group with a role is
-        // held to (AC-18). An id of no account fails the write.
-        for id in members {
-            if let Some(user) = self.inner.store.user(*id).await.map_err(db)? {
-                self.require_target_within(actor, user.id, &user.name, Act::Other, "group.members")
-                    .await?;
-            }
-        }
+        self.require_new_members(actor, members).await?;
         self.not_a_provider_group_name(name)?;
         let now = self.now();
         let group = Group {
