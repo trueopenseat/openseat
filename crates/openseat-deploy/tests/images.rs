@@ -496,7 +496,7 @@ async fn a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it() {
     ] {
         let e = hub
             .deployer
-            .start_rebuild(admin, request.clone())
+            .start_rebuild(admin, request.clone(), &|_| true)
             .await
             .unwrap_err();
         assert_eq!(e.code, code, "{request:?}: {e}");
@@ -505,7 +505,7 @@ async fn a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it() {
         .set_images(vec![missing, image("other", 'b', &["3.12"])]);
     let e = hub
         .deployer
-        .start_rebuild(admin, by_image("default"))
+        .start_rebuild(admin, by_image("default"), &|_| true)
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
@@ -517,7 +517,7 @@ async fn a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it() {
     ]);
     let started = hub
         .deployer
-        .start_rebuild(admin, by_image("default"))
+        .start_rebuild(admin, by_image("default"), &|_| true)
         .await
         .unwrap();
     let names: Vec<&str> = started.spaces.iter().map(|s| s.space.as_str()).collect();
@@ -540,7 +540,7 @@ async fn a_rebuild_by_image_takes_the_spaces_on_an_older_id_of_it() {
     // Again: no space is left on an older id of `default`.
     let again = hub
         .deployer
-        .start_rebuild(admin, by_image("default"))
+        .start_rebuild(admin, by_image("default"), &|_| true)
         .await
         .unwrap();
     assert!(again.spaces.is_empty(), "{again:?}");
@@ -571,7 +571,7 @@ async fn a_space_moved_onto_the_current_id_before_its_turn_is_skipped() {
     .await;
     let started = hub
         .deployer
-        .start_rebuild(admin, by_image("default"))
+        .start_rebuild(admin, by_image("default"), &|_| true)
         .await
         .unwrap();
     let names: Vec<&str> = started.spaces.iter().map(|s| s.space.as_str()).collect();
@@ -609,7 +609,7 @@ async fn a_deployment_that_ends_between_the_rebuild_s_look_and_its_deployment_is
     hub.store.hold("version_source", 1);
     let started = hub
         .deployer
-        .start_rebuild(admin, by_image("default"))
+        .start_rebuild(admin, by_image("default"), &|_| true)
         .await
         .unwrap();
     hub.until("the rebuild's look at the space", || async {
@@ -672,7 +672,7 @@ async fn a_rebuild_that_cannot_take_its_second_look_cancels_and_looks_again() {
     })));
     let started = hub
         .deployer
-        .start_rebuild(admin, by_image("default"))
+        .start_rebuild(admin, by_image("default"), &|_| true)
         .await
         .unwrap();
     hub.until("the rebuild's second look", || async {

@@ -15,6 +15,7 @@ use openseat_types::api::sources::{
     repository_problem,
 };
 use openseat_types::event::{Event, EventSink};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
@@ -177,6 +178,28 @@ pub async fn put_noting(
     // A stolen automation token must not be able to point a space at
     // another repository (B14).
     caller.p.require_recent_sign_in(now)?;
+    // The first deployment that following makes applies the project file's
+    // visibility, so a credential that may not give it does not turn
+    // following on for a space never deployed (AC-18).
+    if body.follow
+        && granted.space.active_version_id.is_none()
+        && !caller
+            .p
+            .grant()
+            .covers(Some(&granted.space.name))
+            .contains(Perm::SpaceAccessManage)
+    {
+        return Err(Error::new(
+            ErrorCode::AuthForbidden,
+            format!(
+                "The token you are using does not cover `space.access.manage` in `{}`, and the \
+                 first deployment may set who can open it. Sign in with `openseat login`, or \
+                 deploy the space once first.",
+                granted.space.name
+            ),
+        )
+        .into());
+    }
     let integration = check_set(&app, &caller, &granted.space, &body, noted).await?;
     let source = model::Source {
         space_id: granted.space.id,

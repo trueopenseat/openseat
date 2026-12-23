@@ -4,12 +4,15 @@
 
 use crate::access::{self, SpaceAccess, Subject};
 use crate::admin::{at_revision, not_found};
-use crate::permissions::{Act, Holdings, Missing, may_give_server, may_give_space, target_within};
+use crate::permissions::{
+    Act, Holdings, Missing, Power, may_give_server, may_give_space, target_within,
+};
 use crate::{Auth, Principal, db};
 use openseat_store::model::{Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole};
 use openseat_store::repo::Store;
-use openseat_types::id::{GroupId, SpaceId, UserId};
-use openseat_types::permissions::PermSet;
+use openseat_types::api::tokens::{ScopeEntry, TokenScope};
+use openseat_types::id::{GroupId, SpaceId, SpaceName, UserId};
+use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -21,7 +24,57 @@ type PlannedRole = (Option<String>, Option<RoleRow>);
 /// One `role.denied` event a minute for each actor.
 const DENIED_WINDOW: Millis = 60_000;
 
+/// What a credential may give to others (AC-18): the account's power within
+/// the credential's scope. For a sign-in session and the word `admin` that is
+/// the account's power.
+impl Principal {
+    /// The actor's power within its scope. The reach is not narrowed: it is
+    /// a bound on what rules give and gives nothing by itself.
+    pub(crate) fn giving_power(&self) -> Power {
+        let mut power = access::power(&self.subject());
+        let grant = self.grant();
+        let covered = grant.covers(None);
+        // Every account holds the account permissions, whoever gives.
+        let account = PermSet::kind(openseat_types::permissions::Kind::Account);
+        power.server = power.server & (covered | account);
+        power.every_space = power.every_space & covered;
+        power.admin &= grant.is_all();
+        power
+    }
+
+    /// What of `held`, the account's permissions in the space, lies within
+    /// the scope.
+    pub(crate) fn giving_in(&self, space: &SpaceName, held: PermSet) -> PermSet {
+        let mut covered = self.grant().covers(Some(space));
+        // `deploy` does not cover `space.runs.start` and still gives the
+        // role `collaborator`, which holds it, as it always did.
+        let deploys = self.scopes.iter().flatten().any(|entry| {
+            matches!(
+                entry,
+                ScopeEntry::Word(TokenScope::Deploy { space: only })
+                    if only.as_ref().is_none_or(|only| only == space)
+            )
+        });
+        if deploys {
+            covered = covered.with(Perm::SpaceRunsStart);
+        }
+        held & covered
+    }
+}
+
 impl<S: Store + Clone + 'static> Auth<S> {
+    /// What the actor holds within its scope, everywhere it holds anything.
+    async fn holdings_within(&self, actor: &Principal) -> Result<Holdings> {
+        let mut mine = self.holdings_of(&actor.subject()).await?;
+        mine.power = actor.giving_power();
+        for space in self.inner.store.list_spaces().await.map_err(db)? {
+            if let Some(held) = mine.spaces.get_mut(&space.id) {
+                *held = actor.giving_in(&space.name, *held);
+            }
+        }
+        Ok(mine)
+    }
+
     /// What the account holds: its power, and its permissions in each space
     /// where it holds any.
     pub async fn holdings(&self, user: UserId) -> Result<Holdings> {
@@ -66,7 +119,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Records the refusal (one event a minute for each actor) and answers
     /// it.
-    fn denied(
+    pub(crate) fn denied(
         &self,
         actor: &Principal,
         act: &str,
@@ -126,7 +179,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     "There is no server role of this name.",
                 )
             })?;
-        may_give_server(&access::power(&actor.subject()), entry).map_err(|missing| {
+        may_give_server(&actor.giving_power(), entry).map_err(|missing| {
             self.denied(
                 actor,
                 act,
@@ -171,7 +224,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         })
     }
 
-    /// The target holds nothing the actor does not (AC-18, AC-45).
+    /// The target holds nothing the actor does not within its scope (AC-18,
+    /// AC-45).
     pub(crate) async fn require_target_within(
         &self,
         actor: &Principal,
@@ -180,7 +234,36 @@ impl<S: Store + Clone + 'static> Auth<S> {
         act: Act,
         what: &str,
     ) -> Result<()> {
+        let mine = self.holdings_within(actor).await?;
+        self.require_within(actor, mine, target, name, act, what)
+            .await
+    }
+
+    /// The same against the actor's account, whatever its scope: for a
+    /// token made for another account, whose scope is checked entry by
+    /// entry.
+    pub(crate) async fn require_target_within_account(
+        &self,
+        actor: &Principal,
+        target: UserId,
+        name: &str,
+        act: Act,
+        what: &str,
+    ) -> Result<()> {
         let mine = self.holdings_of(&actor.subject()).await?;
+        self.require_within(actor, mine, target, name, act, what)
+            .await
+    }
+
+    async fn require_within(
+        &self,
+        actor: &Principal,
+        mine: Holdings,
+        target: UserId,
+        name: &str,
+        act: Act,
+        what: &str,
+    ) -> Result<()> {
         let theirs = self.holdings(target).await?;
         if target_within(&mine, &theirs, act) {
             return Ok(());
@@ -313,7 +396,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.require_give_server(actor, role, what, &group.name)?;
         }
         // The rules that name the group, in their spaces.
-        let mine = self.holdings_of(&actor.subject()).await?;
+        let mine = self.holdings_within(actor).await?;
         for space in store.list_spaces().await.map_err(db)? {
             for rule in store.list_access_rules(space.id).await.map_err(db)? {
                 if rule.principal == openseat_store::model::Principal::Group(group.id) {

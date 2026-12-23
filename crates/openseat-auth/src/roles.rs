@@ -7,6 +7,7 @@
 //! access revision at their next poll.
 
 use crate::admin::{not_found, require};
+use crate::permissions::Missing;
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
     MAX_ROLES_PER_KIND, MemberState, RolePerms, RoleRow, RoleUse, ServerRole,
@@ -68,6 +69,24 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 /// The permissions of a role, as sorted names.
 fn names(set: PermSet) -> Vec<&'static str> {
     set.names()
+}
+
+/// What a role holds and gives, as sets.
+#[derive(Clone, Copy, Debug, Default)]
+struct RoleSets {
+    permissions: PermSet,
+    reach: PermSet,
+    every_space: PermSet,
+}
+
+impl RoleSets {
+    fn without(self, before: RoleSets) -> RoleSets {
+        RoleSets {
+            permissions: self.permissions.difference(before.permissions),
+            reach: self.reach.difference(before.reach),
+            every_space: self.every_space.difference(before.every_space),
+        }
+    }
 }
 
 /// The permissions a role of `kind` may hold: the kind's own.
@@ -164,6 +183,77 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
+    /// The sets a role of this shape holds and gives: its permissions, and
+    /// what its reach and its every-space role resolve to now.
+    async fn shape_sets(
+        &self,
+        kind: RoleKind,
+        permissions: PermSet,
+        reach: Option<&str>,
+        every_space: Option<&str>,
+    ) -> Result<RoleSets> {
+        let store = &self.inner.store;
+        let set_of = async |key: Option<&str>| -> Result<PermSet> {
+            Ok(match key {
+                None => PermSet::EMPTY,
+                Some("*") => PermSet::kind(Kind::Space),
+                Some(key) => store
+                    .role(RoleKind::Space, key)
+                    .await
+                    .map_err(db)?
+                    .map_or(PermSet::EMPTY, |row| row.permissions.set(RoleKind::Space)),
+            })
+        };
+        Ok(match kind {
+            RoleKind::Space => RoleSets {
+                permissions,
+                ..RoleSets::default()
+            },
+            RoleKind::Server => RoleSets {
+                permissions,
+                reach: set_of(reach).await?,
+                every_space: set_of(every_space).await?,
+            },
+        })
+    }
+
+    /// AC-18 for a role edit: the actor, within its scope, holds everything
+    /// the role would newly hold or give.
+    fn require_holds_added(
+        &self,
+        actor: &Principal,
+        act: &str,
+        name: &str,
+        kind: RoleKind,
+        added: RoleSets,
+    ) -> Result<()> {
+        let power = actor.giving_power();
+        let held = match kind {
+            RoleKind::Server => power.server,
+            // A role is held in any space: what the actor holds in every
+            // space.
+            RoleKind::Space => power.every_space,
+        };
+        let missing = added.permissions.difference(held)
+            | added.reach.difference(power.reach)
+            | added.every_space.difference(power.every_space);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let missing = Missing(missing);
+        Err(self.denied(
+            actor,
+            act,
+            name,
+            Some(missing),
+            ErrorCode::RoleNotHeld,
+            format!(
+                "You cannot give a role {missing} here: you do not hold it, or the token you \
+                 are using does not cover it. Sign in with `openseat login --admin`."
+            ),
+        ))
+    }
+
     /// Checks 6 to 8 of the order over what the role will be, and answers
     /// the keys of its reach and its every-space role.
     async fn shape_role(
@@ -241,6 +331,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 new.every_space.as_deref(),
             )
             .await?;
+        let shape = self
+            .shape_sets(
+                new.kind,
+                permissions,
+                reach.as_deref(),
+                every_space.as_deref(),
+            )
+            .await?;
+        self.require_holds_added(actor, "role.create", &new.name, new.kind, shape)?;
         let now = self.now();
         let row = RoleRow {
             kind: new.kind,
@@ -407,6 +506,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(invalid("A space role must hold `space.open`."));
         }
+        // AC-18: what the change adds lies within what the actor may give.
+        let before = self
+            .shape_sets(
+                kind,
+                old_perms,
+                old.reach.as_deref(),
+                old.every_space.as_deref(),
+            )
+            .await?;
+        let after = self
+            .shape_sets(kind, permissions, reach.as_deref(), every_space.as_deref())
+            .await?;
+        self.require_holds_added(actor, "role.update", &old.name, kind, after.without(before))?;
         let now = self.now();
         let mut row = old.clone();
         if let Some(new_name) = renamed {
@@ -512,6 +624,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     {
                         self.require_give_server(actor, given, "role.delete", &role.name)?;
                     }
+                }
+                // A space role that takes over rules, or the place of one
+                // that server roles name, gives its permissions.
+                if kind == RoleKind::Space && (held.rules > 0 || !held.named_by.is_empty()) {
+                    let shape = RoleSets {
+                        permissions: other.permissions.set(kind),
+                        ..RoleSets::default()
+                    };
+                    self.require_holds_added(actor, "role.delete", &role.name, kind, shape)?;
                 }
                 Some(other)
             }

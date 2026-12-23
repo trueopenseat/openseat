@@ -239,6 +239,10 @@ struct Run {
     /// The environment and the tree this deployment starts from; when it
     /// succeeds, the tree is proved with its end (C149(1)).
     proves: Option<(EnvironmentId, String)>,
+    /// Whether the credential that asked for this deployment may give what
+    /// the project file's visibility gives. Held in memory only: a
+    /// deployment this process did not begin is not carried on.
+    sets_visibility: bool,
 }
 
 struct Planned {
@@ -452,13 +456,15 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         wait: bool,
     ) -> Result<Deployment> {
-        self.create_deployment_from(space_id, bundle_id, user, wait, None)
+        self.create_deployment_from(space_id, bundle_id, user, wait, None, true)
             .await
     }
 
     /// [`Deployer::create_deployment`] for a bundle fetched from a Git
     /// source: what was fetched is stored with the deployment's row, in
-    /// the same write.
+    /// the same write. `sets_visibility` says whether the request's
+    /// credential may give what the project file's visibility gives
+    /// (AC-18); the account is asked besides.
     pub async fn create_deployment_from(
         &self,
         space_id: SpaceId,
@@ -466,9 +472,19 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         wait: bool,
         source: Option<openseat_store::model::DeploymentSource>,
+        sets_visibility: bool,
     ) -> Result<Deployment> {
-        self.create_deployment_with(space_id, bundle_id, user, wait, source, Default::default())
-            .await
+        self.create_deployment_full(
+            space_id,
+            DeployFrom::Bundle(bundle_id),
+            user,
+            wait,
+            source,
+            Default::default(),
+            false,
+            sets_visibility,
+        )
+        .await
     }
 
     /// [`Deployer::create_deployment_from`] with what started it. A
@@ -493,6 +509,7 @@ impl<S: Store + 'static> Deployer<S> {
             source,
             trigger,
             false,
+            true,
         )
         .await
     }
@@ -508,6 +525,7 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         wait: bool,
         keep_settings: bool,
+        sets_visibility: bool,
     ) -> Result<Deployment> {
         self.create_deployment_full(
             space_id,
@@ -517,6 +535,7 @@ impl<S: Store + 'static> Deployer<S> {
             None,
             DeploymentTrigger::Request,
             keep_settings,
+            sets_visibility,
         )
         .await
     }
@@ -538,6 +557,7 @@ impl<S: Store + 'static> Deployer<S> {
         source: Option<openseat_store::model::DeploymentSource>,
         trigger: DeploymentTrigger,
         keep_settings: bool,
+        sets_visibility: bool,
     ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space(space_id).await?;
@@ -733,6 +753,7 @@ impl<S: Store + 'static> Deployer<S> {
             phase: None,
             phase_started: inner.clock.now(),
             proves: None,
+            sets_visibility,
         };
         let deployer = self.clone();
         tokio::spawn(async move {
@@ -1291,6 +1312,7 @@ impl<S: Store + 'static> Deployer<S> {
                     run.row.user_id
                 },
                 moving.clone(),
+                run.sets_visibility,
             ),
         )
         .await?;
@@ -1536,6 +1558,7 @@ impl<S: Store + 'static> Deployer<S> {
         rebuild: bool,
         user: UserId,
         moving: Option<crate::moving::MoveEnds>,
+        sets_visibility: bool,
     ) -> Result<Planned> {
         let inner = &self.inner;
         // The plan's task, through a guarded call (C132(2)).
@@ -1844,7 +1867,7 @@ impl<S: Store + 'static> Deployer<S> {
         if first
             && let Some(asked) = project.access.visibility
             && asked != space.visibility
-            && !self.may_set_visibility(user, space.id, asked).await
+            && !(sets_visibility && self.may_set_visibility(user, space.id, asked).await)
         {
             log.hub(&format!(
                 "notice: `[access] visibility` in the project file was not applied: the \
@@ -3016,7 +3039,8 @@ impl<S: Store + 'static> Deployer<S> {
             }
             if let Some(to) = apply
                 && space.visibility != to
-                && !self.may_set_visibility(run.row.user_id, space_id, to).await
+                && !(run.sets_visibility
+                    && self.may_set_visibility(run.row.user_id, space_id, to).await)
             {
                 if !std::mem::replace(&mut said_account, true) {
                     run.log.hub(

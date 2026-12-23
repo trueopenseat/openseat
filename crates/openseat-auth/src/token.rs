@@ -353,7 +353,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 })?;
                 // Whoever holds the token acts as the account: it holds
                 // nothing the actor does not (AC-18, AC-45).
-                self.require_target_within(
+                self.require_target_within_account(
                     actor,
                     user.id,
                     &user.name,

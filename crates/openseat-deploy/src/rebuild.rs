@@ -41,12 +41,15 @@ use openseat_types::api::rebuilds::{
 };
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
-use openseat_types::id::{DeploymentId, RebuildId, SpaceId, UserId};
+use openseat_types::id::{DeploymentId, RebuildId, SpaceId, SpaceName, UserId};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Whether the credential that asks opens the space of this name.
+pub type InScope<'a> = &'a (dyn Fn(&SpaceName) -> bool + Send + Sync);
 
 /// What this process knows of rebuilds.
 #[derive(Default)]
@@ -194,7 +197,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// `request.not_found` for a name that is no space;
     /// `rebuild.in_progress` while a rebuild runs; and the refusals of a
     /// move.
-    pub async fn start_rebuild(&self, by: UserId, request: RebuildRequest) -> Result<Rebuild> {
+    pub async fn start_rebuild(
+        &self,
+        by: UserId,
+        request: RebuildRequest,
+        in_scope: InScope<'_>,
+    ) -> Result<Rebuild> {
         let store = &self.inner.store;
         if request.allow_weaker && request.to_backend.is_none() {
             return Err(Error::new(
@@ -246,9 +254,12 @@ impl<S: Store + 'static> Deployer<S> {
                     .space_by_name(name.as_str())
                     .await?
                     .ok_or_else(|| not_found(format!("there is no space `{name}`")))?;
-                // A space the account cannot open is as good as absent.
-                if let Some(check) = self.inner.may_rebuild.get()
-                    && check.may_rebuild(by, Some(space.id)).await == Some(RebuildMay::CannotOpen)
+                // A space the account cannot open is as good as absent,
+                // and so is one its credential does not open.
+                if !in_scope(&space.name)
+                    || matches!(self.inner.may_rebuild.get(), Some(check)
+                        if check.may_rebuild(by, Some(space.id)).await
+                            == Some(RebuildMay::CannotOpen))
                 {
                     return Err(not_found(format!("there is no space `{name}`")));
                 }
@@ -262,7 +273,12 @@ impl<S: Store + 'static> Deployer<S> {
         let mut skipped = Vec::new();
         let mut rebuilt = Vec::new();
         for space in spaces {
-            // The list of a rebuild names no space the account cannot open.
+            // The list of a rebuild names no space the account or its
+            // credential cannot open. It is decided now, when the rebuild
+            // starts.
+            if !in_scope(&space.name) {
+                continue;
+            }
             if let Some(check) = self.inner.may_rebuild.get()
                 && check.may_rebuild(by, Some(space.id)).await == Some(RebuildMay::CannotOpen)
             {
@@ -484,10 +500,11 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         image: &str,
         by: UserId,
+        in_scope: InScope<'_>,
     ) -> Result<BTreeSet<String>> {
         let mut on = BTreeSet::new();
         for space in self.spaces_on_older_image(image).await? {
-            if !self.rebuild_may_name(by, &space).await? {
+            if !self.rebuild_may_name(by, &space, in_scope).await? {
                 continue;
             }
             if let Some((backend, _)) = self.image_of_active(&space).await? {
@@ -498,9 +515,17 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Whether a rebuild by `by` may name the space: false when the account
-    /// cannot open it, and then the space must answer as one that does not
+    /// or the credential cannot open it, and then the space must answer as one that does not
     /// exist. Without a check set, every space may be named.
-    pub async fn rebuild_may_name(&self, by: UserId, space: &Space) -> Result<bool> {
+    pub async fn rebuild_may_name(
+        &self,
+        by: UserId,
+        space: &Space,
+        in_scope: InScope<'_>,
+    ) -> Result<bool> {
+        if !in_scope(&space.name) {
+            return Ok(false);
+        }
         let Some(check) = self.inner.may_rebuild.get() else {
             return Ok(true);
         };
@@ -1270,6 +1295,7 @@ impl<S: Store + 'static> Deployer<S> {
                     false,
                     source,
                     DeploymentTrigger::Rebuild,
+                    true,
                     true,
                 )
                 .await;

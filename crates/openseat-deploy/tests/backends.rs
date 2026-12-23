@@ -485,6 +485,7 @@ async fn a_closed_backend_takes_no_new_space_and_its_spaces_go_on() {
                 spaces: vec!["sales".parse().unwrap()],
                 ..Default::default()
             },
+            &|_| true,
         )
         .await
         .unwrap();

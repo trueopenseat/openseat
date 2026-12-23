@@ -562,7 +562,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         // AC-18: a rule added or changed gives a role the actor holds in
         // the space, and a rule changed or removed holds none beyond it.
-        let here = access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current));
+        let here = actor.giving_in(
+            &space.name,
+            access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current)),
+        );
         let name = space.name.to_string();
         for (principal, role) in rules {
             let was = current.iter().find(|r| r.principal == *principal);

@@ -14,6 +14,7 @@ use openseat_types::api::deployments::{
 };
 use openseat_types::api::{Page, PageQuery, Timestamp, page_limit};
 use openseat_types::id::{DeploymentId, SpaceName};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
@@ -149,6 +150,13 @@ pub async fn create(
         .with_detail(serde_json::json!({ "missing": names, "backend": backend }))
         .into());
     }
+    // What the project file's visibility gives, only a credential that
+    // may give it (AC-18).
+    let sets_visibility = caller
+        .p
+        .grant()
+        .covers(Some(&granted.space.name))
+        .contains(Perm::SpaceAccessManage);
     // A held foreign bundle is converted by the deployment (stage 3b).
     if let Some(held) = body.foreign_bundle_id {
         if body.bundle_id.is_some() || body.from_source.is_some() {
@@ -164,6 +172,7 @@ pub async fn create(
                 caller.user_id(),
                 body.wait,
                 body.keep_settings,
+                sets_visibility,
             )
             .await?;
         return Ok(accepted(
@@ -218,6 +227,7 @@ pub async fn create(
                 caller.user_id(),
                 body.wait,
                 true,
+                sets_visibility,
             )
             .await
     } else {
@@ -228,6 +238,7 @@ pub async fn create(
                 caller.user_id(),
                 body.wait,
                 fetched.as_ref().map(|(source, _)| source.clone()),
+                sets_visibility,
             )
             .await
     };

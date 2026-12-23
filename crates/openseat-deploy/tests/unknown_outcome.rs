@@ -543,6 +543,7 @@ async fn a_moving_script_whose_activation_answers_unavailable_moves_once() {
                 to_backend: Some("b".into()),
                 ..RebuildRequest::default()
             },
+            &|_| true,
         )
         .await
         .unwrap();

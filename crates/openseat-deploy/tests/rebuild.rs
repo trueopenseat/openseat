@@ -147,7 +147,7 @@ async fn spaces_are_rebuilt_one_after_another_and_one_that_fails_is_left_as_it_w
 
     let started = hub
         .deployer
-        .start_rebuild(admin, named(&["a", "b", "c"]))
+        .start_rebuild(admin, named(&["a", "b", "c"]), &|_| true)
         .await
         .unwrap();
     assert_eq!(started.state, RebuildState::Running);
@@ -277,7 +277,7 @@ async fn a_space_with_an_owner_integration_is_skipped_unless_asked_and_then_lose
 
     let first = hub
         .deployer
-        .start_rebuild(admin, named(&["plain", "owned", "never"]))
+        .start_rebuild(admin, named(&["plain", "owned", "never"]), &|_| true)
         .await
         .unwrap();
     // Those skipped come first, with their reasons.
@@ -315,6 +315,7 @@ async fn a_space_with_an_owner_integration_is_skipped_unless_asked_and_then_lose
                 include_owner_integrations: true,
                 ..named(&["owned"])
             },
+            &|_| true,
         )
         .await
         .unwrap();
@@ -362,6 +363,7 @@ async fn a_space_with_an_owner_integration_is_skipped_unless_asked_and_then_lose
                 all: true,
                 ..RebuildRequest::default()
             },
+            &|_| true,
         )
         .await
         .unwrap();
@@ -412,7 +414,7 @@ async fn requests_that_are_not_a_rebuild_are_refused() {
     ] {
         let refused = hub
             .deployer
-            .start_rebuild(admin, request.clone())
+            .start_rebuild(admin, request.clone(), &|_| true)
             .await
             .unwrap_err();
         assert_eq!(refused.code, code, "{request:?}");
@@ -432,7 +434,7 @@ async fn a_second_rebuild_is_refused_and_a_cancel_lets_the_deployment_under_way_
     next.backend.hold_prepare(true);
     let rebuild = next
         .deployer
-        .start_rebuild(admin, named(&["a", "b"]))
+        .start_rebuild(admin, named(&["a", "b"]), &|_| true)
         .await
         .unwrap();
     next.until("a's build to begin", || async {
@@ -442,7 +444,7 @@ async fn a_second_rebuild_is_refused_and_a_cancel_lets_the_deployment_under_way_
 
     let refused = next
         .deployer
-        .start_rebuild(admin, named(&["b"]))
+        .start_rebuild(admin, named(&["b"]), &|_| true)
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::RebuildInProgress);
@@ -500,7 +502,7 @@ async fn a_second_rebuild_is_refused_and_a_cancel_lets_the_deployment_under_way_
     // A new rebuild may begin.
     let again = next
         .deployer
-        .start_rebuild(admin, named(&["b"]))
+        .start_rebuild(admin, named(&["b"]), &|_| true)
         .await
         .unwrap();
     assert_eq!(
@@ -521,7 +523,7 @@ async fn a_hub_stopped_during_a_rebuild_goes_on_with_the_next_space_and_deploys_
     first.backend.hold_prepare(true);
     let rebuild = first
         .deployer
-        .start_rebuild(admin, named(&["a", "b", "c"]))
+        .start_rebuild(admin, named(&["a", "b", "c"]), &|_| true)
         .await
         .unwrap();
     first
@@ -593,7 +595,7 @@ async fn a_space_with_a_deployment_under_way_is_rebuilt_after_it_from_what_it_ma
     .await;
     let rebuild = next
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     for _ in 0..20 {
@@ -632,7 +634,7 @@ async fn a_space_deleted_during_a_rebuild_is_skipped_and_the_rest_goes_on() {
     next.backend.hold_prepare(true);
     let rebuild = next
         .deployer
-        .start_rebuild(admin, named(&["a", "b", "c"]))
+        .start_rebuild(admin, named(&["a", "b", "c"]), &|_| true)
         .await
         .unwrap();
     next.until("a's build to begin", || async {
@@ -697,6 +699,7 @@ async fn a_rebuild_skips_spaces_on_a_stopped_or_missing_backend_and_checks_the_o
                 all: true,
                 ..RebuildRequest::default()
             },
+            &|_| true,
         )
         .await
         .unwrap();
@@ -746,7 +749,7 @@ async fn a_rebuild_skips_spaces_on_a_stopped_or_missing_backend_and_checks_the_o
         .unwrap();
     let again = hub
         .deployer
-        .start_rebuild(admin, named(&["stopped"]))
+        .start_rebuild(admin, named(&["stopped"]), &|_| true)
         .await
         .unwrap();
     let again = ended(&hub, again.id).await;
@@ -785,7 +788,7 @@ async fn a_rebuild_started_after_a_cancel_while_the_build_runs_is_driven_after_i
     next.backend.hold_prepare(true);
     let first = next
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     next.until("a's build to begin", || async {
@@ -796,7 +799,7 @@ async fn a_rebuild_started_after_a_cancel_while_the_build_runs_is_driven_after_i
     // Allowed: the first is no longer running.
     let second = next
         .deployer
-        .start_rebuild(admin, named(&["b"]))
+        .start_rebuild(admin, named(&["b"]), &|_| true)
         .await
         .unwrap();
     next.backend.hold_prepare(false);
@@ -814,7 +817,7 @@ async fn a_rebuild_started_after_a_cancel_while_the_build_runs_is_driven_after_i
     // And the next one may start.
     let third = next
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     assert_eq!(
@@ -832,15 +835,15 @@ async fn two_starts_racing_the_end_of_a_rebuild_leave_one_driven() {
     deployed(&hub, "a").await;
     let mut last = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     for round in 0..6 {
         let rebuild = ended(&hub, last.id).await;
         assert_eq!(state_of(&rebuild, "a"), RebuildSpaceState::Succeeded);
         let (one, two) = tokio::join!(
-            hub.deployer.start_rebuild(admin, named(&["a"])),
-            hub.deployer.start_rebuild(admin, named(&["a"])),
+            hub.deployer.start_rebuild(admin, named(&["a"]), &|_| true),
+            hub.deployer.start_rebuild(admin, named(&["a"]), &|_| true),
         );
         last = match (one, two) {
             (Ok(started), Err(refused)) | (Err(refused), Ok(started)) => {
@@ -883,7 +886,7 @@ async fn a_cancel_while_waiting_for_a_persons_deployment_skips_the_space() {
     .await;
     let rebuild = next
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     next.until("the rebuild to wait for the space", || async {
@@ -936,7 +939,7 @@ async fn the_next_hub_gives_their_end_to_spaces_of_rebuilds_that_are_over() {
     first.backend.hold_prepare(true);
     let cancelled = first
         .deployer
-        .start_rebuild(admin, named(&["a", "b"]))
+        .start_rebuild(admin, named(&["a", "b"]), &|_| true)
         .await
         .unwrap();
     first
@@ -1032,7 +1035,7 @@ async fn a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_drive
     hub.on_the_database(busy).await;
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     // The rebuild's deployment of `a` ends without moving the clock.
@@ -1074,7 +1077,7 @@ async fn a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_drive
     hub.on_the_database(busy).await;
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, named(&["a", "b"]))
+        .start_rebuild(admin, named(&["a", "b"]), &|_| true)
         .await
         .unwrap();
     hub.until("a's deployment to end", || deployed_a(3)).await;
@@ -1122,7 +1125,7 @@ async fn a_store_that_fails_for_a_while_does_not_leave_a_rebuild_without_a_drive
     assert_eq!(hub.active_version(a.id).await.number, 3);
     let again = hub
         .deployer
-        .start_rebuild(admin, named(&["b"]))
+        .start_rebuild(admin, named(&["b"]), &|_| true)
         .await
         .unwrap();
     assert_eq!(
@@ -1179,7 +1182,7 @@ async fn a_rebuild_goes_on_while_the_check_it_is_given_allows_the_account_and_st
         .set_may_rebuild(Arc::new(Check(Arc::clone(&answer))));
     let first = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     assert_eq!(
@@ -1189,7 +1192,7 @@ async fn a_rebuild_goes_on_while_the_check_it_is_given_allows_the_account_and_st
     answer.store(1, Ordering::SeqCst);
     let second = hub
         .deployer
-        .start_rebuild(admin, named(&["b"]))
+        .start_rebuild(admin, named(&["b"]), &|_| true)
         .await
         .unwrap();
     let second = ended(&hub, second.id).await;
@@ -1235,13 +1238,13 @@ async fn a_rebuild_skips_a_space_the_account_may_not_deploy_to_and_does_not_name
         ]))));
     let refused = hub
         .deployer
-        .start_rebuild(admin, named(&["c"]))
+        .start_rebuild(admin, named(&["c"]), &|_| true)
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::RequestNotFound);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, named(&["a", "b"]))
+        .start_rebuild(admin, named(&["a", "b"]), &|_| true)
         .await
         .unwrap();
     let rebuild = ended(&hub, rebuild.id).await;
@@ -1262,6 +1265,7 @@ async fn a_rebuild_skips_a_space_the_account_may_not_deploy_to_and_does_not_name
                 all: true,
                 ..RebuildRequest::default()
             },
+            &|_| true,
         )
         .await
         .unwrap();
@@ -1282,7 +1286,7 @@ async fn a_rebuild_by_an_administrator_who_is_demoted_or_disabled_deploys_no_fur
     next.backend.hold_prepare(true);
     let rebuild = next
         .deployer
-        .start_rebuild(admin, named(&["a", "b"]))
+        .start_rebuild(admin, named(&["a", "b"]), &|_| true)
         .await
         .unwrap();
     next.until("a's build to begin", || async {
@@ -1312,7 +1316,7 @@ async fn a_rebuild_by_an_administrator_who_is_demoted_or_disabled_deploys_no_fur
     next.store.update_user(&user).await.unwrap();
     let rebuild = next
         .deployer
-        .start_rebuild(admin, named(&["b"]))
+        .start_rebuild(admin, named(&["b"]), &|_| true)
         .await
         .unwrap();
     let rebuild = ended(&next, rebuild.id).await;
@@ -1331,7 +1335,7 @@ async fn an_owner_integration_attached_during_the_build_keeps_the_space_as_it_wa
     next.backend.hold_prepare(true);
     let rebuild = next
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     next.until("a's build to begin", || async {
@@ -1440,7 +1444,7 @@ async fn separate_short_failures_of_the_store_do_not_end_a_long_rebuild() {
     let idle = hub.clock.sleepers();
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, named(&names))
+        .start_rebuild(admin, named(&names), &|_| true)
         .await
         .unwrap();
     let rebuild = ended_moving_when(&hub, rebuild.id, idle).await;
@@ -1489,7 +1493,7 @@ async fn a_deployment_whose_writes_failed_is_recorded_with_its_outcome() {
         .await;
         let rebuild = hub
             .deployer
-            .start_rebuild(admin, named(&["a"]))
+            .start_rebuild(admin, named(&["a"]), &|_| true)
             .await
             .unwrap();
         hub.until("a's deployment to end", || async {
@@ -1583,7 +1587,7 @@ async fn an_environment_still_in_use_is_not_built_again_in_its_place() {
 
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, named(&["b"]))
+        .start_rebuild(admin, named(&["b"]), &|_| true)
         .await
         .unwrap();
     let rebuild = ended(&hub, rebuild.id).await;
@@ -1629,7 +1633,7 @@ async fn a_deployment_found_by_its_time_is_the_one_of_its_own_rebuild() {
     hub.clock.advance(Duration::from_secs(1));
     let first = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     let first = ended(&hub, first.id).await;
@@ -1637,7 +1641,7 @@ async fn a_deployment_found_by_its_time_is_the_one_of_its_own_rebuild() {
     hub.clock.advance(Duration::from_secs(1));
     let second = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     let second = ended(&hub, second.id).await;
@@ -1708,14 +1712,14 @@ async fn rebuilds_in_one_millisecond_are_each_given_their_own_deployment() {
     // The clock does not move: every row is made at the same time.
     let first = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     let first = ended(&hub, first.id).await;
     let own = first.spaces[0].deployment_id.unwrap();
     let second = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     let second = ended(&hub, second.id).await;
@@ -1839,7 +1843,7 @@ async fn a_space_whose_active_version_is_not_understood_is_skipped() {
     .await;
     let started = hub
         .deployer
-        .start_rebuild(admin, named(&["a"]))
+        .start_rebuild(admin, named(&["a"]), &|_| true)
         .await
         .unwrap();
     let rebuild = ended(&hub, started.id).await;
