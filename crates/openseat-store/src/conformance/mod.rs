@@ -182,6 +182,7 @@ where
         &open().await,
     )
     .await;
+    boxed(roles::a_space_s_access_is_written_together, &open().await).await;
     boxed(crud::groups_and_identities, &open().await).await;
     boxed(crud::groups_of_a_source, &open().await).await;
     boxed(crud::provider_records, &open().await).await;

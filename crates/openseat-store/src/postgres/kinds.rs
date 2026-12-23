@@ -336,6 +336,8 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::S,
         Guard::First(spaces::LOCK_SPACE),
     ),
+    // The space's row, its rules and its content sessions at once.
+    ("write_access", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     // A change of secrets writes the space's number too: the space's row
     // is locked before the placement row (stage 5, piece 5.2c2).
     ("change_secret", Kind::S, Guard::First(spaces::LOCK_SPACE)),

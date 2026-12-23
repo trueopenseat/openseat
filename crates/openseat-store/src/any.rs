@@ -885,6 +885,7 @@ forward! {
         fn set_primary_address(space: SpaceId, value: &str, now: Millis) -> StoreResult<Option<Address>>;
     }
     AccessRepo {
+        fn write_access(space: &Space, rules: &[AccessRule]) -> StoreResult<Space>;
         fn list_access_rules(space: SpaceId) -> StoreResult<Vec<AccessRule>>;
         fn list_access_rules_of_user(user: UserId) -> StoreResult<Vec<AccessRule>>;
         fn put_access_rule(rule: &AccessRule) -> StoreResult<()>;

@@ -12,6 +12,7 @@ use crate::model::{
 use crate::repo::{GroupRepo, RoleRepo, Store, StoreError};
 use openseat_types::id::{GroupId, UserId};
 use openseat_types::permissions::{Perm, PermSet, Reach, RoleKind, SEEDED};
+use openseat_types::project::Visibility;
 
 /// A custom space role.
 pub const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
@@ -770,6 +771,83 @@ pub async fn a_custom_key_that_names_no_role_is_refused<S: Store>(store: &S) {
         store.insert_role(&word).await,
         Err(StoreError::Invalid(_))
     ));
+}
+
+/// A space's row, its rules and the end of its content sessions are one
+/// write: a refusal of any part changes nothing.
+pub async fn a_space_s_access_is_written_together<S: Store>(store: &S) {
+    let owner = super::user("pub-owner");
+    store.insert_user(&owner).await.unwrap();
+    let sales = super::space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    let sales = store.space(sales.id).await.unwrap().unwrap();
+    let signed_in = super::session(&owner, "s-owner");
+    store.insert_session(&signed_in).await.unwrap();
+    let content = super::content_session(store, &signed_in, &sales, "c-owner").await;
+    store.insert_content_session(&content).await.unwrap();
+    let rule = |role| AccessRule {
+        created_at: T0,
+        space_id: sales.id,
+        principal: Principal::User(owner.id),
+        role,
+    };
+    store
+        .put_access_rule(&rule(SpaceRole::Viewer))
+        .await
+        .unwrap();
+
+    let mut open = sales.clone();
+    open.visibility = Visibility::AllUsers;
+    let mut stale = open.clone();
+    stale.revision += 1;
+    let gone = rule(SpaceRole::parse(K_GONE).unwrap());
+    for (space, rules, refused) in [
+        (&stale, rule(SpaceRole::Owner), StoreError::Conflict),
+        (&open, gone, StoreError::NotFound),
+    ] {
+        assert_eq!(
+            store.write_access(space, &[rules]).await,
+            Err(refused.clone()),
+            "{refused:?}"
+        );
+        assert_eq!(store.space(sales.id).await.unwrap(), Some(sales.clone()));
+        assert_eq!(
+            store.list_access_rules(sales.id).await.unwrap(),
+            [rule(SpaceRole::Viewer)]
+        );
+        assert!(
+            store
+                .content_session_by_hash("c-owner")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    // A rule of another space.
+    let mut other = rule(SpaceRole::Owner);
+    other.space_id = openseat_types::id::SpaceId::new();
+    assert_eq!(
+        store.write_access(&open, &[other]).await,
+        Err(StoreError::Conflict)
+    );
+
+    let stored = store
+        .write_access(&open, &[rule(SpaceRole::Owner)])
+        .await
+        .unwrap();
+    assert_eq!(
+        (stored.visibility, stored.revision),
+        (Visibility::AllUsers, sales.revision + 1)
+    );
+    assert_eq!(store.space(sales.id).await.unwrap(), Some(stored));
+    assert_eq!(
+        store.list_access_rules(sales.id).await.unwrap(),
+        [rule(SpaceRole::Owner)]
+    );
+    assert_eq!(
+        store.content_session_by_hash("c-owner").await.unwrap(),
+        None
+    );
 }
 
 /// A custom space role that is not [`K2`].

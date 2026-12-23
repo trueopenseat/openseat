@@ -611,18 +611,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 role: *role,
             })
             .collect();
-        // The space first: a stale revision stops here and changes nothing.
         space.visibility = visibility;
         space.updated_at = now;
-        let space = store.update_space(&space).await.map_err(db)?;
-        store
-            .replace_access_rules(space.id, &rows)
-            .await
-            .map_err(db)?;
-        store
-            .delete_content_sessions_of_space(space.id)
-            .await
-            .map_err(db)?;
+        // The space's row, its rules and the end of its content sessions in
+        // one transaction: a failure changes none of them.
+        let space = store.write_access(&space, &rows).await.map_err(db)?;
         self.inner.cache.invalidate(space.id);
         let listed: Vec<_> = rows
             .iter()

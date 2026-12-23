@@ -1079,6 +1079,17 @@ pub trait AddressRepo: Send + Sync {
 
 /// Access rules and secrets of spaces.
 pub trait AccessRepo: Send + Sync {
+    /// Writes a space's row as [`SpaceRepo::update_space`] does, replaces
+    /// its access rules and ends every content session of it, in one
+    /// transaction: all of it is written, or none. `space.revision` is the
+    /// revision read; the answer is the row as stored. Every rule must be
+    /// of the space ([`StoreError::Conflict`]), and the space role it names
+    /// must exist ([`StoreError::NotFound`]).
+    fn write_access(
+        &self,
+        space: &Space,
+        rules: &[AccessRule],
+    ) -> impl Future<Output = StoreResult<Space>> + Send;
     /// The rules of a space: users first, then groups, each by id.
     fn list_access_rules(
         &self,

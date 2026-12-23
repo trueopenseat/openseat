@@ -8,7 +8,7 @@ use crate::admin::UserChange;
 use crate::roles::{NewRole, RoleChange};
 use crate::testing::{Hub, hub};
 use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole, User};
-use openseat_store::repo::{GroupRepo, RoleRepo, SpaceRepo, UserRepo};
+use openseat_store::repo::{AccessRepo, GroupRepo, RoleRepo, SpaceRepo, UserRepo};
 use openseat_store::testing_faults::Faulty;
 use openseat_types::id::UserId;
 use openseat_types::permissions::RoleKind;
@@ -559,4 +559,65 @@ async fn role_revision(hub: &Hub, name: &str) -> i64 {
         .unwrap()
         .unwrap()
         .revision
+}
+
+/// The space, its rules and its content sessions are one write: a failure
+/// at the rules leaves visibility, rules and revision as they were.
+#[tokio::test]
+async fn a_failure_at_the_rules_write_leaves_the_access_of_a_space_unchanged() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let role = hub
+        .auth
+        .create_role(
+            &cast.admin,
+            NewRole {
+                kind: RoleKind::Space,
+                name: "log-reader".to_owned(),
+                description: String::new(),
+                permissions: vec!["space.open".to_owned()],
+                reach: None,
+                every_space: None,
+            },
+        )
+        .await
+        .unwrap();
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let other = hub.user("vwr", ServerRole::Viewer).await;
+    let space = hub.space("sales", &owner, Visibility::Private).await;
+    hub.grant(&space, RulePrincipal::User(other.id), SpaceRole::Viewer)
+        .await;
+    let actor = hub.principal(&owner).await;
+    let rules_before = hub.store.list_access_rules(space.id).await.unwrap();
+    // The role goes while this node still holds it in its snapshot: the
+    // write of the rule that names it fails.
+    hub.store
+        .delete_role(RoleKind::Space, &role.key, role.revision, None, 0)
+        .await
+        .unwrap();
+    let events = hub.events.count("access.changed");
+    let rules = [(
+        RulePrincipal::User(other.id),
+        SpaceRole::parse(&role.key).unwrap(),
+    )];
+    hub.auth
+        .set_access(
+            &actor,
+            space.id,
+            space.revision,
+            Visibility::AllUsers,
+            &rules,
+        )
+        .await
+        .unwrap_err();
+    let now = hub.store.space(space.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now.visibility, now.revision),
+        (Visibility::Private, space.revision)
+    );
+    assert_eq!(
+        hub.store.list_access_rules(space.id).await.unwrap(),
+        rules_before
+    );
+    assert_eq!(hub.events.count("access.changed"), events);
 }

@@ -397,6 +397,8 @@ cases! {
         conformance::roles::a_token_naming_a_missing_role_is_not_written,
     races_a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token =>
         conformance::races::a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token,
+    roles_a_space_s_access_is_written_together =>
+        conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
     crud_spaces => conformance::crud::spaces,
     crud_addresses => conformance::crud::addresses,
@@ -2281,6 +2283,7 @@ const WRITE_METHODS: &[&str] = &[
     "put_access_rule",
     "delete_access_rule",
     "replace_access_rules",
+    "write_access",
     "change_secret",
     "change_secret_if",
     "change_secrets",
