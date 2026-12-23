@@ -600,7 +600,7 @@ mod tests {
     use super::*;
     use crate::testing::{Hub, hub, hub_with_provider};
     use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
-    use openseat_store::repo::{MemberRepo, RoleRepo};
+    use openseat_store::repo::{AccessRepo, MemberRepo, RoleRepo};
     use openseat_store::testing_roles::{self, KeyAt};
     use openseat_types::api::tokens::TokenScope;
     use openseat_types::project::Visibility;
@@ -1126,6 +1126,73 @@ mod tests {
             .unwrap();
         hub.auth
             .delete_role(&adm, RoleKind::Server, "other-auditors", None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_space_is_opened_to_every_account_only_by_one_who_may_give_the_viewer_role() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        let boss = hub.user("boss", ServerRole::Publisher).await;
+        let alice = hub.user("alice", ServerRole::Publisher).await;
+        let space = hub.space("sales", &boss, Visibility::Private).await;
+        // A role that holds the access and deploy permissions but not
+        // what the viewer role holds (it reads no runs).
+        let made = hub
+            .auth
+            .create_role(
+                &adm,
+                new_role(
+                    RoleKind::Space,
+                    "access-keeper",
+                    &["space.open", "space.access.manage", "space.deploy"],
+                ),
+            )
+            .await
+            .unwrap();
+        let role = SpaceRole::parse(&made.key).unwrap();
+        hub.grant(&space, RulePrincipal::User(alice.id), role).await;
+        let actor = hub.principal(&alice).await;
+        let current: Vec<_> = hub
+            .store
+            .list_access_rules(space.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.principal, r.role))
+            .collect();
+        for visibility in [Visibility::AllUsers, Visibility::Public] {
+            let error = hub
+                .auth
+                .set_access(&actor, space.id, space.revision, visibility, &current)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::RoleNotHeld, "{visibility:?}");
+        }
+        // The owner holds everything the viewer role holds.
+        let owner = hub.principal(&boss).await;
+        let opened = hub
+            .auth
+            .set_access(
+                &owner,
+                space.id,
+                space.revision,
+                Visibility::AllUsers,
+                &current,
+            )
+            .await
+            .unwrap();
+        // Closing it again is the removal of that grant, checked the same
+        // way; while it is open everyone holds the viewer role here.
+        hub.auth
+            .set_access(
+                &owner,
+                space.id,
+                opened.revision,
+                Visibility::Private,
+                &current,
+            )
             .await
             .unwrap();
     }
