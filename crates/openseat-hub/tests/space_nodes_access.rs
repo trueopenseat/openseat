@@ -20,6 +20,42 @@ fn nodes_seen(hub: &PlainHub, token: &str, space: &str) -> usize {
     reply.json()["nodes"].as_array().map_or(0, Vec::len)
 }
 
+/// A token of the account that made `token`, with this entry.
+fn entry_token(hub: &PlainHub, token: &str, entry: &str) -> String {
+    let body = serde_json::json!({"label": "entries", "scopes": [entry]});
+    let made = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(token),
+        Some(&body.to_string()),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+/// How many nodes the answer of a change to the space's title names.
+fn nodes_after_a_change(hub: &PlainHub, token: &str, space: &str) -> usize {
+    let path = format!("/api/v1/spaces/{space}");
+    let read = hub.api("GET", &path, Some(token), None);
+    assert_eq!(read.status, 200, "{}", read.text());
+    let revision = read.json()["revision"].to_string();
+    let bearer = format!("Bearer {token}");
+    let reply = common::http(
+        hub.port,
+        "PATCH",
+        &hub.host(),
+        &path,
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+            ("If-Match", revision.as_str()),
+        ],
+        Some(br#"{"title": "renamed"}"#),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()["nodes"].as_array().map_or(0, Vec::len)
+}
+
 #[test]
 fn the_status_of_each_node_is_for_collaborators_and_above() {
     if !common::on_postgres() {
@@ -65,6 +101,30 @@ fn the_status_of_each_node_is_for_collaborators_and_above() {
             assert_eq!(seen_by_viewer, 0, "a viewer is not shown the nodes");
             assert_eq!(nodes_seen(&hub, &owner.token, "shared-app"), 1);
             assert_eq!(seen_by_collaborator, 1);
+            // A token shows the nodes only where its scope reads the log.
+            for (entry, seen) in [
+                ("space.runs.read:shared-app", 0),
+                ("space.logs.read:shared-app", 1),
+            ] {
+                let token = entry_token(&hub, &owner.token, entry);
+                hub.runtime
+                    .block_on(hub.app.store.beat(&id, Some(&published)))
+                    .unwrap();
+                assert_eq!(nodes_seen(&hub, &token, "shared-app"), seen, "{entry}");
+            }
+            // So does the answer of a change.
+            for (entries, seen) in [("space.settings.edit:shared-app", 0), ("admin", 1)] {
+                let token = if entries == "admin" {
+                    owner.token.clone()
+                } else {
+                    entry_token(&hub, &owner.token, entries)
+                };
+                hub.runtime
+                    .block_on(hub.app.store.beat(&id, Some(&published)))
+                    .unwrap();
+                let got = nodes_after_a_change(&hub, &token, "shared-app");
+                assert_eq!(got, seen, "{entries}");
+            }
             checked = true;
             break;
         }

@@ -1373,3 +1373,34 @@ specification's request for a second reader is not met here.
 Not tested here: the race between two administrators who each remove the
 other's `admin` at the same moment is held by the existing last
 administrator rule of the store, not by a new test.
+
+## Token scopes (roles, AC6)
+
+*   **A token's power** is what its scope covers and what its account holds
+    at the time of use, never more than either. A role in a scope is stored
+    by its key and read at each request.
+*   **Making a token.** The maker's own scope must cover the new one
+    (`token.scope_not_held`), and every permission of a new entry must be
+    one the token's account holds. A refusal says the same for a space that
+    is hidden and for one that does not exist.
+*   **What it gives to others** is bounded by its scope as well as by its
+    account: a new account, a role edit, a rule in a space, a password reset
+    or a token for another account. Widening a reach, of a role or of an
+    account that exists, takes a scope that covers the widened permissions
+    in every space; a new account, which has no rules yet, takes its role's
+    reach without this bound. A scope that does not cover both
+    `space.access.manage` and what the role `viewer` holds cannot open a
+    space to more people, whether by `PUT /access`, by a project file or by
+    following a branch before the first deployment.
+*   **A rebuild** deploys only where the scope covers `space.deploy`, and
+    skips the other spaces it opens with that reason.
+*   **A role that grows** makes every token that names it grow with it. The
+    event `role.updated` names them, and the command line shows them before
+    it asks. The API names the tokens of a role, also in the answer of a
+    delete, only to who holds `server.tokens.manage`; anyone else sees a
+    count. The events name them to who may read events.
+*   **A deleted role** revokes the tokens that name it, in the same
+    transaction, each with `token.revoked`. Another node learns it with the
+    roles, within five seconds, and then reads those tokens again.
+*   **A narrow read** shows what its permissions name and no more; a shown
+    token names only spaces the asking credential may open.

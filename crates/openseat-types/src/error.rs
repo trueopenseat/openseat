@@ -90,6 +90,9 @@ codes! {
     RoleReachTooNarrow => "role.reach_too_narrow", Some(400), Caller;
     RoleNotHeld => "role.not_held", Some(403), Caller;
     RoleTargetExceeds => "role.target_exceeds", Some(403), Caller;
+    TokenScopeInvalid => "token.scope_invalid", Some(400), Caller;
+    TokenScopeTooMany => "token.scope_too_many", Some(400), Caller;
+    TokenScopeNotHeld => "token.scope_not_held", Some(403), Caller;
     ConflictRevision => "conflict.revision", Some(409), Caller;
     UserSelfLockout => "user.self_lockout", Some(409), Caller;
     ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
@@ -438,7 +441,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 205);
+        assert_eq!(seen.len(), 208);
     }
 
     #[test]
@@ -494,6 +497,20 @@ mod tests {
         assert_eq!(RoleClusterMixed.as_str(), "role.cluster_mixed");
         assert_eq!(RoleReachTooNarrow.as_str(), "role.reach_too_narrow");
         assert_eq!(RoleTargetExceeds.as_str(), "role.target_exceeds");
+    }
+
+    #[test]
+    fn the_token_scope_codes_have_the_statuses_of_the_plan() {
+        use ErrorCode::*;
+        for (code, text, status) in [
+            (TokenScopeInvalid, "token.scope_invalid", 400),
+            (TokenScopeTooMany, "token.scope_too_many", 400),
+            (TokenScopeNotHeld, "token.scope_not_held", 403),
+        ] {
+            assert_eq!(code.as_str(), text);
+            assert_eq!(code.http_status(), Some(status), "{code}");
+            assert_eq!(code.fault(), Fault::Caller, "{code}");
+        }
     }
 
     #[test]

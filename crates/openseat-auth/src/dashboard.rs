@@ -283,7 +283,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             role: found.user.role,
             user: found.user,
             groups: found.groups,
-            scopes: Some(vec![TokenScope::Read, TokenScope::RUN]),
+            scopes: Some(vec![TokenScope::Read.into(), TokenScope::RUN.into()]),
             session: None,
             token: Some(found.token),
             signed_in_at: None,

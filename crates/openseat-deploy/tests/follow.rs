@@ -307,6 +307,7 @@ impl Following {
                     git_ref: "main".into(),
                     commit: commit.into(),
                 }),
+                true,
             )
             .await
             .unwrap()
@@ -642,6 +643,7 @@ async fn a_deployment_of_a_foreign_bundle_stops_following_and_says_so_first() {
             f.hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -1231,6 +1233,8 @@ async fn a_rebuild_keeps_following_and_a_push_during_it_is_deployed_once_after_i
                 spaces: vec!["sales".parse().unwrap()],
                 ..RebuildRequest::default()
             },
+            &|_| true,
+            &|_| true,
         )
         .await
         .unwrap();

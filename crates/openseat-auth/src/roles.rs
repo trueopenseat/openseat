@@ -7,16 +7,22 @@
 //! access revision at their next poll.
 
 use crate::admin::{not_found, require};
+use crate::permissions::Missing;
+use crate::token::token_detail;
 use crate::{Auth, Principal, db};
+use openseat_store::model::Token;
 use openseat_store::model::{
     MAX_ROLES_PER_KIND, MemberState, RolePerms, RoleRow, RoleUse, ServerRole,
 };
 use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::roles::{MAX_LISTED_TOKENS, RoleFollower};
 use openseat_types::api::roles::{MAX_ROLE_DESCRIPTION, check_role_name};
+use openseat_types::id::UserId;
 use openseat_types::permissions::{Class, Kind, Perm, PermSet, RoleKind};
 use openseat_types::release::ROLES_SERIAL;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
+use std::collections::HashMap;
 
 /// A role to make. Names, not keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,12 +48,15 @@ pub struct RoleChange {
     pub every_space: Option<Option<String>>,
 }
 
-/// What a delete moved to the replacement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a delete moved to the replacement, and the tokens it revoked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moved {
     pub users: u64,
     pub groups: u64,
     pub rules: u64,
+    /// At most [`MAX_LISTED_TOKENS`] of the revoked tokens.
+    pub revoked: Vec<RoleFollower>,
+    pub revoked_count: u64,
 }
 
 fn invalid(why: impl Into<String>) -> Error {
@@ -68,6 +77,24 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 /// The permissions of a role, as sorted names.
 fn names(set: PermSet) -> Vec<&'static str> {
     set.names()
+}
+
+/// What a role holds and gives, as sets.
+#[derive(Clone, Copy, Debug, Default)]
+struct RoleSets {
+    permissions: PermSet,
+    reach: PermSet,
+    every_space: PermSet,
+}
+
+impl RoleSets {
+    fn without(self, before: RoleSets) -> RoleSets {
+        RoleSets {
+            permissions: self.permissions.difference(before.permissions),
+            reach: self.reach.difference(before.reach),
+            every_space: self.every_space.difference(before.every_space),
+        }
+    }
 }
 
 /// The permissions a role of `kind` may hold: the kind's own.
@@ -116,6 +143,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Refuses while a live member runs a release that cannot read roles
     /// made here (AC-27).
     pub(crate) async fn require_roles_readable_everywhere(&self) -> Result<()> {
+        self.require_serial_everywhere(ROLES_SERIAL, "roles made here")
+            .await
+    }
+
+    /// Refuses while a live member runs a release before `serial`, which
+    /// cannot read `what`.
+    pub(crate) async fn require_serial_everywhere(&self, serial: u32, what: &str) -> Result<()> {
         let members = self.inner.store.members().await.map_err(db)?;
         let old: Vec<String> = members
             .iter()
@@ -123,7 +157,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .filter(|m| {
                 m.ended_at.is_none()
                     && !matches!(m.state, MemberState::Gone | MemberState::Left)
-                    && m.release.serial < ROLES_SERIAL
+                    && m.release.serial < serial
             })
             .map(|m| format!("`{}`", m.name))
             .collect();
@@ -133,7 +167,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Err(Error::new(
             ErrorCode::RoleClusterMixed,
             format!(
-                "node {} runs a release that cannot read roles made here; finish the upgrade of \
+                "node {} runs a release that cannot read {what}; finish the upgrade of \
                  every node, then try again",
                 old.join(", node ")
             ),
@@ -155,6 +189,81 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 format!("There is no space role named `{name}`."),
             )),
         }
+    }
+
+    /// The sets a role of this shape holds and gives: its permissions, and
+    /// what its reach and its every-space role resolve to now.
+    async fn shape_sets(
+        &self,
+        kind: RoleKind,
+        permissions: PermSet,
+        reach: Option<&str>,
+        every_space: Option<&str>,
+    ) -> Result<RoleSets> {
+        let store = &self.inner.store;
+        let set_of = async |key: Option<&str>| -> Result<PermSet> {
+            Ok(match key {
+                None => PermSet::EMPTY,
+                Some("*") => PermSet::kind(Kind::Space),
+                Some(key) => store
+                    .role(RoleKind::Space, key)
+                    .await
+                    .map_err(db)?
+                    .map_or(PermSet::EMPTY, |row| row.permissions.set(RoleKind::Space)),
+            })
+        };
+        Ok(match kind {
+            RoleKind::Space => RoleSets {
+                permissions,
+                ..RoleSets::default()
+            },
+            RoleKind::Server => RoleSets {
+                permissions,
+                reach: set_of(reach).await?,
+                every_space: set_of(every_space).await?,
+            },
+        })
+    }
+
+    /// AC-18 for a role edit: the actor, within its scope, holds everything
+    /// the role would newly hold or give. Reach caps what the rules of
+    /// every space give, so widening it also asks that the scope covers
+    /// each widened permission in every space.
+    fn require_holds_added(
+        &self,
+        actor: &Principal,
+        act: &str,
+        name: &str,
+        kind: RoleKind,
+        added: RoleSets,
+    ) -> Result<()> {
+        let power = actor.giving_power();
+        let held = match kind {
+            RoleKind::Server => power.server,
+            // A role is held in any space: what the actor holds in every
+            // space.
+            RoleKind::Space => power.every_space,
+        };
+        let missing = added.permissions.difference(held)
+            | added
+                .reach
+                .difference(power.reach & actor.grant().covers(None))
+            | added.every_space.difference(power.every_space);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let missing = Missing(missing);
+        Err(self.denied(
+            actor,
+            act,
+            name,
+            Some(missing),
+            ErrorCode::RoleNotHeld,
+            format!(
+                "You cannot give a role {missing} here: you do not hold it, or the token you \
+                 are using does not cover it. Sign in with `openseat login --admin`."
+            ),
+        ))
     }
 
     /// Checks 6 to 8 of the order over what the role will be, and answers
@@ -234,6 +343,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 new.every_space.as_deref(),
             )
             .await?;
+        let shape = self
+            .shape_sets(
+                new.kind,
+                permissions,
+                reach.as_deref(),
+                every_space.as_deref(),
+            )
+            .await?;
+        self.require_holds_added(actor, "role.create", &new.name, new.kind, shape)?;
         let now = self.now();
         let row = RoleRow {
             kind: new.kind,
@@ -254,7 +372,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             Err(StoreError::TooMany) => return Err(too_many(row.kind)),
             Err(e) => return Err(db(e)),
         };
-        self.roles_changed(written.access_revision).await?;
+        // The roles first: nothing between the write and their load may end
+        // the call. A load that fails is answered after the event.
+        let loaded = self.roles_changed(written.access_revision).await;
         self.record(self.event_by("role.created", actor).detail(json!({
             "kind": kind_text(row.kind),
             "key": row.key,
@@ -263,6 +383,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "reach": self.role_name_of(&row.reach).await,
             "every_space": self.role_name_of(&row.every_space).await,
         })));
+        loaded?;
         Ok(RoleRow {
             revision: written.revision,
             ..row
@@ -397,6 +518,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(invalid("A space role must hold `space.open`."));
         }
+        // AC-18: what the change adds lies within what the actor may give.
+        let before = self
+            .shape_sets(
+                kind,
+                old_perms,
+                old.reach.as_deref(),
+                old.every_space.as_deref(),
+            )
+            .await?;
+        let after = self
+            .shape_sets(kind, permissions, reach.as_deref(), every_space.as_deref())
+            .await?;
+        self.require_holds_added(actor, "role.update", &old.name, kind, after.without(before))?;
         let now = self.now();
         let mut row = old.clone();
         if let Some(new_name) = renamed {
@@ -414,8 +548,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
             Err(StoreError::TooMany) => return Err(too_many(kind)),
             Err(e) => return Err(db(e)),
         };
-        self.roles_changed(written.access_revision).await?;
-        let held = store.role_use(kind, &row.key).await.map_err(db)?;
+        // The change is written: the roles first, then what only the event
+        // needs, which is left out where it cannot be read.
+        let loaded = self.roles_changed(written.access_revision).await;
+        let held = store.role_use(kind, &row.key).await.ok();
+        let followers = store
+            .tokens_of_role(kind, &row.key, self.now(), MAX_LISTED_TOKENS as u32)
+            .await
+            .ok();
         self.record(self.event_by("role.updated", actor).detail(json!({
             "kind": kind_text(kind),
             "key": row.key,
@@ -432,8 +572,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "old": self.role_name_of(&old.every_space).await,
                 "new": self.role_name_of(&row.every_space).await,
             },
-            "holders": holders(&held),
+            "holders": held.as_ref().map(holders),
+            "tokens": followers.map(|(tokens, count)| listed(&tokens, count)),
         })));
+        loaded?;
         Ok(RoleRow {
             revision: written.revision,
             ..row
@@ -498,12 +640,30 @@ impl<S: Store + Clone + 'static> Auth<S> {
                         && let Some(given) = ServerRole::parse(&other.key)
                     {
                         self.require_give_server(actor, given, "role.delete", &role.name)?;
+                        // The holders' reach becomes the replacement's.
+                        let reach = |key: &str| {
+                            actor.roles.server(key).map(|e| e.reach).unwrap_or_default()
+                        };
+                        let widened = RoleSets {
+                            reach: reach(&other.key).difference(reach(&role.key)),
+                            ..RoleSets::default()
+                        };
+                        self.require_holds_added(actor, "role.delete", &role.name, kind, widened)?;
                     }
+                }
+                // A space role that takes over rules, or the place of one
+                // that server roles name, gives its permissions.
+                if kind == RoleKind::Space && (held.rules > 0 || !held.named_by.is_empty()) {
+                    let shape = RoleSets {
+                        permissions: other.permissions.set(kind),
+                        ..RoleSets::default()
+                    };
+                    self.require_holds_added(actor, "role.delete", &role.name, kind, shape)?;
                 }
                 Some(other)
             }
         };
-        let access_revision = store
+        let deleted = store
             .delete_role(
                 kind,
                 &role.key,
@@ -513,24 +673,69 @@ impl<S: Store + Clone + 'static> Auth<S> {
             )
             .await
             .map_err(db)?;
-        self.roles_changed(access_revision).await?;
-        let moved = if replacement.is_some() {
-            Moved {
-                users: held.users,
-                groups: held.groups,
-                rules: held.rules,
+        let loaded = self.roles_changed(deleted.access_revision).await;
+        // This node drops the revoked tokens at once; another does as it
+        // does for any revoked token.
+        for token in &deleted.revoked {
+            self.inner.cache.invalidate_token(token.id);
+        }
+        let revoked_count = deleted.revoked.len() as u64;
+        let mut followers = Vec::new();
+        let mut owners = HashMap::new();
+        for token in &deleted.revoked {
+            let owner = self.owner_name(&mut owners, token.user_id).await;
+            let mut detail = token_detail(token, &owner);
+            detail["reason"] = json!("role_deleted");
+            detail["role"] = json!(role.key);
+            self.record(self.event_by("token.revoked", actor).detail(detail));
+            if followers.len() < MAX_LISTED_TOKENS {
+                followers.push(follower(token, owner));
             }
-        } else {
-            Moved::default()
+        }
+        let mut moved = Moved {
+            revoked: followers,
+            revoked_count,
+            ..Moved::default()
         };
+        if replacement.is_some() {
+            moved.users = held.users;
+            moved.groups = held.groups;
+            moved.rules = held.rules;
+        }
         self.record(self.event_by("role.deleted", actor).detail(json!({
             "kind": kind_text(kind),
             "key": role.key,
             "name": role.name,
             "replacement": replacement.as_ref().map(|r| r.name.clone()),
             "moved": { "users": moved.users, "groups": moved.groups, "rules": moved.rules },
+            "tokens": listed(&deleted.revoked, revoked_count),
         })));
+        loaded?;
         Ok(moved)
+    }
+
+    /// The tokens as `GET /roles/{kind}/{name}` lists them.
+    pub async fn role_followers(&self, tokens: &[Token]) -> Vec<RoleFollower> {
+        let mut owners = HashMap::new();
+        let mut followers = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let owner = self.owner_name(&mut owners, token.user_id).await;
+            followers.push(follower(token, owner));
+        }
+        followers
+    }
+
+    /// The name of an account, read once; empty where it cannot be read.
+    async fn owner_name(&self, seen: &mut HashMap<UserId, String>, id: UserId) -> String {
+        if let Some(name) = seen.get(&id) {
+            return name.clone();
+        }
+        let name = match self.inner.store.user(id).await {
+            Ok(Some(user)) => user.name,
+            _ => String::new(),
+        };
+        seen.insert(id, name.clone());
+        name
     }
 
     /// A server role that a provider of this node names as `default_role` is
@@ -606,6 +811,24 @@ fn holders(held: &RoleUse) -> serde_json::Value {
     json!({
         "users": held.users, "groups": held.groups, "rules": held.rules, "spaces": held.spaces,
     })
+}
+
+fn follower(token: &Token, user: String) -> RoleFollower {
+    RoleFollower {
+        id: token.id,
+        user,
+        label: token.label.clone(),
+    }
+}
+
+/// The tokens that follow a role, as an event's detail holds them.
+fn listed(tokens: &[Token], count: u64) -> serde_json::Value {
+    let ids: Vec<String> = tokens
+        .iter()
+        .take(MAX_LISTED_TOKENS)
+        .map(|token| token.id.to_string())
+        .collect();
+    json!({ "count": count, "ids": ids })
 }
 
 fn locked(role: &RoleRow) -> Error {
@@ -1101,7 +1324,9 @@ mod tests {
             Moved {
                 users: 0,
                 groups: 0,
-                rules: 2
+                rules: 2,
+                revoked: Vec::new(),
+                revoked_count: 0
             }
         );
         for user in [&one, &two] {
@@ -1548,7 +1773,7 @@ mod tests {
 
         let adm = admin(&hub).await;
         let mut scoped = adm.clone();
-        scoped.scopes = Some(vec![TokenScope::Read, TokenScope::RUN]);
+        scoped.scopes = Some(vec![TokenScope::Read.into(), TokenScope::RUN.into()]);
         let error = hub
             .auth
             .create_role(&scoped, new_role(RoleKind::Space, "x", &["space.open"]))

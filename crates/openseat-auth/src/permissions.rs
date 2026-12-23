@@ -84,6 +84,17 @@ pub struct RoleSnapshot {
     admin_by_group: bool,
 }
 
+/// The sets a token's role entries give, read at the request.
+impl openseat_types::permissions::RoleSets for RoleSnapshot {
+    fn space_role_set(&self, key: &str) -> Option<PermSet> {
+        self.space(key).map(|role| role.perms)
+    }
+
+    fn server_role_set(&self, key: &str) -> Option<(PermSet, PermSet)> {
+        self.server(key).map(|role| (role.perms, role.every_space))
+    }
+}
+
 static SEEDED_SNAPSHOT: LazyLock<Arc<RoleSnapshot>> = LazyLock::new(|| {
     let data = SEEDED.iter().map(|role| RoleData {
         kind: role.kind,

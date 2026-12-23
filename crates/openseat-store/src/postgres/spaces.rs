@@ -760,6 +760,30 @@ impl AccessRepo for PgStore {
         })
     }
 
+    async fn write_access(&self, space: &Space, rules: &[AccessRule]) -> StoreResult<Space> {
+        refuse_unknown_rules(rules)?;
+        if rules.iter().any(|rule| rule.space_id != space.id) {
+            return Err(StoreError::Conflict);
+        }
+        let id = space.id.to_string();
+        let custom = custom_keys(rules);
+        with_retry!(self, "write_access", |tx| {
+            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.lock_keys_shared(&[super::roles::ROLES]).await?;
+            super::roles::require_custom_role(tx, "space", &custom).await?;
+            let stored = update_space_in(tx, space).await?;
+            tx.execute(sql("DELETE FROM access_rules WHERE space_id = $1").bind(&id))
+                .await?;
+            for rule in rules {
+                tx.execute(put_rule(rule)).await?;
+            }
+            tx.execute(sql("DELETE FROM content_sessions WHERE space_id = $1").bind(&id))
+                .await?;
+            super::placement::raise_in(tx, &id).await?;
+            Ok(End::Commit(stored))
+        })
+    }
+
     async fn secret(&self, space: SpaceId, name: &str) -> StoreResult<Option<Secret>> {
         self.fetch_opt(
             sql("SELECT * FROM secrets WHERE space_id = $1 AND name = $2")

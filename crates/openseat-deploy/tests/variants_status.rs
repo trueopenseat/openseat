@@ -194,6 +194,7 @@ async fn a_document_published_from_connect_keeps_its_variant_across_a_republish(
             false,
             // As the Connect extension deploys: with the kept settings.
             true,
+            true,
         )
         .await
         .unwrap();

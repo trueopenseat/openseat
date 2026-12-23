@@ -747,6 +747,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_roles::UPDATE, roles::update)
         .mount(&t_roles::DELETE, roles::delete)
         .mount(&t_tokens::LIST, tokens::list)
+        .mount(&t_tokens::GET, tokens::get)
         .mount(&t_tokens::CREATE, tokens::create)
         .mount(&t_tokens::DELETE, tokens::delete)
         .mount(&t_integrations::LIST, integrations::list)
@@ -835,7 +836,7 @@ mod tests {
             user,
             role,
             groups: Vec::new(),
-            scopes,
+            scopes: scopes.map(|words| words.into_iter().map(Into::into).collect()),
             session: None,
             token: None,
             signed_in_at: None,
@@ -863,7 +864,7 @@ mod tests {
         use openseat_types::api::tokens::TokenScope::{Admin as AdminScope, Read};
         let shows = |p: &Principal| {
             rules::holds_admin(&p.subject())
-                && openseat_types::permissions::ScopeGrant::of_scopes(p.scopes.as_deref())
+                && p.grant()
                     .covers(None)
                     .contains(openseat_types::permissions::Perm::ServerStatusRead)
         };

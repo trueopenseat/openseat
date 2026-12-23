@@ -207,7 +207,7 @@ async fn a_space_with_an_empty_data_directory_moves_with_no_failed_request() {
     };
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     assert_eq!(rebuild.to_backend.as_deref(), Some("b"));
@@ -267,7 +267,7 @@ async fn a_space_with_data_is_stopped_after_a_notice_and_its_data_moves() {
     hub.fake.write_space_file(space.id, "notes.txt", "kept");
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -326,7 +326,7 @@ async fn while_a_move_holds_a_space_nothing_of_it_starts_and_a_deployment_waits(
     b.fake.pause_move_operation("take_space", space.id, true);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move to wait in `take`", || async {
@@ -413,7 +413,7 @@ async fn a_move_that_fails_at_each_step_leaves_the_space_on_one_side_with_its_da
         }
         let rebuild = hub
             .deployer
-            .start_rebuild(admin, to_b(&["sales"]))
+            .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
             .await
             .unwrap();
         let done = ended(&hub, rebuild.id).await;
@@ -451,7 +451,7 @@ async fn a_move_whose_data_cannot_be_taken_back_yet_tries_again() {
     hub.fake.set_move_error_of("take_space", Some(failure()));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the deployment to fail", || async {
@@ -549,7 +549,7 @@ async fn a_move_that_cannot_take_its_second_look_is_cancelled_and_undone() {
     })));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until(
@@ -608,7 +608,7 @@ async fn a_cancel_lets_the_move_end_and_a_cancelled_deployment_undoes_it() {
     b.fake.pause_move_operation("take_space", space.id, true);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move to wait in `take`", || async {
@@ -639,7 +639,7 @@ async fn a_cancel_lets_the_move_end_and_a_cancelled_deployment_undoes_it() {
     b.fake.push_behaviour(Behaviour::NeverReady);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move to start on `b`", || async {
@@ -667,7 +667,7 @@ async fn a_cancel_lets_the_move_end_and_a_cancelled_deployment_undoes_it() {
     b.fake.pause_move_operation("take_space", space.id, true);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move to wait in `take`", || async {
@@ -728,7 +728,7 @@ async fn an_undo_that_cannot_finish_is_tried_again_without_end_and_holds_up_noth
     );
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales", "zeta"]))
+        .start_rebuild(admin, to_b(&["sales", "zeta"]), &|_| true, &|_| true)
         .await
         .unwrap();
     // The next space moves, and the rebuild ends, with no time passing.
@@ -756,6 +756,8 @@ async fn an_undo_that_cannot_finish_is_tried_again_without_end_and_holds_up_noth
                 spaces: vec!["zeta".parse().unwrap()],
                 ..RebuildRequest::default()
             },
+            &|_| true,
+            &|_| true,
         )
         .await
         .unwrap();
@@ -844,7 +846,7 @@ async fn a_move_whose_activation_was_stored_is_finished_and_never_undone() {
     .await;
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["nightly"]))
+        .start_rebuild(admin, to_b(&["nightly"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move's deployment to end", || async {
@@ -898,7 +900,7 @@ async fn a_target_closed_while_the_move_builds_is_refused_before_anything_stops(
     b.hold_prepare(true);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move to build on `b`", || async {
@@ -949,7 +951,7 @@ async fn a_move_without_room_for_twice_its_data_is_refused_before_anything_stops
         .count();
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -988,7 +990,7 @@ async fn a_move_without_room_for_twice_its_data_is_refused_before_anything_stops
     b.fake.set_room_for_move(Some(18));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1018,7 +1020,7 @@ async fn a_source_that_cannot_count_its_data_moves_without_the_check_and_says_so
     let calls_before = hub.fake.calls().len();
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1105,7 +1107,7 @@ async fn a_move_records_the_target_backend_and_its_image_together() {
         .write_space_file(space.id, "notes.txt", "kept data");
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1133,7 +1135,11 @@ async fn a_move_records_the_target_backend_and_its_image_together() {
         to_backend: Some("a".into()),
         ..RebuildRequest::default()
     };
-    let rebuild = hub.deployer.start_rebuild(admin, back).await.unwrap();
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, back, &|_| true, &|_| true)
+        .await
+        .unwrap();
     let done = ended(&hub, rebuild.id).await;
     assert_eq!(
         done.spaces[0].state,
@@ -1169,7 +1175,7 @@ async fn a_count_refused_by_the_source_ends_the_move_before_anything_stops() {
     );
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1196,7 +1202,7 @@ async fn after_a_move_a_project_file_naming_the_old_backend_is_told_so() {
     } = moving().await;
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1237,7 +1243,7 @@ async fn deleting_a_space_whose_move_cannot_be_undone_yet_ends_the_hold() {
     );
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move's deployment to end", || async {
@@ -1306,7 +1312,7 @@ async fn a_moved_space_s_container_uid_is_held_until_its_leftover_is_gone() {
     );
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move's deployment to end", || async {
@@ -1390,7 +1396,7 @@ async fn a_living_space_keeps_its_container_uid_when_its_move_remains_are_remove
     )));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1449,7 +1455,7 @@ async fn a_protection_still_pending_on_the_source_counts_as_present() {
     );
     let refused = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::BackendWeaker, "{refused:?}");
@@ -1502,7 +1508,7 @@ async fn a_space_with_jobs_counts_the_runs_column_of_a_move() {
     );
     let refused = hub
         .deployer
-        .start_rebuild(admin, to_b(&["nightly"]))
+        .start_rebuild(admin, to_b(&["nightly"]), &|_| true, &|_| true)
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::BackendWeaker, "{refused:?}");
@@ -1526,7 +1532,12 @@ async fn a_move_is_refused_before_anything_stops() {
     } = moving().await;
     let refuse = |request: RebuildRequest| {
         let deployer = hub.deployer.clone();
-        async move { deployer.start_rebuild(admin, request).await.unwrap_err() }
+        async move {
+            deployer
+                .start_rebuild(admin, request, &|_| true, &|_| true)
+                .await
+                .unwrap_err()
+        }
     };
 
     // Weaker: `a` isolates peers, `b` does not.
@@ -1636,6 +1647,8 @@ async fn a_move_is_refused_before_anything_stops() {
                 allow_weaker: true,
                 ..to_b(&["sales"])
             },
+            &|_| true,
+            &|_| true,
         )
         .await
         .unwrap();
@@ -1663,7 +1676,7 @@ async fn a_move_to_a_backend_that_does_not_admit_the_owner_is_refused() {
         .await;
     let refused = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::BackendNotAllowed);
@@ -1761,7 +1774,7 @@ async fn a_moving_scripts_runs_wait_and_run_after_it_on_the_target() {
     b.fake.pause_move_operation("take_space", space.id, true);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["nightly"]))
+        .start_rebuild(admin, to_b(&["nightly"]), &|_| true, &|_| true)
         .await
         .unwrap();
     // The move waits for the run that is going, which it does not cancel.
@@ -1871,7 +1884,7 @@ async fn a_hand_over_cut_off_part_way_is_finished_before_the_undo() {
     hub.fake.cut_hand_over(space.id);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1905,7 +1918,7 @@ async fn a_first_hand_over_refused_after_its_walk_is_finished_before_the_undo() 
     hub.fake.refuse_hand_over_at_the_end(space.id);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1939,7 +1952,7 @@ async fn a_hand_over_refused_by_the_rules_ends_its_undo_with_the_data_in_place()
     hub.fake.set_unmovable(space.id, Some("a-pipe"));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -1981,7 +1994,7 @@ async fn a_take_cut_off_after_its_rename_is_finished_before_the_undo() {
     b.fake.cut_take(space.id);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -2014,7 +2027,7 @@ async fn busy_on_the_way_forward_is_asked_again_and_the_move_ends_on_the_target(
     b.fake.busy_times("take_space", space.id, 1);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended_in_time(&hub, rebuild.id).await;
@@ -2044,7 +2057,7 @@ async fn a_deletion_that_gives_up_leaves_the_moves_deployment_going() {
         .pause_move_operation("hand_over_space", space.id, true);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the hand-over to wait", || async {
@@ -2106,7 +2119,7 @@ async fn a_deletion_while_a_move_builds_takes_the_gate_and_then_cancels_it() {
     let begun = b.prepares_begun();
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the target to build", || async {
@@ -2182,7 +2195,7 @@ async fn a_deletion_while_a_move_builds_with_its_source_silent_leaves_a_row_a_ne
     let begun = b.prepares_begun();
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the target to build", || async {
@@ -2489,7 +2502,7 @@ async fn a_deleted_spaces_data_that_cannot_be_removed_yet_is_said_and_tried_agai
     );
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the move's deployment to end, its undo stuck", || async {
@@ -2596,7 +2609,7 @@ async fn busy_on_the_preparation_of_the_destination_is_asked_again() {
     b.fake.busy_times("prepare_space", space.id, 2);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended_in_time(&hub, rebuild.id).await;
@@ -2634,7 +2647,7 @@ async fn a_cancel_while_busy_is_asked_again_undoes_the_move() {
     hub.fake.busy_times("space_data_empty", space.id, 1000);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     // Shown in `admin status`, and kept in the move's row.
@@ -2687,7 +2700,7 @@ async fn busy_on_the_way_forward_for_five_minutes_undoes_the_move_and_names_what
     b.fake.set_move_error_of("space_data_empty", Some(silent()));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended_in_time(&hub, rebuild.id).await;
@@ -2740,7 +2753,7 @@ async fn what_a_move_left_on_its_source_waits_until_nothing_names_the_source() {
     )));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -2794,7 +2807,7 @@ async fn a_move_towards_a_backend_removes_what_an_earlier_move_left_there_first(
     let begun = b.prepares_begun();
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the target to build", || async {
@@ -2851,7 +2864,7 @@ async fn a_move_whose_target_holds_a_leftover_that_cannot_be_removed_does_not_go
     )));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -2909,7 +2922,7 @@ async fn a_hand_over_refused_after_its_walk_is_taken_back_by_the_undo() {
     hub.fake.refuse_hand_over_at_the_end(space.id);
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -2943,7 +2956,7 @@ async fn a_deletion_that_waits_too_long_for_a_moves_step_leaves_the_move_as_it_w
     hub.fake.set_move_error_of("take_space", Some(failure()));
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     hub.until("the undo to be stuck", || async {
@@ -3071,7 +3084,7 @@ async fn a_run_queued_with_the_old_version_after_a_move_runs_on_the_target() {
     .await;
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["nightly"]))
+        .start_rebuild(admin, to_b(&["nightly"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -3155,7 +3168,7 @@ async fn a_finished_move_never_leaves_its_deployment_failed() {
     .await;
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -3335,7 +3348,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
         }
         let rebuild = hub
             .deployer
-            .start_rebuild(admin, to_b(&["sales"]))
+            .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
             .await
             .unwrap();
         hub.until("the move to reach its phase", || async {
@@ -3686,7 +3699,7 @@ async fn after_a_move_the_owners_approval_differs_in_its_backend() {
     assert!(approval::differing(&approved, &space).is_empty());
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     ended(&hub, rebuild.id).await;
@@ -3724,7 +3737,7 @@ async fn an_undo_before_the_hand_over_names_a_directory_on_the_target_that_is_no
     );
     let rebuild = hub
         .deployer
-        .start_rebuild(admin, to_b(&["sales"]))
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
         .await
         .unwrap();
     let done = ended(&hub, rebuild.id).await;
@@ -3763,7 +3776,7 @@ async fn a_move_whose_end_cannot_be_stored_stays_held_and_finishes_later() {
         b.fake.pause_move_operation("take_space", space.id, true);
         let rebuild = hub
             .deployer
-            .start_rebuild(admin, to_b(&["sales"]))
+            .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
             .await
             .unwrap();
         hub.until("the move to wait in `take`", || async {

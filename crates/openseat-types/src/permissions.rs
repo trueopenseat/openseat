@@ -10,7 +10,7 @@ mod legacy;
 mod seeded;
 mod set;
 
-pub use legacy::{ScopeGrant, legacy_word};
+pub use legacy::{RoleSets, ScopeGrant, legacy_word};
 pub use seeded::{Reach, RoleKind, SEEDED, SeededRole, seeded};
 pub use set::PermSet;
 

@@ -11,7 +11,6 @@ use openseat_store::model::{
     SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::api::tokens::Needed;
 use openseat_types::id::{GroupId, SpaceId, UserId};
 use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
@@ -55,9 +54,7 @@ pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
 /// credential's scope covers it.
 pub(crate) fn require(actor: &Principal, perm: Perm) -> Result<()> {
     let holds = access::server_permissions(&actor.subject()).contains(perm);
-    let covered = openseat_types::permissions::ScopeGrant::of_scopes(actor.scopes.as_deref())
-        .covers(None)
-        .contains(perm);
+    let covered = actor.grant().covers(None).contains(perm);
     if holds && covered {
         Ok(())
     } else {
@@ -286,6 +283,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await?;
         if let Some(role) = change.role.filter(|role| *role != was.role) {
             self.require_give_server(actor, role, "user.update", &was.name)?;
+            if let Some(key) = role.key() {
+                self.require_widen_within(actor, &key, &[was.id], "user.update", &was.name)
+                    .await?;
+            }
         }
         let was_disabled = was.disabled;
         user.updated_at = self.now();
@@ -415,7 +416,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         check_name("group", name)?;
         self.not_a_provider_group_name(name)?;
         // A new group holds no role and is named by no rule, so its members
-        // gain nothing by it.
+        // gain nothing by it. They are still held to what adding one later
+        // is held to (AC-18): the actor must be able to take them out and
+        // to delete the group.
+        self.require_new_members(actor, members).await?;
         let now = self.now();
         let group = Group {
             id: GroupId::new(),
@@ -541,7 +545,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let allowed =
             access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current))
                 .contains(Perm::SpaceAccessManage)
-                && actor.allows(Needed::Deploy, Some(&space.name));
+                && actor
+                    .grant()
+                    .covers(Some(&space.name))
+                    .contains(Perm::SpaceAccessManage);
         if !allowed {
             return Err(Error::new(
                 ErrorCode::AuthForbidden,
@@ -559,7 +566,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         // AC-18: a rule added or changed gives a role the actor holds in
         // the space, and a rule changed or removed holds none beyond it.
-        let here = access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current));
+        let here = actor.giving_in(
+            &space.name,
+            access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current)),
+        );
         let name = space.name.to_string();
         for (principal, role) in rules {
             let was = current.iter().find(|r| r.principal == *principal);
@@ -608,18 +618,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 role: *role,
             })
             .collect();
-        // The space first: a stale revision stops here and changes nothing.
         space.visibility = visibility;
         space.updated_at = now;
-        let space = store.update_space(&space).await.map_err(db)?;
-        store
-            .replace_access_rules(space.id, &rows)
-            .await
-            .map_err(db)?;
-        store
-            .delete_content_sessions_of_space(space.id)
-            .await
-            .map_err(db)?;
+        // The space's row, its rules and the end of its content sessions in
+        // one transaction: a failure changes none of them.
+        let space = store.write_access(&space, &rows).await.map_err(db)?;
         self.inner.cache.invalidate(space.id);
         let listed: Vec<_> = rows
             .iter()

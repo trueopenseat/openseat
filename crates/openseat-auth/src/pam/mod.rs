@@ -543,11 +543,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
             let mut scopes = vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN];
             if request.admin {
                 // The password was typed just now.
-                if !self.user_holds_admin(&user).await? {
+                if !self.user_may_ask_admin(&user).await? {
                     return Err(Error::new(
                         ErrorCode::AuthForbidden,
-                        "Only a user with the `admin` role may ask for the `admin` scope. Sign in \
-                         without `--admin`.",
+                        format!(
+                            "{} Sign in without `--admin`.",
+                            crate::token::ADMIN_SCOPE_REFUSED
+                        ),
                     ));
                 }
                 scopes.push(TokenScope::Admin);

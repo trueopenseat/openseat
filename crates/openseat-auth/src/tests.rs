@@ -7,13 +7,16 @@ use crate::session::{Authorized, CODE_LIFE, CookieKind, Cookies, SESSION_IDLE, S
 use crate::testing::*;
 use crate::token::NewToken;
 use crate::{DAY, HOUR, MINUTE, SECOND};
-use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
-use openseat_store::repo::{AccessRepo, SessionRepo, SpaceRepo, TokenRepo, UserRepo};
+use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole, User};
+use openseat_store::repo::{
+    AccessRepo, GroupRepo, MemberRepo, SessionRepo, SpaceRepo, TokenRepo, UserRepo,
+};
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::meta::Addressing;
-use openseat_types::api::tokens::{Needed, TokenScope};
+use openseat_types::api::tokens::{Needed, ScopeEntry, TokenScope};
 use openseat_types::id::{AddressId, SpaceId};
+use openseat_types::permissions::Perm;
 use openseat_types::ports::{
     AccessDecision, AuthCode, ContentSessionValue, Credential, Place, ReturnPath, SessionScope,
     SignPurpose, StateValue, TokenValue, Visitor,
@@ -24,6 +27,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const A: &str = "192.0.2.1";
+
+/// Legacy words as the entries a new token asks for.
+fn entries(words: Vec<TokenScope>) -> Vec<ScopeEntry> {
+    words.into_iter().map(ScopeEntry::from).collect()
+}
 const B: &str = "198.51.100.7";
 
 // ---------------------------------------------------------------- G-4 ----
@@ -350,7 +358,11 @@ async fn the_login_exchange_gives_a_token_and_a_scope_limited_to_one_space_is_fo
     assert_eq!(cli.user.id, alice.id);
     assert_eq!(
         cli.scopes,
-        Some(vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN])
+        Some(vec![
+            TokenScope::Read.into(),
+            TokenScope::DEPLOY.into(),
+            TokenScope::RUN.into()
+        ])
     );
     assert!(!cli.allows(Needed::Admin, None));
 
@@ -385,9 +397,9 @@ async fn the_login_exchange_gives_a_token_and_a_scope_limited_to_one_space_is_fo
             &cli,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::Deploy {
+                scopes: entries(vec![TokenScope::Deploy {
                     space: Some("sales".parse().unwrap()),
-                }],
+                }]),
                 expires_at: None,
                 user: None,
             },
@@ -1142,7 +1154,7 @@ async fn a_viewer_carries_the_end_of_its_credential() {
             &alice,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::Read],
+                scopes: entries(vec![TokenScope::Read]),
                 expires_at: Some(hub.now() + HOUR),
                 user: None,
             },
@@ -1172,7 +1184,7 @@ async fn a_token_is_shown_once_stored_as_a_hash_and_revoked_at_once() {
             &alice,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::DEPLOY, TokenScope::Read, TokenScope::Read],
+                scopes: entries(vec![TokenScope::DEPLOY, TokenScope::Read, TokenScope::Read]),
                 expires_at: Some(hub.now() + HOUR),
                 user: None,
             },
@@ -1248,7 +1260,7 @@ async fn an_expired_token_is_refused_as_expired() {
     let alice = hub.principal(&alice_user).await;
     let new = |expires_at| NewToken {
         label: "ci".into(),
-        scopes: vec![TokenScope::Read],
+        scopes: entries(vec![TokenScope::Read]),
         expires_at,
         user: None,
     };
@@ -1297,7 +1309,7 @@ async fn an_expiry_just_beyond_the_maximum_is_clamped_and_one_further_is_refused
     let alice = hub.principal(&alice).await;
     let new = |expires_at| NewToken {
         label: "ci".into(),
-        scopes: vec![TokenScope::Read],
+        scopes: entries(vec![TokenScope::Read]),
         expires_at: Some(expires_at),
         user: None,
     };
@@ -1332,7 +1344,7 @@ async fn a_token_cannot_grant_what_it_or_its_user_lacks() {
     let alice_session = hub.principal(&alice).await;
     let new = |scopes: Vec<TokenScope>, user| NewToken {
         label: "t".into(),
-        scopes,
+        scopes: entries(scopes),
         expires_at: None,
         user,
     };
@@ -1434,9 +1446,9 @@ async fn a_token_limited_to_one_space_does_not_open_another_through_the_proxy() 
             &principal,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::Deploy {
+                scopes: entries(vec![TokenScope::Deploy {
                     space: Some(sales.name.clone()),
-                }],
+                }]),
                 expires_at: None,
                 user: None,
             },
@@ -1460,6 +1472,110 @@ async fn a_token_limited_to_one_space_does_not_open_another_through_the_proxy() 
             .may_open(Visitor::Viewer(&viewer), hub.at(&other).await)
             .await,
         AccessDecision::Deny
+    );
+}
+
+/// The proxy asks a token's entries for `space.open`, in the space that
+/// the entry names.
+#[tokio::test]
+async fn the_proxy_opens_only_the_space_an_entry_names() {
+    let hub = hub().await;
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let root = hub.user("root", ServerRole::Admin).await;
+    let sales = hub.space("sales", &owner, Visibility::Private).await;
+    let other = hub.space("other", &owner, Visibility::Private).await;
+    let open = hub.space("open", &owner, Visibility::Public).await;
+    let admin = hub.principal(&root).await;
+    let role = hub
+        .auth
+        .create_role(
+            &admin,
+            crate::NewRole {
+                kind: openseat_types::permissions::RoleKind::Space,
+                name: "log-reader".to_owned(),
+                description: String::new(),
+                permissions: vec!["space.open".to_owned()],
+                reach: None,
+                every_space: None,
+            },
+        )
+        .await
+        .unwrap();
+    let of_role = format!("space-role:{}:sales", role.key);
+    let gone = format!("space-role:{}:sales", openseat_types::id::RoleId::new());
+    use AccessDecision::{Allow, Deny};
+    let principal = hub.principal(&owner).await;
+    for (entry, on_sales, on_other) in [
+        ("space.logs.read:sales", Allow, Deny),
+        (of_role.as_str(), Allow, Deny),
+        ("server.users.read", Deny, Deny),
+        (gone.as_str(), Deny, Deny),
+        ("read", Allow, Allow),
+    ] {
+        let issued = hub
+            .auth
+            .create_token(
+                &principal,
+                NewToken {
+                    label: "ci".into(),
+                    scopes: entries(vec![TokenScope::Read]),
+                    expires_at: None,
+                    user: None,
+                },
+            )
+            .await
+            .unwrap();
+        openseat_store::testing_roles::write_token_scopes(&hub.store, issued.token.id, &[entry])
+            .await
+            .unwrap();
+        let decider = hub.auth.decider();
+        let viewer = decider
+            .token(&TokenValue::new(&issued.value))
+            .await
+            .unwrap_or_else(|| panic!("{entry}: no viewer"));
+        for (space, wanted) in [(&sales, on_sales), (&other, on_other), (&open, Allow)] {
+            assert_eq!(
+                decider
+                    .may_open(Visitor::Viewer(&viewer), hub.at(space).await)
+                    .await,
+                wanted,
+                "{entry} on {}",
+                space.name
+            );
+        }
+    }
+}
+
+/// The stored mark of a change token is no scope entry: it authenticates
+/// nothing, on a route or at the proxy.
+#[tokio::test]
+async fn the_change_token_of_a_password_is_still_no_credential() {
+    let hub = hub().await;
+    let root = hub.user("root", ServerRole::Admin).await;
+    let admin = hub.principal(&root).await;
+    let created = hub
+        .auth
+        .create_user(&admin, "bob", None, ServerRole::Publisher)
+        .await
+        .unwrap();
+    let err = hub
+        .auth
+        .sign_in("bob", &created.password, addr(A))
+        .await
+        .unwrap_err();
+    let change: PasswordChangeRequired = serde_json::from_value(err.detail.unwrap()).unwrap();
+    let err = hub
+        .auth
+        .authenticate_bearer(&change.change_token, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+    assert!(
+        hub.auth
+            .decider()
+            .token(&TokenValue::new(&change.change_token))
+            .await
+            .is_none()
     );
 }
 
@@ -2032,7 +2148,7 @@ async fn without_the_database_entries_serve_until_max_stale_and_then_nothing_is_
             &principal,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::Read],
+                scopes: entries(vec![TokenScope::Read]),
                 expires_at: None,
                 user: None,
             },
@@ -2168,7 +2284,7 @@ async fn the_use_of_a_token_is_written_at_most_once_a_minute() {
             &principal,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::Read],
+                scopes: entries(vec![TokenScope::Read]),
                 expires_at: None,
                 user: None,
             },
@@ -2221,7 +2337,7 @@ async fn a_token_revoked_here_is_refused_when_the_database_is_slow() {
                     &principal,
                     NewToken {
                         label: label.into(),
-                        scopes: vec![TokenScope::Read],
+                        scopes: entries(vec![TokenScope::Read]),
                         expires_at: None,
                         user: None,
                     },
@@ -3322,7 +3438,7 @@ async fn a_label_with_invisible_characters_is_stored_without_them() {
             &principal,
             NewToken {
                 label: "ci\u{202E}".into(),
-                scopes: vec![TokenScope::Read],
+                scopes: entries(vec![TokenScope::Read]),
                 expires_at: None,
                 user: None,
             },
@@ -3342,7 +3458,7 @@ async fn only_a_session_or_a_token_that_reads_or_deploys_everywhere_manages_toke
     let space: openseat_types::id::SpaceName = "reports".parse().unwrap();
     let with = |scopes: Vec<TokenScope>| {
         let mut principal = session.clone();
-        principal.scopes = Some(scopes);
+        principal.scopes = Some(scopes.into_iter().map(Into::into).collect());
         principal
     };
     let run_one = TokenScope::Run {
@@ -4065,7 +4181,7 @@ async fn logged_in(hub: &Hub, name: &str) -> crate::Principal {
 fn connect_new(scopes: Vec<TokenScope>, expires_at: Option<i64>) -> NewToken {
     NewToken {
         label: "rstudio".into(),
-        scopes,
+        scopes: entries(scopes),
         expires_at,
         user: None,
     }
@@ -4089,7 +4205,7 @@ async fn a_connect_token_is_made_by_a_recent_sign_in_with_the_form_s_scopes() {
         .unwrap();
     assert!(is_connect_token_shape(&issued.value), "{}", issued.value);
     assert_eq!(issued.token.form, TokenForm::Connect);
-    assert_eq!(issued.scopes, [TokenScope::DEPLOY]);
+    assert_eq!(issued.scopes, [TokenScope::DEPLOY.into()]);
     assert_eq!(issued.token.expires_at, hub.now() + 90 * DAY);
     assert_eq!(issued.token.user_id, alice.id);
     // Only the hash is stored, and the event names the form, not the value.
@@ -4179,7 +4295,7 @@ async fn a_connect_token_is_made_by_a_recent_sign_in_with_the_form_s_scopes() {
             &logged_in(&hub, "alice").await,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::DEPLOY],
+                scopes: entries(vec![TokenScope::DEPLOY]),
                 expires_at: None,
                 user: None,
             },
@@ -4286,7 +4402,7 @@ async fn a_connect_token_works_only_where_the_extension_takes_it() {
             &fresh,
             NewToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::Read],
+                scopes: entries(vec![TokenScope::Read]),
                 expires_at: None,
                 user: None,
             },
@@ -4350,7 +4466,7 @@ async fn no_new_token_outlives_the_maximum() {
     assert_eq!(login.expires_at - login.created_at, 7 * DAY);
     let new = |expires_at| NewToken {
         label: "ci".into(),
-        scopes: vec![TokenScope::Read],
+        scopes: entries(vec![TokenScope::Read]),
         expires_at,
         user: None,
     };
@@ -4485,7 +4601,7 @@ async fn a_session_makes_a_token_only_within_five_minutes_of_its_sign_in_and_a_t
     let session = hub.principal(&user).await;
     let new = |scope| NewToken {
         label: "ci".into(),
-        scopes: vec![scope],
+        scopes: entries(vec![scope]),
         expires_at: None,
         user: None,
     };
@@ -4542,7 +4658,7 @@ async fn a_page_proof_is_the_password_typed_again_and_is_for_one_user() {
     };
     let new = || NewToken {
         label: "ci".into(),
-        scopes: vec![TokenScope::Read],
+        scopes: entries(vec![TokenScope::Read]),
         expires_at: None,
         user: None,
     };
@@ -4780,7 +4896,7 @@ async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
     let mut principal = hub.principal(&carol).await;
     assert_eq!(principal.role, ServerRole::Unknown);
     // A credential that carries `admin` changes nothing.
-    principal.scopes = Some(vec![TokenScope::Admin]);
+    principal.scopes = Some(vec![TokenScope::Admin.into()]);
     let err = crate::admin::require(&principal, Perm::ServerUsersManage).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
     let subject = principal.subject();
@@ -4838,7 +4954,7 @@ async fn a_token_with_a_scope_entry_this_release_does_not_know_is_refused() {
             &alice,
             NewToken {
                 label: "reader".into(),
-                scopes: vec![TokenScope::Read],
+                scopes: entries(vec![TokenScope::Read]),
                 expires_at: None,
                 user: None,
             },
@@ -4849,13 +4965,9 @@ async fn a_token_with_a_scope_entry_this_release_does_not_know_is_refused() {
         .authenticate_bearer(&issued.value, None)
         .await
         .unwrap();
-    testing_roles::write_token_scopes(
-        &hub.store,
-        issued.token.id,
-        &["read", "space.logs.read:sales"],
-    )
-    .await
-    .unwrap();
+    testing_roles::write_token_scopes(&hub.store, issued.token.id, &["read", "galaxy.open"])
+        .await
+        .unwrap();
     // The decision of the token may be cached: a new token value is not
     // needed, only a fresh read.
     hub.clock.advance(HOUR);
@@ -5103,4 +5215,527 @@ async fn the_proxy_opens_a_private_space_by_an_every_space_role() {
         hub.auth.roles().unwrap_err().code,
         ErrorCode::StorageDatabaseUnavailable
     );
+}
+
+// ------------------------------------------ the entries of a new token ----
+
+/// Three spaces of `pub-owner`, the custom roles of the plan, and `mgr`,
+/// who holds `account-manager` through a group.
+struct Scoped {
+    hub: Hub,
+    adm: User,
+    vwr: User,
+    owner: User,
+    plain: User,
+    mgr: User,
+    mgr_group: openseat_types::id::GroupId,
+    sales: openseat_store::model::Space,
+    log_reader: String,
+}
+
+async fn scoped() -> Scoped {
+    let hub = hub().await;
+    let adm = hub.user("adm", ServerRole::Admin).await;
+    let vwr = hub.user("vwr", ServerRole::Viewer).await;
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let plain = hub.user("pub-plain", ServerRole::Publisher).await;
+    let mgr = hub.user("mgr", ServerRole::Viewer).await;
+    let sales = hub.space("sales", &owner, Visibility::Private).await;
+    hub.space("other", &owner, Visibility::Private).await;
+    let admin = hub.principal(&adm).await;
+    let role = |kind, name: &str, perms: &[&str], reach: Option<&str>| crate::NewRole {
+        kind,
+        name: name.to_owned(),
+        description: String::new(),
+        permissions: perms.iter().map(|p| (*p).to_owned()).collect(),
+        reach: reach.map(str::to_owned),
+        every_space: None,
+    };
+    use openseat_types::permissions::RoleKind;
+    let log_reader = hub
+        .auth
+        .create_role(
+            &admin,
+            role(
+                RoleKind::Space,
+                "log-reader",
+                &["space.open", "space.logs.read", "space.deployments.read"],
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .key;
+    hub.auth
+        .create_role(
+            &admin,
+            role(
+                RoleKind::Server,
+                "account-manager",
+                &[
+                    "server.spaces.create",
+                    "server.users.read",
+                    "server.users.manage",
+                ],
+                Some("*"),
+            ),
+        )
+        .await
+        .unwrap();
+    // A principal holds the roles of the moment it was made.
+    let admin = hub.principal(&adm).await;
+    let mgr_group = hub
+        .auth
+        .create_group_with_role(&admin, "managers", &[mgr.id], Some("account-manager"))
+        .await
+        .unwrap()
+        .id;
+    Scoped {
+        hub,
+        adm,
+        vwr,
+        owner,
+        plain,
+        mgr,
+        mgr_group,
+        sales,
+        log_reader,
+    }
+}
+
+/// A new token that asks for `texts`, for the actor or for `user`.
+fn asks(texts: &[&str], user: Option<&User>) -> NewToken {
+    NewToken {
+        label: "ci".into(),
+        scopes: texts
+            .iter()
+            .map(|t| ScopeEntry::parse_asked(t).unwrap())
+            .collect(),
+        expires_at: None,
+        user: user.map(|u| u.id),
+    }
+}
+
+impl Scoped {
+    async fn make(
+        &self,
+        actor: &crate::Principal,
+        texts: &[&str],
+    ) -> openseat_types::Result<crate::token::IssuedToken> {
+        self.hub.auth.create_token(actor, asks(texts, None)).await
+    }
+
+    /// As [`Scoped::make`], by a sign-in session of `user`.
+    async fn made_by(
+        &self,
+        user: &User,
+        texts: &[&str],
+    ) -> openseat_types::Result<crate::token::IssuedToken> {
+        self.make(&self.hub.principal(user).await, texts).await
+    }
+
+    async fn credential(&self, user: &User, texts: &[&str]) -> crate::Principal {
+        let issued = self.made_by(user, texts).await.unwrap();
+        self.hub
+            .auth
+            .authenticate_bearer(&issued.value, None)
+            .await
+            .unwrap()
+    }
+
+    async fn tokens(&self) -> usize {
+        self.hub.store.list_tokens(None).await.unwrap().len()
+    }
+}
+
+#[tokio::test]
+async fn an_entry_is_made_only_by_who_holds_it() {
+    let s = scoped().await;
+    let refused = |e: openseat_types::Error| {
+        assert_eq!(e.code, ErrorCode::TokenScopeNotHeld, "{e}");
+        e.message
+    };
+    let message = refused(
+        s.made_by(&s.vwr, &["space.deploy:sales"])
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        message.contains("`space.deploy:sales`") && message.contains("`space.deploy`"),
+        "{message}"
+    );
+    assert_eq!(s.tokens().await, 0);
+
+    // A collaborator holds it; it stays listed when the rule goes.
+    let rule = RulePrincipal::User(s.plain.id);
+    s.hub.grant(&s.sales, rule, SpaceRole::Collaborator).await;
+    let issued = s.made_by(&s.plain, &["space.deploy:sales"]).await.unwrap();
+    let message = refused(
+        s.made_by(&s.plain, &["space-role:owner:sales"])
+            .await
+            .unwrap_err(),
+    );
+    assert!(message.contains("space.access.manage"), "{message}");
+    s.hub
+        .store
+        .delete_access_rule(s.sales.id, rule)
+        .await
+        .unwrap();
+    s.hub.auth.cache().invalidate(s.sales.id);
+    let decider = s.hub.auth.decider();
+    let open = |value: String| {
+        let decider = decider.clone();
+        let hub = &s.hub;
+        let sales = s.sales.clone();
+        async move {
+            let viewer = decider.token(&TokenValue::new(&value)).await.unwrap();
+            decider
+                .may_open(Visitor::Viewer(&viewer), hub.at(&sales).await)
+                .await
+        }
+    };
+    assert_eq!(open(issued.value.clone()).await, AccessDecision::Deny);
+    assert!(s.hub.store.token(issued.token.id).await.unwrap().is_some());
+    s.hub.grant(&s.sales, rule, SpaceRole::Collaborator).await;
+    s.hub.auth.cache().invalidate(s.sales.id);
+    assert_eq!(open(issued.value.clone()).await, AccessDecision::Allow);
+
+    // With no space named: held in at least one space.
+    s.made_by(&s.owner, &["space.secrets.edit"]).await.unwrap();
+    refused(
+        s.made_by(&s.vwr, &["space.secrets.edit"])
+            .await
+            .unwrap_err(),
+    );
+    // Server and account permissions, server-wide.
+    s.made_by(&s.mgr, &["server.users.read"]).await.unwrap();
+    s.made_by(&s.mgr, &["server-role:account-manager"])
+        .await
+        .unwrap();
+    let message = refused(
+        s.made_by(&s.plain, &["server.users.read"])
+            .await
+            .unwrap_err(),
+    );
+    assert!(message.contains("`server.users.read`"), "{message}");
+    s.made_by(&s.vwr, &["account.tokens"]).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_refusal_is_the_same_for_a_hidden_and_a_missing_space() {
+    let s = scoped().await;
+    let hidden = s.made_by(&s.vwr, &["space.open:other"]).await.unwrap_err();
+    let missing = s
+        .made_by(&s.vwr, &["space.open:nothere"])
+        .await
+        .unwrap_err();
+    assert_eq!(hidden.code, ErrorCode::TokenScopeNotHeld);
+    assert_eq!(missing.code, hidden.code);
+    assert_eq!(missing.code.http_status(), hidden.code.http_status());
+    assert_eq!(missing.message.replace("nothere", "other"), hidden.message);
+}
+
+#[tokio::test]
+async fn a_token_makes_only_what_its_scope_covers() {
+    let s = scoped().await;
+    let code =
+        |r: openseat_types::Result<crate::token::IssuedToken>| r.map(|_| ()).map_err(|e| e.code);
+    let not_held = Err(ErrorCode::TokenScopeNotHeld);
+    let forbidden = Err(ErrorCode::AuthForbidden);
+    s.hub.space("a", &s.owner, Visibility::Private).await;
+    s.hub.space("b", &s.owner, Visibility::Private).await;
+
+    // Without `account.tokens` the API manages no token (checked by the
+    // route); what it could not give, it does not give here either.
+    let run = s.credential(&s.owner, &["run:a"]).await;
+    assert!(!run.may_manage_tokens());
+
+    let read = s.credential(&s.owner, &["read"]).await;
+    assert_eq!(code(s.make(&read, &["space.deploy:a"]).await), not_held);
+    assert_eq!(code(s.make(&read, &["space.logs.read:a"]).await), Ok(()));
+    assert_eq!(code(s.make(&read, &["deploy:a"]).await), forbidden);
+
+    let narrow = s
+        .credential(&s.owner, &["account.tokens", "space.deploy:a"])
+        .await;
+    assert_eq!(code(s.make(&narrow, &["space.deploy:a"]).await), Ok(()));
+    assert_eq!(code(s.make(&narrow, &["space.deploy:b"]).await), not_held);
+    assert_eq!(code(s.make(&narrow, &["space.deploy"]).await), not_held);
+    let refused = s.make(&narrow, &["space.deploy:b"]).await.unwrap_err();
+    assert!(
+        refused.message.contains("the token you are using")
+            && refused.message.contains("openseat login"),
+        "{refused}"
+    );
+
+    // Every server permission and every space is still not `admin`.
+    let role = s
+        .credential(&s.adm, &["account.tokens", "server-role:admin"])
+        .await;
+    assert_eq!(code(s.make(&role, &["admin"]).await), forbidden);
+    for text in ["admin", "space.deploy:b", "space.deploy"] {
+        assert_eq!(code(s.made_by(&s.adm, &[text]).await), Ok(()), "{text}");
+    }
+    for text in ["space.deploy:a", "space.deploy:b", "space.deploy"] {
+        assert_eq!(code(s.made_by(&s.owner, &[text]).await), Ok(()), "{text}");
+    }
+
+    let both = s
+        .credential(&s.owner, &["read", "space-role:log-reader:sales"])
+        .await;
+    assert_eq!(
+        code(s.make(&both, &["space-role:log-reader:sales"]).await),
+        Ok(())
+    );
+    assert_eq!(
+        code(s.make(&both, &["space-role:log-reader"]).await),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_token_for_another_account_is_checked_against_that_account() {
+    let s = scoped().await;
+    let adm = s.hub.principal(&s.adm).await;
+    let for_vwr = asks(&["space.deploy:sales"], Some(&s.vwr));
+    let e = s.hub.auth.create_token(&adm, for_vwr).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::TokenScopeNotHeld, "{e}");
+    assert!(e.message.contains("`vwr`"), "{e}");
+    s.hub
+        .grant(
+            &s.sales,
+            RulePrincipal::User(s.plain.id),
+            SpaceRole::Collaborator,
+        )
+        .await;
+    let for_plain = asks(&["space.deploy:sales"], Some(&s.plain));
+    let issued = s.hub.auth.create_token(&adm, for_plain).await.unwrap();
+    assert_eq!(issued.token.user_id, s.plain.id);
+}
+
+#[tokio::test]
+async fn the_limits_of_a_scope() {
+    let s = scoped().await;
+    let adm = s.hub.principal(&s.adm).await;
+    let spaces: Vec<String> = (0..33).map(|i| format!("space.open:s{i:02}")).collect();
+    let texts: Vec<&str> = spaces.iter().map(String::as_str).collect();
+    s.make(&adm, &texts[..32]).await.unwrap();
+    let mut with_two_the_same = texts[..32].to_vec();
+    with_two_the_same.push(texts[0]);
+    let issued = s.make(&adm, &with_two_the_same).await.unwrap();
+    assert_eq!(issued.token.scopes.len(), 32);
+    let before = s.tokens().await;
+    let e = s.make(&adm, &texts).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::TokenScopeTooMany, "{e}");
+
+    // By its name and by the word of a seeded role: one entry.
+    let owner = s.hub.principal(&s.owner).await;
+    let one = s
+        .make(&owner, &["space-role:viewer", "space-role:viewer"])
+        .await
+        .unwrap();
+    assert_eq!(one.token.scopes, ["space-role:viewer"]);
+
+    let long = format!("space.open:{}", "a".repeat(118));
+    assert_eq!(long.len(), 129);
+    for bad in ["space.nope", long.as_str()] {
+        let e = crate::token::parse_asked_scopes(&[bad.to_owned()]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TokenScopeInvalid, "{e}");
+    }
+    let e = s.make(&owner, &["space-role:nope"]).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleNotFound, "{e}");
+    let e = s.make(&adm, &["server-role:viewer"]).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::TokenScopeInvalid, "{e}");
+    assert_eq!(s.tokens().await, before + 1);
+}
+
+#[tokio::test]
+async fn a_role_is_stored_by_key_and_words_as_before() {
+    let s = scoped().await;
+    let issued = s
+        .made_by(&s.owner, &["space-role:log-reader:sales"])
+        .await
+        .unwrap();
+    let stored = s.hub.store.token(issued.token.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.scopes,
+        [format!("space-role:{}:sales", s.log_reader)]
+    );
+    let words = s.made_by(&s.owner, &["run", "read"]).await.unwrap();
+    assert_eq!(words.token.scopes, ["read", "run"]);
+}
+
+#[tokio::test]
+async fn admin_may_be_asked_by_who_holds_a_server_permission() {
+    use crate::device::DeviceDecision;
+    use openseat_types::api::device::DeviceRequest;
+    let s = scoped().await;
+    let request = TokenRequest {
+        username: "mgr".into(),
+        password: PASSWORD.into(),
+        label: "laptop".into(),
+        admin: true,
+        provider: None,
+    };
+    let device = DeviceRequest {
+        label: "laptop".into(),
+        scopes: Some(vec![TokenScope::Read, TokenScope::Admin]),
+        fresh: false,
+    };
+    let mgr = s.hub.principal(&s.mgr).await;
+
+    let made = s.made_by(&s.mgr, &["admin"]).await.unwrap();
+    let signed_in = s
+        .hub
+        .auth
+        .exchange_password(&request, addr(A))
+        .await
+        .unwrap();
+    let approved = device_token_of(&s.hub, &mgr, &device, Some(PASSWORD))
+        .await
+        .unwrap();
+    for value in [&made.value, &signed_in.token] {
+        let p = s.hub.auth.authenticate_bearer(value, None).await.unwrap();
+        assert!(p.grant().is_all());
+        assert!(crate::admin::require(&p, Perm::ServerUsersRead).is_ok());
+        assert!(crate::admin::require(&p, Perm::ServerStatusRead).is_err());
+    }
+    assert!(approved.grant().is_all());
+
+    // `pub-plain` holds no server permission but `server.spaces.create`.
+    let plain = s.hub.principal(&s.plain).await;
+    let e = s.made_by(&s.plain, &["admin"]).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthForbidden);
+    assert!(e.message.contains("hold a server permission"), "{e}");
+    let request_plain = TokenRequest {
+        username: "pub-plain".into(),
+        ..request.clone()
+    };
+    let e = s
+        .hub
+        .auth
+        .exchange_password(&request_plain, addr(A))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthForbidden);
+    let e = device_token_of(&s.hub, &plain, &device, Some(PASSWORD))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthForbidden);
+
+    // The role goes between the approval and the poll: no `admin`.
+    let started = s.hub.auth.device_start(&device, addr(B)).await.unwrap();
+    let decision = s
+        .hub
+        .auth
+        .device_decide(&mgr, &started.user_code, true, Some(PASSWORD), addr(A))
+        .await
+        .unwrap();
+    assert!(matches!(decision, DeviceDecision::Approved(_)));
+    s.hub
+        .store
+        .remove_group_member(s.mgr_group, s.mgr.id)
+        .await
+        .unwrap();
+    s.hub.auth.cache().invalidate_groups();
+    let token = s
+        .hub
+        .auth
+        .device_poll(&started.device_code, addr(B))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(token.scopes, [TokenScope::Read]);
+}
+
+#[tokio::test]
+async fn a_token_is_made_under_the_roles_as_they_are_now() {
+    let s = scoped().await;
+    // The maker was authenticated before its role lost a permission.
+    let maker = s
+        .credential(&s.owner, &["space-role:log-reader:sales"])
+        .await;
+    let admin = s.hub.principal(&s.adm).await;
+    let narrowed = crate::roles::RoleChange {
+        name: None,
+        description: None,
+        permissions: Some(vec!["space.open".to_owned()]),
+        reach: None,
+        every_space: None,
+    };
+    s.hub
+        .auth
+        .update_role(
+            &admin,
+            openseat_types::permissions::RoleKind::Space,
+            "log-reader",
+            1,
+            narrowed,
+        )
+        .await
+        .unwrap();
+    for asked in ["space.logs.read:sales", "space-role:owner:sales"] {
+        let e = s.make(&maker, &[asked]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::TokenScopeNotHeld, "{asked}: {e}");
+    }
+    s.make(&maker, &["space.open:sales"]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_shown_token_says_what_it_gives_after_its_owner_changed() {
+    use openseat_store::repo::UserRepo;
+    let s = scoped().await;
+    let boss = s.hub.user("boss", ServerRole::Admin).await;
+    let made = s
+        .made_by(&boss, &["admin", "space.open:sales"])
+        .await
+        .unwrap();
+    let show = async || {
+        let admin = s.hub.principal(&s.adm).await;
+        let shown = s.hub.auth.show_token(&admin, made.token.id).await.unwrap();
+        let held = |name: &str| {
+            let entry = shown.gives.iter().find(|g| g.entry == name).unwrap();
+            (entry.held.clone(), entry.spaces.len())
+        };
+        (held("admin"), held("space.open:sales"))
+    };
+    let star = vec!["*".to_owned()];
+
+    // Demoted: the word still gives all the account has left.
+    let mut owner = s.hub.store.user(boss.id).await.unwrap().unwrap();
+    owner.role = ServerRole::Viewer;
+    s.hub.store.update_user(&owner).await.unwrap();
+    let (admin, _) = show().await;
+    assert_eq!(admin.0, star);
+
+    // Disabled: the token gives nothing.
+    let mut owner = s.hub.store.user(boss.id).await.unwrap().unwrap();
+    owner.role = ServerRole::Admin;
+    owner.disabled = true;
+    s.hub.store.update_user(&owner).await.unwrap();
+    let (admin, open) = show().await;
+    assert_eq!(admin, (Vec::new(), 0));
+    assert_eq!(open, (Vec::new(), 0));
+}
+
+#[tokio::test]
+async fn new_entries_wait_for_the_whole_cluster() {
+    use openseat_types::release::TOKEN_SCOPES_SERIAL;
+    let s = scoped().await;
+    let node = s.hub.member_of_release(TOKEN_SCOPES_SERIAL - 1).await;
+    let e = s
+        .made_by(&s.owner, &["space.open:sales"])
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleClusterMixed, "{e}");
+    // The names of nodes are for who may read the Hub's status.
+    assert!(!e.message.contains("old-node"), "{e}");
+    let e = s.made_by(&s.adm, &["space.open:sales"]).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleClusterMixed, "{e}");
+    assert!(e.message.contains("node `old-node`"), "{e}");
+    s.made_by(&s.owner, &["read", "deploy:sales"])
+        .await
+        .unwrap();
+    assert!(s.hub.store.leave_member(&node, false).await.unwrap());
+    s.made_by(&s.owner, &["space.open:sales"]).await.unwrap();
 }

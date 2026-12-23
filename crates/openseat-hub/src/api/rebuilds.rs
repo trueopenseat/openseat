@@ -8,7 +8,8 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::repo::SpaceRepo;
 use openseat_types::api::rebuilds::RebuildRequest;
-use openseat_types::id::RebuildId;
+use openseat_types::id::{RebuildId, SpaceName};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -24,6 +25,12 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<RebuildRequest>,
 ) -> ApiResult<Response> {
+    // A rebuild takes only the spaces the credential opens (AC-18), as
+    // they are now.
+    let grant = caller.p.grant();
+    let in_scope = |name: &SpaceName| grant.covers(Some(name)).contains(Perm::SpaceOpen);
+    // A rebuild is a deployment: the scope must give `space.deploy` there.
+    let deploys = |name: &SpaceName| grant.covers(Some(name)).contains(Perm::SpaceDeploy);
     // A move builds on its target alone; a rebuild in place on the
     // backend of each space. Only backends with spaces count: a rebuild
     // of all spaces builds nothing on a backend without any (F10 of the
@@ -44,7 +51,7 @@ pub async fn create(
         // no other (C141(6)). Its refusals (`backend.image_unknown`, …)
         // come from the deployer's choice itself.
         app.deployer
-            .backends_of_image_rebuild(image, caller.user_id())
+            .backends_of_image_rebuild(image, caller.user_id(), &in_scope)
             .await?
     } else {
         reached_backends(&app, &caller, &body).await?
@@ -72,18 +79,23 @@ pub async fn create(
         .with_detail(serde_json::json!({ "missing": names, "backend": backend }))
         .into());
     }
-    let rebuild = app.deployer.start_rebuild(caller.user_id(), body).await?;
+    let rebuild = app
+        .deployer
+        .start_rebuild(caller.user_id(), body, &in_scope, &deploys)
+        .await?;
     Ok(accepted(&rebuild))
 }
 
 /// The backends of the spaces a rebuild by this caller would name, for `all`
-/// or by name. A space the caller cannot open counts as one that does not
+/// or by name. A space the caller or its token cannot open counts as one that does not
 /// exist: it adds no backend, so no refusal tells of it.
 async fn reached_backends(
     app: &App,
     caller: &Caller,
     body: &RebuildRequest,
 ) -> ApiResult<BTreeSet<String>> {
+    let grant = caller.p.grant();
+    let in_scope = |name: &SpaceName| grant.covers(Some(name)).contains(Perm::SpaceOpen);
     let spaces = if body.all {
         app.store.list_spaces().await?
     } else {
@@ -99,7 +111,7 @@ async fn reached_backends(
     for space in spaces {
         if app
             .deployer
-            .rebuild_may_name(caller.user_id(), &space)
+            .rebuild_may_name(caller.user_id(), &space, &in_scope)
             .await?
         {
             on.insert(app.backend_of(&space));
@@ -143,7 +155,7 @@ async fn refuse_unless_both_move(
 }
 
 /// A rebuild with each space's state, deployment and reason. A space the
-/// reader cannot open is left out, as the rebuild itself leaves it out when
+/// reader or its token cannot open is left out, as the rebuild itself leaves it out when
 /// the reader names it: an account with `server.status.read` and no reach
 /// learns nothing of the spaces.
 pub async fn get(
@@ -164,6 +176,7 @@ pub async fn get(
         // The rows changed under the read: nothing is shown by guesswork.
         _ => Vec::new(),
     };
+    let grant = caller.p.grant();
     let reader = app.auth.spaces_opened_now(caller.user_id(), &ids).await?;
     let mut shown = Vec::with_capacity(rebuild.spaces.len());
     if let Some(reader) = reader {
@@ -177,7 +190,7 @@ pub async fn get(
                 Some(opened) => *opened,
                 None => reader.reaches_all,
             };
-            if may {
+            if may && grant.covers(Some(&entry.space)).contains(Perm::SpaceOpen) {
                 shown.push(entry);
             }
         }

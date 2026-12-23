@@ -183,7 +183,7 @@ pub fn table() -> &'static [Row] {
             Need::Space(Perm::SpaceSettingsRead),
             Dash::Read
         ),
-        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case { name: "self access", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }], also: &[Perm::ServerStatusRead]),
+        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case { name: "self access", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(t_spaces::DELETE, Need::Space(Perm::SpaceDelete), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(
             t_bundles::UPLOAD,
@@ -450,7 +450,7 @@ pub fn table() -> &'static [Row] {
             Dash::Read
         ),
         row!(t_roles::LIST, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead]),
-        row!(t_roles::GET, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead]),
+        row!(t_roles::GET, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead, Perm::ServerTokensManage]),
         row!(
             t_roles::CREATE,
             Need::Server(Perm::ServerRolesManage),
@@ -464,7 +464,8 @@ pub fn table() -> &'static [Row] {
         row!(
             t_roles::DELETE,
             Need::Server(Perm::ServerRolesManage),
-            Dash::Review
+            Dash::Review,
+            also: &[Perm::ServerTokensManage]
         ),
         row!(
             t_integrations::CREATE,
@@ -569,6 +570,7 @@ pub fn table() -> &'static [Row] {
             Dash::Review
         ),
         row!(t_tokens::LIST, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
+        row!(t_tokens::GET, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
         row!(t_tokens::CREATE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
         row!(t_tokens::DELETE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
         row!(t_hub::ATTACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case { name: "personal", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }, Case { name: "service", need: Need::Server(Perm::ServerIntegrationsManage) }]),
@@ -580,7 +582,7 @@ pub fn table() -> &'static [Row] {
             },
             Dash::Review
         ),
-        row!(t_runs::CANCEL, Need::Space(Perm::SpaceOpen), Dash::Act, cases: &[Case { name: "a deployment's run", need: Need::Space(Perm::SpaceDeploy) }, Case { name: "another run", need: Need::Space(Perm::SpaceRunsStart) }]),
+        row!(t_runs::CANCEL, Need::Space(Perm::SpaceOpen), Dash::Act, cases: &[Case { name: "a deployment's run", need: Need::Space(Perm::SpaceDeploy) }, Case { name: "another run", need: Need::Space(Perm::SpaceRunsStart) }], also: &[Perm::SpaceOutputsRead]),
     ]
 }
 
@@ -756,12 +758,27 @@ mod tests {
     }
 
     #[test]
-    fn the_cases_are_those_of_the_oracle() {
-        let with_cases: BTreeSet<String> = table()
+    fn the_cases_of_added_routes_are_listed() {
+        let added: Vec<_> = table()
             .iter()
-            .filter(|r| !r.cases.is_empty())
-            .map(|r| normal(r.name))
+            .filter(|r| !r.cases.is_empty() && oracle::ADDED.contains(&r.route))
             .collect();
+        assert_eq!(added.len(), 1);
+        let [case] = added[0].cases else {
+            panic!("{} has {} cases", added[0].name, added[0].cases.len());
+        };
+        assert_eq!(added[0].route, openseat_types::api::tokens::GET);
+        assert_eq!(case.name, "another account's");
+        assert!(matches!(case.need, Need::Server(Perm::ServerTokensManage)));
+    }
+
+    #[test]
+    fn the_cases_are_those_of_the_oracle() {
+        // A route added after the oracle has no old row: its cases are
+        // pinned by the test below.
+        let old = |r: &&Row| !r.cases.is_empty() && !oracle::ADDED.contains(&r.route);
+        let with_cases: BTreeSet<String> =
+            table().iter().filter(old).map(|r| normal(r.name)).collect();
         assert_eq!(
             with_cases,
             BTreeSet::from(
@@ -778,7 +795,7 @@ mod tests {
             )
         );
         let oracle_rows = oracle::rows();
-        for row in table().iter().filter(|r| !r.cases.is_empty()) {
+        for row in table().iter().filter(old) {
             for case in row.cases {
                 let found = oracle_rows
                     .iter()
@@ -807,7 +824,7 @@ mod tests {
         let want: &[(Route, &[Perm])] = &[
             (types::spaces::GET, &[SpaceLogsRead, ServerStatusRead]),
             (types::spaces::CREATE, &[ServerStatusRead]),
-            (types::spaces::UPDATE, &[ServerStatusRead]),
+            (types::spaces::UPDATE, &[SpaceLogsRead, ServerStatusRead]),
             (types::spaces::DELETE, &[ServerStatusRead]),
             (types::instances::LIST, &[ServerStatusRead]),
             (types::content_types::LIST, &[ServerStatusRead]),
@@ -817,9 +834,11 @@ mod tests {
             (types::runs::LIST, &[SpaceOutputsRead]),
             (types::runs::GET, &[SpaceOutputsRead]),
             (types::runs::LOG, &[SpaceOutputsRead]),
+            (types::runs::CANCEL, &[SpaceOutputsRead]),
             (types::reviews::CREATE, &[SpaceDeploy, SpaceAccessManage]),
             (types::roles::LIST, &[ServerUsersRead]),
-            (types::roles::GET, &[ServerUsersRead]),
+            (types::roles::GET, &[ServerUsersRead, ServerTokensManage]),
+            (types::roles::DELETE, &[ServerTokensManage]),
         ];
         let with_also: Vec<_> = table().iter().filter(|r| !r.also.is_empty()).collect();
         assert_eq!(with_also.len(), want.len());
@@ -849,9 +868,6 @@ mod tests {
         ("web/consent.rs", "if id == space.owner_id"),
         // Counts the accounts that hold `admin`, asked of the evaluation.
         ("web/consent.rs", "user_holds_admin("),
-        // Whether the make-a-token form offers the `admin` scope, asked of
-        // the evaluation.
-        ("web/tokens.rs", "access::holds_admin("),
         // The `role=collaborator` filter of the list: `role` is the
         // query's, not an account's.
         ("spaces.rs", "query.role =="),
@@ -932,6 +948,167 @@ mod tests {
             }
         }
         found
+    }
+
+    /// What a credential's scope covers is asked through
+    /// `Principal::grant` only: an entry that names a permission or a role
+    /// has no legacy word. The oracles and the Connect routes are apart.
+    #[test]
+    fn scopes_are_asked_through_the_grant() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        let mut dirs: Vec<_> = std::fs::read_dir(&crates)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            // The types define the grant; the extension holds the Connect
+            // routes.
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|n| n != "openseat-types" && n != "openseat-ext-connect")
+            })
+            .map(|path| path.join("src"))
+            .collect();
+        while let Some(at) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&at) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(
+            files.len() > 200,
+            "the sources were not found: {}",
+            files.len()
+        );
+        let mut found = Vec::new();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if ["oracle.rs", "old_dashboard.rs", "tests.rs"].contains(&name.as_str()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            for pattern in ["of_scopes(", "TokenScope::allows(", ".allows(Needed::"] {
+                for line in lines_with(text, pattern) {
+                    found.push(format!("{}:{line} {pattern}", path.display()));
+                }
+            }
+        }
+        // The one place: `Principal::allows`, the legacy question itself.
+        let legacy = found
+            .iter()
+            .position(|at| at.contains("openseat-auth/src/lib.rs") && at.ends_with("::allows("));
+        if let Some(at) = legacy {
+            found.remove(at);
+        }
+        assert_eq!(found, Vec::<String>::new());
+    }
+
+    /// The reads of a field named `scopes` that decide no access: the
+    /// entries of a token or of a request shown on a page, and the scopes
+    /// an integration asks of a Git service.
+    const SHOWN_SCOPES: &[(&str, &str)] = &[
+        ("web/account.rs", "view.scopes"),
+        ("web/tokens.rs", "token.scopes"),
+        ("web/connect_tokens.rs", "token.scopes"),
+        ("web/device.rs", ".scopes"),
+        ("web/device.rs", "view.scopes"),
+        ("web/device.rs", "approved.scopes"),
+        ("api/tokens.rs", ".scopes"),
+        ("api/tokens.rs", "token.scopes"),
+        ("api/tokens.rs", "body.scopes"),
+        ("api/integrations.rs", "i.scopes"),
+        ("api/integrations.rs", "body.scopes"),
+        ("api/integrations.rs", "row.scopes"),
+        ("api/reviews.rs", "body.scopes"),
+        ("api/reviews.rs", "self.scopes"),
+        ("api/reviews.rs", "update.scopes"),
+        ("api/reviews.rs", "known.scopes"),
+        ("api/reviews.rs", "facts.scopes"),
+        ("hub_socket/requests.rs", "integration.scopes"),
+    ];
+
+    /// Whether the line reads a field named `scopes`: not a method of that
+    /// name, and not a write to it.
+    fn reads_scopes(line: &str) -> bool {
+        line.match_indices(".scopes").any(|(at, found)| {
+            let after = &line[at + found.len()..];
+            let longer = after.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '(');
+            let rest = after.trim_start();
+            let written = rest.starts_with('=') && !rest.starts_with("==");
+            !longer && !written
+        })
+    }
+
+    /// The Hub and the Connect routes ask a credential's scope through
+    /// `Principal::grant`: neither asks `Principal::allows` with a need
+    /// held in a variable, nor reads the entries to decide by them.
+    #[test]
+    fn the_entries_of_a_credential_are_not_read_to_decide() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut dirs = vec![
+            crates.join("openseat-hub/src"),
+            crates.join("openseat-ext-connect/src"),
+        ];
+        let mut files = Vec::new();
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let mut used = BTreeSet::new();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if ["oracle.rs", "old_dashboard.rs", "tests.rs"].contains(&name.as_str()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            let shown = path.to_string_lossy();
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.contains(".allows(needed") {
+                    found.push(format!("{shown}:{}: {line}", n + 1));
+                }
+                if !reads_scopes(line) {
+                    continue;
+                }
+                // A line that is the field alone is allowed only as
+                // written; any other by the value it is read of.
+                let allowed = SHOWN_SCOPES.iter().position(|(file, of)| {
+                    shown.ends_with(&format!("openseat-hub/src/{file}"))
+                        && if *of == ".scopes" {
+                            line == *of
+                        } else {
+                            line.contains(of)
+                        }
+                });
+                match allowed {
+                    Some(at) => {
+                        used.insert(at);
+                    }
+                    None => found.push(format!("{shown}:{}: {line}", n + 1)),
+                }
+            }
+        }
+        assert_eq!(found, Vec::<String>::new());
+        let unused: Vec<_> = (0..SHOWN_SCOPES.len())
+            .filter(|at| !used.contains(at))
+            .map(|at| SHOWN_SCOPES[at])
+            .collect();
+        assert_eq!(unused, Vec::<(&str, &str)>::new(), "allowed and not there");
     }
 
     #[test]

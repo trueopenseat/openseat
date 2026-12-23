@@ -293,6 +293,7 @@ async fn the_activation_checks_the_settings_it_writes() {
             false,
             // The space keeps its settings.
             true,
+            true,
         )
         .await
         .unwrap();
