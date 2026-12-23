@@ -205,16 +205,11 @@ pub async fn get(
     let absent = || not_found("token with this id");
     let id: TokenId = id.parse().map_err(|_| absent())?;
     // The case "another account's" is decided by `openseat-auth`, which
-    // loads the token.
+    // loads the token and answers it only to a scope that covers
+    // `server.tokens.manage`: a session, or the scope `admin`. The
+    // dashboard's token has the words `read` and `run`, so it sees its own
+    // account's tokens alone.
     let shown = app.auth.show_token(&caller.p, id).await?;
-    // The dashboard's token sees another's only as its table allows: with a
-    // fresh sign-in.
-    if shown.token.user_id != caller.user_id()
-        && caller.p.is_dashboard()
-        && caller.case(None, "another account's", "").is_err()
-    {
-        return Err(absent());
-    }
     let names = role_names(&app, &[&shown.token]).await?;
     Ok(ok(&TokenShown {
         token: token_out(shown.token, shown.owner, None, &names),

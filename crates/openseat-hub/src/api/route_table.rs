@@ -183,7 +183,7 @@ pub fn table() -> &'static [Row] {
             Need::Space(Perm::SpaceSettingsRead),
             Dash::Read
         ),
-        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case { name: "self access", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }], also: &[Perm::ServerStatusRead]),
+        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case { name: "self access", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(t_spaces::DELETE, Need::Space(Perm::SpaceDelete), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(
             t_bundles::UPLOAD,
@@ -464,7 +464,8 @@ pub fn table() -> &'static [Row] {
         row!(
             t_roles::DELETE,
             Need::Server(Perm::ServerRolesManage),
-            Dash::Review
+            Dash::Review,
+            also: &[Perm::ServerTokensManage]
         ),
         row!(
             t_integrations::CREATE,
@@ -581,7 +582,7 @@ pub fn table() -> &'static [Row] {
             },
             Dash::Review
         ),
-        row!(t_runs::CANCEL, Need::Space(Perm::SpaceOpen), Dash::Act, cases: &[Case { name: "a deployment's run", need: Need::Space(Perm::SpaceDeploy) }, Case { name: "another run", need: Need::Space(Perm::SpaceRunsStart) }]),
+        row!(t_runs::CANCEL, Need::Space(Perm::SpaceOpen), Dash::Act, cases: &[Case { name: "a deployment's run", need: Need::Space(Perm::SpaceDeploy) }, Case { name: "another run", need: Need::Space(Perm::SpaceRunsStart) }], also: &[Perm::SpaceOutputsRead]),
     ]
 }
 
@@ -823,7 +824,7 @@ mod tests {
         let want: &[(Route, &[Perm])] = &[
             (types::spaces::GET, &[SpaceLogsRead, ServerStatusRead]),
             (types::spaces::CREATE, &[ServerStatusRead]),
-            (types::spaces::UPDATE, &[ServerStatusRead]),
+            (types::spaces::UPDATE, &[SpaceLogsRead, ServerStatusRead]),
             (types::spaces::DELETE, &[ServerStatusRead]),
             (types::instances::LIST, &[ServerStatusRead]),
             (types::content_types::LIST, &[ServerStatusRead]),
@@ -833,9 +834,11 @@ mod tests {
             (types::runs::LIST, &[SpaceOutputsRead]),
             (types::runs::GET, &[SpaceOutputsRead]),
             (types::runs::LOG, &[SpaceOutputsRead]),
+            (types::runs::CANCEL, &[SpaceOutputsRead]),
             (types::reviews::CREATE, &[SpaceDeploy, SpaceAccessManage]),
             (types::roles::LIST, &[ServerUsersRead]),
             (types::roles::GET, &[ServerUsersRead, ServerTokensManage]),
+            (types::roles::DELETE, &[ServerTokensManage]),
         ];
         let with_also: Vec<_> = table().iter().filter(|r| !r.also.is_empty()).collect();
         assert_eq!(with_also.len(), want.len());
@@ -1005,6 +1008,107 @@ mod tests {
             found.remove(at);
         }
         assert_eq!(found, Vec::<String>::new());
+    }
+
+    /// The reads of a field named `scopes` that decide no access: the
+    /// entries of a token or of a request shown on a page, and the scopes
+    /// an integration asks of a Git service.
+    const SHOWN_SCOPES: &[(&str, &str)] = &[
+        ("web/account.rs", "view.scopes"),
+        ("web/tokens.rs", "token.scopes"),
+        ("web/connect_tokens.rs", "token.scopes"),
+        ("web/device.rs", ".scopes"),
+        ("web/device.rs", "view.scopes"),
+        ("web/device.rs", "approved.scopes"),
+        ("api/tokens.rs", ".scopes"),
+        ("api/tokens.rs", "token.scopes"),
+        ("api/tokens.rs", "body.scopes"),
+        ("api/integrations.rs", "i.scopes"),
+        ("api/integrations.rs", "body.scopes"),
+        ("api/integrations.rs", "row.scopes"),
+        ("api/reviews.rs", "body.scopes"),
+        ("api/reviews.rs", "self.scopes"),
+        ("api/reviews.rs", "update.scopes"),
+        ("api/reviews.rs", "known.scopes"),
+        ("api/reviews.rs", "facts.scopes"),
+        ("hub_socket/requests.rs", "integration.scopes"),
+    ];
+
+    /// Whether the line reads a field named `scopes`: not a method of that
+    /// name, and not a write to it.
+    fn reads_scopes(line: &str) -> bool {
+        line.match_indices(".scopes").any(|(at, found)| {
+            let after = &line[at + found.len()..];
+            let longer = after.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '(');
+            let rest = after.trim_start();
+            let written = rest.starts_with('=') && !rest.starts_with("==");
+            !longer && !written
+        })
+    }
+
+    /// The Hub and the Connect routes ask a credential's scope through
+    /// `Principal::grant`: neither asks `Principal::allows` with a need
+    /// held in a variable, nor reads the entries to decide by them.
+    #[test]
+    fn the_entries_of_a_credential_are_not_read_to_decide() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut dirs = vec![
+            crates.join("openseat-hub/src"),
+            crates.join("openseat-ext-connect/src"),
+        ];
+        let mut files = Vec::new();
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let mut used = BTreeSet::new();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if ["oracle.rs", "old_dashboard.rs", "tests.rs"].contains(&name.as_str()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            let shown = path.to_string_lossy();
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.contains(".allows(needed") {
+                    found.push(format!("{shown}:{}: {line}", n + 1));
+                }
+                if !reads_scopes(line) {
+                    continue;
+                }
+                // A line that is the field alone is allowed only as
+                // written; any other by the value it is read of.
+                let allowed = SHOWN_SCOPES.iter().position(|(file, of)| {
+                    shown.ends_with(&format!("openseat-hub/src/{file}"))
+                        && if *of == ".scopes" {
+                            line == *of
+                        } else {
+                            line.contains(of)
+                        }
+                });
+                match allowed {
+                    Some(at) => {
+                        used.insert(at);
+                    }
+                    None => found.push(format!("{shown}:{}: {line}", n + 1)),
+                }
+            }
+        }
+        assert_eq!(found, Vec::<String>::new());
+        let unused: Vec<_> = (0..SHOWN_SCOPES.len())
+            .filter(|at| !used.contains(at))
+            .map(|at| SHOWN_SCOPES[at])
+            .collect();
+        assert_eq!(unused, Vec::<(&str, &str)>::new(), "allowed and not there");
     }
 
     #[test]

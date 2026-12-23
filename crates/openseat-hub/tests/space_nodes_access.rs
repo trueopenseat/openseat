@@ -33,6 +33,29 @@ fn entry_token(hub: &PlainHub, token: &str, entry: &str) -> String {
     made.json()["value"].as_str().unwrap().to_owned()
 }
 
+/// How many nodes the answer of a change to the space's title names.
+fn nodes_after_a_change(hub: &PlainHub, token: &str, space: &str) -> usize {
+    let path = format!("/api/v1/spaces/{space}");
+    let read = hub.api("GET", &path, Some(token), None);
+    assert_eq!(read.status, 200, "{}", read.text());
+    let revision = read.json()["revision"].to_string();
+    let bearer = format!("Bearer {token}");
+    let reply = common::http(
+        hub.port,
+        "PATCH",
+        &hub.host(),
+        &path,
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+            ("If-Match", revision.as_str()),
+        ],
+        Some(br#"{"title": "renamed"}"#),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()["nodes"].as_array().map_or(0, Vec::len)
+}
+
 #[test]
 fn the_status_of_each_node_is_for_collaborators_and_above() {
     if !common::on_postgres() {
@@ -88,6 +111,19 @@ fn the_status_of_each_node_is_for_collaborators_and_above() {
                     .block_on(hub.app.store.beat(&id, Some(&published)))
                     .unwrap();
                 assert_eq!(nodes_seen(&hub, &token, "shared-app"), seen, "{entry}");
+            }
+            // So does the answer of a change.
+            for (entries, seen) in [("space.settings.edit:shared-app", 0), ("admin", 1)] {
+                let token = if entries == "admin" {
+                    owner.token.clone()
+                } else {
+                    entry_token(&hub, &owner.token, entries)
+                };
+                hub.runtime
+                    .block_on(hub.app.store.beat(&id, Some(&published)))
+                    .unwrap();
+                let got = nodes_after_a_change(&hub, &token, "shared-app");
+                assert_eq!(got, seen, "{entries}");
             }
             checked = true;
             break;

@@ -994,13 +994,22 @@ async fn two_deploy_entries_deploy_in_their_two_spaces_only() {
             None,
         )
         .await;
-        assert_eq!(
-            !refused(&answer),
-            allowed,
-            "{space}: {} {:?}",
-            answer.status,
-            answer.error
-        );
+        // An allowed restart goes on to find that nothing is deployed.
+        if allowed {
+            assert_eq!(
+                answer.error.as_deref(),
+                Some("space.not_deployed"),
+                "{space}: {}",
+                answer.status
+            );
+        } else {
+            assert!(
+                refused(&answer),
+                "{space}: {} {:?}",
+                answer.status,
+                answer.error
+            );
+        }
     }
 }
 
@@ -1060,15 +1069,27 @@ async fn the_owners_acts_need_deploy_in_the_scope() {
             Some(serde_json::json!({"state": "a state"})),
         ),
     ];
+    // What each act answers once the permission is found: the integration
+    // does not exist, and an approval asks for a sign-in in person.
+    let reached = [
+        "integration.not_found",
+        "integration.not_found",
+        "auth.recent_signin_required",
+    ];
     for entry in [
         "deploy:sales",
         "space.deploy:sales",
         "space-role:collaborator:sales",
     ] {
         let token = entry_token(fixture, &olga, &[entry]).await;
-        for (method, path, body) in &acts {
+        for ((method, path, body), code) in acts.iter().zip(reached) {
             let answer = ask(fixture, &token, method, path, body.clone(), None).await;
-            assert!(!refused(&answer), "{entry}: {method} {path}");
+            assert_eq!(
+                answer.error.as_deref(),
+                Some(code),
+                "{entry}: {method} {path}: {}",
+                answer.status
+            );
         }
     }
     let before = snapshot(fixture).await;
@@ -1117,6 +1138,18 @@ async fn a_narrow_read_token_does_not_see_what_other_permissions_show() {
     assert!(answer.json()["params"].is_null(), "{:?}", answer.json());
     let answer = get(fixture, &narrow, &of_deployment).await;
     assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
+    // Nor does the answer of ending a run show them.
+    let ends = entry_token(
+        fixture,
+        &olga,
+        &["space.open:sales", "space.runs.start:sales"],
+    )
+    .await;
+    let path = format!("{plain}/cancel");
+    let answer = ask(fixture, &ends, "POST", &path, None, None).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.json());
+    assert!(answer.json()["params"].is_null(), "{:?}", answer.json());
 
     let both = entry_token(
         fixture,

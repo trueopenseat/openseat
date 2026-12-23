@@ -308,7 +308,13 @@ pub async fn cancel(
         .deployer
         .cancel_run(run.id, Some(caller.user_id()))
         .await?;
-    Ok(accepted(&run_out(&app, run, &granted.space.name).await?))
+    // The answer shows the run as `GET /runs/{id}` would (DB-36).
+    let full = sees_in_full(&app, &caller, &granted);
+    let mut out = run_out(&app, run, &granted.space.name).await?;
+    if !full {
+        for_viewer(&mut out);
+    }
+    Ok(accepted(&out))
 }
 
 /// `GET /spaces/{name}/outputs`: the outputs the space keeps, of the

@@ -205,10 +205,15 @@ pub async fn delete(
     Query(query): Query<DeleteRoleQuery>,
 ) -> ApiResult<Response> {
     let kind = kind_of(&kind)?;
-    let moved = app
+    let mut moved = app
         .auth
         .delete_role(&caller.p, kind, &name, query.replace_with.as_deref())
         .await?;
+    // Whose tokens they were is for who manages tokens; the count is for
+    // whoever deletes.
+    if !caller.holds(Perm::ServerTokensManage) {
+        moved.revoked.clear();
+    }
     Ok(ok(&Moved {
         users: moved.users,
         groups: moved.groups,

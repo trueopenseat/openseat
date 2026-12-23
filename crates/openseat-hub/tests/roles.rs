@@ -1242,6 +1242,23 @@ async fn listed_tokens(f: &Fixture, token: &str) -> Vec<String> {
         .collect()
 }
 
+/// Which accounts hold which tokens is for who manages tokens: a delete
+/// tells anyone else only how many it revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_names_revoked_tokens_only_to_who_manages_tokens() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    log_reader(&f).await;
+    entry_token(&f, &owner, &["space-role:log-reader:sales"]).await;
+    let (roles, _) = entry_token(&f, &f.admin, &["server.roles.manage"]).await;
+    let path = "/api/v1/roles/space/log-reader";
+    let deleted = call(&f, "DELETE", path, &roles, None, serde_json::json!({})).await;
+    assert_eq!(deleted.outcome(), (200, None), "{:?}", deleted.json());
+    assert_eq!(deleted.json()["revoked_count"], 1);
+    assert_eq!(deleted.json()["revoked"], serde_json::json!([]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_entry_follows_the_role_and_is_revoked_with_it() {
     let f = fixture().await;

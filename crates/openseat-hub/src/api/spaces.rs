@@ -755,7 +755,7 @@ pub async fn update(
                 space,
                 caller.user_id(),
                 caller.holds(Perm::ServerStatusRead),
-                true,
+                caller.holds_in(&app, &granted, Perm::SpaceLogsRead),
             )
             .await?;
             // Stored at once with a key another person set: the owner's
