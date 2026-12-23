@@ -615,17 +615,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The role of an account this provider makes: the role of the name its
     /// `default_role` gives. Never `admin`, and a `viewer` when no server
     /// role has the name (logged once per provider and name).
-    fn created_role(&self, provider: &External) -> ServerRole {
+    fn created_role(&self, provider: &External) -> Result<ServerRole> {
         let name = provider.config.default_role.as_str();
+        // When the roles cannot be read, no account is made: a guess could
+        // give a role that is wrong.
         let found = self
-            .roles()
-            .ok()
-            .and_then(|roles| roles.server_by_name(name).map(|entry| entry.key.clone()))
+            .roles()?
+            .server_by_name(name)
+            .map(|entry| entry.key.clone())
             // An account's role is a key the store can hold; `admin` is
             // never given this way, whatever the name was.
             .and_then(|key| ServerRole::parse(&key))
             .filter(|role| *role != ServerRole::Admin && *role != ServerRole::Unknown);
-        match found {
+        Ok(match found {
             Some(role) => role,
             None => {
                 if provider.note_default_missing(name) {
@@ -638,7 +640,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 }
                 ServerRole::Viewer
             }
-        }
+        })
     }
 
     async fn create_account(
@@ -685,7 +687,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(taken(&name));
         }
         let now = self.now();
-        let role = self.created_role(provider);
+        let role = self.created_role(provider)?;
         let email = identity
             .email
             .as_deref()
@@ -1107,6 +1109,39 @@ mod tests {
         assert_eq!(user.role, ServerRole::parse(&made.key).unwrap());
         let stored = hub.store.user_by_name("ada").await.unwrap().unwrap();
         assert_eq!(stored.role, user.role);
+    }
+
+    #[tokio::test]
+    async fn a_new_account_is_not_made_while_the_roles_cannot_be_read() {
+        let hub = hub_with_provider("publisher").await;
+        let provider = hub.auth.provider("corp").unwrap().clone();
+        // The roles cannot be read for longer than `access.max_stale`.
+        assert!(
+            !hub.auth
+                .inner
+                .roles
+                .poll(&crate::tests::DownRoles, hub.now())
+                .await
+        );
+        hub.clock.advance(10 * 24 * 60 * 60 * 1000);
+        assert!(
+            !hub.auth
+                .inner
+                .roles
+                .poll(&crate::tests::DownRoles, hub.now())
+                .await
+        );
+        let error = hub
+            .auth
+            .account_of(&provider, &identity("ada"), addr("203.0.113.5"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            openseat_types::ErrorCode::StorageDatabaseUnavailable
+        );
+        // Nothing was made, not even a viewer.
+        assert!(hub.store.user_by_name("ada").await.unwrap().is_none());
     }
 
     #[tokio::test]

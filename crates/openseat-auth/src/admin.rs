@@ -351,7 +351,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// configured provider yields: the provider's group of that name is
     /// created at a sign-in if it does not exist, and a group has one
     /// source.
-    fn not_a_provider_group_name(&self, name: &str) -> Result<()> {
+    pub(crate) fn not_a_provider_group_name(&self, name: &str) -> Result<()> {
         let owner = self
             .inner
             .providers

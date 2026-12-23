@@ -1367,7 +1367,8 @@ specification's request for a second reader is not met here.
     wait for each other; a role change waits for them. On SQLite one writer
     at a time gives the same order.
 *   The refusals are recorded as `role.denied`, once a minute for each
-    actor, so a refused actor cannot fill the event log.
+    actor, so a refused actor cannot fill the event log. The refusals held
+    back are counted in a `role.denied_suppressed` event when the window ends.
 
 Not tested here: the race between two administrators who each remove the
 other's `admin` at the same moment is held by the existing last

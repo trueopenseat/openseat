@@ -133,8 +133,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
-- Administrators make, change and delete roles (roles, AC5). `GET /roles`,
-  `POST /roles`, `PATCH /roles/{key}`, `DELETE /roles/{key}` and
+- Administrators make, change and delete roles (roles, AC5). `GET /roles`, `GET /roles/{kind}/{name}`,
+  `POST /roles`, `PATCH /roles/{kind}/{name}`, `DELETE /roles/{kind}/{name}` and
   `GET /permissions` serve them, and `openseat admin roles` does the same
   from a terminal. A role is a set of permissions; an account, a group or a
   rule may hold one an administrator made. A provider's `default_role` names

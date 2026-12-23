@@ -4953,7 +4953,7 @@ async fn a_change_applies_here_at_once_and_on_another_member_within_five_seconds
 }
 
 /// A source of roles that never answers, for the staleness of the snapshot.
-struct DownRoles;
+pub(crate) struct DownRoles;
 
 impl crate::permissions::RoleSource for DownRoles {
     fn access_revision(

@@ -447,6 +447,16 @@ pub(crate) struct Inner<S> {
     pub(crate) roles: Arc<RoleWatch>,
 }
 
+/// What [`Auth::spaces_opened_now`] answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpacesOpened {
+    /// For each space asked: whether the account may open it, or `None`
+    /// when the space is gone.
+    pub opened: Vec<Option<bool>>,
+    /// Whether the account's roles let it open every space.
+    pub reaches_all: bool,
+}
+
 /// Everything about sign-in and access, over one store.
 pub struct Auth<S> {
     pub(crate) inner: Arc<Inner<S>>,
@@ -636,6 +646,54 @@ impl<S: Store + Clone + 'static> Auth<S> {
             },
         };
         Ok(Some((server, in_space)))
+    }
+
+    /// Which of these spaces the account may open now, by its roles: the
+    /// account and its groups are read once, each space with its rules
+    /// once. A space that is gone is `None` in its place. `reaches_all` is
+    /// whether the roles let the account open every space, those that are
+    /// gone too. `None` when the account is gone or disabled. Like
+    /// [`Auth::user_permissions_now`], this ignores the scope of any token.
+    pub async fn spaces_opened_now(
+        &self,
+        user: UserId,
+        spaces: &[openseat_types::id::SpaceId],
+    ) -> Result<Option<SpacesOpened>> {
+        let store = &self.inner.store;
+        let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
+            return Ok(None);
+        };
+        let groups = store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        let reaches_all = access::power(&subject)
+            .every_space
+            .contains(openseat_types::permissions::Perm::SpaceOpen);
+        let mut opened = Vec::with_capacity(spaces.len());
+        for id in spaces {
+            opened.push(match store.space(*id).await.map_err(db)? {
+                None => None,
+                Some(space) => {
+                    let rules = store.list_access_rules(space.id).await.map_err(db)?;
+                    Some(
+                        access::space_permissions(
+                            &subject,
+                            &access::SpaceAccess::of(&space, &rules),
+                        )
+                        .contains(openseat_types::permissions::Perm::SpaceOpen),
+                    )
+                }
+            });
+        }
+        Ok(Some(SpacesOpened {
+            opened,
+            reaches_all,
+        }))
     }
 
     /// The watch the snapshot is held in, for the parts of the Hub that
@@ -892,6 +950,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .map_err(db)?;
         store.delete_expired_saml_rows(now).await.map_err(db)?;
         self.record_passed_refusal_counts();
+        self.record_passed_denied_counts();
         self.record_passed_host_refusal_counts();
         Ok(())
     }

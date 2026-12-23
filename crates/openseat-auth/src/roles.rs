@@ -8,7 +8,9 @@
 
 use crate::admin::{not_found, require};
 use crate::{Auth, Principal, db};
-use openseat_store::model::{MAX_ROLES_PER_KIND, MemberState, RolePerms, RoleRow, RoleUse};
+use openseat_store::model::{
+    MAX_ROLES_PER_KIND, MemberState, RolePerms, RoleRow, RoleUse, ServerRole,
+};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::roles::{MAX_ROLE_DESCRIPTION, check_role_name};
 use openseat_types::permissions::{Class, Kind, Perm, PermSet, RoleKind};
@@ -477,6 +479,26 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 };
                 if other.key == role.key {
                     return Err(invalid("A role cannot replace itself."));
+                }
+                // The holders move to a role that older nodes may not read.
+                self.require_roles_readable_everywhere().await?;
+                if kind == RoleKind::Server {
+                    if held.groups > 0
+                        && other.key == "admin"
+                        && !self.inner.config.groups_may_hold_admin
+                    {
+                        return Err(Error::new(
+                            ErrorCode::RoleInvalid,
+                            "A group holds `admin` only while the Hub's configuration sets \
+                             `auth.groups_may_hold_admin`, so groups cannot be moved to it.",
+                        ));
+                    }
+                    // Moving the holders gives them the replacement.
+                    if held.users + held.groups > 0
+                        && let Some(given) = ServerRole::parse(&other.key)
+                    {
+                        self.require_give_server(actor, given, "role.delete", &role.name)?;
+                    }
                 }
                 Some(other)
             }
@@ -1288,6 +1310,102 @@ mod tests {
                     ..RoleChange::default()
                 },
             )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_refusals_held_back_by_the_cap_are_counted_in_the_next_window() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        let boss = hub.user("boss", ServerRole::Publisher).await;
+        let alice = hub.user("alice", ServerRole::Publisher).await;
+        let space = hub.space("sales", &boss, Visibility::Private).await;
+        let made = hub
+            .auth
+            .create_role(
+                &adm,
+                new_role(
+                    RoleKind::Space,
+                    "access-keeper",
+                    &["space.open", "space.access.manage", "space.deploy"],
+                ),
+            )
+            .await
+            .unwrap();
+        hub.grant(
+            &space,
+            RulePrincipal::User(alice.id),
+            SpaceRole::parse(&made.key).unwrap(),
+        )
+        .await;
+        let actor = hub.principal(&alice).await;
+        let refuse = || {
+            hub.auth
+                .set_access(&actor, space.id, space.revision, Visibility::Public, &[])
+        };
+        for _ in 0..3 {
+            refuse().await.unwrap_err();
+        }
+        assert_eq!(hub.events.count("role.denied"), 1);
+        assert_eq!(hub.events.count("role.denied_suppressed"), 0);
+        hub.clock.advance(61_000);
+        refuse().await.unwrap_err();
+        assert_eq!(hub.events.count("role.denied"), 2);
+        let held_back = hub.events.details("role.denied_suppressed");
+        assert_eq!(held_back.len(), 1, "{held_back:?}");
+        assert_eq!(held_back[0]["count"], 2);
+        assert_eq!(held_back[0]["actor"], alice.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_replacement_is_held_to_the_rules_of_giving_a_role() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Server, "ops", &[]))
+            .await
+            .unwrap();
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Server, "other-ops", &[]))
+            .await
+            .unwrap();
+        // A principal made after the role, so that its snapshot holds it.
+        let adm = hub
+            .principal(&hub.user("adm2", ServerRole::Admin).await)
+            .await;
+        let member = hub.user("ops-member", ServerRole::Viewer).await;
+        let group = hub.group("ops-team", &[&member]).await;
+        hub.auth
+            .set_group_role(&adm, group.id, group.revision, Some("ops"))
+            .await
+            .unwrap();
+        // Groups hold `admin` only while the configuration says so: moving
+        // a group there by a delete is refused as setting it is.
+        let error = hub
+            .auth
+            .delete_role(&adm, RoleKind::Server, "ops", Some("admin"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleInvalid, "{error}");
+        assert!(
+            hub.store
+                .role_by_name(RoleKind::Server, "ops")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // While an older node runs, holders are not moved to another role.
+        let node = hub.member_of_release(ROLES_SERIAL - 1).await;
+        let error = hub
+            .auth
+            .delete_role(&adm, RoleKind::Server, "ops", Some("other-ops"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleClusterMixed, "{error}");
+        assert!(hub.store.leave_member(&node, false).await.unwrap());
+        hub.auth
+            .delete_role(&adm, RoleKind::Server, "ops", Some("other-ops"))
             .await
             .unwrap();
     }

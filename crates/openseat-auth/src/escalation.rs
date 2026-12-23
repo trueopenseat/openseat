@@ -75,6 +75,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.inner
                 .denied_events
                 .note(&actor.user.id.to_string(), self.now(), DENIED_WINDOW, 1);
+        if let Some(count) = allowed.held_back {
+            self.record_denied_held_back(&actor.user.id.to_string(), count);
+        }
         if allowed.record {
             self.record(self.event_by("role.denied", actor).detail(json!({
                 "act": act,
@@ -83,6 +86,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
             })));
         }
         Error::new(code, message)
+    }
+
+    /// Records how many refusals of an actor a past window held back.
+    fn record_denied_held_back(&self, actor: &str, count: u64) {
+        self.record(
+            openseat_types::event::Event::new("role.denied_suppressed", self.now())
+                .detail(json!({ "actor": actor, "count": count })),
+        );
+    }
+
+    /// Records the counts of refusals held back in windows that have
+    /// passed. Part of [`Auth::sweep`].
+    pub(crate) fn record_passed_denied_counts(&self) {
+        for (actor, count) in self.inner.denied_events.passed(self.now(), DENIED_WINDOW) {
+            self.record_denied_held_back(&actor, count);
+        }
     }
 
     /// The actor holds what the server role `role` holds (AC-18).
@@ -276,34 +295,32 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
-    /// Gives a group a server role by name, or none, if `revision` is the
-    /// group's stored one (AC-16, AC-18, AC-27).
-    pub async fn set_group_role(
+    /// Every check of giving a group (or a group about to be made) a server
+    /// role by name, or none: nothing is written. Answers the key the group
+    /// holds now and the row of the role asked for.
+    async fn plan_group_role(
         &self,
         actor: &Principal,
-        group: GroupId,
-        revision: i64,
+        target: &str,
+        group: Option<GroupId>,
         role: Option<&str>,
-    ) -> Result<Group> {
-        crate::admin::require(actor, openseat_types::permissions::Perm::ServerGroupsManage)?;
-        self.require_roles_readable_everywhere().await?;
+    ) -> Result<(Option<String>, Option<openseat_store::model::RoleRow>)> {
         let store = &self.inner.store;
-        let Some(stored) = store.group(group).await.map_err(db)? else {
-            return Err(not_found("group"));
+        let held = match group {
+            None => None,
+            Some(group) => store
+                .group_server_roles()
+                .await
+                .map_err(db)?
+                .into_iter()
+                .find(|(id, _)| *id == group)
+                .map(|(_, key)| key),
         };
-        let held = store
-            .group_server_roles()
-            .await
-            .map_err(db)?
-            .into_iter()
-            .find(|(id, _)| *id == group)
-            .map(|(_, key)| key);
         // The role now held, and the role asked for, each by what the actor
         // may give: neither goes beyond what the actor holds.
-        let target = stored.name.clone();
         if let Some(key) = &held {
             if let Some(role) = ServerRole::parse(key) {
-                self.require_give_server(actor, role, "group.role", &target)?;
+                self.require_give_server(actor, role, "group.role", target)?;
             } else {
                 return Err(Error::new(
                     ErrorCode::RoleInvalid,
@@ -337,19 +354,163 @@ impl<S: Store + Clone + 'static> Auth<S> {
                         "The role cannot be given to a group.",
                     )
                 })?;
-                self.require_give_server(actor, parsed, "group.role", &target)?;
+                self.require_give_server(actor, parsed, "group.role", target)?;
                 Some(row)
             }
         };
         // DB-37: nobody makes themselves lose `admin` through a group.
         let loses = held.as_deref() == Some("admin")
             && new.as_ref().is_none_or(|row| row.key != "admin")
-            && actor.groups.iter().any(|g| g.id == group)
+            && group.is_some_and(|group| actor.groups.iter().any(|g| g.id == group))
             && crate::access::holds_admin(&actor.subject())
-            && !self.admin_without(actor, group);
+            && !group.is_some_and(|group| self.admin_without(actor, group));
         if loses {
             return Err(Self::lockout_error());
         }
+        Ok((held, new))
+    }
+
+    /// Whether the group holds a role other than the one named (or none).
+    pub async fn group_role_differs(&self, group: GroupId, role: Option<&str>) -> Result<bool> {
+        let store = &self.inner.store;
+        let held = store
+            .group_server_roles()
+            .await
+            .map_err(db)?
+            .into_iter()
+            .find(|(id, _)| *id == group)
+            .map(|(_, key)| key);
+        let wanted = match role {
+            None => None,
+            Some(name) => store
+                .role_by_name(openseat_types::permissions::RoleKind::Server, name)
+                .await
+                .map_err(db)?
+                .map(|row| row.key),
+        };
+        // A name that is no role differs: the plan refuses it.
+        Ok(match (role, &wanted) {
+            (Some(_), None) => true,
+            _ => held != wanted,
+        })
+    }
+
+    /// Makes a group and gives it a server role by name in one step: the
+    /// role is checked first, so a refused role leaves no group behind.
+    pub async fn create_group_with_role(
+        &self,
+        actor: &Principal,
+        name: &str,
+        members: &[UserId],
+        role: Option<&str>,
+    ) -> Result<Group> {
+        crate::admin::require(actor, openseat_types::permissions::Perm::ServerGroupsManage)?;
+        if role.is_some() {
+            self.require_roles_readable_everywhere().await?;
+            crate::admin::check_name("group", name)?;
+            self.plan_group_role(actor, name, None, role).await?;
+        }
+        let group = self.create_group(actor, name, members).await?;
+        match role {
+            None => Ok(group),
+            Some(role) => {
+                match self
+                    .set_group_role(actor, group.id, group.revision, Some(role))
+                    .await
+                {
+                    Ok(group) => Ok(group),
+                    Err(error) => {
+                        // Nothing may stay behind from a refused request.
+                        let _ = self.delete_group(actor, group.id, group.revision).await;
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Changes a group's name, members and role in one step. Every check
+    /// of each part is made before anything is written, so a refusal
+    /// changes nothing. A part that is not changed is not written: a
+    /// provider's group, whose name and members are the provider's, can
+    /// still be given a role.
+    pub async fn update_group_with_role(
+        &self,
+        actor: &Principal,
+        group: GroupId,
+        revision: i64,
+        name: &str,
+        members: &[UserId],
+        role: Option<Option<&str>>,
+    ) -> Result<Group> {
+        crate::admin::require(actor, openseat_types::permissions::Perm::ServerGroupsManage)?;
+        let store = &self.inner.store;
+        let Some(stored) = store.group(group).await.map_err(db)? else {
+            return Err(not_found("group"));
+        };
+        let mut now: Vec<UserId> = store
+            .list_group_members(group)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        let mut wanted = members.to_vec();
+        now.sort();
+        wanted.sort();
+        wanted.dedup();
+        let part_changed = stored.name != name || now != wanted;
+        let role_changed = match role {
+            None => false,
+            Some(role) => self.group_role_differs(group, role).await?,
+        };
+        if part_changed {
+            crate::admin::check_name("group", name)?;
+            crate::admin::require_local_group(&stored)?;
+            self.check_member_change(actor, &stored, members).await?;
+            if stored.name != name {
+                self.not_a_provider_group_name(name)?;
+            }
+        }
+        if role_changed {
+            self.require_roles_readable_everywhere().await?;
+            self.plan_group_role(actor, &stored.name, Some(group), role.flatten())
+                .await?;
+        }
+        let mut revision = revision;
+        let mut out = stored;
+        if role_changed {
+            out = self
+                .set_group_role(actor, group, revision, role.flatten())
+                .await?;
+            revision = out.revision;
+        }
+        if part_changed {
+            out = self
+                .update_group(actor, group, revision, name, members)
+                .await?;
+        }
+        Ok(out)
+    }
+
+    /// Gives a group a server role by name, or none, if `revision` is the
+    /// group's stored one (AC-16, AC-18, AC-27).
+    pub async fn set_group_role(
+        &self,
+        actor: &Principal,
+        group: GroupId,
+        revision: i64,
+        role: Option<&str>,
+    ) -> Result<Group> {
+        crate::admin::require(actor, openseat_types::permissions::Perm::ServerGroupsManage)?;
+        self.require_roles_readable_everywhere().await?;
+        let store = &self.inner.store;
+        let Some(stored) = store.group(group).await.map_err(db)? else {
+            return Err(not_found("group"));
+        };
+        let (held, new) = self
+            .plan_group_role(actor, &stored.name, Some(group), role)
+            .await?;
         let written = store
             .set_group_server_role(
                 group,
