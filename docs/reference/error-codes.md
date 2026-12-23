@@ -77,6 +77,14 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`role.not_held`](../troubleshooting.md#rolenot_held) | 403 | caller |
 | [`role.target_exceeds`](../troubleshooting.md#roletarget_exceeds) | 403 | caller |
 
+## token
+
+| Code | HTTP | Fault |
+| --- | --- | --- |
+| [`token.scope_invalid`](../troubleshooting.md#tokenscope_invalid) | 400 | caller |
+| [`token.scope_too_many`](../troubleshooting.md#tokenscope_too_many) | 400 | caller |
+| [`token.scope_not_held`](../troubleshooting.md#tokenscope_not_held) | 403 | caller |
+
 ## conflict
 
 | Code | HTTP | Fault |

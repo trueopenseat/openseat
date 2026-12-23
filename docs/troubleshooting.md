@@ -482,6 +482,26 @@ HTTP 403. Fault: caller.
 
 The account or group holds more than you do, so only an administrator can do this. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions only. Ask an administrator.
 
+## Token scopes
+
+### `token.scope_invalid`
+
+HTTP 400. Fault: caller.
+
+An entry of a token's scope has none of the forms, is longer than 128 bytes, or gives no permission. The forms are `read`, `deploy[:<space>]`, `run[:<space>]`, `admin`, a permission such as `space.logs.read[:<space>]`, `space-role:<role>[:<space>]` and `server-role:<role>`. Correct the entry the message names, or leave it out.
+
+### `token.scope_too_many`
+
+HTTP 400. Fault: caller.
+
+The scope of a token holds at most 32 entries. An entry that is given twice counts once. Use fewer entries, for example a role in place of its permissions, or make two tokens.
+
+### `token.scope_not_held`
+
+HTTP 403. Fault: caller.
+
+A new entry of a token's scope gives a permission that the account, or the token or session that makes it, does not hold. The message names the entry and the permission. Ask an owner of the space or an administrator, sign in with `openseat login`, or leave the entry out.
+
 ## Requests
 
 ### `request.invalid`

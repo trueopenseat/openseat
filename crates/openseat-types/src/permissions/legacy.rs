@@ -1,8 +1,8 @@
 //! The token scopes of today (`read`, `deploy`, `deploy:<space>`, `run`,
 //! `run:<space>`, `admin`) as sets of permissions (design `roles.md`, §5).
 
-use super::{CATALOGUE, LegacyWord, PermSet};
-use crate::api::tokens::TokenScope;
+use super::{CATALOGUE, Kind, LegacyWord, Perm, PermSet};
+use crate::api::tokens::{ScopeEntry, TokenScope};
 use crate::id::SpaceName;
 use std::collections::BTreeMap;
 
@@ -23,12 +23,23 @@ pub const fn legacy_word(word: LegacyWord) -> PermSet {
     bits
 }
 
+/// The sets of the roles an entry may name, by key. A key without a role
+/// answers `None`, and its entry gives nothing.
+pub trait RoleSets {
+    fn space_role_set(&self, key: &str) -> Option<PermSet>;
+    /// The server permissions, and the every-space permissions.
+    fn server_role_set(&self, key: &str) -> Option<(PermSet, PermSet)>;
+}
+
 /// What the scopes of a credential give: some permissions everywhere, and
 /// more in single spaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeGrant {
     everywhere: PermSet,
     limited: BTreeMap<SpaceName, PermSet>,
+    /// A sign-in session or the word `admin`. No union of other entries
+    /// counts as it.
+    all: bool,
 }
 
 impl ScopeGrant {
@@ -37,6 +48,15 @@ impl ScopeGrant {
         ScopeGrant {
             everywhere: PermSet::all(),
             limited: BTreeMap::new(),
+            all: true,
+        }
+    }
+
+    fn nothing() -> ScopeGrant {
+        ScopeGrant {
+            everywhere: PermSet::EMPTY,
+            limited: BTreeMap::new(),
+            all: false,
         }
     }
 
@@ -45,25 +65,71 @@ impl ScopeGrant {
         let Some(scopes) = scopes else {
             return ScopeGrant::all();
         };
-        let mut grant = ScopeGrant {
-            everywhere: PermSet::EMPTY,
-            limited: BTreeMap::new(),
-        };
+        let mut grant = ScopeGrant::nothing();
         for scope in scopes {
-            match scope {
-                TokenScope::Admin => return ScopeGrant::all(),
-                TokenScope::Read => grant.add(None, LegacyWord::Read),
-                TokenScope::Deploy { space: None } => grant.add(None, LegacyWord::Deploy),
-                TokenScope::Run { space: None } => grant.add(None, LegacyWord::Run),
-                TokenScope::Deploy { space } => grant.add(space.as_ref(), LegacyWord::DeployIn),
-                TokenScope::Run { space } => grant.add(space.as_ref(), LegacyWord::RunIn),
+            if *scope == TokenScope::Admin {
+                return ScopeGrant::all();
+            }
+            grant.add_word(scope);
+        }
+        grant
+    }
+
+    /// `None` is a sign-in session. The entries of a token combine by union.
+    /// A key without a role gives nothing.
+    pub fn of_entries(entries: Option<&[ScopeEntry]>, roles: &dyn RoleSets) -> ScopeGrant {
+        let Some(entries) = entries else {
+            return ScopeGrant::all();
+        };
+        let mut grant = ScopeGrant::nothing();
+        for entry in entries {
+            match entry {
+                ScopeEntry::Word(TokenScope::Admin) => return ScopeGrant::all(),
+                ScopeEntry::Word(word) => grant.add_word(word),
+                ScopeEntry::Perm { perm, space } => {
+                    grant.add_set(space.as_ref(), PermSet::of(&[*perm]));
+                }
+                ScopeEntry::SpaceRole { role, space } => {
+                    if let Some(set) = roles.space_role_set(role) {
+                        grant.add_set(space.as_ref(), set);
+                    }
+                }
+                ScopeEntry::ServerRole { role } => {
+                    if let Some((server, every_space)) = roles.server_role_set(role) {
+                        grant.add_set(None, server | every_space);
+                    }
+                }
             }
         }
         grant
     }
 
-    fn add(&mut self, space: Option<&SpaceName>, word: LegacyWord) {
-        let set = legacy_word(word);
+    /// Whether this is a sign-in session or a token with the word `admin`.
+    pub fn is_all(&self) -> bool {
+        self.all
+    }
+
+    fn add_word(&mut self, scope: &TokenScope) {
+        let (space, word) = match scope {
+            // The callers answer `admin` themselves, with everything.
+            TokenScope::Admin => return,
+            TokenScope::Read => (None, LegacyWord::Read),
+            TokenScope::Deploy { space: None } => (None, LegacyWord::Deploy),
+            TokenScope::Run { space: None } => (None, LegacyWord::Run),
+            TokenScope::Deploy { space } => (space.as_ref(), LegacyWord::DeployIn),
+            TokenScope::Run { space } => (space.as_ref(), LegacyWord::RunIn),
+        };
+        // Every word gives `space.open` already, by the catalogue.
+        self.add_set(space, legacy_word(word));
+    }
+
+    /// Adds a set, and `space.open` where it gives a space permission.
+    fn add_set(&mut self, space: Option<&SpaceName>, set: PermSet) {
+        let set = if (set & PermSet::kind(Kind::Space)).is_empty() {
+            set
+        } else {
+            set.with(Perm::SpaceOpen)
+        };
         match space {
             None => self.everywhere = self.everywhere | set,
             Some(name) => {
@@ -85,7 +151,7 @@ impl ScopeGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::permissions::{Class, Kind, Perm};
+    use crate::permissions::Class;
 
     fn grant(words: &[&str]) -> ScopeGrant {
         let scopes: Vec<TokenScope> = words.iter().map(|w| w.parse().unwrap()).collect();
@@ -173,6 +239,151 @@ mod tests {
                     "{subset:?} {space:?}"
                 );
             }
+        }
+    }
+
+    const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+    const K4: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a64";
+    const K_GONE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f";
+
+    /// `log-reader`, `account-manager` and an auditor, whose every-space
+    /// role is `viewer`.
+    struct Roles;
+
+    impl RoleSets for Roles {
+        fn space_role_set(&self, key: &str) -> Option<PermSet> {
+            (key == K2).then(|| {
+                PermSet::of(&[
+                    Perm::SpaceOpen,
+                    Perm::SpaceLogsRead,
+                    Perm::SpaceDeploymentsRead,
+                ])
+            })
+        }
+
+        fn server_role_set(&self, key: &str) -> Option<(PermSet, PermSet)> {
+            match key {
+                K4 => Some((
+                    PermSet::of(&[
+                        Perm::ServerSpacesCreate,
+                        Perm::ServerUsersRead,
+                        Perm::ServerUsersManage,
+                    ]),
+                    PermSet::EMPTY,
+                )),
+                "auditor" => Some((PermSet::EMPTY, viewer_set())),
+                _ => None,
+            }
+        }
+    }
+
+    fn viewer_set() -> PermSet {
+        PermSet::of(&[Perm::SpaceOpen, Perm::SpaceRunsRead])
+    }
+
+    fn entries(texts: &[&str]) -> ScopeGrant {
+        let entries: Vec<ScopeEntry> = texts
+            .iter()
+            .map(|t| {
+                // `auditor` stands for a key: the parsers want a UUID.
+                if *t == "server-role:auditor" {
+                    ScopeEntry::ServerRole {
+                        role: "auditor".to_owned(),
+                    }
+                } else {
+                    ScopeEntry::parse_stored(t).unwrap()
+                }
+            })
+            .collect();
+        ScopeGrant::of_entries(Some(&entries), &Roles)
+    }
+
+    #[test]
+    fn an_entry_gives_what_the_table_says() {
+        use Perm::*;
+        let (sales, other): (SpaceName, SpaceName) =
+            ("sales".parse().unwrap(), "other".parse().unwrap());
+        let (sales, other) = (Some(&sales), Some(&other));
+
+        let logs = entries(&["space.logs.read:sales"]);
+        assert_eq!(logs.covers(sales), PermSet::of(&[SpaceLogsRead, SpaceOpen]));
+        assert_eq!(logs.covers(None), PermSet::EMPTY);
+        assert_eq!(logs.covers(other), PermSet::EMPTY);
+
+        let deploy = entries(&["space.deploy"]);
+        assert_eq!(deploy.covers(None), PermSet::of(&[SpaceDeploy, SpaceOpen]));
+        assert_eq!(deploy.covers(other), deploy.covers(None));
+
+        assert_eq!(
+            entries(&["server.users.read"]).covers(None),
+            PermSet::of(&[ServerUsersRead])
+        );
+        let create = entries(&["server.spaces.create:sales"]);
+        assert_eq!(create.covers(sales), PermSet::of(&[ServerSpacesCreate]));
+        assert_eq!(create.covers(None), PermSet::EMPTY);
+        assert_eq!(
+            entries(&["account.edit"]).covers(None),
+            PermSet::of(&[AccountEdit])
+        );
+
+        let reader = entries(&[&format!("space-role:{K2}:sales")]);
+        assert_eq!(
+            reader.covers(sales),
+            PermSet::of(&[SpaceOpen, SpaceLogsRead, SpaceDeploymentsRead])
+        );
+        assert_eq!(reader.covers(other), PermSet::EMPTY);
+        assert_eq!(reader.covers(None), PermSet::EMPTY);
+
+        let auditor = entries(&["server-role:auditor"]);
+        assert_eq!(auditor.covers(sales), viewer_set());
+        assert_eq!(auditor.covers(other), viewer_set());
+        assert_eq!(
+            entries(&[&format!("server-role:{K4}")]).covers(None),
+            PermSet::of(&[ServerSpacesCreate, ServerUsersRead, ServerUsersManage])
+        );
+
+        let two = entries(&["space.logs.read:sales", "space.deploy:other"]);
+        assert_eq!(two.covers(sales), PermSet::of(&[SpaceLogsRead, SpaceOpen]));
+        assert_eq!(two.covers(other), PermSet::of(&[SpaceDeploy, SpaceOpen]));
+        assert_eq!(two.covers(None), PermSet::EMPTY);
+    }
+
+    #[test]
+    fn a_key_without_a_role_gives_nothing() {
+        let gone = [
+            format!("space-role:{K_GONE}"),
+            format!("space-role:{K_GONE}:sales"),
+            format!("server-role:{K_GONE}"),
+        ];
+        let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+        let sales: SpaceName = "sales".parse().unwrap();
+        for space in [None, Some(&sales)] {
+            assert_eq!(entries(&gone).covers(space), PermSet::EMPTY);
+            let mut with_read = gone.clone();
+            with_read.push("read");
+            assert_eq!(entries(&with_read), grant(&["read"]));
+        }
+    }
+
+    #[test]
+    fn words_as_entries_give_what_of_scopes_gives() {
+        for subset in subsets() {
+            assert_eq!(entries(&subset), grant(&subset), "{subset:?}");
+        }
+        assert_eq!(
+            ScopeGrant::of_entries(None, &Roles),
+            ScopeGrant::of_scopes(None)
+        );
+        assert_eq!(entries(&[]).covers(None), PermSet::EMPTY);
+    }
+
+    #[test]
+    fn only_a_session_and_the_word_admin_are_all() {
+        assert!(ScopeGrant::of_entries(None, &Roles).is_all());
+        assert!(entries(&["admin"]).is_all());
+        assert!(entries(&["read", "admin"]).is_all());
+        for other in [&["server-role:admin"][..], &["read", "deploy", "run"], &[]] {
+            assert!(!entries(other).is_all(), "{other:?}");
         }
     }
 

@@ -1,7 +1,9 @@
 //! API tokens.
 
+use super::roles::{check_role_name, is_uuid_text};
 use super::{Method, QueryBuilder, Route, Timestamp, path};
 use crate::id::{SpaceName, TokenId};
+use crate::permissions::{Kind, Perm, RoleKind, seeded};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
@@ -142,6 +144,199 @@ impl<'de> Deserialize<'de> for TokenScope {
             .map_err(serde::de::Error::custom)
     }
 }
+
+/// The most entries the scope of one token may hold (AC-39).
+pub const MAX_SCOPE_ENTRIES: usize = 32;
+
+/// The longest entry of a token's scope, in bytes (AC-39).
+pub const MAX_SCOPE_ENTRY_BYTES: usize = 128;
+
+/// The most of a refused text that an error repeats, in characters.
+const SHOWN_CHARS: usize = 40;
+
+/// One entry of a token's scope (design `roles.md`, §5): a legacy word, a
+/// permission, or a role. A permission or a space role may name one space.
+///
+/// Ordered so that a token of legacy words is stored in today's order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScopeEntry {
+    Word(TokenScope),
+    Perm {
+        perm: Perm,
+        space: Option<SpaceName>,
+    },
+    /// `role` is a name in a request or answer, and a key when stored.
+    SpaceRole {
+        role: String,
+        space: Option<SpaceName>,
+    },
+    ServerRole {
+        role: String,
+    },
+}
+
+impl ScopeEntry {
+    /// The form a person writes: a role by name. A UUID is not a name.
+    pub fn parse_asked(text: &str) -> Result<ScopeEntry, ScopeEntryError> {
+        // The seeded words are names too. One of the wrong kind is a name
+        // that no role has, which the Hub says when it looks it up.
+        Self::parse(text, |_, role| {
+            check_role_name(role).is_ok()
+                || [RoleKind::Server, RoleKind::Space]
+                    .into_iter()
+                    .any(|kind| seeded(kind, role).is_some())
+        })
+    }
+
+    /// The stored form: a role by key (a seeded word or a UUID).
+    pub fn parse_stored(text: &str) -> Result<ScopeEntry, ScopeEntryError> {
+        Self::parse(text, |kind, role| {
+            seeded(kind, role).is_some() || is_uuid_text(role)
+        })
+    }
+
+    fn parse(
+        text: &str,
+        is_role: impl Fn(RoleKind, &str) -> bool,
+    ) -> Result<ScopeEntry, ScopeEntryError> {
+        let refuse = |why: &str| ScopeEntryError::new(text, why);
+        if text.len() > MAX_SCOPE_ENTRY_BYTES {
+            return Err(refuse("it is longer than 128 bytes"));
+        }
+        let (head, space) = match text.split_once(':') {
+            Some((head, rest)) => (head, Some(rest)),
+            None => (text, None),
+        };
+        let parse_space = |name: &str| -> Result<SpaceName, ScopeEntryError> {
+            name.parse()
+                .map_err(|_| refuse("what follows the last `:` is not a space name"))
+        };
+        let kind = match head {
+            "space-role" => Some(RoleKind::Space),
+            "server-role" => Some(RoleKind::Server),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let rest = space.unwrap_or_default();
+            let (role, space) = match rest.split_once(':') {
+                Some((role, name)) => (role, Some(name)),
+                None => (rest, None),
+            };
+            if !is_role(kind, role) {
+                return Err(refuse("it names no role"));
+            }
+            return match (kind, space) {
+                (RoleKind::Space, space) => Ok(ScopeEntry::SpaceRole {
+                    role: role.to_owned(),
+                    space: space.map(parse_space).transpose()?,
+                }),
+                (RoleKind::Server, None) => Ok(ScopeEntry::ServerRole {
+                    role: role.to_owned(),
+                }),
+                (RoleKind::Server, Some(_)) => Err(refuse("a server role takes no space")),
+            };
+        }
+        if ["space.", "server.", "account."]
+            .iter()
+            .any(|prefix| head.starts_with(prefix))
+        {
+            let perm: Perm = head.parse().map_err(|_| refuse("no such permission"))?;
+            let space = space.map(parse_space).transpose()?;
+            if space.is_some() && perm.kind() != Kind::Space && perm != Perm::ServerSpacesCreate {
+                return Err(refuse("this permission takes no space"));
+            }
+            return Ok(ScopeEntry::Perm { perm, space });
+        }
+        text.parse()
+            .map(ScopeEntry::Word)
+            .map_err(|_| refuse("it has none of the forms"))
+    }
+
+    /// Whether the entry is a legacy word.
+    pub fn is_word(&self) -> bool {
+        matches!(self, ScopeEntry::Word(_))
+    }
+
+    /// The role a role entry names: its kind, and its name or key.
+    pub fn role(&self) -> Option<(RoleKind, &str)> {
+        match self {
+            ScopeEntry::SpaceRole { role, .. } => Some((RoleKind::Space, role)),
+            ScopeEntry::ServerRole { role } => Some((RoleKind::Server, role)),
+            ScopeEntry::Word(_) | ScopeEntry::Perm { .. } => None,
+        }
+    }
+
+    /// The same entry with another name or key for its role. An entry that
+    /// names no role is returned as it is.
+    pub fn with_role(self, role: String) -> ScopeEntry {
+        match self {
+            ScopeEntry::SpaceRole { space, .. } => ScopeEntry::SpaceRole { role, space },
+            ScopeEntry::ServerRole { .. } => ScopeEntry::ServerRole { role },
+            other => other,
+        }
+    }
+
+    /// The one space the entry is limited to.
+    pub fn space(&self) -> Option<&SpaceName> {
+        match self {
+            ScopeEntry::Word(TokenScope::Deploy { space } | TokenScope::Run { space })
+            | ScopeEntry::Perm { space, .. }
+            | ScopeEntry::SpaceRole { space, .. } => space.as_ref(),
+            ScopeEntry::Word(TokenScope::Read | TokenScope::Admin)
+            | ScopeEntry::ServerRole { .. } => None,
+        }
+    }
+}
+
+impl From<TokenScope> for ScopeEntry {
+    fn from(word: TokenScope) -> ScopeEntry {
+        ScopeEntry::Word(word)
+    }
+}
+
+impl fmt::Display for ScopeEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScopeEntry::Word(word) => return word.fmt(f),
+            ScopeEntry::Perm { perm, .. } => f.write_str(perm.name())?,
+            ScopeEntry::SpaceRole { role, .. } => write!(f, "space-role:{role}")?,
+            ScopeEntry::ServerRole { role } => write!(f, "server-role:{role}")?,
+        }
+        match self.space() {
+            Some(space) => write!(f, ":{space}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A text that is not a scope entry. Its text says what is wrong and what
+/// forms exist. Of the refused input it holds at most 40 characters, without
+/// control characters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeEntryError(String);
+
+impl ScopeEntryError {
+    fn new(input: &str, why: &str) -> ScopeEntryError {
+        let shown: String = input
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(SHOWN_CHARS)
+            .collect();
+        ScopeEntryError(format!(
+            "`{shown}` is not a scope entry: {why}. Use `read`, `deploy[:<space>]`, \
+             `run[:<space>]`, `admin`, a permission such as `space.logs.read[:<space>]`, \
+             `space-role:<role>[:<space>]` or `server-role:<role>`"
+        ))
+    }
+}
+
+impl fmt::Display for ScopeEntryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ScopeEntryError {}
 
 /// The form of a token's value (stage 3b, §7).
 ///
@@ -328,6 +523,123 @@ mod tests {
             assert!(bad.parse::<TokenScope>().is_err(), "{bad}");
         }
         assert!(serde_json::from_value::<TokenScope>(json!(["read"])).is_err());
+    }
+
+    const UUID: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+
+    #[test]
+    fn every_form_of_an_entry_reads_and_writes_the_same() {
+        // Each row of the table of AC-30, with and without its space.
+        let mut forms: Vec<String> = [
+            "read",
+            "deploy",
+            "deploy:sales",
+            "run",
+            "run:sales",
+            "admin",
+            "space.logs.read",
+            "space.logs.read:sales",
+            "server.users.read",
+            "server.spaces.create",
+            "server.spaces.create:sales",
+            "account.tokens",
+            "space-role:log-reader",
+            "space-role:log-reader:sales",
+            "space-role:owner:sales",
+            "server-role:account-manager",
+            "server-role:admin",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for text in &forms {
+            let asked = ScopeEntry::parse_asked(text).unwrap();
+            assert_eq!(asked.to_string(), *text);
+        }
+        // The stored form names a role by key: a seeded word or a UUID.
+        forms.retain(|f| !f.contains("log-reader") && !f.contains("account-manager"));
+        forms.extend([
+            format!("space-role:{UUID}"),
+            format!("space-role:{UUID}:sales"),
+            format!("server-role:{UUID}"),
+        ]);
+        for text in &forms {
+            let stored = ScopeEntry::parse_stored(text).unwrap();
+            assert_eq!(stored.to_string(), *text);
+        }
+        assert!(ScopeEntry::parse_asked(&format!("space-role:{UUID}")).is_err());
+        assert!(ScopeEntry::parse_stored("space-role:log-reader").is_err());
+        assert!(ScopeEntry::parse_stored("server-role:owner").is_err());
+        assert!(ScopeEntry::parse_stored("space-role:admin").is_err());
+        let longest = format!("space-role:{UUID}:{}", "a".repeat(63));
+        assert!(longest.len() <= MAX_SCOPE_ENTRY_BYTES);
+        assert!(ScopeEntry::parse_stored(&longest).is_ok());
+
+        let entry = ScopeEntry::parse_asked("space-role:log-reader:sales").unwrap();
+        assert!(!entry.is_word());
+        assert_eq!(entry.role(), Some((RoleKind::Space, "log-reader")));
+        assert_eq!(entry.space(), Some(&space("sales")));
+        assert_eq!(
+            entry.with_role(UUID.to_owned()).to_string(),
+            format!("space-role:{UUID}:sales")
+        );
+        let word = ScopeEntry::from(TokenScope::RUN);
+        assert!(word.is_word() && word.role().is_none() && word.space().is_none());
+        assert_eq!(word.clone().with_role("x".to_owned()), word);
+
+        // Words sort as they do today, before every new form.
+        let mut entries: Vec<ScopeEntry> =
+            ["space.open", "run", "server-role:admin", "deploy", "read"]
+                .iter()
+                .map(|t| ScopeEntry::parse_asked(t).unwrap())
+                .collect();
+        entries.sort();
+        let texts: Vec<String> = entries.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            ["read", "deploy", "run", "space.open", "server-role:admin"]
+        );
+    }
+
+    #[test]
+    fn what_is_no_entry_is_refused() {
+        let long = format!("space.open:{}", "a".repeat(118));
+        assert_eq!(long.len(), 129);
+        for bad in [
+            "",
+            " read",
+            "read:sales",
+            "admin:sales",
+            "space.nope",
+            "galaxy.open",
+            "account.read:sales",
+            "server.users.read:sales",
+            "server-role:x:sales",
+            "space-role:",
+            "space-role::sales",
+            "space.open:",
+            "space.open:a:b",
+            "SPACE.OPEN",
+            "password_change",
+            "*",
+            long.as_str(),
+        ] {
+            assert!(ScopeEntry::parse_asked(bad).is_err(), "{bad}");
+            assert!(ScopeEntry::parse_stored(bad).is_err(), "{bad}");
+        }
+        assert!(ScopeEntry::parse_asked("server.spaces.create:sales").is_ok());
+        assert!(ScopeEntry::parse_stored("server.spaces.create:sales").is_ok());
+        let input = format!("\u{1b}[31m\n{}", "z".repeat(100));
+        for error in [
+            ScopeEntry::parse_asked(&input).unwrap_err(),
+            ScopeEntry::parse_stored(&input).unwrap_err(),
+        ] {
+            let text = error.to_string();
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+            // `[31m` and 36 `z` are the 40 characters.
+            assert!(text.contains(&format!("[31m{}", "z".repeat(36))), "{text}");
+            assert!(!text.contains(&"z".repeat(37)), "{text}");
+            assert!(text.contains("space-role:<role>"), "{text}");
+        }
     }
 
     #[test]

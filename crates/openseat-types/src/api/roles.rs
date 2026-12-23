@@ -202,7 +202,7 @@ pub fn check_role_name(name: &str) -> Result<(), &'static str> {
 }
 
 /// Whether the text is a UUID in the short or the long form.
-fn is_uuid_text(text: &str) -> bool {
+pub(super) fn is_uuid_text(text: &str) -> bool {
     let hex = |c: char| c.is_ascii_hexdigit();
     match text.len() {
         32 => text.chars().all(hex),
