@@ -865,9 +865,6 @@ mod tests {
         ("web/consent.rs", "if id == space.owner_id"),
         // Counts the accounts that hold `admin`, asked of the evaluation.
         ("web/consent.rs", "user_holds_admin("),
-        // Whether the make-a-token form offers the `admin` scope, asked of
-        // the evaluation.
-        ("web/tokens.rs", "access::holds_admin("),
         // The `role=collaborator` filter of the list: `role` is the
         // query's, not an account's.
         ("spaces.rs", "query.role =="),

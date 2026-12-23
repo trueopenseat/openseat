@@ -1,6 +1,8 @@
 //! The page of the user's own API tokens (D2a, DB-17, DB-18): the list
 //! with the last use of each, a form that makes one (label, scopes,
-//! expiry), and a revoke button per token.
+//! expiry), and a revoke button per token. A scope is the boxes of the
+//! legacy words and the entries of the field, checked as the API checks
+//! them (AC-40).
 //!
 //! Making a token needs a fresh proof on this page: the password typed
 //! again, or a sign-in again at the provider that is at most five minutes
@@ -11,6 +13,7 @@
 use super::account::signed_in;
 use super::connect_tokens::{DAY_MS, MAX_LABEL_BYTES, expiries, shown_time};
 use super::{Note, SIGNIN_PATH, add_cookie, escape, page_with_targets, redirect, status_of};
+use crate::api::tokens::{RoleNames, entry_text, role_names};
 use crate::api::{Ctx, HostTransport};
 use crate::state::App;
 use axum::extract::{Form, Path, State};
@@ -18,11 +21,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_auth::proof::FreshWay;
-use openseat_auth::token::NewToken;
+use openseat_auth::token::{NewToken, parse_asked_scopes};
 use openseat_store::model::Token;
 use openseat_types::api::encode_segment;
 use openseat_types::api::integrations::ACCOUNT_PAGE_PATH;
-use openseat_types::api::tokens::{TokenForm, TokenScope};
+use openseat_types::api::tokens::{ScopeEntry, TokenForm, TokenScope};
 use openseat_types::id::{SpaceName, TokenId};
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
@@ -35,6 +38,9 @@ pub const TOKENS_ROUTE: &str = "/auth/account/tokens";
 pub const REVOKE_ROUTE: &str = "/auth/account/tokens/{id}/revoke";
 /// Sends the person to sign in again at their provider.
 pub const SIGN_IN_AGAIN_ROUTE: &str = "/auth/account/tokens/sign-in-again";
+
+/// The most characters of the field for entries.
+const MAX_ENTRIES_CHARS: usize = 4300;
 
 /// The command line's way, for an account that cannot prove a fresh
 /// sign-in on a page.
@@ -59,7 +65,7 @@ fn plain(app: &App, ctx: &Ctx, status: StatusCode, note: Note<'_>, body: &str) -
 /// The tokens of the user that have not expired, each with its scopes,
 /// expiry and last use, and a revoke button. A list that could not be read
 /// says so, and not that there are none.
-fn listed(listed: Result<&[Token], &Error>, now: i64) -> String {
+fn listed(listed: Result<&[Token], &Error>, names: &RoleNames, now: i64) -> String {
     let Ok(tokens) = listed else {
         return "<p class=\"state\">Your tokens could not be read just now. Reload the page to \
                 try again.</p>"
@@ -84,7 +90,7 @@ fn listed(listed: Result<&[Token], &Error>, now: i64) -> String {
              <form method=\"post\" action=\"/auth/account/tokens/{}/revoke\">\
              <button type=\"submit\" class=\"deny\">Revoke</button></form>",
             escape(&token.label),
-            escape(&token.scopes.join(" ")),
+            escape(&entries_of(token, names)),
             shown_time(token.expires_at),
             token.id,
         ));
@@ -93,6 +99,18 @@ fn listed(listed: Result<&[Token], &Error>, now: i64) -> String {
         out.push_str("<p class=\"state\">You have none.</p>");
     }
     out
+}
+
+/// Every entry of a token's scope, a role by its name now.
+fn entries_of(token: &Token, names: &RoleNames) -> String {
+    let entries: Vec<String> = token.scopes.iter().map(|s| entry_text(s, names)).collect();
+    entries.join(" ")
+}
+
+/// The names of the roles these tokens name. A role that could not be read
+/// is shown by its key.
+async fn names_of(app: &App, tokens: &[&Token]) -> RoleNames {
+    role_names(app, tokens).await.unwrap_or_default()
 }
 
 /// The form that makes a token. `proof` is the field that proves who the
@@ -129,6 +147,10 @@ fn create_form(app: &App, admin: bool, proof: &str) -> String {
          <label for=\"space\">Only for the space (optional; limits <code>deploy</code> and \
          <code>run</code>)</label>\
          <input id=\"space\" name=\"space\">\
+         <label for=\"entries\">More entries (optional), separated by spaces or commas, such as \
+         <code>space.logs.read:sales</code> or <code>space-role:viewer</code></label>\
+         <input id=\"entries\" name=\"entries\" maxlength=\"{MAX_ENTRIES_CHARS}\" \
+         autocomplete=\"off\" spellcheck=\"false\">\
          <label for=\"expires\">Expires after</label>\
          <select id=\"expires\" name=\"expires\">{options}</select>{proof}\
          <button type=\"submit\">Create the token</button></form>"
@@ -197,7 +219,8 @@ pub(super) async fn proof_section(
 
 /// The section that makes a token.
 async fn create_section(app: &App, p: &Principal) -> String {
-    let admin = openseat_auth::access::holds_admin(&p.subject());
+    // As the API will decide it (AC-33).
+    let admin = app.auth.user_may_ask_admin(&p.user).await.unwrap_or(false);
     format!(
         "<h2>Make a token</h2>{}",
         proof_section(app, p, "tokens", |proof| create_form(app, admin, proof)).await
@@ -212,7 +235,9 @@ async fn render(
     note: Note<'_>,
 ) -> Response {
     let tokens = app.auth.list_tokens(p, None).await;
-    let mut body = listed(tokens.as_deref(), app.auth.now());
+    let shown: Vec<&Token> = tokens.iter().flatten().collect();
+    let names = names_of(app, &shown).await;
+    let mut body = listed(tokens.as_deref(), &names, app.auth.now());
     body.push_str(&create_section(app, p).await);
     body.push_str(&back());
     plain(app, ctx, status, note, &body)
@@ -240,6 +265,8 @@ pub struct CreateForm {
     #[serde(default)]
     space: String,
     #[serde(default)]
+    entries: String,
+    #[serde(default)]
     password: String,
 }
 
@@ -251,7 +278,8 @@ impl Drop for CreateForm {
 
 impl CreateForm {
     /// The scopes the form asks for, or why it asks for none that can be.
-    fn scopes(&self) -> Result<Vec<TokenScope>, &'static str> {
+    /// The space limits the boxes; the entries are taken as written.
+    fn scopes(&self) -> Result<Vec<ScopeEntry>, String> {
         let space = self.space.trim();
         let space = if space.is_empty() {
             None
@@ -259,7 +287,7 @@ impl CreateForm {
             Some(
                 space
                     .parse::<SpaceName>()
-                    .map_err(|_| "That is not a space's name.")?,
+                    .map_err(|_| "That is not a space's name.".to_owned())?,
             )
         };
         let mut scopes = Vec::new();
@@ -277,8 +305,16 @@ impl CreateForm {
         if !self.admin.is_empty() {
             scopes.push(TokenScope::Admin);
         }
+        let mut scopes: Vec<ScopeEntry> = scopes.into_iter().map(Into::into).collect();
+        let written: Vec<String> = self
+            .entries
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .collect();
+        scopes.extend(parse_asked_scopes(&written).map_err(|e| e.message)?);
         if scopes.is_empty() {
-            return Err("Choose at least one scope.");
+            return Err("Choose at least one scope.".to_owned());
         }
         Ok(scopes)
     }
@@ -321,7 +357,7 @@ pub async fn create(
     }
     let scopes = match form.scopes() {
         Ok(scopes) => scopes,
-        Err(why) => return refuse(&app, &ctx, &p, StatusCode::BAD_REQUEST, why).await,
+        Err(why) => return refuse(&app, &ctx, &p, StatusCode::BAD_REQUEST, &why).await,
     };
     let password = (!form.password.is_empty()).then_some(form.password.as_str());
     let proof = match app
@@ -338,7 +374,7 @@ pub async fn create(
             &p,
             NewToken {
                 label: form.label.trim().to_owned(),
-                scopes: scopes.into_iter().map(Into::into).collect(),
+                scopes,
                 expires_at: Some(app.auth.now() + i64::from(form.expires) * DAY_MS),
                 user: None,
             },
@@ -349,7 +385,7 @@ pub async fn create(
         Ok(issued) => issued,
         Err(e) => return refuse(&app, &ctx, &p, status_of(e.code), &e.message).await,
     };
-    let scopes: Vec<String> = issued.scopes.iter().map(ToString::to_string).collect();
+    let names = names_of(&app, &[&issued.token]).await;
     let body = format!(
         "<p>This is the token. It is shown only now: copy it.</p>\
          <p><code class=\"value\">{}</code></p>\
@@ -359,7 +395,7 @@ pub async fn create(
          <p><a class=\"choice\" href=\"{TOKENS_ROUTE}\">Back to your tokens</a></p>",
         escape(&issued.value),
         escape(&issued.token.label),
-        escape(&scopes.join(" ")),
+        escape(&entries_of(&issued.token, &names)),
         shown_time(issued.token.expires_at),
     );
     plain(&app, &ctx, StatusCode::CREATED, Note::None, &body)
@@ -460,6 +496,7 @@ pub async fn sign_in_again(
 mod tests {
     use super::*;
     use openseat_types::id::UserId;
+    use openseat_types::permissions::RoleKind;
 
     fn token(label: &str, form: TokenForm, expires_at: i64, used: Option<i64>) -> Token {
         Token {
@@ -487,7 +524,8 @@ mod tests {
             token("rstudio", TokenForm::Connect, now + DAY_MS, None),
             token("gone", TokenForm::Hub, now, None),
         ];
-        let html = listed(Ok(&tokens), now);
+        let none = RoleNames::new();
+        let html = listed(Ok(&tokens), &none, now);
         assert!(
             html.contains("&lt;b&gt;ci&lt;/b&gt;") && !html.contains("<b>"),
             "{html}"
@@ -496,9 +534,9 @@ mod tests {
         assert!(html.contains("<dt>Last used</dt><dd>Never</dd>"), "{html}");
         assert!(html.contains("Posit Connect"), "{html}");
         let error = Error::new(ErrorCode::StorageDatabaseUnavailable, "down");
-        let html = listed(Err(&error), now);
+        let html = listed(Err(&error), &none, now);
         assert!(html.contains("could not be read") && !html.contains("You have none"));
-        assert!(listed(Ok(&tokens[2..]), now).contains("You have none"));
+        assert!(listed(Ok(&tokens[2..]), &none, now).contains("You have none"));
     }
 
     fn form(read: &str, deploy: &str, space: &str) -> CreateForm {
@@ -510,17 +548,63 @@ mod tests {
             run: String::new(),
             admin: String::new(),
             space: space.to_owned(),
+            entries: String::new(),
             password: String::new(),
         }
     }
 
+    fn words(entries: &[ScopeEntry]) -> Vec<String> {
+        entries.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_entries_of_the_form_join_the_boxes() {
+        let with = |read: &str, space: &str, entries: &str| {
+            let mut f = form(read, "", space);
+            f.entries = entries.to_owned();
+            f
+        };
+        let asked = with("on", "", "space.logs.read:sales, space-role:viewer");
+        assert_eq!(
+            words(&asked.scopes().unwrap()),
+            ["read", "space.logs.read:sales", "space-role:viewer"]
+        );
+        // Entries alone are enough.
+        let asked = with("", "", " server.users.read ");
+        assert_eq!(words(&asked.scopes().unwrap()), ["server.users.read"]);
+        let refused = with("on", "", "space.nope").scopes().unwrap_err();
+        assert!(refused.contains("space.nope"), "{refused}");
+        // The space field limits the boxes only.
+        let mut asked = with("", "sales", "space.open");
+        asked.run = "on".to_owned();
+        assert_eq!(words(&asked.scopes().unwrap()), ["run:sales", "space.open"]);
+    }
+
+    #[test]
+    fn the_list_shows_entries_by_role_name_and_escapes_them() {
+        let now = 1_800_000_000_000;
+        let key = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f";
+        let mut held = token("ci", TokenForm::Hub, now + DAY_MS, None);
+        held.scopes = vec![format!("space-role:{key}:sales"), "<b>".to_owned()];
+        let names = RoleNames::from([((RoleKind::Space, key.to_owned()), "log-reader".to_owned())]);
+        let html = listed(Ok(&[held]), &names, now);
+        assert!(
+            html.contains("<dd>space-role:log-reader:sales &lt;b&gt;</dd>"),
+            "{html}"
+        );
+        assert!(!html.contains(key), "{html}");
+    }
+
     #[test]
     fn the_scopes_of_the_form_follow_the_boxes_and_the_space() {
-        assert_eq!(form("on", "", "").scopes(), Ok(vec![TokenScope::Read]));
+        assert_eq!(
+            form("on", "", "").scopes(),
+            Ok(vec![TokenScope::Read.into()])
+        );
         let one = "sales".parse::<SpaceName>().unwrap();
         assert_eq!(
             form("", "on", " sales ").scopes(),
-            Ok(vec![TokenScope::Deploy { space: Some(one) }])
+            Ok(vec![TokenScope::Deploy { space: Some(one) }.into()])
         );
         assert!(form("", "", "").scopes().is_err());
         assert!(form("on", "", "Not A Name").scopes().is_err());

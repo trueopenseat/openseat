@@ -4881,3 +4881,258 @@ fn discover_with_yes_creates_with_the_addresses_found_and_the_flags_win() {
     assert_eq!(body["account_id_field"], "sub");
     assert_eq!(body["client_secret"], "the-secret");
 }
+
+// ----- token scopes (AC6, task J8) -----
+
+/// A token as the Hub lists it: `words` in `scopes`, and `entries` where
+/// the Hub sends them.
+fn a_listed_token(label: &str, words: &[&str], entries: &[&str]) -> serde_json::Value {
+    let mut token = serde_json::json!({
+        "id": "0193e9a2-0000-7000-8000-000000000001", "user": "pub-owner", "label": label,
+        "scopes": words, "expires_at": "2027-01-22T10:00:00.000Z",
+        "last_used_at": null, "created_at": "2026-12-23T10:00:00.000Z",
+    });
+    if !entries.is_empty() {
+        token["entries"] = entries.to_vec().into();
+    }
+    token
+}
+
+#[test]
+fn tokens_create_sends_entries_as_written() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/tokens").then(|| {
+            let mut made = a_listed_token("ci", &[], &["space.deploy:sales"]);
+            made["value"] = "ost_new_value".into();
+            Reply::Json(201, made)
+        })
+    });
+    let home = Home::new();
+    let entries = [
+        "space.logs.read:sales",
+        "space-role:log-reader:sales",
+        "server.users.read",
+    ];
+    for args in [&["tokens"][..], &["admin", "tokens"][..]] {
+        let mut command = home.signed_in(&mock);
+        command.args(args).args(["create", "--label", "ci"]);
+        for entry in entries {
+            command.args(["--scope", entry]);
+        }
+        run(&mut command, "").expect(0);
+        let sent = mock.calls("POST", "/api/v1/tokens");
+        let body: openseat_types::api::tokens::CreateToken = sent.last().unwrap().json();
+        assert_eq!(body.scopes, entries);
+    }
+    let sent = mock.calls("POST", "/api/v1/tokens").len();
+    for bad in ["root", "space.nope", "space.open:Not A Name"] {
+        let ran = run(
+            home.signed_in(&mock)
+                .args(["tokens", "create", "--label", "ci", "--scope", bad]),
+            "",
+        )
+        .expect(2);
+        assert!(ran.stderr.contains(bad), "{ran:#?}");
+    }
+    assert_eq!(mock.calls("POST", "/api/v1/tokens").len(), sent);
+}
+
+#[test]
+fn tokens_show_prints_what_each_entry_gives() {
+    let mut shown = a_listed_token(
+        "ci",
+        &[],
+        &[
+            "space-role:log-reader:sales",
+            "server.users.read",
+            "space.deploy",
+            "space-role:0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f:sales",
+        ],
+    );
+    shown["gives"] = serde_json::json!([
+        {"entry": "space-role:log-reader:sales",
+         "permissions": ["space.deployments.read", "space.logs.read", "space.open"],
+         "held": ["space.deployments.read", "space.logs.read", "space.open"],
+         "spaces": ["sales"], "spaces_more": 0},
+        {"entry": "server.users.read", "permissions": ["server.users.read"],
+         "held": [], "spaces": [], "spaces_more": 0},
+        {"entry": "space.deploy", "permissions": ["space.deploy", "space.open"],
+         "held": ["space.open"], "spaces": ["alpha", "other"], "spaces_more": 3},
+        {"entry": "space-role:0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f:sales",
+         "role_deleted": true, "permissions": [], "held": [], "spaces": [], "spaces_more": 0},
+    ]);
+    let answer = shown.clone();
+    let mock = Mock::start(move |r| {
+        r.is("GET", "/api/v1/tokens/0193e9a2-0000-7000-8000-000000000001")
+            .then(|| Reply::Json(200, answer.clone()))
+    });
+    let home = Home::new();
+    for args in [&["tokens"][..], &["admin", "tokens"][..]] {
+        let ran = run(
+            home.signed_in(&mock)
+                .args(args)
+                .args(["show", "0193e9a2-0000-7000-8000-000000000001"]),
+            "",
+        )
+        .expect(0);
+        let expected = "\
+scope:
+  space-role:log-reader:sales
+    gives:  space.deployments.read, space.logs.read, space.open
+    spaces: sales
+  server.users.read
+    gives:  nothing now: the account does not hold server.users.read
+  space.deploy
+    gives:  space.open
+    not held: space.deploy
+    spaces: alpha, other and 3 more
+  space-role:0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f:sales
+    gives:  nothing: the role was deleted
+";
+        assert!(ran.stdout.ends_with(expected), "{ran:#?}");
+        assert!(ran.stdout.contains("user:     pub-owner\n"), "{ran:#?}");
+    }
+    let ran = run(
+        home.signed_in(&mock).args([
+            "tokens",
+            "show",
+            "0193e9a2-0000-7000-8000-000000000001",
+            "--json",
+        ]),
+        "",
+    )
+    .expect(0);
+    let value: serde_json::Value = ran.parse();
+    assert_eq!(value["gives"][1]["held"], serde_json::json!([]));
+    assert_eq!(value["gives"][3]["role_deleted"], true);
+}
+
+#[test]
+fn tokens_list_shows_entries_and_the_words_of_an_older_hub() {
+    let mock = Mock::start(|r| {
+        r.is("GET", "/api/v1/tokens").then(|| {
+            Reply::Json(
+                200,
+                serde_json::json!({"items": [
+                    a_listed_token("new", &["read"], &["read", "space.logs.read:sales"]),
+                    a_listed_token("old", &["read", "deploy:sales"], &[]),
+                ], "next": null}),
+            )
+        })
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["tokens", "list"]), "").expect(0);
+    assert!(
+        ran.stdout.contains("read,space.logs.read:sales"),
+        "{ran:#?}"
+    );
+    assert!(ran.stdout.contains("read,deploy:sales"), "{ran:#?}");
+}
+
+/// A Hub with one custom space role that two tokens follow. The list of the
+/// roles has the count alone, as the Hub answers it.
+fn followed_role_mock() -> Mock {
+    let mut role = a_role("space", "log-reader", &["space.logs.read", "space.open"], 3);
+    role["holders"]["tokens"] = 2.into();
+    let catalogue = serde_json::json!({"items": [
+        {"name": "space.open", "kind": "space", "class": "read", "description": "Open the space."},
+        {"name": "space.logs.read", "kind": "space", "class": "read", "description": "Read the logs."},
+    ], "next": null});
+    let followers = serde_json::json!([
+        {"id": "0193e9a2-0000-7000-8000-000000000001", "user": "pub-owner", "label": "ci"},
+        {"id": "0193e9a2-0000-7000-8000-000000000002", "user": "vwr", "label": "a\u{1b}b"},
+    ]);
+    Mock::start(move |r| {
+        if r.is("GET", "/api/v1/permissions") {
+            return json(200, &catalogue);
+        }
+        if r.is("GET", "/api/v1/roles") {
+            return json(200, &serde_json::json!({"items": [role], "next": null}));
+        }
+        if r.path != "/api/v1/roles/space/log-reader" {
+            return None;
+        }
+        match r.method.as_str() {
+            "GET" => {
+                let mut one = role.clone();
+                one["followers"] = followers.clone();
+                json(200, &one)
+            }
+            "PATCH" => json(200, &role),
+            "DELETE" => json(
+                200,
+                &serde_json::json!({"users": 1, "groups": 2, "rules": 3,
+                    "revoked": followers, "revoked_count": 2}),
+            ),
+            _ => None,
+        }
+    })
+}
+
+const FOLLOWERS: &str = "\
+\x20 0193e9a2-0000-7000-8000-000000000001  pub-owner  ci
+  0193e9a2-0000-7000-8000-000000000002  vwr  a b
+";
+
+#[test]
+fn roles_show_lists_the_tokens_that_follow() {
+    let mock = followed_role_mock();
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "show", "log-reader"]),
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout.contains("3 rules in 2 spaces, 2 tokens"),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stdout.contains(&format!("tokens:\n{FOLLOWERS}")),
+        "{ran:#?}"
+    );
+}
+
+#[test]
+fn a_role_is_not_edited_before_its_tokens_are_shown() {
+    let mock = followed_role_mock();
+    let home = Home::new();
+    let edit = [
+        "admin",
+        "roles",
+        "edit",
+        "log-reader",
+        "--remove",
+        "space.logs.read",
+    ];
+    let ran = run(home.signed_in(&mock).args(edit), "n\n").expect(2);
+    let said = format!("2 tokens follow this role and change with it.\n{FOLLOWERS}");
+    assert!(ran.stderr.starts_with(&said), "{ran:#?}");
+    assert!(
+        mock.calls("PATCH", "/api/v1/roles/space/log-reader")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_role_is_not_deleted_before_its_tokens_are_shown() {
+    let mock = followed_role_mock();
+    let home = Home::new();
+    let delete = ["admin", "roles", "delete", "log-reader"];
+    let said = format!("2 tokens are scoped to this role and will be revoked:\n{FOLLOWERS}");
+    let ran = run(home.signed_in(&mock).args(delete), "n\n").expect(2);
+    assert!(ran.stderr.starts_with(&said), "{ran:#?}");
+    assert!(ran.stderr.contains("Delete the role?"), "{ran:#?}");
+    assert!(
+        mock.calls("DELETE", "/api/v1/roles/space/log-reader")
+            .is_empty()
+    );
+    let ran = run(home.signed_in(&mock).args(delete).arg("--yes"), "").expect(0);
+    assert!(ran.stderr.starts_with(&said), "{ran:#?}");
+    assert!(ran.stdout.contains("Revoked 2 tokens."), "{ran:#?}");
+    assert_eq!(
+        mock.calls("DELETE", "/api/v1/roles/space/log-reader").len(),
+        1
+    );
+}

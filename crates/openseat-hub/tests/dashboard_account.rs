@@ -1020,3 +1020,88 @@ fn ending_sessions_on_the_page_ends_unclaimed_approvals_and_keeps_connect_tokens
             .is_some()
     );
 }
+
+#[test]
+fn the_account_page_offers_admin_by_what_the_account_holds() {
+    let w = World::start();
+    let role = w.api(
+        "POST",
+        "/api/v1/roles",
+        &w.admin,
+        Some(
+            r#"{"kind":"server","name":"account-manager","description":"","reach":"*",
+                "permissions":["server.spaces.create","server.users.read","server.users.manage"]}"#,
+        ),
+    );
+    assert_eq!(role.status, 201, "{}", role.text());
+    let made = w.api(
+        "POST",
+        "/api/v1/users",
+        &w.admin,
+        Some(r#"{"name":"mgr","role":"account-manager"}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    w.runtime.block_on(token_for(&w.app, "mgr", &otp, false));
+
+    let mut jar = w.sign_in("mgr");
+    let page = w
+        .browse(&mut jar, "GET", "/auth/account/tokens", None)
+        .text();
+    assert!(page.contains("name=\"admin\""), "{page}");
+    assert!(
+        page.contains("id=\"entries\" name=\"entries\" maxlength=\"4300\""),
+        "{page}"
+    );
+    let made = w.browse(
+        &mut jar,
+        "POST",
+        "/auth/account/tokens",
+        Some(&token_form("root", "admin=on", PASSWORD)),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+
+    // Entries join the boxes, and are listed as written, a role by name.
+    let made = w.browse(
+        &mut jar,
+        "POST",
+        "/auth/account/tokens",
+        Some(&token_form(
+            "narrow",
+            "entries=server.users.read%2C+server-role%3Aaccount-manager",
+            PASSWORD,
+        )),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let entries = "server.users.read server-role:account-manager";
+    assert!(made.text().contains(entries), "{}", made.text());
+    let listed = w
+        .browse(&mut jar, "GET", "/auth/account/tokens", None)
+        .text();
+    assert!(listed.contains(&format!("<dd>{entries}</dd>")), "{listed}");
+    let refused = w.browse(
+        &mut jar,
+        "POST",
+        "/auth/account/tokens",
+        Some(&token_form("x", "entries=space.nope", PASSWORD)),
+    );
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(refused.text().contains("space.nope"), "{}", refused.text());
+
+    // A publisher holds no server permission but `server.spaces.create`.
+    let mut jar = w.sign_in("pat");
+    let page = w
+        .browse(&mut jar, "GET", "/auth/account/tokens", None)
+        .text();
+    assert!(!page.contains("name=\"admin\""), "{page}");
+    let posted = w.browse(
+        &mut jar,
+        "POST",
+        "/auth/account/tokens",
+        Some(&token_form("x", "admin=on", PASSWORD)),
+    );
+    assert_eq!(posted.status, 403, "{}", posted.text());
+}

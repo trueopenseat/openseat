@@ -46,7 +46,7 @@ pub struct LoginArgs {
     /// `--password-stdin`.
     #[arg(long, value_name = "ID")]
     provider: Option<String>,
-    /// Ask for the admin scope as well; for users with the admin role.
+    /// Ask for the admin scope as well; for accounts that hold a server permission.
     #[arg(long)]
     admin: bool,
     /// Prove who you are again, for what needs a sign-in within the last

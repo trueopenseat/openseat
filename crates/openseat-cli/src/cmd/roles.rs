@@ -5,8 +5,8 @@ use super::{Ctx, parse_word};
 use crate::client::Client;
 use crate::output::{self, Failure, Result, opt, table};
 use openseat_types::api::roles::{
-    self, CreateRole, DeleteRoleQuery, Moved, PermissionOut, Role, RoleHolders, RoleListQuery,
-    UpdateRole, kind_word, role_path,
+    self, CreateRole, DeleteRoleQuery, Moved, PermissionOut, Role, RoleFollower, RoleHolders,
+    RoleListQuery, UpdateRole, kind_word, role_path,
 };
 use openseat_types::api::{Method, Page};
 use openseat_types::permissions::RoleKind;
@@ -105,14 +105,71 @@ fn plural(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// `1 account, 2 groups, 3 rules`.
-fn holders_text(held: &RoleHolders) -> String {
+/// `1 account, 2 groups, 3 rules`: the holders.
+fn accounts_text(held: &RoleHolders) -> String {
     format!(
         "{}, {}, {}",
         plural(held.users, "account", "accounts"),
         plural(held.groups, "group", "groups"),
         plural(held.rules, "rule", "rules")
     )
+}
+
+/// `, 2 tokens` when tokens follow the role, else nothing.
+fn tokens_suffix(held: &RoleHolders) -> String {
+    match held.tokens {
+        0 => String::new(),
+        n => format!(", {}", plural(n, "token", "tokens")),
+    }
+}
+
+fn holders_text(held: &RoleHolders) -> String {
+    format!("{}{}", accounts_text(held), tokens_suffix(held))
+}
+
+/// The tokens that follow a role, one a line; `count` is how many there
+/// are, which may be more than the Hub lists.
+fn follower_lines(tokens: &[RoleFollower], count: u64) -> Vec<String> {
+    let mut lines: Vec<String> = tokens
+        .iter()
+        .map(|t| {
+            format!(
+                "  {}  {}  {}",
+                t.id,
+                output::clean(&t.user),
+                output::clean(&t.label)
+            )
+        })
+        .collect();
+    let listed = tokens.len() as u64;
+    if listed > 0 && count > listed {
+        lines.push(format!("  and {} more", count - listed));
+    }
+    lines
+}
+
+/// Says on standard error, before a question, which tokens follow the role.
+/// The list is there only for who may manage tokens; the count always.
+fn warn_of_tokens(role: &Role, what: &str) {
+    let count = role.holders.as_ref().map_or(0, |h| h.tokens);
+    if count == 0 {
+        return;
+    }
+    let (noun, verb) = if count == 1 {
+        ("token", if what == "change" { "follows" } else { "is" })
+    } else {
+        ("tokens", if what == "change" { "follow" } else { "are" })
+    };
+    let listed = role.followers.as_deref().unwrap_or_default();
+    let end = if listed.is_empty() { '.' } else { ':' };
+    if what == "change" {
+        eprintln!("{count} {noun} {verb} this role and change with it.");
+    } else {
+        eprintln!("{count} {noun} {verb} scoped to this role and will be revoked{end}");
+    }
+    for line in follower_lines(listed, count) {
+        eprintln!("{line}");
+    }
 }
 
 /// `1 account, 2 groups and 3 rules`.
@@ -150,7 +207,12 @@ fn resolve(client: &Client, name: &str, kind: Option<RoleKind>) -> Result<Role> 
             "there is no role named `{}`; `openseat admin roles list` lists them",
             output::clean(name)
         ))),
-        1 => Ok(found.remove(0)),
+        // The list does not name the tokens that follow a role; the role's
+        // own answer does.
+        1 => {
+            let role = found.remove(0);
+            client.get(&role_path(role.kind, &role.name))
+        }
         _ => Err(Failure::usage(format!(
             "`{}` is a server role and a space role. Say which with `--kind server` or `--kind space`.",
             output::clean(name)
@@ -178,10 +240,11 @@ fn print_role(role: &Role, described: &BTreeMap<String, String>) {
         );
     }
     if let Some(held) = &role.holders {
-        let mut text = holders_text(held);
+        let mut text = accounts_text(held);
         if held.rules > 0 {
             text.push_str(&format!(" in {}", plural(held.spaces, "space", "spaces")));
         }
+        text.push_str(&tokens_suffix(held));
         println!("holders:     {text}");
     }
     println!("permissions:");
@@ -191,6 +254,13 @@ fn print_role(role: &Role, described: &BTreeMap<String, String>) {
     for name in role.permissions.iter().filter(|p| *p != "*") {
         let text = described.get(name).map_or("", String::as_str);
         println!("  {}  {}", output::clean(name), output::clean(text));
+    }
+    if let Some(tokens) = role.followers.as_ref().filter(|t| !t.is_empty()) {
+        println!("tokens:");
+        let count = role.holders.as_ref().map_or(0, |h| h.tokens);
+        for line in follower_lines(tokens, count) {
+            println!("{line}");
+        }
     }
 }
 
@@ -373,13 +443,14 @@ fn edit(
     if let Some(held) = &role.holders {
         say(&format!(
             "It reaches {} in {}.",
-            holders_text(held),
+            accounts_text(held),
             plural(held.spaces, "space", "spaces")
         ));
     }
     for line in &lines {
         ctx.out.progress(line);
     }
+    warn_of_tokens(&role, "change");
     if !yes && !output::confirm("Change the role?") {
         return Err(Failure::usage("not confirmed; nothing was changed"));
     }
@@ -425,6 +496,7 @@ fn delete(
         ctx.out
             .progress(&format!("They move to `{}`.", output::clean(to)));
     }
+    warn_of_tokens(&role, "delete");
     if !yes && !output::confirm("Delete the role? This cannot be undone.") {
         return Err(Failure::usage("not confirmed; nothing was deleted"));
     }
@@ -438,6 +510,12 @@ fn delete(
         match &replace_with {
             Some(to) => println!(" Moved {} to `{}`.", moved_text(&moved), output::clean(to)),
             None => println!(),
+        }
+        if moved.revoked_count > 0 {
+            println!(
+                "Revoked {}.",
+                plural(moved.revoked_count, "token", "tokens")
+            );
         }
     });
     Ok(())

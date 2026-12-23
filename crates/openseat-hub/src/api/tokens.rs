@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The names of the roles by key, read only when an entry names one.
-async fn role_names(app: &App, tokens: &[&model::Token]) -> ApiResult<RoleNames> {
+pub(crate) async fn role_names(app: &App, tokens: &[&model::Token]) -> ApiResult<RoleNames> {
     let names_a_role = tokens
         .iter()
         .flat_map(|token| &token.scopes)
@@ -34,11 +34,11 @@ async fn role_names(app: &App, tokens: &[&model::Token]) -> ApiResult<RoleNames>
     Ok(names)
 }
 
-type RoleNames = HashMap<(RoleKind, String), String>;
+pub(crate) type RoleNames = HashMap<(RoleKind, String), String>;
 
 /// A stored entry as text, its role by name; as it is stored where this
 /// release or the roles do not know it.
-fn entry_text(stored: &str, names: &RoleNames) -> String {
+pub(crate) fn entry_text(stored: &str, names: &RoleNames) -> String {
     let Ok(mut entry) = ScopeEntry::parse_stored(stored) else {
         return stored.to_owned();
     };
