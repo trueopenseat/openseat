@@ -333,6 +333,39 @@ const ADD_MEMBER: &str = "INSERT INTO group_members (id, created_at, group_id, u
      VALUES (?, ?, ?, ?)
      ON CONFLICT (group_id, user_id) DO NOTHING";
 
+/// Makes `users` the members of the group, in the writer's transaction.
+/// Members that stay keep their rows: only the others are removed.
+pub(super) async fn replace_members(
+    conn: &mut sqlx::SqliteConnection,
+    group: &str,
+    users: &[UserId],
+    now: Millis,
+) -> StoreResult<()> {
+    let wanted = serde_json::to_string(&users).expect("ids serialise to JSON");
+    execute(
+        sqlx::query(
+            "DELETE FROM group_members
+             WHERE group_id = ? AND user_id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(group)
+        .bind(wanted),
+        &mut *conn,
+    )
+    .await?;
+    for user in users {
+        execute(
+            sqlx::query(ADD_MEMBER)
+                .bind(EventId::new().to_string())
+                .bind(now)
+                .bind(group)
+                .bind(user.to_string()),
+            &mut *conn,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 impl GroupRepo for SqliteStore {
     async fn insert_group(&self, group: &Group) -> StoreResult<()> {
         let changed = execute(
@@ -467,29 +500,7 @@ impl GroupRepo for SqliteStore {
     ) -> StoreResult<()> {
         let group = group.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        // Members that stay keep their rows: only the others are removed.
-        let wanted = serde_json::to_string(&users).expect("ids serialise to JSON");
-        execute(
-            sqlx::query(
-                "DELETE FROM group_members
-                 WHERE group_id = ? AND user_id NOT IN (SELECT value FROM json_each(?))",
-            )
-            .bind(&group)
-            .bind(wanted),
-            &mut *tx,
-        )
-        .await?;
-        for user in users {
-            execute(
-                sqlx::query(ADD_MEMBER)
-                    .bind(EventId::new().to_string())
-                    .bind(now)
-                    .bind(&group)
-                    .bind(user.to_string()),
-                &mut *tx,
-            )
-            .await?;
-        }
+        replace_members(&mut tx, &group, users, now).await?;
         tx.commit().await.map_err(map_error)
     }
 

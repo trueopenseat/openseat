@@ -1,11 +1,12 @@
 //! `roles` and `access_revision`, and the server role of a group
 //! (migration 39).
 
+use super::accounts::{replace_members, texts};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, parsed, sql};
 use crate::model::{
-    MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse, Written, note_unknown_role_kind,
-    parse_role_kind, refuse_role_shape, role_kind_text,
+    GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse, Written,
+    note_unknown_role_kind, parse_role_kind, refuse_role_shape, role_kind_text,
 };
 use crate::repo::{RoleRepo, StoreError, StoreResult};
 use openseat_types::id::GroupId;
@@ -415,6 +416,91 @@ impl RoleRepo for PgStore {
             let access_revision = tx.one(sql(BUMP), number).await?;
             Ok(End::Commit(Written {
                 revision: group_revision + 1,
+                access_revision,
+            }))
+        })
+    }
+
+    async fn write_group(&self, write: GroupWrite<'_>) -> StoreResult<GroupWritten> {
+        let group = write.group;
+        let id = group.id.to_string();
+        let members = write.members.map(texts);
+        let role_key = write.role.flatten().map(|(key, _)| key);
+        with_retry!(self, "write_group", |tx| {
+            tx.guard_keys(&[ROLES]).await?;
+            if !write.create {
+                // Locked before the members are replaced: the guard of
+                // `set_group_members`.
+                let stored = tx
+                    .optional(
+                        sql("SELECT revision AS n FROM groups WHERE id = $1 FOR NO KEY UPDATE")
+                            .bind(&id),
+                        number,
+                    )
+                    .await?;
+                match stored {
+                    None => return Err(StoreError::NotFound.into()),
+                    Some(stored) if stored != group.revision => {
+                        return Err(StoreError::Conflict.into());
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(Some((key, revision))) = write.role {
+                match stored_role(tx, "server", key).await? {
+                    None => return Err(StoreError::NotFound.into()),
+                    Some(row) if row.revision != revision => {
+                        return Err(StoreError::Conflict.into());
+                    }
+                    Some(_) => {}
+                }
+            }
+            let revision = if write.create {
+                tx.execute(
+                    sql("INSERT INTO groups
+                             (id, created_at, updated_at, revision, name, source, server_role)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                    .bind(&id)
+                    .bind(group.created_at)
+                    .bind(group.updated_at)
+                    .bind(group.revision)
+                    .bind(&group.name)
+                    .bind(&group.source)
+                    .bind(role_key),
+                )
+                .await?;
+                group.revision
+            } else {
+                tx.execute(
+                    sql("UPDATE groups SET updated_at = $1, revision = revision + 1,
+                             name = CASE WHEN $2 THEN $3 ELSE name END,
+                             source = CASE WHEN $2 THEN $4 ELSE source END,
+                             server_role = CASE WHEN $5 THEN $6 ELSE server_role END
+                         WHERE id = $7")
+                    .bind(group.updated_at)
+                    .bind(members.is_some())
+                    .bind(&group.name)
+                    .bind(&group.source)
+                    .bind(write.role.is_some())
+                    .bind(role_key)
+                    .bind(&id),
+                )
+                .await?;
+                group.revision + 1
+            };
+            if let Some(members) = &members {
+                replace_members(tx, &id, members, group.updated_at).await?;
+            }
+            // A new group with no role changes nobody's permissions. The
+            // row of the access revision is locked last.
+            let moves = write.role.is_some() && !(write.create && role_key.is_none());
+            let access_revision = if moves {
+                Some(tx.one(sql(BUMP), number).await?)
+            } else {
+                None
+            };
+            Ok(End::Commit(GroupWritten {
+                revision,
                 access_revision,
             }))
         })

@@ -6,13 +6,17 @@ use crate::access::{self, SpaceAccess, Subject};
 use crate::admin::not_found;
 use crate::permissions::{Act, Holdings, Missing, may_give_server, may_give_space, target_within};
 use crate::{Auth, Principal, db};
-use openseat_store::model::{Group, Millis, ServerRole, SpaceRole};
+use openseat_store::model::{Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole};
 use openseat_store::repo::Store;
 use openseat_types::id::{GroupId, SpaceId, UserId};
 use openseat_types::permissions::PermSet;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
+
+/// What [`Auth::plan_group_role`] answers: the key the group holds now and
+/// the row of the role asked for.
+type PlannedRole = (Option<String>, Option<RoleRow>);
 
 /// One `role.denied` event a minute for each actor.
 const DENIED_WINDOW: Millis = 60_000;
@@ -304,7 +308,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         target: &str,
         group: Option<GroupId>,
         role: Option<&str>,
-    ) -> Result<(Option<String>, Option<openseat_store::model::RoleRow>)> {
+    ) -> Result<PlannedRole> {
         let store = &self.inner.store;
         let held = match group {
             None => None,
@@ -395,8 +399,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         })
     }
 
-    /// Makes a group and gives it a server role by name in one step: the
-    /// role is checked first, so a refused role leaves no group behind.
+    /// Makes a group and gives it a server role by name: the role is
+    /// checked first, and the group, its members and the role are written
+    /// in one transaction, so a refused request leaves no group behind.
     pub async fn create_group_with_role(
         &self,
         actor: &Principal,
@@ -405,36 +410,100 @@ impl<S: Store + Clone + 'static> Auth<S> {
         role: Option<&str>,
     ) -> Result<Group> {
         crate::admin::require(actor, openseat_types::permissions::Perm::ServerGroupsManage)?;
-        if role.is_some() {
-            self.require_roles_readable_everywhere().await?;
-            crate::admin::check_name("group", name)?;
-            self.plan_group_role(actor, name, None, role).await?;
+        if role.is_none() {
+            return self.create_group(actor, name, members).await;
         }
-        let group = self.create_group(actor, name, members).await?;
-        match role {
-            None => Ok(group),
-            Some(role) => {
-                match self
-                    .set_group_role(actor, group.id, group.revision, Some(role))
-                    .await
-                {
-                    Ok(group) => Ok(group),
-                    Err(error) => {
-                        // Nothing may stay behind from a refused request.
-                        let _ = self.delete_group(actor, group.id, group.revision).await;
-                        Err(error)
-                    }
-                }
-            }
+        self.require_roles_readable_everywhere().await?;
+        crate::admin::check_name("group", name)?;
+        let planned = self.plan_group_role(actor, name, None, role).await?;
+        self.not_a_provider_group_name(name)?;
+        let now = self.now();
+        let group = Group {
+            id: GroupId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            name: name.to_owned(),
+            source: openseat_store::model::LOCAL_SOURCE.to_owned(),
+        };
+        self.write_group_with_role(actor, group, true, members, planned)
+            .await
+    }
+
+    /// Writes a group's row, members and server role in one transaction,
+    /// after every check of each was made, and records what was done.
+    async fn write_group_with_role(
+        &self,
+        actor: &Principal,
+        mut group: Group,
+        create: bool,
+        members: &[UserId],
+        (held, new): PlannedRole,
+    ) -> Result<Group> {
+        let written = self
+            .inner
+            .store
+            .write_group(GroupWrite {
+                group: &group,
+                create,
+                members: Some(members),
+                role: Some(new.as_ref().map(|row| (row.key.as_str(), row.revision))),
+            })
+            .await
+            .map_err(db)?;
+        group.revision = written.revision;
+        self.inner.cache.invalidate_groups();
+        let kind = if create {
+            "group.created"
+        } else {
+            "group.updated"
+        };
+        self.record(
+            self.event_by(kind, actor)
+                .detail(json!({ "group": group.name, "members": members.len() })),
+        );
+        self.record_group_role(actor, &group.name, held, new.as_ref())
+            .await?;
+        if let Some(access_revision) = written.access_revision {
+            self.roles_changed(access_revision).await?;
         }
+        Ok(group)
+    }
+
+    /// The event of a group's change of role: from the key `held` to `new`.
+    async fn record_group_role(
+        &self,
+        actor: &Principal,
+        group: &str,
+        held: Option<String>,
+        new: Option<&RoleRow>,
+    ) -> Result<()> {
+        let old_name = match &held {
+            Some(key) => self
+                .inner
+                .store
+                .role(openseat_types::permissions::RoleKind::Server, key)
+                .await
+                .map_err(db)?
+                .map(|r| r.name),
+            None => None,
+        };
+        self.record(self.event_by("group.role_changed", actor).detail(json!({
+            "group": group,
+            "role_old": { "key": held, "name": old_name },
+            "role_new": {
+                "key": new.map(|r| r.key.clone()),
+                "name": new.map(|r| r.name.clone()),
+            },
+        })));
+        Ok(())
     }
 
     /// Changes a group's name, members and role. Every check of each part
-    /// is made before anything is written, so a refusal changes nothing;
-    /// the writes are two, not one transaction (members first, then the
-    /// role, as the comment below says). A part that is not changed is not
-    /// written: a provider's group, whose name and members are the
-    /// provider's, can still be given a role.
+    /// is made before anything is written, and what is changed is written
+    /// in one transaction, so a refusal or a failure changes nothing. A
+    /// part that is not changed is not written: a provider's group, whose
+    /// name and members are the provider's, can still be given a role.
     pub async fn update_group_with_role(
         &self,
         actor: &Principal,
@@ -473,10 +542,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 self.not_a_provider_group_name(name)?;
             }
         }
+        let mut planned = None;
         if role_changed {
             self.require_roles_readable_everywhere().await?;
-            self.plan_group_role(actor, &stored.name, Some(group), role.flatten())
-                .await?;
+            planned = Some(
+                self.plan_group_role(actor, &stored.name, Some(group), role.flatten())
+                    .await?,
+            );
         }
         if !part_changed && !role_changed && stored.revision != revision {
             // Nothing is written, and a stale revision is still refused.
@@ -485,27 +557,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "The group was changed meanwhile. Read it again and retry.",
             ));
         }
-        // The name and members are written first, the role second. Every
-        // check of both is made above, so a refusal changes nothing. Of the
-        // two writes the second can still fail (the role or the group was
-        // changed in between); then the members are as asked and the group
-        // keeps the role it had, which the actor was allowed to give to the
-        // members added (`check_member_change` asks for the role the group
-        // holds now), so neither outcome gives more than the actor may give.
-        let mut revision = revision;
-        let mut out = stored;
-        if part_changed {
-            out = self
-                .update_group(actor, group, revision, name, members)
-                .await?;
-            revision = out.revision;
+        match planned {
+            Some(planned) if part_changed => {
+                let mut group = stored;
+                group.name = name.to_owned();
+                group.revision = revision;
+                group.updated_at = self.now();
+                self.write_group_with_role(actor, group, false, members, planned)
+                    .await
+            }
+            Some(_) => {
+                self.set_group_role(actor, group, revision, role.flatten())
+                    .await
+            }
+            None if part_changed => {
+                self.update_group(actor, group, revision, name, members)
+                    .await
+            }
+            None => Ok(stored),
         }
-        if role_changed {
-            out = self
-                .set_group_role(actor, group, revision, role.flatten())
-                .await?;
-        }
-        Ok(out)
     }
 
     /// Gives a group a server role by name, or none, if `revision` is the
@@ -543,22 +613,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             })?;
         self.roles_changed(written.access_revision).await?;
         self.inner.cache.invalidate_groups();
-        let old_name = match &held {
-            Some(key) => store
-                .role(openseat_types::permissions::RoleKind::Server, key)
-                .await
-                .map_err(db)?
-                .map(|r| r.name),
-            None => None,
-        };
-        self.record(self.event_by("group.role_changed", actor).detail(json!({
-            "group": stored.name,
-            "role_old": { "key": held, "name": old_name },
-            "role_new": {
-                "key": new.as_ref().map(|r| r.key.clone()),
-                "name": new.as_ref().map(|r| r.name.clone()),
-            },
-        })));
+        self.record_group_role(actor, &stored.name, held, new.as_ref())
+            .await?;
         let mut group = stored;
         group.revision = written.revision;
         Ok(group)

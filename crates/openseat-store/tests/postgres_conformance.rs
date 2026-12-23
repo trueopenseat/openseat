@@ -2161,6 +2161,7 @@ const WRITE_METHODS: &[&str] = &[
     "update_role",
     "delete_role",
     "set_group_server_role",
+    "write_group",
     "add_group_member",
     "remove_group_member",
     "set_group_members",
@@ -2474,6 +2475,17 @@ async fn call(store: &PgStore, method: &str) {
         "set_group_server_role" => ignore(
             store
                 .set_group_server_role(g.id, 1, Some(("publisher", 1)), NOW)
+                .await
+                .unwrap(),
+        ),
+        "write_group" => ignore(
+            store
+                .write_group(openseat_store::model::GroupWrite {
+                    group: &g,
+                    create: false,
+                    members: Some(&[owner.id]),
+                    role: Some(Some(("publisher", 1))),
+                })
                 .await
                 .unwrap(),
         ),

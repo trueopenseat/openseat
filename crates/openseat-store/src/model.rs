@@ -353,6 +353,31 @@ pub struct Written {
     pub access_revision: i64,
 }
 
+/// What [`crate::repo::RoleRepo::write_group`] writes, in one transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupWrite<'a> {
+    /// The group as it is to be. Its `revision` is the stored one that the
+    /// write compares; with `create`, the new group's. Its `updated_at` is
+    /// the moment of the write.
+    pub group: &'a Group,
+    /// The group does not exist yet and is made.
+    pub create: bool,
+    /// `Some`: the group's name and source are written, and these are its
+    /// members and nobody else. `None`: all of them are left.
+    pub members: Option<&'a [UserId]>,
+    /// `Some`: the server role the group is given (a key and the revision
+    /// read of the role), or none. `None`: the role is left.
+    pub role: Option<Option<(&'a str, i64)>>,
+}
+
+/// What [`crate::repo::RoleRepo::write_group`] answers: the group's new
+/// revision, and the access revision if the write moved it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupWritten {
+    pub revision: i64,
+    pub access_revision: Option<i64>,
+}
+
 role_enum! {
     /// What an account may do on the server.
     ServerRole, "server" { Admin => "admin", Publisher => "publisher", Viewer => "viewer" }

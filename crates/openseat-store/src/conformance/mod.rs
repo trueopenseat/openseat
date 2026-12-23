@@ -137,6 +137,11 @@ where
     )
     .await;
     boxed(
+        roles::a_group_s_row_members_and_role_are_written_together,
+        &open().await,
+    )
+    .await;
+    boxed(
         races::two_roles_made_at_once_at_the_limit_leave_sixty_four,
         &open().await,
     )

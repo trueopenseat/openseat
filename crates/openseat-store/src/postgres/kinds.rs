@@ -89,6 +89,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::K,
         Guard::Advisory(roles::ROLES.0),
     ),
+    ("write_group", Kind::K, Guard::Advisory(roles::ROLES.0)),
     ("add_group_member", Kind::R, Guard::None),
     ("remove_group_member", Kind::R, Guard::None),
     (

@@ -42,7 +42,7 @@ use crate::model::{
     NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked, SpaceHook,
     SpaceNotify,
 };
-use crate::model::{DeploymentEnd, EndedDeployment};
+use crate::model::{DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{RoleRow, RoleUse, Written};
 use openseat_types::api::backends::BackendState;
@@ -424,6 +424,16 @@ pub trait RoleRepo: Send + Sync {
         role: Option<(&str, i64)>,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Written>> + Send;
+    /// Makes or changes a group, its members and its server role in one
+    /// transaction: all of it is written, or none. The group's revision
+    /// goes up by one (a new group keeps the one given), and the access
+    /// revision when the role is written and the group is not a new one
+    /// with no role. [`StoreError::NotFound`] if the group or the role
+    /// does not exist, [`StoreError::Conflict`] if either was changed.
+    fn write_group(
+        &self,
+        write: GroupWrite<'_>,
+    ) -> impl Future<Output = StoreResult<GroupWritten>> + Send;
 }
 
 /// Groups, their members, and identities at sign-in providers.
