@@ -32,6 +32,9 @@ pub struct Group {
     pub name: String,
     /// User names, sorted.
     pub members: Vec<String>,
+    /// The name of the server role the group holds, if it holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub revision: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -45,6 +48,14 @@ pub struct GroupBody {
     /// User names. An unknown name is refused with `request.invalid`.
     #[serde(default)]
     pub members: Vec<String>,
+    /// The name of a server role for the group. Absent keeps the role the
+    /// group holds; `null` takes it away.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::clearable::deserialize"
+    )]
+    pub role: Option<Option<String>>,
 }
 
 #[cfg(test)]
@@ -60,6 +71,7 @@ mod tests {
                 id: "0193a5b0-0000-7000-8000-000000000002".parse().unwrap(),
                 name: "data-science".into(),
                 members: vec!["alice".into(), "bob".into()],
+                role: None,
                 revision: 3,
                 created_at: ts("2026-11-29T12:00:00Z"),
                 updated_at: ts("2026-11-29T12:30:00Z"),
@@ -79,12 +91,30 @@ mod tests {
             &GroupBody {
                 name: "ops".into(),
                 members: vec!["carol".into()],
+                role: None,
             },
             body.clone(),
         );
         refuses_unknown::<GroupBody>(body);
         let empty: GroupBody = serde_json::from_value(json!({"name": "ops"})).unwrap();
         assert!(empty.members.is_empty());
+    }
+
+    #[test]
+    fn a_role_in_a_group_body_is_kept_set_or_taken_away() {
+        let read = |v| serde_json::from_value::<GroupBody>(v).unwrap().role;
+        assert_eq!(read(json!({"name": "ops"})), None);
+        assert_eq!(read(json!({"name": "ops", "role": null})), Some(None));
+        assert_eq!(
+            read(json!({"name": "ops", "role": "log-reader"})),
+            Some(Some("log-reader".to_owned()))
+        );
+        let sent = GroupBody {
+            name: "ops".into(),
+            members: Vec::new(),
+            role: Some(None),
+        };
+        assert_eq!(serde_json::to_value(&sent).unwrap()["role"], json!(null));
     }
 
     #[test]

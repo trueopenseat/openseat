@@ -136,17 +136,31 @@ pub(super) fn texts<T: ToString>(ids: &[T]) -> Vec<String> {
     ids.iter().map(ToString::to_string).collect()
 }
 
+/// The keys of a role an administrator made, to be found in `roles`.
+fn custom_keys(role: ServerRole) -> Vec<String> {
+    match role {
+        ServerRole::Custom(id) => vec![id.to_string()],
+        _ => Vec::new(),
+    }
+}
+
 impl UserRepo for PgStore {
     async fn insert_user(&self, user: &User) -> StoreResult<()> {
         let role = user
             .role
-            .as_stored()
-            .ok_or(StoreError::Invalid(UNKNOWN_NOT_WRITTEN))?;
+            .key()
+            .ok_or(StoreError::Invalid(UNKNOWN_NOT_WRITTEN))?
+            .into_owned();
+        let custom = custom_keys(user.role);
         with_retry!(self, "insert_user", |tx| {
             // The counter's row is changed first, which holds every other
             // insert at it: numbers are given in order. A repeated insert
             // rolls back and uses none.
             let number: i64 = tx.one(sql(NEXT_USER_NUMBER), |r| get(r, "last")).await?;
+            // A role an administrator made is held in place against its
+            // deletion until this commits.
+            tx.lock_keys_shared(&[super::roles::ROLES]).await?;
+            super::roles::require_custom_role(tx, "server", &custom).await?;
             let changed = tx
                 .execute(
                     sql(
@@ -162,7 +176,7 @@ impl UserRepo for PgStore {
                     .bind(user.revision)
                     .bind(&user.name)
                     .bind(&user.email)
-                    .bind(role)
+                    .bind(&role)
                     .bind(&user.password_hash)
                     .bind(user.must_change_password)
                     .bind(user.otp_expires_at)
@@ -208,7 +222,11 @@ impl UserRepo for PgStore {
     }
 
     async fn update_user(&self, user: &User) -> StoreResult<User> {
+        let role = user.role.key().map(std::borrow::Cow::into_owned);
+        let custom = custom_keys(user.role);
         with_retry!(self, "update_user", |tx| {
+            tx.guard_keys_shared(&[super::roles::ROLES]).await?;
+            super::roles::require_custom_role(tx, "server", &custom).await?;
             let changed = tx
                 .execute(
                     sql(
@@ -220,7 +238,7 @@ impl UserRepo for PgStore {
                     .bind(user.updated_at)
                     .bind(&user.name)
                     .bind(&user.email)
-                    .bind(user.role.as_stored())
+                    .bind(&role)
                     .bind(&user.password_hash)
                     .bind(user.must_change_password)
                     .bind(user.otp_expires_at)
@@ -245,11 +263,16 @@ impl UserRepo for PgStore {
     }
 
     async fn update_user_keeping_an_admin(&self, user: &User) -> StoreResult<User> {
+        let role = user.role.key().map(std::borrow::Cow::into_owned);
+        let custom = custom_keys(user.role);
+        let gives_admin = user.role == ServerRole::Admin && !user.disabled;
         with_retry!(self, "update_user_keeping_an_admin", |tx| {
             // Every change that may take an administrator away goes one at
             // a time: the count below is of rows no other such change is
             // writing.
             tx.guard_keys(&[ADMINISTRATORS]).await?;
+            tx.lock_keys_shared(&[super::roles::ROLES]).await?;
+            super::roles::require_custom_role(tx, "server", &custom).await?;
             let changed = tx
                 .execute(
                     sql(
@@ -264,7 +287,7 @@ impl UserRepo for PgStore {
                     .bind(user.updated_at)
                     .bind(&user.name)
                     .bind(&user.email)
-                    .bind(user.role.as_stored())
+                    .bind(&role)
                     .bind(&user.password_hash)
                     .bind(user.must_change_password)
                     .bind(user.otp_expires_at)
@@ -273,7 +296,7 @@ impl UserRepo for PgStore {
                     .bind(user.email_verified)
                     .bind(user.id.to_string())
                     .bind(user.revision)
-                    .bind(user.role.as_stored() == Some("admin") && !user.disabled),
+                    .bind(gives_admin),
                 )
                 .await?;
             if changed == 0 {

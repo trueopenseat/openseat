@@ -7,28 +7,26 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model::{self, Principal, SpaceRole as StoredRole};
 use openseat_store::repo::{AccessRepo, GroupRepo, UserRepo};
+use openseat_types::api::PrincipalKind;
 use openseat_types::api::access::{Access, AccessRule, PutAccess};
-use openseat_types::api::{PrincipalKind, SpaceRole};
 use std::sync::Arc;
 
-fn role_out(role: StoredRole) -> SpaceRole {
-    match role {
-        StoredRole::Owner => SpaceRole::Owner,
-        StoredRole::Collaborator => SpaceRole::Collaborator,
-        StoredRole::Viewer => SpaceRole::Viewer,
-        StoredRole::Unknown => SpaceRole::Unknown,
-    }
+/// The name of a space role, by the roles now.
+fn space_name(app: &App, role: StoredRole) -> ApiResult<String> {
+    let roles = app.auth.roles()?;
+    Ok(role
+        .key()
+        .and_then(|key| roles.space(&key).map(|entry| entry.name.clone()))
+        .unwrap_or_else(|| "unknown".to_owned()))
 }
 
-/// The stored role of a role in a body. A role this Hub does not know is
-/// refused.
-pub(super) fn role_in(role: SpaceRole) -> ApiResult<StoredRole> {
-    match role {
-        SpaceRole::Owner => Ok(StoredRole::Owner),
-        SpaceRole::Collaborator => Ok(StoredRole::Collaborator),
-        SpaceRole::Viewer => Ok(StoredRole::Viewer),
-        SpaceRole::Unknown => Err(unknown_role("space")),
-    }
+/// The stored role of a space role named in a body.
+pub(super) fn space_named(app: &App, name: &str) -> ApiResult<StoredRole> {
+    let roles = app.auth.roles()?;
+    roles
+        .space_by_name(name)
+        .and_then(|entry| StoredRole::parse(&entry.key))
+        .ok_or_else(|| unknown_role("space"))
 }
 
 pub(super) async fn access_out(
@@ -53,16 +51,25 @@ pub(super) async fn access_out(
             listed.push(AccessRule {
                 principal_kind,
                 principal,
-                role: role_out(rule.role),
+                role: space_name(app, rule.role)?,
             });
         }
     }
     listed.sort_by(|a, b| {
         (a.principal_kind as u8, &a.principal).cmp(&(b.principal_kind as u8, &b.principal))
     });
+    // The server roles whose every-space role reaches this space.
+    let every_space_roles = app
+        .auth
+        .roles()?
+        .server_roles()
+        .filter(|entry| !entry.every_space.is_empty())
+        .map(|entry| entry.name.clone())
+        .collect();
     Ok(Access {
         visibility: space.visibility,
         rules: listed,
+        every_space_roles,
         revision: space.revision,
     })
 }
@@ -150,7 +157,7 @@ pub async fn put_noting(
                 rule.principal
             )));
         };
-        rules.push((principal, role_in(rule.role)?));
+        rules.push((principal, space_named(app, &rule.role)?));
     }
     let space = app
         .auth

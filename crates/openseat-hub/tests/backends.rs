@@ -2317,3 +2317,121 @@ fn a_fast_read_ending_does_not_free_a_kind_whose_other_read_is_stuck() {
         c.warnings
     );
 }
+
+// ----- a first deployment and the visibility of its project file (AC-18)
+
+/// A deployment of `files` to `space` by `user`: how it ended and its log.
+fn deploy_as(
+    hub: &Hub,
+    user: UserId,
+    space: SpaceId,
+    files: &[(&str, &str)],
+) -> (openseat_store::model::DeploymentState, String) {
+    hub.on(async {
+        let bundle = hub
+            .app
+            .deployer
+            .bundles()
+            .store_archive(space, &archive(files), hub.app.now())
+            .await
+            .unwrap()
+            .bundle
+            .id;
+        let begun = hub
+            .app
+            .deployer
+            .create_deployment(space, bundle, user, false)
+            .await
+            .unwrap();
+        let ended = hub.app.deployer.wait_deployment(begun.id).await.unwrap();
+        let log = hub
+            .app
+            .deployer
+            .logs()
+            .read_page(ended.id, 0, 1 << 20)
+            .await
+            .unwrap();
+        (ended.state, format!("{log:?}"))
+    })
+}
+
+/// A first deployment applies the project file's visibility only for a
+/// deployer who may give the viewer role to everyone, as `PUT /access`
+/// asks: another keeps the space as it is, and is told so; the deployment
+/// goes on.
+#[test]
+fn a_first_deployment_opens_a_space_only_for_a_deployer_who_may_give_the_viewer_role() {
+    use openseat_store::model::DeploymentState;
+    use openseat_store::model::{AccessRule, Principal, SpaceRole};
+    use openseat_store::repo::{AccessRepo, UserRepo};
+    use openseat_types::project::Visibility;
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, false, "");
+    let token = hub.token();
+    let mut ids = Vec::new();
+    for name in ["dev", "coll"] {
+        let made = hub.api(
+            &token,
+            "POST",
+            "/api/v1/users",
+            Some(serde_json::json!({"name": name, "role": "publisher"})),
+        );
+        assert_eq!(made.status, 201, "{:?}", made.body);
+        ids.push(
+            hub.on(hub.app.store.user_by_name(name))
+                .unwrap()
+                .unwrap()
+                .id,
+        );
+    }
+    // A role that deploys and opens, but does not read runs: it does not
+    // hold what the viewer role holds.
+    let made = hub.api(
+        &token,
+        "POST",
+        "/api/v1/roles",
+        Some(serde_json::json!({
+            "kind": "space", "name": "deployer",
+            "permissions": ["space.deploy", "space.open"]
+        })),
+    );
+    assert_eq!(made.status, 201, "{:?}", made.body);
+    let deployer = SpaceRole::parse(made.body["key"].as_str().unwrap()).unwrap();
+    let narrow = hub.space("svc-a", "fastapi", None);
+    let wide = hub.space("svc-b", "fastapi", None);
+    for (space, user, role) in [
+        (&narrow, ids[0], deployer),
+        (&wide, ids[1], SpaceRole::Collaborator),
+    ] {
+        hub.on(hub.app.store.put_access_rule(&AccessRule {
+            created_at: 0,
+            space_id: space.id,
+            principal: Principal::User(user),
+            role,
+        }))
+        .unwrap();
+    }
+    let open = |name: &str| {
+        format!(
+            "{}\n[access]\nvisibility = \"all_users\"\n",
+            project(name, "fastapi")
+        )
+    };
+    let visibility = |id| hub.on(hub.app.store.space(id)).unwrap().unwrap().visibility;
+
+    let text = open("svc-a");
+    let (state, log) = deploy_as(&hub, ids[0], narrow.id, &service(&text, UV_LOCK));
+    assert_eq!(state, DeploymentState::Succeeded, "{log}");
+    assert_eq!(visibility(narrow.id), Visibility::Private);
+    assert!(log.contains("may not open the space"), "{log}");
+    assert!(log.contains("under Access"), "{log}");
+
+    // A collaborator holds the viewer role's permissions: it opens the space.
+    let text = open("svc-b");
+    let (state, log) = deploy_as(&hub, ids[1], wide.id, &service(&text, UV_LOCK));
+    assert_eq!(state, DeploymentState::Succeeded, "{log}");
+    assert_eq!(visibility(wide.id), Visibility::AllUsers);
+    assert!(!log.contains("may not open the space"), "{log}");
+    hub.stop();
+}

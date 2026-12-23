@@ -1,6 +1,6 @@
 //! Who may open and change a space.
 
-use super::{Method, PrincipalKind, Route, SpaceRole, path};
+use super::{Method, PrincipalKind, Route, path};
 use crate::id::SpaceName;
 use crate::project::Visibility;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,8 @@ pub struct AccessRule {
     pub principal_kind: PrincipalKind,
     /// The user name or group name.
     pub principal: String,
-    pub role: SpaceRole,
+    /// The name of a space role.
+    pub role: String,
 }
 
 /// A space's access. The space's owner has the role `owner` without a rule
@@ -36,6 +37,9 @@ pub struct AccessRule {
 pub struct Access {
     pub visibility: Visibility,
     pub rules: Vec<AccessRule>,
+    /// The server roles whose every-space role reaches this space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub every_space_roles: Vec<String>,
     /// The revision of the space, which changes with its access.
     pub revision: i64,
 }
@@ -50,6 +54,7 @@ pub struct PutAccess {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SpaceRole;
     use super::super::testing::*;
     use super::*;
     use serde_json::json;
@@ -59,12 +64,12 @@ mod tests {
             AccessRule {
                 principal_kind: PrincipalKind::Group,
                 principal: "data-science".into(),
-                role: SpaceRole::Viewer,
+                role: "viewer".into(),
             },
             AccessRule {
                 principal_kind: PrincipalKind::User,
                 principal: "bob".into(),
-                role: SpaceRole::Collaborator,
+                role: "collaborator".into(),
             },
         ]
     }
@@ -82,6 +87,7 @@ mod tests {
             &Access {
                 visibility: Visibility::Private,
                 rules: rules(),
+                every_space_roles: Vec::new(),
                 revision: 7,
             },
             json!({"visibility": "private", "rules": rules_json(), "revision": 7}),
@@ -119,12 +125,30 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_with_a_role_this_program_does_not_know_reads_as_unknown() {
+    fn a_rule_names_its_role_and_an_old_client_reads_a_custom_one_as_unknown() {
         let rule: AccessRule = serde_json::from_value(
-            json!({"principal_kind": "user", "principal": "bob", "role": "admin"}),
+            json!({"principal_kind": "user", "principal": "bob", "role": "log-reader"}),
         )
         .unwrap();
-        assert_eq!(rule.role, SpaceRole::Unknown);
+        assert_eq!(rule.role, "log-reader");
+        let old: SpaceRole = serde_json::from_value(json!(rule.role)).unwrap();
+        assert_eq!(old, SpaceRole::Unknown);
+    }
+
+    #[test]
+    fn the_roles_that_reach_every_space_are_listed_and_left_out_when_none() {
+        let access = Access {
+            visibility: Visibility::Private,
+            rules: Vec::new(),
+            every_space_roles: vec!["admin".into()],
+            revision: 1,
+        };
+        let value = serde_json::to_value(&access).unwrap();
+        assert_eq!(value["every_space_roles"], json!(["admin"]));
+        let none: Access =
+            serde_json::from_value(json!({"visibility": "private", "rules": [], "revision": 1}))
+                .unwrap();
+        assert!(none.every_space_roles.is_empty());
     }
 
     #[test]

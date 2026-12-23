@@ -33,12 +33,22 @@ fn user_from(row: &SqliteRow) -> StoreResult<User> {
     })
 }
 
+/// The keys of a role an administrator made, to be found in `roles`.
+fn custom_keys(role: ServerRole) -> Vec<String> {
+    match role {
+        ServerRole::Custom(id) => vec![id.to_string()],
+        _ => Vec::new(),
+    }
+}
+
 impl UserRepo for SqliteStore {
     async fn insert_user(&self, user: &User) -> StoreResult<()> {
         let role = user
             .role
-            .as_stored()
-            .ok_or(StoreError::Invalid(UNKNOWN_NOT_WRITTEN))?;
+            .key()
+            .ok_or(StoreError::Invalid(UNKNOWN_NOT_WRITTEN))?
+            .into_owned();
+        let custom = custom_keys(user.role);
         // The next number is taken in the insert's transaction. A repeated
         // insert uses one up; numbers need not be dense.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -47,6 +57,7 @@ impl UserRepo for SqliteStore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_error)?;
+        super::roles::require_custom_role(&mut tx, "server", &custom).await?;
         let done = sqlx::query(
             "INSERT INTO users (id, created_at, updated_at, revision, name, email, role,
                 password_hash, must_change_password, otp_expires_at, disabled, mail_off,
@@ -60,7 +71,7 @@ impl UserRepo for SqliteStore {
         .bind(user.revision)
         .bind(&user.name)
         .bind(&user.email)
-        .bind(role)
+        .bind(&role)
         .bind(&user.password_hash)
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
@@ -114,16 +125,19 @@ impl UserRepo for SqliteStore {
     }
 
     async fn update_user(&self, user: &User) -> StoreResult<User> {
+        let role = user.role.key().map(std::borrow::Cow::into_owned);
+        let custom = custom_keys(user.role);
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
                 role = COALESCE(?, role), password_hash = ?, must_change_password = ?, otp_expires_at = ?,
                 disabled = ?, mail_off = ?, email_verified = ?
-             WHERE id = ? AND revision = ?",
+             WHERE id = ? AND revision = ?
+               AND (? IS NULL OR EXISTS (SELECT 1 FROM roles WHERE kind = 'server' AND key = ?))",
         )
         .bind(user.updated_at)
         .bind(&user.name)
         .bind(&user.email)
-        .bind(user.role.as_stored())
+        .bind(&role)
         .bind(&user.password_hash)
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
@@ -132,11 +146,14 @@ impl UserRepo for SqliteStore {
         .bind(user.email_verified)
         .bind(user.id.to_string())
         .bind(user.revision)
+        .bind(custom.first())
+        .bind(custom.first())
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
         if done.rows_affected() == 0 {
             return Err(match self.user_on(&self.writer, user.id).await? {
+                Some(stored) if stored.revision == user.revision => StoreError::NotFound,
                 Some(_) => StoreError::Conflict,
                 None => StoreError::NotFound,
             });
@@ -150,6 +167,9 @@ impl UserRepo for SqliteStore {
     async fn update_user_keeping_an_admin(&self, user: &User) -> StoreResult<User> {
         // One statement on the one writer: the count and the write cannot be
         // parted by another change.
+        let role = user.role.key().map(std::borrow::Cow::into_owned);
+        let custom = custom_keys(user.role);
+        let gives_admin = user.role == ServerRole::Admin && !user.disabled;
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
                 role = COALESCE(?, role), password_hash = ?, must_change_password = ?, otp_expires_at = ?,
@@ -157,12 +177,13 @@ impl UserRepo for SqliteStore {
              WHERE id = ? AND revision = ?
                AND (NOT (role = 'admin' AND disabled = 0) OR ?
                     OR EXISTS (SELECT 1 FROM users o WHERE o.id <> users.id
-                               AND o.role = 'admin' AND o.disabled = 0))",
+                               AND o.role = 'admin' AND o.disabled = 0))
+               AND (? IS NULL OR EXISTS (SELECT 1 FROM roles WHERE kind = 'server' AND key = ?))",
         )
         .bind(user.updated_at)
         .bind(&user.name)
         .bind(&user.email)
-        .bind(user.role.as_stored())
+        .bind(&role)
         .bind(&user.password_hash)
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
@@ -171,12 +192,26 @@ impl UserRepo for SqliteStore {
         .bind(user.email_verified)
         .bind(user.id.to_string())
         .bind(user.revision)
-        .bind(user.role.as_stored() == Some("admin") && !user.disabled)
+        .bind(gives_admin)
+        .bind(custom.first())
+        .bind(custom.first())
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
         if done.rows_affected() == 0 {
-            return Err(match self.user_on(&self.writer, user.id).await? {
+            let stored = self.user_on(&self.writer, user.id).await?;
+            if let (Some(stored), Some(key)) = (&stored, custom.first())
+                && stored.revision == user.revision
+            {
+                let mut conn = self.writer.acquire().await.map_err(map_error)?;
+                if super::roles::require_custom_role(&mut conn, "server", std::slice::from_ref(key))
+                    .await
+                    .is_err()
+                {
+                    return Err(StoreError::NotFound);
+                }
+            }
+            return Err(match stored {
                 Some(stored) if stored.revision == user.revision => StoreError::InUse,
                 Some(_) => StoreError::Conflict,
                 None => StoreError::NotFound,

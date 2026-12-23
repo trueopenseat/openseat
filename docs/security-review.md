@@ -1334,3 +1334,42 @@ run when this was written.
     written and compile. They run in the scheduled jobs on hosted
     machines; they were not run here, where there is no systemd as the
     first process.
+
+## Roles an administrator makes (roles, AC5)
+
+What was read: the rules that stop an account from giving more than it
+holds, the rule that keeps the administrators, and the lock on writes that
+name a role. It was read by its author, not by someone else; the
+specification's request for a second reader is not met here.
+
+*   An account that gives a server role, a group's role or a rule must hold
+    every permission of the role, its reach and its every-space role
+    (`may_give_server`, `may_give_space`). The refusal names what is missing
+    (`role.not_held`). A role is read from the in-memory copy of the
+    actor's request, so a role changed a moment before is judged by the
+    copy the request began with.
+*   An act on another account needs that the account holds nothing the
+    actor does not (`role.target_exceeds`). Identity acts (reset a
+    password, link or unlink an identity, make a token) count every space;
+    the other acts count the server alone.
+*   A group's role is checked as the actor's own gift, for the old role
+    and the new. A change of a group's members is checked for each member
+    added or removed, for the group's role and for each rule that names the
+    group. `admin` held by a group counts only while the configuration
+    allows it.
+*   An account that holds `admin` cannot take it from itself through its
+    own role, by leaving a group or by a change of a group's role. A
+    provider's sign-in changes a member's groups without this check, as
+    before.
+*   Every write that names a role (an account, a rule) takes a shared lock
+    on PostgreSQL, and every change of a role takes the same lock
+    exclusively, as the first statement. Two writes that name roles do not
+    wait for each other; a role change waits for them. On SQLite one writer
+    at a time gives the same order.
+*   The refusals are recorded as `role.denied`, once a minute for each
+    actor, so a refused actor cannot fill the event log. The refusals held
+    back are counted in a `role.denied_suppressed` event when the window ends.
+
+Not tested here: the race between two administrators who each remove the
+other's `admin` at the same moment is held by the existing last
+administrator rule of the store, not by a new test.

@@ -88,6 +88,13 @@ pub fn fingerprints(
             json(&config.cluster.balancer_cookie_value),
         );
     }
+    // Whether a group may hold `admin` (roles AC-16): one node that reads
+    // it as on beside one that reads it as off would give the same group
+    // different power. Only when it is on, so that the items of an
+    // installation that does not use it are unchanged.
+    if config.auth.groups_may_hold_admin {
+        put("auth.groups_may_hold_admin", json(&true));
+    }
     // Whether a space is limited to one node is decided alike on every
     // node (C157): the installation's default, and the operator's content
     // type definitions as a whole (C158(1)).
@@ -469,6 +476,25 @@ mod tests {
             .map(|d| d.item)
             .collect();
         assert_eq!(enforced, vec!["cluster.balancer_cookie_value"]);
+    }
+
+    #[test]
+    fn admin_through_groups_is_an_item_only_when_it_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let off = config();
+        let mut on = off.clone();
+        on.auth.groups_may_hold_admin = true;
+        let off = fingerprints(&off, &keys, None, "p");
+        let on = fingerprints(&on, &keys, None, "p");
+        assert!(!off.contains_key("auth.groups_may_hold_admin"));
+        assert!(on.contains_key("auth.groups_may_hold_admin"));
+        let enforced: Vec<String> = differences(&on, &off)
+            .into_iter()
+            .filter(|d| d.enforced)
+            .map(|d| d.item)
+            .collect();
+        assert_eq!(enforced, vec!["auth.groups_may_hold_admin"]);
     }
 
     #[test]

@@ -504,6 +504,115 @@ pub async fn a_group_holds_one_server_role_given_on_the_revisions_read<S: Store>
     assert_eq!(store.access_revision().await.unwrap(), held + 1);
 }
 
+/// A custom key is given to an account and to a rule, and read back; the
+/// role's use counts both.
+pub async fn a_custom_key_is_given_to_an_account_and_a_rule_and_read_back<S: Store>(store: &S) {
+    use crate::conformance::{space, user};
+    use crate::model::{AccessRule, Principal, ServerRole, SpaceRole};
+    store
+        .insert_role(&custom(RoleKind::Server, K4, "auditor", &[]))
+        .await
+        .unwrap();
+    store
+        .insert_role(&custom(RoleKind::Space, K2, "log-reader", &[]))
+        .await
+        .unwrap();
+    let (k4, k2) = (
+        ServerRole::parse(K4).expect("a server key"),
+        SpaceRole::parse(K2).expect("a space key"),
+    );
+    assert!(matches!(k4, ServerRole::Custom(_)));
+    let mgr = user("mgr");
+    store.insert_user(&mgr).await.unwrap();
+    let mut changed = mgr.clone();
+    changed.role = k4;
+    store.update_user(&changed).await.unwrap();
+    assert_eq!(store.user(mgr.id).await.unwrap().unwrap().role, k4);
+    // An account made with the key.
+    let mut made = user("made");
+    made.role = k4;
+    store.insert_user(&made).await.unwrap();
+    assert_eq!(store.user(made.id).await.unwrap().unwrap().role, k4);
+    let sales = space("sales", &mgr);
+    store.insert_space(&sales).await.unwrap();
+    let rule = AccessRule {
+        created_at: T0,
+        space_id: sales.id,
+        principal: Principal::User(made.id),
+        role: k2,
+    };
+    store.put_access_rule(&rule).await.unwrap();
+    assert_eq!(store.list_access_rules(sales.id).await.unwrap(), [rule]);
+    let used = store.role_use(RoleKind::Server, K4).await.unwrap();
+    assert_eq!(used.users, 2);
+    let used = store.role_use(RoleKind::Space, K2).await.unwrap();
+    assert_eq!((used.rules, used.spaces), (1, 1));
+    // Kept when a change names no role it can write.
+    let mut unknown = store.user(mgr.id).await.unwrap().unwrap();
+    unknown.role = ServerRole::Unknown;
+    unknown.disabled = true;
+    store.update_user(&unknown).await.unwrap();
+    let read = store.user(mgr.id).await.unwrap().unwrap();
+    assert_eq!((read.role, read.disabled), (k4, true));
+}
+
+/// A custom key that names no role of its kind is refused, and nothing is
+/// written. A new role's key is a UUID.
+pub async fn a_custom_key_that_names_no_role_is_refused<S: Store>(store: &S) {
+    use crate::conformance::{space, user};
+    use crate::model::{AccessRule, Principal, ServerRole, SpaceRole};
+    let (k4, k2) = (
+        ServerRole::parse(K4).unwrap(),
+        SpaceRole::parse(K2).unwrap(),
+    );
+    let mgr = user("mgr");
+    store.insert_user(&mgr).await.unwrap();
+    let mut changed = mgr.clone();
+    changed.role = k4;
+    assert_eq!(store.update_user(&changed).await, Err(StoreError::NotFound));
+    assert_eq!(store.user(mgr.id).await.unwrap().unwrap(), mgr);
+    let mut made = user("made");
+    made.role = k4;
+    assert_eq!(store.insert_user(&made).await, Err(StoreError::NotFound));
+    assert_eq!(store.user(made.id).await.unwrap(), None);
+    let sales = space("sales", &mgr);
+    store.insert_space(&sales).await.unwrap();
+    let rule = |role| AccessRule {
+        created_at: T0,
+        space_id: sales.id,
+        principal: Principal::User(mgr.id),
+        role,
+    };
+    assert_eq!(
+        store.put_access_rule(&rule(k2)).await,
+        Err(StoreError::NotFound)
+    );
+    store
+        .put_access_rule(&rule(SpaceRole::Viewer))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.replace_access_rules(sales.id, &[rule(k2)]).await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store.list_access_rules(sales.id).await.unwrap(),
+        [rule(SpaceRole::Viewer)]
+    );
+    // A key of the other kind is no role of this one.
+    store
+        .insert_role(&custom(RoleKind::Space, K4, "log-reader", &[]))
+        .await
+        .unwrap();
+    assert_eq!(store.update_user(&changed).await, Err(StoreError::NotFound));
+    // A new role's key is a UUID.
+    let word = custom(RoleKind::Space, "not-a-uuid", "other", &[]);
+    assert!(matches!(
+        store.insert_role(&word).await,
+        Err(StoreError::Invalid(_))
+    ));
+}
+
 #[cfg(feature = "testing")]
 pub use with_raw_writes::*;
 
@@ -785,5 +894,29 @@ mod with_raw_writes {
         let used = store.role_use(RoleKind::Space, "viewer").await.unwrap();
         assert_eq!((used.rules, used.spaces), (2, 2));
         assert_eq!((used.users, used.groups), (0, 0));
+    }
+    /// Other text than a word or a canonical UUID still reads as `Unknown`,
+    /// and an update that cannot write it keeps it.
+    pub async fn other_text_still_reads_as_unknown_and_is_kept(store: &HubStore) {
+        use crate::model::ServerRole;
+        let carol = user("carol");
+        store.insert_user(&carol).await.unwrap();
+        testing_roles::write_key(store, KeyAt::User(carol.id), "galaxy-role")
+            .await
+            .unwrap();
+        let read = store.user(carol.id).await.unwrap().unwrap();
+        assert_eq!(read.role, ServerRole::Unknown);
+        let mut disabled = read.clone();
+        disabled.disabled = true;
+        store.update_user(&disabled).await.unwrap();
+        // Still the same text in the column.
+        assert_eq!(
+            store
+                .role_use(RoleKind::Server, "galaxy-role")
+                .await
+                .unwrap()
+                .users,
+            1
+        );
     }
 }

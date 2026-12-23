@@ -213,7 +213,7 @@ async fn every_route_of_the_api_is_mounted() {
     // came after: the confirmation of a second node, the dashboard's
     // later reads, hooks and notifications, and the discovery of an
     // integration. The list is `ROUTES`.
-    assert_eq!(ROUTES.len(), 113);
+    assert_eq!(ROUTES.len(), 119);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -2396,9 +2396,9 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
     use openseat_store::model::{Principal, note_unknown_role};
     use openseat_store::repo::{GroupRepo, SpaceRepo, UserRepo};
     use openseat_store::testing_roles::{self, KeyAt};
-    const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
-    const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
-    const K3: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a63";
+    const K1: &str = "galaxy-server";
+    const K2: &str = "galaxy-space";
+    const K3: &str = "galaxy-group";
     let extra = "allow_insecure_cookies = true";
     let dir = tempfile::Builder::new()
         .prefix("osh")

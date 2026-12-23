@@ -2,7 +2,7 @@
 //! `admin backends`, `admin rebuild` and `admin rebuilds`, and `tokens`
 //! for a user's own tokens.
 
-use super::{Ctx, parse_known_role};
+use super::Ctx;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::admin::{self, AdminStatus};
@@ -18,7 +18,7 @@ use openseat_types::api::tokens::{
     self, CreateToken, Token, TokenForm, TokenListQuery, TokenScope, token_path,
 };
 use openseat_types::api::users::{self, CreateUser, UpdateUser, User, UserListQuery, user_path};
-use openseat_types::api::{Method, Page, PageQuery, ServerRole, Timestamp};
+use openseat_types::api::{Method, Page, PageQuery, Timestamp};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{RebuildId, SpaceName, TokenId};
 use serde::Serialize;
@@ -41,6 +41,11 @@ enum AdminCommand {
     Groups {
         #[command(subcommand)]
         command: GroupsCommand,
+    },
+    /// Roles: the permissions a server or a space role holds.
+    Roles {
+        #[command(subcommand)]
+        command: super::roles::RolesCommand,
     },
     /// Tokens of any user.
     Tokens {
@@ -179,17 +184,19 @@ enum UsersCommand {
     /// Create an account. Its one-time password is printed once.
     Create {
         name: String,
-        /// viewer, publisher or admin.
-        #[arg(long, value_parser = parse_known_role::<ServerRole>)]
-        role: ServerRole,
+        /// The name of a server role: viewer, publisher, admin or one an
+        /// administrator made (`openseat admin roles list`).
+        #[arg(long)]
+        role: String,
         #[arg(long)]
         email: Option<String>,
     },
     /// Change an account.
     Update {
         name: String,
-        #[arg(long, value_parser = parse_known_role::<ServerRole>)]
-        role: Option<ServerRole>,
+        /// The name of a server role.
+        #[arg(long)]
+        role: Option<String>,
         #[arg(long, conflicts_with = "no_email")]
         email: Option<String>,
         /// Remove the email address.
@@ -262,6 +269,16 @@ enum GroupsCommand {
         name: String,
         #[arg(required = true, value_name = "USER")]
         users: Vec<String>,
+    },
+    /// Give a group a server role, or take its role away.
+    Role {
+        name: String,
+        /// The name of a server role.
+        #[arg(value_name = "ROLE", conflicts_with = "none")]
+        role: Option<String>,
+        /// Take the group's role away.
+        #[arg(long)]
+        none: bool,
     },
     /// Delete a group.
     Delete {
@@ -385,7 +402,7 @@ fn delete(ctx: &Ctx, client: &Client, path: &str, what: &str) -> Result<()> {
 
 fn print_user(user: &User) {
     println!("user:     {}", output::clean(&user.name));
-    println!("role:     {}", word(&user.role));
+    println!("role:     {}", output::clean(&user.role));
     println!("email:    {}", output::clean(&opt(user.email.as_ref())));
     println!("disabled: {}", user.disabled);
     println!("groups:   {}", output::clean(&user.groups.join(", ")));
@@ -423,7 +440,7 @@ fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
                     .map(|u| {
                         vec![
                             u.name.clone(),
-                            word(&u.role),
+                            u.role.clone(),
                             opt(u.email.as_ref()),
                             if u.disabled { "disabled" } else { "" }.to_owned(),
                             u.groups.join(","),
@@ -580,6 +597,7 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
                 Ok(GroupBody {
                     name: g.name.clone(),
                     members,
+                    role: None,
                 })
             },
         )
@@ -601,9 +619,15 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
                 let rows: Vec<_> = page
                     .items
                     .iter()
-                    .map(|g| vec![g.name.clone(), g.members.join(",")])
+                    .map(|g| {
+                        vec![
+                            g.name.clone(),
+                            g.role.clone().unwrap_or_else(|| "-".to_owned()),
+                            g.members.join(","),
+                        ]
+                    })
                     .collect();
-                table(&["NAME", "MEMBERS"], &rows);
+                table(&["NAME", "ROLE", "MEMBERS"], &rows);
             });
             return Ok(());
         }
@@ -611,7 +635,11 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
         GroupsCommand::Create { name, members } => client.call(
             Method::Post,
             groups::CREATE.path,
-            &GroupBody { name, members },
+            &GroupBody {
+                name,
+                members,
+                role: None,
+            },
             None,
         )?,
         GroupsCommand::Add { name, users } => {
@@ -620,6 +648,30 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
         GroupsCommand::Remove { name, users } => {
             change_members(&name, &|members| members.retain(|m| !users.contains(m)))?
         }
+        GroupsCommand::Role { name, role, none } => {
+            let new = match (role, none) {
+                (Some(role), false) => Some(role),
+                (None, true) => None,
+                _ => {
+                    return Err(Failure::usage(
+                        "Give the name of a server role, or `--none` to take the role away.",
+                    ));
+                }
+            };
+            update(
+                &client,
+                Method::Put,
+                &group_path(&name),
+                |g: &Group| g.revision,
+                |g| {
+                    Ok(GroupBody {
+                        name: g.name.clone(),
+                        members: g.members.clone(),
+                        role: Some(new.clone()),
+                    })
+                },
+            )?
+        }
         GroupsCommand::Delete { name, yes } => {
             confirm_delete(&format!("the group `{name}`"), yes)?;
             return delete(ctx, &client, &group_path(&name), &format!("group {name}"));
@@ -627,6 +679,10 @@ fn groups(ctx: &Ctx, command: GroupsCommand) -> Result<()> {
     };
     ctx.out.emit(&group, || {
         println!("group:   {}", output::clean(&group.name));
+        println!(
+            "role:    {}",
+            output::clean(group.role.as_deref().unwrap_or("none"))
+        );
         println!("members: {}", output::clean(&group.members.join(", ")));
     });
     Ok(())
@@ -1586,6 +1642,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
     match args.command {
         AdminCommand::Users { command } => users(ctx, command),
         AdminCommand::Groups { command } => groups(ctx, command),
+        AdminCommand::Roles { command } => super::roles::run(ctx, command),
         AdminCommand::Status => status(ctx),
         AdminCommand::Backends { command } => backends(ctx, command),
         AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),

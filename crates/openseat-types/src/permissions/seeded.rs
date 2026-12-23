@@ -1,9 +1,11 @@
 //! The six roles of today, as permission sets (design `roles.md`, §2).
 
 use super::{Kind, Perm, PermSet};
+use serde::{Deserialize, Serialize};
 
 /// Whether a role is for the server or for a space.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RoleKind {
     Server,
     Space,

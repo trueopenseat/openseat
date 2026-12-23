@@ -772,6 +772,30 @@ Kubernetes release turns it on the same way, through `hub.extraConfig`; the
 chart never does it for you, because it writes the configuration again at
 every upgrade.
 
+### Roles an administrator makes (roles, AC5)
+
+Nothing changes for an installation that makes no role: the six roles keep
+their keys and their sets. Four things are new to know before the upgrade.
+
+- A role made by an administrator has a key that is a UUID. An account, a
+  group or a rule names a role by that key. A Hub of the release before
+  reads such a key as an unknown role and keeps it, with the access of the
+  least role, so do not run the two releases side by side once roles were
+  made. A rolling upgrade across one release is safe if no role is made
+  until the last Hub is upgraded.
+- A provider's `default_role` is now the name of a server role and may be
+  any but `admin`. The values `viewer` and `publisher` of before mean the
+  same. A role named by a `default_role` cannot be deleted or renamed
+  until the setting is changed. `openseat-hub check` reports a name that
+  matches no role.
+- A group may hold a server role. `admin` counts only while
+  `auth.groups_may_hold_admin` is `true`; the group keeps the role while it
+  is `false`, and `openseat-hub check` says so.
+- The account manager's acts (create, change, disable, delete, reset a
+  password) now need the permission that opens them and are refused for an
+  account that holds more than the actor. An administrator holds every
+  permission and every reach, so nothing changes for one.
+
 ### Provider setting `fresh_sign_in` (dashboard D2a)
 
 No migration. One rule for which provider may be asked to sign a person in

@@ -31,6 +31,7 @@ pub mod operator_types;
 mod oracle;
 pub mod rebuilds;
 pub mod reviews;
+pub mod roles;
 #[cfg(test)]
 mod route_scan;
 pub mod route_table;
@@ -653,9 +654,10 @@ pub fn router(app: Arc<App>) -> Router {
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
         groups as t_groups, hooks as t_hooks, hub_socket as t_hub, identities as t_identities,
         instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
-        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, runs as t_runs,
-        schedules as t_schedules, secrets as t_secrets, sources as t_sources, spaces as t_spaces,
-        tokens as t_tokens, users as t_users, variants as t_variants, versions as t_versions,
+        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, roles as t_roles,
+        runs as t_runs, schedules as t_schedules, secrets as t_secrets, sources as t_sources,
+        spaces as t_spaces, tokens as t_tokens, users as t_users, variants as t_variants,
+        versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
@@ -738,6 +740,12 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_groups::GET, groups::get)
         .mount(&t_groups::PUT, groups::put)
         .mount(&t_groups::DELETE, groups::delete)
+        .mount(&t_roles::PERMISSIONS, roles::permissions)
+        .mount(&t_roles::LIST, roles::list)
+        .mount(&t_roles::GET, roles::get)
+        .mount(&t_roles::CREATE, roles::create)
+        .mount(&t_roles::UPDATE, roles::update)
+        .mount(&t_roles::DELETE, roles::delete)
         .mount(&t_tokens::LIST, tokens::list)
         .mount(&t_tokens::CREATE, tokens::create)
         .mount(&t_tokens::DELETE, tokens::delete)

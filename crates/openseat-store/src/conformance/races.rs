@@ -6,7 +6,7 @@
 
 use super::concurrency::{Rounds, at_once};
 use super::integrations::{attachment_of, connection, grant_of, integration};
-use super::roles::{K4, crowd_key, custom};
+use super::roles::{K2, K4, crowd_key, custom};
 use super::runs::{job_plan, output, run};
 use super::{T0, bundle, deployment, device_code, group, space, user, version};
 use crate::model::MAX_ROLES_PER_KIND;
@@ -1466,6 +1466,112 @@ pub async fn a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it<
                 .set_group_server_role(support.id, g.revision, None, T0)
                 .await
                 .unwrap();
+        }
+    }
+}
+
+/// Round after round, a role is deleted while it is given to an account, to
+/// a new account, to a rule and to a set of rules: afterwards the role
+/// exists and what was given names it, or it is gone and no row names its
+/// key. No write fails with anything but `NotFound` or `InUse`.
+pub async fn a_role_deleted_while_it_is_given_leaves_nothing_naming_it<
+    S: Store + Clone + 'static,
+>(
+    store: &S,
+) {
+    use crate::model::{AccessRule, Principal, ServerRole, SpaceRole};
+    let (k4, k2) = (
+        ServerRole::parse(K4).unwrap(),
+        SpaceRole::parse(K2).unwrap(),
+    );
+    let mgr = user("mgr");
+    store.insert_user(&mgr).await.unwrap();
+    let sales = space("sales", &mgr);
+    store.insert_space(&sales).await.unwrap();
+    let rule = |role| AccessRule {
+        created_at: T0,
+        space_id: sales.id,
+        principal: Principal::User(mgr.id),
+        role,
+    };
+    for act in 0..4 {
+        for round in 0..5 {
+            // Both roles exist and nothing holds them.
+            for (kind, key) in [(RoleKind::Server, K4), (RoleKind::Space, K2)] {
+                if store.role(kind, key).await.unwrap().is_none() {
+                    store
+                        .insert_role(&custom(kind, key, &format!("role-{round}-{act}"), &[]))
+                        .await
+                        .unwrap();
+                }
+            }
+            let (kind, key) = if act == 0 || act == 1 {
+                (RoleKind::Server, K4)
+            } else {
+                (RoleKind::Space, K2)
+            };
+            let revision = store.role(kind, key).await.unwrap().unwrap().revision;
+            let current = store.user(mgr.id).await.unwrap().unwrap();
+            let fresh_user = user(&format!("new-{act}-{round}"));
+            let answers = at_once(2, |n| {
+                let store = store.clone();
+                let (current, fresh_user, mgr_rule) =
+                    (current.clone(), fresh_user.clone(), rule(k2));
+                let sales_id = sales.id;
+                async move {
+                    if n == 0 {
+                        return store
+                            .delete_role(kind, key, revision, None, T0)
+                            .await
+                            .map(|_| ());
+                    }
+                    match act {
+                        0 => {
+                            let mut changed = current;
+                            changed.role = k4;
+                            store.update_user(&changed).await.map(|_| ())
+                        }
+                        1 => {
+                            let mut made = fresh_user;
+                            made.role = k4;
+                            store.insert_user(&made).await
+                        }
+                        2 => store.put_access_rule(&mgr_rule).await,
+                        _ => store.replace_access_rules(sales_id, &[mgr_rule]).await,
+                    }
+                }
+            })
+            .await;
+            assert!(
+                answers
+                    .iter()
+                    .all(|a| matches!(a, Ok(()) | Err(StoreError::InUse | StoreError::NotFound))),
+                "act {act} round {round}: {answers:?}"
+            );
+            let role_is_there = store.role(kind, key).await.unwrap().is_some();
+            let used = store.role_use(kind, key).await.unwrap();
+            if !role_is_there {
+                assert_eq!(
+                    (used.users, used.groups, used.rules),
+                    (0, 0, 0),
+                    "act {act} round {round}: rows name a role that is gone: {answers:?}"
+                );
+            }
+            // Let go of the role for the next round.
+            let mut back = store.user(mgr.id).await.unwrap().unwrap();
+            if back.role != ServerRole::Publisher {
+                back.role = ServerRole::Publisher;
+                store.update_user(&back).await.unwrap();
+            }
+            store
+                .replace_access_rules(sales.id, &[rule(SpaceRole::Viewer)])
+                .await
+                .unwrap();
+            if let Some(made) = store.user_by_name(&fresh_user.name).await.unwrap() {
+                let mut back = made;
+                back.role = ServerRole::Publisher;
+                store.update_user(&back).await.unwrap();
+            }
         }
     }
 }

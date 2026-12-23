@@ -223,6 +223,7 @@ pub(crate) struct Inner<S> {
     /// Asked before each space of a rebuild: whether the account that
     /// started it may still rebuild.
     pub(crate) may_rebuild: std::sync::OnceLock<Arc<dyn rebuild::MayRebuild>>,
+    pub(crate) may_set_visibility: std::sync::OnceLock<Arc<dyn MaySetVisibility>>,
     /// Set once the task that polls followed sources was started.
     pub(crate) follow_started: std::sync::atomic::AtomicBool,
     pub(crate) follow_state: Mutex<follower::FollowState>,
@@ -283,6 +284,23 @@ pub fn allow_public() -> PublicCheck {
     Arc::new(|| Ok(()))
 }
 
+/// A check of a project file's visibility that lets every one through: for
+/// a deployer used without a Hub (its tests), set explicitly.
+pub fn allow_visibility() -> Arc<dyn MaySetVisibility> {
+    struct Every;
+    impl MaySetVisibility for Every {
+        fn may_set_visibility(
+            &self,
+            _: UserId,
+            _: SpaceId,
+            _: openseat_types::project::Visibility,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+            Box::pin(async { true })
+        }
+    }
+    Arc::new(Every)
+}
+
 /// Whether the backend named is unprotected while the safeguards apply:
 /// `[safeguards] allow_unprotected` is not set (C50). The Hub answers it;
 /// a deployer without one refuses every move (C119). A deployer used on
@@ -293,6 +311,19 @@ pub type UnprotectedCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// without a Hub (its tests), set explicitly.
 pub fn allow_unprotected_moves() -> UnprotectedCheck {
     Arc::new(|_| false)
+}
+
+/// What the Hub answers a first deployment that carries `[access]`: whether
+/// the account that deploys may set the space's visibility, by the same
+/// rule as `PUT /access`.
+pub trait MaySetVisibility: Send + Sync {
+    /// `false` when the account may not, or when this cannot be decided.
+    fn may_set_visibility(
+        &self,
+        user: UserId,
+        space: SpaceId,
+        to: openseat_types::project::Visibility,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>>;
 }
 
 /// Deployments, changes and retention for one Hub. Cheap to clone.
@@ -493,6 +524,7 @@ impl<S: Store + 'static> Deployer<S> {
                 public_check: std::sync::RwLock::new(None),
                 unprotected_check: std::sync::OnceLock::new(),
                 may_rebuild: std::sync::OnceLock::new(),
+                may_set_visibility: std::sync::OnceLock::new(),
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
                 follow_look: tokio::sync::Mutex::new(()),
@@ -561,6 +593,28 @@ impl<S: Store + 'static> Deployer<S> {
     /// of its spaces. Only the first call counts.
     pub fn set_may_rebuild(&self, check: Arc<dyn rebuild::MayRebuild>) {
         let _ = self.inner.may_rebuild.set(check);
+    }
+
+    /// Sets what a first deployment asks before it applies the project
+    /// file's `[access] visibility`. Only the first call counts. The Hub
+    /// sets it at start; a deployer without one applies no visibility. A
+    /// deployer used on its own sets [`allow_visibility`] explicitly.
+    pub fn set_may_set_visibility(&self, check: Arc<dyn MaySetVisibility>) {
+        let _ = self.inner.may_set_visibility.set(check);
+    }
+
+    /// Whether `user` may set the visibility of the space to `to` (the
+    /// rule of `PUT /access`). A check that cannot say refuses.
+    pub(crate) async fn may_set_visibility(
+        &self,
+        user: UserId,
+        space: SpaceId,
+        to: openseat_types::project::Visibility,
+    ) -> bool {
+        match self.inner.may_set_visibility.get() {
+            Some(check) => check.may_set_visibility(user, space, to).await,
+            None => false,
+        }
     }
 
     /// Uploads and where bundles are on disk.

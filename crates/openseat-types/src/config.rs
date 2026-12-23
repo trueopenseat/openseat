@@ -2411,13 +2411,23 @@ impl<'de> Deserialize<'de> for CreateAccounts {
     }
 }
 
-/// The server role of an account created at first sign-in. Never `admin`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CreatedRole {
-    #[default]
-    Viewer,
-    Publisher,
+/// The name of the server role an account made at first sign-in gets, when
+/// the provider does not say: `viewer`.
+fn default_created_role() -> String {
+    "viewer".to_owned()
+}
+
+/// Whether `name` may be a provider's `default_role`: a server role's name,
+/// but never `admin`. Whether a role of that name exists is not known here;
+/// `check` reports it.
+pub fn check_default_role(name: &str) -> Result<(), String> {
+    if name == "admin" {
+        return Err("`admin` cannot be the role of a created account".to_owned());
+    }
+    if matches!(name, "viewer" | "publisher") {
+        return Ok(());
+    }
+    crate::api::roles::check_role_name(name).map_err(str::to_owned)
 }
 
 fn default_provider_scopes() -> Vec<String> {
@@ -2479,8 +2489,10 @@ pub struct ProviderConfig {
     pub groups_claim: String,
     #[serde(default)]
     pub create_accounts: CreateAccounts,
-    #[serde(default)]
-    pub default_role: CreatedRole,
+    /// The name of a server role, never `admin`. A name that is no server
+    /// role makes the account a `viewer`.
+    #[serde(default = "default_created_role")]
+    pub default_role: String,
     /// Provider group value to Hub group name. Values not listed are
     /// ignored.
     #[serde(default)]
@@ -2644,6 +2656,16 @@ pub struct AuthSection {
     /// The longest a token may live from its creation, of either form
     /// (stage 3b). At least one day.
     pub token_max_lifetime: Duration,
+    /// Whether a group may hold the server role `admin`. A group's members
+    /// are set by its provider at each sign-in, so this hands the highest
+    /// power to whoever controls that group. Every node must have the same
+    /// value.
+    #[serde(skip_serializing_if = "is_false")]
+    pub groups_may_hold_admin: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for AuthSection {
@@ -2653,6 +2675,7 @@ impl Default for AuthSection {
             session_max: Duration::from_secs(7 * 24 * 3600),
             providers: Vec::new(),
             token_max_lifetime: Duration::from_secs(365 * 24 * 3600),
+            groups_may_hold_admin: false,
         }
     }
 }
@@ -4495,6 +4518,15 @@ impl HubConfig {
                 }
             }
             check_accounts_and_groups(provider, &mut mapped)?;
+            rule(
+                &key("default_role"),
+                check_default_role(&provider.default_role).map_err(|why| {
+                    format!(
+                        "`{}` cannot be the role of a created account: {why}",
+                        provider.default_role
+                    )
+                }),
+            )?;
         }
         Ok(())
     }
@@ -5933,7 +5965,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(corp.subject_claim(), "sub");
         assert_eq!(corp.recorded_issuer(), "https://login.example.com");
         assert_eq!(corp.create_accounts, CreateAccounts::Never);
-        assert_eq!(corp.default_role, CreatedRole::Viewer);
+        assert_eq!(corp.default_role, "viewer");
         assert_eq!(corp.group_map["data-team"], "data");
         assert_eq!(code.kind, ProviderKind::Oauth2);
         assert_eq!(code.subject_claim(), "id");
@@ -6031,6 +6063,33 @@ path = "/usr/bin/python3.12"
             err.contains("default_role") || err.contains("admin"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_default_role_names_any_server_role_but_admin() {
+        for name in ["viewer", "publisher", "log-auditors"] {
+            let config = HubConfig::parse(&with_provider(&format!(
+                "{OIDC}default_role = \"{name}\"\n"
+            )))
+            .unwrap();
+            assert_eq!(config.auth.providers[0].default_role, name);
+        }
+        for name in ["admin", "Bad", "has space", "collaborator", ""] {
+            let err = provider_error(&format!("{OIDC}default_role = \"{name}\"\n"));
+            assert!(
+                err.contains("auth.providers[corp].default_role"),
+                "{name}: {err}"
+            );
+        }
+        // `admin` is refused for its own reason, not as a reserved name.
+        let err = provider_error(&format!("{OIDC}default_role = \"admin\"\n"));
+        assert!(
+            err.contains("created account: `admin` cannot be the role of a created account"),
+            "{err}"
+        );
+        // Left out, it is `viewer`, and it is written as before.
+        let config = HubConfig::parse(&with_provider(OIDC)).unwrap();
+        assert_eq!(config.auth.providers[0].default_role, "viewer");
     }
 
     #[test]
@@ -6272,6 +6331,27 @@ path = "/usr/bin/python3.12"
         ] {
             assert!(!is_loopback_http_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn groups_may_hold_admin_is_off_by_default_and_not_written() {
+        let default = HubConfig::default();
+        assert!(!default.auth.groups_may_hold_admin);
+        let written = toml::to_string(&default).unwrap();
+        assert!(!written.contains("groups_may_hold_admin"), "{written}");
+        let on = HubConfig::parse(&format!(
+            "{}\n[auth]\ngroups_may_hold_admin = true\n",
+            minimal()
+        ))
+        .unwrap();
+        assert!(on.auth.groups_may_hold_admin);
+        let written = toml::to_string(&on).unwrap();
+        assert!(
+            written.contains("groups_may_hold_admin = true"),
+            "{written}"
+        );
+        let again = HubConfig::parse(&written).unwrap();
+        assert!(again.auth.groups_may_hold_admin);
     }
 
     #[test]

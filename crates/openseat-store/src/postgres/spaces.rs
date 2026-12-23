@@ -663,7 +663,21 @@ fn put_rule(rule: &AccessRule) -> super::Query<'static> {
         .bind(rule.space_id.to_string())
         .bind(kind)
         .bind(principal)
-        .bind(rule.role.as_stored())
+        .bind(rule.role.key().map(std::borrow::Cow::into_owned))
+}
+
+/// The keys of the roles an administrator made among these rules.
+fn custom_keys(rules: &[AccessRule]) -> Vec<String> {
+    let mut keys: Vec<String> = rules
+        .iter()
+        .filter_map(|rule| match rule.role {
+            SpaceRole::Custom(id) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// A rule whose role this release does not know is never written.
@@ -700,7 +714,10 @@ impl AccessRepo for PgStore {
 
     async fn put_access_rule(&self, rule: &AccessRule) -> StoreResult<()> {
         refuse_unknown_rules(std::slice::from_ref(rule))?;
+        let custom = custom_keys(std::slice::from_ref(rule));
         with_retry!(self, "put_access_rule", |tx| {
+            tx.guard_keys_shared(&[super::roles::ROLES]).await?;
+            super::roles::require_custom_role(tx, "space", &custom).await?;
             tx.execute(put_rule(rule)).await?;
             Ok(End::Commit(()))
         })
@@ -727,10 +744,13 @@ impl AccessRepo for PgStore {
             return Err(StoreError::Conflict);
         }
         let id = space.to_string();
+        let custom = custom_keys(rules);
         with_retry!(self, "replace_access_rules", |tx| {
             // Two replacements at once end as one of them, never as a
             // mixture.
             tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.lock_keys_shared(&[super::roles::ROLES]).await?;
+            super::roles::require_custom_role(tx, "space", &custom).await?;
             tx.execute(sql("DELETE FROM access_rules WHERE space_id = $1").bind(&id))
                 .await?;
             for rule in rules {

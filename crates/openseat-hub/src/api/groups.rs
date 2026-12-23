@@ -22,14 +22,30 @@ async fn group_out(app: &App, group: model::Group) -> ApiResult<Group> {
         .map(|u| u.name)
         .collect();
     members.sort();
+    let role = role_name(app, group.id).await?;
     Ok(Group {
         id: group.id,
         name: group.name,
         members,
+        role,
         revision: group.revision,
         created_at: Timestamp::from_millis(group.created_at),
         updated_at: Timestamp::from_millis(group.updated_at),
     })
+}
+
+/// The name of the server role the group holds, if it holds one.
+async fn role_name(app: &App, group: openseat_types::id::GroupId) -> ApiResult<Option<String>> {
+    use openseat_store::repo::RoleRepo;
+    let held = app.store.group_server_roles().await?;
+    let Some((_, key)) = held.into_iter().find(|(id, _)| *id == group) else {
+        return Ok(None);
+    };
+    Ok(app
+        .store
+        .role(openseat_types::permissions::RoleKind::Server, &key)
+        .await?
+        .map(|row| row.name))
 }
 
 async fn by_name(app: &App, name: &str) -> ApiResult<model::Group> {
@@ -83,9 +99,12 @@ pub async fn create(
     Json(body): Json<GroupBody>,
 ) -> ApiResult<Response> {
     let members = member_ids(&app, &body.members).await?;
+    // The role is checked before the group is made: a role that cannot be
+    // given leaves nothing behind.
+    let role = body.role.as_ref().and_then(|role| role.as_deref());
     let group = app
         .auth
-        .create_group(&caller.p, &body.name, &members)
+        .create_group_with_role(&caller.p, &body.name, &members, role)
         .await?;
     Ok(created(&group_out(&app, group).await?))
 }
@@ -107,9 +126,13 @@ pub async fn put(
 ) -> ApiResult<Response> {
     let group = by_name(&app, &name).await?;
     let members = member_ids(&app, &body.members).await?;
+    // Every part is checked before any is written: a refusal changes
+    // nothing, and a part that is not changed (the name and members of a
+    // provider's group) is not written.
+    let role = body.role.as_ref().map(|role| role.as_deref());
     let group = app
         .auth
-        .update_group(&caller.p, group.id, revision, &body.name, &members)
+        .update_group_with_role(&caller.p, group.id, revision, &body.name, &members, role)
         .await?;
     Ok(ok(&group_out(&app, group).await?))
 }

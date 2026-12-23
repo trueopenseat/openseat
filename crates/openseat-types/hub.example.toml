@@ -378,7 +378,7 @@ token_max_lifetime = "365d"
 #   email_claim = "email"
 #   groups_claim = "groups"
 #   create_accounts = "never"        # or "always", or ["data-team"]
-#   default_role = "viewer"          # or "publisher"
+#   default_role = "viewer"          # any server role but admin
 #   fresh_sign_in = false            # true once tested: the account pages may ask this
 #                                    # provider to sign a person in again (docs/account-pages.md)
 #   [auth.providers.group_map]

@@ -1,0 +1,1139 @@
+//! The roles design, AC5: administrators make, change and delete roles
+//! through the API, and every member of a role decides by what it holds
+//! (design `roles.md`, section 8 and the journeys of section "Critical User
+//! Journeys").
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use openseat_hub::api::{self, Ctx, ErrorMark};
+use openseat_hub::startup;
+use openseat_hub::state::App;
+use openseat_store::model::Group;
+use openseat_store::repo::{GroupRepo, RoleRepo, SpaceRepo, UserRepo};
+use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::config::HubConfig;
+use openseat_types::id::{GroupId, UserId};
+use std::net::IpAddr;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const PASSWORD: &str = "a password of the test";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    app: Arc<App>,
+    router: axum::Router,
+    /// A token of the administrator with every scope.
+    admin: String,
+}
+
+fn config(dir: &std::path::Path) -> HubConfig {
+    let database = openseat_store::testing_postgres::database_table_for(dir);
+    // The safeguards are lifted, as the other Hubs of the tests lift them.
+    let backends = "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+                    [safeguards]\nallow_unprotected = true\n";
+    HubConfig::parse(&format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+         [access]\ncache_ttl = \"200ms\"\nmax_stale = \"5s\"\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [limits]\nbundle_size = \"64KiB\"\n\
+         [dashboard]\nenabled = true\nhost = \"dash.test\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{1}{2}",
+        dir.display(),
+        backends,
+        database,
+    ))
+    .unwrap()
+}
+
+/// A password exchanged for a token, replacing the one-time password.
+async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let mut request = TokenRequest {
+        username: user.to_owned(),
+        password: otp.to_owned(),
+        label: "test".to_owned(),
+        admin,
+        provider: None,
+    };
+    let refused = app
+        .auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap_err();
+    let change: PasswordChangeRequired = serde_json::from_value(refused.detail.unwrap()).unwrap();
+    app.auth
+        .change_password_with_token(&change.change_token, PASSWORD, Some(client))
+        .await
+        .unwrap();
+    request.password = PASSWORD.to_owned();
+    app.auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap()
+        .token
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let app = startup::build(config(dir.path()), None).await.unwrap();
+    startup::recover(&app).await.unwrap();
+    let otp = app.auth.init_admin("admin", None).await.unwrap().password;
+    let admin = token_for(&app, "admin", &otp, true).await;
+    Fixture {
+        router: api::router(Arc::clone(&app)),
+        app,
+        admin,
+        _dir: dir,
+    }
+}
+
+struct Answer {
+    status: StatusCode,
+    error: Option<String>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&self.body)))
+    }
+
+    /// The status and the error code, for an assertion.
+    fn outcome(&self) -> (u16, Option<&str>) {
+        (self.status.as_u16(), self.error.as_deref())
+    }
+}
+
+async fn send(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: impl Into<Body>,
+) -> Answer {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    let mut request = request.body(body.into()).unwrap();
+    request.extensions_mut().insert(Ctx {
+        request_id: "test-request".to_owned(),
+        client: [127, 0, 0, 1].into(),
+        https: false,
+    });
+    let response = fixture.router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        error: parts
+            .extensions
+            .get::<ErrorMark>()
+            .map(|mark| mark.0.code.as_str().to_owned()),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+async fn get(fixture: &Fixture, path: &str, token: &str) -> Answer {
+    send(fixture, "GET", path, token, Body::empty()).await
+}
+
+/// An account made directly, with its token and its id.
+async fn account(fixture: &Fixture, name: &str, role: &str) -> (String, UserId) {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": name, "role": role}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = fixture
+        .app
+        .store
+        .user_by_name(name)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    (token_for(&fixture.app, name, &otp, false).await, id)
+}
+
+/// A private space of `owner` named `name`.
+async fn make_space(
+    fixture: &Fixture,
+    owner_token: &str,
+    name: &str,
+) -> openseat_store::model::Space {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/spaces",
+        owner_token,
+        serde_json::json!({"name": name, "type": "fastapi"}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    fixture
+        .app
+        .store
+        .space_by_name(name)
+        .await
+        .unwrap()
+        .expect("the space")
+}
+
+/// A request with a body (and `If-Match` when a revision is given).
+async fn call(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    token: &str,
+    revision: Option<i64>,
+    body: serde_json::Value,
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(revision) = revision {
+        request = request.header(header::IF_MATCH, revision.to_string());
+    }
+    let mut request = request.body(Body::from(body.to_string())).unwrap();
+    request.extensions_mut().insert(Ctx {
+        request_id: "test-request".to_owned(),
+        client: [127, 0, 0, 1].into(),
+        https: false,
+    });
+    let response = fixture.router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        error: parts
+            .extensions
+            .get::<ErrorMark>()
+            .map(|mark| mark.0.code.as_str().to_owned()),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+/// A local group with these members.
+async fn group_of(fixture: &Fixture, name: &str, members: &[UserId]) -> Group {
+    let store = &fixture.app.store;
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: name.to_owned(),
+        source: openseat_store::model::LOCAL_SOURCE.to_owned(),
+    };
+    store.insert_group(&group).await.unwrap();
+    for member in members {
+        store.add_group_member(group.id, *member, 0).await.unwrap();
+    }
+    fixture.app.auth.cache().invalidate_groups();
+    group
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalogue_and_the_roles_are_read_by_any_account() {
+    let f = fixture().await;
+    let (plain, _) = account(&f, "pub-plain", "publisher").await;
+    let permissions = get(&f, "/api/v1/permissions", &plain).await;
+    assert_eq!(permissions.outcome(), (200, None));
+    let items = permissions.json()["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 35);
+    assert_eq!(items[0]["name"], "space.open");
+    assert_eq!(items[0]["kind"], "space");
+    assert_eq!(items[0]["class"], "read");
+    assert!(items[0]["description"].as_str().unwrap().len() > 3);
+
+    let roles = get(&f, "/api/v1/roles", &plain).await;
+    assert_eq!(roles.outcome(), (200, None));
+    let items = roles.json()["items"].as_array().unwrap().clone();
+    let names: Vec<(String, String)> = items
+        .iter()
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap().to_owned(),
+                r["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("server", "admin"),
+            ("server", "publisher"),
+            ("server", "viewer"),
+            ("space", "collaborator"),
+            ("space", "owner"),
+            ("space", "viewer"),
+        ]
+        .map(|(k, n)| (k.to_owned(), n.to_owned()))
+    );
+    assert!(items.iter().all(|r| r.get("holders").is_none()));
+    let only_space = get(&f, "/api/v1/roles?kind=space", &plain).await.json();
+    assert_eq!(only_space["items"].as_array().unwrap().len(), 3);
+
+    let viewer = get(&f, "/api/v1/roles/space/viewer", &plain).await;
+    assert_eq!(viewer.outcome(), (200, None));
+    assert_eq!(
+        viewer.json()["permissions"],
+        serde_json::json!(["space.open", "space.runs.read"])
+    );
+    let admin = get(&f, "/api/v1/roles/server/admin", &plain).await.json();
+    assert_eq!(admin["permissions"], serde_json::json!(["*"]));
+    assert_eq!(admin["locked"], true);
+    assert_eq!(admin["every_space"], "owner");
+
+    // An administrator also sees who holds each role.
+    let listed = get(&f, "/api/v1/roles", &f.admin).await.json();
+    let publisher = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "server" && r["name"] == "publisher")
+        .unwrap()
+        .clone();
+    assert_eq!(publisher["holders"]["users"], 1);
+    assert_eq!(
+        get(&f, "/api/v1/roles/space/nope", &f.admin)
+            .await
+            .outcome(),
+        (404, Some("request.not_found"))
+    );
+    assert_eq!(
+        get(&f, "/api/v1/roles/galaxy/viewer", &f.admin)
+            .await
+            .outcome(),
+        (404, Some("request.not_found"))
+    );
+    // Only an administrator changes a role.
+    let refused = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &plain,
+        None,
+        serde_json::json!({"kind": "space", "name": "x", "permissions": ["space.open"]}),
+    )
+    .await;
+    assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cuj_r1_a_log_reader_reads_logs_and_nothing_more() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    // A publisher's reach is every space role; a viewer's is the space
+    // `viewer`, which bounds every grant (AC-11).
+    let (member, member_id) = account(&f, "pub-member", "publisher").await;
+    let (capped, capped_id) = account(&f, "vwr", "viewer").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "space", "name": "log-reader",
+            "permissions": ["space.logs.read", "space.deployments.read", "space.open"]
+        }),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let key = made.json()["key"].as_str().unwrap().to_owned();
+    group_of(&f, "support", &[member_id, capped_id]).await;
+    // The owner gives the role to the group by its name.
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "group", "principal": "support", "role": "log-reader"}
+        ]}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    assert_eq!(given.json()["rules"][0]["role"], "log-reader");
+    let _ = key;
+
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales/deployments", &member)
+            .await
+            .outcome(),
+        (200, None)
+    );
+    assert_ne!(
+        get(&f, "/api/v1/spaces/sales/logs", &member)
+            .await
+            .status
+            .as_u16(),
+        403
+    );
+    let deploy = call(
+        &f,
+        "POST",
+        "/api/v1/spaces/sales/deployments",
+        &member,
+        None,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(deploy.outcome(), (403, Some("auth.forbidden")));
+    assert!(
+        deploy.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("space.deploy"),
+        "{:?}",
+        deploy.json()
+    );
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales/secrets", &member)
+            .await
+            .outcome(),
+        (403, Some("auth.forbidden"))
+    );
+    // A server viewer is capped at the space `viewer`: the role gives it
+    // the space and no more.
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales/deployments", &capped)
+            .await
+            .outcome(),
+        (403, Some("auth.forbidden"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_needs_the_revision_read() {
+    let f = fixture().await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({"kind": "space", "name": "log-reader", "permissions": ["space.open"]}),
+    )
+    .await;
+    assert_eq!(made.outcome().0, 201);
+    assert_eq!(made.json()["revision"], 1);
+    let path = "/api/v1/roles/space/log-reader";
+    let edited = call(
+        &f,
+        "PATCH",
+        path,
+        &f.admin,
+        Some(1),
+        serde_json::json!({"permissions": ["space.open", "space.logs.read"]}),
+    )
+    .await;
+    assert_eq!(edited.outcome(), (200, None), "{:?}", edited.json());
+    assert_eq!(edited.json()["revision"], 2);
+    let again = call(
+        &f,
+        "PATCH",
+        path,
+        &f.admin,
+        Some(1),
+        serde_json::json!({"description": "late"}),
+    )
+    .await;
+    assert_eq!(again.outcome(), (409, Some("conflict.revision")));
+    // No `If-Match` is no edit.
+    let bare = call(&f, "PATCH", path, &f.admin, None, serde_json::json!({})).await;
+    assert_eq!(bare.outcome(), (400, Some("request.invalid")));
+    // The new set is read back; a delete answers what it moved.
+    let read = get(&f, path, &f.admin).await.json();
+    assert_eq!(
+        read["permissions"],
+        serde_json::json!(["space.logs.read", "space.open"])
+    );
+    let gone = call(&f, "DELETE", path, &f.admin, None, serde_json::json!({})).await;
+    assert_eq!(gone.outcome(), (200, None));
+    assert_eq!(
+        gone.json(),
+        serde_json::json!({"users": 0, "groups": 0, "rules": 0})
+    );
+    assert_eq!(
+        get(&f, path, &f.admin).await.outcome(),
+        (404, Some("request.not_found"))
+    );
+}
+
+/// `GET /admin/rebuilds/{id}` leaves out a space its reader cannot open, as
+/// the rebuild does when the reader names it (Note 21 of the plan).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_shows_a_reader_no_space_it_cannot_open() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "server", "name": "status-reader",
+            "permissions": ["server.status.read"]
+        }),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let key = made.json()["key"].as_str().unwrap().to_owned();
+    let (reader, reader_id) = account(&f, "status-reader", "viewer").await;
+    let mut user = f.app.store.user(reader_id).await.unwrap().unwrap();
+    user.role = openseat_store::model::ServerRole::parse(&key).unwrap();
+    f.app.store.update_user(&user).await.unwrap();
+    f.app.auth.cache().invalidate_user(reader_id);
+
+    // The rebuild answers the spaces its reader may name: the check that
+    // `GET /admin/rebuilds/{id}` applies to each space it lists.
+    let space = f.app.store.space_by_name("sales").await.unwrap().unwrap();
+    let app = Arc::clone(&f.app);
+    let held = |user| {
+        let app = Arc::clone(&app);
+        async move {
+            app.auth
+                .user_permissions_now(user, Some(space.id))
+                .await
+                .unwrap()
+                .and_then(|(_, in_space)| in_space)
+                .unwrap_or(openseat_types::permissions::PermSet::EMPTY)
+                .contains(openseat_types::permissions::Perm::SpaceOpen)
+        }
+    };
+    assert!(
+        !held(reader_id).await,
+        "a reader with no reach opens no space"
+    );
+    let admin_id = f.app.store.user_by_name("admin").await.unwrap().unwrap().id;
+    assert!(held(admin_id).await);
+    let _ = reader;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_holds_a_server_role_named_in_its_body() {
+    let f = fixture().await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "support", "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    assert_eq!(made.json()["role"], "publisher");
+    // A body without `role` keeps it; `null` takes it away.
+    let kept = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        made.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": []}),
+    )
+    .await;
+    assert_eq!(kept.outcome(), (200, None), "{:?}", kept.json());
+    assert_eq!(kept.json()["role"], "publisher");
+    let cleared = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        kept.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": [], "role": null}),
+    )
+    .await;
+    assert_eq!(cleared.outcome(), (200, None), "{:?}", cleared.json());
+    assert!(cleared.json().get("role").is_none(), "{:?}", cleared.json());
+    // A role that is no server role is refused and changes nothing.
+    let refused = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        cleared.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": [], "role": "nobody"}),
+    )
+    .await;
+    assert_eq!(
+        refused.outcome(),
+        (400, Some("role.not_found")),
+        "{:?}",
+        refused.json()
+    );
+    // `admin` is refused while groups may not hold it.
+    let refused = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        cleared.json()["revision"].as_i64(),
+        serde_json::json!({"name": "support", "members": [], "role": "admin"}),
+    )
+    .await;
+    assert_eq!(
+        refused.outcome().1,
+        Some("role.invalid"),
+        "{:?}",
+        refused.json()
+    );
+    // The refusals changed nothing: the group is as the clearing left it.
+    let after = get(&f, "/api/v1/groups/support", &f.admin).await.json();
+    assert!(after.get("role").is_none(), "{after}");
+    assert_eq!(after["revision"], cleared.json()["revision"]);
+    assert!(
+        f.app
+            .store
+            .group_server_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .all(|(id, _)| id.to_string() != after["id"].as_str().unwrap()),
+        "the store holds no role for the group"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_that_is_made_with_a_refused_role_is_not_made() {
+    let f = fixture().await;
+    for role in ["nobody", "admin"] {
+        let made = call(
+            &f,
+            "POST",
+            "/api/v1/groups",
+            &f.admin,
+            None,
+            serde_json::json!({"name": "support", "role": role}),
+        )
+        .await;
+        assert_eq!(made.status.as_u16() / 100, 4, "{role}: {:?}", made.json());
+        let seen = get(&f, "/api/v1/groups/support", &f.admin).await;
+        assert_eq!(seen.outcome(), (404, Some("request.not_found")), "{role}");
+        assert!(
+            f.app
+                .store
+                .group_by_name("support")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_whose_member_change_is_refused_leaves_the_role_as_it_was() {
+    let f = fixture().await;
+    let (_, member) = account(&f, "ci-user", "publisher").await;
+    // A group of a provider: its name and members are the provider's.
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: "corp-ops".to_owned(),
+        source: "corp".to_owned(),
+    };
+    f.app.store.insert_group(&group).await.unwrap();
+    f.app
+        .store
+        .add_group_member(group.id, member, 0)
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate_groups();
+    let before = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    // A change of members and of role in one body is refused whole.
+    let refused = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/corp-ops",
+        &f.admin,
+        before["revision"].as_i64(),
+        serde_json::json!({"name": "corp-ops", "members": [], "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(
+        refused.outcome(),
+        (400, Some("request.invalid")),
+        "{:?}",
+        refused.json()
+    );
+    let after = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    assert!(after.get("role").is_none(), "{after}");
+    assert_eq!(after["revision"], before["revision"]);
+    assert_eq!(after["members"], serde_json::json!(["ci-user"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_that_changes_nothing_is_refused_on_a_stale_revision() {
+    let f = fixture().await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "support", "members": []}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let revision = made.json()["revision"].as_i64().unwrap();
+    let stale = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        Some(revision + 3),
+        serde_json::json!({"name": "support", "members": []}),
+    )
+    .await;
+    assert_eq!(
+        stale.outcome(),
+        (409, Some("conflict.revision")),
+        "{:?}",
+        stale.json()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_group_is_given_a_role_by_the_route() {
+    let f = fixture().await;
+    let (_, member) = account(&f, "ci-user", "publisher").await;
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: "corp-ops".to_owned(),
+        source: "corp".to_owned(),
+    };
+    f.app.store.insert_group(&group).await.unwrap();
+    f.app
+        .store
+        .add_group_member(group.id, member, 0)
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate_groups();
+    let before = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    // The body is the group as read, with the role: nothing else changes.
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/corp-ops",
+        &f.admin,
+        before["revision"].as_i64(),
+        serde_json::json!({"name": "corp-ops", "members": ["ci-user"], "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    assert_eq!(given.json()["role"], "publisher");
+    assert_eq!(given.json()["members"], serde_json::json!(["ci-user"]));
+    let after = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    assert_eq!(after["role"], "publisher");
+    // And taken away again, the same way.
+    let cleared = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/corp-ops",
+        &f.admin,
+        after["revision"].as_i64(),
+        serde_json::json!({"name": "corp-ops", "members": ["ci-user"], "role": null}),
+    )
+    .await;
+    assert_eq!(cleared.outcome(), (200, None), "{:?}", cleared.json());
+    assert!(cleared.json().get("role").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_lists_admin_by_a_group_only_while_groups_may_hold_it() {
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::RoleKind;
+    let f = fixture().await;
+    let (_, alice) = account(&f, "alice", "viewer").await;
+    let group = group_of(&f, "ops", &[alice]).await;
+    // A group that holds `admin` in the rows while the configuration does
+    // not let groups hold it (as after the key was turned off).
+    let admin_row = f
+        .app
+        .store
+        .role(RoleKind::Server, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    f.app
+        .store
+        .set_group_server_role(
+            group.id,
+            group.revision,
+            Some(("admin", admin_row.revision)),
+            0,
+        )
+        .await
+        .unwrap();
+    f.app
+        .auth
+        .roles_changed(f.app.store.access_revision().await.unwrap())
+        .await
+        .unwrap();
+    let seen = get(&f, "/api/v1/users/alice", &f.admin).await;
+    assert_eq!(seen.outcome(), (200, None), "{:?}", seen.json());
+    let roles = seen.json()["roles"].clone();
+    let names: Vec<&str> = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["viewer"], "{roles}");
+}
+
+async fn create_space_status(f: &Fixture, token: &str, name: &str) -> (u16, Option<String>) {
+    let made = send(
+        f,
+        "POST",
+        "/api/v1/spaces",
+        token,
+        serde_json::json!({"name": name, "type": "fastapi"}).to_string(),
+    )
+    .await;
+    (made.status.as_u16(), made.error.clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cuj_r2_publishers_from_a_group() {
+    let f = fixture().await;
+    let (vwr, _) = account(&f, "vwr", "viewer").await;
+    assert_eq!(create_space_status(&f, &vwr, "first").await.0, 403);
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "publishers", "members": ["vwr"], "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    assert_eq!(create_space_status(&f, &vwr, "first").await.0, 201);
+    let user = get(&f, "/api/v1/users/vwr", &f.admin).await.json();
+    assert_eq!(user["role"], "viewer");
+    assert_eq!(
+        user["roles"],
+        serde_json::json!([
+            {"name": "viewer", "via": "direct"},
+            {"name": "publisher", "via": "group:publishers"}
+        ])
+    );
+    // Without `role` the group keeps it; `null` takes it away.
+    let kept = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/publishers",
+        &f.admin,
+        made.json()["revision"].as_i64(),
+        serde_json::json!({"name": "publishers", "members": ["vwr"]}),
+    )
+    .await;
+    assert_eq!(kept.json()["role"], "publisher", "{:?}", kept.json());
+    assert_eq!(create_space_status(&f, &vwr, "second").await.0, 201);
+    let cleared = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/publishers",
+        &f.admin,
+        kept.json()["revision"].as_i64(),
+        serde_json::json!({"name": "publishers", "members": ["vwr"], "role": null}),
+    )
+    .await;
+    assert_eq!(cleared.outcome(), (200, None), "{:?}", cleared.json());
+    assert_eq!(create_space_status(&f, &vwr, "third").await.0, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cuj_r4_an_edited_role_applies_at_once_and_lists_its_reach() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (member, member_id) = account(&f, "pub-member", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    group_of(&f, "ci", &[member_id]).await;
+    let role = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "space", "name": "deployer",
+            "permissions": ["space.deploy", "space.open"]
+        }),
+    )
+    .await;
+    assert_eq!(role.outcome(), (201, None), "{:?}", role.json());
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "group", "principal": "ci", "role": "deployer"}
+        ]}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let put = |token: String| {
+        let f = &f;
+        async move {
+            call(
+                f,
+                "PUT",
+                "/api/v1/spaces/sales/secrets/token",
+                &token,
+                None,
+                serde_json::json!({"value": "v"}),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        put(member.clone()).await.outcome(),
+        (403, Some("auth.forbidden"))
+    );
+    let edited = call(
+        &f,
+        "PATCH",
+        "/api/v1/roles/space/deployer",
+        &f.admin,
+        role.json()["revision"].as_i64(),
+        serde_json::json!({"permissions": ["space.deploy", "space.open", "space.secrets.edit"]}),
+    )
+    .await;
+    assert_eq!(edited.outcome(), (200, None), "{:?}", edited.json());
+    assert_ne!(put(member).await.status.as_u16(), 403);
+    // The edit is in the event log with the holders' counts.
+    use openseat_store::repo::EventRepo;
+    let events = f.app.store.list_events(None, None, 100).await.unwrap();
+    let event = events
+        .iter()
+        .find(|e| e.kind == "role.updated")
+        .expect("role.updated");
+    assert!(
+        event.detail.to_string().contains("groups"),
+        "{:?}",
+        event.detail
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn my_permissions_and_my_role_answer_as_the_design_says() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (member, member_id) = account(&f, "pub-member", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    group_of(&f, "ci", &[member_id]).await;
+    call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "space", "name": "deployer",
+            "permissions": ["space.deploy", "space.open"]
+        }),
+    )
+    .await;
+    call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "group", "principal": "ci", "role": "deployer"}
+        ]}),
+    )
+    .await;
+    let listed = |token: String| {
+        let f = &f;
+        async move {
+            let page = get(f, "/api/v1/spaces", &token).await.json();
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "sales")
+                .cloned()
+                .expect("sales is listed")
+        }
+    };
+    let mine = listed(owner).await;
+    assert_eq!(mine["my_role"], "owner");
+    assert!(
+        mine["my_permissions"].as_array().unwrap().len() >= 16,
+        "{mine}"
+    );
+    let theirs = listed(member).await;
+    assert_eq!(
+        theirs["my_permissions"],
+        serde_json::json!(["space.deploy", "space.open"])
+    );
+    // A space open to all users, with no grant: the visitor's permissions.
+    let open = make_space(&f, &f.admin, "open-one").await;
+    let opened = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/open-one/access",
+        &f.admin,
+        Some(open.revision),
+        serde_json::json!({"visibility": "all_users", "rules": []}),
+    )
+    .await;
+    assert_eq!(opened.outcome(), (200, None), "{:?}", opened.json());
+    let (plain, _) = account(&f, "pub-plain", "viewer").await;
+    let page = get(&f, "/api/v1/spaces", &plain).await.json();
+    let seen = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "open-one")
+        .cloned()
+        .expect("a space open to all users is listed for a viewer");
+    assert!(seen.get("my_role").is_none(), "{seen}");
+    assert_eq!(
+        seen["my_permissions"],
+        serde_json::json!(["space.open", "space.runs.read"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_that_does_not_exist_is_refused_in_a_body_and_old_bodies_work() {
+    let f = fixture().await;
+    for role in ["unknown", "nobody", "Publisher"] {
+        let made = call(
+            &f,
+            "POST",
+            "/api/v1/users",
+            &f.admin,
+            None,
+            serde_json::json!({"name": "dana", "role": role}),
+        )
+        .await;
+        assert_eq!(
+            made.outcome(),
+            (400, Some("role.not_found")),
+            "{role}: {:?}",
+            made.json()
+        );
+    }
+    assert!(f.app.store.user_by_name("dana").await.unwrap().is_none());
+    // The seeded words work as before, and a server role of the same name as
+    // no space role does not name a space role.
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/users",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "dana", "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    assert_eq!(made.json()["role"], "publisher");
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let refused = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "dana", "role": "publisher"}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        refused.outcome(),
+        (400, Some("role.not_found")),
+        "{:?}",
+        refused.json()
+    );
+}
+
+/// The consent page names as controllers the rules whose role holds
+/// `space.deploy`, whatever the role is called (Note 21 of the plan).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_consent_page_names_the_holders_of_deploy_by_the_permission() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (_, member_id) = account(&f, "pub-member", "publisher").await;
+    let (_, reader_id) = account(&f, "pub-reader", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    group_of(&f, "ci", &[member_id]).await;
+    group_of(&f, "auditors", &[reader_id]).await;
+    for (name, perms) in [
+        (
+            "deployer",
+            serde_json::json!(["space.deploy", "space.open"]),
+        ),
+        (
+            "log-reader",
+            serde_json::json!(["space.logs.read", "space.open"]),
+        ),
+    ] {
+        let made = call(
+            &f,
+            "POST",
+            "/api/v1/roles",
+            &f.admin,
+            None,
+            serde_json::json!({"kind": "space", "name": name, "permissions": perms}),
+        )
+        .await;
+        assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    }
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "group", "principal": "ci", "role": "deployer"},
+            {"principal_kind": "group", "principal": "auditors", "role": "log-reader"}
+        ]}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let space = f.app.store.space_by_name("sales").await.unwrap().unwrap();
+    let sentence = openseat_hub::web::consent::controlled_sentence(&f.app, &space)
+        .await
+        .unwrap();
+    assert!(sentence.contains("<strong>ci</strong>"), "{sentence}");
+    assert!(!sentence.contains("auditors"), "{sentence}");
+    assert!(sentence.contains("pub-owner"), "{sentence}");
+}

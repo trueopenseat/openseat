@@ -145,6 +145,9 @@ impl RoleRepo for PgStore {
             return Err(StoreError::Invalid("only the migration seeds a role"));
         }
         refuse_role_shape(role)?;
+        if role.key.parse::<openseat_types::id::RoleId>().is_err() {
+            return Err(StoreError::Invalid("a new role's key is a UUID"));
+        }
         let kind = role_kind_text(role.kind);
         with_retry!(self, "insert_role", |tx| {
             tx.guard_keys(&[ROLES]).await?;
@@ -488,4 +491,29 @@ impl PgStore {
             .unwrap_or(0);
         Ok(u64::try_from(n).unwrap_or(0))
     }
+}
+
+/// A key that is a role made by an administrator must be a row of `roles` of
+/// its kind, or nothing is written (`NotFound`). Read under the shared
+/// guard of [`ROLES`], so that no delete of the role comes between this and
+/// the write.
+pub(crate) async fn require_custom_role(
+    tx: &mut super::tx::Tx<'_>,
+    kind: &str,
+    keys: &[String],
+) -> super::tx::TxResult<()> {
+    for key in keys {
+        let held = tx
+            .one(
+                sql("SELECT COUNT(*) AS n FROM roles WHERE kind = $1 AND key = $2")
+                    .bind(kind)
+                    .bind(key),
+                number,
+            )
+            .await?;
+        if held == 0 {
+            return Err(StoreError::NotFound.into());
+        }
+    }
+    Ok(())
 }

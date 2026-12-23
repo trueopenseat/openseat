@@ -14,8 +14,8 @@ use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
     Method, Route, access, addresses, admin, backends, bundles, changes, content_types,
     deployments, foreign_bundles, groups, hooks, hub_socket, identities, images, instances,
-    integrations, interpreters, logs, mail, nodes, params, rebuilds, runs, schedules, secrets,
-    sources, spaces, tokens, users, variants, versions,
+    integrations, interpreters, logs, mail, nodes, params, rebuilds, roles, runs, schedules,
+    secrets, sources, spaces, tokens, users, variants, versions,
 };
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
@@ -275,6 +275,7 @@ fn concrete(template: &str, ids: &Ids) -> String {
         openseat_types::id::DeploymentId::new().to_string()
     };
     template
+        .replace("{kind}", "space")
         .replace("{name}", "sales")
         .replace("{id}", &id)
         .replace("{number}", "1")
@@ -530,6 +531,21 @@ async fn every_row_of_the_servers_routes_refuses_a_credential_without_its_need()
     assert_eq!(snapshot(&n.fixture).await, before);
 }
 
+/// The routes of the roles API that need a server permission (Task H3).
+const ROLES_SERVER_ROUTES: &[Route] = &[roles::CREATE, roles::UPDATE, roles::DELETE];
+
+/// The routes of the roles API that need an account permission.
+const ROLES_ACCOUNT_ROUTES: &[Route] = &[roles::PERMISSIONS, roles::LIST, roles::GET];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_row_of_the_roles_api_refuses_a_credential_without_its_need() {
+    let n = narrow().await;
+    let before = snapshot(&n.fixture).await;
+    all_refuse(&n, &n.admin_read, ROLES_SERVER_ROUTES).await;
+    all_refuse(&n, &n.olga_other, ROLES_ACCOUNT_ROUTES).await;
+    assert_eq!(snapshot(&n.fixture).await, before);
+}
+
 /// The routes of the account's group (Task D5) that need a server
 /// permission.
 const ACCOUNT_SERVER_ROUTES: &[Route] = &[
@@ -669,7 +685,7 @@ async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_wi
 #[test]
 fn every_space_row_is_in_one_refusal_test() {
     use openseat_hub::api::route_table::{Need, table};
-    let groups: [&[Route]; 7] = [
+    let groups: [&[Route]; 9] = [
         SERVER_ROUTES,
         SERVER_ACCOUNT_ROUTES,
         ACCOUNT_SERVER_ROUTES,
@@ -677,6 +693,8 @@ fn every_space_row_is_in_one_refusal_test() {
         SPACE_READ_ROUTES,
         SPACE_WRITE_ROUTES,
         HUB_ROUTES,
+        ROLES_SERVER_ROUTES,
+        ROLES_ACCOUNT_ROUTES,
     ];
     let listed: Vec<&Route> = groups.iter().flat_map(|g| g.iter()).collect();
     for (at, route) in listed.iter().enumerate() {

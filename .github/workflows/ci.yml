@@ -762,6 +762,16 @@ jobs:
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_upgrade -- --test-threads=1
+      # Roles across nodes (roles, AC5): an older node alive stops the
+      # writes of roles.
+      - name: Build the roles test
+        run: >-
+          cargo test --locked -p openseat-hub --features test-hooks,test-serial
+          --test cluster_roles --no-run
+      - name: Test roles across nodes
+        run: >-
+          cargo test --locked -p openseat-hub --features test-hooks,test-serial
+          --test cluster_roles -- --test-threads=1
       - name: The server's log
         if: failure()
         run: docker logs pg

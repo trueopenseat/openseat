@@ -710,7 +710,21 @@ fn put_rule(rule: &AccessRule) -> super::Query<'static> {
         .bind(rule.space_id.to_string())
         .bind(kind)
         .bind(principal)
-        .bind(rule.role.as_stored())
+        .bind(rule.role.key().map(std::borrow::Cow::into_owned))
+}
+
+/// The keys of the roles an administrator made among these rules.
+fn custom_keys(rules: &[AccessRule]) -> Vec<String> {
+    let mut keys: Vec<String> = rules
+        .iter()
+        .filter_map(|rule| match rule.role {
+            SpaceRole::Custom(id) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// A rule whose role this release does not know is never written.
@@ -753,8 +767,11 @@ impl AccessRepo for SqliteStore {
 
     async fn put_access_rule(&self, rule: &AccessRule) -> StoreResult<()> {
         refuse_unknown_rules(std::slice::from_ref(rule))?;
-        execute(put_rule(rule), &self.writer).await?;
-        Ok(())
+        let custom = custom_keys(std::slice::from_ref(rule));
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::roles::require_custom_role(&mut tx, "space", &custom).await?;
+        execute(put_rule(rule), &mut *tx).await?;
+        tx.commit().await.map_err(map_error)
     }
 
     async fn delete_access_rule(&self, space: SpaceId, principal: Principal) -> StoreResult<()> {
@@ -778,7 +795,9 @@ impl AccessRepo for SqliteStore {
         if rules.iter().any(|rule| rule.space_id != space) {
             return Err(StoreError::Conflict);
         }
+        let custom = custom_keys(rules);
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::roles::require_custom_role(&mut tx, "space", &custom).await?;
         execute(
             sqlx::query("DELETE FROM access_rules WHERE space_id = ?").bind(space.to_string()),
             &mut *tx,

@@ -957,6 +957,37 @@ pub fn connect_deployer(app: &Arc<App>) {
     app.deployer.set_may_rebuild(Arc::new(RebuildCheck {
         app: Arc::downgrade(app),
     }));
+    app.deployer
+        .set_may_set_visibility(Arc::new(VisibilityCheck {
+            app: Arc::downgrade(app),
+        }));
+}
+
+/// Whether the account that deploys may set the space's visibility, by the
+/// check `PUT /access` makes (AC-18): `Auth::may_set_visibility_now`.
+struct VisibilityCheck {
+    app: std::sync::Weak<App>,
+}
+
+impl openseat_deploy::MaySetVisibility for VisibilityCheck {
+    fn may_set_visibility(
+        &self,
+        user: openseat_types::id::UserId,
+        space: openseat_types::id::SpaceId,
+        to: openseat_types::project::Visibility,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            // A Hub that is going away, or an answer that cannot be had,
+            // is a refusal.
+            let Some(app) = self.app.upgrade() else {
+                return false;
+            };
+            matches!(
+                app.auth.may_set_visibility_now(user, space, to).await,
+                Ok(Some(true))
+            )
+        })
+    }
 }
 
 /// Whether the account that started a rebuild may still rebuild: it is

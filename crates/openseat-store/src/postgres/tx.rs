@@ -39,6 +39,10 @@ pub const MAX_TRIES: u32 = 5;
 /// The statement of an advisory guard; its key is bound.
 pub const ADVISORY_LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
 
+/// The statement of a shared advisory guard: writers that give a role to an
+/// account or a rule share it, and a write of a role excludes them.
+pub const ADVISORY_LOCK_SHARED: &str = "SELECT pg_advisory_xact_lock_shared($1)";
+
 /// The code a transaction is run again for when a counter it placed went
 /// before its lock (kind C): SQLSTATE `02000`, no data.
 pub(crate) const COUNTER_GONE: &str = "02000";
@@ -401,6 +405,37 @@ impl<'c> Tx<'c> {
             }
         }
         self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// Takes the shared advisory guard of a scope as the method's first
+    /// statement (kind R): the writes that give a role to an account or to
+    /// a rule do not wait on each other, and a write of a role waits for
+    /// them and they for it.
+    pub(crate) async fn guard_keys_shared(&mut self, scopes: &[(&str, &str)]) -> TxResult<()> {
+        self.lock_keys_shared(scopes).await?;
+        self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// Takes the shared guard after the method's own first statement.
+    pub(crate) async fn lock_keys_shared(&mut self, scopes: &[(&str, &str)]) -> TxResult<()> {
+        if !self.unguarded() {
+            let installation = self.store.installation_key();
+            let mut keys: Vec<i64> = scopes
+                .iter()
+                .map(|(kind, id)| advisory_key(installation, kind, id))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                self.note(ADVISORY_LOCK_SHARED);
+                sqlx::query(ADVISORY_LOCK_SHARED)
+                    .bind(key)
+                    .execute(&mut *self.tx)
+                    .await?;
+            }
+        }
         Ok(())
     }
 

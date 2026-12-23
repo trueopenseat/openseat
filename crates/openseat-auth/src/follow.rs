@@ -282,13 +282,9 @@ mod tests {
         let ask = |at| guard.owner_can_deploy(&source, at);
         assert_eq!(ask(now).await.unwrap(), None);
         // A newer release gave olga a role this one does not know.
-        testing_roles::write_key(
-            &hub.store,
-            KeyAt::User(owner.id),
-            "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61",
-        )
-        .await
-        .unwrap();
+        testing_roles::write_key(&hub.store, KeyAt::User(owner.id), "galaxy-role")
+            .await
+            .unwrap();
         assert_eq!(ask(now).await.unwrap(), Some(FollowStop::OwnerLostAccess));
     }
 

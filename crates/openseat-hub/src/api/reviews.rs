@@ -943,10 +943,7 @@ fn role_text(rule: &AccessRule, noted: &[Noted]) -> String {
             PrincipalKind::Group => "the group",
         },
         visible(&rule.principal),
-        serde_json::to_value(rule.role)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default()
+        rule.role
     )
 }
 
@@ -987,7 +984,7 @@ async fn access_stored(
     target: &[AccessRule],
 ) -> Result<Stored, super::ApiError> {
     for rule in target {
-        super::access::role_in(rule.role)?;
+        super::access::space_named(app, &rule.role)?;
     }
     let current = super::access::access_out(app, space, rules).await?;
     for (i, rule) in target.iter().enumerate() {
@@ -4732,6 +4729,18 @@ mod tests {
             (
                 "types::nodes::CONFIRM",
                 none("an administrator's change of the Hub"),
+            ),
+            (
+                "t_roles::CREATE",
+                none("a role is made with `openseat admin roles`"),
+            ),
+            (
+                "t_roles::UPDATE",
+                none("a role is changed with `openseat admin roles`"),
+            ),
+            (
+                "t_roles::DELETE",
+                none("a role is deleted with `openseat admin roles`"),
             ),
             ("types::nodes::DRAIN", Words::Of(Strong, &["node_drain"])),
             ("t_mail::PUT", Words::Of(Confirm, &["mail_set"])),

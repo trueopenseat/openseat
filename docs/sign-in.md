@@ -149,8 +149,8 @@ When the pair is not linked, `create_accounts` decides:
 | `["data-team", ...]` | An account is created for a person in at least one of these provider groups. Others get `auth.no_account`. |
 | `"always"` | An account is created for everyone the provider signs in. Not allowed with `type = "oauth2"`. |
 
-A created account has the role `default_role` (`viewer` or `publisher`,
-never `admin`), no local password, and the email address the provider
+A created account has the server role that `default_role` names (any server
+role but `admin`; a name that is no server role makes it a `viewer`), no local password, and the email address the provider
 reports. Its user name comes from `username_claim`: lower case, every
 character outside letters, digits, `.`, `_` and `-` replaced by `-`, cut to
 64 characters.

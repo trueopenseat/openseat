@@ -20,6 +20,11 @@ pub const SERIAL: u32 = 1;
 /// than `SERIAL`.
 pub const RUST_KINDS_SERIAL: u32 = SERIAL;
 
+/// The serial of the first release whose members read custom roles. The
+/// release step that ships AC5 sets it to that release's serial, which no
+/// later release changes.
+pub const ROLES_SERIAL: u32 = SERIAL;
+
 /// The marker of a build that reads the serial from the environment. It is
 /// in the binary of such a build, whatever crate turned the feature on, so
 /// that the release scripts, which look for it, refuse the binary.

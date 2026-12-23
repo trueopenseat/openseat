@@ -14,6 +14,7 @@ pub use legacy::{ScopeGrant, legacy_word};
 pub use seeded::{Reach, RoleKind, SEEDED, SeededRole, seeded};
 pub use set::PermSet;
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
@@ -60,7 +61,8 @@ pub enum Perm {
 }
 
 /// What a permission is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Space,
     Server,
@@ -68,7 +70,8 @@ pub enum Kind {
 }
 
 /// Whether a permission only reads or may change something.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Class {
     Read,
     Change,

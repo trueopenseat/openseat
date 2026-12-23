@@ -4740,7 +4740,7 @@ async fn an_account_whose_local_password_is_not_allowed_has_no_password_to_prove
 // ------------------------------------------------- roles this release
 // does not know (AC0) ---
 
-const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
+const K1: &str = "galaxy-role";
 
 #[tokio::test]
 async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
@@ -4781,7 +4781,7 @@ async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
     assert_eq!(principal.role, ServerRole::Unknown);
     // A credential that carries `admin` changes nothing.
     principal.scopes = Some(vec![TokenScope::Admin]);
-    let err = crate::admin::require_admin(&principal).unwrap_err();
+    let err = crate::admin::require(&principal, Perm::ServerUsersManage).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
     let subject = principal.subject();
     assert!(!server_permissions(&subject).contains(Perm::ServerSpacesCreate));
@@ -4953,7 +4953,7 @@ async fn a_change_applies_here_at_once_and_on_another_member_within_five_seconds
 }
 
 /// A source of roles that never answers, for the staleness of the snapshot.
-struct DownRoles;
+pub(crate) struct DownRoles;
 
 impl crate::permissions::RoleSource for DownRoles {
     fn access_revision(

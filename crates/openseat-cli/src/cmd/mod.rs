@@ -10,6 +10,7 @@ pub mod login;
 pub mod mail;
 pub mod notify;
 pub mod params;
+pub mod roles;
 pub mod runs;
 pub mod schedule;
 pub mod space;
@@ -125,14 +126,6 @@ pub fn prompt_secret(prompt: &str) -> Result<String> {
             "cannot read from the terminal ({e}); in a script, pass the value on standard input"
         ))
     })
-}
-
-/// A role from its text, for a `--role` argument. Only the words this
-/// command line can set are taken: `unknown` and anything else is refused.
-pub fn parse_known_role<T: std::str::FromStr<Err = openseat_types::api::UnknownRole>>(
-    text: &str,
-) -> std::result::Result<T, String> {
-    text.parse::<T>().map_err(|e| e.to_string())
 }
 
 /// A value of an API enum from its text, for a command-line argument.

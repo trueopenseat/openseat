@@ -122,6 +122,16 @@ where
     .await;
     boxed(roles::a_role_has_the_shape_of_the_design, &open().await).await;
     boxed(
+        roles::a_custom_key_is_given_to_an_account_and_a_rule_and_read_back,
+        &open().await,
+    )
+    .await;
+    boxed(
+        roles::a_custom_key_that_names_no_role_is_refused,
+        &open().await,
+    )
+    .await;
+    boxed(
         roles::a_group_holds_one_server_role_given_on_the_revisions_read,
         &open().await,
     )
@@ -133,6 +143,11 @@ where
     .await;
     boxed(
         races::a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_role_deleted_while_it_is_given_leaves_nothing_naming_it,
         &open().await,
     )
     .await;

@@ -2,7 +2,7 @@
 //! `settings`, `secrets`, `access`, `restart` and `delete`.
 
 use super::schedule::{changed_line, schedule_if_any};
-use super::{Ctx, parse_known_role, parse_word, prompt_secret, space_name, wait_change};
+use super::{Ctx, parse_word, prompt_secret, space_name, wait_change};
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::access::{Access, AccessRule, PutAccess, access_path};
@@ -19,7 +19,7 @@ use openseat_types::api::spaces::{
     UpdateSpace, space_path,
 };
 use openseat_types::api::versions::{ActivateVersion, Version, activate_path, versions_path};
-use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SpaceRole, SseFrame, Timestamp};
+use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SseFrame, Timestamp};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, SpaceName};
 use openseat_types::project::Visibility;
@@ -1192,12 +1192,13 @@ enum AccessCommand {
         #[command(flatten)]
         space: SpaceArg,
     },
-    /// Give a user or a group a role: viewer, collaborator or owner.
+    /// Give a user or a group a space role: viewer, collaborator, owner or
+    /// one an administrator made.
     Grant {
         #[command(flatten)]
         principal: PrincipalArg,
-        #[arg(long, value_parser = parse_known_role::<SpaceRole>)]
-        role: SpaceRole,
+        #[arg(long)]
+        role: String,
         #[command(flatten)]
         space: SpaceArg,
     },
@@ -1225,15 +1226,6 @@ fn change_access(
             rules: access.rules,
         };
         change(&mut body)?;
-        // A role made by a newer Hub is never sent back.
-        if let Some(rule) = body.rules.iter().find(|r| r.role.is_unknown()) {
-            return Err(Failure::usage(format!(
-                "the rule for the {} `{}` has a role this command line does not know \
-                 (`unknown`); change it with a newer `openseat`",
-                word(&rule.principal_kind),
-                rule.principal
-            )));
-        }
         match client.call(
             Method::Put,
             &access_path(name),
@@ -1258,7 +1250,7 @@ fn print_access(access: &Access) {
     let rows: Vec<_> = access
         .rules
         .iter()
-        .map(|r| vec![word(&r.principal_kind), r.principal.clone(), word(&r.role)])
+        .map(|r| vec![word(&r.principal_kind), r.principal.clone(), r.role.clone()])
         .collect();
     table(&["KIND", "NAME", "ROLE"], &rows);
 }
@@ -1290,7 +1282,7 @@ pub fn access(ctx: &Ctx, args: AccessArgs) -> Result<()> {
                 body.rules.push(AccessRule {
                     principal_kind: kind,
                     principal: who.clone(),
-                    role,
+                    role: role.clone(),
                 });
                 Ok(())
             })?

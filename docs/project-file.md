@@ -320,6 +320,11 @@ space's settings.
 | --- | --- | --- | --- |
 | `visibility` | `"private"`, `"all_users"` or `"public"` | unset | Who may open the space. Applied only when the deployment creates the space. A space created without it is private. |
 
+Opening a private space, or closing an open one, needs what the same change
+needs under Access: the account that deploys must hold everything the
+`viewer` role holds in the space. Otherwise the deployment goes on, the space
+keeps its visibility, and the deployment's log says so.
+
 Later changes are made with `openseat access visibility`, not by deploying
 again. `public` is refused on a Hub that uses the `process` backend.
 Whether the project file's `visibility = "public"` is refused the same way

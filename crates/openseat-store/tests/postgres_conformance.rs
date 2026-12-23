@@ -36,7 +36,7 @@ use openseat_store::model::{
     AuthCode, AuthCodeId, ContentSession, ContentSessionId, Identity, IdentityId,
 };
 use openseat_store::postgres::kinds::{Guard, KINDS};
-use openseat_store::postgres::tx::ADVISORY_LOCK;
+use openseat_store::postgres::tx::{ADVISORY_LOCK, ADVISORY_LOCK_SHARED};
 use openseat_store::postgres::{
     Fault, Migrations, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS,
 };
@@ -376,8 +376,14 @@ cases! {
         conformance::roles::a_group_holds_one_server_role_given_on_the_revisions_read,
     roles_a_role_has_the_shape_of_the_design =>
         conformance::roles::a_role_has_the_shape_of_the_design,
+    roles_a_custom_key_is_given_to_an_account_and_a_rule_and_read_back =>
+        conformance::roles::a_custom_key_is_given_to_an_account_and_a_rule_and_read_back,
+    roles_a_custom_key_that_names_no_role_is_refused =>
+        conformance::roles::a_custom_key_that_names_no_role_is_refused,
     races_two_roles_made_at_once_at_the_limit_leave_sixty_four =>
         conformance::races::two_roles_made_at_once_at_the_limit_leave_sixty_four,
+    races_a_role_deleted_while_it_is_given_leaves_nothing_naming_it =>
+        conformance::races::a_role_deleted_while_it_is_given_leaves_nothing_naming_it,
     races_a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it =>
         conformance::races::a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it,
     crud_users => conformance::crud::users,
@@ -2127,6 +2133,9 @@ async fn every_write_method_sends_its_guard_first() {
             Guard::None => assert!(first.is_some(), "{method} sent nothing"),
             Guard::First(text) => assert_eq!(first, Some(*text), "{method}"),
             Guard::Advisory(_) => assert_eq!(first, Some(ADVISORY_LOCK), "{method}"),
+            Guard::AdvisoryShared(_) => {
+                assert_eq!(first, Some(ADVISORY_LOCK_SHARED), "{method}")
+            }
         }
         checked.insert(*method);
     }
@@ -2415,7 +2424,12 @@ async fn call(store: &PgStore, method: &str) {
     let code = device_code(&random_hex(), &random_hex());
     store.insert_device_code(&code).await.unwrap();
     // A kind holds sixty-four roles: only the methods that need one make it.
-    let mut role = conformance::roles::custom(RoleKind::Space, &random_hex(), &random_hex(), &[]);
+    let mut role = conformance::roles::custom(
+        RoleKind::Space,
+        &openseat_types::id::RoleId::new().to_string(),
+        &random_hex(),
+        &[],
+    );
     if matches!(method, "update_role" | "delete_role") {
         store.insert_role(&role).await.unwrap();
         role = store
@@ -2443,7 +2457,7 @@ async fn call(store: &PgStore, method: &str) {
             store
                 .insert_role(&conformance::roles::custom(
                     RoleKind::Space,
-                    &random_hex(),
+                    &openseat_types::id::RoleId::new().to_string(),
                     &random_hex(),
                     &[],
                 ))
@@ -2904,7 +2918,7 @@ fn guard_locks(method: &str) -> &'static [&'static str] {
         .map(|(_, _, guard)| guard)
         .unwrap_or_else(|| panic!("`{method}` is not a write method of `KINDS`"));
     match guard {
-        Guard::Advisory(_) => &["advisory"],
+        Guard::Advisory(_) | Guard::AdvisoryShared(_) => &["advisory"],
         Guard::First(_) => &["transactionid", "tuple"],
         Guard::None => &[],
     }
@@ -5057,6 +5071,13 @@ async fn an_update_keeps_the_permissions_this_release_does_not_know() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_text_still_reads_as_unknown_and_is_kept() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    conformance::roles::other_text_still_reads_as_unknown_and_is_kept(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_groups_that_hold_a_server_role_are_listed() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
@@ -5078,4 +5099,56 @@ async fn an_environment_kind_this_release_does_not_know_is_read_listed_and_kept(
         &store,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_rule_writes_at_once_do_not_wait_on_each_other_and_a_role_write_waits_for_them() {
+    use openseat_store::conformance::space;
+    use openseat_store::model::{AccessRule, Principal, SpaceRole};
+    use openseat_store::repo::{AccessRepo, SpaceRepo};
+    let Some(store) = fresh().await else { return };
+    let owner = user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let (one, two) = (space("one", &owner), space("two", &owner));
+    for s in [&one, &two] {
+        store.insert_space(s).await.unwrap();
+    }
+    let rule = |space: &openseat_store::model::Space| AccessRule {
+        created_at: NOW,
+        space_id: space.id,
+        principal: Principal::User(owner.id),
+        role: SpaceRole::Viewer,
+    };
+    // The first write is held with the shared guard taken.
+    let mut held = store.pause("put_access_rule", Point::AfterGuard);
+    let a = store.clone();
+    let first = rule(&one);
+    let writing = tokio::spawn(async move { a.put_access_rule(&first).await });
+    tokio::time::timeout(Duration::from_secs(10), held.reached())
+        .await
+        .expect("the rule write never took the shared guard of the roles");
+    // A second rule write does not wait for it.
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), store.put_access_rule(&rule(&two)))
+        .await
+        .expect("the second write waited for the first")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // A write of a role does: it ends only once the first is let go.
+    let role = conformance::roles::custom(
+        RoleKind::Space,
+        &openseat_types::id::RoleId::new().to_string(),
+        "waits",
+        &[],
+    );
+    let b = store.clone();
+    let making = tokio::spawn(async move { b.insert_role(&role).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !making.is_finished(),
+        "a role was written under a held guard"
+    );
+    held.release();
+    writing.await.unwrap().unwrap();
+    making.await.unwrap().unwrap();
 }

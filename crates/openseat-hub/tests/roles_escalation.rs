@@ -1,0 +1,687 @@
+//! No account gives more than it holds, and the administrators stay (design
+//! `roles.md`, AC-16 to AC-19, AC-45 and AC-50; journey CUJ-R3).
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use openseat_hub::api::{self, Ctx, ErrorMark};
+use openseat_hub::startup;
+use openseat_hub::state::App;
+use openseat_store::model::{Group, SpaceRole};
+use openseat_store::repo::{AccessRepo, GroupRepo, SpaceRepo, UserRepo};
+use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::config::HubConfig;
+use openseat_types::id::{GroupId, UserId};
+use std::net::IpAddr;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const PASSWORD: &str = "a password of the test";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    app: Arc<App>,
+    router: axum::Router,
+    /// A token of the administrator with every scope.
+    admin: String,
+}
+
+fn config(dir: &std::path::Path, extra: &str) -> HubConfig {
+    let database = openseat_store::testing_postgres::database_table_for(dir);
+    // The safeguards are lifted, as the other Hubs of the tests lift them.
+    let backends = "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+                    [safeguards]\nallow_unprotected = true\n";
+    HubConfig::parse(&format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+         [access]\ncache_ttl = \"200ms\"\nmax_stale = \"5s\"\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [limits]\nbundle_size = \"64KiB\"\n\
+         [dashboard]\nenabled = true\nhost = \"dash.test\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{1}{2}{3}",
+        dir.display(),
+        backends,
+        database,
+        extra,
+    ))
+    .unwrap()
+}
+
+/// A password exchanged for a token, replacing the one-time password.
+async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let mut request = TokenRequest {
+        username: user.to_owned(),
+        password: otp.to_owned(),
+        label: "test".to_owned(),
+        admin,
+        provider: None,
+    };
+    let refused = app
+        .auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap_err();
+    let change: PasswordChangeRequired = serde_json::from_value(refused.detail.unwrap()).unwrap();
+    app.auth
+        .change_password_with_token(&change.change_token, PASSWORD, Some(client))
+        .await
+        .unwrap();
+    request.password = PASSWORD.to_owned();
+    app.auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap()
+        .token
+}
+
+async fn fixture() -> Fixture {
+    fixture_with("").await
+}
+
+async fn fixture_with(extra: &str) -> Fixture {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let app = startup::build(config(dir.path(), extra), None)
+        .await
+        .unwrap();
+    startup::recover(&app).await.unwrap();
+    let otp = app.auth.init_admin("admin", None).await.unwrap().password;
+    let admin = token_for(&app, "admin", &otp, true).await;
+    Fixture {
+        router: api::router(Arc::clone(&app)),
+        app,
+        admin,
+        _dir: dir,
+    }
+}
+
+struct Answer {
+    status: StatusCode,
+    error: Option<String>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&self.body)))
+    }
+
+    /// The status and the error code, for an assertion.
+    fn outcome(&self) -> (u16, Option<&str>) {
+        (self.status.as_u16(), self.error.as_deref())
+    }
+}
+
+async fn send(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: impl Into<Body>,
+) -> Answer {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    let mut request = request.body(body.into()).unwrap();
+    request.extensions_mut().insert(Ctx {
+        request_id: "test-request".to_owned(),
+        client: [127, 0, 0, 1].into(),
+        https: false,
+    });
+    let response = fixture.router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        error: parts
+            .extensions
+            .get::<ErrorMark>()
+            .map(|mark| mark.0.code.as_str().to_owned()),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+async fn get(fixture: &Fixture, path: &str, token: &str) -> Answer {
+    send(fixture, "GET", path, token, Body::empty()).await
+}
+
+/// An account made directly, with its token and its id.
+async fn account(fixture: &Fixture, name: &str, role: &str) -> (String, UserId) {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": name, "role": role}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = fixture
+        .app
+        .store
+        .user_by_name(name)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    (token_for(&fixture.app, name, &otp, false).await, id)
+}
+
+/// A private space of `owner` named `name`.
+async fn make_space(
+    fixture: &Fixture,
+    owner_token: &str,
+    name: &str,
+) -> openseat_store::model::Space {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/spaces",
+        owner_token,
+        serde_json::json!({"name": name, "type": "fastapi"}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    fixture
+        .app
+        .store
+        .space_by_name(name)
+        .await
+        .unwrap()
+        .expect("the space")
+}
+
+/// A request with a body (and `If-Match` when a revision is given).
+async fn call(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    token: &str,
+    revision: Option<i64>,
+    body: serde_json::Value,
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(revision) = revision {
+        request = request.header(header::IF_MATCH, revision.to_string());
+    }
+    let mut request = request.body(Body::from(body.to_string())).unwrap();
+    request.extensions_mut().insert(Ctx {
+        request_id: "test-request".to_owned(),
+        client: [127, 0, 0, 1].into(),
+        https: false,
+    });
+    let response = fixture.router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        error: parts
+            .extensions
+            .get::<ErrorMark>()
+            .map(|mark| mark.0.code.as_str().to_owned()),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+/// A local group with these members.
+async fn group_of(fixture: &Fixture, name: &str, members: &[UserId]) -> Group {
+    let store = &fixture.app.store;
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: name.to_owned(),
+        source: openseat_store::model::LOCAL_SOURCE.to_owned(),
+    };
+    store.insert_group(&group).await.unwrap();
+    for member in members {
+        store.add_group_member(group.id, *member, 0).await.unwrap();
+    }
+    fixture.app.auth.cache().invalidate_groups();
+    group
+}
+
+/// The server role `account-manager` (users and groups, and the right to
+/// make spaces) held by a new account `name`; its token and id.
+async fn manager(f: &Fixture, name: &str) -> (String, UserId) {
+    let made = call(
+        f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "server", "name": "account-manager",
+            "permissions": [
+                "server.users.read", "server.users.manage", "server.groups.manage",
+                "server.spaces.create"
+            ],
+            "reach": "*"
+        }),
+    )
+    .await;
+    // The second manager shares the role of the first.
+    let key = if made.status == StatusCode::CREATED {
+        made.json()["key"].as_str().unwrap().to_owned()
+    } else {
+        let all = get(f, "/api/v1/roles?kind=server", &f.admin).await.json();
+        all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "account-manager")
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (token, id) = account(f, name, "viewer").await;
+    let _ = &token;
+    let mut user = f.app.store.user(id).await.unwrap().unwrap();
+    user.role = openseat_store::model::ServerRole::parse(&key).expect("a custom key");
+    f.app.store.update_user(&user).await.unwrap();
+    f.app.auth.cache().invalidate_user(id);
+    (token, id)
+}
+
+async fn revision_of(f: &Fixture, name: &str) -> i64 {
+    f.app
+        .store
+        .user_by_name(name)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision
+}
+
+async fn id_of(f: &Fixture, name: &str) -> UserId {
+    f.app.store.user_by_name(name).await.unwrap().unwrap().id
+}
+
+/// The account as a browser session holds it: its own role and no token
+/// scope (an `admin` scope is for the administrators until AC6).
+async fn session_of(f: &Fixture, name: &str) -> openseat_auth::Principal {
+    let signed_in = f
+        .app
+        .auth
+        .sign_in(name, PASSWORD, [127, 0, 0, 1].into())
+        .await
+        .unwrap();
+    f.app
+        .auth
+        .authenticate_session(&signed_in.value, Some([127, 0, 0, 1].into()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cuj_r3_an_account_manager_cannot_become_an_administrator() {
+    let f = fixture().await;
+    manager(&f, "mgr").await;
+    account(&f, "pub-plain", "publisher").await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    let mgr = session_of(&f, "mgr").await;
+    let auth = &f.app.auth;
+
+    // A publisher who owns nothing holds no more than the manager.
+    let plain = id_of(&f, "pub-plain").await;
+    auth.reset_password(&mgr, plain, revision_of(&f, "pub-plain").await)
+        .await
+        .unwrap();
+    // A publisher who owns `sales` holds a space the manager does not: the
+    // sign-in of that person is not the manager's to take.
+    let who = id_of(&f, "pub-owner").await;
+    let refused = auth
+        .reset_password(&mgr, who, revision_of(&f, "pub-owner").await)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code.as_str(), "role.target_exceeds", "{refused:?}");
+    assert!(
+        refused.message.contains("holds more than you do"),
+        "{}",
+        refused.message
+    );
+    // An administrator holds more than the manager.
+    let admin = id_of(&f, "admin").await;
+    let refused = auth
+        .reset_password(&mgr, admin, revision_of(&f, "admin").await)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code.as_str(), "role.target_exceeds");
+    // An administrator may.
+    let root = session_of(&f, "admin").await;
+    auth.reset_password(&root, who, revision_of(&f, "pub-owner").await)
+        .await
+        .unwrap();
+    // The other acts count the server side alone: the owner of `sales` is
+    // disabled and enabled by the manager.
+    for disabled in [true, false] {
+        auth.update_user(
+            &mgr,
+            who,
+            revision_of(&f, "pub-owner").await,
+            openseat_auth::admin::UserChange {
+                disabled: Some(disabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // Nobody is given `admin` by the manager, by a change or at creation.
+    let given = auth
+        .update_user(
+            &mgr,
+            plain,
+            revision_of(&f, "pub-plain").await,
+            openseat_auth::admin::UserChange {
+                role: Some(openseat_store::model::ServerRole::Admin),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(given.code.as_str(), "role.not_held", "{given:?}");
+    assert!(
+        given.message.contains("server.roles.manage"),
+        "{}",
+        given.message
+    );
+    let made = auth
+        .create_user(
+            &mgr,
+            "new-admin",
+            None,
+            openseat_store::model::ServerRole::Admin,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(made.code.as_str(), "role.not_held");
+    assert!(
+        f.app
+            .store
+            .user_by_name("new-admin")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A role the manager holds is given.
+    auth.create_user(
+        &mgr,
+        "new-publisher",
+        None,
+        openseat_store::model::ServerRole::Publisher,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_beyond_the_actors_own_is_neither_given_nor_changed() {
+    use openseat_store::model::Principal as Rule;
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    account(&f, "pub-member", "publisher").await;
+    account(&f, "pub-other", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({
+            "kind": "space", "name": "access-clerk",
+            "permissions": ["space.open", "space.access.manage", "space.deploy"]
+        }),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let key = made.json()["key"].as_str().unwrap().to_owned();
+    account(&f, "pub-clerk", "publisher").await;
+    let clerk_id = id_of(&f, "pub-clerk").await;
+    let (member, other) = (id_of(&f, "pub-member").await, id_of(&f, "pub-other").await);
+    f.app
+        .store
+        .put_access_rule(&openseat_store::model::AccessRule {
+            created_at: 0,
+            space_id: sales.id,
+            principal: Rule::User(clerk_id),
+            role: SpaceRole::parse(&key).unwrap(),
+        })
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate(sales.id);
+    let clerk = session_of(&f, "pub-clerk").await;
+    let owner = session_of(&f, "pub-owner").await;
+    let auth = &f.app.auth;
+    let private = openseat_types::project::Visibility::Private;
+    let revision = || async { f.app.store.space(sales.id).await.unwrap().unwrap().revision };
+    let own = (Rule::User(clerk_id), SpaceRole::parse(&key).unwrap());
+
+    // The clerk gives `collaborator`, which holds permissions it does not.
+    let refused = auth
+        .set_access(
+            &clerk,
+            sales.id,
+            revision().await,
+            private,
+            &[(Rule::User(member), SpaceRole::Collaborator), own],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code.as_str(), "role.not_held", "{refused:?}");
+    // It gives its own role, which it holds.
+    auth.set_access(
+        &clerk,
+        sales.id,
+        revision().await,
+        private,
+        &[(Rule::User(member), SpaceRole::parse(&key).unwrap()), own],
+    )
+    .await
+    .unwrap();
+    // The owner gives `owner` to another: allowed.
+    auth.set_access(
+        &owner,
+        sales.id,
+        revision().await,
+        private,
+        &[(Rule::User(other), SpaceRole::Owner), own],
+    )
+    .await
+    .unwrap();
+    // The clerk cannot lower the new owner: that rule is beyond its own.
+    let refused = auth
+        .set_access(
+            &clerk,
+            sales.id,
+            revision().await,
+            private,
+            &[(Rule::User(other), SpaceRole::Viewer), own],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code.as_str(), "role.not_held", "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_holds_admin_only_while_the_key_is_on_and_administrators_do_not_leave_it() {
+    let f = fixture().await;
+    let (_plain, plain_id) = account(&f, "pub-plain", "publisher").await;
+    let admins = group_of(&f, "admins", &[plain_id]).await;
+    let root = session_of(&f, "admin").await;
+    // The key is off in this Hub: a group does not hold `admin`.
+    let refused = f
+        .app
+        .auth
+        .set_group_role(&root, admins.id, admins.revision, Some("admin"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code.as_str(), "role.invalid", "{refused:?}");
+    assert!(refused.message.contains("admin"), "{}", refused.message);
+    // A role below the actor's own is given and read back.
+    let given = f
+        .app
+        .auth
+        .set_group_role(&root, admins.id, admins.revision, Some("publisher"))
+        .await
+        .unwrap();
+    assert_eq!(given.name, "admins");
+    // A role that does not exist.
+    let missing = f
+        .app
+        .auth
+        .set_group_role(&root, admins.id, given.revision, Some("nobody"))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code.as_str(), "role.not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managing_a_group_gives_nothing_beyond_the_actors_own() {
+    let f = fixture().await;
+    manager(&f, "mgr").await;
+    account(&f, "pub-plain", "publisher").await;
+    let plain = id_of(&f, "pub-plain").await;
+    let admin = id_of(&f, "admin").await;
+    let staff = group_of(&f, "staff", &[]).await;
+    let mgr = session_of(&f, "mgr").await;
+    let auth = &f.app.auth;
+    // The manager adds an account that holds no more than it does.
+    let staff = auth
+        .update_group(&mgr, staff.id, staff.revision, "staff", &[plain])
+        .await
+        .unwrap();
+    // An administrator is not added to a group by the manager.
+    let refused = auth
+        .update_group(&mgr, staff.id, staff.revision, "staff", &[plain, admin])
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code.as_str(), "role.target_exceeds", "{refused:?}");
+}
+
+// A regression check of the whole path only: the two writes may not overlap
+// here, so this test can pass without the guard. The guard itself, a count
+// and a write in one step, is proved by the store's conformance test
+// `concurrency::two_administrators_cannot_take_each_other_away`, which runs
+// on SQLite and on PostgreSQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_administrators_who_remove_each_others_admin_leave_one() {
+    use openseat_auth::admin::UserChange;
+    use openseat_store::model::ServerRole;
+    let f = fixture().await;
+    account(&f, "admin2", "admin").await;
+    let first = session_of(&f, "admin").await;
+    let second = session_of(&f, "admin2").await;
+    let (id_one, id_two) = (id_of(&f, "admin").await, id_of(&f, "admin2").await);
+    let (rev_one, rev_two) = (
+        revision_of(&f, "admin").await,
+        revision_of(&f, "admin2").await,
+    );
+    let demote = UserChange {
+        role: Some(ServerRole::Viewer),
+        ..Default::default()
+    };
+    // Each removes the other's `admin` at the same moment.
+    let (a, b) = tokio::join!(
+        f.app
+            .auth
+            .update_user(&first, id_two, rev_two, demote.clone()),
+        f.app.auth.update_user(&second, id_one, rev_one, demote),
+    );
+    let left = openseat_store::repo::UserRepo::list_users(&f.app.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| u.role == ServerRole::Admin && !u.disabled)
+        .count();
+    assert!(left >= 1, "no administrator was left: {a:?} {b:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_administrator_by_a_group_does_not_lose_admin_by_their_own_act() {
+    // The key is on: a group may hold `admin`.
+    let f = fixture_with("\n[auth]\ngroups_may_hold_admin = true\n").await;
+    let (_, boss_id) = account(&f, "boss", "viewer").await;
+    let bosses = group_of(&f, "bosses", &[boss_id]).await;
+    let root = session_of(&f, "admin").await;
+    let auth = &f.app.auth;
+    let held = auth
+        .set_group_role(&root, bosses.id, bosses.revision, Some("admin"))
+        .await
+        .unwrap();
+    let boss = session_of(&f, "boss").await;
+    // Taking the role from the group they hold it by, leaving the group and
+    // deleting the group all take `admin` from the actor: refused.
+    for refused in [
+        auth.set_group_role(&boss, bosses.id, held.revision, None)
+            .await
+            .map(|_| ()),
+        auth.update_group(&boss, bosses.id, held.revision, "bosses", &[])
+            .await
+            .map(|_| ()),
+        auth.delete_group(&boss, bosses.id, held.revision).await,
+    ] {
+        assert_eq!(refused.unwrap_err().code.as_str(), "user.self_lockout");
+    }
+    // Another administrator may.
+    auth.set_group_role(&root, bosses.id, held.revision, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusals_are_recorded_once_a_minute_for_each_actor() {
+    use openseat_store::repo::EventRepo;
+    let f = fixture().await;
+    manager(&f, "mgr").await;
+    account(&f, "pub-plain", "publisher").await;
+    let mgr = session_of(&f, "mgr").await;
+    let plain = id_of(&f, "pub-plain").await;
+    for _ in 0..3 {
+        let refused = f
+            .app
+            .auth
+            .update_user(
+                &mgr,
+                plain,
+                revision_of(&f, "pub-plain").await,
+                openseat_auth::admin::UserChange {
+                    role: Some(openseat_store::model::ServerRole::Admin),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code.as_str(), "role.not_held");
+    }
+    let mut count = 0;
+    for _ in 0..30 {
+        let events = f.app.store.list_events(None, None, 200).await.unwrap();
+        count = events.iter().filter(|e| e.kind == "role.denied").count();
+        if count > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // Let a late second event show itself before the count is read.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let events = f.app.store.list_events(None, None, 200).await.unwrap();
+    count = count.max(events.iter().filter(|e| e.kind == "role.denied").count());
+    assert_eq!(count, 1, "one `role.denied` a minute for each actor");
+}
