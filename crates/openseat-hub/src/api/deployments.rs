@@ -14,7 +14,6 @@ use openseat_types::api::deployments::{
 };
 use openseat_types::api::{Page, PageQuery, Timestamp, page_limit};
 use openseat_types::id::{DeploymentId, SpaceName};
-use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 

@@ -15,7 +15,6 @@ use openseat_types::api::sources::{
     repository_problem,
 };
 use openseat_types::event::{Event, EventSink};
-use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
