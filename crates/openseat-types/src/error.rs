@@ -79,6 +79,17 @@ codes! {
     SettingsReservedName => "settings.reserved_name", Some(400), Caller;
     RequestNotFound => "request.not_found", Some(404), Caller;
     RoleNotFound => "role.not_found", Some(400), Caller;
+    RoleLocked => "role.locked", Some(409), Caller;
+    RoleSeeded => "role.seeded", Some(409), Caller;
+    RoleInUse => "role.in_use", Some(409), Caller;
+    RoleTooMany => "role.too_many", Some(409), Caller;
+    RoleClusterMixed => "role.cluster_mixed", Some(409), Operator;
+    RoleInvalid => "role.invalid", Some(400), Caller;
+    RolePermissionUnknown => "role.permission_unknown", Some(400), Caller;
+    RolePermissionReserved => "role.permission_reserved", Some(400), Caller;
+    RoleReachTooNarrow => "role.reach_too_narrow", Some(400), Caller;
+    RoleNotHeld => "role.not_held", Some(403), Caller;
+    RoleTargetExceeds => "role.target_exceeds", Some(403), Caller;
     ConflictRevision => "conflict.revision", Some(409), Caller;
     UserSelfLockout => "user.self_lockout", Some(409), Caller;
     ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
@@ -427,7 +438,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 194);
+        assert_eq!(seen.len(), 205);
     }
 
     #[test]
@@ -439,6 +450,50 @@ mod tests {
             "role.not_found".parse::<ErrorCode>(),
             Ok(ErrorCode::RoleNotFound)
         );
+    }
+
+    #[test]
+    fn the_role_codes_have_the_statuses_of_section_8() {
+        use ErrorCode::*;
+        for code in [
+            RoleLocked,
+            RoleSeeded,
+            RoleInUse,
+            RoleTooMany,
+            RoleClusterMixed,
+        ] {
+            assert_eq!(code.http_status(), Some(409), "{code}");
+        }
+        assert_eq!(RoleClusterMixed.fault(), Fault::Operator);
+        for code in [
+            RoleInvalid,
+            RolePermissionUnknown,
+            RolePermissionReserved,
+            RoleReachTooNarrow,
+        ] {
+            assert_eq!(code.http_status(), Some(400), "{code}");
+        }
+        for code in [RoleNotHeld, RoleTargetExceeds] {
+            assert_eq!(code.http_status(), Some(403), "{code}");
+        }
+        for code in [
+            RoleLocked,
+            RoleSeeded,
+            RoleInUse,
+            RoleTooMany,
+            RoleInvalid,
+            RolePermissionUnknown,
+            RolePermissionReserved,
+            RoleReachTooNarrow,
+            RoleNotHeld,
+            RoleTargetExceeds,
+        ] {
+            assert_eq!(code.fault(), Fault::Caller, "{code}");
+        }
+        assert_eq!(RoleNotFound.http_status(), Some(400));
+        assert_eq!(RoleClusterMixed.as_str(), "role.cluster_mixed");
+        assert_eq!(RoleReachTooNarrow.as_str(), "role.reach_too_narrow");
+        assert_eq!(RoleTargetExceeds.as_str(), "role.target_exceeds");
     }
 
     #[test]

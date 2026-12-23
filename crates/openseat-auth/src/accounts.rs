@@ -3,9 +3,10 @@
 //! rule, the replacement of a provider's groups, the check of the recorded
 //! issuer, and the linking of identities by an administrator.
 
-use crate::admin::{not_found, require_admin};
+use crate::admin::{not_found, require};
 use crate::device::Approved;
 use crate::flow::{Flow, Reauthentication};
+use crate::permissions::Act;
 use crate::provider::{
     External, ExternalIdentity, LOCAL_PROVIDER, MAX_SUBJECT_BYTES, ProviderStatus,
 };
@@ -13,9 +14,10 @@ use crate::session::SignIn;
 use crate::{Auth, Principal, db};
 use openseat_store::model::{Group, Identity, IdentityId, Millis, ServerRole, User};
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::config::{CreateAccounts, CreatedRole, ProviderConfig, ProviderKind};
+use openseat_types::config::{CreateAccounts, ProviderConfig, ProviderKind};
 use openseat_types::event::Event;
 use openseat_types::id::{GroupId, UserId};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -610,6 +612,37 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(user)
     }
 
+    /// The role of an account this provider makes: the role of the name its
+    /// `default_role` gives. Never `admin`, and a `viewer` when no server
+    /// role has the name (logged once per provider and name).
+    fn created_role(&self, provider: &External) -> Result<ServerRole> {
+        let name = provider.config.default_role.as_str();
+        // When the roles cannot be read, no account is made: a guess could
+        // give a role that is wrong.
+        let found = self
+            .roles()?
+            .server_by_name(name)
+            .map(|entry| entry.key.clone())
+            // An account's role is a key the store can hold; `admin` is
+            // never given this way, whatever the name was.
+            .and_then(|key| ServerRole::parse(&key))
+            .filter(|role| *role != ServerRole::Admin && *role != ServerRole::Unknown);
+        Ok(match found {
+            Some(role) => role,
+            None => {
+                if provider.note_default_missing(name) {
+                    tracing::warn!(
+                        "role.default_missing: the provider {} names the default role {:?}, \
+                         which is not a server role. The account was made a viewer.",
+                        provider.id(),
+                        name
+                    );
+                }
+                ServerRole::Viewer
+            }
+        })
+    }
+
     async fn create_account(
         &self,
         provider: &External,
@@ -654,10 +687,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(taken(&name));
         }
         let now = self.now();
-        let role = match provider.config.default_role {
-            CreatedRole::Viewer => ServerRole::Viewer,
-            CreatedRole::Publisher => ServerRole::Publisher,
-        };
+        let role = self.created_role(provider)?;
         let email = identity
             .email
             .as_deref()
@@ -817,7 +847,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The identities linked to an account, oldest first.
     pub async fn list_identities(&self, actor: &Principal, user: UserId) -> Result<Vec<Identity>> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersRead)?;
         let store = &self.inner.store;
         if store.user(user).await.map_err(db)?.is_none() {
             return Err(not_found("user"));
@@ -836,11 +866,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         subject: &str,
         remove_password: bool,
     ) -> Result<Identity> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(mut user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
+        self.require_target_within(
+            actor,
+            user.id,
+            &user.name,
+            Act::Identity,
+            "user.link_identity",
+        )
+        .await?;
         if provider == LOCAL_PROVIDER || !self.inner.providers.iter().any(|p| p.id() == provider) {
             let known: Vec<&str> = self.inner.providers.iter().map(|p| p.id()).collect();
             return Err(Error::new(
@@ -912,11 +950,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         user: UserId,
         identity: IdentityId,
     ) -> Result<()> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
+        self.require_target_within(
+            actor,
+            user.id,
+            &user.name,
+            Act::Identity,
+            "user.unlink_identity",
+        )
+        .await?;
         let identities = store.list_identities(user.id).await.map_err(db)?;
         let Some(found) = identities.into_iter().find(|i| i.id == identity) else {
             return Ok(());
@@ -1014,6 +1060,114 @@ pub(crate) fn signed_in_just_now(auth_time: Option<i64>, now: Millis) -> bool {
 #[cfg(test)]
 mod tests {
     use super::account_name;
+    use crate::provider::ExternalIdentity;
+    use crate::testing::{addr, hub_with_provider};
+    use openseat_store::model::ServerRole;
+    use openseat_store::repo::UserRepo;
+
+    fn identity(name: &str) -> ExternalIdentity {
+        ExternalIdentity {
+            provider: "corp".into(),
+            subject: name.into(),
+            display_name: None,
+            email: None,
+            email_verified: false,
+            username: Some(name.into()),
+            groups: None,
+            auth_time: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_gives_the_key_of_a_role_an_administrator_made() {
+        use crate::NewRole;
+        use openseat_types::permissions::RoleKind;
+        let hub = hub_with_provider("log-auditors").await;
+        let admin = hub.user("adm", ServerRole::Admin).await;
+        let admin = hub.principal(&admin).await;
+        let made = hub
+            .auth
+            .create_role(
+                &admin,
+                NewRole {
+                    kind: RoleKind::Server,
+                    name: "log-auditors".into(),
+                    description: String::new(),
+                    permissions: vec!["server.status.read".into()],
+                    reach: None,
+                    every_space: None,
+                },
+            )
+            .await
+            .unwrap();
+        let provider = hub.auth.provider("corp").unwrap().clone();
+        let user = hub
+            .auth
+            .account_of(&provider, &identity("ada"), addr("203.0.113.5"))
+            .await
+            .unwrap();
+        assert_eq!(user.role, ServerRole::parse(&made.key).unwrap());
+        let stored = hub.store.user_by_name("ada").await.unwrap().unwrap();
+        assert_eq!(stored.role, user.role);
+    }
+
+    #[tokio::test]
+    async fn a_new_account_is_not_made_while_the_roles_cannot_be_read() {
+        let hub = hub_with_provider("publisher").await;
+        let provider = hub.auth.provider("corp").unwrap().clone();
+        // The roles cannot be read for longer than `access.max_stale`.
+        assert!(
+            !hub.auth
+                .inner
+                .roles
+                .poll(&crate::tests::DownRoles, hub.now())
+                .await
+        );
+        hub.clock.advance(10 * 24 * 60 * 60 * 1000);
+        assert!(
+            !hub.auth
+                .inner
+                .roles
+                .poll(&crate::tests::DownRoles, hub.now())
+                .await
+        );
+        let error = hub
+            .auth
+            .account_of(&provider, &identity("ada"), addr("203.0.113.5"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            openseat_types::ErrorCode::StorageDatabaseUnavailable
+        );
+        // Nothing was made, not even a viewer.
+        assert!(hub.store.user_by_name("ada").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sign_in_gives_the_default_role_by_name_and_viewer_when_it_is_missing() {
+        for (default_role, expected) in [
+            ("publisher", ServerRole::Publisher),
+            ("viewer", ServerRole::Viewer),
+            // No role of this name: a viewer, and said once.
+            ("log-auditors", ServerRole::Viewer),
+        ] {
+            let hub = hub_with_provider(default_role).await;
+            let provider = hub.auth.provider("corp").unwrap().clone();
+            let user = hub
+                .auth
+                .account_of(&provider, &identity("ada"), addr("203.0.113.5"))
+                .await
+                .unwrap();
+            assert_eq!(user.role, expected, "{default_role}");
+            let stored = hub.store.user_by_name("ada").await.unwrap().unwrap();
+            assert_eq!(stored.role, expected, "{default_role}");
+            assert!(
+                provider.note_default_missing("log-auditors") == (default_role != "log-auditors")
+            );
+            assert!(!provider.note_default_missing("log-auditors"));
+        }
+    }
 
     #[test]
     fn an_account_name_is_made_from_what_the_provider_reports() {

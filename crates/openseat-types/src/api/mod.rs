@@ -31,6 +31,7 @@ pub mod nodes;
 pub mod params;
 pub mod rebuilds;
 pub mod reviews;
+pub mod roles;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
@@ -917,6 +918,12 @@ pub const ROUTES: &[Route] = &[
     groups::GET,
     groups::PUT,
     groups::DELETE,
+    roles::PERMISSIONS,
+    roles::LIST,
+    roles::GET,
+    roles::CREATE,
+    roles::UPDATE,
+    roles::DELETE,
     tokens::LIST,
     tokens::CREATE,
     tokens::DELETE,
@@ -1039,7 +1046,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 113);
+        assert_eq!(ROUTES.len(), 119);
     }
 
     #[test]
@@ -1052,6 +1059,7 @@ mod tests {
                 &access::PUT,
                 &users::UPDATE,
                 &groups::PUT,
+                &roles::UPDATE,
                 &mail::PUT,
                 &hooks::NOTIFY_PUT
             ]

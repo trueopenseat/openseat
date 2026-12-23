@@ -155,6 +155,23 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
+- Administrators make, change and delete roles (roles, AC5). `GET /roles`, `GET /roles/{kind}/{name}`,
+  `POST /roles`, `PATCH /roles/{kind}/{name}`, `DELETE /roles/{kind}/{name}` and
+  `GET /permissions` serve them, and `openseat admin roles` does the same
+  from a terminal. A role is a set of permissions; an account, a group or a
+  rule may hold one an administrator made. A provider's `default_role` names
+  any server role but `admin`. A group may hold a server role (`admin` only
+  while `auth.groups_may_hold_admin` is on). No account gives a role that
+  holds more than it holds itself, nor changes an account that holds more
+  than it does (`role.not_held`, `role.target_exceeds`); the refusals are
+  recorded as `role.denied`, once a minute for each account. The last
+  administrator cannot be lost through a group either. On PostgreSQL every
+  change of a role and every write that names a role take one lock, so a
+  role deleted while it is given leaves nothing that names it. The rebuild
+  of spaces leaves out of its answer a space the reader cannot open.
+  `openseat-hub check` names a group that holds `admin` while the key is
+  off. Upgrade notes are in `docs/upgrade.md`.
+
 - The database holds the roles (migration 39): the six roles of today in
   a table `roles`, a revision that moves with every change of a role, and
   a server role a group may hold. Nothing uses them yet: every account

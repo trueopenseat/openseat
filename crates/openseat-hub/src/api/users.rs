@@ -9,7 +9,7 @@ use axum::response::Response;
 use openseat_auth::admin::UserChange;
 use openseat_store::model::{self, ServerRole as StoredRole};
 use openseat_store::repo::{GroupRepo, StoreError, UserRepo};
-use openseat_types::api::users::{CreateUser, UpdateUser, User, UserListQuery};
+use openseat_types::api::users::{CreateUser, HeldRole, UpdateUser, User, UserListQuery};
 use openseat_types::api::{ServerRole, Timestamp};
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ pub fn role_out(role: StoredRole) -> ServerRole {
         StoredRole::Admin => ServerRole::Admin,
         StoredRole::Publisher => ServerRole::Publisher,
         StoredRole::Viewer => ServerRole::Viewer,
-        StoredRole::Unknown => ServerRole::Unknown,
+        StoredRole::Unknown | StoredRole::Custom(_) => ServerRole::Unknown,
     }
 }
 
@@ -31,6 +31,26 @@ pub fn role_in(role: ServerRole) -> ApiResult<StoredRole> {
         ServerRole::Viewer => Ok(StoredRole::Viewer),
         ServerRole::Unknown => Err(unknown_role("server")),
     }
+}
+
+/// The name of a server role, by the roles now: `unknown` for a role this
+/// Hub holds no row of.
+pub fn server_name(app: &App, role: StoredRole) -> ApiResult<String> {
+    let roles = app.auth.roles()?;
+    Ok(role
+        .key()
+        .and_then(|key| roles.server(&key).map(|entry| entry.name.clone()))
+        .unwrap_or_else(|| "unknown".to_owned()))
+}
+
+/// The stored role named in a body: a server role by its name. A name no
+/// role has is `role.not_found`.
+pub fn server_named(app: &App, name: &str) -> ApiResult<StoredRole> {
+    let roles = app.auth.roles()?;
+    roles
+        .server_by_name(name)
+        .and_then(|entry| StoredRole::parse(&entry.key))
+        .ok_or_else(|| unknown_role("server"))
 }
 
 /// A user as the API shows it. The password hash never leaves the store.
@@ -46,15 +66,17 @@ async fn numbered_user_out(
     number: Option<i64>,
     otp: Option<String>,
 ) -> ApiResult<User> {
-    let groups = app.store.list_groups_of_user(user.id).await?;
-    let mut groups: Vec<String> = groups.into_iter().map(|g| g.name).collect();
+    let groups_of = app.store.list_groups_of_user(user.id).await?;
+    let mut groups: Vec<String> = groups_of.iter().map(|g| g.name.clone()).collect();
     groups.sort();
+    let roles = held_roles(app, &user, &groups_of).await?;
     Ok(User {
         id: user.id,
         number,
         name: user.name,
         email: user.email,
-        role: role_out(user.role),
+        role: server_name(app, user.role)?,
+        roles,
         disabled: user.disabled,
         mail_off: user.mail_off,
         must_change_password: user.must_change_password,
@@ -65,6 +87,33 @@ async fn numbered_user_out(
         one_time_password: otp,
         permissions: Vec::new(),
     })
+}
+
+/// Every server role the account holds: its own, and those of its groups.
+async fn held_roles(
+    app: &App,
+    user: &model::User,
+    groups: &[model::Group],
+) -> ApiResult<Vec<HeldRole>> {
+    let roles = app.auth.roles()?;
+    let mut held = vec![HeldRole {
+        name: server_name(app, user.role)?,
+        via: "direct".to_owned(),
+    }];
+    for group in groups {
+        if let Some(entry) = roles
+            .group_role(group.id)
+            // `admin` through a group counts only while the configuration
+            // lets a group give it.
+            .filter(|entry| entry.key != "admin" || roles.admin_by_group())
+        {
+            held.push(HeldRole {
+                name: entry.name.clone(),
+                via: format!("group:{}", group.name),
+            });
+        }
+    }
+    Ok(held)
 }
 
 async fn by_name(app: &App, name: &str) -> ApiResult<model::User> {
@@ -126,7 +175,7 @@ pub async fn create(
             &caller.p,
             &body.name,
             body.email.as_deref(),
-            role_in(body.role)?,
+            server_named(&app, &body.role)?,
         )
         .await?;
     Ok(created(
@@ -156,7 +205,11 @@ pub async fn update(
     if body.email.is_some() || body.role.is_some() || body.disabled.is_some() {
         let change = UserChange {
             email: body.email.clone(),
-            role: body.role.map(role_in).transpose()?,
+            role: body
+                .role
+                .as_deref()
+                .map(|name| server_named(&app, name))
+                .transpose()?,
             disabled: body.disabled,
         };
         user = app

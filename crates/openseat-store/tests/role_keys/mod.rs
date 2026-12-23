@@ -9,9 +9,9 @@ use openseat_store::testing_roles::{self, KeyAt};
 use std::future::Future;
 
 const T0: i64 = 1_800_000_000_000;
-const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61"; // a custom server role
-const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62"; // a custom space role
-const K3: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a63"; // a group's server role
+const K1: &str = "galaxy-server"; // a server role of a newer release
+const K2: &str = "galaxy-space"; // a space role of a newer release
+const K3: &str = "galaxy-group"; // a group's server role of a newer release
 
 fn rule(space: openseat_types::id::SpaceId, who: Principal, role: SpaceRole) -> AccessRule {
     AccessRule {

@@ -42,6 +42,8 @@ pub enum Guard {
     First(&'static str),
     /// `pg_advisory_xact_lock` on the key of this scope.
     Advisory(&'static str),
+    /// `pg_advisory_xact_lock_shared` on the key of this scope.
+    AdvisoryShared(&'static str),
 }
 
 /// Every write method of the store.
@@ -52,7 +54,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::R,
         Guard::First(accounts::NEXT_USER_NUMBER),
     ),
-    ("update_user", Kind::R, Guard::None),
+    (
+        "update_user",
+        Kind::R,
+        Guard::AdvisoryShared(roles::ROLES.0),
+    ),
     (
         "update_user_keeping_an_admin",
         Kind::K,
@@ -314,7 +320,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::P,
         Guard::First(spaces::LOCK_SPACE_TO_DELETE),
     ),
-    ("put_access_rule", Kind::R, Guard::None),
+    (
+        "put_access_rule",
+        Kind::R,
+        Guard::AdvisoryShared(roles::ROLES.0),
+    ),
     ("delete_access_rule", Kind::R, Guard::None),
     (
         "replace_access_rules",

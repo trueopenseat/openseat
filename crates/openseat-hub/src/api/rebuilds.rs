@@ -142,17 +142,48 @@ async fn refuse_unless_both_move(
     Ok(())
 }
 
-/// A rebuild with each space's state, deployment and reason.
+/// A rebuild with each space's state, deployment and reason. A space the
+/// reader cannot open is left out, as the rebuild itself leaves it out when
+/// the reader names it: an account with `server.status.read` and no reach
+/// learns nothing of the spaces.
 pub async fn get(
     State(app): State<Arc<App>>,
-    _caller: Caller,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let id = rebuild_id(&id)?;
-    match app.deployer.rebuild(id).await? {
-        Some(rebuild) => Ok(ok(&rebuild)),
-        None => Err(not_found("rebuild with this id")),
+    let Some(mut rebuild) = app.deployer.rebuild(id).await? else {
+        return Err(not_found("rebuild with this id"));
+    };
+    // The spaces are looked up by id, as the rebuild holds them (a name
+    // may belong to another space by now), and the account is read once.
+    let ids: Vec<_> = match openseat_store::repo::RebuildRepo::rebuild(&app.store, id).await? {
+        Some((_, rows)) if rows.len() == rebuild.spaces.len() => {
+            rows.into_iter().map(|row| row.space_id).collect()
+        }
+        // The rows changed under the read: nothing is shown by guesswork.
+        _ => Vec::new(),
+    };
+    let reader = app.auth.spaces_opened_now(caller.user_id(), &ids).await?;
+    let mut shown = Vec::with_capacity(rebuild.spaces.len());
+    if let Some(reader) = reader {
+        for (entry, opened) in std::mem::take(&mut rebuild.spaces)
+            .into_iter()
+            .zip(&reader.opened)
+        {
+            // A space that is gone is shown to a reader whose roles let it
+            // open every space, as it always was to an administrator.
+            let may = match opened {
+                Some(opened) => *opened,
+                None => reader.reaches_all,
+            };
+            if may {
+                shown.push(entry);
+            }
+        }
     }
+    rebuild.spaces = shown;
+    Ok(ok(&rebuild))
 }
 
 /// Stops a rebuild after the deployment under way.

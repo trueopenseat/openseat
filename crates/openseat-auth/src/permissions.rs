@@ -12,7 +12,7 @@ use openseat_store::model::{
 };
 use openseat_store::repo::{RoleRepo, Store, StoreError, StoreResult};
 use openseat_types::id::{GroupId, UserId};
-use openseat_types::permissions::{Kind, Perm, PermSet, Reach, RoleKind, SEEDED};
+use openseat_types::permissions::{Class, Kind, Perm, PermSet, Reach, RoleKind, SEEDED};
 use openseat_types::project::Visibility;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -170,7 +170,16 @@ impl RoleSnapshot {
                 "" => PermSet::EMPTY,
                 key => resolve(key),
             };
+            // AC-12: only `admin` may reach every space with more than
+            // read permissions. A role held in the rows that holds more
+            // (an edit that an older release let through) gives its
+            // read permissions only.
             let every_space = role.every_space.as_deref().map_or(PermSet::EMPTY, &resolve);
+            let every_space = if role.key == "admin" {
+                every_space
+            } else {
+                every_space.intersection(PermSet::all().of_class(Class::Read))
+            };
             server.insert(
                 role.key.clone(),
                 ServerRoleEntry {
@@ -246,7 +255,7 @@ impl RoleSnapshot {
     /// when the snapshot allows it (fail closed). The account permissions
     /// are always held.
     pub fn power(&self, role: ServerRole, groups: &[GroupId]) -> Power {
-        let direct = server_key(role).and_then(|key| self.server.get(key));
+        let direct = server_key(role).and_then(|key| self.server.get(&*key));
         let by_group = groups
             .iter()
             .filter_map(|group| self.group_role(*group))
@@ -321,13 +330,13 @@ impl RoleSnapshot {
                 RulePrincipal::Group(id) => groups.contains(&id),
             })
             .fold(PermSet::EMPTY, |all, rule| {
-                all | space_key(rule.role).map_or(PermSet::EMPTY, |key| self.space_set(key))
+                all | space_key(rule.role).map_or(PermSet::EMPTY, |key| self.space_set(&key))
             })
     }
 
     /// What the roles give a rule that names `role`: its set in this snapshot.
     pub fn set_of_rule_role(&self, role: SpaceRole) -> PermSet {
-        space_key(role).map_or(PermSet::EMPTY, |key| self.space_set(key))
+        space_key(role).map_or(PermSet::EMPTY, |key| self.space_set(&key))
     }
 
     /// The set of a space role by key; empty for a key in no row.
@@ -377,6 +386,93 @@ impl Power {
     }
 }
 
+/// Which kind of act on another account is decided (AC-45): an act on the
+/// account's identity (reset its password, link an identity, make it a
+/// token) lets the actor sign in as it, so it counts every space too. Any
+/// other act counts the server side alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    Identity,
+    Other,
+}
+
+/// What an account holds: its power, and its permissions in each space
+/// where it holds any.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Holdings {
+    pub power: Power,
+    pub spaces: std::collections::BTreeMap<openseat_types::id::SpaceId, PermSet>,
+}
+
+/// The permissions an actor lacks for what it tried to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missing(pub PermSet);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names = self.0.names();
+        names.sort_unstable();
+        write!(f, "{}", names.join(", "))
+    }
+}
+
+/// AC-18 for a server role: the actor holds the role's permissions, its
+/// reach and its every-space set. Only an account that holds every one may
+/// give the role.
+pub fn may_give_server(actor: &Power, role: &ServerRoleEntry) -> Result<(), Missing> {
+    let missing = role.perms.difference(actor.server)
+        | role.reach.difference(actor.reach)
+        | role.every_space.difference(actor.every_space);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Missing(missing))
+    }
+}
+
+/// Whether a change of a space's visibility from `from` to `to` gives or
+/// takes the `viewer` role from every account (or everyone): the one rule
+/// `set_access` and a first deployment's project file both ask.
+pub fn visibility_moves_open(from: Visibility, to: Visibility) -> bool {
+    (from != Visibility::Private) != (to != Visibility::Private)
+}
+
+/// AC-18 for a space role: the actor holds the role's permissions in the
+/// space.
+pub fn may_give_space(actor_here: PermSet, role: PermSet) -> Result<(), Missing> {
+    let missing = role.difference(actor_here);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Missing(missing))
+    }
+}
+
+/// Whether the target holds nothing the actor does not: its server
+/// permissions, reach and every-space set each lie within the actor's, and
+/// for an act on its identity, so does its set in every space of either.
+pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
+    let (a, t) = (&actor.power, &target.power);
+    let server = a.server.is_superset(t.server)
+        && a.reach.is_superset(t.reach)
+        && a.every_space.is_superset(t.every_space);
+    if !server {
+        return false;
+    }
+    match act {
+        Act::Other => true,
+        Act::Identity => actor
+            .spaces
+            .keys()
+            .chain(target.spaces.keys())
+            .all(|space| {
+                let mine = actor.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
+                let theirs = target.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
+                mine.is_superset(theirs)
+            }),
+    }
+}
+
 /// What somebody who is not signed in holds in the space.
 pub fn visitor_permissions(space: &SpaceAccess<'_>) -> PermSet {
     if space.visibility == Visibility::Public {
@@ -388,13 +484,13 @@ pub fn visitor_permissions(space: &SpaceAccess<'_>) -> PermSet {
 
 /// The key a stored server role is looked up by. One of the two places
 /// that turn a store role into a key.
-fn server_key(role: ServerRole) -> Option<&'static str> {
-    role.as_stored()
+fn server_key(role: ServerRole) -> Option<std::borrow::Cow<'static, str>> {
+    role.key()
 }
 
 /// The key a stored space role is looked up by.
-fn space_key(role: SpaceRole) -> Option<&'static str> {
-    role.as_stored()
+fn space_key(role: SpaceRole) -> Option<std::borrow::Cow<'static, str>> {
+    role.key()
 }
 
 /// A boxed future, as the source of roles answers.
@@ -795,6 +891,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_decisions_of_ac_18_for_each_row_of_section_4() {
+        let snap = snapshot(&[], false);
+        let admin = snap.power(ServerRole::Admin, &[]);
+        let manager = snap.power(ServerRole::parse(K4).unwrap(), &[]);
+        let publisher = snap.power(ServerRole::Publisher, &[]);
+        let entry = |key: &str| snap.server(key).unwrap().clone();
+        // Giving a server role: only an account that holds all of it.
+        assert!(may_give_server(&admin, &entry("admin")).is_ok());
+        assert!(may_give_server(&admin, &entry(K4)).is_ok());
+        assert!(may_give_server(&manager, &entry(K4)).is_ok());
+        assert!(may_give_server(&manager, &entry("publisher")).is_ok());
+        let missing = may_give_server(&manager, &entry("admin")).unwrap_err();
+        assert!(missing.0.contains(Perm::ServerRolesManage), "{missing}");
+        // A publisher lacks the manager's server permissions.
+        let missing = may_give_server(&publisher, &entry(K4)).unwrap_err();
+        assert!(
+            missing.to_string().contains("server.users.manage"),
+            "{missing}"
+        );
+        // The reach counts: the auditor's every-space `viewer` set is within a
+        // publisher's reach but not within nothing.
+        assert!(may_give_server(&publisher, &entry(K3)).is_err());
+        assert!(may_give_server(&manager, &entry(K3)).is_err());
+        // Giving a space role: within what the actor holds there.
+        let log_reader = snap.set_of_rule_role(SpaceRole::parse(K2).unwrap());
+        let owner = snap.set_of_rule_role(SpaceRole::Owner);
+        assert!(may_give_space(owner, log_reader).is_ok());
+        assert!(may_give_space(log_reader, owner).is_err());
+        assert!(may_give_space(PermSet::EMPTY, log_reader).is_err());
+        assert!(may_give_space(log_reader, PermSet::EMPTY).is_ok());
+        // Acting on an account: another act counts the server side alone,
+        // an act on its identity every space too.
+        let space = openseat_types::id::SpaceId::new();
+        let holds = |power: Power, here: PermSet| Holdings {
+            power,
+            spaces: [(space, here)].into_iter().collect(),
+        };
+        let actor = holds(manager, PermSet::EMPTY);
+        let plain = holds(snap.power(ServerRole::Viewer, &[]), PermSet::EMPTY);
+        let owns = holds(snap.power(ServerRole::Viewer, &[]), owner);
+        let above = holds(admin, owner);
+        for act in [Act::Other, Act::Identity] {
+            assert!(target_within(&actor, &plain, act), "{act:?}");
+            assert!(!target_within(&actor, &above, act), "{act:?}");
+        }
+        assert!(target_within(&actor, &owns, Act::Other));
+        assert!(!target_within(&actor, &owns, Act::Identity));
+        // An administrator holds everything there is to hold.
+        let admin_actor = holds(admin, owner);
+        assert!(target_within(&admin_actor, &above, Act::Identity));
+        assert!(target_within(&admin_actor, &actor, Act::Identity));
+    }
+
+    #[test]
+    fn a_custom_key_given_to_an_account_and_to_a_rule_is_evaluated() {
+        let snap = snapshot(&[], false);
+        // The account holds the account manager's set by its key.
+        let power = snap.power(ServerRole::parse(K4).unwrap(), &[]);
+        assert!(power.server.contains(Perm::ServerUsersManage));
+        assert!(!power.admin);
+        // A rule holds the log reader's set by its key.
+        let user = openseat_types::id::UserId::new();
+        let rules = [rule(
+            RulePrincipal::User(user),
+            SpaceRole::parse(K2).unwrap(),
+        )];
+        let named = snap.rules_set(user, &[], &rules);
+        assert!(named.contains(Perm::SpaceLogsRead));
+        assert!(!named.contains(Perm::SpaceDeploy));
+    }
+
+    #[test]
     fn a_snapshot_read_from_the_seeded_rows_is_the_seeded_one() {
         assert_eq!(
             RoleSnapshot::from_rows(&seeded_rows(), &[], 1, false),
@@ -940,6 +1108,41 @@ pub(crate) mod tests {
         ));
         let snap = RoleSnapshot::from_rows(&rows, &[], 2, false);
         assert!(snap.server(K5).unwrap().reach.is_empty());
+    }
+
+    #[test]
+    fn a_role_that_reaches_every_space_gives_its_read_permissions_only_unless_it_is_admin() {
+        // Rows that already hold the bad state: a space role used as the
+        // every-space role of a server role holds a permission that writes.
+        let mut rows = seeded_rows();
+        rows.push(row(
+            RoleKind::Space,
+            K2,
+            "deployer",
+            PermSet::of(&[Perm::SpaceOpen, Perm::SpaceLogsRead, Perm::SpaceDeploy]),
+            None,
+            None,
+        ));
+        rows.push(row(
+            RoleKind::Server,
+            K3,
+            "auditor",
+            PermSet::EMPTY,
+            Some("viewer"),
+            Some(K2),
+        ));
+        let snap = RoleSnapshot::from_rows(&rows, &[], 2, false);
+        assert_eq!(
+            snap.server(K3).unwrap().every_space,
+            PermSet::of(&[Perm::SpaceOpen, Perm::SpaceLogsRead])
+        );
+        // `admin` keeps the whole of its every-space role.
+        assert!(
+            snap.server("admin")
+                .unwrap()
+                .every_space
+                .contains(Perm::SpaceDeploy)
+        );
     }
 
     #[test]

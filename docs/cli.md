@@ -449,7 +449,7 @@ space that cannot start as it is.
 | --- | --- |
 | `access show` | Show the visibility and the rules. |
 | `access visibility <VISIBILITY>` | Set who may open the space: `private`, `all_users` or `public`. |
-| `access grant --role <ROLE> (--user <NAME> \| --group <NAME>)` | Give a user or a group a role on the space: `viewer`, `collaborator` or `owner`. |
+| `access grant --role <ROLE> (--user <NAME> \| --group <NAME>)` | Give a user or a group a role on the space: `viewer`, `collaborator`, `owner` or the name of a space role an administrator made. You can give only a role that holds nothing you do not hold in the space. |
 | `access revoke (--user <NAME> \| --group <NAME>)` | Remove the rule of a user or a group. |
 
 ```bash
@@ -664,7 +664,7 @@ set it, and does not send it back.
 | --- | --- |
 | `admin users list [-q <TEXT>]` | List the accounts, or those whose name contains the text. |
 | `admin users show <NAME>` | Show one account. |
-| `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is `viewer`, `publisher` or `admin`. The one-time password is printed once. |
+| `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is the name of a server role: `viewer`, `publisher`, `admin` or one an administrator made. The one-time password is printed once. |
 | `admin users update <NAME>` | Change an account. Your own account cannot be disabled or demoted (`user.self_lockout`; another administrator does it). Options: `--role <ROLE>`, `--email <EMAIL>`, `--no-email`, `--disable` (this ends its sessions), `--enable`, `--reset-password` (prints a new one-time password). |
 | `admin users delete <NAME> [-y]` | Delete an account. Refused with `user.self_lockout` for your own account. Refused while a space it owns, or a deployment, a change or a run it asked for, refers to it; disable the account instead. |
 | `admin users link <NAME> --provider <ID> --subject <SUBJECT> [--remove-password]` | Link an identity at a sign-in provider to an account: the person the provider reports under the subject signs in as it. The subject is the provider's unchanging identifier, not the email address. `--remove-password` removes the account's local password as well. |
@@ -675,7 +675,14 @@ set it, and does not send it back.
 | `admin groups create <NAME> [--member <USER>]...` | Create a group. |
 | `admin groups add <NAME> <USER>...` | Add users to a group. Not for a group that belongs to a sign-in provider; nor is `remove`. |
 | `admin groups remove <NAME> <USER>...` | Remove users from a group. |
+| `admin groups role <NAME> <ROLE>`, `admin groups role <NAME> --none` | Give a group a server role by name, or take its role away. `admin` counts only while `auth.groups_may_hold_admin` is on. |
 | `admin groups delete <NAME>` | Delete a group. |
+| `admin roles list [--kind server\|space]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups and rules. |
+| `admin roles show <NAME> [--kind server\|space]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles) and its holders. A name that both kinds have, such as `viewer`, needs `--kind`; without it the command refuses with exit code 2 and sends nothing. |
+| `admin roles create <NAME> --kind server\|space [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--description <TEXT>]` | Make a role. `--from` starts from the permissions of a role of the same kind. |
+| `admin roles edit <NAME> [--kind ...] [--add <PERMISSION>]... [--remove <PERMISSION>]... [--rename <NAME>] [--reach <ROLE>] [--every-space <ROLE> \| --no-every-space] [--description <TEXT>] [-y]` | Change a role. It shows each permission added or removed and who the role reaches, then asks `Change the role? [y/N]`. The change is sent with the revision that was read, so a role changed by someone else meanwhile is refused with `conflict.revision`. |
+| `admin roles delete <NAME> [--kind ...] [--replace-with <ROLE>] [-y]` | Delete a role. It lists the holders and asks first. A role that is held is refused unless `--replace-with` names a role of the same kind that takes them. |
+| `admin roles permissions` | The permissions a role may hold, server permissions first, with their class and description. |
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
 | `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |

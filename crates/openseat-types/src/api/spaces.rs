@@ -317,6 +317,9 @@ pub struct SpaceSummary {
     /// the space only because of its visibility, and from older Hubs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_role: Option<SpaceRole>,
+    /// The caller's permissions in this space, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub my_permissions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -778,6 +781,7 @@ mod tests {
                 created_at: Some(ts("2026-11-28T12:00:00Z")),
                 revision: 3,
                 my_role: None,
+                my_permissions: Vec::new(),
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",

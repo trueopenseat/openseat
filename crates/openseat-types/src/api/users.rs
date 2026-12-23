@@ -1,6 +1,6 @@
 //! Accounts.
 
-use super::{Method, QueryBuilder, Route, ServerRole, Timestamp, path};
+use super::{Method, QueryBuilder, Route, Timestamp, path};
 use crate::id::UserId;
 use serde::{Deserialize, Serialize};
 
@@ -30,12 +30,24 @@ pub fn user_path(name: &str) -> String {
     path(&GET, &[name])
 }
 
+/// A server role an account holds, and how.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRole {
+    pub name: String,
+    /// `direct`, or `group:<name>`.
+    pub via: String,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: UserId,
     pub name: String,
     pub email: Option<String>,
-    pub role: ServerRole,
+    /// The name of the server role the account holds itself.
+    pub role: String,
+    /// Every server role the account holds, directly and by groups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<HeldRole>,
     pub disabled: bool,
     /// The user signs in next with a one-time password and must replace it.
     pub must_change_password: bool,
@@ -104,7 +116,8 @@ pub struct CreateUser {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    pub role: ServerRole,
+    /// The name of a server role.
+    pub role: String,
 }
 
 /// A partial update: a field that is absent is left alone.
@@ -119,7 +132,7 @@ pub struct UpdateUser {
     )]
     pub email: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<ServerRole>,
+    pub role: Option<String>,
     /// Disabling ends the user's sessions and content sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
@@ -130,6 +143,7 @@ pub struct UpdateUser {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ServerRole;
     use super::super::testing::*;
     use super::*;
     use serde_json::json;
@@ -139,7 +153,8 @@ mod tests {
             id: "0193a5b0-0000-7000-8000-000000000001".parse().unwrap(),
             name: "alice".into(),
             email: Some("alice@example.com".into()),
-            role: ServerRole::Publisher,
+            role: "publisher".into(),
+            roles: Vec::new(),
             disabled: false,
             must_change_password: true,
             mail_off: false,
@@ -151,6 +166,22 @@ mod tests {
             one_time_password: None,
             permissions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_role_is_a_name_and_an_old_client_reads_a_custom_one_as_unknown() {
+        let mut user = alice();
+        user.role = "log-auditors".into();
+        user.roles = vec![HeldRole {
+            name: "log-auditors".into(),
+            via: "group:support".into(),
+        }];
+        let value = serde_json::to_value(&user).unwrap();
+        assert_eq!(value["roles"][0]["via"], "group:support");
+        let back: User = serde_json::from_value(value).unwrap();
+        assert!(back == user);
+        let old: ServerRole = serde_json::from_value(serde_json::json!("log-auditors")).unwrap();
+        assert_eq!(old, ServerRole::Unknown);
     }
 
     #[test]
@@ -185,7 +216,7 @@ mod tests {
             &CreateUser {
                 name: "bob".into(),
                 email: None,
-                role: ServerRole::Viewer,
+                role: "viewer".into(),
             },
             body.clone(),
         );
@@ -205,7 +236,7 @@ mod tests {
         round_trip(
             &UpdateUser {
                 email: Some(None),
-                role: Some(ServerRole::Admin),
+                role: Some("admin".into()),
                 disabled: Some(true),
                 reset_password: true,
             },

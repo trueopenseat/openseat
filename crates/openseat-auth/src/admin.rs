@@ -4,6 +4,7 @@
 
 use crate::access::{self, SpaceAccess};
 use crate::local::{ONE_TIME_PASSWORD_LIFE, OneTimePassword};
+use crate::permissions::Act;
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
     AccessRule, Group, LOCAL_SOURCE, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
@@ -49,13 +50,22 @@ pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
     }
 }
 
-pub(crate) fn require_admin(actor: &Principal) -> Result<()> {
-    if access::holds_admin(&actor.subject()) && actor.allows(Needed::Admin, None) {
+/// Refuses unless the actor holds the server permission `perm` and the
+/// credential's scope covers it.
+pub(crate) fn require(actor: &Principal, perm: Perm) -> Result<()> {
+    let holds = access::server_permissions(&actor.subject()).contains(perm);
+    let covered = openseat_types::permissions::ScopeGrant::of_scopes(actor.scopes.as_deref())
+        .covers(None)
+        .contains(perm);
+    if holds && covered {
         Ok(())
     } else {
         Err(Error::new(
             ErrorCode::AuthForbidden,
-            "Only an administrator, with a token that has the `admin` scope, may do this.",
+            format!(
+                "You need the permission `{perm}` to do this, with a token whose scope covers \
+                 it. Ask an administrator."
+            ),
         ))
     }
 }
@@ -95,7 +105,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         email: Option<&str>,
         role: ServerRole,
     ) -> Result<OneTimePassword> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
+        self.require_give_server(actor, role, "user.create", name)?;
         let created = self.insert_user(name, email, role).await?;
         self.record(
             self.event_by("user.created", actor)
@@ -112,7 +123,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         user: UserId,
         revision: i64,
     ) -> Result<OneTimePassword> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
+        if let Some(target) = self.inner.store.user(user).await.map_err(db)? {
+            self.require_target_within(
+                actor,
+                user,
+                &target.name,
+                Act::Identity,
+                "user.reset_password",
+            )
+            .await?;
+        }
         let store = &self.inner.store;
         let Some(mut user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
@@ -241,9 +262,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         revision: i64,
         change: UserChange,
     ) -> Result<User> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let (was, mut user) = self.changed_user(actor, user, &change).await?;
+        // AC-18: the account holds nothing the actor does not, and a new
+        // role is one the actor holds.
+        self.require_target_within(actor, was.id, &was.name, Act::Other, "user.update")
+            .await?;
+        if let Some(role) = change.role.filter(|role| *role != was.role) {
+            self.require_give_server(actor, role, "user.update", &was.name)?;
+        }
         let was_disabled = was.disabled;
         user.revision = revision;
         user.updated_at = self.now();
@@ -275,7 +303,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// of the run is kept (`runs_kept`). No one deletes their own account
     /// (`user.self_lockout`).
     pub async fn delete_user(&self, actor: &Principal, user: UserId, revision: i64) -> Result<()> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Ok(());
@@ -283,6 +311,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if actor.user.id == user.id {
             return Err(Self::self_lockout());
         }
+        self.require_target_within(actor, user.id, &user.name, Act::Other, "user.delete")
+            .await?;
         let is_admin = user.role == ServerRole::Admin && !user.disabled;
         if is_admin && !self.another_admin_exists(user.id).await? {
             return Err(Self::last_admin());
@@ -321,7 +351,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// configured provider yields: the provider's group of that name is
     /// created at a sign-in if it does not exist, and a group has one
     /// source.
-    fn not_a_provider_group_name(&self, name: &str) -> Result<()> {
+    pub(crate) fn not_a_provider_group_name(&self, name: &str) -> Result<()> {
         let owner = self
             .inner
             .providers
@@ -366,9 +396,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         name: &str,
         members: &[UserId],
     ) -> Result<Group> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerGroupsManage)?;
         check_name("group", name)?;
         self.not_a_provider_group_name(name)?;
+        // A new group holds no role and is named by no rule, so its members
+        // gain nothing by it.
         let now = self.now();
         let group = Group {
             id: GroupId::new(),
@@ -402,13 +434,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         name: &str,
         members: &[UserId],
     ) -> Result<Group> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerGroupsManage)?;
         check_name("group", name)?;
         let store = &self.inner.store;
         let Some(mut group) = store.group(group).await.map_err(db)? else {
             return Err(not_found("group"));
         };
         require_local_group(&group)?;
+        self.check_member_change(actor, &group, members).await?;
         if group.name != name {
             self.not_a_provider_group_name(name)?;
         }
@@ -437,11 +470,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         group: GroupId,
         revision: i64,
     ) -> Result<()> {
-        require_admin(actor)?;
+        require(actor, Perm::ServerGroupsManage)?;
         let store = &self.inner.store;
         let Some(group) = store.group(group).await.map_err(db)? else {
             return Ok(());
         };
+        // Deleting a group takes what it gives away, as leaving it does: an
+        // administrator who holds `admin` only through it keeps it.
+        if crate::access::holds_admin(&actor.subject())
+            && actor.groups.iter().any(|g| g.id == group.id)
+            && !self.admin_without(actor, group.id)
+        {
+            return Err(Self::self_lockout());
+        }
         store.delete_group(group.id, revision).await.map_err(db)?;
         self.inner.cache.invalidate_all();
         self.record(
@@ -484,6 +525,28 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ErrorCode::RoleNotFound,
                 "A rule names a role this release does not know.",
             ));
+        }
+        // AC-18: a rule added or changed gives a role the actor holds in
+        // the space, and a rule changed or removed holds none beyond it.
+        let here = access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current));
+        let name = space.name.to_string();
+        for (principal, role) in rules {
+            let was = current.iter().find(|r| r.principal == *principal);
+            if was.map(|r| r.role) != Some(*role) {
+                self.require_give_space(actor, here, *role, "access.set", &name)?;
+            }
+        }
+        for rule in &current {
+            let now = rules.iter().find(|(p, _)| *p == rule.principal);
+            if now.map(|(_, role)| *role) != Some(rule.role) {
+                self.require_give_space(actor, here, rule.role, "access.set", &name)?;
+            }
+        }
+        // Every account (or everyone) holds the `viewer` role in a space
+        // that is open to all users or public: moving a space to or from
+        // that is a grant or a removal of it, with the same check.
+        if crate::permissions::visibility_moves_open(space.visibility, visibility) {
+            self.require_give_space(actor, here, SpaceRole::Viewer, "access.set", &name)?;
         }
         let mut seen = HashSet::new();
         for (principal, _) in rules {

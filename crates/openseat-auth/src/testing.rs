@@ -122,6 +122,26 @@ pub async fn hub() -> Hub {
     hub_with(config()).await
 }
 
+/// A Hub with one `oidc` provider, `corp`, that creates every account and
+/// gives them the role named `default_role`.
+pub async fn hub_with_provider(default_role: &str) -> Hub {
+    let config: openseat_types::config::ProviderConfig =
+        serde_json::from_value(serde_json::json!({
+            "id": "corp", "name": "Example Corp", "type": "oidc",
+            "issuer": "https://idp.example.test", "client_id": "hub",
+            "client_secret_file": "/nonexistent",
+            "create_accounts": "always", "default_role": default_role,
+        }))
+        .unwrap();
+    let mut auth = self::config();
+    auth.providers.push(crate::provider::ProviderSetup {
+        config,
+        client_secret: Ok("secret".to_owned()),
+        metadata: None,
+    });
+    hub_with(auth).await
+}
+
 pub async fn hub_with(config: AuthConfig) -> Hub {
     let dir = tempfile::tempdir().unwrap();
     let store = openseat_store::testing_postgres::store_at(&dir.path().join("hub.db"), T0).await;
@@ -177,6 +197,45 @@ impl Hub {
             signer: Arc::clone(&self.signer),
             dir: Arc::clone(&self.dir),
         }
+    }
+
+    /// A live member of the release with this serial, named `old-node`: a
+    /// node that has joined and not ended. Its id is answered; end it with
+    /// `leave_member`.
+    pub async fn member_of_release(&self, serial: u32) -> openseat_store::model::NodeId {
+        use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
+        use openseat_store::repo::MemberRepo;
+        let id = NodeId("old-node-id".to_owned());
+        let joined = self
+            .store
+            .join_member(
+                &NewMember {
+                    id: id.clone(),
+                    name: "old-node".to_owned(),
+                    release: Release {
+                        text: "test".to_owned(),
+                        serial,
+                    },
+                    platform: "test".to_owned(),
+                    fingerprints: std::collections::BTreeMap::new(),
+                    host: HostMark {
+                        boot_id: "test".to_owned(),
+                        lock_dev: 0,
+                        lock_ino: 0,
+                        pid: std::process::id(),
+                        process_started: 0,
+                    },
+                    proof: "test".to_owned(),
+                },
+                &JoinRule {
+                    node_timeout: std::time::Duration::from_secs(30),
+                    succeeds: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+        id
     }
 
     /// An account whose password is [`PASSWORD`].

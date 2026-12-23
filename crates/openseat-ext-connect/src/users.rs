@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 /// `publisher` if it may create spaces, `viewer` otherwise. An older Hub
 /// sends no permissions, and then the role of the account decides.
 fn user_role(user: &User) -> &'static str {
-    use openseat_types::api::ServerRole;
     if !user.permissions.is_empty() {
         let holds = |name: &str| user.permissions.iter().any(|p| p == name);
         return if holds("server.roles.manage") {
@@ -26,10 +25,12 @@ fn user_role(user: &User) -> &'static str {
             "viewer"
         };
     }
-    match user.role {
-        ServerRole::Admin => "administrator",
-        ServerRole::Publisher => "publisher",
-        ServerRole::Viewer | ServerRole::Unknown => "viewer",
+    // Only the seeded names mean anything to Connect; a role an
+    // administrator made is a viewer there.
+    match user.role.as_str() {
+        "admin" => "administrator",
+        "publisher" => "publisher",
+        _ => "viewer",
     }
 }
 
@@ -82,7 +83,6 @@ fn unreadable() -> ConnectError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openseat_types::api::ServerRole;
     use serde_json::json;
 
     #[test]
@@ -100,9 +100,9 @@ mod tests {
             "updated_at": "2026-11-29T12:00:00Z"
         }))
         .unwrap();
-        assert_eq!(user.role, ServerRole::Unknown);
+        assert_eq!(user.role, "log-reader");
         assert_eq!(user_role(&user), "viewer");
-        user.role = ServerRole::Admin;
+        user.role = "admin".into();
         assert_eq!(user_role(&user), "administrator");
     }
 
@@ -153,7 +153,7 @@ mod tests {
         );
         assert_eq!(named(&mut user, &with(&[])), "viewer");
         // An older Hub sends no permissions: the role decides.
-        user.role = ServerRole::Admin;
+        user.role = "admin".into();
         assert_eq!(named(&mut user, &[]), "administrator");
     }
 }

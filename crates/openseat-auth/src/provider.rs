@@ -327,6 +327,8 @@ pub(crate) struct External {
     /// Why the provider must not be used: what the database holds does
     /// not fit the configuration.
     fault: Mutex<Option<String>>,
+    /// The default role names already logged as missing.
+    default_missing: Mutex<Vec<String>>,
 }
 
 impl External {
@@ -365,6 +367,7 @@ impl External {
                     discovery: DiscoveryCache::default(),
                     keys: tokio::sync::Mutex::new(KeyCache::default()),
                     fault: Mutex::new(None),
+                    default_missing: Mutex::new(Vec::new()),
                 })
             })
             .collect()
@@ -372,6 +375,22 @@ impl External {
 
     pub(crate) fn id(&self) -> &str {
         &self.config.id
+    }
+
+    /// True the first time this provider is seen with this default role
+    /// name missing. Remembers at most 16 names.
+    pub(crate) fn note_default_missing(&self, name: &str) -> bool {
+        let mut seen = self
+            .default_missing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.iter().any(|n| n == name) {
+            return false;
+        }
+        if seen.len() < 16 {
+            seen.push(name.to_owned());
+        }
+        true
     }
 
     pub(crate) fn set_fault(&self, why: Option<String>) {

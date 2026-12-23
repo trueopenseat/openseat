@@ -14,7 +14,7 @@ use openseat_types::api::tokens::TokenForm;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId,
     ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, InvalidId, MailId,
-    OutputId, RebuildId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
+    OutputId, RebuildId, RoleId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::permissions::{Kind as PermKind, Perm, PermSet, RoleKind};
@@ -23,6 +23,7 @@ pub use openseat_types::podman::StoredUid;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use openseat_types::{ErrorCode, Fault};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -53,34 +54,45 @@ macro_rules! text_enum {
     };
 }
 
-/// Defines a role stored as text: the three words of this release, and
-/// `Unknown` for any other text, which a newer release may have written.
-/// `Unknown` is read, shown and kept, and never written.
+/// Defines a role stored as text: the words of this release, a role made by
+/// an administrator (its key is a canonical UUID), and `Unknown` for any
+/// other text, which a newer release may have written. `Unknown` is read,
+/// shown and kept, and never written.
 macro_rules! role_enum {
     ($(#[$doc:meta])* $name:ident, $kind:literal { $( $variant:ident => $text:literal ),* $(,)? }) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name {
             $( $variant, )*
+            /// A role an administrator made.
+            Custom(RoleId),
             /// A role key this release does not know. It gives no access.
             Unknown,
         }
 
         impl $name {
-            /// The word, for display and event details only: `unknown` for
-            /// `Unknown`. A write uses [`Self::as_stored`].
-            pub const fn as_str(self) -> &'static str {
-                match self { $( $name::$variant => $text, )* $name::Unknown => "unknown" }
+            /// The key as text, for display and event details only:
+            /// `unknown` for `Unknown`. A write uses [`Self::key`].
+            pub fn as_str(&self) -> Cow<'static, str> {
+                self.key().unwrap_or(Cow::Borrowed("unknown"))
             }
 
-            /// The text a write stores: `None` for `Unknown`.
-            pub const fn as_stored(self) -> Option<&'static str> {
-                match self { $( $name::$variant => Some($text), )* $name::Unknown => None }
+            /// The text a write stores: the word, the UUID's text, or `None`
+            /// for `Unknown`, which keeps the stored value.
+            pub fn key(&self) -> Option<Cow<'static, str>> {
+                match self {
+                    $( $name::$variant => Some(Cow::Borrowed($text)), )*
+                    $name::Custom(id) => Some(Cow::Owned(id.to_string())),
+                    $name::Unknown => None,
+                }
             }
 
-            /// One of the three words; never `Unknown`.
+            /// One of the words, or a canonical UUID; never `Unknown`.
             pub fn parse(text: &str) -> Option<Self> {
-                match text { $( $text => Some($name::$variant), )* _ => None }
+                match text {
+                    $( $text => Some($name::$variant), )*
+                    other => other.parse::<RoleId>().ok().map($name::Custom),
+                }
             }
 
             /// The role of a stored text. Never fails: any other text is
@@ -2924,7 +2936,14 @@ mod role_tests {
         assert!(!note_unknown_role("server", &key));
         assert!(note_unknown_role("space", &key));
         assert_eq!(ServerRole::from_stored("viewer"), ServerRole::Viewer);
-        for text in ["unknown", "Admin", " admin", "", K1] {
+        for text in [
+            "unknown",
+            "Admin",
+            " admin",
+            "",
+            &K1.to_uppercase(),
+            "0193e9a27c417d3e9b8a4f2c1d0e5a61",
+        ] {
             assert_eq!(
                 ServerRole::from_stored(text),
                 ServerRole::Unknown,
@@ -2933,8 +2952,13 @@ mod role_tests {
             assert_eq!(SpaceRole::from_stored(text), SpaceRole::Unknown, "{text:?}");
         }
         assert_eq!(ServerRole::parse("unknown"), None);
-        assert_eq!(ServerRole::Unknown.as_stored(), None);
-        assert_eq!(ServerRole::Admin.as_stored(), Some("admin"));
+        assert_eq!(ServerRole::Unknown.key(), None);
+        assert_eq!(ServerRole::Admin.key().as_deref(), Some("admin"));
+        // A canonical UUID is a role an administrator made, and keeps its text.
+        let custom = ServerRole::from_stored(K1);
+        assert!(matches!(custom, ServerRole::Custom(_)));
+        assert_eq!(custom.key().as_deref(), Some(K1));
+        assert_eq!(SpaceRole::from_stored(K1).as_str(), K1);
         assert_eq!(SpaceRole::Unknown.as_str(), "unknown");
     }
 }

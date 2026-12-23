@@ -286,6 +286,7 @@ async fn summary_out(
     app: &App,
     space: model::Space,
     my_role: Option<SpaceRole>,
+    my_permissions: Vec<String>,
 ) -> ApiResult<SpaceSummary> {
     let state = match job_of(app, &space).await? {
         Some(job) => job.state,
@@ -308,6 +309,7 @@ async fn summary_out(
         created_at: Some(Timestamp::from_millis(space.created_at)),
         revision: space.revision,
         my_role,
+        my_permissions,
     })
 }
 
@@ -397,7 +399,7 @@ fn role_out(role: StoredRole) -> SpaceRole {
         StoredRole::Owner => SpaceRole::Owner,
         StoredRole::Collaborator => SpaceRole::Collaborator,
         StoredRole::Viewer => SpaceRole::Viewer,
-        StoredRole::Unknown => SpaceRole::Unknown,
+        StoredRole::Unknown | StoredRole::Custom(_) => SpaceRole::Unknown,
     }
 }
 
@@ -438,7 +440,7 @@ pub async fn list_for(
     for rule in app.store.list_access_rules_of_user(subject.user_id).await? {
         rules.entry(rule.space_id).or_default().push(rule);
     }
-    let mut visible: Vec<(model::Space, Option<SpaceRole>)> = Vec::new();
+    let mut visible: Vec<(model::Space, Option<SpaceRole>, Vec<String>)> = Vec::new();
     for space in candidates {
         if query
             .content_type
@@ -501,12 +503,14 @@ pub async fn list_for(
             continue;
         }
         let role = access::my_role(&subject, &access).map(role_out);
-        visible.push((space, role));
+        let mut mine: Vec<String> = held.names().into_iter().map(str::to_owned).collect();
+        mine.sort();
+        visible.push((space, role, mine));
     }
-    visible.sort_by(|(a, _), (b, _)| order(sort, order_key(sort, a), order_key(sort, b)));
+    visible.sort_by(|(a, _, _), (b, _, _)| order(sort, order_key(sort, a), order_key(sort, b)));
     if let Some(after) = query.after.as_deref() {
         let (time, name) = read_after(sort, after)?;
-        visible.retain(|(space, _)| {
+        visible.retain(|(space, _, _)| {
             order(sort, order_key(sort, space), (time, name.as_str())).is_gt()
         });
     }
@@ -516,10 +520,10 @@ pub async fn list_for(
     let next = visible
         .last()
         .filter(|_| more)
-        .map(|(space, _)| page_key(sort, space));
+        .map(|(space, _, _)| page_key(sort, space));
     let mut items = Vec::with_capacity(visible.len());
-    for (space, role) in visible {
-        items.push(summary_out(app, space, role).await?);
+    for (space, role, mine) in visible {
+        items.push(summary_out(app, space, role, mine).await?);
     }
     Ok(Page { items, next })
 }

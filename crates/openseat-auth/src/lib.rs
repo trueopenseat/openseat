@@ -10,6 +10,7 @@ pub mod admin;
 pub mod cache;
 pub mod dashboard;
 pub mod device;
+mod escalation;
 pub mod flow;
 pub mod follow;
 pub mod limit;
@@ -24,6 +25,8 @@ pub mod proof;
 pub mod provider;
 pub mod recipients;
 pub mod review;
+mod roles;
+pub use roles::{Moved, NewRole, RoleChange};
 pub mod saml;
 pub mod saml_flow;
 pub mod session;
@@ -170,6 +173,8 @@ pub struct AuthConfig {
     /// `extensions.connect.enabled`: whether tokens of Posit Connect's
     /// form may be created and used (on the extension's routes only).
     pub connect_tokens: bool,
+    /// `auth.groups_may_hold_admin`: whether a group's `admin` role counts.
+    pub groups_may_hold_admin: bool,
 }
 
 /// The most passwords hashed at once, however many processors there are.
@@ -202,6 +207,7 @@ impl AuthConfig {
             providers: Vec::new(),
             token_max_lifetime: Duration::from_secs(365 * 24 * 60 * 60),
             connect_tokens: false,
+            groups_may_hold_admin: false,
         }
     }
 }
@@ -431,12 +437,24 @@ pub(crate) struct Inner<S> {
     pub(crate) saml_checks: Arc<tokio::sync::Semaphore>,
     /// Caps the events of refused SAML responses.
     pub(crate) refusal_events: limit::EventCap,
+    /// Caps the events of refusals to give more than one holds.
+    pub(crate) denied_events: limit::EventCap,
     /// What the cap on waiting device codes did.
     pub(crate) evictions: device::Evictions,
     /// The provider of host accounts, if one is configured.
     pub(crate) pam: Option<pam::Host>,
     /// The snapshot of the roles every check evaluates from.
     pub(crate) roles: Arc<RoleWatch>,
+}
+
+/// What [`Auth::spaces_opened_now`] answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpacesOpened {
+    /// For each space asked: whether the account may open it, or `None`
+    /// when the space is gone.
+    pub opened: Vec<Option<bool>>,
+    /// Whether the account's roles let it open every space.
+    pub reaches_all: bool,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -466,7 +484,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let dummy_hash = hasher.hash(&random_value()?)?;
         let roles = Arc::new(RoleWatch::new(
             i64::try_from(config.max_stale.max(config.cache_ttl).as_millis()).unwrap_or(i64::MAX),
-            false,
+            config.groups_may_hold_admin,
         ));
         let cache = AccessCache::new(
             StoreSource(store.clone()),
@@ -501,6 +519,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 acs_posts: limit::StartLimiter::default(),
                 saml_checks: Arc::new(tokio::sync::Semaphore::new(saml_flow::CHECKS_AT_ONCE)),
                 refusal_events: limit::EventCap::default(),
+                denied_events: limit::EventCap::default(),
                 evictions: device::Evictions::default(),
                 pam,
                 roles,
@@ -627,6 +646,91 @@ impl<S: Store + Clone + 'static> Auth<S> {
             },
         };
         Ok(Some((server, in_space)))
+    }
+
+    /// Which of these spaces the account may open now, by its roles: the
+    /// account and its groups are read once, each space with its rules
+    /// once. A space that is gone is `None` in its place. `reaches_all` is
+    /// whether the roles let the account open every space, those that are
+    /// gone too. `None` when the account is gone or disabled. Like
+    /// [`Auth::user_permissions_now`], this ignores the scope of any token.
+    pub async fn spaces_opened_now(
+        &self,
+        user: UserId,
+        spaces: &[openseat_types::id::SpaceId],
+    ) -> Result<Option<SpacesOpened>> {
+        let store = &self.inner.store;
+        let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
+            return Ok(None);
+        };
+        let groups = store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        let reaches_all = access::power(&subject)
+            .every_space
+            .contains(openseat_types::permissions::Perm::SpaceOpen);
+        let mut opened = Vec::with_capacity(spaces.len());
+        for id in spaces {
+            opened.push(match store.space(*id).await.map_err(db)? {
+                None => None,
+                Some(space) => {
+                    let rules = store.list_access_rules(space.id).await.map_err(db)?;
+                    Some(
+                        access::space_permissions(
+                            &subject,
+                            &access::SpaceAccess::of(&space, &rules),
+                        )
+                        .contains(openseat_types::permissions::Perm::SpaceOpen),
+                    )
+                }
+            });
+        }
+        Ok(Some(SpacesOpened {
+            opened,
+            reaches_all,
+        }))
+    }
+
+    /// Whether the account may set the space's visibility to `to` by the
+    /// rule `set_access` applies (AC-18): a move between private and open
+    /// gives or takes the `viewer` role from everyone, so the account must
+    /// hold what that role holds in the space. `None` when the account or
+    /// the space is gone, or the account is disabled. Ignores the scope of
+    /// any token, like [`Auth::user_permissions_now`].
+    pub async fn may_set_visibility_now(
+        &self,
+        user: UserId,
+        space: openseat_types::id::SpaceId,
+        to: openseat_types::project::Visibility,
+    ) -> Result<Option<bool>> {
+        let store = &self.inner.store;
+        let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
+            return Ok(None);
+        };
+        let Some(space) = store.space(space).await.map_err(db)? else {
+            return Ok(None);
+        };
+        if !permissions::visibility_moves_open(space.visibility, to) {
+            return Ok(Some(true));
+        }
+        let groups = store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let roles = self.roles()?;
+        let subject = Subject::new(user.id, user.role, groups, Arc::clone(&roles));
+        let rules = store.list_access_rules(space.id).await.map_err(db)?;
+        let here = access::space_permissions(&subject, &access::SpaceAccess::of(&space, &rules));
+        let viewer = roles.set_of_rule_role(openseat_store::model::SpaceRole::Viewer);
+        Ok(Some(permissions::may_give_space(here, viewer).is_ok()))
     }
 
     /// The watch the snapshot is held in, for the parts of the Hub that
@@ -883,6 +987,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .map_err(db)?;
         store.delete_expired_saml_rows(now).await.map_err(db)?;
         self.record_passed_refusal_counts();
+        self.record_passed_denied_counts();
         self.record_passed_host_refusal_counts();
         Ok(())
     }

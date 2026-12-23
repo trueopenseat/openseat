@@ -124,9 +124,10 @@ pub fn table() -> &'static [Row] {
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
         groups as t_groups, hooks as t_hooks, hub_socket as t_hub, identities as t_identities,
         instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
-        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, runs as t_runs,
-        schedules as t_schedules, secrets as t_secrets, sources as t_sources, spaces as t_spaces,
-        tokens as t_tokens, users as t_users, variants as t_variants, versions as t_versions,
+        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, roles as t_roles,
+        runs as t_runs, schedules as t_schedules, secrets as t_secrets, sources as t_sources,
+        spaces as t_spaces, tokens as t_tokens, users as t_users, variants as t_variants,
+        versions as t_versions,
     };
     &[
         row!(t_meta::GET, Need::Open, Dash::Open),
@@ -444,6 +445,28 @@ pub fn table() -> &'static [Row] {
             Dash::Review
         ),
         row!(
+            t_roles::PERMISSIONS,
+            Need::Account(Perm::AccountRead),
+            Dash::Read
+        ),
+        row!(t_roles::LIST, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead]),
+        row!(t_roles::GET, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead]),
+        row!(
+            t_roles::CREATE,
+            Need::Server(Perm::ServerRolesManage),
+            Dash::Review
+        ),
+        row!(
+            t_roles::UPDATE,
+            Need::Server(Perm::ServerRolesManage),
+            Dash::Review
+        ),
+        row!(
+            t_roles::DELETE,
+            Need::Server(Perm::ServerRolesManage),
+            Dash::Review
+        ),
+        row!(
             t_integrations::CREATE,
             Need::Server(Perm::ServerIntegrationsManage),
             Dash::Review
@@ -688,7 +711,20 @@ mod tests {
 
     #[test]
     fn the_dashboard_column_is_the_old_table() {
-        assert_eq!(old_dashboard::table().len(), table().len());
+        // The routes made since the old table have no row in it: they are
+        // the oracle's `ADDED`, and their column is read here.
+        assert_eq!(
+            old_dashboard::table().len() + oracle::ADDED.len(),
+            table().len()
+        );
+        for route in oracle::ADDED {
+            let want = if route.method == Method::Get {
+                Dash::Read
+            } else {
+                Dash::Review
+            };
+            assert_eq!(row_for(route).dashboard, want, "{}", route.path);
+        }
         for e in old_dashboard::table() {
             let row = row_for(&e.route);
             let want = match e.rule {
@@ -782,6 +818,8 @@ mod tests {
             (types::runs::GET, &[SpaceOutputsRead]),
             (types::runs::LOG, &[SpaceOutputsRead]),
             (types::reviews::CREATE, &[SpaceDeploy, SpaceAccessManage]),
+            (types::roles::LIST, &[ServerUsersRead]),
+            (types::roles::GET, &[ServerUsersRead]),
         ];
         let with_also: Vec<_> = table().iter().filter(|r| !r.also.is_empty()).collect();
         assert_eq!(with_also.len(), want.len());
@@ -797,6 +835,9 @@ mod tests {
     /// person is now, when it is carried out). A line that is not here fails
     /// the scan: it is a check by hand, or it is named here with its reason.
     const NOT_A_CHECK: &[(&str, &str)] = &[
+        // A field of the answer that lists the server roles reaching a
+        // space; nothing is decided by it.
+        ("access.rs", "every_space_roles"),
         ("spaces.rs", "viewer == space.owner_id"),
         ("spaces.rs", "o != space.owner_id"),
         ("reviews.rs", "caller.user_id() == space.owner_id"),

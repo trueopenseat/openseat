@@ -3094,6 +3094,13 @@ async fn an_update_keeps_the_permissions_this_release_does_not_know() {
 }
 
 #[tokio::test]
+async fn other_text_still_reads_as_unknown_and_is_kept() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    conformance::roles::other_text_still_reads_as_unknown_and_is_kept(&store).await;
+}
+
+#[tokio::test]
 async fn the_groups_that_hold_a_server_role_are_listed() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

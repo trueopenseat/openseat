@@ -1,0 +1,527 @@
+//! `admin roles`: the roles of the server and of spaces, and the
+//! permission catalogue they are made from (design `roles.md`, §8).
+
+use super::{Ctx, parse_word};
+use crate::client::Client;
+use crate::output::{self, Failure, Result, opt, table};
+use openseat_types::api::roles::{
+    self, CreateRole, DeleteRoleQuery, Moved, PermissionOut, Role, RoleHolders, RoleListQuery,
+    UpdateRole, kind_word, role_path,
+};
+use openseat_types::api::{Method, Page};
+use openseat_types::permissions::RoleKind;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(clap::Subcommand)]
+pub enum RolesCommand {
+    /// List the roles, with how many permissions each holds and who holds
+    /// it.
+    List {
+        /// Only roles of this kind: server or space.
+        #[arg(long, value_parser = parse_word::<RoleKind>)]
+        kind: Option<RoleKind>,
+    },
+    /// Show one role: its permissions with their descriptions, its reach
+    /// and every-space role, and who holds it.
+    Show {
+        name: String,
+        /// server or space. Needed for a name that both kinds have, such
+        /// as `viewer`.
+        #[arg(long, value_parser = parse_word::<RoleKind>)]
+        kind: Option<RoleKind>,
+    },
+    /// Make a role.
+    Create {
+        name: String,
+        /// server or space.
+        #[arg(long, value_parser = parse_word::<RoleKind>)]
+        kind: RoleKind,
+        /// A permission the role holds; may be repeated.
+        #[arg(long = "permission", value_name = "PERMISSION")]
+        permissions: Vec<String>,
+        /// Start from the permissions of this role of the same kind.
+        #[arg(long, value_name = "ROLE")]
+        from: Option<String>,
+        /// A server role's reach: the space role that bounds what it may
+        /// hold in a space, or `*`. The space role `viewer` when absent.
+        #[arg(long, value_name = "ROLE")]
+        reach: Option<String>,
+        /// A server role's every-space role: the space role it gives in
+        /// every space, private ones too. Read permissions only.
+        #[arg(long, value_name = "ROLE")]
+        every_space: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+    },
+    /// Change a role. It shows what changes and who it reaches, then asks.
+    Edit {
+        name: String,
+        /// server or space. Needed for a name that both kinds have.
+        #[arg(long, value_parser = parse_word::<RoleKind>)]
+        kind: Option<RoleKind>,
+        /// A permission to add; may be repeated.
+        #[arg(long = "add", value_name = "PERMISSION")]
+        add: Vec<String>,
+        /// A permission to remove; may be repeated.
+        #[arg(long = "remove", value_name = "PERMISSION")]
+        remove: Vec<String>,
+        /// A new name. A role that comes with the Hub keeps its name.
+        #[arg(long, value_name = "NAME")]
+        rename: Option<String>,
+        #[arg(long, value_name = "ROLE")]
+        reach: Option<String>,
+        #[arg(long, value_name = "ROLE", conflicts_with = "no_every_space")]
+        every_space: Option<String>,
+        /// Take the every-space role away.
+        #[arg(long)]
+        no_every_space: bool,
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Do not ask to confirm.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Delete a role. Without `--replace-with`, a role that is held is
+    /// refused.
+    Delete {
+        name: String,
+        /// server or space. Needed for a name that both kinds have.
+        #[arg(long, value_parser = parse_word::<RoleKind>)]
+        kind: Option<RoleKind>,
+        /// A role of the same kind that takes everything that holds this
+        /// one.
+        #[arg(long, value_name = "ROLE")]
+        replace_with: Option<String>,
+        /// Do not ask to confirm.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// The permissions a role may hold, by kind, with their class and
+    /// description.
+    Permissions,
+}
+
+fn plural(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// `1 account, 2 groups, 3 rules`.
+fn holders_text(held: &RoleHolders) -> String {
+    format!(
+        "{}, {}, {}",
+        plural(held.users, "account", "accounts"),
+        plural(held.groups, "group", "groups"),
+        plural(held.rules, "rule", "rules")
+    )
+}
+
+/// `1 account, 2 groups and 3 rules`.
+fn moved_text(moved: &Moved) -> String {
+    format!(
+        "{}, {} and {}",
+        plural(moved.users, "account", "accounts"),
+        plural(moved.groups, "group", "groups"),
+        plural(moved.rules, "rule", "rules")
+    )
+}
+
+fn catalogue(client: &Client) -> Result<Vec<PermissionOut>> {
+    let page: Page<PermissionOut> = client.get(roles::PERMISSIONS.path)?;
+    Ok(page.items)
+}
+
+fn descriptions(client: &Client) -> Result<BTreeMap<String, String>> {
+    Ok(catalogue(client)?
+        .into_iter()
+        .map(|p| (p.name, p.description))
+        .collect())
+}
+
+/// The role of this name: of the kind given, or of the only kind that has
+/// the name.
+fn resolve(client: &Client, name: &str, kind: Option<RoleKind>) -> Result<Role> {
+    if let Some(kind) = kind {
+        return client.get(&role_path(kind, name));
+    }
+    let page: Page<Role> = client.get(roles::LIST.path)?;
+    let mut found: Vec<Role> = page.items.into_iter().filter(|r| r.name == name).collect();
+    match found.len() {
+        0 => Err(Failure::usage(format!(
+            "there is no role named `{}`; `openseat admin roles list` lists them",
+            output::clean(name)
+        ))),
+        1 => Ok(found.remove(0)),
+        _ => Err(Failure::usage(format!(
+            "`{}` is a server role and a space role. Say which with `--kind server` or `--kind space`.",
+            output::clean(name)
+        ))),
+    }
+}
+
+fn print_role(role: &Role, described: &BTreeMap<String, String>) {
+    println!("role:        {}", output::clean(&role.name));
+    println!("kind:        {}", kind_word(role.kind));
+    if !role.description.is_empty() {
+        println!("description: {}", output::clean(&role.description));
+    }
+    println!("revision:    {}", role.revision);
+    if role.locked {
+        println!("It holds every permission and cannot be changed.");
+    } else if role.seeded {
+        println!("It comes with the Hub: it keeps its name and is not deleted.");
+    }
+    if role.kind == RoleKind::Server {
+        println!("reach:       {}", output::clean(&opt(role.reach.as_ref())));
+        println!(
+            "every space: {}",
+            output::clean(&opt(role.every_space.as_ref()))
+        );
+    }
+    if let Some(held) = &role.holders {
+        let mut text = holders_text(held);
+        if held.rules > 0 {
+            text.push_str(&format!(" in {}", plural(held.spaces, "space", "spaces")));
+        }
+        println!("holders:     {text}");
+    }
+    println!("permissions:");
+    if role.permissions.iter().any(|p| p == "*") {
+        println!("  all");
+    }
+    for name in role.permissions.iter().filter(|p| *p != "*") {
+        let text = described.get(name).map_or("", String::as_str);
+        println!("  {}  {}", output::clean(name), output::clean(text));
+    }
+}
+
+fn list(ctx: &Ctx, kind: Option<RoleKind>) -> Result<()> {
+    let client = ctx.client()?;
+    let page: Page<Role> = client.get(&format!(
+        "{}{}",
+        roles::LIST.path,
+        RoleListQuery { kind }.to_query()
+    ))?;
+    ctx.out.emit(&page, || {
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(|r| {
+                vec![
+                    r.name.clone(),
+                    kind_word(r.kind).to_owned(),
+                    if r.permissions.iter().any(|p| p == "*") {
+                        "all".to_owned()
+                    } else {
+                        r.permissions.len().to_string()
+                    },
+                    r.holders
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), holders_text),
+                ]
+            })
+            .collect();
+        table(&["NAME", "KIND", "PERMISSIONS", "HOLDERS"], &rows);
+    });
+    Ok(())
+}
+
+fn show(ctx: &Ctx, name: &str, kind: Option<RoleKind>) -> Result<()> {
+    let client = ctx.client()?;
+    let role = resolve(&client, name, kind)?;
+    let described = descriptions(&client)?;
+    ctx.out.emit(&role, || print_role(&role, &described));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create(
+    ctx: &Ctx,
+    name: String,
+    kind: RoleKind,
+    permissions: Vec<String>,
+    from: Option<String>,
+    reach: Option<String>,
+    every_space: Option<String>,
+    description: Option<String>,
+) -> Result<()> {
+    let client = ctx.client()?;
+    let mut set: BTreeSet<String> = permissions.into_iter().collect();
+    if let Some(from) = from {
+        let base: Role = client.get(&role_path(kind, &from))?;
+        if base.permissions.iter().any(|p| p == "*") {
+            return Err(Failure::usage(format!(
+                "`{}` holds every permission, so there is no set to start from; name the \
+                 permissions with `--permission`",
+                output::clean(&from)
+            )));
+        }
+        set.extend(base.permissions);
+    }
+    let body = CreateRole {
+        kind,
+        name,
+        description: description.unwrap_or_default(),
+        permissions: set.into_iter().collect(),
+        reach,
+        every_space,
+    };
+    let made: Role = client.call(Method::Post, roles::CREATE.path, &body, None)?;
+    let described = descriptions(&client)?;
+    ctx.out.emit(&made, || print_role(&made, &described));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit(
+    ctx: &Ctx,
+    name: &str,
+    kind: Option<RoleKind>,
+    add: Vec<String>,
+    remove: Vec<String>,
+    rename: Option<String>,
+    reach: Option<String>,
+    every_space: Option<String>,
+    no_every_space: bool,
+    description: Option<String>,
+    yes: bool,
+) -> Result<()> {
+    let client = ctx.client()?;
+    let role = resolve(&client, name, kind)?;
+    if role.locked {
+        return Err(Failure::usage(format!(
+            "`{}` holds every permission and cannot be changed. To give less, make another role.",
+            output::clean(&role.name)
+        )));
+    }
+    let described = descriptions(&client)?;
+    let held: BTreeSet<String> = role.permissions.iter().cloned().collect();
+    let mut now = held.clone();
+    for name in &add {
+        if !described.contains_key(name) {
+            return Err(Failure::usage(format!(
+                "`{}` is not a permission; `openseat admin roles permissions` lists them",
+                output::clean(name)
+            )));
+        }
+        now.insert(name.clone());
+    }
+    for name in &remove {
+        if !held.contains(name) {
+            return Err(Failure::usage(format!(
+                "`{}` does not hold `{}`",
+                output::clean(&role.name),
+                output::clean(name)
+            )));
+        }
+        now.remove(name);
+    }
+    let sets_every = every_space.is_some() || no_every_space;
+    if add.is_empty()
+        && remove.is_empty()
+        && rename.is_none()
+        && reach.is_none()
+        && !sets_every
+        && description.is_none()
+    {
+        return Err(Failure::usage(
+            "nothing to change: say what with `--add`, `--remove`, `--rename`, `--reach`, \
+             `--every-space`, `--no-every-space` or `--description`",
+        ));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut say = |text: &str| lines.push(text.to_owned());
+    say(&format!(
+        "The {} role `{}`:",
+        kind_word(role.kind),
+        output::clean(&role.name)
+    ));
+    for name in now.difference(&held) {
+        say(&format!(
+            "  + {}  {}",
+            output::clean(name),
+            output::clean(described.get(name).map_or("", String::as_str))
+        ));
+    }
+    for name in held.difference(&now) {
+        say(&format!(
+            "  - {}  {}",
+            output::clean(name),
+            output::clean(described.get(name).map_or("", String::as_str))
+        ));
+    }
+    if let Some(new) = &rename {
+        say(&format!(
+            "  name: {} -> {}",
+            output::clean(&role.name),
+            output::clean(new)
+        ));
+    }
+    if let Some(new) = &reach {
+        say(&format!(
+            "  reach: {} -> {}",
+            output::clean(&opt(role.reach.as_ref())),
+            output::clean(new)
+        ));
+    }
+    if sets_every {
+        say(&format!(
+            "  every space: {} -> {}",
+            output::clean(&opt(role.every_space.as_ref())),
+            output::clean(every_space.as_deref().unwrap_or("-"))
+        ));
+    }
+    if let Some(held) = &role.holders {
+        say(&format!(
+            "It reaches {} in {}.",
+            holders_text(held),
+            plural(held.spaces, "space", "spaces")
+        ));
+    }
+    for line in &lines {
+        ctx.out.progress(line);
+    }
+    if !yes && !output::confirm("Change the role?") {
+        return Err(Failure::usage("not confirmed; nothing was changed"));
+    }
+    let body = UpdateRole {
+        name: rename,
+        description,
+        permissions: (!add.is_empty() || !remove.is_empty()).then(|| now.into_iter().collect()),
+        reach,
+        every_space: if no_every_space {
+            Some(None)
+        } else {
+            every_space.map(Some)
+        },
+    };
+    let edited: Role = client.call(
+        Method::Patch,
+        &role_path(role.kind, &role.name),
+        &body,
+        Some(role.revision),
+    )?;
+    ctx.out.emit(&edited, || print_role(&edited, &described));
+    Ok(())
+}
+
+fn delete(
+    ctx: &Ctx,
+    name: &str,
+    kind: Option<RoleKind>,
+    replace_with: Option<String>,
+    yes: bool,
+) -> Result<()> {
+    let client = ctx.client()?;
+    let role = resolve(&client, name, kind)?;
+    if let Some(held) = &role.holders {
+        ctx.out.progress(&format!(
+            "The {} role `{}` is held by {}.",
+            kind_word(role.kind),
+            output::clean(&role.name),
+            holders_text(held)
+        ));
+    }
+    if let Some(to) = &replace_with {
+        ctx.out
+            .progress(&format!("They move to `{}`.", output::clean(to)));
+    }
+    if !yes && !output::confirm("Delete the role? This cannot be undone.") {
+        return Err(Failure::usage("not confirmed; nothing was deleted"));
+    }
+    let query = DeleteRoleQuery {
+        replace_with: replace_with.clone(),
+    };
+    let path = format!("{}{}", role_path(role.kind, &role.name), query.to_query());
+    let moved: Moved = client.call_empty(Method::Delete, &path)?;
+    ctx.out.emit(&moved, || {
+        print!("Deleted the role `{}`.", output::clean(&role.name));
+        match &replace_with {
+            Some(to) => println!(" Moved {} to `{}`.", moved_text(&moved), output::clean(to)),
+            None => println!(),
+        }
+    });
+    Ok(())
+}
+
+fn permissions(ctx: &Ctx) -> Result<()> {
+    let client = ctx.client()?;
+    let mut all = catalogue(&client)?;
+    // Server permissions first, then space permissions, then the account's;
+    // inside a kind, the order of the catalogue.
+    all.sort_by_key(|p| match p.kind {
+        openseat_types::permissions::Kind::Server => 0,
+        openseat_types::permissions::Kind::Space => 1,
+        openseat_types::permissions::Kind::Account => 2,
+    });
+    ctx.out.emit(&all, || {
+        let rows: Vec<_> = all
+            .iter()
+            .map(|p| {
+                vec![
+                    p.name.clone(),
+                    output::word(&p.kind),
+                    output::word(&p.class),
+                    p.description.clone(),
+                ]
+            })
+            .collect();
+        table(&["PERMISSION", "KIND", "CLASS", "DESCRIPTION"], &rows);
+    });
+    Ok(())
+}
+
+pub fn run(ctx: &Ctx, command: RolesCommand) -> Result<()> {
+    match command {
+        RolesCommand::List { kind } => list(ctx, kind),
+        RolesCommand::Show { name, kind } => show(ctx, &name, kind),
+        RolesCommand::Create {
+            name,
+            kind,
+            permissions,
+            from,
+            reach,
+            every_space,
+            description,
+        } => create(
+            ctx,
+            name,
+            kind,
+            permissions,
+            from,
+            reach,
+            every_space,
+            description,
+        ),
+        RolesCommand::Edit {
+            name,
+            kind,
+            add,
+            remove,
+            rename,
+            reach,
+            every_space,
+            no_every_space,
+            description,
+            yes,
+        } => edit(
+            ctx,
+            &name,
+            kind,
+            add,
+            remove,
+            rename,
+            reach,
+            every_space,
+            no_every_space,
+            description,
+            yes,
+        ),
+        RolesCommand::Delete {
+            name,
+            kind,
+            replace_with,
+            yes,
+        } => delete(ctx, &name, kind, replace_with, yes),
+        RolesCommand::Permissions => permissions(ctx),
+    }
+}
