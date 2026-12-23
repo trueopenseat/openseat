@@ -478,3 +478,85 @@ async fn a_group_made_without_a_role_takes_only_members_the_actor_may_add() {
         .await
         .unwrap();
 }
+
+/// A role written is recorded also where the roles cannot be loaded after
+/// the write: the call answers the failure, and the event is there.
+#[tokio::test]
+async fn a_role_written_is_recorded_when_the_roles_cannot_be_loaded() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let (auth, store) = hub.faulty().await;
+    let admin = hub.principal(&cast.admin.user).await;
+    let before = |kind: &str| hub.events.count(kind);
+    let (created, updated, deleted) = (
+        before("role.created"),
+        before("role.updated"),
+        before("role.deleted"),
+    );
+
+    store.arm("list_roles", 1);
+    let error = auth
+        .create_role(&admin, server_role("ops", &["server.status.read"]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageDatabaseUnavailable, "{error}");
+    assert_eq!(store.fired("list_roles"), 1);
+    assert_eq!(hub.events.count("role.created"), created + 1);
+
+    let change = RoleChange {
+        description: Some("new".to_owned()),
+        ..RoleChange::default()
+    };
+    store.arm("list_roles", 1);
+    let revision = role_revision(hub, "ops").await;
+    auth.update_role(&admin, RoleKind::Server, "ops", revision, change)
+        .await
+        .unwrap_err();
+    assert_eq!(store.fired("list_roles"), 2);
+    assert_eq!(hub.events.count("role.updated"), updated + 1);
+
+    store.arm("list_roles", 1);
+    auth.delete_role(&admin, RoleKind::Server, "ops", None)
+        .await
+        .unwrap_err();
+    assert_eq!(store.fired("list_roles"), 3);
+    assert_eq!(hub.events.count("role.deleted"), deleted + 1);
+}
+
+/// The holders are read for the event only: a read that fails after the
+/// write leaves the change answered and its event recorded.
+#[tokio::test]
+async fn holders_that_cannot_be_read_after_the_write_do_not_lose_the_event() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let (auth, store) = hub.faulty().await;
+    let admin = hub.principal(&cast.admin.user).await;
+    let updated = hub.events.count("role.updated");
+    let change = RoleChange {
+        description: Some("new".to_owned()),
+        ..RoleChange::default()
+    };
+    let revision = role_revision(hub, "account-manager").await;
+    store.arm("role_use", 1);
+    auth.update_role(
+        &admin,
+        RoleKind::Server,
+        "account-manager",
+        revision,
+        change,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.fired("role_use"), 1);
+    assert_eq!(hub.events.count("role.updated"), updated + 1);
+    assert!(hub.events.details("role.updated")[updated]["holders"].is_null());
+}
+
+async fn role_revision(hub: &Hub, name: &str) -> i64 {
+    hub.store
+        .role_by_name(RoleKind::Server, name)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision
+}

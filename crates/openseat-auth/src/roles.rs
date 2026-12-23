@@ -254,7 +254,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             Err(StoreError::TooMany) => return Err(too_many(row.kind)),
             Err(e) => return Err(db(e)),
         };
-        self.roles_changed(written.access_revision).await?;
+        // The roles first: nothing between the write and their load may end
+        // the call. A load that fails is answered after the event.
+        let loaded = self.roles_changed(written.access_revision).await;
         self.record(self.event_by("role.created", actor).detail(json!({
             "kind": kind_text(row.kind),
             "key": row.key,
@@ -263,6 +265,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "reach": self.role_name_of(&row.reach).await,
             "every_space": self.role_name_of(&row.every_space).await,
         })));
+        loaded?;
         Ok(RoleRow {
             revision: written.revision,
             ..row
@@ -414,8 +417,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             Err(StoreError::TooMany) => return Err(too_many(kind)),
             Err(e) => return Err(db(e)),
         };
-        self.roles_changed(written.access_revision).await?;
-        let held = store.role_use(kind, &row.key).await.map_err(db)?;
+        // The change is written: the roles first, then what only the event
+        // needs, which is left out where it cannot be read.
+        let loaded = self.roles_changed(written.access_revision).await;
+        let held = store.role_use(kind, &row.key).await.ok();
         self.record(self.event_by("role.updated", actor).detail(json!({
             "kind": kind_text(kind),
             "key": row.key,
@@ -432,8 +437,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "old": self.role_name_of(&old.every_space).await,
                 "new": self.role_name_of(&row.every_space).await,
             },
-            "holders": holders(&held),
+            "holders": held.as_ref().map(holders),
         })));
+        loaded?;
         Ok(RoleRow {
             revision: written.revision,
             ..row
@@ -513,7 +519,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             )
             .await
             .map_err(db)?;
-        self.roles_changed(deleted.access_revision).await?;
+        let loaded = self.roles_changed(deleted.access_revision).await;
         let moved = if replacement.is_some() {
             Moved {
                 users: held.users,
@@ -530,6 +536,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "replacement": replacement.as_ref().map(|r| r.name.clone()),
             "moved": { "users": moved.users, "groups": moved.groups, "rules": moved.rules },
         })));
+        loaded?;
         Ok(moved)
     }
 
