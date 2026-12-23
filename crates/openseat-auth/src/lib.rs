@@ -45,6 +45,8 @@ compile_error!(
 #[cfg(test)]
 mod dashboard_tests;
 #[cfg(test)]
+mod revision_tests;
+#[cfg(test)]
 mod testing;
 #[cfg(test)]
 mod tests;

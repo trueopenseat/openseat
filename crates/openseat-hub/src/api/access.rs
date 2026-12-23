@@ -6,7 +6,7 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model::{self, Principal, SpaceRole as StoredRole};
-use openseat_store::repo::{AccessRepo, GroupRepo, UserRepo};
+use openseat_store::repo::{AccessRepo, GroupRepo, StoreError, UserRepo};
 use openseat_types::api::PrincipalKind;
 use openseat_types::api::access::{Access, AccessRule, PutAccess};
 use std::sync::Arc;
@@ -115,6 +115,11 @@ pub async fn put_noting(
     noted: &[super::reviews::Noted],
 ) -> ApiResult<Response> {
     let granted = caller.space(app, name).await?;
+    // Before any check: each reads the space, and a revision ahead of it
+    // would be written on once a writer they did not see reached it.
+    if granted.space.revision != revision {
+        return Err(StoreError::Conflict.into());
+    }
     check_visibility(app, body.visibility)?;
     // A space with one instance per user cannot be opened to visitors
     // who are not signed in.
