@@ -84,6 +84,7 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         state_detail: None,
         container_uid: None,
         note: None,
+        my_permissions: Vec::new(),
         nodes: Vec::new(),
     }
 }
@@ -1753,6 +1754,7 @@ fn logout_revokes_the_stored_token_and_forgets_it() {
         user: "alice".into(),
         label: label.into(),
         scopes: vec![TokenScope::Read, TokenScope::DEPLOY],
+        entries: Vec::new(),
         expires_at: ts(),
         last_used_at: None,
         created_at: ts(),
@@ -2165,6 +2167,7 @@ fn admin_commands_send_the_request_types() {
                     user: "ci".into(),
                     label: body.label,
                     scopes: body.scopes.iter().map(|s| s.parse().unwrap()).collect(),
+                    entries: Vec::new(),
                     expires_at: ts(),
                     last_used_at: None,
                     created_at: ts(),
@@ -2280,6 +2283,7 @@ fn a_token_for_connect_s_clients_is_asked_for_with_its_form() {
         user: "alice".into(),
         label: body.label.clone(),
         scopes: body.scopes.iter().map(|s| s.parse().unwrap()).collect(),
+        entries: Vec::new(),
         expires_at: body.expires_at.unwrap_or_else(ts),
         last_used_at: None,
         created_at: ts(),

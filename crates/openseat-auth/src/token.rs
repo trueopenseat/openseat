@@ -8,7 +8,9 @@ use openseat_store::model::{Millis, Token, User};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::Timestamp;
 use openseat_types::api::auth::{TOKEN_PREFIX, TokenRequest, TokenResponse};
-use openseat_types::api::tokens::{MAX_SCOPE_ENTRIES, ScopeEntry, TokenForm, TokenScope};
+use openseat_types::api::tokens::{
+    EntryGives, MAX_SCOPE_ENTRIES, MAX_SHOWN_SPACES, ScopeEntry, TokenForm, TokenScope,
+};
 use openseat_types::event::Event;
 use openseat_types::id::{TokenId, UserId};
 use openseat_types::permissions::{Kind, Perm, PermSet, RoleKind, RoleSets, ScopeGrant};
@@ -97,6 +99,32 @@ pub(crate) const ADMIN_SCOPE_REFUSED: &str =
 
 /// What one entry gives, at the place it names: in its space, or
 /// everywhere. A role is read from `roles`.
+fn sorted(set: PermSet) -> Vec<String> {
+    let mut names: Vec<String> = set.names().into_iter().map(str::to_owned).collect();
+    names.sort();
+    names
+}
+
+/// The entry with its role by the name it has now; a key without a role
+/// stays.
+fn named_entry(entry: &ScopeEntry, roles: &RoleSnapshot) -> ScopeEntry {
+    let mut entry = entry.clone();
+    match &mut entry {
+        ScopeEntry::SpaceRole { role, .. } => {
+            if let Some(found) = roles.space(role) {
+                role.clone_from(&found.name);
+            }
+        }
+        ScopeEntry::ServerRole { role } => {
+            if let Some(found) = roles.server(role) {
+                role.clone_from(&found.name);
+            }
+        }
+        ScopeEntry::Word(_) | ScopeEntry::Perm { .. } => {}
+    }
+    entry
+}
+
 fn gives(entry: &ScopeEntry, roles: &dyn RoleSets) -> PermSet {
     ScopeGrant::of_entries(Some(std::slice::from_ref(entry)), roles).covers(entry.space())
 }
@@ -192,6 +220,14 @@ fn is_admin(principal: &Principal) -> bool {
         openseat_types::permissions::Perm::ServerTokensManage,
     )
     .is_ok()
+}
+
+/// A token with what its entries give now, as `GET /tokens/{id}` shows it.
+#[derive(Clone, Debug)]
+pub struct ShownToken {
+    pub token: Token,
+    pub owner: String,
+    pub gives: Vec<EntryGives>,
 }
 
 /// What an event says about a token: never its value or hash.
@@ -641,6 +677,104 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .into_iter()
             .filter(|t| !is_change_token(t) && t.form != TokenForm::Dashboard)
             .collect())
+    }
+
+    /// One token and what each entry of its scope gives now: the actor's
+    /// own, or another's for who manages tokens. Any other is answered as
+    /// one that does not exist.
+    pub async fn show_token(&self, actor: &Principal, id: TokenId) -> Result<ShownToken> {
+        let absent = || {
+            Error::new(
+                ErrorCode::RequestNotFound,
+                "There is no token with this id, or you may not see it.",
+            )
+        };
+        let store = &self.inner.store;
+        let Some(token) = store.token(id).await.map_err(db)? else {
+            return Err(absent());
+        };
+        if is_change_token(&token)
+            || token.form == TokenForm::Dashboard
+            || (token.user_id != actor.user.id && !is_admin(actor))
+        {
+            return Err(absent());
+        }
+        let Some(owner) = store.user(token.user_id).await.map_err(db)? else {
+            return Err(absent());
+        };
+        let rows = store.list_roles().await.map_err(db)?;
+        let roles = RoleSnapshot::from_rows(&rows, &[], 0, false);
+        let held = self.holdings(owner.id).await?;
+        let may_ask_admin = self.user_may_ask_admin(&owner).await?;
+        let mut spaces = store.list_spaces().await.map_err(db)?;
+        spaces.sort_by(|a, b| a.name.cmp(&b.name));
+        let space_perms = PermSet::kind(Kind::Space);
+        // Held in at least one space, or everywhere.
+        let anywhere = held
+            .spaces
+            .values()
+            .fold(held.power.every_space, |all, here| all | *here);
+        let grant = actor.grant();
+        let mut gives_now = Vec::new();
+        for text in &token.scopes {
+            let mut shown = EntryGives {
+                entry: text.clone(),
+                role_deleted: false,
+                permissions: Vec::new(),
+                held: Vec::new(),
+                spaces: Vec::new(),
+                spaces_more: 0,
+            };
+            // An entry of a later release is shown as it is written.
+            let Ok(entry) = ScopeEntry::parse_stored(text) else {
+                gives_now.push(shown);
+                continue;
+            };
+            shown.entry = named_entry(&entry, &roles).to_string();
+            shown.role_deleted = match entry.role() {
+                None => false,
+                Some((RoleKind::Server, key)) => roles.server(key).is_none(),
+                Some((RoleKind::Space, key)) => roles.space(key).is_none(),
+            };
+            let wanted = gives(&entry, &roles);
+            let in_space = match entry.space() {
+                Some(name) => match spaces.iter().find(|s| &s.name == name) {
+                    Some(space) => held.spaces.get(&space.id).copied().unwrap_or_default(),
+                    None => held.power.every_space,
+                },
+                None => anywhere,
+            };
+            let has = wanted & (held.power.server | (in_space & space_perms));
+            if entry == ScopeEntry::Word(TokenScope::Admin) {
+                shown.permissions = vec!["*".to_owned()];
+                shown.held = may_ask_admin.then(|| "*".to_owned()).into_iter().collect();
+            } else {
+                shown.permissions = sorted(wanted);
+                shown.held = sorted(has);
+            }
+            for space in &spaces {
+                if entry.space().is_some_and(|only| only != &space.name) {
+                    continue;
+                }
+                let here = held.spaces.get(&space.id).copied().unwrap_or_default();
+                if (wanted & here & space_perms).is_empty() {
+                    continue;
+                }
+                if shown.spaces.len() < MAX_SHOWN_SPACES
+                    && grant.covers(Some(&space.name)).contains(Perm::SpaceOpen)
+                {
+                    shown.spaces.push(space.name.clone());
+                } else {
+                    shown.spaces_more += 1;
+                }
+            }
+            gives_now.push(shown);
+        }
+        Ok(ShownToken {
+            token,
+            owner: owner.name,
+            gives: gives_now,
+        })
     }
 
     /// Revokes a token: the actor's own, or any as an administrator. The

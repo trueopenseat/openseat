@@ -925,6 +925,7 @@ pub const ROUTES: &[Route] = &[
     roles::UPDATE,
     roles::DELETE,
     tokens::LIST,
+    tokens::GET,
     tokens::CREATE,
     tokens::DELETE,
     admin::STATUS,
@@ -1046,7 +1047,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 119);
+        assert_eq!(ROUTES.len(), 120);
     }
 
     #[test]

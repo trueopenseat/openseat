@@ -8,18 +8,61 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::token::{NewToken, parse_asked_scopes};
 use openseat_store::model;
-use openseat_store::repo::UserRepo;
-use openseat_types::api::tokens::{CreateToken, Token, TokenForm, TokenListQuery, TokenScope};
+use openseat_store::repo::{RoleRepo, UserRepo};
+use openseat_types::api::tokens::{
+    CreateToken, ScopeEntry, Token, TokenForm, TokenListQuery, TokenScope, TokenShown,
+};
 use openseat_types::api::{Page, Timestamp};
 use openseat_types::id::TokenId;
+use openseat_types::permissions::RoleKind;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-fn token_out(token: model::Token, user: String, value: Option<String>) -> Token {
+/// The names of the roles by key, read only when an entry names one.
+async fn role_names(app: &App, tokens: &[&model::Token]) -> ApiResult<RoleNames> {
+    let names_a_role = tokens
+        .iter()
+        .flat_map(|token| &token.scopes)
+        .filter_map(|text| ScopeEntry::parse_stored(text).ok())
+        .any(|entry| entry.role().is_some());
+    let mut names = RoleNames::new();
+    if names_a_role {
+        for role in app.store.list_roles().await? {
+            names.insert((role.kind, role.key), role.name);
+        }
+    }
+    Ok(names)
+}
+
+type RoleNames = HashMap<(RoleKind, String), String>;
+
+/// A stored entry as text, its role by name; as it is stored where this
+/// release or the roles do not know it.
+fn entry_text(stored: &str, names: &RoleNames) -> String {
+    let Ok(mut entry) = ScopeEntry::parse_stored(stored) else {
+        return stored.to_owned();
+    };
+    if let Some((kind, key)) = entry.role()
+        && let Some(name) = names.get(&(kind, key.to_owned()))
+    {
+        match &mut entry {
+            ScopeEntry::SpaceRole { role, .. } | ScopeEntry::ServerRole { role } => {
+                role.clone_from(name);
+            }
+            ScopeEntry::Word(_) | ScopeEntry::Perm { .. } => {}
+        }
+    }
+    entry.to_string()
+}
+
+fn token_out(token: model::Token, user: String, value: Option<String>, names: &RoleNames) -> Token {
+    let entries = token.scopes.iter().map(|s| entry_text(s, names)).collect();
     Token {
+        entries,
         id: token.id,
         user,
         label: token.label,
-        // A scope of a later release is not one this release can show.
+        // The words alone: what an older command line can read (D3).
         scopes: token
             .scopes
             .iter()
@@ -59,11 +102,12 @@ pub async fn list(
         query.after.as_deref(),
         query.limit,
     )?;
+    let names = role_names(&app, &page.items.iter().collect::<Vec<_>>()).await?;
     Ok(ok(&Page {
         items: page
             .items
             .into_iter()
-            .map(|t| token_out(t, name.clone(), None))
+            .map(|t| token_out(t, name.clone(), None, &names))
             .collect(),
         next: page.next,
     }))
@@ -111,7 +155,13 @@ pub async fn create(
         )
         .await?;
     let owner = user_name(&app, issued.token.user_id).await;
-    Ok(created(&token_out(issued.token, owner, Some(issued.value))))
+    let names = role_names(&app, &[&issued.token]).await?;
+    Ok(created(&token_out(
+        issued.token,
+        owner,
+        Some(issued.value),
+        &names,
+    )))
 }
 
 /// A token of Posit Connect's form, for the caller only, by a token from a
@@ -137,7 +187,39 @@ async fn create_connect(app: &App, caller: &Caller, body: CreateToken) -> ApiRes
         )
         .await?;
     let owner = user_name(app, issued.token.user_id).await;
-    Ok(created(&token_out(issued.token, owner, Some(issued.value))))
+    let names = role_names(app, &[&issued.token]).await?;
+    Ok(created(&token_out(
+        issued.token,
+        owner,
+        Some(issued.value),
+        &names,
+    )))
+}
+
+/// One token and what it gives now.
+pub async fn get(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let absent = || not_found("token with this id");
+    let id: TokenId = id.parse().map_err(|_| absent())?;
+    // The case "another account's" is decided by `openseat-auth`, which
+    // loads the token.
+    let shown = app.auth.show_token(&caller.p, id).await?;
+    // The dashboard's token sees another's only as its table allows: with a
+    // fresh sign-in.
+    if shown.token.user_id != caller.user_id()
+        && caller.p.is_dashboard()
+        && caller.case(None, "another account's", "").is_err()
+    {
+        return Err(absent());
+    }
+    let names = role_names(&app, &[&shown.token]).await?;
+    Ok(ok(&TokenShown {
+        token: token_out(shown.token, shown.owner, None, &names),
+        gives: shown.gives,
+    }))
 }
 
 pub async fn delete(

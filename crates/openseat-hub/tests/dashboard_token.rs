@@ -2111,3 +2111,59 @@ fn the_consent_page_a_browser_gets_names_the_holders_of_deploy_by_the_permission
     assert!(!text.contains("auditors"), "{text}");
     assert!(text.contains("alice"), "{text}");
 }
+
+/// `my_permissions` says what the account holds, narrowed for the
+/// dashboard's token with no fresh sign-in as the routes are, and never by
+/// a token's scope (design AC6, D11).
+#[test]
+fn my_permissions_follow_the_fresh_sign_in_on_the_dashboard() {
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    hub.person("alice", "publisher");
+    hub.add_space("sales", "alice", Visibility::AllUsers, None, "", 1);
+    let admin_cookie = unproven_cookie(&hub, "admin");
+    let stale = token_of(&hub, &admin_cookie);
+    let fresh = token_of(&hub, &hub.admin_person().cookie);
+    let made = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(&hub.admin),
+        Some(r#"{"label": "ro", "scopes": ["read"]}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let read = made.json()["value"].as_str().unwrap().to_owned();
+
+    // What a token sees of `sales`: its role and permissions, as the list
+    // and the space itself give them.
+    let seen = |reply: Reply, one: Reply| {
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(one.status, 200, "{}", one.text());
+        let listed = reply.json()["items"][0].clone();
+        assert_eq!(listed["name"], "sales", "{}", reply.text());
+        assert_eq!(
+            one.json()["my_permissions"],
+            listed["my_permissions"],
+            "{}",
+            one.text()
+        );
+        (
+            listed["my_role"].clone(),
+            listed["my_permissions"].as_array().unwrap().len(),
+        )
+    };
+    let paths = ["/api/v1/spaces", "/api/v1/spaces/sales"];
+    let [of_fresh, of_stale] = [&fresh, &stale].map(|token| {
+        seen(
+            call(&hub, "GET", paths[0], token),
+            call(&hub, "GET", paths[1], token),
+        )
+    });
+    let of_read = seen(
+        hub.api("GET", paths[0], Some(&read), None),
+        hub.api("GET", paths[1], Some(&read), None),
+    );
+    assert_eq!(of_fresh.0, of_stale.0);
+    assert!(of_fresh.1 >= 16, "{of_fresh:?}");
+    assert_eq!(of_read.1, of_fresh.1);
+    assert!(of_stale.1 < 4, "{of_stale:?}");
+}

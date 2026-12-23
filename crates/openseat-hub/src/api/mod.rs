@@ -747,6 +747,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_roles::UPDATE, roles::update)
         .mount(&t_roles::DELETE, roles::delete)
         .mount(&t_tokens::LIST, tokens::list)
+        .mount(&t_tokens::GET, tokens::get)
         .mount(&t_tokens::CREATE, tokens::create)
         .mount(&t_tokens::DELETE, tokens::delete)
         .mount(&t_integrations::LIST, integrations::list)

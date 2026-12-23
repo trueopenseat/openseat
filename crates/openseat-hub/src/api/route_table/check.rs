@@ -81,8 +81,8 @@ impl Refusal {
                 perm.name()
             )),
             Refusal::AdminScope(perm) => forbidden(format!(
-                "Your token's scope does not cover `{}`. Sign in with `openseat login --admin` \
-                 to get a token that does.",
+                "Your account holds `{0}`, but this token does not cover it. Sign in with \
+                 `openseat login --admin`, or make a token with the entry `{0}`.",
                 perm.name()
             )),
             Refusal::Publisher => forbidden(format!(
@@ -385,7 +385,7 @@ fn fresh_sign_in_needed() -> ApiError {
 /// The subject as the space checks see it: the dashboard's token of an
 /// administrator with no fresh sign-in has no more than the access the
 /// administrator's own account has (DB-25 (3)).
-fn effective_subject(app: &App, p: &Principal) -> access::Subject {
+pub(crate) fn effective_subject(app: &App, p: &Principal) -> access::Subject {
     let subject = p.subject();
     if p.is_dashboard()
         && access::beyond_limited(&subject)

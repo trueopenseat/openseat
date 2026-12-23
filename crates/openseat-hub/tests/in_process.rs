@@ -212,8 +212,9 @@ async fn every_route_of_the_api_is_mounted() {
     // exchange and renewal of its token and the reviews, and those that
     // came after: the confirmation of a second node, the dashboard's
     // later reads, hooks and notifications, and the discovery of an
-    // integration. The list is `ROUTES`.
-    assert_eq!(ROUTES.len(), 119);
+    // integration, and the one token shown with what it gives. The list is
+    // `ROUTES`.
+    assert_eq!(ROUTES.len(), 120);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

@@ -563,6 +563,7 @@ const ACCOUNT_SERVER_ROUTES: &[Route] = &[
 /// permission in the space `sales`, or the owner of it.
 const ACCOUNT_PERSON_ROUTES: &[Route] = &[
     tokens::LIST,
+    tokens::GET,
     tokens::CREATE,
     tokens::DELETE,
     integrations::LIST,

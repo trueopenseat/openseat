@@ -12,6 +12,11 @@ use std::str::FromStr;
 /// [`TokenListQuery`]; answers `200` with a page of [`Token`].
 pub const LIST: Route = Route::new(Method::Get, "/api/v1/tokens");
 
+/// `GET /tokens/{id}`. Own tokens; another account's needs
+/// `server.tokens.manage`, and is otherwise answered as one that does not
+/// exist. Answers `200` with a [`TokenShown`].
+pub const GET: Route = Route::new(Method::Get, "/api/v1/tokens/{id}");
+
 /// `POST /tokens`. Body [`CreateToken`]; answers `201` with the [`Token`],
 /// including its value. A token cannot create one with a scope it lacks.
 pub const CREATE: Route = Route::new(Method::Post, "/api/v1/tokens");
@@ -412,13 +417,60 @@ pub struct Token {
     /// The form of its value. Absent in answers of a Hub before stage 3b.
     #[serde(default)]
     pub form: TokenForm,
+    /// The legacy words among the entries. An older command line reads
+    /// these alone.
     pub scopes: Vec<TokenScope>,
+    /// Every entry of the scope as text, a role by its name now. Absent
+    /// from an older Hub: then `scopes` is all there is.
+    #[serde(default)]
+    pub entries: Vec<String>,
     pub expires_at: Timestamp,
     pub last_used_at: Option<Timestamp>,
     pub created_at: Timestamp,
     /// The token value. Present only in the answer that created it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+}
+
+impl Token {
+    /// The entries as text: `entries`, or the words where an older Hub
+    /// sent none.
+    pub fn entry_texts(&self) -> Vec<String> {
+        if self.entries.is_empty() {
+            self.scopes.iter().map(TokenScope::to_string).collect()
+        } else {
+            self.entries.clone()
+        }
+    }
+}
+
+/// The most spaces one entry of a [`TokenShown`] names.
+pub const MAX_SHOWN_SPACES: usize = 100;
+
+/// A token and what each entry of its scope gives now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenShown {
+    #[serde(flatten)]
+    pub token: Token,
+    pub gives: Vec<EntryGives>,
+}
+
+/// What one entry gives now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryGives {
+    pub entry: String,
+    /// The role the entry names is deleted: it gives nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub role_deleted: bool,
+    /// What the entry gives, sorted; `["*"]` for `admin`.
+    pub permissions: Vec<String>,
+    /// Those the account holds now, in at least one place the entry covers.
+    pub held: Vec<String>,
+    /// Where a space permission of the entry counts now: at most 100, by
+    /// name, and only spaces the asking credential may open.
+    pub spaces: Vec<SpaceName>,
+    /// Those not named here.
+    pub spaces_more: u64,
 }
 
 impl fmt::Debug for Token {
@@ -742,6 +794,7 @@ mod tests {
                     space: Some(space("sales")),
                 },
             ],
+            entries: vec!["read".into(), "deploy:sales".into()],
             expires_at: ts("2026-12-29T12:00:00Z"),
             last_used_at: None,
             created_at: ts("2026-11-29T12:00:00Z"),
@@ -751,7 +804,8 @@ mod tests {
             &token,
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000003", "user": "alice", "label": "ci",
-                "form": "hub", "scopes": ["read", "deploy:sales"], "expires_at": "2026-12-29T12:00:00.000Z",
+                "form": "hub", "scopes": ["read", "deploy:sales"],
+                "entries": ["read", "deploy:sales"], "expires_at": "2026-12-29T12:00:00.000Z",
                 "last_used_at": null, "created_at": "2026-11-29T12:00:00.000Z",
                 "value": "ost_secretvalue"
             }),
@@ -836,5 +890,34 @@ mod tests {
             },
             body,
         );
+    }
+
+    #[test]
+    fn a_token_of_an_older_hub_shows_its_words() {
+        let token: Token = serde_json::from_value(serde_json::json!({
+            "id": TokenId::new(), "user": "ada", "label": "ci", "scopes": ["read", "deploy"],
+            "expires_at": "2027-01-01T00:00:00Z", "last_used_at": null,
+            "created_at": "2026-12-23T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(token.entry_texts(), ["read", "deploy"]);
+    }
+
+    #[test]
+    fn an_older_reader_reads_a_token_with_new_entries() {
+        #[derive(Deserialize)]
+        struct Older {
+            scopes: Vec<TokenScope>,
+        }
+        let answer = serde_json::json!({
+            "id": TokenId::new(), "user": "ada", "label": "ci", "scopes": ["read"],
+            "entries": ["read", "space-role:log-reader:sales"],
+            "expires_at": "2027-01-01T00:00:00Z", "last_used_at": null,
+            "created_at": "2026-12-23T00:00:00Z"
+        });
+        let older: Older = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(older.scopes, [TokenScope::Read]);
+        let token: Token = serde_json::from_value(answer).unwrap();
+        assert_eq!(token.entry_texts(), ["read", "space-role:log-reader:sales"]);
     }
 }

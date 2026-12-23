@@ -569,6 +569,7 @@ pub fn table() -> &'static [Row] {
             Dash::Review
         ),
         row!(t_tokens::LIST, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
+        row!(t_tokens::GET, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
         row!(t_tokens::CREATE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
         row!(t_tokens::DELETE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
         row!(t_hub::ATTACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case { name: "personal", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }, Case { name: "service", need: Need::Server(Perm::ServerIntegrationsManage) }]),
@@ -756,12 +757,27 @@ mod tests {
     }
 
     #[test]
-    fn the_cases_are_those_of_the_oracle() {
-        let with_cases: BTreeSet<String> = table()
+    fn the_cases_of_added_routes_are_listed() {
+        let added: Vec<_> = table()
             .iter()
-            .filter(|r| !r.cases.is_empty())
-            .map(|r| normal(r.name))
+            .filter(|r| !r.cases.is_empty() && oracle::ADDED.contains(&r.route))
             .collect();
+        assert_eq!(added.len(), 1);
+        let [case] = added[0].cases else {
+            panic!("{} has {} cases", added[0].name, added[0].cases.len());
+        };
+        assert_eq!(added[0].route, openseat_types::api::tokens::GET);
+        assert_eq!(case.name, "another account's");
+        assert!(matches!(case.need, Need::Server(Perm::ServerTokensManage)));
+    }
+
+    #[test]
+    fn the_cases_are_those_of_the_oracle() {
+        // A route added after the oracle has no old row: its cases are
+        // pinned by the test below.
+        let old = |r: &&Row| !r.cases.is_empty() && !oracle::ADDED.contains(&r.route);
+        let with_cases: BTreeSet<String> =
+            table().iter().filter(old).map(|r| normal(r.name)).collect();
         assert_eq!(
             with_cases,
             BTreeSet::from(
@@ -778,7 +794,7 @@ mod tests {
             )
         );
         let oracle_rows = oracle::rows();
-        for row in table().iter().filter(|r| !r.cases.is_empty()) {
+        for row in table().iter().filter(old) {
             for case in row.cases {
                 let found = oracle_rows
                     .iter()

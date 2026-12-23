@@ -171,6 +171,7 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | Method | Path | If-Match |
 | --- | --- | --- |
 | GET | `/api/v1/tokens` |  |
+| GET | `/api/v1/tokens/{id}` |  |
 | POST | `/api/v1/tokens` |  |
 | DELETE | `/api/v1/tokens/{id}` |  |
 

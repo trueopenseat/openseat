@@ -118,6 +118,7 @@ pub(super) const ADDED: &[Route] = &[
     types::roles::CREATE,
     types::roles::UPDATE,
     types::roles::DELETE,
+    types::tokens::GET,
 ];
 
 /// One row per mounted route, and one per case for a route whose check
