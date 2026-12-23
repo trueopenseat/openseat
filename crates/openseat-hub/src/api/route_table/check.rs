@@ -46,9 +46,14 @@ pub enum Where<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     NotFound,
-    NotHeld { owner: bool, perm: Perm },
+    NotHeld {
+        owner: bool,
+        perm: Perm,
+    },
     Scope(Perm),
     Administrator(Perm),
+    /// The account holds the permission; the token's scope does not cover it.
+    AdminScope(Perm),
     Publisher,
     Tokens,
     OwnerOnly,
@@ -73,6 +78,11 @@ impl Refusal {
             )),
             Refusal::Administrator(perm) => forbidden(format!(
                 "You need the permission `{}` to do this. Ask an administrator.",
+                perm.name()
+            )),
+            Refusal::AdminScope(perm) => forbidden(format!(
+                "Your token's scope does not cover `{}`. Sign in with `openseat login --admin` \
+                 to get a token that does.",
                 perm.name()
             )),
             Refusal::Publisher => forbidden(format!(
@@ -154,7 +164,7 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
                 Err(if creates {
                     Refusal::Scope(p)
                 } else {
-                    Refusal::Administrator(p)
+                    Refusal::AdminScope(p)
                 })
             }
         }
@@ -841,6 +851,47 @@ mod tests {
     }
 
     #[test]
+    fn a_server_row_tells_a_missing_permission_from_a_scope_that_does_not_cover_it() {
+        let facts = |server: PermSet, grant: ScopeGrant| Facts {
+            held: PermSet::EMPTY,
+            server,
+            grant,
+            is_owner: false,
+        };
+        let need = Need::Server(Perm::ServerStatusRead);
+        // Holds it, and the token's scope does not cover it: the scope is
+        // what is refused, and the answer says how to get a token that has it.
+        let refusal = decide(
+            need,
+            &facts(
+                PermSet::of(&[Perm::ServerStatusRead]),
+                ScopeGrant::of_scopes(Some(&[])),
+            ),
+            Where::Server,
+        )
+        .unwrap_err();
+        assert_eq!(refusal, Refusal::AdminScope(Perm::ServerStatusRead));
+        let message = refusal.error("", "").0.message;
+        assert!(message.contains("`server.status.read`"), "{message}");
+        assert!(message.contains("openseat login --admin"), "{message}");
+        // Does not hold it: the account is what is refused.
+        let refusal = decide(
+            need,
+            &facts(PermSet::EMPTY, ScopeGrant::all()),
+            Where::Server,
+        )
+        .unwrap_err();
+        assert_eq!(refusal, Refusal::Administrator(Perm::ServerStatusRead));
+        assert!(
+            refusal
+                .error("", "")
+                .0
+                .message
+                .contains("Ask an administrator")
+        );
+    }
+
+    #[test]
     fn the_refusals_say_what_the_old_checks_said() {
         let mut p = principal(ServerRole::Publisher, None, 0);
         p.scopes = Some(Vec::new());
@@ -865,6 +916,7 @@ mod tests {
         for refusal in [
             Refusal::Scope(Perm::SpaceDeploy),
             Refusal::Administrator(Perm::ServerUsersManage),
+            Refusal::AdminScope(Perm::ServerUsersManage),
             Refusal::Publisher,
             Refusal::Tokens,
             Refusal::OwnerOnly,

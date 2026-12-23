@@ -575,6 +575,11 @@ async fn managing_a_group_gives_nothing_beyond_the_actors_own() {
     assert_eq!(refused.code.as_str(), "role.target_exceeds", "{refused:?}");
 }
 
+// A regression check of the whole path only: the two writes may not overlap
+// here, so this test can pass without the guard. The guard itself, a count
+// and a write in one step, is proved by the store's conformance test
+// `concurrency::two_administrators_cannot_take_each_other_away`, which runs
+// on SQLite and on PostgreSQL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_administrators_who_remove_each_others_admin_leave_one() {
     use openseat_auth::admin::UserChange;

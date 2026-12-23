@@ -99,16 +99,13 @@ pub async fn create(
     Json(body): Json<GroupBody>,
 ) -> ApiResult<Response> {
     let members = member_ids(&app, &body.members).await?;
-    let mut group = app
+    // The role is checked before the group is made: a role that cannot be
+    // given leaves nothing behind.
+    let role = body.role.as_ref().and_then(|role| role.as_deref());
+    let group = app
         .auth
-        .create_group(&caller.p, &body.name, &members)
+        .create_group_with_role(&caller.p, &body.name, &members, role)
         .await?;
-    if let Some(Some(role)) = &body.role {
-        group = app
-            .auth
-            .set_group_role(&caller.p, group.id, group.revision, Some(role))
-            .await?;
-    }
     Ok(created(&group_out(&app, group).await?))
 }
 
@@ -129,21 +126,13 @@ pub async fn put(
 ) -> ApiResult<Response> {
     let group = by_name(&app, &name).await?;
     let members = member_ids(&app, &body.members).await?;
-    // The role is set first: a role that cannot be given leaves the group
-    // as it was read, members included.
-    let mut revision = revision;
-    if let Some(role) = &body.role
-        && *role != role_name(&app, group.id).await?
-    {
-        revision = app
-            .auth
-            .set_group_role(&caller.p, group.id, revision, role.as_deref())
-            .await?
-            .revision;
-    }
+    // Every part is checked before any is written: a refusal changes
+    // nothing, and a part that is not changed (the name and members of a
+    // provider's group) is not written.
+    let role = body.role.as_ref().map(|role| role.as_deref());
     let group = app
         .auth
-        .update_group(&caller.p, group.id, revision, &body.name, &members)
+        .update_group_with_role(&caller.p, group.id, revision, &body.name, &members, role)
         .await?;
     Ok(ok(&group_out(&app, group).await?))
 }

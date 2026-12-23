@@ -10,7 +10,7 @@ use openseat_hub::api::{self, Ctx, ErrorMark};
 use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_store::model::Group;
-use openseat_store::repo::{GroupRepo, SpaceRepo, UserRepo};
+use openseat_store::repo::{GroupRepo, RoleRepo, SpaceRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::config::HubConfig;
 use openseat_types::id::{GroupId, UserId};
@@ -601,6 +601,182 @@ async fn a_group_holds_a_server_role_named_in_its_body() {
         "{:?}",
         refused.json()
     );
+    // The refusals changed nothing: the group is as the clearing left it.
+    let after = get(&f, "/api/v1/groups/support", &f.admin).await.json();
+    assert!(after.get("role").is_none(), "{after}");
+    assert_eq!(after["revision"], cleared.json()["revision"]);
+    assert!(
+        f.app
+            .store
+            .group_server_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .all(|(id, _)| id.to_string() != after["id"].as_str().unwrap()),
+        "the store holds no role for the group"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_that_is_made_with_a_refused_role_is_not_made() {
+    let f = fixture().await;
+    for role in ["nobody", "admin"] {
+        let made = call(
+            &f,
+            "POST",
+            "/api/v1/groups",
+            &f.admin,
+            None,
+            serde_json::json!({"name": "support", "role": role}),
+        )
+        .await;
+        assert_eq!(made.status.as_u16() / 100, 4, "{role}: {:?}", made.json());
+        let seen = get(&f, "/api/v1/groups/support", &f.admin).await;
+        assert_eq!(seen.outcome(), (404, Some("request.not_found")), "{role}");
+        assert!(
+            f.app
+                .store
+                .group_by_name("support")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_whose_member_change_is_refused_leaves_the_role_as_it_was() {
+    let f = fixture().await;
+    let (_, member) = account(&f, "ci-user", "publisher").await;
+    // A group of a provider: its name and members are the provider's.
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: "corp-ops".to_owned(),
+        source: "corp".to_owned(),
+    };
+    f.app.store.insert_group(&group).await.unwrap();
+    f.app
+        .store
+        .add_group_member(group.id, member, 0)
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate_groups();
+    let before = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    // A change of members and of role in one body is refused whole.
+    let refused = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/corp-ops",
+        &f.admin,
+        before["revision"].as_i64(),
+        serde_json::json!({"name": "corp-ops", "members": [], "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(
+        refused.outcome(),
+        (400, Some("request.invalid")),
+        "{:?}",
+        refused.json()
+    );
+    let after = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    assert!(after.get("role").is_none(), "{after}");
+    assert_eq!(after["revision"], before["revision"]);
+    assert_eq!(after["members"], serde_json::json!(["ci-user"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_group_is_given_a_role_by_the_route() {
+    let f = fixture().await;
+    let (_, member) = account(&f, "ci-user", "publisher").await;
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: "corp-ops".to_owned(),
+        source: "corp".to_owned(),
+    };
+    f.app.store.insert_group(&group).await.unwrap();
+    f.app
+        .store
+        .add_group_member(group.id, member, 0)
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate_groups();
+    let before = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    // The body is the group as read, with the role: nothing else changes.
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/corp-ops",
+        &f.admin,
+        before["revision"].as_i64(),
+        serde_json::json!({"name": "corp-ops", "members": ["ci-user"], "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    assert_eq!(given.json()["role"], "publisher");
+    assert_eq!(given.json()["members"], serde_json::json!(["ci-user"]));
+    let after = get(&f, "/api/v1/groups/corp-ops", &f.admin).await.json();
+    assert_eq!(after["role"], "publisher");
+    // And taken away again, the same way.
+    let cleared = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/corp-ops",
+        &f.admin,
+        after["revision"].as_i64(),
+        serde_json::json!({"name": "corp-ops", "members": ["ci-user"], "role": null}),
+    )
+    .await;
+    assert_eq!(cleared.outcome(), (200, None), "{:?}", cleared.json());
+    assert!(cleared.json().get("role").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_lists_admin_by_a_group_only_while_groups_may_hold_it() {
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::RoleKind;
+    let f = fixture().await;
+    let (_, alice) = account(&f, "alice", "viewer").await;
+    let group = group_of(&f, "ops", &[alice]).await;
+    // A group that holds `admin` in the rows while the configuration does
+    // not let groups hold it (as after the key was turned off).
+    let admin_row = f
+        .app
+        .store
+        .role(RoleKind::Server, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    f.app
+        .store
+        .set_group_server_role(
+            group.id,
+            group.revision,
+            Some(("admin", admin_row.revision)),
+            0,
+        )
+        .await
+        .unwrap();
+    f.app
+        .auth
+        .roles_changed(f.app.store.access_revision().await.unwrap())
+        .await
+        .unwrap();
+    let seen = get(&f, "/api/v1/users/alice", &f.admin).await;
+    assert_eq!(seen.outcome(), (200, None), "{:?}", seen.json());
+    let roles = seen.json()["roles"].clone();
+    let names: Vec<&str> = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["viewer"], "{roles}");
 }
 
 async fn create_space_status(f: &Fixture, token: &str, name: &str) -> (u16, Option<String>) {
@@ -796,7 +972,7 @@ async fn my_permissions_and_my_role_answer_as_the_design_says() {
     );
     // A space open to all users, with no grant: the visitor's permissions.
     let open = make_space(&f, &f.admin, "open-one").await;
-    call(
+    let opened = call(
         &f,
         "PATCH",
         "/api/v1/spaces/open-one",
@@ -805,6 +981,7 @@ async fn my_permissions_and_my_role_answer_as_the_design_says() {
         serde_json::json!({"visibility": "all_users"}),
     )
     .await;
+    assert_eq!(opened.outcome(), (200, None), "{:?}", opened.json());
     let (plain, _) = account(&f, "pub-plain", "viewer").await;
     let page = get(&f, "/api/v1/spaces", &plain).await.json();
     let seen = page["items"]
@@ -812,14 +989,13 @@ async fn my_permissions_and_my_role_answer_as_the_design_says() {
         .unwrap()
         .iter()
         .find(|s| s["name"] == "open-one")
-        .cloned();
-    if let Some(seen) = seen {
-        assert!(seen.get("my_role").is_none(), "{seen}");
-        assert_eq!(
-            seen["my_permissions"],
-            serde_json::json!(["space.open", "space.runs.read"])
-        );
-    }
+        .cloned()
+        .expect("a space open to all users is listed for a viewer");
+    assert!(seen.get("my_role").is_none(), "{seen}");
+    assert_eq!(
+        seen["my_permissions"],
+        serde_json::json!(["space.open", "space.runs.read"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

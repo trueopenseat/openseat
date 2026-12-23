@@ -1821,6 +1821,7 @@ fn user_with_server_role(
     name: &str,
     key: &str,
     perms: openseat_types::permissions::PermSet,
+    every_space: Option<&str>,
 ) {
     use openseat_store::model::{RolePerms, RoleRow, ServerRole};
     use openseat_store::repo::{RoleRepo, UserRepo};
@@ -1833,7 +1834,7 @@ fn user_with_server_role(
             description: String::new(),
             permissions: RolePerms::Set(perms),
             reach: Some("viewer".to_owned()),
-            every_space: None,
+            every_space: every_space.map(str::to_owned),
             locked: false,
             seeded: false,
             revision: 1,
@@ -1865,6 +1866,7 @@ fn the_fresh_sign_in_page_is_offered_by_what_a_custom_role_holds() {
         "status-user",
         "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a71",
         PermSet::of(&[Perm::ServerStatusRead]),
+        None,
     );
     let cookie = session_cookie(&hub, "status-user", Some(now_millis() - 180 * MINUTE_MS));
     let page = hub.page(Some(&cookie), &fresh_path(&s, "abc"));
@@ -1877,8 +1879,235 @@ fn the_fresh_sign_in_page_is_offered_by_what_a_custom_role_holds() {
         "maker",
         "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a72",
         PermSet::of(&[Perm::ServerSpacesCreate]),
+        None,
     );
     let cookie = session_cookie(&hub, "maker", Some(now_millis() - 180 * MINUTE_MS));
     let page = hub.page(Some(&cookie), &fresh_path(&s, "abc"));
     assert_eq!(page.status, 403, "{}", page.text());
+}
+
+/// A finished rebuild of the spaces `names` (by their ids, in order).
+fn finished_rebuild(hub: &PlainHub, spaces: &[openseat_types::id::SpaceId]) -> String {
+    use openseat_store::conformance::backends::{rebuild, rebuild_space};
+    use openseat_store::repo::{RebuildRepo, SpaceRepo, UserRepo};
+    use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
+    hub.runtime.block_on(async {
+        let admin = hub.app.store.user_by_name("admin").await.unwrap().unwrap();
+        let mut row = rebuild(&admin);
+        row.state = RebuildState::Finished;
+        let mut rows = Vec::new();
+        for (position, id) in spaces.iter().enumerate() {
+            let space = hub.app.store.space(*id).await.unwrap().unwrap();
+            let mut one = rebuild_space(&row, &space, position as i64);
+            one.state = RebuildSpaceState::Succeeded;
+            rows.push(one);
+        }
+        assert!(hub.app.store.insert_rebuild(&row, &rows).await.unwrap());
+        format!("/api/v1/admin/rebuilds/{}", row.id)
+    })
+}
+
+fn spaces_of(reply: &Reply) -> Vec<String> {
+    reply.json()["spaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["space"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `GET /admin/rebuilds/{id}` through the route itself: a reader with
+/// `server.status.read` and a fresh sign-in reaches it by the dashboard's
+/// token (the `admin` scope of a token is for holders of `admin` until the
+/// scopes follow roles).
+#[test]
+fn a_rebuild_shows_each_reader_the_spaces_it_may_open_and_a_deleted_one_to_a_reader_of_all() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_types::permissions::{Perm, PermSet};
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    hub.person("alice", "publisher");
+    let report = hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let gone = hub.add_space("gone", "alice", Visibility::Private, None, "static", 2);
+    let path = finished_rebuild(&hub, &[report, gone]);
+    hub.runtime.block_on(async {
+        let space = hub.app.store.space(gone).await.unwrap().unwrap();
+        hub.app
+            .store
+            .delete_space(gone, space.revision)
+            .await
+            .unwrap();
+    });
+    let read = |name: &str| {
+        let cookie = session_cookie(&hub, name, Some(now_millis()));
+        let token = token_of(&hub, &cookie);
+        call(&hub, "GET", &path, &token)
+    };
+    // The seeded administrator is shown every row, a deleted space's too.
+    let reply = read("admin");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(spaces_of(&reply), ["report", "gone"]);
+    // A reader of the server's status that opens no space sees none.
+    user_with_server_role(
+        &hub,
+        "status-user",
+        "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a73",
+        PermSet::of(&[Perm::ServerStatusRead]),
+        None,
+    );
+    let reply = read("status-user");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(spaces_of(&reply).is_empty(), "{}", reply.text());
+    // One whose role reaches every space (read-only) sees them all.
+    user_with_server_role(
+        &hub,
+        "all-reader",
+        "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a74",
+        PermSet::of(&[Perm::ServerStatusRead]),
+        Some("viewer"),
+    );
+    let reply = read("all-reader");
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(spaces_of(&reply), ["report", "gone"]);
+}
+
+/// The row of a deleted space is not shown for a new space of the same
+/// name: the rows are looked up by id.
+#[test]
+fn a_rebuild_row_of_a_deleted_space_is_not_taken_for_a_new_space_of_its_name() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_types::permissions::{Perm, PermSet};
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    hub.person("alice", "publisher");
+    let old = hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let path = finished_rebuild(&hub, &[old]);
+    hub.runtime.block_on(async {
+        let space = hub.app.store.space(old).await.unwrap().unwrap();
+        hub.app
+            .store
+            .delete_space(old, space.revision)
+            .await
+            .unwrap();
+    });
+    // Every account opens the new space of the old name.
+    hub.add_space("report", "alice", Visibility::AllUsers, None, "static", 3);
+    user_with_server_role(
+        &hub,
+        "status-user",
+        "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a75",
+        PermSet::of(&[Perm::ServerStatusRead]),
+        None,
+    );
+    let cookie = session_cookie(&hub, "status-user", Some(now_millis()));
+    let token = token_of(&hub, &cookie);
+    let reply = call(&hub, "GET", &path, &token);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(spaces_of(&reply).is_empty(), "{}", reply.text());
+}
+
+/// The consent page, as a browser gets it, names who controls a space by
+/// what their roles hold: the people the owner lets deploy, by the
+/// permission `space.deploy`, and not those whose role only reads.
+#[test]
+fn the_consent_page_a_browser_gets_names_the_holders_of_deploy_by_the_permission() {
+    use openseat_store::model::{Attachment, Connection, SealedTokens, SpaceRole};
+    use openseat_store::repo::{IntegrationRepo, UserRepo};
+    use openseat_types::api::hub_socket::AttachedAs;
+    use openseat_types::api::integrations::{
+        ConnectionState, Endpoints, IntegrationKind, Template,
+    };
+    use openseat_types::id::{ConnectionId, IntegrationId};
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.person("ci-user", "publisher");
+    hub.person("auditor-user", "publisher");
+    hub.group("ci", &["ci-user"]);
+    hub.group("auditors", &["auditor-user"]);
+    let space = hub.add_space("sales", "alice", Visibility::Private, None, "static", 1);
+    let mut roles = Vec::new();
+    for (name, perms) in [
+        ("deployer", json!(["space.deploy", "space.open"])),
+        ("log-reader", json!(["space.logs.read", "space.open"])),
+    ] {
+        let body = json!({"kind": "space", "name": name, "permissions": perms}).to_string();
+        let made = hub.api("POST", "/api/v1/roles", Some(&hub.admin), Some(&body));
+        assert_eq!(made.status, 201, "{}", made.text());
+        roles.push(SpaceRole::parse(made.json()["key"].as_str().unwrap()).unwrap());
+    }
+    hub.grant_group(space, "ci", roles[0]);
+    hub.grant_group(space, "auditors", roles[1]);
+    // An integration the space uses for its viewers, and a working
+    // connection of alice's.
+    hub.runtime.block_on(async {
+        let store = &hub.app.store;
+        let alice = store.user_by_name("alice").await.unwrap().unwrap();
+        let integration = openseat_store::model::Integration {
+            id: IntegrationId::new(),
+            created_at: 0,
+            updated_at: 0,
+            revision: 1,
+            name: "o2".into(),
+            display_name: "Generic".into(),
+            template: Template::Oauth2,
+            kind: IntegrationKind::User,
+            base_url: None,
+            endpoints: Some(Endpoints {
+                authorize_url: "https://auth.example.test/authorize".into(),
+                token_url: "https://auth.example.test/token".into(),
+                userinfo_url: None,
+                revoke_url: None,
+                account_id_field: None,
+                account_name_field: None,
+            }),
+            client_id: "client".into(),
+            client_secret_key_id: String::new(),
+            client_secret_ciphertext: Vec::new(),
+            scopes: vec!["files".into()],
+        };
+        store.insert_integration(&integration).await.unwrap();
+        store
+            .put_attachment(&Attachment {
+                space_id: space,
+                integration_id: integration.id,
+                attached_as: AttachedAs::Viewer,
+                attached_by: alice.id,
+                attached_at: 0,
+            })
+            .await
+            .unwrap();
+        store
+            .put_connection(&Connection {
+                id: ConnectionId::new(),
+                created_at: 0,
+                updated_at: 0,
+                revision: 1,
+                user_id: alice.id,
+                integration_id: integration.id,
+                account_id: "a-1".into(),
+                account_name: "alice at the service".into(),
+                tokens: SealedTokens {
+                    key_id: String::new(),
+                    access_ciphertext: Vec::new(),
+                    refresh_ciphertext: None,
+                    access_expires_at: None,
+                },
+                granted_scopes: vec!["files".into()],
+                state: ConnectionState::Ok,
+                generation: 1,
+                connected_at: 0,
+            })
+            .await
+            .unwrap();
+    });
+    let page = hub.page(
+        Some(&alice.cookie),
+        &format!("/auth/connect?space={space}&integration=o2"),
+    );
+    assert_eq!(page.status, 200, "{}", page.text());
+    let text = page.text();
+    assert!(text.contains("<strong>ci</strong>"), "{text}");
+    assert!(!text.contains("auditors"), "{text}");
+    assert!(text.contains("alice"), "{text}");
 }

@@ -101,7 +101,12 @@ async fn held_roles(
         via: "direct".to_owned(),
     }];
     for group in groups {
-        if let Some(entry) = roles.group_role(group.id) {
+        if let Some(entry) = roles
+            .group_role(group.id)
+            // `admin` through a group counts only while the configuration
+            // lets a group give it.
+            .filter(|entry| entry.key != "admin" || roles.admin_by_group())
+        {
             held.push(HeldRole {
                 name: entry.name.clone(),
                 via: format!("group:{}", group.name),
