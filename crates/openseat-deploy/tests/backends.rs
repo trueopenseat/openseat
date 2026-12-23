@@ -486,6 +486,7 @@ async fn a_closed_backend_takes_no_new_space_and_its_spaces_go_on() {
                 ..Default::default()
             },
             &|_| true,
+            &|_| true,
         )
         .await
         .unwrap();

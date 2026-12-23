@@ -226,7 +226,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// AC-18 for a role edit: the actor, within its scope, holds everything
-    /// the role would newly hold or give.
+    /// the role would newly hold or give. Reach caps what the rules of
+    /// every space give, so widening it also asks that the scope covers
+    /// each widened permission in every space.
     fn require_holds_added(
         &self,
         actor: &Principal,
@@ -243,7 +245,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             RoleKind::Space => power.every_space,
         };
         let missing = added.permissions.difference(held)
-            | added.reach.difference(power.reach)
+            | added
+                .reach
+                .difference(power.reach & actor.grant().covers(None))
             | added.every_space.difference(power.every_space);
         if missing.is_empty() {
             return Ok(());
@@ -636,6 +640,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
                         && let Some(given) = ServerRole::parse(&other.key)
                     {
                         self.require_give_server(actor, given, "role.delete", &role.name)?;
+                        // The holders' reach becomes the replacement's.
+                        let reach = |key: &str| {
+                            actor.roles.server(key).map(|e| e.reach).unwrap_or_default()
+                        };
+                        let widened = RoleSets {
+                            reach: reach(&other.key).difference(reach(&role.key)),
+                            ..RoleSets::default()
+                        };
+                        self.require_holds_added(actor, "role.delete", &role.name, kind, widened)?;
                     }
                 }
                 // A space role that takes over rules, or the place of one

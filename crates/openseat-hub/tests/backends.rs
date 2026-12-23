@@ -2475,8 +2475,9 @@ fn login_of(hub: &Hub, name: &str, otp: Option<&str>) -> String {
 }
 
 /// A first deployment applies the project file's visibility only when its
-/// credential covers `space.access.manage` in the space, and `follow` on a
-/// space never deployed asks the same (design AC6, D10).
+/// credential covers `space.access.manage` and all the role `viewer` holds in
+/// the space, as `PUT /access` asks, and `follow` on a space never deployed
+/// asks the same (design AC6, D10).
 #[test]
 fn a_deploy_entry_does_not_open_a_space_by_its_project_file() {
     use openseat_store::model::DeploymentState;
@@ -2502,11 +2503,20 @@ fn a_deploy_entry_does_not_open_a_space_by_its_project_file() {
     let login = login_of(&hub, "pub-owner", Some(&otp));
     let visibility = |id| hub.on(hub.app.store.space(id)).unwrap().unwrap().visibility;
 
-    let cases: [(&str, &[&str], Visibility); 3] = [
+    let cases: [(&str, &[&str], Visibility); 4] = [
         ("first-x", &["space.deploy:first-x"], Visibility::Private),
         (
             "second-x",
             &["space.deploy:second-x", "space.access.manage:second-x"],
+            Visibility::Private,
+        ),
+        (
+            "fourth-x",
+            &[
+                "space.deploy:fourth-x",
+                "space.access.manage:fourth-x",
+                "space.runs.read:fourth-x",
+            ],
             Visibility::AllUsers,
         ),
         ("third-x", &["deploy:third-x"], Visibility::AllUsers),
@@ -2588,15 +2598,28 @@ fn a_deploy_entry_does_not_open_a_space_by_its_project_file() {
         "integration": "no-such", "repository": "a/b", "ref": "main", "path": "",
         "follow": true,
     });
-    for (entry, code) in [
-        ("space.deploy:empty-y", "auth.forbidden"),
-        ("deploy:empty-y", "integration.not_found"),
-    ] {
+    let cases: [(&[&str], &str); 4] = [
+        (&["space.deploy:empty-y"], "auth.forbidden"),
+        (
+            &["space.deploy:empty-y", "space.access.manage:empty-y"],
+            "auth.forbidden",
+        ),
+        (
+            &[
+                "space.deploy:empty-y",
+                "space.access.manage:empty-y",
+                "space.runs.read:empty-y",
+            ],
+            "integration.not_found",
+        ),
+        (&["deploy:empty-y"], "integration.not_found"),
+    ];
+    for (entries, code) in cases {
         let value = login_of(&hub, "pub-owner", None);
         hub.on(async {
             let tokens = hub.app.store.list_tokens(Some(owner)).await.unwrap();
             let newest = tokens.iter().max_by_key(|t| (t.created_at, t.id)).unwrap();
-            openseat_store::testing_roles::write_token_scopes(&hub.app.store, newest.id, &[entry])
+            openseat_store::testing_roles::write_token_scopes(&hub.app.store, newest.id, entries)
                 .await
                 .unwrap();
         });
@@ -2609,7 +2632,7 @@ fn a_deploy_entry_does_not_open_a_space_by_its_project_file() {
         assert_eq!(
             answer.code.as_deref(),
             Some(code),
-            "{entry}: {:?}",
+            "{entries:?}: {:?}",
             answer.body
         );
         if code == "auth.forbidden" {

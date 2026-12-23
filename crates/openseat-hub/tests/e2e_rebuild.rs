@@ -175,7 +175,8 @@ fn a_rebuild_takes_only_spaces_its_credential_opens() {
     };
     let id_of = |reply: &common::Reply| reply.json()["id"].as_str().unwrap().to_owned();
 
-    let one_only = narrow(&["server.rebuilds.manage", &format!("space.open:{one}")]);
+    // It opens one space and may deploy there.
+    let one_only = narrow(&["server.rebuilds.manage", &format!("space.deploy:{one}")]);
     let hidden = start(&one_only, serde_json::json!({"spaces": [two]}));
     let missing = start(&one_only, serde_json::json!({"spaces": ["nothere"]}));
     assert_eq!(hidden.status, 404, "{}", hidden.text());
@@ -198,6 +199,27 @@ fn a_rebuild_takes_only_spaces_its_credential_opens() {
     assert_eq!(shown(&token, &id), [one, two]);
     let reader = narrow(&["server.status.read", &format!("space.open:{one}")]);
     assert_eq!(shown(&reader, &id), [one]);
+
+    // A scope that opens every space but deploys in none redeploys
+    // nothing, and says why for each.
+    let looks = narrow(&["server.rebuilds.manage", "read"]);
+    let skipped = start(&looks, serde_json::json!({"all": true}));
+    assert_eq!(skipped.status, 202, "{}", skipped.text());
+    let id = id_of(&skipped);
+    assert_eq!(shown(&token, &id), [one, two]);
+    let got = hub.api(
+        "GET",
+        &format!("/api/v1/admin/rebuilds/{id}"),
+        Some(&token),
+        None,
+    );
+    for space in got.json()["spaces"].as_array().unwrap() {
+        assert_eq!(space["state"], "skipped", "{space}");
+        assert_eq!(
+            space["reason"], "the account that started the rebuild may not deploy to this space",
+            "{space}"
+        );
+    }
 
     let none = narrow(&["server.rebuilds.manage"]);
     let empty = start(&none, serde_json::json!({"all": true}));

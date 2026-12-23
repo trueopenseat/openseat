@@ -278,6 +278,7 @@ async fn scenario(real: Arc<Real>) {
                     ..RebuildRequest::default()
                 },
                 &|_| true,
+                &|_| true,
             )
             .await
             .unwrap();

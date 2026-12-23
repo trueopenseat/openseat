@@ -5649,6 +5649,76 @@ async fn admin_may_be_asked_by_who_holds_a_server_permission() {
 }
 
 #[tokio::test]
+async fn a_token_is_made_under_the_roles_as_they_are_now() {
+    let s = scoped().await;
+    // The maker was authenticated before its role lost a permission.
+    let maker = s
+        .credential(&s.owner, &["space-role:log-reader:sales"])
+        .await;
+    let admin = s.hub.principal(&s.adm).await;
+    let narrowed = crate::roles::RoleChange {
+        name: None,
+        description: None,
+        permissions: Some(vec!["space.open".to_owned()]),
+        reach: None,
+        every_space: None,
+    };
+    s.hub
+        .auth
+        .update_role(
+            &admin,
+            openseat_types::permissions::RoleKind::Space,
+            "log-reader",
+            1,
+            narrowed,
+        )
+        .await
+        .unwrap();
+    for asked in ["space.logs.read:sales", "space-role:owner:sales"] {
+        let e = s.make(&maker, &[asked]).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::TokenScopeNotHeld, "{asked}: {e}");
+    }
+    s.make(&maker, &["space.open:sales"]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_shown_token_says_what_it_gives_after_its_owner_changed() {
+    use openseat_store::repo::UserRepo;
+    let s = scoped().await;
+    let boss = s.hub.user("boss", ServerRole::Admin).await;
+    let made = s
+        .made_by(&boss, &["admin", "space.open:sales"])
+        .await
+        .unwrap();
+    let show = async || {
+        let admin = s.hub.principal(&s.adm).await;
+        let shown = s.hub.auth.show_token(&admin, made.token.id).await.unwrap();
+        let held = |name: &str| {
+            let entry = shown.gives.iter().find(|g| g.entry == name).unwrap();
+            (entry.held.clone(), entry.spaces.len())
+        };
+        (held("admin"), held("space.open:sales"))
+    };
+    let star = vec!["*".to_owned()];
+
+    // Demoted: the word still gives all the account has left.
+    let mut owner = s.hub.store.user(boss.id).await.unwrap().unwrap();
+    owner.role = ServerRole::Viewer;
+    s.hub.store.update_user(&owner).await.unwrap();
+    let (admin, _) = show().await;
+    assert_eq!(admin.0, star);
+
+    // Disabled: the token gives nothing.
+    let mut owner = s.hub.store.user(boss.id).await.unwrap().unwrap();
+    owner.role = ServerRole::Admin;
+    owner.disabled = true;
+    s.hub.store.update_user(&owner).await.unwrap();
+    let (admin, open) = show().await;
+    assert_eq!(admin, (Vec::new(), 0));
+    assert_eq!(open, (Vec::new(), 0));
+}
+
+#[tokio::test]
 async fn new_entries_wait_for_the_whole_cluster() {
     use openseat_types::release::TOKEN_SCOPES_SERIAL;
     let s = scoped().await;
@@ -5657,6 +5727,10 @@ async fn new_entries_wait_for_the_whole_cluster() {
         .made_by(&s.owner, &["space.open:sales"])
         .await
         .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleClusterMixed, "{e}");
+    // The names of nodes are for who may read the Hub's status.
+    assert!(!e.message.contains("old-node"), "{e}");
+    let e = s.made_by(&s.adm, &["space.open:sales"]).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::RoleClusterMixed, "{e}");
     assert!(e.message.contains("node `old-node`"), "{e}");
     s.made_by(&s.owner, &["read", "deploy:sales"])

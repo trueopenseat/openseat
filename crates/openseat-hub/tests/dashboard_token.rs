@@ -2116,6 +2116,41 @@ fn the_consent_page_a_browser_gets_names_the_holders_of_deploy_by_the_permission
 /// dashboard's token with no fresh sign-in as the routes are, and never by
 /// a token's scope (design AC6, D11).
 #[test]
+fn a_shown_token_names_the_spaces_the_dashboard_may_open_now() {
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    hub.person("alice", "publisher");
+    hub.add_space("open", "alice", Visibility::AllUsers, None, "", 1);
+    hub.add_space("shut", "alice", Visibility::Private, None, "", 1);
+    let admin_cookie = unproven_cookie(&hub, "admin");
+    let stale = token_of(&hub, &admin_cookie);
+    let fresh = token_of(&hub, &hub.admin_person().cookie);
+    let made = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(&hub.admin),
+        Some(r#"{"label": "ro", "scopes": ["read"]}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/tokens/{id}");
+    let named = |token: &str| {
+        let reply = call(&hub, "GET", &path, token);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let gives = reply.json()["gives"][0].clone();
+        (gives["spaces"].clone(), gives["spaces_more"].clone())
+    };
+    assert_eq!(
+        named(&fresh),
+        (serde_json::json!(["open", "shut"]), serde_json::json!(0))
+    );
+    assert_eq!(
+        named(&stale),
+        (serde_json::json!(["open"]), serde_json::json!(1))
+    );
+}
+
+#[test]
 fn my_permissions_follow_the_fresh_sign_in_on_the_dashboard() {
     use openseat_types::project::Visibility;
     let hub = PlainHub::start(ON);

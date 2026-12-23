@@ -183,18 +183,14 @@ pub async fn put_noting(
     // following on for a space never deployed (AC-18).
     if body.follow
         && granted.space.active_version_id.is_none()
-        && !caller
-            .p
-            .grant()
-            .covers(Some(&granted.space.name))
-            .contains(Perm::SpaceAccessManage)
+        && !caller.p.may_set_who_opens(&granted.space.name)
     {
         return Err(Error::new(
             ErrorCode::AuthForbidden,
             format!(
-                "The token you are using does not cover `space.access.manage` in `{}`, and the \
-                 first deployment may set who can open it. Sign in with `openseat login`, or \
-                 deploy the space once first.",
+                "The token you are using does not cover `space.access.manage` and what the role \
+                 `viewer` holds in `{}`, and the first deployment may set who can open it. Sign \
+                 in with `openseat login`, or deploy the space once first.",
                 granted.space.name
             ),
         )

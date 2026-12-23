@@ -29,6 +29,8 @@ pub async fn create(
     // they are now.
     let grant = caller.p.grant();
     let in_scope = |name: &SpaceName| grant.covers(Some(name)).contains(Perm::SpaceOpen);
+    // A rebuild is a deployment: the scope must give `space.deploy` there.
+    let deploys = |name: &SpaceName| grant.covers(Some(name)).contains(Perm::SpaceDeploy);
     // A move builds on its target alone; a rebuild in place on the
     // backend of each space. Only backends with spaces count: a rebuild
     // of all spaces builds nothing on a backend without any (F10 of the
@@ -79,7 +81,7 @@ pub async fn create(
     }
     let rebuild = app
         .deployer
-        .start_rebuild(caller.user_id(), body, &in_scope)
+        .start_rebuild(caller.user_id(), body, &in_scope, &deploys)
         .await?;
     Ok(accepted(&rebuild))
 }

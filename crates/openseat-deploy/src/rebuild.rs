@@ -48,7 +48,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Whether the credential that asks opens the space of this name.
+/// Whether the credential that asks covers one permission (the one the
+/// parameter is named for) in the space of this name.
 pub type InScope<'a> = &'a (dyn Fn(&SpaceName) -> bool + Send + Sync);
 
 /// What this process knows of rebuilds.
@@ -190,6 +191,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// be moved refuses the request, with the refusal of
     /// [`Deployer::move_refusal`].
     ///
+    /// `in_scope` answers whether the credential opens a space: one it does
+    /// not open is not named. `deploys` answers whether it covers
+    /// `space.deploy` there: where it does not, the space is skipped with
+    /// [`NO_DEPLOY_HERE`].
+    ///
     /// Errors: `request.invalid` for a request with none or more than one
     /// of `spaces`, `all` and `image`, with `image` and `to_backend`, or
     /// with `allow_weaker` and no `to_backend`; the errors of a rebuild by
@@ -202,6 +208,7 @@ impl<S: Store + 'static> Deployer<S> {
         by: UserId,
         request: RebuildRequest,
         in_scope: InScope<'_>,
+        deploys: InScope<'_>,
     ) -> Result<Rebuild> {
         let store = &self.inner.store;
         if request.allow_weaker && request.to_backend.is_none() {
@@ -290,10 +297,13 @@ impl<S: Store + 'static> Deployer<S> {
             {
                 continue;
             }
-            match self
-                .rebuild_skip_reason(&space, request.include_owner_integrations, by)
-                .await?
-            {
+            let reason = if deploys(&space.name) {
+                self.rebuild_skip_reason(&space, request.include_owner_integrations, by)
+                    .await?
+            } else {
+                Some(NO_DEPLOY_HERE.to_owned())
+            };
+            match reason {
                 Some(reason) => skipped.push((space.id, space.name, Some(reason))),
                 None => {
                     if let Some(to) = request.to_backend.as_deref()

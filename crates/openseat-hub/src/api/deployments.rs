@@ -152,11 +152,7 @@ pub async fn create(
     }
     // What the project file's visibility gives, only a credential that
     // may give it (AC-18).
-    let sets_visibility = caller
-        .p
-        .grant()
-        .covers(Some(&granted.space.name))
-        .contains(Perm::SpaceAccessManage);
+    let sets_visibility = caller.p.may_set_who_opens(&granted.space.name);
     // A held foreign bundle is converted by the deployment (stage 3b).
     if let Some(held) = body.foreign_bundle_id {
         if body.bundle_id.is_some() || body.from_source.is_some() {

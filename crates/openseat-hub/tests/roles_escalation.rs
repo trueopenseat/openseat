@@ -932,6 +932,105 @@ async fn a_narrowed_token_gives_nothing_beyond_its_scope() {
     assert_eq!(denied_actors(&f, 2).await, 2);
 }
 
+/// Reach caps what the rules of every space give. Widening it, for a role
+/// or for an account, takes a scope that covers every space, not only the
+/// permission to manage roles, users or groups (AC-18).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_narrowed_token_does_not_widen_reach() {
+    let (f, _) = narrowed_fixture().await;
+    let not_held = (403, Some("role.not_held"));
+    let server_role = |name: &str, reach: &str| {
+        serde_json::json!({
+            "kind": "server", "name": name, "permissions": [], "reach": reach
+        })
+    };
+    for (name, reach) in [("helper", "viewer"), ("wide", "*")] {
+        let body = server_role(name, reach);
+        let made = call(&f, "POST", "/api/v1/roles", &f.admin, None, body).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    }
+
+    // The role itself.
+    let roles = narrow_token(&f, &f.admin, &["server.roles.manage"]).await;
+    let path = "/api/v1/roles/server/helper";
+    let widen = serde_json::json!({"reach": "*"});
+    let refused = call(&f, "PATCH", path, &roles, Some(1), widen.clone()).await;
+    assert_eq!(refused.outcome(), not_held, "{:?}", refused.json());
+    let body = server_role("other-wide", "*");
+    let refused = call(&f, "POST", "/api/v1/roles", &roles, None, body).await;
+    assert_eq!(refused.outcome(), not_held, "{:?}", refused.json());
+
+    // One account: its own role, and a group's.
+    let users = narrow_token(&f, &f.admin, &["server.users.read", "server.users.manage"]).await;
+    let made = create_account(&f, &users, "new-viewer", "viewer").await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let user = "/api/v1/users/new-viewer";
+    let revision = get(&f, user, &f.admin).await.json()["revision"]
+        .as_i64()
+        .unwrap();
+    let change = serde_json::json!({"role": "wide"});
+    let refused = call(&f, "PATCH", user, &users, Some(revision), change.clone()).await;
+    assert_eq!(refused.outcome(), not_held, "{:?}", refused.json());
+
+    let groups = narrow_token(&f, &f.admin, &["server.groups.manage"]).await;
+    let body = serde_json::json!({"name": "lifted", "members": ["new-viewer"], "role": "wide"});
+    let refused = call(&f, "POST", "/api/v1/groups", &groups, None, body).await;
+    assert_eq!(refused.outcome(), not_held, "{:?}", refused.json());
+    let body = serde_json::json!({"name": "lifts", "members": [], "role": "wide"});
+    let made = call(&f, "POST", "/api/v1/groups", &f.admin, None, body).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let group = f
+        .app
+        .store
+        .list_groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.name == "lifts")
+        .unwrap();
+    let path = "/api/v1/groups/lifts";
+    let join = serde_json::json!({"name": "lifts", "members": ["new-viewer"]});
+    let refused = call(&f, "PUT", path, &groups, Some(group.revision), join.clone()).await;
+    assert_eq!(refused.outcome(), not_held, "{:?}", refused.json());
+
+    // A role set on a group that has members already.
+    let body = serde_json::json!({"name": "still", "members": ["new-viewer"]});
+    let made = call(&f, "POST", "/api/v1/groups", &f.admin, None, body).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let still = f
+        .app
+        .store
+        .list_groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.name == "still")
+        .unwrap();
+    let body = serde_json::json!({"name": "still", "members": ["new-viewer"], "role": "wide"});
+    let set = "/api/v1/groups/still";
+    let refused = call(&f, "PUT", set, &groups, Some(still.revision), body).await;
+    assert_eq!(refused.outcome(), not_held, "{:?}", refused.json());
+
+    // A delete that moves holders to a role of wider reach.
+    let body = server_role("narrow", "viewer");
+    let made = call(&f, "POST", "/api/v1/roles", &f.admin, None, body).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let made = create_account(&f, &f.admin, "holder", "narrow").await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let gone = "/api/v1/roles/server/narrow?replace_with=wide";
+    let refused = send(&f, "DELETE", gone, &roles, Body::empty()).await;
+    assert_eq!(refused.outcome(), not_held, "{:?}", refused.json());
+
+    // The whole credential does all of it.
+    let made = call(&f, "PUT", path, &f.admin, Some(group.revision), join).await;
+    assert_eq!(made.status, StatusCode::OK, "{:?}", made.json());
+    let made = call(&f, "PATCH", user, &f.admin, Some(revision), change).await;
+    assert_eq!(made.status, StatusCode::OK, "{:?}", made.json());
+    let path = "/api/v1/roles/server/helper";
+    let made = call(&f, "PATCH", path, &f.admin, Some(1), widen).await;
+    assert_eq!(made.status, StatusCode::OK, "{:?}", made.json());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_words_give_as_before() {
     let (f, owner) = narrowed_fixture().await;

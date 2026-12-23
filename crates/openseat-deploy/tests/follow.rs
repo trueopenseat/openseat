@@ -1234,6 +1234,7 @@ async fn a_rebuild_keeps_following_and_a_push_during_it_is_deployed_once_after_i
                 ..RebuildRequest::default()
             },
             &|_| true,
+            &|_| true,
         )
         .await
         .unwrap();

@@ -1,8 +1,9 @@
 //! API tokens: creation, listing, revocation, and the password exchange
 //! that `openseat login` uses. Look-up by value is in [`crate::cache`].
 
+use crate::access::{self, SpaceAccess};
 use crate::local::is_change_token;
-use crate::permissions::RoleSnapshot;
+use crate::permissions::{Holdings, RoleSnapshot};
 use crate::{Auth, DAY, Principal, db, internal, random_value};
 use openseat_store::model::{Millis, Token, User};
 use openseat_store::repo::{Store, StoreError};
@@ -16,6 +17,7 @@ use openseat_types::id::{TokenId, UserId};
 use openseat_types::permissions::{Kind, Perm, PermSet, RoleKind, RoleSets, ScopeGrant};
 use openseat_types::release::TOKEN_SCOPES_SERIAL;
 use openseat_types::{Error, ErrorCode, Result};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 /// How long a token lives when no expiry is given, and a CLI token always.
@@ -137,7 +139,9 @@ pub(crate) fn require_credential_covers(
     entry: &ScopeEntry,
     roles: &dyn RoleSets,
 ) -> Result<()> {
-    let grant = actor.grant();
+    // The credential's entries are read under the same roles as the new
+    // one, not under those of the moment it was authenticated.
+    let grant = ScopeGrant::of_entries(actor.scopes.as_deref(), roles);
     let covered = if matches!(entry, ScopeEntry::Word(TokenScope::Admin)) {
         grant.is_all()
     } else {
@@ -401,11 +405,30 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
             _ => actor.user.clone(),
         };
-        let (entries, roles) = self.entries_by_key(new.scopes).await?;
+        let maker_names_a_role = actor
+            .scopes
+            .iter()
+            .flatten()
+            .any(|entry| entry.role().is_some());
+        let (entries, roles) = self.entries_by_key(new.scopes, maker_names_a_role).await?;
         let new_entries = entries.iter().any(|entry| !entry.is_word());
-        if new_entries {
-            self.require_serial_everywhere(TOKEN_SCOPES_SERIAL, "the entries of this token")
-                .await?;
+        if new_entries
+            && let Err(refused) = self
+                .require_serial_everywhere(TOKEN_SCOPES_SERIAL, "the entries of this token")
+                .await
+        {
+            // The refusal names the nodes: for who may read the status.
+            if refused.code != ErrorCode::RoleClusterMixed
+                || crate::admin::require(actor, openseat_types::permissions::Perm::ServerStatusRead)
+                    .is_ok()
+            {
+                return Err(refused);
+            }
+            return Err(Error::new(
+                ErrorCode::RoleClusterMixed,
+                "A node runs a release that cannot read the entries of this token. Ask an \
+                 administrator to finish the upgrade of every node, then try again.",
+            ));
         }
         if let Some(entry) = entries
             .iter()
@@ -436,12 +459,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The entries with every role as its key, without duplicates and at
     /// most 32 of them, and the roles they were read from. The roles are
-    /// read from the store, not from a snapshot that may lag.
+    /// read from the store, not from a snapshot that may lag: also where
+    /// none is asked for and `also_read` says the maker's entries name one.
     async fn entries_by_key(
         &self,
         asked: Vec<ScopeEntry>,
+        also_read: bool,
     ) -> Result<(Vec<ScopeEntry>, RoleSnapshot)> {
-        let rows = if asked.iter().any(|entry| entry.role().is_some()) {
+        let rows = if also_read || asked.iter().any(|entry| entry.role().is_some()) {
             self.inner.store.list_roles().await.map_err(db)?
         } else {
             Vec::new()
@@ -704,8 +729,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         let rows = store.list_roles().await.map_err(db)?;
         let roles = RoleSnapshot::from_rows(&rows, &[], 0, false);
-        let held = self.holdings(owner.id).await?;
-        let may_ask_admin = self.user_may_ask_admin(&owner).await?;
+        // The token of a disabled account gives nothing.
+        let held = if owner.disabled {
+            Holdings::default()
+        } else {
+            self.holdings(owner.id).await?
+        };
+        // The dashboard's token without a fresh sign-in names only what
+        // the limited access opens (DB-25 (3)).
+        let subject = actor.subject();
+        let limited = (actor.is_dashboard()
+            && access::beyond_limited(&subject)
+            && !actor.has_fresh_dashboard_sign_in(self.now()))
+        .then(|| access::limited(&subject));
         let mut spaces = store.list_spaces().await.map_err(db)?;
         spaces.sort_by(|a, b| a.name.cmp(&b.name));
         let space_perms = PermSet::kind(Kind::Space);
@@ -715,6 +751,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .values()
             .fold(held.power.every_space, |all, here| all | *here);
         let grant = actor.grant();
+        let mut unnamed = BTreeSet::new();
+        if let Some(limited) = &limited {
+            for space in &spaces {
+                let rules = store.list_access_rules(space.id).await.map_err(db)?;
+                let access = SpaceAccess::of(space, &rules);
+                if !access::space_permissions(limited, &access).contains(Perm::SpaceOpen) {
+                    unnamed.insert(space.id);
+                }
+            }
+        }
         let mut gives_now = Vec::new();
         for text in &token.scopes {
             let mut shown = EntryGives {
@@ -747,7 +793,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
             let has = wanted & (held.power.server | (in_space & space_perms));
             if entry == ScopeEntry::Word(TokenScope::Admin) {
                 shown.permissions = vec!["*".to_owned()];
-                shown.held = may_ask_admin.then(|| "*".to_owned()).into_iter().collect();
+                // All the account holds, whatever that is now.
+                shown.held = (!owner.disabled)
+                    .then(|| "*".to_owned())
+                    .into_iter()
+                    .collect();
             } else {
                 shown.permissions = sorted(wanted);
                 shown.held = sorted(has);
@@ -762,6 +812,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 }
                 if shown.spaces.len() < MAX_SHOWN_SPACES
                     && grant.covers(Some(&space.name)).contains(Perm::SpaceOpen)
+                    && !unnamed.contains(&space.id)
                 {
                     shown.spaces.push(space.name.clone());
                 } else {

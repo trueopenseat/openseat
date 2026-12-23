@@ -42,6 +42,19 @@ impl Principal {
         power
     }
 
+    /// Whether the scope may decide who opens the space: it covers
+    /// `space.access.manage` there and gives all the role `viewer` holds
+    /// now, which opening the space to every account hands out. The second
+    /// half is the rule of `PUT /access` ([`Principal::giving_in`]); that
+    /// the account may give it is asked where the visibility is applied.
+    pub fn may_set_who_opens(&self, space: &SpaceName) -> bool {
+        let viewer = self.roles.set_of_rule_role(SpaceRole::Viewer);
+        self.grant()
+            .covers(Some(space))
+            .contains(Perm::SpaceAccessManage)
+            && may_give_space(self.giving_in(space, viewer), viewer).is_ok()
+    }
+
     /// What of `held`, the account's permissions in the space, lies within
     /// the scope.
     pub(crate) fn giving_in(&self, space: &SpaceName, held: PermSet) -> PermSet {
@@ -193,6 +206,50 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ),
             )
         })
+    }
+
+    /// Giving these accounts the server role `role`: where its reach is
+    /// wider than an account's is now, the rules the account has, in spaces
+    /// the actor's scope may not name, would give more. What is added lies
+    /// within the actor's reach and its scope over every space (AC-18).
+    pub(crate) async fn require_widen_within(
+        &self,
+        actor: &Principal,
+        role: &str,
+        accounts: &[UserId],
+        act: &str,
+        target: &str,
+    ) -> Result<()> {
+        let Some(entry) = actor.roles.server(role) else {
+            return Ok(());
+        };
+        let allowed = actor.giving_power().reach & actor.grant().covers(None);
+        let beyond = entry.reach.difference(allowed);
+        if beyond.is_empty() {
+            return Ok(());
+        }
+        for id in accounts {
+            if self.inner.store.user(*id).await.map_err(db)?.is_none() {
+                continue;
+            }
+            let missing = beyond.difference(self.holdings(*id).await?.power.reach);
+            if !missing.is_empty() {
+                return Err(self.denied(
+                    actor,
+                    act,
+                    target,
+                    Some(Missing(missing)),
+                    ErrorCode::RoleNotHeld,
+                    format!(
+                        "You cannot give `{}`: it widens what the rules of spaces give by \
+                         {}, which you do not hold in every space. Ask an administrator.",
+                        entry.name,
+                        Missing(missing)
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The actor holds what the space role `role` holds in the space.
@@ -353,6 +410,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         self.require_group_grants(actor, group, "group.members")
             .await?;
+        let held = store
+            .group_server_roles()
+            .await
+            .map_err(db)?
+            .into_iter()
+            .find(|(id, _)| *id == group.id);
+        if let Some((_, key)) = held {
+            let joining: Vec<UserId> = members
+                .iter()
+                .copied()
+                .filter(|id| !now.contains(id))
+                .collect();
+            self.require_widen_within(actor, &key, &joining, "group.members", &group.name)
+                .await?;
+        }
         for (id, name) in &changed {
             self.require_target_within(actor, *id, name, Act::Other, "group.members")
                 .await?;
@@ -568,6 +640,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         members: &[UserId],
         (held, new): PlannedRole,
     ) -> Result<Group> {
+        if let Some(row) = &new {
+            self.require_widen_within(actor, &row.key, members, "group.role", &group.name)
+                .await?;
+        }
         let written = self
             .inner
             .store
@@ -724,6 +800,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let (held, new) = self
             .plan_group_role(actor, &stored.name, Some(group), role)
             .await?;
+        if let Some(row) = &new {
+            let members: Vec<UserId> = store
+                .list_group_members(group)
+                .await
+                .map_err(db)?
+                .into_iter()
+                .map(|u| u.id)
+                .collect();
+            self.require_widen_within(actor, &row.key, &members, "group.role", &stored.name)
+                .await?;
+        }
         let written = store
             .set_group_server_role(
                 group,

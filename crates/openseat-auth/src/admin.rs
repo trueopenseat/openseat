@@ -283,6 +283,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await?;
         if let Some(role) = change.role.filter(|role| *role != was.role) {
             self.require_give_server(actor, role, "user.update", &was.name)?;
+            if let Some(key) = role.key() {
+                self.require_widen_within(actor, &key, &[was.id], "user.update", &was.name)
+                    .await?;
+            }
         }
         let was_disabled = was.disabled;
         user.updated_at = self.now();
