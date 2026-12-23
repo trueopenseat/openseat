@@ -1095,7 +1095,7 @@ async fn set_access_needs_access_manage_in_the_scope() {
     let fixture = &n.fixture;
     let olga = n.olga.clone();
     let path = "/api/v1/spaces/sales/access";
-    let put = async |token: &str| {
+    let put = async |token: &str, visibility: &str| {
         let space = get(fixture, &olga, "/api/v1/spaces/sales").await.json();
         let revision = space["revision"].to_string();
         ask(
@@ -1103,19 +1103,33 @@ async fn set_access_needs_access_manage_in_the_scope() {
             token,
             "PUT",
             path,
-            Some(serde_json::json!({"visibility": "all_users", "rules": []})),
+            Some(serde_json::json!({"visibility": visibility, "rules": []})),
             Some(&revision),
         )
         .await
     };
     let token = entry_token(fixture, &olga, &["space.deploy:sales"]).await;
     let before = get(fixture, &olga, path).await.json();
-    let answer = put(&token).await;
+    let answer = put(&token, "all_users").await;
     assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
     assert_eq!(get(fixture, &olga, path).await.json(), before);
-    for entry in ["space.access.manage:sales", "deploy"] {
-        let token = entry_token(fixture, &olga, &[entry]).await;
-        let answer = put(&token).await;
-        assert_eq!(answer.status, StatusCode::OK, "{entry}: {:?}", answer.error);
-    }
+    // The permission alone changes access, and gives nothing the token
+    // does not cover: everyone as `viewer` takes more (AC-18).
+    let token = entry_token(fixture, &olga, &["space.access.manage:sales"]).await;
+    let answer = put(&token, "all_users").await;
+    assert_eq!(
+        (answer.status, answer.error.as_deref()),
+        (StatusCode::FORBIDDEN, Some("role.not_held"))
+    );
+    assert_eq!(get(fixture, &olga, path).await.json(), before);
+    // Sending back what is there gives nothing.
+    let revision = get(fixture, &olga, "/api/v1/spaces/sales").await.json()["revision"].to_string();
+    let same = serde_json::json!({
+        "visibility": before["visibility"], "rules": before["rules"]
+    });
+    let answer = ask(fixture, &token, "PUT", path, Some(same), Some(&revision)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.error);
+    let token = entry_token(fixture, &olga, &["deploy"]).await;
+    let answer = put(&token, "all_users").await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.error);
 }
