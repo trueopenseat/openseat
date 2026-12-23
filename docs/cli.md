@@ -626,7 +626,7 @@ asks who you are, which takes `account.read`.
 For a space that does not exist yet, an account that does not hold
 `space.deploy` in every space cannot name it in that entry: give the word
 `deploy:<space>`. An administrator can instead give
-`server.spaces.create:<space>` with the two entries above.
+`server.spaces.create:<space>` with the three entries above.
 
 `--expires <TIME>` sets when the token expires: a time like
 `2027-01-31T00:00:00Z`, or a duration from now like `90d`; by default in
@@ -648,7 +648,8 @@ otherwise. `tokens list` shows each token's form, `hub` or `connect`.
 openseat tokens create --label ci --scope deploy:sales-dashboard
 openseat tokens create --label logs --scope space.logs.read:sales-dashboard
 openseat tokens create --label ci --scope space.deploy:sales-dashboard \
-    --scope space.logs.read:sales-dashboard
+    --scope space.logs.read:sales-dashboard \
+    --scope space.deployments.read:sales-dashboard
 ```
 
 You can also make, list and revoke your tokens in a browser, on the

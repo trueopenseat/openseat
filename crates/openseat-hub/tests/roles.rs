@@ -1724,7 +1724,12 @@ fn a_ci_token_deploys_one_space_and_nothing_else() {
             .env("OPENSEAT_TOKEN", token);
         common::run(command, None)
     };
-    let documented = ["space.deploy:sales", "space.logs.read:sales"].map(str::to_owned);
+    let documented = [
+        "space.deploy:sales",
+        "space.logs.read:sales",
+        "space.deployments.read:sales",
+    ]
+    .map(str::to_owned);
     let ci = value("pub-plain", &documented);
     let deployed = with(&ci, &sales, &["deploy"]).ok();
     assert!(
@@ -1743,7 +1748,8 @@ fn a_ci_token_deploys_one_space_and_nothing_else() {
         assert_ne!(ran.code, 0, "{args:?}: {}", ran.all());
     }
 
-    // Each entry left out in turn: `docs/cli.md` says what then fails.
+    // Each of the first two left out in turn: `docs/cli.md` says what then
+    // fails. The third is read only when the log ends early.
     for (left_out, says) in [
         ("space.deploy:sales", "space.deploy"),
         ("space.logs.read:sales", "space.logs.read"),

@@ -206,7 +206,8 @@ pub async fn get(
     let id: TokenId = id.parse().map_err(|_| absent())?;
     // The case "another account's" is decided by `openseat-auth`, which
     // loads the token and answers it only to a scope that covers
-    // `server.tokens.manage`: a session, or the scope `admin`. The
+    // `server.tokens.manage`: a session, the scope `admin`, that entry, or
+    // a role entry whose role holds it. The
     // dashboard's token has the words `read` and `run`, so it sees its own
     // account's tokens alone.
     let shown = app.auth.show_token(&caller.p, id).await?;

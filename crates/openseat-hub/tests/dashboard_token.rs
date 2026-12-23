@@ -2112,9 +2112,8 @@ fn the_consent_page_a_browser_gets_names_the_holders_of_deploy_by_the_permission
     assert!(text.contains("alice"), "{text}");
 }
 
-/// `my_permissions` says what the account holds, narrowed for the
-/// dashboard's token with no fresh sign-in as the routes are, and never by
-/// a token's scope (design AC6, D11).
+/// A shown token names only the spaces the dashboard may open now, and
+/// counts the others.
 #[test]
 fn a_shown_token_names_the_spaces_the_dashboard_may_open_now() {
     use openseat_types::project::Visibility;
@@ -2150,6 +2149,9 @@ fn a_shown_token_names_the_spaces_the_dashboard_may_open_now() {
     );
 }
 
+/// `my_permissions` says what the account holds, narrowed for the
+/// dashboard's token with no fresh sign-in as the routes are, and never by
+/// a token's scope (design AC6, D11).
 #[test]
 fn my_permissions_follow_the_fresh_sign_in_on_the_dashboard() {
     use openseat_types::project::Visibility;
