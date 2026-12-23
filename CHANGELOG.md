@@ -472,7 +472,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   is revoked when the role is deleted. Accounts with a server permission
   from a custom role may use `openseat login --admin`. Existing tokens are
   unchanged. A narrowed token cannot give another account more than its own
-  scope.
+  scope, and its rebuild deploys only where the scope covers
+  `space.deploy`.
 
 ### Dashboard: the Kubernetes views
 

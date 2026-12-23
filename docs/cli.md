@@ -586,7 +586,7 @@ Your own tokens.
 | `read`, `deploy[:<space>]`, `run[:<space>]`, `admin` | The four words. |
 | `<space permission>[:<space>]`, such as `space.logs.read:sales` | That permission and `space.open`, in one space or in every space. |
 | `<server permission>`, such as `server.users.read` | That permission. `server.spaces.create:<space>` creates that space only. |
-| `<account permission>`, such as `token.create` | That permission. |
+| `<account permission>`, such as `account.tokens` | That permission. |
 | `space-role:<role>[:<space>]` | What the space role holds, in one space or in every space. |
 | `server-role:<role>` | What the server role holds: its server permissions, and its every-space permissions in every space. |
 
@@ -602,14 +602,26 @@ entry, a role by its name.
 A token with `run` reads what its user may read, in the spaces the scope
 names, and does not deploy. A token whose scopes are only `run` or
 `run:<space>` cannot list, create or revoke tokens; for that a token needs
-`read`, `deploy` for every space, `admin`, or the entry `token.read` or
-`token.create`.
+`read`, `deploy` for every space, `admin`, or the entry `account.tokens`.
 
 For a token of a CI job that deploys one space, give
-`space.deploy:<space>` and `space.logs.read:<space>`. `openseat deploy`
-starts the deployment and then follows its log: without the second entry the
-deployment is started and goes on on the server, and the command ends with
-an error.
+`space.deploy:<space>`, `space.logs.read:<space>` and
+`space.deployments.read:<space>`, for example:
+
+```sh
+openseat tokens create --label ci \
+  --scope space.deploy:sales \
+  --scope space.logs.read:sales \
+  --scope space.deployments.read:sales
+```
+
+`openseat deploy` starts the deployment and then follows its log: without
+the second entry the deployment is started and goes on on the server, and
+the command ends with an error. The third entry is for a log that ends
+early, when the command reads the deployment to learn how it ended.
+`openseat deploy --from-source` without all four `--expect-` options also
+reads the space's source, which takes `space.settings.read:<space>`, and
+asks who you are, which takes `account.read`.
 
 For a space that does not exist yet, an account that does not hold
 `space.deploy` in every space cannot name it in that entry: give the word

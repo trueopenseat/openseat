@@ -1385,13 +1385,20 @@ administrator rule of the store, not by a new test.
     is hidden and for one that does not exist.
 *   **What it gives to others** is bounded by its scope as well as by its
     account: a new account, a role edit, a rule in a space, a password reset
-    or a token for another account. A scope that lacks
-    `space.access.manage` cannot open a space to more people, whether by a
-    project file or by following a branch before the first deployment.
+    or a token for another account. Widening a reach, of a role or of an
+    account that exists, takes a scope that covers the widened permissions
+    in every space; a new account, which has no rules yet, takes its role's
+    reach without this bound. A scope that does not cover both
+    `space.access.manage` and what the role `viewer` holds cannot open a
+    space to more people, whether by `PUT /access`, by a project file or by
+    following a branch before the first deployment.
+*   **A rebuild** deploys only where the scope covers `space.deploy`, and
+    skips the other spaces it opens with that reason.
 *   **A role that grows** makes every token that names it grow with it. The
     event `role.updated` names them, and the command line shows them before
-    it asks. Who may see which tokens follow a role: who holds
-    `server.tokens.manage`.
+    it asks. The API names the tokens of a role, also in the answer of a
+    delete, only to who holds `server.tokens.manage`; anyone else sees a
+    count. The events name them to who may read events.
 *   **A deleted role** revokes the tokens that name it, in the same
     transaction, each with `token.revoked`. Another node learns it with the
     roles, within five seconds, and then reads those tokens again.

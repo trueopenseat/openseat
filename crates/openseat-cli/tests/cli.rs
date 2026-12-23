@@ -4960,6 +4960,9 @@ fn tokens_show_prints_what_each_entry_gives() {
          "held": ["space.open"], "spaces": ["alpha", "other"], "spaces_more": 3},
         {"entry": "space-role:0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f:sales",
          "role_deleted": true, "permissions": [], "held": [], "spaces": [], "spaces_more": 0},
+        {"entry": "admin", "permissions": ["*"], "held": [], "spaces": [], "spaces_more": 0},
+        {"entry": "space.open", "permissions": ["space.open"],
+         "held": ["space.open"], "spaces": [], "spaces_more": 2},
     ]);
     let answer = shown.clone();
     let mock = Mock::start(move |r| {
@@ -4988,6 +4991,11 @@ scope:
     spaces: alpha, other and 3 more
   space-role:0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f:sales
     gives:  nothing: the role was deleted
+  admin
+    gives:  nothing
+  space.open
+    gives:  space.open
+    spaces: 2 that this credential may not open
 ";
         assert!(ran.stdout.ends_with(expected), "{ran:#?}");
         assert!(ran.stdout.contains("user:     pub-owner\n"), "{ran:#?}");
@@ -5032,8 +5040,17 @@ fn tokens_list_shows_entries_and_the_words_of_an_older_hub() {
 /// A Hub with one custom space role that two tokens follow. The list of the
 /// roles has the count alone, as the Hub answers it.
 fn followed_role_mock() -> Mock {
+    followed_role_mock_for(true, true)
+}
+
+/// As [`followed_role_mock`], for a credential that sees the counts of who
+/// holds the role, the list of its tokens, both or neither.
+fn followed_role_mock_for(sees_holders: bool, sees_followers: bool) -> Mock {
     let mut role = a_role("space", "log-reader", &["space.logs.read", "space.open"], 3);
     role["holders"]["tokens"] = 2.into();
+    if !sees_holders {
+        role.as_object_mut().unwrap().remove("holders");
+    }
     let catalogue = serde_json::json!({"items": [
         {"name": "space.open", "kind": "space", "class": "read", "description": "Open the space."},
         {"name": "space.logs.read", "kind": "space", "class": "read", "description": "Read the logs."},
@@ -5055,7 +5072,9 @@ fn followed_role_mock() -> Mock {
         match r.method.as_str() {
             "GET" => {
                 let mut one = role.clone();
-                one["followers"] = followers.clone();
+                if sees_followers {
+                    one["followers"] = followers.clone();
+                }
                 json(200, &one)
             }
             "PATCH" => json(200, &role),
@@ -5073,6 +5092,41 @@ const FOLLOWERS: &str = "\
 \x20 0193e9a2-0000-7000-8000-000000000001  pub-owner  ci
   0193e9a2-0000-7000-8000-000000000002  vwr  a b
 ";
+
+#[test]
+fn a_role_is_warned_of_also_where_the_holders_are_not_seen() {
+    let cases = [
+        (
+            "delete",
+            true,
+            format!("2 tokens are scoped to this role and will be revoked:\n{FOLLOWERS}"),
+        ),
+        (
+            "delete",
+            false,
+            "Tokens that name this role will be revoked; this credential cannot see how \
+             many.\n"
+                .to_owned(),
+        ),
+        (
+            "edit",
+            false,
+            "Tokens that name this role change with it; this credential cannot see how \
+             many.\n"
+                .to_owned(),
+        ),
+    ];
+    for (act, sees_followers, said) in cases {
+        let mock = followed_role_mock_for(false, sees_followers);
+        let home = Home::new();
+        let mut args = vec!["admin", "roles", act, "log-reader"];
+        if act == "edit" {
+            args.extend(["--remove", "space.logs.read"]);
+        }
+        let ran = run(home.signed_in(&mock).args(args), "n\n").expect(2);
+        assert!(ran.stderr.starts_with(&said), "{act}: {ran:#?}");
+    }
+}
 
 #[test]
 fn roles_show_lists_the_tokens_that_follow() {

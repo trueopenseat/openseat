@@ -811,9 +811,7 @@ fn print_token(shown: &TokenShown) {
             .collect();
         if entry.role_deleted {
             println!("    gives:  nothing: the role was deleted");
-        } else if entry.held.is_empty() && missing == ["*"] {
-            println!("    gives:  nothing now: the account holds no server permission");
-        } else if entry.held.is_empty() && !missing.is_empty() {
+        } else if entry.held.is_empty() && !missing.is_empty() && missing != ["*"] {
             println!(
                 "    gives:  nothing now: the account does not hold {}",
                 joined(&missing)
@@ -828,7 +826,12 @@ fn print_token(shown: &TokenShown) {
                 println!("    not held: {}", joined(&missing));
             }
         }
-        if !entry.spaces.is_empty() {
+        if entry.spaces.is_empty() && entry.spaces_more > 0 {
+            println!(
+                "    spaces: {} that this credential may not open",
+                entry.spaces_more
+            );
+        } else if !entry.spaces.is_empty() {
             let names: Vec<String> = entry.spaces.iter().map(ToString::to_string).collect();
             let more = match entry.spaces_more {
                 0 => String::new(),

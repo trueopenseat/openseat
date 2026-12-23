@@ -149,9 +149,23 @@ fn follower_lines(tokens: &[RoleFollower], count: u64) -> Vec<String> {
 }
 
 /// Says on standard error, before a question, which tokens follow the role.
-/// The list is there only for who may manage tokens; the count always.
+/// The count is in `holders`, for who may read users; the list is for who
+/// may manage tokens. A credential with neither is told that it cannot see
+/// how many there are.
 fn warn_of_tokens(role: &Role, what: &str) {
-    let count = role.holders.as_ref().map_or(0, |h| h.tokens);
+    let count = match (&role.holders, &role.followers) {
+        (Some(holders), _) => holders.tokens,
+        (None, Some(followers)) => followers.len() as u64,
+        (None, None) => {
+            let then = if what == "change" {
+                "change with it"
+            } else {
+                "will be revoked"
+            };
+            eprintln!("Tokens that name this role {then}; this credential cannot see how many.");
+            return;
+        }
+    };
     if count == 0 {
         return;
     }
