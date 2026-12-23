@@ -837,7 +837,7 @@ pub fn own_tokens(ctx: &Ctx, args: OwnTokensArgs) -> Result<()> {
                 &client,
                 &CreateToken {
                     label,
-                    scopes,
+                    scopes: scopes.iter().map(ToString::to_string).collect(),
                     expires_at: expires.map(Expiry::at),
                     user: None,
                     form: if connect {
@@ -1695,7 +1695,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
                     &client,
                     &CreateToken {
                         label,
-                        scopes,
+                        scopes: scopes.iter().map(ToString::to_string).collect(),
                         expires_at: expires.map(Expiry::at),
                         user,
                         form: TokenForm::Hub,

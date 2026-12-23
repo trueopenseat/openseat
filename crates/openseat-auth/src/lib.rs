@@ -550,8 +550,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .ok_or_else(permissions::roles_unavailable)
     }
 
-    /// Whether the account holds `admin`, directly or through a group:
-    /// what a token's `admin` scope asks of its owner. The groups are read
+    /// Whether the account holds `admin`, directly or through a group. The groups are read
     /// only when the snapshot lets a group give `admin`.
     pub async fn user_holds_admin(&self, user: &User) -> Result<bool> {
         if user.disabled {
@@ -576,6 +575,33 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(access::holds_admin(&Subject::new(
             user.id, user.role, groups, roles,
         )))
+    }
+
+    /// Whether a token of this account may have the scope `admin` (AC-33):
+    /// the account holds a server permission other than
+    /// `server.spaces.create`, by its own role or through a group.
+    pub async fn user_may_ask_admin(&self, user: &User) -> Result<bool> {
+        use openseat_types::permissions::{Kind, Perm, PermSet};
+        if user.disabled {
+            return Ok(false);
+        }
+        if user.role == ServerRole::Admin {
+            return Ok(true);
+        }
+        let groups = self
+            .inner
+            .store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        let held = access::server_permissions(&subject) & PermSet::kind(Kind::Server);
+        Ok(!held
+            .difference(PermSet::of(&[Perm::ServerSpacesCreate]))
+            .is_empty())
     }
 
     /// Whether the enabled account `user` holds the server permission

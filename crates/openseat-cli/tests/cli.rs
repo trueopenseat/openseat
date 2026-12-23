@@ -2130,7 +2130,7 @@ fn logs_events_rollback_and_restart_speak_the_api() {
 
 #[test]
 fn admin_commands_send_the_request_types() {
-    use openseat_types::api::tokens::{CreateToken, Token, TokenScope};
+    use openseat_types::api::tokens::{CreateToken, Token};
     use openseat_types::api::users::{CreateUser, UpdateUser};
     use openseat_types::id::TokenId;
     let mock = Mock::start(|r| {
@@ -2157,19 +2157,14 @@ fn admin_commands_send_the_request_types() {
         if r.is("POST", "/api/v1/tokens") {
             let body: CreateToken = r.json();
             assert_eq!(body.user.as_deref(), Some("ci"));
-            assert_eq!(
-                body.scopes,
-                [TokenScope::Deploy {
-                    space: Some("demo".parse().unwrap())
-                }]
-            );
+            assert_eq!(body.scopes, ["deploy:demo"]);
             return json(
                 201,
                 &Token {
                     id: TokenId::new(),
                     user: "ci".into(),
                     label: body.label,
-                    scopes: body.scopes,
+                    scopes: body.scopes.iter().map(|s| s.parse().unwrap()).collect(),
                     expires_at: ts(),
                     last_used_at: None,
                     created_at: ts(),
@@ -2284,7 +2279,7 @@ fn a_token_for_connect_s_clients_is_asked_for_with_its_form() {
         id: TokenId::new(),
         user: "alice".into(),
         label: body.label.clone(),
-        scopes: body.scopes.clone(),
+        scopes: body.scopes.iter().map(|s| s.parse().unwrap()).collect(),
         expires_at: body.expires_at.unwrap_or_else(ts),
         last_used_at: None,
         created_at: ts(),
@@ -2301,7 +2296,7 @@ fn a_token_for_connect_s_clients_is_asked_for_with_its_form() {
         if r.is("GET", "/api/v1/tokens") {
             let body = CreateToken {
                 label: "rstudio".into(),
-                scopes: vec![TokenScope::DEPLOY],
+                scopes: vec!["deploy".to_owned()],
                 expires_at: None,
                 user: None,
                 form: TokenForm::Connect,

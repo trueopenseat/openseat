@@ -36,7 +36,8 @@ pub enum TokenScope {
     /// Start and cancel runs: of every space its user may, or of only one.
     /// It does not deploy.
     Run { space: Option<SpaceName> },
-    /// Administer the server. Only for users with the `admin` role.
+    /// Everything the account may do. Only for accounts that hold a server
+    /// permission.
     Admin,
 }
 
@@ -459,10 +460,11 @@ impl TokenListQuery {
 #[serde(deny_unknown_fields)]
 pub struct CreateToken {
     pub label: String,
-    /// At least one for the `hub` form. For the `connect` form, empty means
-    /// `deploy`; otherwise `deploy`, or `read` with `deploy:<space>`.
+    /// Scope entries as text, at least one for the `hub` form. For the
+    /// `connect` form, empty means `deploy`; otherwise `deploy`, or `read`
+    /// with `deploy:<space>`. The Hub says which text is no entry.
     #[serde(default)]
-    pub scopes: Vec<TokenScope>,
+    pub scopes: Vec<String>,
     /// The form of the value; `hub` when absent.
     #[serde(default, skip_serializing_if = "TokenForm::is_hub")]
     pub form: TokenForm,
@@ -774,7 +776,7 @@ mod tests {
         round_trip(
             &CreateToken {
                 label: "ci".into(),
-                scopes: vec![TokenScope::DEPLOY],
+                scopes: vec!["deploy".to_owned()],
                 form: TokenForm::Hub,
                 expires_at: Some(ts("2027-01-01T00:00:00Z")),
                 user: None,
@@ -782,10 +784,10 @@ mod tests {
             body.clone(),
         );
         refuses_unknown::<CreateToken>(body);
-        assert!(
-            serde_json::from_value::<CreateToken>(json!({"label": "ci", "scopes": ["root"]}))
-                .is_err()
-        );
+        // The body takes any text; the Hub refuses what is no scope entry.
+        let body: CreateToken =
+            serde_json::from_value(json!({"label": "ci", "scopes": ["root"]})).unwrap();
+        assert_eq!(body.scopes, ["root"]);
     }
 
     #[test]

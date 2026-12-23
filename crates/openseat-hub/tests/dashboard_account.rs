@@ -523,7 +523,7 @@ async fn session_of(w: &World, name: &str) -> openseat_auth::Principal {
 fn new_token(scope: openseat_types::api::tokens::TokenScope) -> openseat_auth::token::NewToken {
     openseat_auth::token::NewToken {
         label: "api".to_owned(),
-        scopes: vec![scope],
+        scopes: vec![scope.into()],
         expires_at: None,
         user: None,
     }

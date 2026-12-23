@@ -6,7 +6,7 @@ use super::{
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_auth::token::NewToken;
+use openseat_auth::token::{NewToken, parse_asked_scopes};
 use openseat_store::model;
 use openseat_store::repo::UserRepo;
 use openseat_types::api::tokens::{CreateToken, Token, TokenForm, TokenListQuery, TokenScope};
@@ -97,13 +97,14 @@ pub async fn create(
         }
         None => None,
     };
+    let scopes = parse_asked_scopes(&body.scopes)?;
     let issued = app
         .auth
         .create_token(
             &caller.p,
             NewToken {
                 label: body.label,
-                scopes: body.scopes,
+                scopes,
                 expires_at: body.expires_at.map(Timestamp::as_millis),
                 user,
             },
@@ -121,13 +122,14 @@ async fn create_connect(app: &App, caller: &Caller, body: CreateToken) -> ApiRes
             "A token for Posit Connect's clients can only be made for yourself; leave out `user`.",
         ));
     }
+    let scopes = parse_asked_scopes(&body.scopes)?;
     let issued = app
         .auth
         .create_connect_token(
             &caller.p,
             NewToken {
                 label: body.label,
-                scopes: body.scopes,
+                scopes,
                 expires_at: body.expires_at.map(Timestamp::as_millis),
                 user: None,
             },

@@ -613,6 +613,73 @@ mod tests {
         assert_eq!(compared, 65 * 3 * 2);
     }
 
+    /// Checks 6 and 7 of a new token of legacy words against a kept copy of
+    /// the loop `make_token` had before entries.
+    #[test]
+    fn who_may_make_which_word_is_as_before() {
+        use crate::token::{ADMIN_SCOPE_REFUSED, require_credential_covers};
+        use openseat_types::api::tokens::{Needed, ScopeEntry};
+        use openseat_types::{Error, ErrorCode};
+
+        fn before(
+            actor: &crate::Principal,
+            scope: &TokenScope,
+            holds_admin: bool,
+        ) -> std::result::Result<(), ErrorCode> {
+            let (needed, space) = match scope {
+                TokenScope::Read => (Needed::Read, None),
+                TokenScope::Deploy { space } => (Needed::Deploy, space.as_ref()),
+                TokenScope::Run { space } => (Needed::Run, space.as_ref()),
+                TokenScope::Admin => (Needed::Admin, None),
+            };
+            if !actor.allows(needed, space) {
+                return Err(ErrorCode::AuthForbidden);
+            }
+            if *scope == TokenScope::Admin && !holds_admin {
+                return Err(ErrorCode::AuthForbidden);
+            }
+            Ok(())
+        }
+        fn now(
+            actor: &crate::Principal,
+            scope: &TokenScope,
+            holds_admin: bool,
+        ) -> std::result::Result<(), ErrorCode> {
+            let entry = ScopeEntry::from(scope.clone());
+            require_credential_covers(actor, &entry, actor.roles.as_ref()).map_err(|e| e.code)?;
+            if *scope == TokenScope::Admin && !holds_admin {
+                return Err(Error::new(ErrorCode::AuthForbidden, ADMIN_SCOPE_REFUSED).code);
+            }
+            Ok(())
+        }
+
+        let mut words = vec![TokenScope::Read, TokenScope::Admin];
+        for space in names() {
+            words.push(TokenScope::Deploy {
+                space: space.clone(),
+            });
+            words.push(TokenScope::Run { space });
+        }
+        let mut compared = 0;
+        for scopes in grid::scope_sets() {
+            let actor = credential(scopes.clone());
+            if !actor.may_manage_tokens() {
+                continue;
+            }
+            for word in &words {
+                for holds_admin in [false, true] {
+                    assert_eq!(
+                        now(&actor, word, holds_admin),
+                        before(&actor, word, holds_admin),
+                        "{scopes:?} asks {word} {holds_admin}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 500, "{compared}");
+    }
+
     #[test]
     fn the_kept_copies_decide_as_the_evaluation_in_use() {
         for case in grid::cases() {

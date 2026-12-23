@@ -116,6 +116,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Refuses while a live member runs a release that cannot read roles
     /// made here (AC-27).
     pub(crate) async fn require_roles_readable_everywhere(&self) -> Result<()> {
+        self.require_serial_everywhere(ROLES_SERIAL, "roles made here")
+            .await
+    }
+
+    /// Refuses while a live member runs a release before `serial`, which
+    /// cannot read `what`.
+    pub(crate) async fn require_serial_everywhere(&self, serial: u32, what: &str) -> Result<()> {
         let members = self.inner.store.members().await.map_err(db)?;
         let old: Vec<String> = members
             .iter()
@@ -123,7 +130,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .filter(|m| {
                 m.ended_at.is_none()
                     && !matches!(m.state, MemberState::Gone | MemberState::Left)
-                    && m.release.serial < ROLES_SERIAL
+                    && m.release.serial < serial
             })
             .map(|m| format!("`{}`", m.name))
             .collect();
@@ -133,7 +140,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Err(Error::new(
             ErrorCode::RoleClusterMixed,
             format!(
-                "node {} runs a release that cannot read roles made here; finish the upgrade of \
+                "node {} runs a release that cannot read {what}; finish the upgrade of \
                  every node, then try again",
                 old.join(", node ")
             ),

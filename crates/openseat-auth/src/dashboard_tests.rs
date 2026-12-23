@@ -567,7 +567,7 @@ async fn the_token_makes_no_token_and_no_extension_takes_it() {
     let p = who(&hub, &issued.value).await.unwrap();
     let new = || NewToken {
         label: "copy".into(),
-        scopes: vec![TokenScope::Read],
+        scopes: vec![TokenScope::Read.into()],
         expires_at: None,
         user: None,
     };
@@ -592,7 +592,7 @@ async fn the_token_makes_no_token_and_no_extension_takes_it() {
             TokenForm::Dashboard,
             &alice,
             "x",
-            vec![TokenScope::Read],
+            vec![TokenScope::Read.into()],
             hub.now() + MINUTE,
             None,
         )

@@ -338,7 +338,7 @@ pub async fn create(
             &p,
             NewToken {
                 label: form.label.trim().to_owned(),
-                scopes,
+                scopes: scopes.into_iter().map(Into::into).collect(),
                 expires_at: Some(app.auth.now() + i64::from(form.expires) * DAY_MS),
                 user: None,
             },

@@ -854,9 +854,23 @@ async fn a_head_request_is_answered_as_the_get_of_its_route() {
     }
 }
 
-/// A token of the account that made `token`, with these entries as its
-/// stored scope. A role is named by its key.
+/// A token of the account that made `token`, with these entries.
 async fn entry_token(fixture: &Fixture, token: &str, entries: &[&str]) -> String {
+    let made = json(
+        fixture,
+        "POST",
+        "/api/v1/tokens",
+        token,
+        serde_json::json!({"label": "entries", "scopes": entries}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+/// A token whose stored entries the API would not make for its account:
+/// one with `read`, rewritten in the store.
+async fn raw_entry_token(fixture: &Fixture, token: &str, entries: &[&str]) -> String {
     let made = json(
         fixture,
         "POST",
@@ -951,7 +965,7 @@ async fn an_entry_needs_the_accounts_permission_too() {
     let n = narrow().await;
     let fixture = &n.fixture;
     let vwr = account(fixture, "vwr", "viewer").await;
-    let token = entry_token(fixture, &vwr, &["server.users.read"]).await;
+    let token = raw_entry_token(fixture, &vwr, &["server.users.read"]).await;
     let answer = get(fixture, &token, "/api/v1/users").await;
     assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
 

@@ -2,14 +2,17 @@
 //! that `openseat login` uses. Look-up by value is in [`crate::cache`].
 
 use crate::local::is_change_token;
+use crate::permissions::RoleSnapshot;
 use crate::{Auth, DAY, Principal, db, internal, random_value};
 use openseat_store::model::{Millis, Token, User};
-use openseat_store::repo::Store;
+use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::Timestamp;
 use openseat_types::api::auth::{TOKEN_PREFIX, TokenRequest, TokenResponse};
-use openseat_types::api::tokens::{Needed, TokenForm, TokenScope};
+use openseat_types::api::tokens::{MAX_SCOPE_ENTRIES, ScopeEntry, TokenForm, TokenScope};
 use openseat_types::event::Event;
 use openseat_types::id::{TokenId, UserId};
+use openseat_types::permissions::{Kind, Perm, PermSet, RoleKind, RoleSets, ScopeGrant};
+use openseat_types::release::TOKEN_SCOPES_SERIAL;
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
 
@@ -76,12 +79,84 @@ pub(crate) fn clean_label(given: &str, default: &str) -> String {
     }
 }
 
+/// The grammar of what was asked: each text is an entry. No database: the
+/// names of roles and the limit of 32 come after.
+pub fn parse_asked_scopes(texts: &[String]) -> Result<Vec<ScopeEntry>> {
+    texts
+        .iter()
+        .map(|text| {
+            ScopeEntry::parse_asked(text)
+                .map_err(|e| Error::new(ErrorCode::TokenScopeInvalid, format!("{e}.")))
+        })
+        .collect()
+}
+
+/// What the refusals of the scope `admin` say (AC-33).
+pub(crate) const ADMIN_SCOPE_REFUSED: &str =
+    "The scope `admin` is only for accounts that hold a server permission.";
+
+/// What one entry gives, at the place it names: in its space, or
+/// everywhere. A role is read from `roles`.
+fn gives(entry: &ScopeEntry, roles: &dyn RoleSets) -> PermSet {
+    ScopeGrant::of_entries(Some(std::slice::from_ref(entry)), roles).covers(entry.space())
+}
+
+/// Check 6 of a new token (AC-37): what the entry gives lies within what the
+/// credential that makes it covers, at the same place. For a word the
+/// refusal is `auth.forbidden`, as it always was.
+pub(crate) fn require_credential_covers(
+    actor: &Principal,
+    entry: &ScopeEntry,
+    roles: &dyn RoleSets,
+) -> Result<()> {
+    let grant = actor.grant();
+    let covered = if matches!(entry, ScopeEntry::Word(TokenScope::Admin)) {
+        grant.is_all()
+    } else {
+        gives(entry, roles)
+            .difference(grant.covers(entry.space()))
+            .is_empty()
+    };
+    if covered {
+        return Ok(());
+    }
+    if let ScopeEntry::Word(word) = entry {
+        return Err(forbidden(&format!(
+            "The token you are using lacks the scope `{word}`, so it cannot create a \
+             token that has it."
+        )));
+    }
+    let missing = gives(entry, roles).difference(grant.covers(entry.space()));
+    Err(Error::new(
+        ErrorCode::TokenScopeNotHeld,
+        format!(
+            "`{entry}` gives {}, which the token you are using does not cover. Sign in with \
+             `openseat login`, or leave the entry out.",
+            named(missing)
+        ),
+    ))
+}
+
+/// The missing permissions as text. `space.open`, which every space entry
+/// gives beside its own, is named only when nothing else is missing.
+fn named(missing: PermSet) -> String {
+    let others = missing.difference(PermSet::of(&[Perm::SpaceOpen]));
+    let shown = if others.is_empty() { missing } else { others };
+    let mut names = shown.names();
+    names.sort_unstable();
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// What to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewToken {
     pub label: String,
-    /// At least one.
-    pub scopes: Vec<TokenScope>,
+    /// At least one, as asked: a role by name.
+    pub scopes: Vec<ScopeEntry>,
     /// When absent, 30 days from now.
     pub expires_at: Option<Millis>,
     /// Another user to create it for. Administrators only.
@@ -92,8 +167,8 @@ pub struct NewToken {
 #[derive(Clone, PartialEq, Eq)]
 pub struct IssuedToken {
     pub token: Token,
-    /// The scopes, as stored in `token`.
-    pub scopes: Vec<TokenScope>,
+    /// The entries, as stored in `token`: a role by key.
+    pub scopes: Vec<ScopeEntry>,
     /// The value. It is shown once and not stored.
     pub value: String,
 }
@@ -147,7 +222,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             TokenForm::Hub,
             user,
             label,
-            scopes,
+            scopes.into_iter().map(ScopeEntry::from).collect(),
             expires_at,
             signed_in_at,
         )
@@ -162,7 +237,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         form: TokenForm,
         user: &User,
         label: &str,
-        scopes: Vec<TokenScope>,
+        scopes: Vec<ScopeEntry>,
         expires_at: Millis,
         signed_in_at: Option<Millis>,
     ) -> Result<IssuedToken> {
@@ -193,7 +268,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
             signed_in_at,
             form,
         };
-        self.inner.store.insert_token(&token).await.map_err(db)?;
+        self.inner
+            .store
+            .insert_token(&token)
+            .await
+            .map_err(|e| match e {
+                // A role it names was deleted meanwhile.
+                StoreError::NotFound => Error::new(
+                    ErrorCode::RoleNotFound,
+                    "A role that the token names was deleted. Read the roles again and retry.",
+                ),
+                e => db(e),
+            })?;
         // An interactive token comes from a sign-in in person.
         if let Some(at) = signed_in_at {
             self.inner
@@ -210,8 +296,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// Creates a token for the actor, or as an administrator for another
-    /// user. A token cannot create one with a scope it lacks, and `admin`
-    /// is only for accounts with the `admin` role.
+    /// user. A token cannot create one with a scope it lacks, `admin` is only
+    /// for accounts that hold a server permission, and a new entry only for
+    /// an account that holds what it gives.
     ///
     /// A caller that is a sign-in session (a cookie) needs a proof from
     /// the last five minutes (DB-17), for every scope; see
@@ -278,37 +365,159 @@ impl<S: Store + Clone + 'static> Auth<S> {
             }
             _ => actor.user.clone(),
         };
-        for scope in &new.scopes {
-            let (needed, space) = match scope {
-                TokenScope::Read => (Needed::Read, None),
-                TokenScope::Deploy { space } => (Needed::Deploy, space.as_ref()),
-                TokenScope::Run { space } => (Needed::Run, space.as_ref()),
-                TokenScope::Admin => (Needed::Admin, None),
-            };
-            if !actor.allows(needed, space) {
-                return Err(forbidden(&format!(
-                    "The token you are using lacks the scope `{scope}`, so it cannot create a \
-                     token that has it."
-                )));
-            }
-            if *scope == TokenScope::Admin && !self.user_holds_admin(&owner).await? {
-                return Err(forbidden(
-                    "The scope `admin` is only for users with the `admin` role.",
-                ));
-            }
+        let (entries, roles) = self.entries_by_key(new.scopes).await?;
+        let new_entries = entries.iter().any(|entry| !entry.is_word());
+        if new_entries {
+            self.require_serial_everywhere(TOKEN_SCOPES_SERIAL, "the entries of this token")
+                .await?;
         }
-        let mut scopes = new.scopes;
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| !entry.is_word() && gives(entry, &roles).is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::TokenScopeInvalid,
+                format!("`{entry}` gives no permission now. Leave it out."),
+            ));
+        }
+        for entry in &entries {
+            require_credential_covers(actor, entry, &roles)?;
+        }
+        self.require_account_holds(actor, &owner, &entries, &roles)
+            .await?;
+        let mut scopes = entries;
         scopes.sort();
-        scopes.dedup();
         // A token made with `tokens create` is never interactive (B14).
         let issued = self
-            .insert_token(&owner, label, scopes, expires_at, None)
+            .insert_token_of(TokenForm::Hub, &owner, label, scopes, expires_at, None)
             .await?;
         self.record(
             self.event_by("token.created", actor)
                 .detail(token_detail(&issued.token, &owner.name)),
         );
         Ok(issued)
+    }
+
+    /// The entries with every role as its key, without duplicates and at
+    /// most 32 of them, and the roles they were read from. The roles are
+    /// read from the store, not from a snapshot that may lag.
+    async fn entries_by_key(
+        &self,
+        asked: Vec<ScopeEntry>,
+    ) -> Result<(Vec<ScopeEntry>, RoleSnapshot)> {
+        let rows = if asked.iter().any(|entry| entry.role().is_some()) {
+            self.inner.store.list_roles().await.map_err(db)?
+        } else {
+            Vec::new()
+        };
+        let roles = RoleSnapshot::from_rows(&rows, &[], 0, false);
+        let mut entries: Vec<ScopeEntry> = Vec::new();
+        for entry in asked {
+            let entry = match entry.role() {
+                None => entry,
+                Some((kind, name)) => {
+                    let key = match kind {
+                        RoleKind::Server => roles.server_by_name(name).map(|role| &role.key),
+                        RoleKind::Space => roles.space_by_name(name).map(|role| &role.key),
+                    };
+                    let Some(key) = key.cloned() else {
+                        let kind = match kind {
+                            RoleKind::Server => "server",
+                            RoleKind::Space => "space",
+                        };
+                        return Err(Error::new(
+                            ErrorCode::RoleNotFound,
+                            format!("There is no {kind} role named `{name}`."),
+                        ));
+                    };
+                    entry.with_role(key)
+                }
+            };
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        if entries.len() > MAX_SCOPE_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::TokenScopeTooMany,
+                format!(
+                    "A token has at most {MAX_SCOPE_ENTRIES} scope entries. Ask for fewer, or \
+                     name a role."
+                ),
+            ));
+        }
+        Ok((entries, roles))
+    }
+
+    /// Check 7 of a new token: what the account that will own it holds now.
+    /// The word `admin` asks a server permission (AC-33); the other words ask
+    /// nothing; a new entry asks each permission it gives (AC-36).
+    async fn require_account_holds(
+        &self,
+        actor: &Principal,
+        owner: &User,
+        entries: &[ScopeEntry],
+        roles: &RoleSnapshot,
+    ) -> Result<()> {
+        if entries.contains(&ScopeEntry::Word(TokenScope::Admin))
+            && !self.user_may_ask_admin(owner).await?
+        {
+            return Err(forbidden(ADMIN_SCOPE_REFUSED));
+        }
+        if entries.iter().all(ScopeEntry::is_word) {
+            return Ok(());
+        }
+        let held = self.holdings(owner.id).await?;
+        let space_perms = PermSet::kind(Kind::Space);
+        // Held in at least one space, or everywhere.
+        let anywhere = held
+            .spaces
+            .values()
+            .fold(held.power.every_space, |all, here| all | *here);
+        for entry in entries.iter().filter(|entry| !entry.is_word()) {
+            let wanted = gives(entry, roles);
+            let in_space = match entry.space() {
+                Some(name) if !(wanted & space_perms).is_empty() => {
+                    match self
+                        .inner
+                        .store
+                        .space_by_name(name.as_str())
+                        .await
+                        .map_err(db)?
+                    {
+                        Some(space) => held.spaces.get(&space.id).copied().unwrap_or_default(),
+                        // What an every-space role gives, it gives in a
+                        // space that is not there yet too.
+                        None => held.power.every_space,
+                    }
+                }
+                _ => anywhere,
+            };
+            let missing = wanted.difference(held.power.server | (in_space & space_perms));
+            if missing.is_empty() {
+                continue;
+            }
+            let who = if owner.id == actor.user.id {
+                "you do not hold".to_owned()
+            } else {
+                format!("`{}` does not hold", owner.name)
+            };
+            let (there, ask) = if (missing & space_perms).is_empty() {
+                ("", "an administrator")
+            } else if entry.space().is_some() {
+                (" there", "an owner of the space")
+            } else {
+                (" in any space", "an owner of a space")
+            };
+            return Err(Error::new(
+                ErrorCode::TokenScopeNotHeld,
+                format!(
+                    "`{entry}` gives {}, which {who}{there}. Ask {ask}, or leave the entry out.",
+                    named(missing)
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The expiry a new token gets: an expiry in the past is refused; one
@@ -376,12 +585,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         scopes.sort();
         scopes.dedup();
         if scopes.is_empty() {
-            scopes = vec![TokenScope::DEPLOY];
+            scopes = vec![TokenScope::DEPLOY.into()];
         }
         let shape_ok = matches!(
             scopes.as_slice(),
-            [TokenScope::Deploy { space: None }]
-                | [TokenScope::Read, TokenScope::Deploy { space: Some(_) }]
+            [ScopeEntry::Word(TokenScope::Deploy { space: None })]
+                | [
+                    ScopeEntry::Word(TokenScope::Read),
+                    ScopeEntry::Word(TokenScope::Deploy { space: Some(_) })
+                ]
         );
         if !shape_ok {
             return Err(invalid(
@@ -395,19 +607,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .unwrap_or(now + DEFAULT_CONNECT_TOKEN_LIFE.min(self.max_token_life()));
         let expires_at = self.check_expiry(expires_at)?;
         recent_sign_in(actor, now)?;
-        for scope in &scopes {
-            let (needed, space) = match scope {
-                TokenScope::Read => (Needed::Read, None),
-                TokenScope::Deploy { space } => (Needed::Deploy, space.as_ref()),
-                TokenScope::Run { space } => (Needed::Run, space.as_ref()),
-                TokenScope::Admin => (Needed::Admin, None),
-            };
-            if !actor.allows(needed, space) {
-                return Err(forbidden(&format!(
-                    "The token you are using lacks the scope `{scope}`, so it cannot create a \
-                     token that has it."
-                )));
-            }
+        for entry in &scopes {
+            require_credential_covers(actor, entry, actor.roles.as_ref())?;
         }
         let issued = self
             .insert_token_of(
@@ -481,11 +682,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await?;
         let mut scopes = vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN];
         if request.admin {
-            if !self.user_holds_admin(&user).await? {
-                return Err(forbidden(
-                    "Only a user with the `admin` role may ask for the `admin` scope. Sign in \
-                     without `--admin`.",
-                ));
+            if !self.user_may_ask_admin(&user).await? {
+                return Err(forbidden(&format!(
+                    "{ADMIN_SCOPE_REFUSED} Sign in without `--admin`."
+                )));
             }
             scopes.push(TokenScope::Admin);
         }

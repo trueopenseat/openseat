@@ -20,10 +20,9 @@ fn nodes_seen(hub: &PlainHub, token: &str, space: &str) -> usize {
     reply.json()["nodes"].as_array().map_or(0, Vec::len)
 }
 
-/// A token of the account that made `token`, with this entry as its stored
-/// scope.
+/// A token of the account that made `token`, with this entry.
 fn entry_token(hub: &PlainHub, token: &str, entry: &str) -> String {
-    let body = serde_json::json!({"label": "entries", "scopes": ["read"]});
+    let body = serde_json::json!({"label": "entries", "scopes": [entry]});
     let made = hub.api(
         "POST",
         "/api/v1/tokens",
@@ -31,14 +30,6 @@ fn entry_token(hub: &PlainHub, token: &str, entry: &str) -> String {
         Some(&body.to_string()),
     );
     assert_eq!(made.status, 201, "{}", made.text());
-    let id = made.json()["id"].as_str().unwrap().parse().unwrap();
-    hub.runtime
-        .block_on(openseat_store::testing_roles::write_token_scopes(
-            &hub.app.store,
-            id,
-            &[entry],
-        ))
-        .unwrap();
     made.json()["value"].as_str().unwrap().to_owned()
 }
 
