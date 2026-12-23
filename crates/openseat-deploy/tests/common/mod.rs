@@ -1000,6 +1000,8 @@ impl Hub {
             layout: host.layout.clone(),
             config,
         });
+        // There are no accounts' roles to ask here.
+        deployer.set_may_set_visibility(openseat_deploy::allow_visibility());
         // A deployer without a Hub lets every space be public, and every
         // space move, explicitly.
         if host.allow_public {

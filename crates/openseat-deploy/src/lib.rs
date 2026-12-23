@@ -284,6 +284,23 @@ pub fn allow_public() -> PublicCheck {
     Arc::new(|| Ok(()))
 }
 
+/// A check of a project file's visibility that lets every one through: for
+/// a deployer used without a Hub (its tests), set explicitly.
+pub fn allow_visibility() -> Arc<dyn MaySetVisibility> {
+    struct Every;
+    impl MaySetVisibility for Every {
+        fn may_set_visibility(
+            &self,
+            _: UserId,
+            _: SpaceId,
+            _: openseat_types::project::Visibility,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+            Box::pin(async { true })
+        }
+    }
+    Arc::new(Every)
+}
+
 /// Whether the backend named is unprotected while the safeguards apply:
 /// `[safeguards] allow_unprotected` is not set (C50). The Hub answers it;
 /// a deployer without one refuses every move (C119). A deployer used on
@@ -580,8 +597,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Sets what a first deployment asks before it applies the project
     /// file's `[access] visibility`. Only the first call counts. The Hub
-    /// sets it at start; a deployer without one (a test of this crate)
-    /// applies the visibility as the file says.
+    /// sets it at start; a deployer without one applies no visibility. A
+    /// deployer used on its own sets [`allow_visibility`] explicitly.
     pub fn set_may_set_visibility(&self, check: Arc<dyn MaySetVisibility>) {
         let _ = self.inner.may_set_visibility.set(check);
     }
@@ -596,7 +613,7 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> bool {
         match self.inner.may_set_visibility.get() {
             Some(check) => check.may_set_visibility(user, space, to).await,
-            None => true,
+            None => false,
         }
     }
 
