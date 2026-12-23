@@ -962,6 +962,49 @@ async fn a_log_entry_reads_the_log_and_the_space_and_nothing_else() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_deploy_entries_deploy_in_their_two_spaces_only() {
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let olga = n.olga.clone();
+    for name in ["other", "third"] {
+        let made = json(
+            fixture,
+            "POST",
+            "/api/v1/spaces",
+            &olga,
+            serde_json::json!({"name": name, "visibility": "private"}),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    }
+    let token = entry_token(
+        fixture,
+        &olga,
+        &["space.deploy:sales", "space.deploy:other"],
+    )
+    .await;
+    for (space, allowed) in [("sales", true), ("other", true), ("third", false)] {
+        let path = format!("/api/v1/spaces/{space}/restart");
+        let answer = ask(
+            fixture,
+            &token,
+            "POST",
+            &path,
+            Some(serde_json::json!({})),
+            None,
+        )
+        .await;
+        assert_eq!(
+            !refused(&answer),
+            allowed,
+            "{space}: {} {:?}",
+            answer.status,
+            answer.error
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_needs_the_accounts_permission_too() {
     let n = narrow().await;
     let fixture = &n.fixture;

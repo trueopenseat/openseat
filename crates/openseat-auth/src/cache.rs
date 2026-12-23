@@ -20,7 +20,7 @@ use openseat_types::Result;
 use openseat_types::api::auth::TOKEN_PREFIX;
 use openseat_types::api::tokens::{ScopeEntry, TokenForm, is_connect_token_shape};
 use openseat_types::id::{ContentSessionId, SessionId, SpaceId, TokenId, UserId};
-use openseat_types::permissions::{Perm, ScopeGrant};
+use openseat_types::permissions::{Perm, RoleKind, ScopeGrant};
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
     ContentSessionValue, Credential, HostSessionGrant, Place, PortFuture, ReturnPath, SessionScope,
@@ -819,6 +819,19 @@ impl<D: AccessSource> AccessCache<D> {
         self.users.remove(&user);
         self.sessions.retain(|entry| entry.user_id != user);
         self.tokens.retain(|entry| entry.token.user_id != user);
+    }
+
+    /// Forgets the tokens that name a role `roles` does not have. Call it
+    /// after the roles were loaded again: a role that another member
+    /// deleted revoked those tokens, and they are read again.
+    pub(crate) fn forget_tokens_of_gone_roles(&self, roles: &RoleSnapshot) {
+        self.tokens.retain(|entry| {
+            entry.scopes.iter().all(|scope| match scope.role() {
+                None => true,
+                Some((RoleKind::Server, key)) => roles.server(key).is_some(),
+                Some((RoleKind::Space, key)) => roles.space(key).is_some(),
+            })
+        });
     }
 
     /// Forgets a token. Call it after the token was revoked.

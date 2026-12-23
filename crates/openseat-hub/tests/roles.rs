@@ -3,6 +3,8 @@
 //! (design `roles.md`, section 8 and the journeys of section "Critical User
 //! Journeys").
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -1617,4 +1619,162 @@ async fn the_refusal_names_both_ways_to_a_server_permission() {
         "Your account holds `server.status.read`, but this token does not cover it. Sign in with \
          `openseat login --admin`, or make a token with the entry `server.status.read`."
     );
+}
+
+/// The real Hub binary and the real command line: what `docs/cli.md` says
+/// a CI token needs is what it needs, and each entry of it is needed.
+#[test]
+fn a_ci_token_deploys_one_space_and_nothing_else() {
+    let mut hub = common::Hub::new();
+    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    hub.start();
+    hub.login("admin", "admin", &otp, Some(common::ADMIN_PASSWORD), true)
+        .ok();
+    for name in ["pub-owner", "pub-plain"] {
+        let made = hub
+            .cli(
+                "admin",
+                None,
+                &[
+                    "--json",
+                    "admin",
+                    "users",
+                    "create",
+                    name,
+                    "--role",
+                    "publisher",
+                ],
+                None,
+            )
+            .ok();
+        let user: serde_json::Value = serde_json::from_str(&made.stdout).unwrap();
+        let otp = user["one_time_password"].as_str().unwrap().to_owned();
+        hub.login(name, name, &otp, Some(PASSWORD), false).ok();
+    }
+    // A directory that deploys a space of a name, a script that says so.
+    let project = |name: &str| {
+        let dir = hub.dir.path().join("projects").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("openseat.toml"),
+            format!("schema_version = 1\n\n[space]\nname = \"{name}\"\ntype = \"script-bash\"\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.sh"), "#!/bin/bash\necho ran\n").unwrap();
+        dir
+    };
+    let (sales, other, fresh) = (project("sales"), project("other"), project("fresh"));
+    hub.cli("pub-owner", Some(&sales), &["deploy"], None).ok();
+    hub.cli("pub-owner", Some(&other), &["deploy"], None).ok();
+    let owner_token = hub.token("pub-owner");
+    let access = |rules: &str| {
+        let space = hub.api("GET", "/api/v1/spaces/sales", Some(&owner_token), None);
+        let revision = space.json()["revision"].as_i64().unwrap();
+        let body = format!(r#"{{"visibility":"private","rules":{rules}}}"#);
+        let answer = common::http(
+            hub.port,
+            "PUT",
+            &hub.hub_host(),
+            "/api/v1/spaces/sales/access",
+            &[
+                ("Authorization", &format!("Bearer {owner_token}")),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision.to_string()),
+            ],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(answer.status, 200, "{}", answer.text());
+    };
+    access(r#"[{"principal_kind":"user","principal":"pub-plain","role":"collaborator"}]"#);
+
+    let make = |profile: &str, entries: &[String]| {
+        let mut args = vec!["--json", "tokens", "create", "--label", "ci"];
+        for entry in entries {
+            args.extend(["--scope", entry]);
+        }
+        hub.cli(profile, None, &args, None)
+    };
+    let value = |profile: &str, entries: &[String]| {
+        let made = make(profile, entries).ok();
+        let token: serde_json::Value = serde_json::from_str(&made.stdout).unwrap();
+        token["value"].as_str().unwrap().to_owned()
+    };
+    let with = |token: &str, dir: &std::path::Path, args: &[&str]| {
+        let mut command = common::cli_command(&hub.dir.path().join("cli").join("ci"), args);
+        command
+            .current_dir(dir)
+            .env("OPENSEAT_SERVER", hub.hub_origin())
+            .env("OPENSEAT_TOKEN", token);
+        common::run(command, None)
+    };
+    let documented = ["space.deploy:sales", "space.logs.read:sales"].map(str::to_owned);
+    let ci = value("pub-plain", &documented);
+    let deployed = with(&ci, &sales, &["deploy"]).ok();
+    assert!(
+        deployed.all().contains("nothing is restored"),
+        "{}",
+        deployed.all()
+    );
+
+    // Another space, the secrets and the tokens are not for it.
+    for (dir, args) in [
+        (&other, &["deploy"][..]),
+        (&sales, &["secrets", "list", "--space", "sales"][..]),
+        (&sales, &["tokens", "list"][..]),
+    ] {
+        let ran = with(&ci, dir, args);
+        assert_ne!(ran.code, 0, "{args:?}: {}", ran.all());
+    }
+
+    // Each entry left out in turn: `docs/cli.md` says what then fails.
+    for (left_out, says) in [
+        ("space.deploy:sales", "space.deploy"),
+        ("space.logs.read:sales", "space.logs.read"),
+    ] {
+        let rest: Vec<String> = documented
+            .iter()
+            .filter(|e| *e != left_out)
+            .cloned()
+            .collect();
+        let token = value("pub-plain", &rest);
+        let ran = with(&token, &sales, &["deploy"]);
+        assert_ne!(ran.code, 0, "without {left_out}: {}", ran.all());
+        assert!(
+            ran.all().contains(says),
+            "without {left_out}: {}",
+            ran.all()
+        );
+    }
+
+    // A space that is not there yet: the entries of a publisher cannot name
+    // it, an administrator's can, and the word `deploy:<space>` can be
+    // asked by both.
+    let new_space = |name: &str| {
+        [
+            format!("server.spaces.create:{name}"),
+            format!("space.deploy:{name}"),
+            format!("space.logs.read:{name}"),
+        ]
+    };
+    let refused = make("pub-plain", &new_space("fresh"));
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(
+        refused.all().contains("token.scope_not_held"),
+        "{}",
+        refused.all()
+    );
+    let word = value("pub-plain", &["deploy:fresh".to_owned()]);
+    with(&word, &fresh, &["deploy"]).ok();
+    let newer = project("newer");
+    let without = value("admin", &new_space("newer")[1..]);
+    let ran = with(&without, &newer, &["deploy"]);
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    assert!(ran.all().contains("server.spaces.create"), "{}", ran.all());
+    let admins = value("admin", &new_space("newer"));
+    with(&admins, &newer, &["deploy"]).ok();
+
+    // Its account leaves the space: the token stays, and deploys nothing.
+    access("[]");
+    let ran = with(&ci, &sales, &["deploy"]);
+    assert_ne!(ran.code, 0, "{}", ran.all());
 }

@@ -791,6 +791,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     pub async fn roles_changed(&self, access_revision: i64) -> Result<()> {
         if self.inner.roles.held().revision() < access_revision {
             self.load_roles().await?;
+            self.inner
+                .cache
+                .forget_tokens_of_gone_roles(&self.inner.roles.held());
         }
         Ok(())
     }
@@ -812,6 +815,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 let swapped = auth.inner.roles.poll(&auth.inner.store, auth.now()).await;
                 if swapped {
                     auth.inner.cache.invalidate_groups();
+                    auth.inner
+                        .cache
+                        .forget_tokens_of_gone_roles(&auth.inner.roles.held());
                 }
                 match (was_failing, auth.inner.roles.failing()) {
                     (false, true) => tracing::warn!(

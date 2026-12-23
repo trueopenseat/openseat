@@ -796,6 +796,17 @@ their keys and their sets. Four things are new to know before the upgrade.
   account that holds more than the actor. An administrator holds every
   permission and every reach, so nothing changes for one.
 
+### Token scopes (roles, AC6)
+
+- Tokens made before keep their words (`read`, `deploy`, `run`, `admin`,
+  `deploy:<space>`, `run:<space>`) and their meaning.
+- The new entries (a permission, or a role) are refused with
+  `role.cluster_mixed` until every node runs this release.
+- After going back to the release before, a token with a new entry does not
+  work at all. A token with only words works.
+- The Hub's code for a scope it cannot read is now `token.scope_invalid`.
+- An older command line lists a token's words alone.
+
 ### Provider setting `fresh_sign_in` (dashboard D2a)
 
 No migration. One rule for which provider may be asked to sign a person in

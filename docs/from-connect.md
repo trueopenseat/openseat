@@ -155,6 +155,10 @@ answers a part of Connect's API under `/__api__` on its own host, so that
 RStudio, Positron or VS Code with Posit Publisher, and `rsconnect-python`
 can register it as a Connect server.
 
+A Connect token's scopes are `deploy`, or `read` with one
+`deploy:<space>`. The Hub's finer token scopes
+([cli.md](./cli.md#openseat-tokens)) do not change them.
+
 **What works in this release:** registering the server and checking the
 key; creating, finding and retitling content items, and setting their
 environment variables; uploading a bundle, deploying it, and following

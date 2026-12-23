@@ -606,10 +606,15 @@ names, and does not deploy. A token whose scopes are only `run` or
 `token.create`.
 
 For a token of a CI job that deploys one space, give
-`space.deploy:<space>`, which starts a deployment. `openseat deploy` also
-reads the space and follows the log, so give it
-`space.deployments.read:<space>` and `space.logs.read:<space>` as well. For
-a space that does not exist yet, add `server.spaces.create:<space>`.
+`space.deploy:<space>` and `space.logs.read:<space>`. `openseat deploy`
+starts the deployment and then follows its log: without the second entry the
+deployment is started and goes on on the server, and the command ends with
+an error.
+
+For a space that does not exist yet, an account that does not hold
+`space.deploy` in every space cannot name it in that entry: give the word
+`deploy:<space>`. An administrator can instead give
+`server.spaces.create:<space>` with the two entries above.
 
 `--expires <TIME>` sets when the token expires: a time like
 `2027-01-31T00:00:00Z`, or a duration from now like `90d`; by default in
@@ -630,6 +635,8 @@ otherwise. `tokens list` shows each token's form, `hub` or `connect`.
 ```bash
 openseat tokens create --label ci --scope deploy:sales-dashboard
 openseat tokens create --label logs --scope space.logs.read:sales-dashboard
+openseat tokens create --label ci --scope space.deploy:sales-dashboard \
+    --scope space.logs.read:sales-dashboard
 ```
 
 You can also make, list and revoke your tokens in a browser, on the
