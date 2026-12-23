@@ -472,7 +472,9 @@ async fn an_edit_needs_the_revision_read() {
     assert_eq!(gone.outcome(), (200, None));
     assert_eq!(
         gone.json(),
-        serde_json::json!({"users": 0, "groups": 0, "rules": 0})
+        serde_json::json!({
+            "users": 0, "groups": 0, "rules": 0, "revoked": [], "revoked_count": 0
+        })
     );
     assert_eq!(
         get(&f, path, &f.admin).await.outcome(),
@@ -1169,4 +1171,269 @@ async fn the_consent_page_names_the_holders_of_deploy_by_the_permission() {
     assert!(sentence.contains("<strong>ci</strong>"), "{sentence}");
     assert!(!sentence.contains("auditors"), "{sentence}");
     assert!(sentence.contains("pub-owner"), "{sentence}");
+}
+
+// ------------------------------------- tokens that follow a role (AC6) ----
+
+/// A custom role, and the body of the answer that made it.
+async fn custom_role(f: &Fixture, body: serde_json::Value) -> serde_json::Value {
+    let made = call(f, "POST", "/api/v1/roles", &f.admin, None, body).await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    made.json()
+}
+
+async fn log_reader(f: &Fixture) -> serde_json::Value {
+    custom_role(
+        f,
+        serde_json::json!({
+            "kind": "space", "name": "log-reader",
+            "permissions": ["space.logs.read", "space.open"]
+        }),
+    )
+    .await
+}
+
+/// A token made by `maker` with these entries: its value and its id.
+async fn entry_token(f: &Fixture, maker: &str, entries: &[&str]) -> (String, String) {
+    let made = call(
+        f,
+        "POST",
+        "/api/v1/tokens",
+        maker,
+        None,
+        serde_json::json!({"label": "ci", "scopes": entries}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let body = made.json();
+    (
+        body["value"].as_str().unwrap().to_owned(),
+        body["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The events of one kind, the newest first, once there are `wanted` of
+/// them.
+async fn events_of(f: &Fixture, kind: &str, wanted: usize) -> Vec<openseat_types::event::Event> {
+    use openseat_store::repo::EventRepo;
+    let mut found = Vec::new();
+    for _ in 0..30 {
+        let events = f.app.store.list_events(None, None, 500).await.unwrap();
+        found = events.into_iter().filter(|e| e.kind == kind).collect();
+        if found.len() >= wanted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    found
+}
+
+/// The ids the owner's `GET /tokens` lists.
+async fn listed_tokens(f: &Fixture, token: &str) -> Vec<String> {
+    let listed = get(f, "/api/v1/tokens", token).await;
+    assert_eq!(listed.outcome(), (200, None), "{:?}", listed.json());
+    listed.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_entry_follows_the_role_and_is_revoked_with_it() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    let role = log_reader(&f).await;
+    let key = role["key"].as_str().unwrap().to_owned();
+    let (token, id) = entry_token(&f, &owner, &["space-role:log-reader:sales"]).await;
+
+    let logs = "/api/v1/spaces/sales/logs";
+    let runs = "/api/v1/spaces/sales/runs";
+    assert_ne!(get(&f, logs, &token).await.status.as_u16(), 403);
+    let refused = call(&f, "POST", runs, &token, None, serde_json::json!({})).await;
+    assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+
+    let edited = call(
+        &f,
+        "PATCH",
+        "/api/v1/roles/space/log-reader",
+        &f.admin,
+        role["revision"].as_i64(),
+        serde_json::json!({"permissions": [
+            "space.logs.read", "space.open", "space.runs.start"
+        ]}),
+    )
+    .await;
+    assert_eq!(edited.outcome(), (200, None), "{:?}", edited.json());
+    let started = call(&f, "POST", runs, &token, None, serde_json::json!({})).await;
+    assert_ne!(started.status.as_u16(), 403, "{:?}", started.json());
+    let updated = events_of(&f, "role.updated", 1).await;
+    assert_eq!(updated[0].detail["tokens"]["count"], 1);
+    assert_eq!(updated[0].detail["tokens"]["ids"], serde_json::json!([id]));
+
+    let renamed = call(
+        &f,
+        "PATCH",
+        "/api/v1/roles/space/log-reader",
+        &f.admin,
+        edited.json()["revision"].as_i64(),
+        serde_json::json!({"name": "log-viewer"}),
+    )
+    .await;
+    assert_eq!(renamed.outcome(), (200, None), "{:?}", renamed.json());
+    assert_ne!(get(&f, logs, &token).await.status.as_u16(), 403);
+    assert!(f.app.auth.authenticate_bearer(&token, None).await.is_ok());
+
+    let deleted = call(
+        &f,
+        "DELETE",
+        "/api/v1/roles/space/log-viewer",
+        &f.admin,
+        None,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(deleted.outcome(), (200, None), "{:?}", deleted.json());
+    assert_eq!(deleted.json()["revoked_count"], 1);
+    assert_eq!(
+        deleted.json()["revoked"],
+        serde_json::json!([{"id": id, "user": "pub-owner", "label": "ci"}])
+    );
+    // At once, on a route and where the proxy asks.
+    assert_eq!(get(&f, logs, &token).await.status.as_u16(), 401);
+    assert!(f.app.auth.authenticate_bearer(&token, None).await.is_err());
+    assert!(!listed_tokens(&f, &owner).await.contains(&id));
+
+    let revoked = events_of(&f, "token.revoked", 1).await;
+    assert_eq!(revoked[0].detail["reason"], "role_deleted", "{revoked:?}");
+    assert_eq!(revoked[0].detail["role"], key.as_str());
+    assert_eq!(revoked[0].detail["token"], id.as_str());
+    let gone = events_of(&f, "role.deleted", 1).await;
+    assert_eq!(gone[0].detail["tokens"]["count"], 1);
+    assert_eq!(gone[0].detail["tokens"]["ids"], serde_json::json!([id]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_with_other_entries_is_revoked_whole() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    log_reader(&f).await;
+    let (token, _) = entry_token(&f, &owner, &["read", "space-role:log-reader"]).await;
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales", &token).await.outcome(),
+        (200, None)
+    );
+    let path = "/api/v1/roles/space/log-reader";
+    let deleted = send(&f, "DELETE", path, &f.admin, Body::empty()).await;
+    assert_eq!(deleted.outcome(), (200, None), "{:?}", deleted.json());
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales", &token)
+            .await
+            .status
+            .as_u16(),
+        401
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_does_not_keep_a_role_in_use() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    log_reader(&f).await;
+    entry_token(&f, &owner, &["space-role:log-reader:sales"]).await;
+    let path = "/api/v1/roles/space/log-reader";
+    let held = get(&f, path, &f.admin).await.json()["holders"].clone();
+    assert_eq!(
+        held,
+        serde_json::json!({"users": 0, "groups": 0, "rules": 0, "spaces": 0, "tokens": 1})
+    );
+    let deleted = send(&f, "DELETE", path, &f.admin, Body::empty()).await;
+    assert_eq!(deleted.outcome(), (200, None), "{:?}", deleted.json());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_sees_the_tokens_of_a_role() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (vwr, _) = account(&f, "vwr", "viewer").await;
+    custom_role(
+        &f,
+        serde_json::json!({
+            "kind": "server", "name": "account-manager",
+            "permissions": ["server.users.read", "server.users.manage"],
+            "reach": "*"
+        }),
+    )
+    .await;
+    // A server permission is used with the `admin` scope.
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/users",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "mgr", "role": "account-manager"}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mgr = token_for(&f.app, "mgr", &otp, true).await;
+    make_space(&f, &owner, "sales").await;
+    log_reader(&f).await;
+    let entries = ["space-role:log-reader:sales"];
+    let (_, first) = entry_token(&f, &owner, &entries).await;
+    let (_, second) = entry_token(&f, &owner, &entries).await;
+    let path = "/api/v1/roles/space/log-reader";
+
+    let seen = get(&f, path, &f.admin).await.json();
+    assert_eq!(seen["holders"]["tokens"], 2);
+    let followers = serde_json::json!([
+        {"id": first, "user": "pub-owner", "label": "ci"},
+        {"id": second, "user": "pub-owner", "label": "ci"},
+    ]);
+    assert_eq!(seen["followers"], followers);
+    let listed = get(&f, "/api/v1/roles?kind=space", &f.admin).await.json();
+    let row = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "log-reader")
+        .unwrap();
+    assert_eq!(row["holders"]["tokens"], 2);
+    assert!(row["followers"].is_null());
+
+    let (narrow, _) = entry_token(&f, &f.admin, &["account.read", "server.users.read"]).await;
+    for token in [&mgr, &narrow] {
+        let seen = get(&f, path, token).await.json();
+        assert_eq!(seen["holders"]["tokens"], 2, "{seen}");
+        assert!(seen["followers"].is_null(), "{seen}");
+    }
+    let seen = get(&f, path, &vwr).await.json();
+    assert!(seen["holders"].is_null(), "{seen}");
+    assert!(seen["followers"].is_null(), "{seen}");
+
+    // Each list holds at most 100; the counts are whole.
+    for _ in 2..101 {
+        entry_token(&f, &owner, &entries).await;
+    }
+    let seen = get(&f, path, &f.admin).await.json();
+    assert_eq!(seen["holders"]["tokens"], 101);
+    assert_eq!(seen["followers"].as_array().unwrap().len(), 100);
+    let deleted = send(&f, "DELETE", path, &f.admin, Body::empty()).await;
+    assert_eq!(deleted.outcome(), (200, None), "{:?}", deleted.json());
+    assert_eq!(deleted.json()["revoked_count"], 101);
+    assert_eq!(deleted.json()["revoked"].as_array().unwrap().len(), 100);
+    let gone = events_of(&f, "role.deleted", 1).await;
+    assert_eq!(gone[0].detail["tokens"]["count"], 101);
+    assert_eq!(
+        gone[0].detail["tokens"]["ids"].as_array().unwrap().len(),
+        100
+    );
 }

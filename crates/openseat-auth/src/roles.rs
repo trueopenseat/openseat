@@ -8,16 +8,21 @@
 
 use crate::admin::{not_found, require};
 use crate::permissions::Missing;
+use crate::token::token_detail;
 use crate::{Auth, Principal, db};
+use openseat_store::model::Token;
 use openseat_store::model::{
     MAX_ROLES_PER_KIND, MemberState, RolePerms, RoleRow, RoleUse, ServerRole,
 };
 use openseat_store::repo::{Store, StoreError};
+use openseat_types::api::roles::{MAX_LISTED_TOKENS, RoleFollower};
 use openseat_types::api::roles::{MAX_ROLE_DESCRIPTION, check_role_name};
+use openseat_types::id::UserId;
 use openseat_types::permissions::{Class, Kind, Perm, PermSet, RoleKind};
 use openseat_types::release::ROLES_SERIAL;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
+use std::collections::HashMap;
 
 /// A role to make. Names, not keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,12 +48,15 @@ pub struct RoleChange {
     pub every_space: Option<Option<String>>,
 }
 
-/// What a delete moved to the replacement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a delete moved to the replacement, and the tokens it revoked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moved {
     pub users: u64,
     pub groups: u64,
     pub rules: u64,
+    /// At most [`MAX_LISTED_TOKENS`] of the revoked tokens.
+    pub revoked: Vec<RoleFollower>,
+    pub revoked_count: u64,
 }
 
 fn invalid(why: impl Into<String>) -> Error {
@@ -540,6 +548,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // needs, which is left out where it cannot be read.
         let loaded = self.roles_changed(written.access_revision).await;
         let held = store.role_use(kind, &row.key).await.ok();
+        let followers = store
+            .tokens_of_role(kind, &row.key, self.now(), MAX_LISTED_TOKENS as u32)
+            .await
+            .ok();
         self.record(self.event_by("role.updated", actor).detail(json!({
             "kind": kind_text(kind),
             "key": row.key,
@@ -557,6 +569,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "new": self.role_name_of(&row.every_space).await,
             },
             "holders": held.as_ref().map(holders),
+            "tokens": followers.map(|(tokens, count)| listed(&tokens, count)),
         })));
         loaded?;
         Ok(RoleRow {
@@ -648,24 +661,68 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await
             .map_err(db)?;
         let loaded = self.roles_changed(deleted.access_revision).await;
-        let moved = if replacement.is_some() {
-            Moved {
-                users: held.users,
-                groups: held.groups,
-                rules: held.rules,
+        // This node drops the revoked tokens at once; another does as it
+        // does for any revoked token.
+        for token in &deleted.revoked {
+            self.inner.cache.invalidate_token(token.id);
+        }
+        let revoked_count = deleted.revoked.len() as u64;
+        let mut followers = Vec::new();
+        let mut owners = HashMap::new();
+        for token in &deleted.revoked {
+            let owner = self.owner_name(&mut owners, token.user_id).await;
+            let mut detail = token_detail(token, &owner);
+            detail["reason"] = json!("role_deleted");
+            detail["role"] = json!(role.key);
+            self.record(self.event_by("token.revoked", actor).detail(detail));
+            if followers.len() < MAX_LISTED_TOKENS {
+                followers.push(follower(token, owner));
             }
-        } else {
-            Moved::default()
+        }
+        let mut moved = Moved {
+            revoked: followers,
+            revoked_count,
+            ..Moved::default()
         };
+        if replacement.is_some() {
+            moved.users = held.users;
+            moved.groups = held.groups;
+            moved.rules = held.rules;
+        }
         self.record(self.event_by("role.deleted", actor).detail(json!({
             "kind": kind_text(kind),
             "key": role.key,
             "name": role.name,
             "replacement": replacement.as_ref().map(|r| r.name.clone()),
             "moved": { "users": moved.users, "groups": moved.groups, "rules": moved.rules },
+            "tokens": listed(&deleted.revoked, revoked_count),
         })));
         loaded?;
         Ok(moved)
+    }
+
+    /// The tokens as `GET /roles/{kind}/{name}` lists them.
+    pub async fn role_followers(&self, tokens: &[Token]) -> Vec<RoleFollower> {
+        let mut owners = HashMap::new();
+        let mut followers = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let owner = self.owner_name(&mut owners, token.user_id).await;
+            followers.push(follower(token, owner));
+        }
+        followers
+    }
+
+    /// The name of an account, read once; empty where it cannot be read.
+    async fn owner_name(&self, seen: &mut HashMap<UserId, String>, id: UserId) -> String {
+        if let Some(name) = seen.get(&id) {
+            return name.clone();
+        }
+        let name = match self.inner.store.user(id).await {
+            Ok(Some(user)) => user.name,
+            _ => String::new(),
+        };
+        seen.insert(id, name.clone());
+        name
     }
 
     /// A server role that a provider of this node names as `default_role` is
@@ -741,6 +798,24 @@ fn holders(held: &RoleUse) -> serde_json::Value {
     json!({
         "users": held.users, "groups": held.groups, "rules": held.rules, "spaces": held.spaces,
     })
+}
+
+fn follower(token: &Token, user: String) -> RoleFollower {
+    RoleFollower {
+        id: token.id,
+        user,
+        label: token.label.clone(),
+    }
+}
+
+/// The tokens that follow a role, as an event's detail holds them.
+fn listed(tokens: &[Token], count: u64) -> serde_json::Value {
+    let ids: Vec<String> = tokens
+        .iter()
+        .take(MAX_LISTED_TOKENS)
+        .map(|token| token.id.to_string())
+        .collect();
+    json!({ "count": count, "ids": ids })
 }
 
 fn locked(role: &RoleRow) -> Error {
@@ -1236,7 +1311,9 @@ mod tests {
             Moved {
                 users: 0,
                 groups: 0,
-                rules: 2
+                rules: 2,
+                revoked: Vec::new(),
+                revoked_count: 0
             }
         );
         for user in [&one, &two] {

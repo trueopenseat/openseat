@@ -450,7 +450,7 @@ pub fn table() -> &'static [Row] {
             Dash::Read
         ),
         row!(t_roles::LIST, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead]),
-        row!(t_roles::GET, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead]),
+        row!(t_roles::GET, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerUsersRead, Perm::ServerTokensManage]),
         row!(
             t_roles::CREATE,
             Need::Server(Perm::ServerRolesManage),
@@ -819,7 +819,7 @@ mod tests {
             (types::runs::LOG, &[SpaceOutputsRead]),
             (types::reviews::CREATE, &[SpaceDeploy, SpaceAccessManage]),
             (types::roles::LIST, &[ServerUsersRead]),
-            (types::roles::GET, &[ServerUsersRead]),
+            (types::roles::GET, &[ServerUsersRead, ServerTokensManage]),
         ];
         let with_also: Vec<_> = table().iter().filter(|r| !r.also.is_empty()).collect();
         assert_eq!(with_also.len(), want.len());

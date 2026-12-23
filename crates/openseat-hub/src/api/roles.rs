@@ -11,7 +11,8 @@ use openseat_store::model::{RoleRow, RoleUse};
 use openseat_store::repo::RoleRepo;
 use openseat_types::api::Page;
 use openseat_types::api::roles::{
-    CreateRole, DeleteRoleQuery, Moved, PermissionOut, Role, RoleHolders, RoleListQuery, UpdateRole,
+    CreateRole, DeleteRoleQuery, MAX_LISTED_TOKENS, Moved, PermissionOut, Role, RoleHolders,
+    RoleListQuery, UpdateRole,
 };
 use openseat_types::permissions::{CATALOGUE, Perm, RoleKind};
 use std::collections::BTreeMap;
@@ -27,7 +28,7 @@ fn kind_of(text: &str) -> ApiResult<RoleKind> {
 
 /// The role as the API shows it. `names` maps the keys of space roles to
 /// their names, for a server role's reach and every-space role.
-fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<RoleUse>) -> Role {
+fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUse, u64)>) -> Role {
     let name_of = |key: String| -> String {
         if key == "*" {
             key
@@ -52,12 +53,14 @@ fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<RoleUse
         locked: row.locked,
         seeded: row.seeded,
         revision: row.revision,
-        holders: held.map(|h| RoleHolders {
+        holders: held.map(|(h, tokens)| RoleHolders {
             users: h.users,
             groups: h.groups,
             rules: h.rules,
             spaces: h.spaces,
+            tokens,
         }),
+        followers: None,
     }
 }
 
@@ -98,7 +101,11 @@ pub async fn list(
             continue;
         }
         let held = if with_holders {
-            Some(app.store.role_use(row.kind, &row.key).await?)
+            let (_, tokens) = app
+                .store
+                .tokens_of_role(row.kind, &row.key, app.now(), 0)
+                .await?;
+            Some((app.store.role_use(row.kind, &row.key).await?, tokens))
         } else {
             None
         };
@@ -118,13 +125,26 @@ pub async fn get(
         .role_by_name(kind, &name)
         .await?
         .ok_or_else(|| not_found("role with this name"))?;
-    let held = if caller.holds(Perm::ServerUsersRead) {
-        Some(app.store.role_use(kind, &row.key).await?)
+    let with_holders = caller.holds(Perm::ServerUsersRead);
+    let with_followers = caller.holds(Perm::ServerTokensManage);
+    let (tokens, count) = if with_holders || with_followers {
+        app.store
+            .tokens_of_role(kind, &row.key, app.now(), MAX_LISTED_TOKENS as u32)
+            .await?
+    } else {
+        (Vec::new(), 0)
+    };
+    let held = if with_holders {
+        Some((app.store.role_use(kind, &row.key).await?, count))
     } else {
         None
     };
     let names = space_names(&app).await?;
-    Ok(ok(&role_out(row, &names, held)))
+    let mut role = role_out(row, &names, held);
+    if with_followers {
+        role.followers = Some(app.auth.role_followers(&tokens).await);
+    }
+    Ok(ok(&role))
 }
 
 pub async fn create(
@@ -193,5 +213,7 @@ pub async fn delete(
         users: moved.users,
         groups: moved.groups,
         rules: moved.rules,
+        revoked: moved.revoked,
+        revoked_count: moved.revoked_count,
     }))
 }
