@@ -429,11 +429,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
-    /// Changes a group's name, members and role in one step. Every check
-    /// of each part is made before anything is written, so a refusal
-    /// changes nothing. A part that is not changed is not written: a
-    /// provider's group, whose name and members are the provider's, can
-    /// still be given a role.
+    /// Changes a group's name, members and role. Every check of each part
+    /// is made before anything is written, so a refusal changes nothing;
+    /// the writes are two, not one transaction (members first, then the
+    /// role, as the comment below says). A part that is not changed is not
+    /// written: a provider's group, whose name and members are the
+    /// provider's, can still be given a role.
     pub async fn update_group_with_role(
         &self,
         actor: &Principal,
@@ -477,17 +478,31 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.plan_group_role(actor, &stored.name, Some(group), role.flatten())
                 .await?;
         }
+        if !part_changed && !role_changed && stored.revision != revision {
+            // Nothing is written, and a stale revision is still refused.
+            return Err(Error::new(
+                ErrorCode::ConflictRevision,
+                "The group was changed meanwhile. Read it again and retry.",
+            ));
+        }
+        // The name and members are written first, the role second. Every
+        // check of both is made above, so a refusal changes nothing. Of the
+        // two writes the second can still fail (the role or the group was
+        // changed in between); then the members are as asked and the group
+        // keeps the role it had, which the actor was allowed to give to the
+        // members added (`check_member_change` asks for the role the group
+        // holds now), so neither outcome gives more than the actor may give.
         let mut revision = revision;
         let mut out = stored;
-        if role_changed {
-            out = self
-                .set_group_role(actor, group, revision, role.flatten())
-                .await?;
-            revision = out.revision;
-        }
         if part_changed {
             out = self
                 .update_group(actor, group, revision, name, members)
+                .await?;
+            revision = out.revision;
+        }
+        if role_changed {
+            out = self
+                .set_group_role(actor, group, revision, role.flatten())
                 .await?;
         }
         Ok(out)

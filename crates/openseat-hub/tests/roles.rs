@@ -688,6 +688,37 @@ async fn a_put_whose_member_change_is_refused_leaves_the_role_as_it_was() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_that_changes_nothing_is_refused_on_a_stale_revision() {
+    let f = fixture().await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "support", "members": []}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let revision = made.json()["revision"].as_i64().unwrap();
+    let stale = call(
+        &f,
+        "PUT",
+        "/api/v1/groups/support",
+        &f.admin,
+        Some(revision + 3),
+        serde_json::json!({"name": "support", "members": []}),
+    )
+    .await;
+    assert_eq!(
+        stale.outcome(),
+        (409, Some("conflict.revision")),
+        "{:?}",
+        stale.json()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_group_is_given_a_role_by_the_route() {
     let f = fixture().await;
     let (_, member) = account(&f, "ci-user", "publisher").await;

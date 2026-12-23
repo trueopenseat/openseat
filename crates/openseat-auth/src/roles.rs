@@ -646,7 +646,7 @@ mod tests {
     use super::*;
     use crate::testing::{Hub, hub, hub_with_provider};
     use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
-    use openseat_store::repo::{AccessRepo, MemberRepo, RoleRepo};
+    use openseat_store::repo::{AccessRepo, GroupRepo, MemberRepo, RoleRepo};
     use openseat_store::testing_roles::{self, KeyAt};
     use openseat_types::api::tokens::TokenScope;
     use openseat_types::project::Visibility;
@@ -1356,6 +1356,67 @@ mod tests {
         assert_eq!(held_back.len(), 1, "{held_back:?}");
         assert_eq!(held_back[0]["count"], 2);
         assert_eq!(held_back[0]["actor"], alice.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_put_that_changes_nothing_still_checks_the_revision() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        let member = hub.user("ops-member", ServerRole::Viewer).await;
+        let group = hub.group("ops-team", &[&member]).await;
+        let members = [member.id];
+        let same = |revision| {
+            hub.auth
+                .update_group_with_role(&adm, group.id, revision, "ops-team", &members, None)
+        };
+        let error = same(group.revision + 5).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConflictRevision, "{error}");
+        // The revision as read is answered as it was, and not moved.
+        let kept = same(group.revision).await.unwrap();
+        assert_eq!(kept.revision, group.revision);
+    }
+
+    #[tokio::test]
+    async fn a_group_changed_with_its_role_moves_one_revision_at_a_time() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Server, "ops", &[]))
+            .await
+            .unwrap();
+        let adm = hub
+            .principal(&hub.user("adm2", ServerRole::Admin).await)
+            .await;
+        let one = hub.user("ops-one", ServerRole::Viewer).await;
+        let two = hub.user("ops-two", ServerRole::Viewer).await;
+        let group = hub.group("ops-team", &[&one]).await;
+        // Members and role in one request: both are written, and the
+        // answer carries the revision the last write made.
+        let changed = hub
+            .auth
+            .update_group_with_role(
+                &adm,
+                group.id,
+                group.revision,
+                "ops-team",
+                &[one.id, two.id],
+                Some(Some("ops")),
+            )
+            .await
+            .unwrap();
+        let stored = hub.store.group(group.id).await.unwrap().unwrap();
+        assert_eq!(changed.revision, stored.revision);
+        assert!(stored.revision > group.revision);
+        assert_eq!(
+            hub.store.list_group_members(group.id).await.unwrap().len(),
+            2
+        );
+        assert!(
+            hub.auth
+                .group_role_differs(group.id, Some("ops"))
+                .await
+                .is_ok_and(|d| !d)
+        );
     }
 
     #[tokio::test]
