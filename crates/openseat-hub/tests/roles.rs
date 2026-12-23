@@ -974,11 +974,11 @@ async fn my_permissions_and_my_role_answer_as_the_design_says() {
     let open = make_space(&f, &f.admin, "open-one").await;
     let opened = call(
         &f,
-        "PATCH",
-        "/api/v1/spaces/open-one",
+        "PUT",
+        "/api/v1/spaces/open-one/access",
         &f.admin,
         Some(open.revision),
-        serde_json::json!({"visibility": "all_users"}),
+        serde_json::json!({"visibility": "all_users", "rules": []}),
     )
     .await;
     assert_eq!(opened.outcome(), (200, None), "{:?}", opened.json());
