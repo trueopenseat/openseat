@@ -1837,6 +1837,24 @@ impl<S: Store + 'static> Deployer<S> {
         // The visibility the space has once this deployment is active:
         // the first deployment applies the project file's.
         let first = space.active_version_id.is_none();
+        // A move between private and open gives or takes the `viewer` role
+        // from everyone: a deployer who may not do that through `PUT
+        // /access` does not do it through the project file. The space keeps
+        // its visibility (fail closed) and the deployment goes on.
+        if first
+            && let Some(asked) = project.access.visibility
+            && asked != space.visibility
+            && !self.may_set_visibility(user, space.id, asked).await
+        {
+            log.hub(&format!(
+                "notice: `[access] visibility` in the project file was not applied: the \
+                 account that deployed may not open the space to everyone, or close it again; \
+                 the space keeps its visibility, `{}`. An owner of the space can change it \
+                 under Access",
+                visibility_word(space.visibility)
+            ));
+            project.access.visibility = None;
+        }
         let visibility = match project.access.visibility {
             Some(asked) if first => asked,
             _ => space.visibility,
@@ -2917,6 +2935,23 @@ impl<S: Store + 'static> Deployer<S> {
                 project::FILE_NAME,
                 e.message
             ));
+            visibility = None;
+        }
+
+        // Asked again where the visibility is applied: the deployer's roles
+        // may have changed since the plan.
+        if let Some(asked) = visibility
+            && self.space(space_id).await?.visibility != asked
+            && !self
+                .may_set_visibility(run.row.user_id, space_id, asked)
+                .await
+        {
+            run.log.hub(
+                "notice: `[access] visibility` in the project file was not applied: the \
+                 account that deployed may not open the space to everyone, or close it again; \
+                 the space keeps its visibility. An owner of the space can change it under \
+                 Access",
+            );
             visibility = None;
         }
 
@@ -4939,6 +4974,15 @@ impl Drop for Locking<'_> {
         if let Some(id) = self.id.take() {
             locked(self.set).remove(&id);
         }
+    }
+}
+
+/// A visibility as the project file and the API write it.
+fn visibility_word(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Private => "private",
+        Visibility::AllUsers => "all_users",
+        Visibility::Public => "public",
     }
 }
 

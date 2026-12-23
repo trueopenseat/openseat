@@ -545,8 +545,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // Every account (or everyone) holds the `viewer` role in a space
         // that is open to all users or public: moving a space to or from
         // that is a grant or a removal of it, with the same check.
-        let opened = |v: Visibility| v != Visibility::Private;
-        if opened(visibility) != opened(space.visibility) {
+        if crate::permissions::visibility_moves_open(space.visibility, visibility) {
             self.require_give_space(actor, here, SpaceRole::Viewer, "access.set", &name)?;
         }
         let mut seen = HashSet::new();

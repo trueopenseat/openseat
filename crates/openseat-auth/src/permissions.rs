@@ -430,6 +430,13 @@ pub fn may_give_server(actor: &Power, role: &ServerRoleEntry) -> Result<(), Miss
     }
 }
 
+/// Whether a change of a space's visibility from `from` to `to` gives or
+/// takes the `viewer` role from every account (or everyone): the one rule
+/// `set_access` and a first deployment's project file both ask.
+pub fn visibility_moves_open(from: Visibility, to: Visibility) -> bool {
+    (from != Visibility::Private) != (to != Visibility::Private)
+}
+
 /// AC-18 for a space role: the actor holds the role's permissions in the
 /// space.
 pub fn may_give_space(actor_here: PermSet, role: PermSet) -> Result<(), Missing> {

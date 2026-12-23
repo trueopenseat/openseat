@@ -696,6 +696,43 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }))
     }
 
+    /// Whether the account may set the space's visibility to `to` by the
+    /// rule `set_access` applies (AC-18): a move between private and open
+    /// gives or takes the `viewer` role from everyone, so the account must
+    /// hold what that role holds in the space. `None` when the account or
+    /// the space is gone, or the account is disabled. Ignores the scope of
+    /// any token, like [`Auth::user_permissions_now`].
+    pub async fn may_set_visibility_now(
+        &self,
+        user: UserId,
+        space: openseat_types::id::SpaceId,
+        to: openseat_types::project::Visibility,
+    ) -> Result<Option<bool>> {
+        let store = &self.inner.store;
+        let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
+            return Ok(None);
+        };
+        let Some(space) = store.space(space).await.map_err(db)? else {
+            return Ok(None);
+        };
+        if !permissions::visibility_moves_open(space.visibility, to) {
+            return Ok(Some(true));
+        }
+        let groups = store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let roles = self.roles()?;
+        let subject = Subject::new(user.id, user.role, groups, Arc::clone(&roles));
+        let rules = store.list_access_rules(space.id).await.map_err(db)?;
+        let here = access::space_permissions(&subject, &access::SpaceAccess::of(&space, &rules));
+        let viewer = roles.set_of_rule_role(openseat_store::model::SpaceRole::Viewer);
+        Ok(Some(permissions::may_give_space(here, viewer).is_ok()))
+    }
+
     /// The watch the snapshot is held in, for the parts of the Hub that
     /// decide off a request (the mail lists and following).
     pub fn role_view(&self) -> permissions::RoleView {
