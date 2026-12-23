@@ -154,6 +154,7 @@ impl World {
                 hub.user,
                 false,
                 false,
+                true,
             )
             .await
             .unwrap()
@@ -332,7 +333,14 @@ async fn activate_with_pylock(hub: &Hub, space: &Space, pylock: &str) -> Space {
         .await;
     let first = hub
         .deployer
-        .create_deployment_of(space.id, DeployFrom::Bundle(bundle), hub.user, false, false)
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Bundle(bundle),
+            hub.user,
+            false,
+            false,
+            true,
+        )
         .await
         .unwrap();
     let first = hub.finish(first.id).await;

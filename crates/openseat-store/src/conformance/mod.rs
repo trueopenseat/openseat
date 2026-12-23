@@ -156,6 +156,33 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        roles::deleting_a_role_revokes_the_tokens_that_name_it,
+        &open().await,
+    )
+    .await;
+    boxed(roles::a_refused_delete_revokes_nothing, &open().await).await;
+    boxed(
+        roles::a_delete_with_a_replacement_revokes_too,
+        &open().await,
+    )
+    .await;
+    boxed(
+        roles::the_tokens_of_a_role_are_counted_and_listed_to_a_limit,
+        &open().await,
+    )
+    .await;
+    boxed(
+        roles::a_token_naming_a_missing_role_is_not_written,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token,
+        &open().await,
+    )
+    .await;
+    boxed(roles::a_space_s_access_is_written_together, &open().await).await;
     boxed(crud::groups_and_identities, &open().await).await;
     boxed(crud::groups_of_a_source, &open().await).await;
     boxed(crud::provider_records, &open().await).await;

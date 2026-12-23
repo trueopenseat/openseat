@@ -78,7 +78,7 @@ or `--provider`, the command asks for a user name and password instead.
 | `--password` | Sign in with a user name and password even where the server offers sign-in through the browser. For local accounts, or with `--provider` for host accounts. |
 | `--provider <ID>` | The id of the server's provider of type `pam`: the user name and password are those of an account of the Hub's host ([sign-in.md](./sign-in.md#host-accounts)). The password is read from the terminal without echo, or with `--password-stdin` from standard input; never from the command line or the environment. |
 | `--password-stdin` | Read the password from the first line of standard input instead of asking. If the account has a one-time password, the second line is the new password. Needs `--username`. |
-| `--admin` | Ask for the admin scope as well. For users with the admin role. Needed for `openseat admin`. Through the browser, the page asks you to type your password again or to sign in again at the provider; a recent browser session is not enough. The provider must have `fresh_sign_in = true` set by the operator. |
+| `--admin` | Ask for the admin scope as well. For accounts that hold a server permission other than `server.spaces.create`. Needed for `openseat admin`. Through the browser, the page asks you to type your password again or to sign in again at the provider; a recent browser session is not enough. The provider must have `fresh_sign_in = true` set by the operator. |
 | `--fresh` | Prove who you are again, for an action that needs a sign-in within the last 15 minutes (`auth.recent_signin_required`). Through the browser, the page asks you to type your password again or to sign in again at the provider (which needs `fresh_sign_in = true` on the provider). A sign-in with a password is always recent. |
 | `--label <LABEL>` | What the token is for, shown in the list of tokens and on the approval page. |
 
@@ -574,17 +574,60 @@ Your own tokens.
 | Command | Meaning |
 | --- | --- |
 | `tokens list` | List your tokens. |
-| `tokens create --label <LABEL> --scope <SCOPE>` | Create a token. Its value is printed once. |
+| `tokens create --label <LABEL> --scope <ENTRY>` | Create a token. Its value is printed once. |
 | `tokens create --connect --label <LABEL> [--expires <TIME>] [--space <NAME>]` | Create a token for Posit Connect's clients ([from-connect.md](./from-connect.md#publishing-with-connects-clients)). Its value is printed once. |
+| `tokens show <ID>` | Show one token and what each entry of its scope gives now: the permissions the account holds, those it does not (`not held:`), and the spaces where they count. `--json` prints the answer of the API. |
 | `tokens revoke <ID>` | Revoke a token by its id. |
 
-`--scope` is `read`, `deploy`, `deploy:<space>`, `run` or `run:<space>`, and
-may be repeated. `run` is for starting runs of jobs and documents, which a
-later milestone adds; nothing needs it yet. A token with `run` reads what
-its user may read, in the spaces the scope names, and does not deploy. A
-token whose scopes are only `run` or `run:<space>` cannot list, create or
-revoke tokens; for that a token needs `read`, `deploy` for every space, or
-`admin`, as before.
+`--scope` is one entry of the token's scope, and may be repeated:
+
+| Entry | What it gives |
+| --- | --- |
+| `read`, `deploy[:<space>]`, `run[:<space>]`, `admin` | The four words. |
+| `<space permission>[:<space>]`, such as `space.logs.read:sales` | That permission and `space.open`, in one space or in every space. |
+| `<server permission>`, such as `server.users.read` | That permission. `server.spaces.create:<space>` creates that space only. |
+| `<account permission>`, such as `account.tokens` | That permission. |
+| `space-role:<role>[:<space>]` | What the space role holds, in one space or in every space. |
+| `server-role:<role>` | What the server role holds: its server permissions, and its every-space permissions in every space. |
+
+`openseat admin roles permissions` lists the permissions, and
+`openseat admin roles list` the roles. A token never gives more than its
+account holds at the time of use. A token that names a role follows the
+role's edits, and is revoked when the role is deleted. An entry can name
+only what the account holds when the token is made; a space permission for
+a space that does not exist yet can be named only by an account that holds
+the permission in every space. `tokens list` and `tokens show` print every
+entry, a role by its name.
+
+A token with `run` reads what its user may read, in the spaces the scope
+names, and does not deploy. A token whose scopes are only `run` or
+`run:<space>` cannot list, create or revoke tokens; for that a token needs
+`read`, `deploy` for every space, `admin`, or the entry `account.tokens`.
+
+For a token of a CI job that deploys one space, give
+`space.deploy:<space>`, `space.logs.read:<space>` and
+`space.deployments.read:<space>`, for example:
+
+```sh
+openseat tokens create --label ci \
+  --scope space.deploy:sales \
+  --scope space.logs.read:sales \
+  --scope space.deployments.read:sales
+```
+
+`openseat deploy` starts the deployment and then follows its log: without
+the second entry the deployment is started and goes on on the server, and
+the command ends with an error. The third entry is for a log that ends
+early, when the command reads the deployment to learn how it ended.
+`openseat deploy --from-source` without all four `--expect-` options also
+reads the space's source, which takes `space.settings.read:<space>`, and
+asks who you are, which takes `account.read`.
+
+For a space that does not exist yet, an account that does not hold
+`space.deploy` in every space cannot name it in that entry: give the word
+`deploy:<space>`. An administrator can instead give
+`server.spaces.create:<space>` with the three entries above.
+
 `--expires <TIME>` sets when the token expires: a time like
 `2027-01-31T00:00:00Z`, or a duration from now like `90d`; by default in
 30 days. No token may live longer than the operator's
@@ -603,6 +646,10 @@ otherwise. `tokens list` shows each token's form, `hub` or `connect`.
 
 ```bash
 openseat tokens create --label ci --scope deploy:sales-dashboard
+openseat tokens create --label logs --scope space.logs.read:sales-dashboard
+openseat tokens create --label ci --scope space.deploy:sales-dashboard \
+    --scope space.logs.read:sales-dashboard \
+    --scope space.deployments.read:sales-dashboard
 ```
 
 You can also make, list and revoke your tokens in a browser, on the
@@ -654,8 +701,8 @@ the Hub does not know Git sources; upgrade the Hub.
 
 ### `openseat admin`
 
-Administration. Needs the admin role and a token from `openseat login
---admin`.
+Administration. Needs a token from `openseat login --admin`, and for each
+command the permission it names: the admin role holds them all.
 
 A role made by a newer Hub is shown as `unknown`. This command line cannot
 set it, and does not send it back.
@@ -678,13 +725,14 @@ set it, and does not send it back.
 | `admin groups role <NAME> <ROLE>`, `admin groups role <NAME> --none` | Give a group a server role by name, or take its role away. `admin` counts only while `auth.groups_may_hold_admin` is on. |
 | `admin groups delete <NAME>` | Delete a group. |
 | `admin roles list [--kind server\|space]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups and rules. |
-| `admin roles show <NAME> [--kind server\|space]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles) and its holders. A name that both kinds have, such as `viewer`, needs `--kind`; without it the command refuses with exit code 2 and sends nothing. |
+| `admin roles show <NAME> [--kind server\|space]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles), its holders, and the tokens that name it (listed for who holds `server.tokens.manage`). A name that both kinds have, such as `viewer`, needs `--kind`; without it the command refuses with exit code 2 and sends nothing. |
 | `admin roles create <NAME> --kind server\|space [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--description <TEXT>]` | Make a role. `--from` starts from the permissions of a role of the same kind. |
-| `admin roles edit <NAME> [--kind ...] [--add <PERMISSION>]... [--remove <PERMISSION>]... [--rename <NAME>] [--reach <ROLE>] [--every-space <ROLE> \| --no-every-space] [--description <TEXT>] [-y]` | Change a role. It shows each permission added or removed and who the role reaches, then asks `Change the role? [y/N]`. The change is sent with the revision that was read, so a role changed by someone else meanwhile is refused with `conflict.revision`. |
-| `admin roles delete <NAME> [--kind ...] [--replace-with <ROLE>] [-y]` | Delete a role. It lists the holders and asks first. A role that is held is refused unless `--replace-with` names a role of the same kind that takes them. |
+| `admin roles edit <NAME> [--kind ...] [--add <PERMISSION>]... [--remove <PERMISSION>]... [--rename <NAME>] [--reach <ROLE>] [--every-space <ROLE> \| --no-every-space] [--description <TEXT>] [-y]` | Change a role. It shows each permission added or removed, who the role reaches and the tokens that follow it, then asks `Change the role? [y/N]`. The change is sent with the revision that was read, so a role changed by someone else meanwhile is refused with `conflict.revision`. |
+| `admin roles delete <NAME> [--kind ...] [--replace-with <ROLE>] [-y]` | Delete a role. It lists the holders and the tokens that name the role, which the delete revokes, and asks first. A role that is held is refused unless `--replace-with` names a role of the same kind that takes them. |
 | `admin roles permissions` | The permissions a role may hold, server permissions first, with their class and description. |
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
-| `admin tokens create --label <LABEL> --scope <SCOPE> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. The scope is `read`, `deploy`, `deploy:<space>`, `run`, `run:<space>` or `admin`, and may be repeated. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
+| `admin tokens show <ID>` | As `tokens show`, for any user's token. |
+| `admin tokens create --label <LABEL> --scope <ENTRY> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. `--scope` is an entry as in [`openseat tokens`](#openseat-tokens), and may be repeated; for another user it is checked against that user's account. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
 | `admin status` | The node, backend, protections, database, versions and host budget, and each environment held because it could not be put right (`held:`). A part the Hub did not read (the gate of `hub.lock` is shut, or a read of the database or the data directory did not answer in 2 s) is shown `UNKNOWN`, and a `warning:` line says why. |
 | `admin backends` | The backends: kind, state, how many spaces and instances, and who may deploy to each. A backend the database records and the configuration no longer has is shown as `missing`. It answers also when the database or the data directory does not: a part that was not read within 2 seconds, or while the gate of `hub.lock` is shut, is shown as unknown and named as `NOT READ` with the reason, never as absent; when the database was not read, the list may lack `missing` entries, and says so. |

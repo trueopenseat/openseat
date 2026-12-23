@@ -15,7 +15,8 @@ use openseat_types::api::rebuilds::{
     self, Rebuild, RebuildRequest, RebuildSpaceState, RebuildState, cancel_path, rebuild_path,
 };
 use openseat_types::api::tokens::{
-    self, CreateToken, Token, TokenForm, TokenListQuery, TokenScope, token_path,
+    self, CreateToken, ScopeEntry, Token, TokenForm, TokenListQuery, TokenScope, TokenShown,
+    token_path,
 };
 use openseat_types::api::users::{self, CreateUser, UpdateUser, User, UserListQuery, user_path};
 use openseat_types::api::{Method, Page, PageQuery, Timestamp};
@@ -301,9 +302,11 @@ enum TokensCommand {
         /// What the token is for.
         #[arg(long)]
         label: String,
-        /// read, deploy, deploy:<space> or admin; may be repeated.
-        #[arg(long = "scope", required = true, value_name = "SCOPE")]
-        scopes: Vec<TokenScope>,
+        /// What the token may do: read, deploy, run, admin, a permission, or
+        /// a role as space-role:<role> or server-role:<role>; `:<space>` limits
+        /// it where it may. May be repeated.
+        #[arg(long = "scope", required = true, value_name = "ENTRY", value_parser = entry)]
+        scopes: Vec<String>,
         /// When it expires: a time like 2027-01-31T00:00:00Z, or a duration
         /// from now like 90d; by default in 30 days.
         #[arg(long, value_name = "TIME")]
@@ -312,6 +315,8 @@ enum TokensCommand {
         #[arg(long, value_name = "NAME")]
         user: Option<String>,
     },
+    /// Show one token and what each entry of its scope gives now.
+    Show { id: TokenId },
     /// Revoke a token by its id.
     Revoke { id: TokenId },
 }
@@ -332,13 +337,16 @@ enum OwnTokensCommand {
         /// What the token is for.
         #[arg(long)]
         label: String,
-        /// read, deploy or deploy:<space>; may be repeated.
+        /// What the token may do: read, deploy, run, admin, a permission, or
+        /// a role as space-role:<role> or server-role:<role>; `:<space>` limits
+        /// it where it may. May be repeated.
         #[arg(
             long = "scope",
             required_unless_present = "connect",
-            value_name = "SCOPE"
+            value_name = "ENTRY",
+            value_parser = entry
         )]
-        scopes: Vec<TokenScope>,
+        scopes: Vec<String>,
         /// When it expires: a time like 2027-01-31T00:00:00Z, or a duration
         /// from now like 90d; by default in 30 days, or 90 with --connect.
         #[arg(long, value_name = "TIME")]
@@ -358,6 +366,8 @@ enum OwnTokensCommand {
         )]
         space: Option<String>,
     },
+    /// Show one token and what each entry of its scope gives now.
+    Show { id: TokenId },
     /// Revoke a token by its id.
     Revoke { id: TokenId },
 }
@@ -746,11 +756,7 @@ fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
                     t.user.clone(),
                     t.label.clone(),
                     t.form.to_string(),
-                    t.scopes
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(","),
+                    t.entry_texts().join(","),
                     t.expires_at.to_string(),
                     opt(t.last_used_at.as_ref()),
                 ]
@@ -770,6 +776,70 @@ fn list_tokens(ctx: &Ctx, client: &Client, user: Option<String>) -> Result<()> {
         );
     });
     Ok(())
+}
+
+/// `--scope`: the grammar is checked here, and the text is sent as written.
+/// The Hub reads a role by its name.
+fn entry(text: &str) -> std::result::Result<String, String> {
+    ScopeEntry::parse_asked(text)
+        .map(|_| text.to_owned())
+        .map_err(|e| e.to_string())
+}
+
+fn show_token(ctx: &Ctx, client: &Client, id: TokenId) -> Result<()> {
+    let shown: TokenShown = client.get(&token_path(id))?;
+    ctx.out.emit(&shown, || print_token(&shown));
+    Ok(())
+}
+
+fn print_token(shown: &TokenShown) {
+    let joined = |items: &[String]| output::clean(&items.join(", "));
+    let token = &shown.token;
+    println!("id:       {}", token.id);
+    println!("user:     {}", output::clean(&token.user));
+    println!("label:    {}", output::clean(&token.label));
+    println!("form:     {}", token.form);
+    println!("expires:  {}", token.expires_at);
+    println!("scope:");
+    for entry in &shown.gives {
+        println!("  {}", output::clean(&entry.entry));
+        let missing: Vec<String> = entry
+            .permissions
+            .iter()
+            .filter(|p| !entry.held.contains(p))
+            .cloned()
+            .collect();
+        if entry.role_deleted {
+            println!("    gives:  nothing: the role was deleted");
+        } else if entry.held.is_empty() && !missing.is_empty() && missing != ["*"] {
+            println!(
+                "    gives:  nothing now: the account does not hold {}",
+                joined(&missing)
+            );
+        } else if entry.held == ["*"] {
+            println!("    gives:  everything the account holds");
+        } else if entry.held.is_empty() {
+            println!("    gives:  nothing");
+        } else {
+            println!("    gives:  {}", joined(&entry.held));
+            if !missing.is_empty() {
+                println!("    not held: {}", joined(&missing));
+            }
+        }
+        if entry.spaces.is_empty() && entry.spaces_more > 0 {
+            println!(
+                "    spaces: {} that this credential may not open",
+                entry.spaces_more
+            );
+        } else if !entry.spaces.is_empty() {
+            let names: Vec<String> = entry.spaces.iter().map(ToString::to_string).collect();
+            let more = match entry.spaces_more {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            println!("    spaces: {}{more}", joined(&names));
+        }
+    }
 }
 
 /// What to do with a new token of Posit Connect's form.
@@ -816,6 +886,7 @@ pub fn own_tokens(ctx: &Ctx, args: OwnTokensArgs) -> Result<()> {
     let client = ctx.client()?;
     match args.command {
         OwnTokensCommand::List => list_tokens(ctx, &client, None),
+        OwnTokensCommand::Show { id } => show_token(ctx, &client, id),
         OwnTokensCommand::Create {
             label,
             scopes,
@@ -825,10 +896,11 @@ pub fn own_tokens(ctx: &Ctx, args: OwnTokensArgs) -> Result<()> {
         } => {
             let scopes = match space {
                 Some(space) => vec![
-                    TokenScope::Read,
+                    TokenScope::Read.to_string(),
                     format!("deploy:{space}")
-                        .parse()
-                        .map_err(|e| Failure::Usage(format!("--space: {e}")))?,
+                        .parse::<TokenScope>()
+                        .map_err(|e| Failure::Usage(format!("--space: {e}")))?
+                        .to_string(),
                 ],
                 None => scopes,
             };
@@ -1685,6 +1757,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
             let client = ctx.client()?;
             match command {
                 TokensCommand::List { user } => list_tokens(ctx, &client, user),
+                TokensCommand::Show { id } => show_token(ctx, &client, id),
                 TokensCommand::Create {
                     label,
                     scopes,

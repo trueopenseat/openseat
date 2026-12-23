@@ -2435,3 +2435,209 @@ fn a_first_deployment_opens_a_space_only_for_a_deployer_who_may_give_the_viewer_
     assert!(!log.contains("may not open the space"), "{log}");
     hub.stop();
 }
+
+/// The token `openseat login` would give the account `name`: it replaces the
+/// one-time password of a new account.
+fn login_of(hub: &Hub, name: &str, otp: Option<&str>) -> String {
+    let password = "a password of the test";
+    hub.on(async {
+        let client: std::net::IpAddr = [127, 0, 0, 1].into();
+        let mut request = openseat_types::api::auth::TokenRequest {
+            username: name.to_owned(),
+            password: otp.unwrap_or(password).to_owned(),
+            label: "test".to_owned(),
+            admin: false,
+            provider: None,
+        };
+        if otp.is_some() {
+            let refused = hub
+                .app
+                .auth
+                .exchange_password(&request, client)
+                .await
+                .unwrap_err();
+            let change: openseat_types::api::auth::PasswordChangeRequired =
+                serde_json::from_value(refused.detail.unwrap()).unwrap();
+            hub.app
+                .auth
+                .change_password_with_token(&change.change_token, password, Some(client))
+                .await
+                .unwrap();
+            request.password = password.to_owned();
+        }
+        hub.app
+            .auth
+            .exchange_password(&request, client)
+            .await
+            .unwrap()
+            .token
+    })
+}
+
+/// A first deployment applies the project file's visibility only when its
+/// credential covers `space.access.manage` and all the role `viewer` holds in
+/// the space, as `PUT /access` asks, and `follow` on a space never deployed
+/// asks the same (design AC6, D10).
+#[test]
+fn a_deploy_entry_does_not_open_a_space_by_its_project_file() {
+    use openseat_store::model::DeploymentState;
+    use openseat_store::repo::{TokenRepo, UserRepo};
+    use openseat_types::project::Visibility;
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::start(dir.path(), &fakes, false, "");
+    let admin = hub.token();
+    let made = hub.api(
+        &admin,
+        "POST",
+        "/api/v1/users",
+        Some(serde_json::json!({"name": "pub-owner", "role": "publisher"})),
+    );
+    assert_eq!(made.status, 201, "{:?}", made.body);
+    let otp = made.body["one_time_password"].as_str().unwrap().to_owned();
+    let owner = hub
+        .on(hub.app.store.user_by_name("pub-owner"))
+        .unwrap()
+        .unwrap()
+        .id;
+    let login = login_of(&hub, "pub-owner", Some(&otp));
+    let visibility = |id| hub.on(hub.app.store.space(id)).unwrap().unwrap().visibility;
+
+    let cases: [(&str, &[&str], Visibility); 4] = [
+        ("first-x", &["space.deploy:first-x"], Visibility::Private),
+        (
+            "second-x",
+            &["space.deploy:second-x", "space.access.manage:second-x"],
+            Visibility::Private,
+        ),
+        (
+            "fourth-x",
+            &[
+                "space.deploy:fourth-x",
+                "space.access.manage:fourth-x",
+                "space.runs.read:fourth-x",
+            ],
+            Visibility::AllUsers,
+        ),
+        ("third-x", &["deploy:third-x"], Visibility::AllUsers),
+    ];
+    for (name, entries, expected) in cases {
+        let made = hub.api(
+            &login,
+            "POST",
+            "/api/v1/spaces",
+            Some(serde_json::json!({"name": name, "type": "fastapi"})),
+        );
+        assert_eq!(made.status, 201, "{:?}", made.body);
+        let space = hub
+            .on(hub.app.store.space_by_name(name))
+            .unwrap()
+            .unwrap()
+            .id;
+        let token = hub.api(
+            &login,
+            "POST",
+            "/api/v1/tokens",
+            Some(serde_json::json!({"label": "ci", "scopes": entries})),
+        );
+        assert_eq!(token.status, 201, "{:?}", token.body);
+        let token = token.body["value"].as_str().unwrap().to_owned();
+        let text = format!(
+            "{}\n[access]\nvisibility = \"all_users\"\n",
+            project(name, "fastapi")
+        );
+        let bundle = hub.on(async {
+            hub.app
+                .deployer
+                .bundles()
+                .store_archive(space, &archive(&service(&text, UV_LOCK)), hub.app.now())
+                .await
+                .unwrap()
+                .bundle
+                .id
+        });
+        let begun = hub.api(
+            &token,
+            "POST",
+            &format!("/api/v1/spaces/{name}/deployments"),
+            Some(serde_json::json!({"bundle_id": bundle})),
+        );
+        assert_eq!(begun.status, 202, "{name}: {:?}", begun.body);
+        let id = begun.body["id"].as_str().unwrap().parse().unwrap();
+        let (state, log) = hub.on(async {
+            let ended = hub.app.deployer.wait_deployment(id).await.unwrap();
+            let log = hub
+                .app
+                .deployer
+                .logs()
+                .read_page(ended.id, 0, 1 << 20)
+                .await
+                .unwrap();
+            (ended.state, format!("{log:?}"))
+        });
+        assert_eq!(state, DeploymentState::Succeeded, "{name}: {log}");
+        assert_eq!(visibility(space), expected, "{name}");
+        assert_eq!(
+            log.contains("may not open the space"),
+            expected == Visibility::Private,
+            "{name}: {log}"
+        );
+    }
+
+    // `follow` on a space never deployed. A token of entries is never a
+    // sign-in in person, so the stored entries of a login token are
+    // replaced to stand for one.
+    let made = hub.api(
+        &login,
+        "POST",
+        "/api/v1/spaces",
+        Some(serde_json::json!({"name": "empty-y", "type": "fastapi"})),
+    );
+    assert_eq!(made.status, 201, "{:?}", made.body);
+    let source = serde_json::json!({
+        "integration": "no-such", "repository": "a/b", "ref": "main", "path": "",
+        "follow": true,
+    });
+    let cases: [(&[&str], &str); 4] = [
+        (&["space.deploy:empty-y"], "auth.forbidden"),
+        (
+            &["space.deploy:empty-y", "space.access.manage:empty-y"],
+            "auth.forbidden",
+        ),
+        (
+            &[
+                "space.deploy:empty-y",
+                "space.access.manage:empty-y",
+                "space.runs.read:empty-y",
+            ],
+            "integration.not_found",
+        ),
+        (&["deploy:empty-y"], "integration.not_found"),
+    ];
+    for (entries, code) in cases {
+        let value = login_of(&hub, "pub-owner", None);
+        hub.on(async {
+            let tokens = hub.app.store.list_tokens(Some(owner)).await.unwrap();
+            let newest = tokens.iter().max_by_key(|t| (t.created_at, t.id)).unwrap();
+            openseat_store::testing_roles::write_token_scopes(&hub.app.store, newest.id, entries)
+                .await
+                .unwrap();
+        });
+        let answer = hub.api(
+            &value,
+            "PUT",
+            "/api/v1/spaces/empty-y/source",
+            Some(source.clone()),
+        );
+        assert_eq!(
+            answer.code.as_deref(),
+            Some(code),
+            "{entries:?}: {:?}",
+            answer.body
+        );
+        if code == "auth.forbidden" {
+            let message = answer.body["message"].as_str().unwrap_or_default();
+            assert!(message.contains("deploy the space once first"), "{message}");
+        }
+    }
+}

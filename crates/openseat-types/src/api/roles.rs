@@ -1,6 +1,7 @@
 //! Roles and the permission catalogue (design `roles.md`, §8).
 
 use super::{Method, QueryBuilder, Route, path};
+use crate::id::TokenId;
 use crate::permissions::{Class, Kind, RoleKind};
 use serde::{Deserialize, Serialize};
 
@@ -48,14 +49,30 @@ pub struct PermissionOut {
     pub description: String,
 }
 
-/// How many accounts, groups, rules and spaces hold a role. (Tokens that
-/// follow a role are counted from the release that makes them.)
+/// The most tokens that follow a role one answer or event lists. The counts
+/// beside the lists are whole.
+pub const MAX_LISTED_TOKENS: usize = 100;
+
+/// A token that follows a role: it has an entry that names the role. A token
+/// is no holder, so it never makes a role `role.in_use`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleFollower {
+    pub id: TokenId,
+    /// The name of the token's account.
+    pub user: String,
+    pub label: String,
+}
+
+/// How many accounts, groups, rules and spaces hold a role, and how many
+/// tokens follow it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleHolders {
     pub users: u64,
     pub groups: u64,
     pub rules: u64,
     pub spaces: u64,
+    #[serde(default)]
+    pub tokens: u64,
 }
 
 /// A role.
@@ -80,6 +97,10 @@ pub struct Role {
     /// Only for a caller who holds `server.users.read`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holders: Option<RoleHolders>,
+    /// The tokens that follow the role, at most 100. Only on `GET
+    /// /roles/{kind}/{name}`, for a caller who holds `server.tokens.manage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followers: Option<Vec<RoleFollower>>,
 }
 
 /// The query of `GET /roles`.
@@ -160,12 +181,17 @@ impl DeleteRoleQuery {
     }
 }
 
-/// What a delete moved to the replacement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What a delete moved to the replacement, and the tokens it revoked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Moved {
     pub users: u64,
     pub groups: u64,
     pub rules: u64,
+    /// At most 100 of the revoked tokens.
+    #[serde(default)]
+    pub revoked: Vec<RoleFollower>,
+    #[serde(default)]
+    pub revoked_count: u64,
 }
 
 /// Whether `name` may be the name of a role (AC-21). The error says the
@@ -202,7 +228,7 @@ pub fn check_role_name(name: &str) -> Result<(), &'static str> {
 }
 
 /// Whether the text is a UUID in the short or the long form.
-fn is_uuid_text(text: &str) -> bool {
+pub(super) fn is_uuid_text(text: &str) -> bool {
     let hex = |c: char| c.is_ascii_hexdigit();
     match text.len() {
         32 => text.chars().all(hex),
@@ -266,6 +292,7 @@ mod tests {
                 seeded: true,
                 revision: 1,
                 holders: None,
+                followers: None,
             },
             json!({
                 "kind": "server", "name": "admin", "key": "admin",
@@ -291,14 +318,16 @@ mod tests {
                     groups: 2,
                     rules: 3,
                     spaces: 2,
+                    tokens: 0,
                 }),
+                followers: None,
             },
             json!({
                 "kind": "space", "name": "log-reader",
                 "key": "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62",
                 "description": "", "permissions": ["space.logs.read", "space.open"],
                 "locked": false, "seeded": false, "revision": 4,
-                "holders": {"users": 1, "groups": 2, "rules": 3, "spaces": 2}
+                "holders": {"users": 1, "groups": 2, "rules": 3, "spaces": 2, "tokens": 0}
             }),
         );
         let create = json!({

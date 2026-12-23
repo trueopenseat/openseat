@@ -236,6 +236,10 @@ pub struct Space {
     /// a space no node says anything of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<SpaceNode>,
+    /// The caller's permissions in this space, sorted. Only in the answer of
+    /// `GET /spaces/{name}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub my_permissions: Vec<String>,
 }
 
 /// What one node of the cluster publishes of a space (stage 5, piece
@@ -689,6 +693,7 @@ mod tests {
             state_detail: None,
             container_uid: None,
             note: None,
+            my_permissions: Vec::new(),
             nodes: Vec::new(),
         }
     }

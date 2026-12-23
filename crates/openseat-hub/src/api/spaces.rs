@@ -1,7 +1,7 @@
 //! Spaces: create, list, read, change settings, delete.
 
 use super::changes::change_out;
-use super::route_table::check::principal_holds;
+use super::route_table::check::{effective_subject, principal_holds};
 use super::{
     ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok, user_name,
 };
@@ -24,7 +24,7 @@ use openseat_types::api::spaces::{
 };
 use openseat_types::api::{Page, SpaceRole, Timestamp};
 use openseat_types::id::{SpaceId, UserId, VersionId};
-use openseat_types::permissions::{Perm, ScopeGrant};
+use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
@@ -271,6 +271,7 @@ async fn space_fields(
         self_access: hub.self_access,
         owner_approval,
         revision: space.revision,
+        my_permissions: Vec::new(),
         created_at: Timestamp::from_millis(space.created_at),
         updated_at: Timestamp::from_millis(space.updated_at),
         unprotected: Vec::new(),
@@ -403,6 +404,13 @@ fn role_out(role: StoredRole) -> SpaceRole {
     }
 }
 
+/// The permissions as `my_permissions` lists them.
+fn permission_names(held: PermSet) -> Vec<String> {
+    let mut names: Vec<String> = held.names().into_iter().map(str::to_owned).collect();
+    names.sort();
+    names
+}
+
 /// The spaces `p` may open, narrowed by `query`, in the order of
 /// `query.sort`, as one page. The API's list and the Hub's front page both
 /// answer with it.
@@ -417,6 +425,7 @@ pub async fn list_for(
 ) -> ApiResult<Page<SpaceSummary>> {
     principal_holds(p, Perm::AccountRead)?;
     let subject = p.subject();
+    let effective = effective_subject(app, p);
     let owner = match &query.owner {
         // `me` is the caller, whatever user may have that name.
         Some(name) if name == OWNER_ME => Some(subject.user_id),
@@ -475,7 +484,8 @@ pub async fn list_for(
             }
         }
         // A token limited to one space lists that space only.
-        if !ScopeGrant::of_scopes(p.scopes.as_deref())
+        if !p
+            .grant()
             .covers(Some(&space.name))
             .contains(Perm::SpaceOpen)
         {
@@ -503,8 +513,7 @@ pub async fn list_for(
             continue;
         }
         let role = access::my_role(&subject, &access).map(role_out);
-        let mut mine: Vec<String> = held.names().into_iter().map(str::to_owned).collect();
-        mine.sort();
+        let mine = permission_names(access::space_permissions(&effective, &access));
         visible.push((space, role, mine));
     }
     visible.sort_by(|(a, _, _), (b, _, _)| order(sort, order_key(sort, a), order_key(sort, b)));
@@ -607,14 +616,21 @@ pub async fn get(
 ) -> ApiResult<Response> {
     let granted = caller.space(&app, &name).await?;
     let with_nodes = caller.holds_in(&app, &granted, Perm::SpaceLogsRead);
-    Ok(ok(&space_out(
+    // The account's, never the token's scope (D11).
+    let mine = permission_names(access::space_permissions(
+        &effective_subject(&app, &caller.p),
+        &SpaceAccess::of(&granted.space, &granted.rules),
+    ));
+    let mut space = space_out(
         &app,
         granted.space,
         caller.user_id(),
         caller.holds(Perm::ServerStatusRead),
         with_nodes,
     )
-    .await?))
+    .await?;
+    space.my_permissions = mine;
+    Ok(ok(&space))
 }
 
 /// `GET /spaces/{name}/params`: the declarations of the active version.
@@ -739,7 +755,7 @@ pub async fn update(
                 space,
                 caller.user_id(),
                 caller.holds(Perm::ServerStatusRead),
-                true,
+                caller.holds_in(&app, &granted, Perm::SpaceLogsRead),
             )
             .await?;
             // Stored at once with a key another person set: the owner's

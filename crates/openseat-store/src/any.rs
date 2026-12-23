@@ -6,7 +6,6 @@
 //! method added to a trait and not listed there does not compile.
 
 use crate::hold::LeaseTiming;
-use crate::model::EndedDeployment;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
@@ -40,6 +39,7 @@ use crate::model::{
     NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
     SpaceHook, SpaceNotify,
 };
+use crate::model::{DeletedRole, EndedDeployment};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 #[cfg(feature = "postgres")]
@@ -885,6 +885,7 @@ forward! {
         fn set_primary_address(space: SpaceId, value: &str, now: Millis) -> StoreResult<Option<Address>>;
     }
     AccessRepo {
+        fn write_access(space: &Space, rules: &[AccessRule]) -> StoreResult<Space>;
         fn list_access_rules(space: SpaceId) -> StoreResult<Vec<AccessRule>>;
         fn list_access_rules_of_user(user: UserId) -> StoreResult<Vec<AccessRule>>;
         fn put_access_rule(rule: &AccessRule) -> StoreResult<()>;
@@ -1140,7 +1141,8 @@ forward! {
         fn access_revision() -> StoreResult<i64>;
         fn insert_role(role: &RoleRow) -> StoreResult<Written>;
         fn update_role(role: &RoleRow) -> StoreResult<Written>;
-        fn delete_role(kind: RoleKind, key: &str, revision: i64, replace_with: Option<&str>, now: Millis) -> StoreResult<i64>;
+        fn delete_role(kind: RoleKind, key: &str, revision: i64, replace_with: Option<&str>, now: Millis) -> StoreResult<DeletedRole>;
+        fn tokens_of_role(kind: RoleKind, key: &str, now: Millis, limit: u32) -> StoreResult<(Vec<Token>, u64)>;
         fn set_group_server_role(group: GroupId, group_revision: i64, role: Option<(&str, i64)>, now: Millis) -> StoreResult<Written>;
         fn write_group(write: GroupWrite<'_>) -> StoreResult<GroupWritten>;
     }

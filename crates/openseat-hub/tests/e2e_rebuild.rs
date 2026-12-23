@@ -119,3 +119,110 @@ fn two_spaces_are_rebuilt_with_their_settings_and_serve_every_request_meanwhile(
     }
     common::delete_spaces(&mut hub);
 }
+
+/// A rebuild takes only the spaces its credential opens, and shows only
+/// those (design AC6, D9).
+#[test]
+fn a_rebuild_takes_only_spaces_its_credential_opens() {
+    let mut hub = Hub::new();
+    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    hub.start();
+    hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
+        .ok();
+    let token = hub.token("admin");
+    for name in SPACES {
+        let dir = project(&hub, "fastapi", name);
+        std::fs::write(dir.join("openseat.toml"), project_file(name)).unwrap();
+        hub.cli("admin", Some(&dir), &["deploy"], None).ok();
+    }
+    let [one, two] = SPACES;
+    let narrow = |entries: &[&str]| -> String {
+        let body = serde_json::json!({"label": "narrow", "scopes": entries}).to_string();
+        let made = hub.api("POST", "/api/v1/tokens", Some(&token), Some(&body));
+        assert_eq!(made.status, 201, "{}", made.text());
+        made.json()["value"].as_str().unwrap().to_owned()
+    };
+    let start = |token: &str, body: serde_json::Value| {
+        hub.api(
+            "POST",
+            "/api/v1/admin/rebuilds",
+            Some(token),
+            Some(&body.to_string()),
+        )
+    };
+    // The names a rebuild shows the holder of `token`, once it is over.
+    let shown = |token: &str, id: &str| -> Vec<String> {
+        for _ in 0..600 {
+            let got = hub.api(
+                "GET",
+                &format!("/api/v1/admin/rebuilds/{id}"),
+                Some(token),
+                None,
+            );
+            assert_eq!(got.status, 200, "{}", got.text());
+            let body = got.json();
+            if body["state"] != "running" {
+                return body["spaces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["space"].as_str().unwrap().to_owned())
+                    .collect();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("the rebuild did not end");
+    };
+    let id_of = |reply: &common::Reply| reply.json()["id"].as_str().unwrap().to_owned();
+
+    // It opens one space and may deploy there.
+    let one_only = narrow(&["server.rebuilds.manage", &format!("space.deploy:{one}")]);
+    let hidden = start(&one_only, serde_json::json!({"spaces": [two]}));
+    let missing = start(&one_only, serde_json::json!({"spaces": ["nothere"]}));
+    assert_eq!(hidden.status, 404, "{}", hidden.text());
+    assert_eq!(missing.status, 404, "{}", missing.text());
+    assert_eq!(
+        hidden.json()["message"]
+            .as_str()
+            .unwrap()
+            .replace(two, "nothere"),
+        missing.json()["message"].as_str().unwrap()
+    );
+    let all = start(&one_only, serde_json::json!({"all": true}));
+    assert_eq!(all.status, 202, "{}", all.text());
+    assert_eq!(shown(&token, &id_of(&all)), [one]);
+
+    // Started by the whole credential, read by the narrow one.
+    let both = start(&token, serde_json::json!({"all": true}));
+    assert_eq!(both.status, 202, "{}", both.text());
+    let id = id_of(&both);
+    assert_eq!(shown(&token, &id), [one, two]);
+    let reader = narrow(&["server.status.read", &format!("space.open:{one}")]);
+    assert_eq!(shown(&reader, &id), [one]);
+
+    // A scope that opens every space but deploys in none redeploys
+    // nothing, and says why for each.
+    let looks = narrow(&["server.rebuilds.manage", "read"]);
+    let skipped = start(&looks, serde_json::json!({"all": true}));
+    assert_eq!(skipped.status, 202, "{}", skipped.text());
+    let id = id_of(&skipped);
+    assert_eq!(shown(&token, &id), [one, two]);
+    let got = hub.api(
+        "GET",
+        &format!("/api/v1/admin/rebuilds/{id}"),
+        Some(&token),
+        None,
+    );
+    for space in got.json()["spaces"].as_array().unwrap() {
+        assert_eq!(space["state"], "skipped", "{space}");
+        assert_eq!(
+            space["reason"], "the account that started the rebuild may not deploy to this space",
+            "{space}"
+        );
+    }
+
+    let none = narrow(&["server.rebuilds.manage"]);
+    let empty = start(&none, serde_json::json!({"all": true}));
+    assert_eq!(empty.status, 202, "{}", empty.text());
+    assert_eq!(shown(&token, &id_of(&empty)), Vec::<String>::new());
+}

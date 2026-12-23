@@ -277,6 +277,8 @@ async fn scenario(real: Arc<Real>) {
                     spaces: vec!["fixture-api".parse().unwrap()],
                     ..RebuildRequest::default()
                 },
+                &|_| true,
+                &|_| true,
             )
             .await
             .unwrap();

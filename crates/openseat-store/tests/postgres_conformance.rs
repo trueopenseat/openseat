@@ -386,6 +386,19 @@ cases! {
         conformance::races::a_role_deleted_while_it_is_given_leaves_nothing_naming_it,
     races_a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it =>
         conformance::races::a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it,
+    roles_deleting_a_role_revokes_the_tokens_that_name_it =>
+        conformance::roles::deleting_a_role_revokes_the_tokens_that_name_it,
+    roles_a_refused_delete_revokes_nothing => conformance::roles::a_refused_delete_revokes_nothing,
+    roles_a_delete_with_a_replacement_revokes_too =>
+        conformance::roles::a_delete_with_a_replacement_revokes_too,
+    roles_the_tokens_of_a_role_are_counted_and_listed_to_a_limit =>
+        conformance::roles::the_tokens_of_a_role_are_counted_and_listed_to_a_limit,
+    roles_a_token_naming_a_missing_role_is_not_written =>
+        conformance::roles::a_token_naming_a_missing_role_is_not_written,
+    races_a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token =>
+        conformance::races::a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token,
+    roles_a_space_s_access_is_written_together =>
+        conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
     crud_spaces => conformance::crud::spaces,
     crud_addresses => conformance::crud::addresses,
@@ -2270,6 +2283,7 @@ const WRITE_METHODS: &[&str] = &[
     "put_access_rule",
     "delete_access_rule",
     "replace_access_rules",
+    "write_access",
     "change_secret",
     "change_secret_if",
     "change_secrets",

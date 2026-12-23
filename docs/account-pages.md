@@ -72,7 +72,8 @@ to change the password where it is kept.
 ## The tokens page
 
 The page lists your own tokens that have not expired: the label, the kind
-(the Hub's own or for Posit Connect's clients), the scopes, when it
+(the Hub's own or for Posit Connect's clients), every entry of its scope,
+a role by its name, when it
 expires and when it was last used (or "Never"). Each has a **Revoke**
 button. A revoked token stops working at once. The page never shows
 another person's tokens.
@@ -80,9 +81,14 @@ another person's tokens.
 To make a token, fill in:
 
 *   a **label** that says what the token is for;
-*   the **scopes**: `read`, `deploy` and `run`, and `admin` if your role is
-    `admin`. A space name in the optional field limits `deploy` and `run`
-    to that space;
+*   the **scopes**: `read`, `deploy` and `run`, and `admin` if your account
+    holds a server permission other than `server.spaces.create`. A space
+    name in the optional field limits `deploy` and `run` to that space;
+*   optionally **more entries**, such as `space.logs.read:sales` or
+    `space-role:viewer`, separated by spaces or commas. They are added to
+    the boxes and are checked as `openseat tokens create --scope` checks
+    them ([cli.md](./cli.md#openseat-tokens)). The space field does not
+    limit them;
 *   when it **expires**: 30 days, or one of the longer times the operator's
     `auth.token_max_lifetime` allows;
 *   your password, if the page asks for it (see above).

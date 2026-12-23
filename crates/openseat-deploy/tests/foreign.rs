@@ -227,6 +227,7 @@ async fn a_foreign_bundle_is_converted_before_the_plan_and_gives_the_space_its_t
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -259,7 +260,14 @@ async fn a_foreign_bundle_is_converted_before_the_plan_and_gives_the_space_its_t
     let bundle = ended.bundle_id.expect("the converted bundle");
     let again = hub
         .deployer
-        .create_deployment_of(space.id, DeployFrom::Bundle(bundle), hub.user, false, false)
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Bundle(bundle),
+            hub.user,
+            false,
+            false,
+            true,
+        )
         .await
         .unwrap();
     let again = hub.finish(again.id).await;
@@ -290,6 +298,7 @@ async fn a_conversion_that_is_refused_fails_and_keeps_the_archive() {
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -324,6 +333,7 @@ async fn a_restart_during_convert_interrupts_the_deployment_and_keeps_the_archiv
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -359,6 +369,7 @@ async fn a_restart_during_convert_interrupts_the_deployment_and_keeps_the_archiv
             next.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -395,6 +406,7 @@ async fn a_held_archive_is_for_its_uploader_for_an_hour_and_a_new_upload_replace
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap_err();
@@ -419,6 +431,7 @@ async fn a_held_archive_is_for_its_uploader_for_an_hour_and_a_new_upload_replace
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap_err();
@@ -491,6 +504,7 @@ async fn a_typeless_space_with_a_deployment_in_progress_is_kept() {
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -543,6 +557,7 @@ async fn a_foreign_bundle_brings_its_compat_table_even_with_kept_settings() {
             hub.user,
             false,
             true,
+            true,
         )
         .await
         .unwrap();
@@ -561,7 +576,14 @@ async fn a_foreign_bundle_brings_its_compat_table_even_with_kept_settings() {
     let bundle = hub.upload(space.id, &fastapi_files(&first, MAIN_PY)).await;
     let begun = hub
         .deployer
-        .create_deployment_of(space.id, DeployFrom::Bundle(bundle), hub.user, false, true)
+        .create_deployment_of(
+            space.id,
+            DeployFrom::Bundle(bundle),
+            hub.user,
+            false,
+            true,
+            true,
+        )
         .await
         .unwrap();
     assert_eq!(hub.finish(begun.id).await.state, DeploymentState::Succeeded);
@@ -607,6 +629,7 @@ async fn each_uploader_holds_one_archive_and_one_a_deployment_needs_is_kept() {
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -685,6 +708,7 @@ async fn a_deployment_waiting_for_the_space_keeps_its_archive_past_its_hour() {
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -702,7 +726,7 @@ async fn a_deployment_waiting_for_the_space_keeps_its_archive_past_its_hour() {
         let id = second.id;
         tokio::spawn(async move {
             deployer
-                .create_deployment_of(space, DeployFrom::Foreign(id), bob, true, false)
+                .create_deployment_of(space, DeployFrom::Foreign(id), bob, true, false, true)
                 .await
         })
     };
@@ -848,6 +872,7 @@ async fn a_foreign_bundle_makes_its_space_public_only_where_the_hub_allows_it() 
             hub.user,
             false,
             false,
+            true,
         )
         .await
         .unwrap();

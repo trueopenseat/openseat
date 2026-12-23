@@ -62,7 +62,10 @@ async fn the_exchange_gives_a_token_of_the_dashboard_form_bound_to_the_session()
     assert_eq!(p.session_signed_in_at, None);
     assert!(p.require_recent_sign_in(hub.now()).is_err());
     assert!(p.require_fresh_session_proof(hub.now()).is_err());
-    assert_eq!(p.scopes, Some(vec![TokenScope::Read, TokenScope::RUN]));
+    assert_eq!(
+        p.scopes,
+        Some(vec![TokenScope::Read.into(), TokenScope::RUN.into()])
+    );
     // Only the hash is stored, in a token of its own form, and the user's
     // list of tokens leaves it out.
     let stored = hub
@@ -564,7 +567,7 @@ async fn the_token_makes_no_token_and_no_extension_takes_it() {
     let p = who(&hub, &issued.value).await.unwrap();
     let new = || NewToken {
         label: "copy".into(),
-        scopes: vec![TokenScope::Read],
+        scopes: vec![TokenScope::Read.into()],
         expires_at: None,
         user: None,
     };
@@ -589,7 +592,7 @@ async fn the_token_makes_no_token_and_no_extension_takes_it() {
             TokenForm::Dashboard,
             &alice,
             "x",
-            vec![TokenScope::Read],
+            vec![TokenScope::Read.into()],
             hub.now() + MINUTE,
             None,
         )

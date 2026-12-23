@@ -219,7 +219,7 @@ pub fn apply_rule(p: &mut Principal, rule: Rule, now: i64) -> ApiResult<()> {
             }
         }
     }
-    p.scopes = Some(scopes);
+    p.scopes = Some(scopes.into_iter().map(Into::into).collect());
     Ok(())
 }
 
@@ -252,7 +252,7 @@ mod tests {
         apply_rule(&mut p, Rule::Read, 0).expect("a read");
         assert_eq!(
             p.scopes,
-            Some(vec![openseat_types::api::tokens::TokenScope::Read])
+            Some(vec![openseat_types::api::tokens::TokenScope::Read.into()])
         );
     }
 }

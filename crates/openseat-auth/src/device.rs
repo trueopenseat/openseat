@@ -4,7 +4,7 @@
 //! The grant cannot prove that the person who approves in the browser is
 //! at the machine that asked. So the page shows what is asking, only
 //! Approve grants anything, and the `admin` scope needs a fresh sign-in by
-//! a user who holds the `admin` role.
+//! a user who holds a server permission (AC-33).
 //!
 //! The token counts as a recent sign-in (B14) only when the approval
 //! proved one: a password typed again or a forced sign-in at the provider,
@@ -84,7 +84,7 @@ pub enum AdminGrant {
     /// the Hub may check: the person signs out and in again, then
     /// approves.
     SignInAgain,
-    /// The user cannot grant it: they lack the `admin` role, or the Hub
+    /// The user cannot grant it: they hold no server permission, or the Hub
     /// has no way to see them sign in again (an account whose only way
     /// to sign in is an `oauth2` provider, or a provider the operator has
     /// not set `fresh_sign_in` on).
@@ -433,7 +433,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 None => AdminGrant::SignInAgain,
             });
         }
-        if admin && !self.user_holds_admin(user).await? {
+        if admin && !self.user_may_ask_admin(user).await? {
             return Ok(AdminGrant::NotAllowed);
         }
         if self.local_password_usable(user) {
@@ -555,7 +555,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 return Err(Error::new(
                     ErrorCode::AuthForbidden,
                     "This request asks for the `admin` scope, which your account cannot grant \
-                     here: it needs the `admin` role, and a password the Hub can check or a \
+                     here: it needs a server permission, and a password the Hub can check or a \
                      provider the operator set `fresh_sign_in = true` on. Deny it, and sign in \
                      from the CLI without `--admin`.",
                 ));
@@ -737,9 +737,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(gone());
         };
         if parse_scopes(&row.scopes).contains(&TokenScope::Admin)
-            && !self.user_holds_admin(&user).await?
+            && !self.user_may_ask_admin(&user).await?
         {
-            return Err(refused("Your account does not have the `admin` role."));
+            return Err(refused("Your account does not hold a server permission."));
         }
         self.approve_device_code(&row, user.id, &user.name, signed_in_at, client_addr)
             .await?
@@ -782,7 +782,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(Err(DevicePollError::AccessDenied));
         };
         let mut scopes = parse_scopes(&row.scopes);
-        if !self.user_holds_admin(&user).await? {
+        if !self.user_may_ask_admin(&user).await? {
             scopes.retain(|s| *s != TokenScope::Admin);
         }
         if scopes.is_empty() {
@@ -794,7 +794,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // whose own sign-in is not recent, the token never counts as a
         // recent sign-in.
         let issued = self
-            .insert_token(&user, &row.label, scopes, expires_at, row.signed_in_at)
+            .insert_token(
+                &user,
+                &row.label,
+                scopes.clone(),
+                expires_at,
+                row.signed_in_at,
+            )
             .await?;
         let event = Event::new("token.created", now)
             .actor(user.id, Some(client_addr))
@@ -804,7 +810,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             id: issued.token.id,
             token: issued.value,
             expires_at: Timestamp::from_millis(expires_at),
-            scopes: issued.scopes,
+            scopes,
             user: user.name,
         }))
     }

@@ -809,6 +809,34 @@ impl AccessRepo for SqliteStore {
         tx.commit().await.map_err(map_error)
     }
 
+    async fn write_access(&self, space: &Space, rules: &[AccessRule]) -> StoreResult<Space> {
+        refuse_unknown_rules(rules)?;
+        if rules.iter().any(|rule| rule.space_id != space.id) {
+            return Err(StoreError::Conflict);
+        }
+        let id = space.id.to_string();
+        let custom = custom_keys(rules);
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::roles::require_custom_role(&mut tx, "space", &custom).await?;
+        let stored = self.update_space_on(&mut tx, space).await?;
+        execute(
+            sqlx::query("DELETE FROM access_rules WHERE space_id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        for rule in rules {
+            execute(put_rule(rule), &mut *tx).await?;
+        }
+        execute(
+            sqlx::query("DELETE FROM content_sessions WHERE space_id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        super::placement::raise_in(&mut tx, &id).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
     async fn secret(&self, space: SpaceId, name: &str) -> StoreResult<Option<Secret>> {
         fetch_opt(
             sqlx::query("SELECT * FROM secrets WHERE space_id = ? AND name = ?")

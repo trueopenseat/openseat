@@ -64,7 +64,7 @@ fn scope_meaning(scope: &TokenScope) -> String {
             format!("run:{space}: start runs in the space {space}")
         }
         TokenScope::Admin => {
-            "admin: administer this Hub: its users, groups, tokens and every space".to_owned()
+            "admin: use every permission your roles give you on this Hub".to_owned()
         }
     }
 }

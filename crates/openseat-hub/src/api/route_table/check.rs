@@ -12,7 +12,7 @@ use openseat_auth::access::{self, SpaceAccess};
 use openseat_store::model::{AccessRule, Millis, Space};
 use openseat_store::repo::{AccessRepo, SpaceRepo};
 use openseat_types::api::Route;
-use openseat_types::api::tokens::TokenScope;
+use openseat_types::api::tokens::{ScopeEntry, TokenScope};
 use openseat_types::id::{SpaceId, SpaceName};
 use openseat_types::permissions::{Perm, PermSet, RoleKind, ScopeGrant, seeded};
 use openseat_types::{Error, ErrorCode};
@@ -81,8 +81,8 @@ impl Refusal {
                 perm.name()
             )),
             Refusal::AdminScope(perm) => forbidden(format!(
-                "Your token's scope does not cover `{}`. Sign in with `openseat login --admin` \
-                 to get a token that does.",
+                "Your account holds `{0}`, but this token does not cover it. Sign in with \
+                 `openseat login --admin`, or make a token with the entry `{0}`.",
                 perm.name()
             )),
             Refusal::Publisher => forbidden(format!(
@@ -308,7 +308,7 @@ pub(in crate::api) fn dashboard_scopes(
     p: &Principal,
     row: &Row,
     now: Millis,
-) -> ApiResult<Vec<TokenScope>> {
+) -> ApiResult<Vec<ScopeEntry>> {
     let mut scopes = vec![TokenScope::Read];
     match row.dashboard {
         Dash::Open => {}
@@ -350,7 +350,7 @@ pub(in crate::api) fn dashboard_scopes(
         }
         Dash::Review => return Err(openseat_auth::dashboard::review_required().into()),
     }
-    Ok(scopes)
+    Ok(scopes.into_iter().map(ScopeEntry::from).collect())
 }
 
 /// Whether the account holds the server permission through more than its
@@ -367,7 +367,7 @@ fn facts_of(p: &Principal, held: PermSet, is_owner: bool) -> Facts {
     Facts {
         held,
         server: access::server_permissions(&p.subject()),
-        grant: ScopeGrant::of_scopes(p.scopes.as_deref()),
+        grant: p.grant(),
         is_owner,
     }
 }
@@ -385,7 +385,7 @@ fn fresh_sign_in_needed() -> ApiError {
 /// The subject as the space checks see it: the dashboard's token of an
 /// administrator with no fresh sign-in has no more than the access the
 /// administrator's own account has (DB-25 (3)).
-fn effective_subject(app: &App, p: &Principal) -> access::Subject {
+pub(crate) fn effective_subject(app: &App, p: &Principal) -> access::Subject {
     let subject = p.subject();
     if p.is_dashboard()
         && access::beyond_limited(&subject)
@@ -723,14 +723,12 @@ impl Caller {
             drop(self.not_named(perm));
             return false;
         }
-        (access::server_permissions(&self.p.subject())
-            & ScopeGrant::of_scopes(self.p.scopes.as_deref()).covers(None))
-        .contains(perm)
+        (access::server_permissions(&self.p.subject()) & self.p.grant().covers(None)).contains(perm)
     }
 
     /// Whether the caller holds a space permission that the row names in
-    /// `also`, in this space, to decide what the handler shows. The scope of
-    /// the credential does not count; the dashboard's token of an
+    /// `also`, in this space, with a credential whose scope covers it, to
+    /// decide what the handler shows. The dashboard's token of an
     /// administrator with no fresh sign-in holds what the administrator's
     /// own account holds (DB-25 (3)).
     pub fn holds_in(&self, app: &App, granted: &Granted, perm: Perm) -> bool {
@@ -738,10 +736,10 @@ impl Caller {
             drop(self.not_named(perm));
             return false;
         }
-        access::space_permissions(
+        (access::space_permissions(
             &effective_subject(app, &self.p),
             &SpaceAccess::of(&granted.space, &granted.rules),
-        )
+        ) & self.p.grant().covers(Some(&granted.space.name)))
         .contains(perm)
     }
 

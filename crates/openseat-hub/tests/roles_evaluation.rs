@@ -673,7 +673,7 @@ async fn a_rebuild_asks_for_space_deploy_in_each_space_through_the_hub() {
     let hidden = f
         .app
         .deployer
-        .start_rebuild(plain_id, request())
+        .start_rebuild(plain_id, request(), &|_| true, &|_| true)
         .await
         .unwrap_err();
     assert_eq!(hidden.code, openseat_types::ErrorCode::RequestNotFound);
@@ -682,7 +682,7 @@ async fn a_rebuild_asks_for_space_deploy_in_each_space_through_the_hub() {
     let skipped = f
         .app
         .deployer
-        .start_rebuild(plain_id, request())
+        .start_rebuild(plain_id, request(), &|_| true, &|_| true)
         .await
         .unwrap();
     assert_eq!(skipped.spaces[0].reason.as_deref(), Some(NO_DEPLOY_HERE));
@@ -699,7 +699,7 @@ async fn a_rebuild_asks_for_space_deploy_in_each_space_through_the_hub() {
     let passed = f
         .app
         .deployer
-        .start_rebuild(plain_id, request())
+        .start_rebuild(plain_id, request(), &|_| true, &|_| true)
         .await
         .unwrap();
     assert_eq!(passed.spaces[0].reason.as_deref(), Some(NO_ACTIVE_VERSION));

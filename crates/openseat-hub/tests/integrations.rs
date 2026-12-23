@@ -1719,6 +1719,7 @@ async fn deploy_page(
             user,
             false,
             keep,
+            true,
         )
         .await
         .unwrap();

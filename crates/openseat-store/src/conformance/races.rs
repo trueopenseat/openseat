@@ -1575,3 +1575,67 @@ pub async fn a_role_deleted_while_it_is_given_leaves_nothing_naming_it<
         }
     }
 }
+
+/// Round after round, a role is deleted while a token that names it is
+/// made: afterwards the role is gone and no token names it. The insert was
+/// refused, or its token is among the revoked.
+pub async fn a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token<
+    S: Store + Clone + 'static,
+>(
+    store: &S,
+) {
+    use super::token;
+    let owner = user("pub-owner");
+    store.insert_user(&owner).await.unwrap();
+    for round in 0..50 {
+        let key = crowd_key(round);
+        let role = custom(RoleKind::Space, &key, "log-reader", &[Perm::SpaceOpen]);
+        store.insert_role(&role).await.unwrap();
+        let revision = store
+            .role(RoleKind::Space, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let mut made = token(&owner, &format!("hash-{round}"));
+        made.scopes = vec![format!("space-role:{key}:sales")];
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let (key, made) = (key.clone(), made.clone());
+            async move {
+                if n == 0 {
+                    store
+                        .delete_role(RoleKind::Space, &key, revision, None, T0)
+                        .await
+                        .map(Some)
+                } else {
+                    store.insert_token(&made).await.map(|()| None)
+                }
+            }
+        })
+        .await;
+        let deleted = match &answers[0] {
+            Ok(Some(deleted)) => deleted,
+            other => panic!("round {round}: the role is not deleted: {other:?}"),
+        };
+        match &answers[1] {
+            Ok(_) => assert_eq!(
+                deleted.revoked,
+                std::slice::from_ref(&made),
+                "round {round}: the token was written and not revoked"
+            ),
+            Err(StoreError::NotFound) => assert_eq!(deleted.revoked, [], "round {round}"),
+            Err(e) => panic!("round {round}: the token: {e}"),
+        }
+        assert_eq!(
+            store.role(RoleKind::Space, &key).await.unwrap(),
+            None,
+            "round {round}"
+        );
+        assert_eq!(
+            store.token(made.id).await.unwrap(),
+            None,
+            "round {round}: a token names a role that is gone"
+        );
+    }
+}

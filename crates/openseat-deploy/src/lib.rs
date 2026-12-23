@@ -65,6 +65,7 @@ pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TR
 pub use notifier::{NotifyAddress, NotifyParts, NotifyReport};
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
 pub use output::OutputIndex;
+pub use rebuild::InScope;
 pub use records::StoreRecords;
 pub use remains::RemainsPass;
 pub use retention::Deleted;

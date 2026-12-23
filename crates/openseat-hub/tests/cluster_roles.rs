@@ -1,7 +1,8 @@
 //! Roles across the members of a cluster (roles design, AC-27): while a
 //! node of the release before is alive, making or changing a role and
 //! giving a group a server role are refused with `role.cluster_mixed`, and
-//! they are allowed once that node is gone.
+//! they are allowed once that node is gone. A token's new entries (AC6)
+//! wait the same way, and a token follows its role on every node.
 //!
 //! Two real nodes on the database of the harness. The older node is the
 //! same build with the serial of the release before, which the feature
@@ -15,7 +16,7 @@ mod cluster;
 mod common;
 
 use cluster::{Cluster, ClusterOptions, Needs, NodeOptions, RuntimeDir, StartNodes};
-use openseat_types::release::ROLES_SERIAL;
+use openseat_types::release::{ROLES_SERIAL, TOKEN_SCOPES_SERIAL};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -233,4 +234,133 @@ fn a_role_edited_on_one_node_is_enforced_on_the_other_within_five_seconds() {
             );
         }
     }
+}
+
+/// Two active nodes of this release, the space `sales`, and the token of
+/// the first administrator.
+fn two_active(cluster: &Cluster) -> String {
+    let token = cluster.first_admin(0);
+    eventually("node 0 active", Duration::from_secs(90), || {
+        live_state(cluster, "n0") == "active"
+    });
+    cluster.node(1).start();
+    eventually("node 1 active", Duration::from_secs(90), || {
+        live_state(cluster, "n1") == "active"
+    });
+    token
+}
+
+fn make_sales(cluster: &Cluster, token: &str) {
+    let made = cluster.node(0).api().request(
+        "POST",
+        "/api/v1/spaces",
+        Some(token),
+        Some(r#"{"name":"sales","type":"fastapi"}"#),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+}
+
+fn new_token(cluster: &Cluster, token: &str, entry: &str) -> common::Reply {
+    cluster.node(0).api().request(
+        "POST",
+        "/api/v1/tokens",
+        Some(token),
+        Some(&format!(r#"{{"label":"ci","scopes":["{entry}"]}}"#)),
+    )
+}
+
+#[test]
+fn an_older_node_alive_refuses_new_entries_and_takes_the_words() {
+    let Some(cluster) = two_nodes("an_older_node_alive_refuses_new_entries_and_takes_the_words")
+    else {
+        return;
+    };
+    // Node 0 is of this release, node 1 of the release before.
+    cluster
+        .node(0)
+        .set_env("OPENSEAT_TEST_SERIAL", &TOKEN_SCOPES_SERIAL.to_string());
+    cluster.node(1).set_env(
+        "OPENSEAT_TEST_SERIAL",
+        &(TOKEN_SCOPES_SERIAL - 1).to_string(),
+    );
+    let token = two_active(&cluster);
+    make_sales(&cluster, &token);
+
+    let refused = new_token(&cluster, &token, "space.open:sales");
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "role.cluster_mixed");
+    assert!(
+        refused.json()["message"].as_str().unwrap().contains("n1"),
+        "the refusal names the older node: {}",
+        refused.text()
+    );
+    let words = new_token(&cluster, &token, "read");
+    assert_eq!(words.status, 201, "{}", words.text());
+    let value = words.json()["value"].as_str().unwrap().to_owned();
+    for node in 0..2 {
+        let read =
+            cluster
+                .node(node)
+                .api()
+                .request("GET", "/api/v1/spaces/sales", Some(&value), None);
+        assert_eq!(read.status, 200, "node {node}: {}", read.text());
+    }
+
+    cluster.node(1).stop_clean();
+    let made = new_token(&cluster, &token, "space.open:sales");
+    assert_eq!(made.status, 201, "{}", made.text());
+}
+
+#[test]
+fn a_role_edited_or_deleted_on_one_node_reaches_its_tokens_on_the_other() {
+    let Some(cluster) =
+        two_nodes("a_role_edited_or_deleted_on_one_node_reaches_its_tokens_on_the_other")
+    else {
+        return;
+    };
+    let token = two_active(&cluster);
+    make_sales(&cluster, &token);
+    let a = cluster.node(0).api();
+    let b = cluster.node(1).api();
+    let role = a.request(
+        "POST",
+        "/api/v1/roles",
+        Some(&token),
+        Some(r#"{"kind":"space","name":"log-reader","permissions":["space.open","space.logs.read"]}"#),
+    );
+    assert_eq!(role.status, 201, "{}", role.text());
+    let made = new_token(&cluster, &token, "space-role:log-reader:sales");
+    assert_eq!(made.status, 201, "{}", made.text());
+    let value = made.json()["value"].as_str().unwrap().to_owned();
+    let log = || b.request("GET", "/api/v1/spaces/sales/logs", Some(&value), None);
+    // Node 1 learns the new role and uses the token, and keeps what it
+    // read of both.
+    eventually("node 1 to serve the log", Duration::from_secs(5), || {
+        ![401, 403].contains(&log().status)
+    });
+
+    let edited = a.request_with_revision(
+        "PATCH",
+        "/api/v1/roles/space/log-reader",
+        &token,
+        role.json()["revision"].as_i64().unwrap(),
+        r#"{"permissions":["space.open"]}"#,
+    );
+    assert_eq!(edited.status, 200, "{}", edited.text());
+    eventually("node 1 to refuse the log", Duration::from_secs(5), || {
+        log().status == 403
+    });
+
+    let deleted = a.request(
+        "DELETE",
+        "/api/v1/roles/space/log-reader",
+        Some(&token),
+        None,
+    );
+    assert_eq!(deleted.status, 200, "{}", deleted.text());
+    eventually("node 1 to refuse the token", Duration::from_secs(5), || {
+        b.request("GET", "/api/v1/spaces/sales", Some(&value), None)
+            .status
+            == 401
+    });
 }

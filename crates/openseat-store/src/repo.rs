@@ -42,7 +42,7 @@ use crate::model::{
     NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked, SpaceHook,
     SpaceNotify,
 };
-use crate::model::{DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
+use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{RoleRow, RoleUse, Written};
 use openseat_types::api::backends::BackendState;
@@ -400,13 +400,18 @@ pub trait RoleRepo: Send + Sync {
     /// role keeps its name, and `locked` and `seeded` do not change. The
     /// other refusals are those of [`RoleRepo::insert_role`].
     fn update_role(&self, role: &RoleRow) -> impl Future<Output = StoreResult<Written>> + Send;
-    /// Deletes a role, and answers the new access revision. A role that
-    /// does not exist is already deleted: nothing moves. A seeded role is
+    /// Deletes a role, and answers the new access revision and the tokens
+    /// it revoked. A role that does not exist is already deleted: nothing
+    /// moves. A seeded role is
     /// not deleted. A role that another role names, or that is held (by an
     /// account or a group, or by a rule) is refused with
     /// [`StoreError::InUse`], unless `replace_with` names another role of
     /// the kind: then what holds it holds the replacement from the same
     /// step.
+    ///
+    /// The tokens whose scopes name the role are removed in the same
+    /// transaction, with and without a replacement, the expired ones too.
+    /// A refused delete removes none.
     fn delete_role(
         &self,
         kind: RoleKind,
@@ -414,7 +419,16 @@ pub trait RoleRepo: Send + Sync {
         revision: i64,
         replace_with: Option<&str>,
         now: Millis,
-    ) -> impl Future<Output = StoreResult<i64>> + Send;
+    ) -> impl Future<Output = StoreResult<DeletedRole>> + Send;
+    /// The tokens that name the role and have not expired: by id, at most
+    /// `limit` of them, and how many there are.
+    fn tokens_of_role(
+        &self,
+        kind: RoleKind,
+        key: &str,
+        now: Millis,
+        limit: u32,
+    ) -> impl Future<Output = StoreResult<(Vec<Token>, u64)>> + Send;
     /// Gives a group a server role (a key and the revision read of the
     /// role), or none. `Written.revision` is the group's new revision.
     fn set_group_server_role(
@@ -608,6 +622,10 @@ pub trait ProviderRepo: Send + Sync {
 
 /// API tokens and the throttling of sign-ins.
 pub trait TokenRepo: Send + Sync {
+    /// Stores a token. Every role that an entry of its scopes names must be
+    /// a role of that kind, or nothing is written
+    /// ([`StoreError::NotFound`]); no delete of the role comes between this
+    /// check and the write.
     fn insert_token(&self, token: &Token) -> impl Future<Output = StoreResult<()>> + Send;
     fn token(&self, id: TokenId) -> impl Future<Output = StoreResult<Option<Token>>> + Send;
     fn token_by_hash(&self, hash: &str) -> impl Future<Output = StoreResult<Option<Token>>> + Send;
@@ -1061,6 +1079,17 @@ pub trait AddressRepo: Send + Sync {
 
 /// Access rules and secrets of spaces.
 pub trait AccessRepo: Send + Sync {
+    /// Writes a space's row as [`SpaceRepo::update_space`] does, replaces
+    /// its access rules and ends every content session of it, in one
+    /// transaction: all of it is written, or none. `space.revision` is the
+    /// revision read; the answer is the row as stored. Every rule must be
+    /// of the space ([`StoreError::Conflict`]), and the space role it names
+    /// must exist ([`StoreError::NotFound`]).
+    fn write_access(
+        &self,
+        space: &Space,
+        rules: &[AccessRule],
+    ) -> impl Future<Output = StoreResult<Space>> + Send;
     /// The rules of a space: users first, then groups, each by id.
     fn list_access_rules(
         &self,

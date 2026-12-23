@@ -7,10 +7,11 @@ use super::{
 };
 use crate::model::{
     AttemptPolicy, DeletedCredentials, Group, Identity, IdentityId, LoginAttempt, LoginReservation,
-    Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User,
+    Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User, role_kind_text, roles_named,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
 use openseat_types::id::{EventId, GroupId, TokenId, UserId};
+use openseat_types::permissions::RoleKind;
 use sqlx::sqlite::SqliteRow;
 use std::net::IpAddr;
 
@@ -647,7 +648,7 @@ impl GroupRepo for SqliteStore {
     }
 }
 
-fn token_from(row: &SqliteRow) -> StoreResult<Token> {
+pub(super) fn token_from(row: &SqliteRow) -> StoreResult<Token> {
     Ok(Token {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
@@ -679,6 +680,13 @@ pub(super) fn login_attempt_from(row: &SqliteRow) -> StoreResult<LoginAttempt> {
 
 impl TokenRepo for SqliteStore {
     async fn insert_token(&self, token: &Token) -> StoreResult<()> {
+        // In one transaction of the writer, so that no delete of a role it
+        // names comes between the check and the row.
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        for kind in [RoleKind::Space, RoleKind::Server] {
+            let keys = roles_named(&token.scopes, kind);
+            super::roles::require_custom_role(&mut tx, role_kind_text(kind), &keys).await?;
+        }
         let changed = execute(
             sqlx::query(
                 "INSERT INTO tokens (id, created_at, updated_at, revision, user_id, hash, scopes,
@@ -699,12 +707,19 @@ impl TokenRepo for SqliteStore {
             .bind(i64::from(token.interactive))
             .bind(token.signed_in_at)
             .bind(token.form.as_str()),
-            &self.writer,
+            &mut *tx,
         )
         .await?;
         if changed == 0 {
-            return repeated_insert(self.token_on(&self.writer, token.id).await?, token);
+            let stored = fetch_opt(
+                sqlx::query("SELECT * FROM tokens WHERE id = ?").bind(token.id.to_string()),
+                &mut *tx,
+                token_from,
+            )
+            .await?;
+            return repeated_insert(stored, token);
         }
+        tx.commit().await.map_err(map_error)?;
         Ok(())
     }
 

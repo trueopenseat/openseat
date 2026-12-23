@@ -465,6 +465,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   sets a group's role, a reach or an every-space role yet, so with the
   six roles of an upgrade every answer is the same. `GET /users/me`
   lists the account's permissions.
+- A token may be scoped to a permission, to a permission in one space, or
+  to a role: `openseat tokens create --scope space.logs.read:sales`, or
+  `--scope space-role:viewer` (roles, AC6). `openseat tokens show` says
+  what a token can do now. A token that names a role follows its edits and
+  is revoked when the role is deleted. Accounts with a server permission
+  from a custom role may use `openseat login --admin`. Existing tokens are
+  unchanged. A narrowed token cannot give another account more than its own
+  scope, and its rebuild deploys only where the scope covers
+  `space.deploy`.
 
 ### Dashboard: the Kubernetes views
 

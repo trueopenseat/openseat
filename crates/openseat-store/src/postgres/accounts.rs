@@ -5,10 +5,11 @@ use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, json, parsed, repeated_insert, sql, unmatched};
 use crate::model::{
     AttemptPolicy, DeletedCredentials, Group, Identity, IdentityId, LoginAttempt, LoginReservation,
-    Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User,
+    Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User, role_kind_text, roles_named,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
 use openseat_types::id::{EventId, GroupId, TokenId, UserId};
+use openseat_types::permissions::RoleKind;
 use sqlx::postgres::PgRow;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -97,7 +98,7 @@ pub(super) fn identity_from(row: &PgRow) -> StoreResult<Identity> {
     })
 }
 
-fn token_from(row: &PgRow) -> StoreResult<Token> {
+pub(super) fn token_from(row: &PgRow) -> StoreResult<Token> {
     Ok(Token {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
@@ -736,7 +737,15 @@ impl GroupRepo for PgStore {
 impl TokenRepo for PgStore {
     async fn insert_token(&self, token: &Token) -> StoreResult<()> {
         let scopes = serde_json::to_string(&token.scopes).expect("scopes serialise to JSON");
+        let named = [RoleKind::Space, RoleKind::Server]
+            .map(|kind| (role_kind_text(kind), roles_named(&token.scopes, kind)));
         with_retry!(self, "insert_token", |tx| {
+            // The roles the token names are held in place against their
+            // deletion until this commits.
+            tx.guard_keys_shared(&[super::roles::ROLES]).await?;
+            for (kind, keys) in &named {
+                super::roles::require_custom_role(tx, kind, keys).await?;
+            }
             let changed = tx
                 .execute(
                     sql(
