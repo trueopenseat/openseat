@@ -4,8 +4,11 @@
 //! The cases that write a role key by raw SQL take a [`HubStore`] and need
 //! the feature `testing`.
 
-use super::{T0, group};
-use crate::model::{GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, RolePerms, RoleRow, RoleUse};
+use super::{T0, group, token};
+use crate::model::{
+    AccessRule, GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Principal, RolePerms, RoleRow,
+    RoleUse, SpaceRole, Token, User,
+};
 use crate::repo::{GroupRepo, RoleRepo, Store, StoreError};
 use openseat_types::id::{GroupId, UserId};
 use openseat_types::permissions::{Perm, PermSet, Reach, RoleKind, SEEDED};
@@ -152,13 +155,17 @@ pub async fn a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_
     assert_eq!(
         store
             .delete_role(RoleKind::Space, K2, w.revision, None, T0)
-            .await,
+            .await
+            .map(|d| d.access_revision),
         Ok(4)
     );
     assert_eq!(store.role(RoleKind::Space, K2).await.unwrap(), None);
     // Already gone: nothing moves.
     assert_eq!(
-        store.delete_role(RoleKind::Space, K2, 1, None, T0).await,
+        store
+            .delete_role(RoleKind::Space, K2, 1, None, T0)
+            .await
+            .map(|d| d.access_revision),
         Ok(4)
     );
     assert_eq!(store.access_revision().await.unwrap(), 4);
@@ -765,6 +772,220 @@ pub async fn a_custom_key_that_names_no_role_is_refused<S: Store>(store: &S) {
     ));
 }
 
+/// A custom space role that is not [`K2`].
+const K3: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a63";
+/// A key no role has.
+const K_GONE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a6f";
+
+/// A token of `owner` with these entries, stored. `live` says whether it
+/// has not expired at [`T0`].
+async fn scoped<S: Store>(store: &S, owner: &User, scopes: &[&str], live: bool) -> Token {
+    let mut made = token(
+        owner,
+        &format!("hash-{}", openseat_types::id::TokenId::new()),
+    );
+    made.scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+    made.expires_at = if live { T0 + 1000 } else { T0 };
+    store.insert_token(&made).await.unwrap();
+    made
+}
+
+/// Two custom space roles and a custom server role that has the name of
+/// the first, and an account.
+async fn roles_for_tokens<S: Store>(store: &S) -> User {
+    let owner = super::user("pub-owner");
+    store.insert_user(&owner).await.unwrap();
+    for role in [
+        custom(RoleKind::Space, K2, "log-reader", &[Perm::SpaceOpen]),
+        custom(RoleKind::Space, K3, "other-reader", &[Perm::SpaceOpen]),
+        custom(RoleKind::Server, K4, "log-reader", &[]),
+    ] {
+        store.insert_role(&role).await.unwrap();
+    }
+    owner
+}
+
+async fn revision_of<S: Store>(store: &S, kind: RoleKind, key: &str) -> i64 {
+    store.role(kind, key).await.unwrap().unwrap().revision
+}
+
+async fn is_there<S: Store>(store: &S, token: &Token) -> bool {
+    store.token(token.id).await.unwrap().is_some()
+}
+
+/// Deleting a role removes the tokens that name it, and says which of them
+/// had not expired. No other token is touched.
+pub async fn deleting_a_role_revokes_the_tokens_that_name_it<S: Store>(store: &S) {
+    let owner = roles_for_tokens(store).await;
+    let k2 = format!("space-role:{K2}");
+    let mut named = [
+        scoped(store, &owner, &[&k2], true).await,
+        scoped(store, &owner, &["read", &format!("{k2}:sales")], true).await,
+    ];
+    named.sort_by_key(|t| t.id);
+    let expired = scoped(store, &owner, &[&k2], false).await;
+    let left = [
+        scoped(store, &owner, &[&format!("space-role:{K3}")], true).await,
+        scoped(store, &owner, &["read"], true).await,
+        scoped(store, &owner, &[&format!("server-role:{K4}")], true).await,
+    ];
+    let mut labelled = token(&owner, "hash-labelled");
+    labelled.label = format!("\"{k2}\" \"{k2}:");
+    store.insert_token(&labelled).await.unwrap();
+
+    let revision = revision_of(store, RoleKind::Space, K2).await;
+    let deleted = store
+        .delete_role(RoleKind::Space, K2, revision, None, T0)
+        .await
+        .unwrap();
+    assert_eq!(deleted.revoked, named);
+    assert_eq!(
+        deleted.access_revision,
+        store.access_revision().await.unwrap()
+    );
+    for gone in named.iter().chain([&expired]) {
+        assert!(!is_there(store, gone).await, "{:?}", gone.scopes);
+    }
+    for stays in left.iter().chain([&labelled]) {
+        assert!(is_there(store, stays).await, "{:?}", stays.scopes);
+    }
+    // Already gone: nothing moves and nothing is revoked.
+    let again = store
+        .delete_role(RoleKind::Space, K2, revision, None, T0)
+        .await
+        .unwrap();
+    assert_eq!(again.revoked, []);
+    assert_eq!(again.access_revision, deleted.access_revision);
+    // The server role of the same name has its own tokens.
+    let revision = revision_of(store, RoleKind::Server, K4).await;
+    let deleted = store
+        .delete_role(RoleKind::Server, K4, revision, None, T0)
+        .await
+        .unwrap();
+    assert_eq!(deleted.revoked, [left[2].clone()]);
+    assert!(is_there(store, &left[0]).await);
+}
+
+/// A delete that is refused removes no token.
+pub async fn a_refused_delete_revokes_nothing<S: Store>(store: &S) {
+    let owner = roles_for_tokens(store).await;
+    let live = scoped(store, &owner, &[&format!("space-role:{K2}")], true).await;
+    let expired = scoped(store, &owner, &[&format!("space-role:{K2}")], false).await;
+    let sales = super::space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    store
+        .put_access_rule(&AccessRule {
+            created_at: T0,
+            space_id: sales.id,
+            principal: Principal::User(owner.id),
+            role: SpaceRole::parse(K2).unwrap(),
+        })
+        .await
+        .unwrap();
+    let revision = revision_of(store, RoleKind::Space, K2).await;
+    assert!(matches!(
+        store
+            .delete_role(RoleKind::Space, K2, revision, None, T0)
+            .await,
+        Err(StoreError::InUse)
+    ));
+    assert!(matches!(
+        store
+            .delete_role(RoleKind::Space, K2, revision + 1, Some("viewer"), T0)
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(is_there(store, &live).await && is_there(store, &expired).await);
+}
+
+/// The holders move to the replacement; the tokens do not follow it.
+pub async fn a_delete_with_a_replacement_revokes_too<S: Store>(store: &S) {
+    let owner = roles_for_tokens(store).await;
+    let live = scoped(store, &owner, &[&format!("space-role:{K2}:sales")], true).await;
+    let sales = super::space("sales", &owner);
+    store.insert_space(&sales).await.unwrap();
+    store
+        .put_access_rule(&AccessRule {
+            created_at: T0,
+            space_id: sales.id,
+            principal: Principal::User(owner.id),
+            role: SpaceRole::parse(K2).unwrap(),
+        })
+        .await
+        .unwrap();
+    let revision = revision_of(store, RoleKind::Space, K2).await;
+    let deleted = store
+        .delete_role(RoleKind::Space, K2, revision, Some("viewer"), T0)
+        .await
+        .unwrap();
+    assert_eq!(deleted.revoked, std::slice::from_ref(&live));
+    assert!(!is_there(store, &live).await);
+    assert_eq!(
+        store
+            .role_use(RoleKind::Space, "viewer")
+            .await
+            .unwrap()
+            .rules,
+        1
+    );
+}
+
+/// The tokens of a role that have not expired: by id, to a limit, with the
+/// count of all of them.
+pub async fn the_tokens_of_a_role_are_counted_and_listed_to_a_limit<S: Store>(store: &S) {
+    let owner = roles_for_tokens(store).await;
+    let k2 = format!("space-role:{K2}");
+    let mut named = [
+        scoped(store, &owner, &[&k2], true).await,
+        scoped(store, &owner, &[&format!("{k2}:sales")], true).await,
+        scoped(store, &owner, &["read", &k2], true).await,
+    ];
+    named.sort_by_key(|t| t.id);
+    scoped(store, &owner, &[&k2], false).await;
+    scoped(store, &owner, &[&format!("space-role:{K3}")], true).await;
+    let (listed, count) = store
+        .tokens_of_role(RoleKind::Space, K2, T0, 2)
+        .await
+        .unwrap();
+    assert_eq!((listed.as_slice(), count), (&named[..2], 3));
+    assert_eq!(
+        store
+            .tokens_of_role(RoleKind::Server, K2, T0, 2)
+            .await
+            .unwrap(),
+        (vec![], 0)
+    );
+}
+
+/// A token is written only when every role it names is there.
+pub async fn a_token_naming_a_missing_role_is_not_written<S: Store>(store: &S) {
+    let owner = roles_for_tokens(store).await;
+    for scopes in [
+        vec![format!("space-role:{K_GONE}")],
+        vec!["read".to_owned(), format!("server-role:{K_GONE}")],
+        // A server role's key is no space role.
+        vec![format!("space-role:{K4}:sales")],
+        vec![format!("space-role:{K2}"), format!("space-role:{K_GONE}")],
+    ] {
+        let mut made = token(&owner, "hash-missing");
+        made.scopes = scopes;
+        assert!(
+            matches!(store.insert_token(&made).await, Err(StoreError::NotFound)),
+            "{:?}",
+            made.scopes
+        );
+        assert!(!is_there(store, &made).await, "{:?}", made.scopes);
+    }
+    let seeded = scoped(
+        store,
+        &owner,
+        &["space-role:viewer", "server-role:admin"],
+        true,
+    )
+    .await;
+    assert!(is_there(store, &seeded).await);
+}
+
 #[cfg(feature = "testing")]
 pub use with_raw_writes::*;
 
@@ -861,7 +1082,7 @@ mod with_raw_writes {
             .delete_role(RoleKind::Space, K2, rev, Some("viewer"), T0)
             .await
             .unwrap();
-        assert_eq!(after, before + 1);
+        assert_eq!(after.access_revision, before + 1);
         assert_eq!(store.role(RoleKind::Space, K2).await.unwrap(), None);
         for rule in &rules {
             let at = KeyAt::Rule {

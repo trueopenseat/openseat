@@ -303,6 +303,35 @@ pub struct RoleRow {
     pub updated_at: Millis,
 }
 
+/// What a delete of a role did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeletedRole {
+    /// The access revision after the delete.
+    pub access_revision: i64,
+    /// The tokens that named the role and had not expired, by id. They
+    /// are removed.
+    pub revoked: Vec<Token>,
+}
+
+/// The two texts of which the scopes of a token that names the role hold
+/// one: the whole entry, or the entry up to its space. The opening quote is
+/// part of each, so that no other key or kind matches.
+pub(crate) fn role_entry_patterns(kind: RoleKind, key: &str) -> (String, String) {
+    let entry = format!("\"{}-role:{key}", role_kind_text(kind));
+    (format!("{entry}\""), format!("{entry}:"))
+}
+
+/// The keys of the roles of one kind that the entries of a token name.
+pub(crate) fn roles_named(scopes: &[String], kind: RoleKind) -> Vec<String> {
+    let prefix = format!("{}-role:", role_kind_text(kind));
+    scopes
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(&prefix))
+        .map(|rest| rest.split_once(':').map_or(rest, |(key, _)| key))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// What holds a role, and which roles name it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoleUse {

@@ -503,7 +503,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 Some(other)
             }
         };
-        let access_revision = store
+        let deleted = store
             .delete_role(
                 kind,
                 &role.key,
@@ -513,7 +513,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             )
             .await
             .map_err(db)?;
-        self.roles_changed(access_revision).await?;
+        self.roles_changed(deleted.access_revision).await?;
         let moved = if replacement.is_some() {
             Moved {
                 users: held.users,

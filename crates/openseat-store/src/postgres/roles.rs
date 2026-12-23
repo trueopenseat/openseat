@@ -1,12 +1,13 @@
 //! `roles` and `access_revision`, and the server role of a group
 //! (migration 39).
 
-use super::accounts::{replace_members, texts};
+use super::accounts::{replace_members, texts, token_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, parsed, sql};
 use crate::model::{
-    GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse, Written,
-    note_unknown_role_kind, parse_role_kind, refuse_role_shape, role_kind_text,
+    DeletedRole, GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse,
+    Token, Written, note_unknown_role_kind, parse_role_kind, refuse_role_shape,
+    role_entry_patterns, role_kind_text,
 };
 use crate::repo::{RoleRepo, StoreError, StoreResult};
 use openseat_types::id::GroupId;
@@ -266,19 +267,22 @@ impl RoleRepo for PgStore {
         revision: i64,
         replace_with: Option<&str>,
         now: Millis,
-    ) -> StoreResult<i64> {
+    ) -> StoreResult<DeletedRole> {
         let text = role_kind_text(kind);
         with_retry!(self, "delete_role", |tx| {
             tx.guard_keys(&[ROLES]).await?;
             let Some(stored) = stored_role(tx, text, key).await? else {
                 // Already gone: nothing moves.
-                let now = tx
+                let access_revision = tx
                     .one(
                         sql("SELECT value AS n FROM access_revision WHERE id = 1"),
                         number,
                     )
                     .await?;
-                return Ok(End::Rollback(now));
+                return Ok(End::Rollback(DeletedRole {
+                    access_revision,
+                    revoked: Vec::new(),
+                }));
             };
             if stored.revision != revision {
                 return Err(StoreError::Conflict.into());
@@ -359,6 +363,20 @@ impl RoleRepo for PgStore {
                     }
                 },
             }
+            let (whole, up_to_space) = role_entry_patterns(kind, key);
+            let mut revoked = tx
+                .all(
+                    sql(
+                        "DELETE FROM tokens WHERE strpos(scopes, $1) > 0 OR strpos(scopes, $2) > 0
+                         RETURNING *",
+                    )
+                    .bind(&whole)
+                    .bind(&up_to_space),
+                    token_from,
+                )
+                .await?;
+            revoked.retain(|token| token.expires_at > now);
+            revoked.sort_by_key(|token| token.id);
             tx.execute(
                 sql("DELETE FROM roles WHERE kind = $1 AND key = $2")
                     .bind(text)
@@ -366,8 +384,36 @@ impl RoleRepo for PgStore {
             )
             .await?;
             let access_revision = tx.one(sql(BUMP), number).await?;
-            Ok(End::Commit(access_revision))
+            Ok(End::Commit(DeletedRole {
+                access_revision,
+                revoked,
+            }))
         })
+    }
+
+    async fn tokens_of_role(
+        &self,
+        kind: RoleKind,
+        key: &str,
+        now: Millis,
+        limit: u32,
+    ) -> StoreResult<(Vec<Token>, u64)> {
+        let (whole, up_to_space) = role_entry_patterns(kind, key);
+        let mut tokens = self
+            .fetch_list(
+                sql(
+                    "SELECT * FROM tokens WHERE (strpos(scopes, $1) > 0 OR strpos(scopes, $2) > 0)
+                       AND expires_at > $3 ORDER BY id",
+                )
+                .bind(&whole)
+                .bind(&up_to_space)
+                .bind(now),
+                token_from,
+            )
+            .await?;
+        let count = tokens.len() as u64;
+        tokens.truncate(limit as usize);
+        Ok((tokens, count))
     }
 
     async fn set_group_server_role(

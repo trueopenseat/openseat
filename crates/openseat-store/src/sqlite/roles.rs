@@ -1,10 +1,12 @@
 //! `roles` and `access_revision`, and the server role of a group
 //! (migration 39).
 
+use super::accounts::token_from;
 use super::{SqliteStore, fetch_list, fetch_opt, get, map_error, parsed};
 use crate::model::{
-    GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse, Written,
-    note_unknown_role_kind, parse_role_kind, refuse_role_shape, role_kind_text,
+    DeletedRole, GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse,
+    Token, Written, note_unknown_role_kind, parse_role_kind, refuse_role_shape,
+    role_entry_patterns, role_kind_text,
 };
 use crate::repo::{RoleRepo, StoreError, StoreResult};
 use openseat_types::id::GroupId;
@@ -261,16 +263,20 @@ impl RoleRepo for SqliteStore {
         revision: i64,
         replace_with: Option<&str>,
         now: Millis,
-    ) -> StoreResult<i64> {
+    ) -> StoreResult<DeletedRole> {
         let text = role_kind_text(kind);
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let Some(stored) = stored_role(&mut tx, kind, key).await? else {
             // Already gone: nothing moves.
-            return scalar(
+            let access_revision = scalar(
                 &mut tx,
                 sqlx::query("SELECT value AS n FROM access_revision WHERE id = 1"),
             )
-            .await;
+            .await?;
+            return Ok(DeletedRole {
+                access_revision,
+                revoked: Vec::new(),
+            });
         };
         if stored.revision != revision {
             return Err(StoreError::Conflict);
@@ -350,6 +356,25 @@ impl RoleRepo for SqliteStore {
                 }
             },
         }
+        let (whole, up_to_space) = role_entry_patterns(kind, key);
+        let mut revoked = fetch_list(
+            sqlx::query(
+                "SELECT * FROM tokens WHERE instr(scopes, ?1) > 0 OR instr(scopes, ?2) > 0
+                 ORDER BY id",
+            )
+            .bind(&whole)
+            .bind(&up_to_space),
+            &mut *tx,
+            token_from,
+        )
+        .await?;
+        sqlx::query("DELETE FROM tokens WHERE instr(scopes, ?1) > 0 OR instr(scopes, ?2) > 0")
+            .bind(&whole)
+            .bind(&up_to_space)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        revoked.retain(|token| token.expires_at > now);
         sqlx::query("DELETE FROM roles WHERE kind = ? AND key = ?")
             .bind(text)
             .bind(key)
@@ -358,7 +383,35 @@ impl RoleRepo for SqliteStore {
             .map_err(map_error)?;
         let access_revision = bump(&mut tx).await?;
         tx.commit().await.map_err(map_error)?;
-        Ok(access_revision)
+        Ok(DeletedRole {
+            access_revision,
+            revoked,
+        })
+    }
+
+    async fn tokens_of_role(
+        &self,
+        kind: RoleKind,
+        key: &str,
+        now: Millis,
+        limit: u32,
+    ) -> StoreResult<(Vec<Token>, u64)> {
+        let (whole, up_to_space) = role_entry_patterns(kind, key);
+        let mut tokens = fetch_list(
+            sqlx::query(
+                "SELECT * FROM tokens WHERE (instr(scopes, ?1) > 0 OR instr(scopes, ?2) > 0)
+                   AND expires_at > ?3 ORDER BY id",
+            )
+            .bind(&whole)
+            .bind(&up_to_space)
+            .bind(now),
+            &self.readers,
+            token_from,
+        )
+        .await?;
+        let count = tokens.len() as u64;
+        tokens.truncate(limit as usize);
+        Ok((tokens, count))
     }
 
     async fn set_group_server_role(

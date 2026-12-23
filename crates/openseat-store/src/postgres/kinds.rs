@@ -104,7 +104,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ),
     ("insert_identity", Kind::R, Guard::None),
     ("delete_identity", Kind::R, Guard::None),
-    ("insert_token", Kind::R, Guard::None),
+    (
+        "insert_token",
+        Kind::R,
+        Guard::AdvisoryShared(roles::ROLES.0),
+    ),
     ("touch_token", Kind::R, Guard::None),
     ("delete_token", Kind::R, Guard::None),
     ("delete_credentials_of_user", Kind::N, Guard::None),
