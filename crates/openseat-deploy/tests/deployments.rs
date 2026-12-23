@@ -264,6 +264,51 @@ async fn a_refusal_at_the_activation_that_keeps_a_space_public_fails_it_for_one_
     assert!(hub.store.list_versions(space.id).await.unwrap().is_empty());
 }
 
+/// The activation asks about the settings the version gets: kept settings
+/// are read when the instance starts, and may not be those of the plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_activation_checks_the_settings_it_writes() {
+    let hub = Hub::new().await;
+    let (space, first) = deployed(&hub, "sales").await;
+    let project = project("sales", "");
+    let bundle = hub
+        .upload(space.id, &fastapi_files(&project, MAIN_V2))
+        .await;
+    // Stopped between the plan and the start, which reads the settings.
+    let (at_start, mut reached) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    hub.events.on_event(Some(Box::new(move |event| {
+        if event.kind == "deployment.starting" {
+            let _ = at_start.send(());
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        }
+    })));
+    let begun = hub
+        .deployer
+        .create_deployment_of(
+            space.id,
+            openseat_deploy::deployment::DeployFrom::Bundle(bundle),
+            hub.user,
+            false,
+            // The space keeps its settings.
+            true,
+        )
+        .await
+        .unwrap();
+    reached.recv().await.unwrap();
+    // Past every check of the API, to stand for any writer of the row.
+    let mut row = hub.reload(space.id).await;
+    row.visibility = Visibility::Public;
+    row.settings.session.identity = Some(openseat_types::settings::Identity::Start);
+    hub.store.inner.update_space(&row).await.unwrap();
+    go_on.send(()).unwrap();
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::PlanInvalidProjectFile));
+    assert_eq!(hub.reload(space.id).await.active_version_id, Some(first.id));
+}
+
 /// A version deleted after it is stored and before it becomes active, as
 /// a writer between the two would delete it: the deployment ends
 /// interrupted and asks to deploy again, and the version before stays

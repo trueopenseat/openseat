@@ -3,7 +3,7 @@
 //! the permission that opens it.
 
 use crate::access::{self, SpaceAccess, Subject};
-use crate::admin::not_found;
+use crate::admin::{at_revision, not_found};
 use crate::permissions::{Act, Holdings, Missing, may_give_server, may_give_space, target_within};
 use crate::{Auth, Principal, db};
 use openseat_store::model::{Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole};
@@ -268,6 +268,24 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(Self::lockout_error());
         }
+        self.require_group_grants(actor, group, "group.members")
+            .await?;
+        for (id, name) in &changed {
+            self.require_target_within(actor, *id, name, Act::Other, "group.members")
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The actor may give what the group gives its members: its server
+    /// role, and the role of each rule that names it, in that space.
+    async fn require_group_grants(
+        &self,
+        actor: &Principal,
+        group: &Group,
+        what: &str,
+    ) -> Result<()> {
+        let store = &self.inner.store;
         let held = store
             .group_server_roles()
             .await
@@ -276,7 +294,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .find(|(id, _)| *id == group.id)
             .map(|(_, key)| key);
         if let Some(role) = held.as_deref().and_then(ServerRole::parse) {
-            self.require_give_server(actor, role, "group.members", &group.name)?;
+            self.require_give_server(actor, role, what, &group.name)?;
         }
         // The rules that name the group, in their spaces.
         let mine = self.holdings_of(&actor.subject()).await?;
@@ -288,12 +306,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
                         .get(&space.id)
                         .copied()
                         .unwrap_or(PermSet::EMPTY);
-                    self.require_give_space(actor, here, rule.role, "group.members", &group.name)?;
+                    self.require_give_space(actor, here, rule.role, what, &group.name)?;
                 }
             }
         }
-        for (id, name) in &changed {
-            self.require_target_within(actor, *id, name, Act::Other, "group.members")
+        Ok(())
+    }
+
+    /// A delete of a group (AC-18): the checks of removing every member,
+    /// and those of the group's role and rules, which go also where it has
+    /// no member.
+    pub(crate) async fn check_group_delete(&self, actor: &Principal, group: &Group) -> Result<()> {
+        self.require_group_grants(actor, group, "group.delete")
+            .await?;
+        let store = &self.inner.store;
+        for user in store.list_group_members(group.id).await.map_err(db)? {
+            self.require_target_within(actor, user.id, &user.name, Act::Other, "group.delete")
                 .await?;
         }
         Ok(())
@@ -416,6 +444,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.require_roles_readable_everywhere().await?;
         crate::admin::check_name("group", name)?;
         let planned = self.plan_group_role(actor, name, None, role).await?;
+        // Each member is held to what adding one to a group with a role is
+        // held to (AC-18). An id of no account fails the write.
+        for id in members {
+            if let Some(user) = self.inner.store.user(*id).await.map_err(db)? {
+                self.require_target_within(actor, user.id, &user.name, Act::Other, "group.members")
+                    .await?;
+            }
+        }
         self.not_a_provider_group_name(name)?;
         let now = self.now();
         let group = Group {
@@ -452,6 +488,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await
             .map_err(db)?;
         group.revision = written.revision;
+        // The roles first: nothing between the write and their load may end
+        // the call. A load that fails is answered after the events.
+        let loaded = match written.access_revision {
+            Some(access_revision) => self.roles_changed(access_revision).await,
+            None => Ok(()),
+        };
         self.inner.cache.invalidate_groups();
         let kind = if create {
             "group.created"
@@ -463,28 +505,29 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .detail(json!({ "group": group.name, "members": members.len() })),
         );
         self.record_group_role(actor, &group.name, held, new.as_ref())
-            .await?;
-        if let Some(access_revision) = written.access_revision {
-            self.roles_changed(access_revision).await?;
-        }
+            .await;
+        loaded?;
         Ok(group)
     }
 
     /// The event of a group's change of role: from the key `held` to `new`.
+    /// The change is written, so an old name that cannot be read is left
+    /// out and the event is recorded.
     async fn record_group_role(
         &self,
         actor: &Principal,
         group: &str,
         held: Option<String>,
         new: Option<&RoleRow>,
-    ) -> Result<()> {
+    ) {
         let old_name = match &held {
             Some(key) => self
                 .inner
                 .store
                 .role(openseat_types::permissions::RoleKind::Server, key)
                 .await
-                .map_err(db)?
+                .ok()
+                .flatten()
                 .map(|r| r.name),
             None => None,
         };
@@ -496,7 +539,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "name": new.map(|r| r.name.clone()),
             },
         })));
-        Ok(())
     }
 
     /// Changes a group's name, members and role. Every check of each part
@@ -518,6 +560,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(stored) = store.group(group).await.map_err(db)? else {
             return Err(not_found("group"));
         };
+        at_revision(stored.revision, revision)?;
         let mut now: Vec<UserId> = store
             .list_group_members(group)
             .await
@@ -550,18 +593,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     .await?,
             );
         }
-        if !part_changed && !role_changed && stored.revision != revision {
-            // Nothing is written, and a stale revision is still refused.
-            return Err(Error::new(
-                ErrorCode::ConflictRevision,
-                "The group was changed meanwhile. Read it again and retry.",
-            ));
-        }
         match planned {
             Some(planned) if part_changed => {
                 let mut group = stored;
                 group.name = name.to_owned();
-                group.revision = revision;
                 group.updated_at = self.now();
                 self.write_group_with_role(actor, group, false, members, planned)
                     .await
@@ -593,6 +628,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(stored) = store.group(group).await.map_err(db)? else {
             return Err(not_found("group"));
         };
+        at_revision(stored.revision, revision)?;
         let (held, new) = self
             .plan_group_role(actor, &stored.name, Some(group), role)
             .await?;
@@ -611,10 +647,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ),
                 e => db(e),
             })?;
-        self.roles_changed(written.access_revision).await?;
+        let loaded = self.roles_changed(written.access_revision).await;
         self.inner.cache.invalidate_groups();
         self.record_group_role(actor, &stored.name, held, new.as_ref())
-            .await?;
+            .await;
+        loaded?;
         let mut group = stored;
         group.revision = written.revision;
         Ok(group)
