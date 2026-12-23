@@ -14,6 +14,7 @@ use openseat_store::model::{
 use openseat_store::repo::{
     AccessRepo, AddressRepo, GroupRepo, SpaceRepo, StoreError, StoreResult, UserRepo,
 };
+use openseat_store::testing_faults::Faulty;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::Addressing;
 use openseat_types::event::{Event, EventSink};
@@ -197,6 +198,24 @@ impl Hub {
             signer: Arc::clone(&self.signer),
             dir: Arc::clone(&self.dir),
         }
+    }
+
+    /// Another `Auth` over the same database through a store whose calls
+    /// can be held and whose answers can be lost.
+    pub async fn faulty(&self) -> (Auth<Faulty>, Faulty) {
+        let keys = Keys::load_or_create(&self.dir.path().join("keys")).unwrap();
+        let store = Faulty::new(self.store.clone());
+        let auth = Auth::new(
+            store.clone(),
+            Arc::clone(&self.signer),
+            keys.sealer(),
+            self.events.clone(),
+            self.clock.clone(),
+            config(),
+        )
+        .unwrap();
+        auth.load_roles().await.unwrap();
+        (auth, store)
     }
 
     /// A live member of the release with this serial, named `old-node`: a

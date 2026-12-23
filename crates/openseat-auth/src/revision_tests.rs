@@ -1,0 +1,451 @@
+//! A write on a revision the caller names is checked against the row at
+//! that revision: a revision ahead of the row is refused when the row is
+//! read, not accepted once the row reaches it. And what the checks of
+//! AC-18 cover when a group is made or deleted.
+
+use crate::Principal;
+use crate::admin::UserChange;
+use crate::roles::{NewRole, RoleChange};
+use crate::testing::{Hub, hub};
+use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole, User};
+use openseat_store::repo::{GroupRepo, RoleRepo, SpaceRepo, UserRepo};
+use openseat_store::testing_faults::Faulty;
+use openseat_types::id::UserId;
+use openseat_types::permissions::RoleKind;
+use openseat_types::project::Visibility;
+use openseat_types::{ErrorCode, Result};
+use std::future::Future;
+use std::time::Duration;
+
+/// Runs `call` with `method` held, and `change` while it is held: what a
+/// writer does between a caller's checks and its write. A call that is
+/// refused before it gets there is answered at once, and `change` follows.
+async fn with_the_write_held<T>(
+    store: &Faulty,
+    method: &'static str,
+    call: impl Future<Output = Result<T>>,
+    change: impl Future<Output = ()>,
+) -> Result<T> {
+    store.hold(method, 1);
+    let mut call = std::pin::pin!(call);
+    let early = loop {
+        tokio::select! {
+            answer = &mut call => break Some(answer),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {
+                if store.held(method) == 1 {
+                    break None;
+                }
+            }
+        }
+    };
+    change.await;
+    store.let_go(method);
+    match early {
+        Some(answer) => answer,
+        None => call.await,
+    }
+}
+
+#[track_caller]
+fn refused_as_stale<T>(answer: Result<T>) {
+    match answer {
+        Ok(_) => panic!("written on a revision that the checks did not see"),
+        Err(error) => assert_eq!(error.code, ErrorCode::ConflictRevision, "{error}"),
+    }
+}
+
+fn server_role(name: &str, perms: &[&str]) -> NewRole {
+    NewRole {
+        kind: RoleKind::Server,
+        name: name.to_owned(),
+        description: String::new(),
+        permissions: perms.iter().map(|p| (*p).to_owned()).collect(),
+        reach: None,
+        every_space: None,
+    }
+}
+
+/// An administrator, and an account that manages accounts and groups and
+/// no more.
+struct Cast {
+    hub: Hub,
+    admin: Principal,
+    manager: Principal,
+}
+
+async fn cast() -> Cast {
+    let hub = hub().await;
+    let first = hub.user("adm", ServerRole::Admin).await;
+    let admin = hub.principal(&first).await;
+    let made = hub
+        .auth
+        .create_role(
+            &admin,
+            server_role(
+                "account-manager",
+                &[
+                    "server.users.read",
+                    "server.users.manage",
+                    "server.groups.read",
+                    "server.groups.manage",
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    let manager = hub
+        .user("manager", ServerRole::parse(&made.key).unwrap())
+        .await;
+    // Principals made after the role, so that their snapshots hold it.
+    let manager = hub.principal(&manager).await;
+    let admin = hub.principal(&first).await;
+    Cast {
+        hub,
+        admin,
+        manager,
+    }
+}
+
+/// The account made an administrator, as another writer would.
+async fn promote(hub: &Hub, user: &User) {
+    let mut row = hub.store.user(user.id).await.unwrap().unwrap();
+    row.role = ServerRole::Admin;
+    hub.store.update_user(&row).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reset_on_a_revision_ahead_does_not_take_over_a_promoted_account() {
+    let cast = cast().await;
+    let target = cast.hub.user("target", ServerRole::Viewer).await;
+    let (auth, store) = cast.hub.faulty().await;
+    let answer = with_the_write_held(
+        &store,
+        "update_user",
+        auth.reset_password(&cast.manager, target.id, target.revision + 1),
+        promote(&cast.hub, &target),
+    )
+    .await;
+    refused_as_stale(answer);
+    let row = cast.hub.store.user(target.id).await.unwrap().unwrap();
+    assert_eq!(row.password_hash, target.password_hash);
+}
+
+#[tokio::test]
+async fn a_change_of_an_account_on_a_revision_ahead_is_refused() {
+    let cast = cast().await;
+    let target = cast.hub.user("target", ServerRole::Viewer).await;
+    let (auth, store) = cast.hub.faulty().await;
+    let change = UserChange {
+        disabled: Some(true),
+        ..UserChange::default()
+    };
+    let answer = with_the_write_held(
+        &store,
+        "update_user_keeping_an_admin",
+        auth.update_user(&cast.manager, target.id, target.revision + 1, change),
+        promote(&cast.hub, &target),
+    )
+    .await;
+    refused_as_stale(answer);
+    assert!(
+        !cast
+            .hub
+            .store
+            .user(target.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .disabled
+    );
+}
+
+#[tokio::test]
+async fn a_delete_of_an_account_on_a_revision_ahead_is_refused() {
+    let cast = cast().await;
+    let target = cast.hub.user("target", ServerRole::Viewer).await;
+    let (auth, store) = cast.hub.faulty().await;
+    let answer = with_the_write_held(
+        &store,
+        "delete_user_keeping_an_admin",
+        auth.delete_user(&cast.manager, target.id, target.revision + 1),
+        promote(&cast.hub, &target),
+    )
+    .await;
+    refused_as_stale(answer);
+    assert!(cast.hub.store.user(target.id).await.unwrap().is_some());
+}
+
+/// The administrator's widening of a group's role, as a write of the row.
+async fn widen(hub: &Hub, group: &openseat_store::model::Group) {
+    hub.store
+        .set_group_server_role(group.id, group.revision, Some(("admin", 1)), hub.now())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_member_added_on_a_revision_ahead_does_not_get_the_widened_role() {
+    let cast = cast().await;
+    let group = cast.hub.group("team", &[]).await;
+    let (auth, store) = cast.hub.faulty().await;
+    let me = [cast.manager.user.id];
+    let ahead = group.revision + 1;
+    // As the route for a group does, and the store call for the row and
+    // members alone.
+    let answer = with_the_write_held(
+        &store,
+        "write_group",
+        auth.update_group_with_role(&cast.manager, group.id, ahead, "team", &me, None),
+        widen(&cast.hub, &group),
+    )
+    .await;
+    refused_as_stale(answer);
+    assert!(
+        cast.hub
+            .store
+            .list_group_members(group.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let other = cast.hub.group("others", &[]).await;
+    let answer = with_the_write_held(
+        &store,
+        "write_group",
+        auth.update_group(&cast.manager, other.id, other.revision + 1, "others", &me),
+        widen(&cast.hub, &other),
+    )
+    .await;
+    refused_as_stale(answer);
+    assert!(
+        cast.hub
+            .store
+            .list_group_members(other.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Another writer renames the group.
+async fn rename(hub: &Hub, group: &openseat_store::model::Group, to: &str) {
+    let mut row = group.clone();
+    row.name = to.to_owned();
+    hub.store.update_group(&row).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_group_s_role_on_a_revision_ahead_is_refused() {
+    let cast = cast().await;
+    let group = cast.hub.group("team", &[]).await;
+    let (auth, store) = cast.hub.faulty().await;
+    let answer = with_the_write_held(
+        &store,
+        "set_group_server_role",
+        auth.set_group_role(&cast.admin, group.id, group.revision + 1, Some("publisher")),
+        rename(&cast.hub, &group, "renamed"),
+    )
+    .await;
+    refused_as_stale(answer);
+    assert_eq!(cast.hub.store.group_server_roles().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn a_delete_of_a_group_on_a_revision_ahead_is_refused() {
+    let cast = cast().await;
+    let group = cast.hub.group("team", &[]).await;
+    let (auth, store) = cast.hub.faulty().await;
+    let answer = with_the_write_held(
+        &store,
+        "delete_group",
+        auth.delete_group(&cast.manager, group.id, group.revision + 1),
+        widen(&cast.hub, &group),
+    )
+    .await;
+    refused_as_stale(answer);
+    assert!(cast.hub.store.group(group.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn an_edit_of_a_role_on_a_revision_ahead_is_refused() {
+    let cast = cast().await;
+    let role = cast
+        .hub
+        .auth
+        .create_role(&cast.admin, server_role("ops", &["server.users.read"]))
+        .await
+        .unwrap();
+    let (auth, store) = cast.hub.faulty().await;
+    let admin = cast.hub.principal(&cast.admin.user).await;
+    let described = |text: &str| RoleChange {
+        description: Some(text.to_owned()),
+        ..RoleChange::default()
+    };
+    let answer = with_the_write_held(
+        &store,
+        "update_role",
+        auth.update_role(
+            &admin,
+            RoleKind::Server,
+            "ops",
+            role.revision + 1,
+            described("mine"),
+        ),
+        async {
+            cast.hub
+                .auth
+                .update_role(
+                    &admin,
+                    RoleKind::Server,
+                    "ops",
+                    role.revision,
+                    described("theirs"),
+                )
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    refused_as_stale(answer);
+    let row = cast
+        .hub
+        .store
+        .role(RoleKind::Server, &role.key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.description, "theirs");
+}
+
+#[tokio::test]
+async fn a_change_of_access_on_a_revision_ahead_is_refused() {
+    let cast = cast().await;
+    let owner = cast.hub.user("owner", ServerRole::Publisher).await;
+    let space = cast.hub.space("sales", &owner, Visibility::Private).await;
+    let actor = cast.hub.principal(&owner).await;
+    let (auth, store) = cast.hub.faulty().await;
+    let answer = with_the_write_held(
+        &store,
+        "update_space",
+        auth.set_access(
+            &actor,
+            space.id,
+            space.revision + 1,
+            Visibility::AllUsers,
+            &[],
+        ),
+        async {
+            let mut row = space.clone();
+            row.title = Some("Sales".to_owned());
+            cast.hub.store.update_space(&row).await.unwrap();
+        },
+    )
+    .await;
+    refused_as_stale(answer);
+    let row = cast.hub.store.space(space.id).await.unwrap().unwrap();
+    assert_eq!(row.visibility, Visibility::Private);
+}
+
+/// AC-18 for a delete of a group: what removing every member, its role and
+/// its rules would need.
+#[tokio::test]
+async fn a_group_is_deleted_only_by_who_may_take_what_it_gives() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let delete = async |group: &openseat_store::model::Group| {
+        let row = hub.store.group(group.id).await.unwrap().unwrap();
+        hub.auth
+            .delete_group(&cast.manager, row.id, row.revision)
+            .await
+    };
+    // A role beyond the actor, with no member at all.
+    let admins = hub.group("admins", &[]).await;
+    widen(hub, &admins).await;
+    let error = delete(&admins).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RoleNotHeld, "{error}");
+    // A rule in a space where the actor holds nothing.
+    let owner = hub.user("owner", ServerRole::Publisher).await;
+    let space = hub.space("sales", &owner, Visibility::Private).await;
+    let ruled = hub.group("ruled", &[]).await;
+    hub.grant(&space, RulePrincipal::Group(ruled.id), SpaceRole::Owner)
+        .await;
+    let error = delete(&ruled).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RoleNotHeld, "{error}");
+    // A member who holds more than the actor.
+    let wider = hub.group("wider", &[&cast.admin.user]).await;
+    let error = delete(&wider).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RoleTargetExceeds, "{error}");
+    for group in [&admins, &ruled, &wider] {
+        assert!(hub.store.group(group.id).await.unwrap().is_some());
+    }
+    // A group that gives nothing beyond the actor.
+    let member = hub.user("member", ServerRole::Viewer).await;
+    let plain = hub.group("plain", &[&member]).await;
+    delete(&plain).await.unwrap();
+}
+
+/// A group made with a role: each member is held to what adding one later
+/// is held to.
+#[tokio::test]
+async fn a_group_made_with_a_role_takes_only_members_the_actor_may_add() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let member = hub.user("member", ServerRole::Viewer).await;
+    let make = |name: &'static str, members: Vec<UserId>| {
+        let (auth, manager) = (&hub.auth, &cast.manager);
+        async move {
+            auth.create_group_with_role(manager, name, &members, Some("account-manager"))
+                .await
+        }
+    };
+    let error = make("helpers", vec![member.id, cast.admin.user.id])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RoleTargetExceeds, "{error}");
+    assert_eq!(hub.store.group_by_name("helpers").await.unwrap(), None);
+    make("helpers", vec![member.id]).await.unwrap();
+}
+
+/// The old role's name is looked up for the event only: a lookup that
+/// fails after the write leaves the change answered, its event recorded
+/// and the roles loaded.
+#[tokio::test]
+async fn a_name_that_cannot_be_read_after_the_write_does_not_lose_the_change() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let group = hub.group("team", &[]).await;
+    let held = hub
+        .auth
+        .set_group_role(&cast.admin, group.id, group.revision, Some("publisher"))
+        .await
+        .unwrap();
+    let (auth, store) = hub.faulty().await;
+    let admin = hub.principal(&cast.admin.user).await;
+    // The role alone.
+    store.arm("role", 1);
+    let changed = auth
+        .set_group_role(&admin, group.id, held.revision, Some("viewer"))
+        .await
+        .unwrap();
+    assert_eq!(store.fired("role"), 1);
+    assert_eq!(hub.events.count("group.role_changed"), 2);
+    // With the members, in one write.
+    store.arm("role", 1);
+    auth.update_group_with_role(
+        &admin,
+        group.id,
+        changed.revision,
+        "team",
+        &[admin.user.id],
+        Some(Some("publisher")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.fired("role"), 2);
+    assert_eq!(hub.events.count("group.role_changed"), 3);
+    assert_eq!(
+        auth.roles().unwrap().revision(),
+        hub.store.access_revision().await.unwrap()
+    );
+}
