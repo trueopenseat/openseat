@@ -40,8 +40,8 @@ use crate::model::{
     NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
     SpaceHook, SpaceNotify,
 };
+use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
-use crate::model::{RoleRow, RoleUse, Written};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1142,6 +1142,7 @@ forward! {
         fn update_role(role: &RoleRow) -> StoreResult<Written>;
         fn delete_role(kind: RoleKind, key: &str, revision: i64, replace_with: Option<&str>, now: Millis) -> StoreResult<i64>;
         fn set_group_server_role(group: GroupId, group_revision: i64, role: Option<(&str, i64)>, now: Millis) -> StoreResult<Written>;
+        fn write_group(write: GroupWrite<'_>) -> StoreResult<GroupWritten>;
     }
     HostAccountRepo {
         fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;

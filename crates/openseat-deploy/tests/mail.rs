@@ -523,6 +523,7 @@ fn clone_host(hub: &Hub) -> Host {
         registry: hub.host.registry.clone(),
         dispatch: hub.host.dispatch.clone(),
         allow_public: hub.host.allow_public,
+        visibility_check: hub.host.visibility_check.clone(),
     }
 }
 

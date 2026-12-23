@@ -1419,6 +1419,68 @@ mod tests {
         );
     }
 
+    /// A group's row, members and role are one write: a member that is no
+    /// account leaves the name, the role and the revision as they were, and
+    /// no half-made group behind.
+    #[tokio::test]
+    async fn a_group_write_that_fails_at_a_member_writes_nothing() {
+        let hub = hub().await;
+        let adm = admin(&hub).await;
+        hub.auth
+            .create_role(&adm, new_role(RoleKind::Server, "ops", &[]))
+            .await
+            .unwrap();
+        let adm = hub
+            .principal(&hub.user("adm2", ServerRole::Admin).await)
+            .await;
+        let one = hub.user("ops-one", ServerRole::Viewer).await;
+        let group = hub.group("ops-team", &[&one]).await;
+        let strangers = [one.id, openseat_types::id::UserId::new()];
+        for role in [None, Some(Some("ops"))] {
+            hub.auth
+                .update_group_with_role(&adm, group.id, group.revision, "renamed", &strangers, role)
+                .await
+                .unwrap_err();
+            let stored = hub.store.group(group.id).await.unwrap().unwrap();
+            assert_eq!(stored, group, "{role:?}");
+            assert!(!hub.auth.group_role_differs(group.id, None).await.unwrap());
+        }
+        for role in [None, Some("ops")] {
+            hub.auth
+                .create_group_with_role(&adm, "second", &strangers, role)
+                .await
+                .unwrap_err();
+            assert_eq!(hub.store.group_by_name("second").await.unwrap(), None);
+        }
+        assert_eq!(hub.events.count("group.created"), 0);
+        assert_eq!(hub.events.count("group.deleted"), 0);
+        // Made and changed with a role: one revision each.
+        let made = hub
+            .auth
+            .create_group_with_role(&adm, "second", &[one.id], Some("ops"))
+            .await
+            .unwrap();
+        assert_eq!(made.revision, 1);
+        assert!(
+            !hub.auth
+                .group_role_differs(made.id, Some("ops"))
+                .await
+                .unwrap()
+        );
+        let changed = hub
+            .auth
+            .update_group_with_role(&adm, made.id, 1, "third", &[], Some(None))
+            .await
+            .unwrap();
+        assert_eq!(changed.revision, 2);
+        assert_eq!(
+            hub.store.group(made.id).await.unwrap(),
+            Some(changed.clone())
+        );
+        assert!(!hub.auth.group_role_differs(made.id, None).await.unwrap());
+        assert_eq!(hub.events.count("group.role_changed"), 2);
+    }
+
     #[tokio::test]
     async fn a_replacement_is_held_to_the_rules_of_giving_a_role() {
         let hub = hub().await;

@@ -3,8 +3,8 @@
 
 use super::{SqliteStore, fetch_list, fetch_opt, get, map_error, parsed};
 use crate::model::{
-    MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse, Written, note_unknown_role_kind,
-    parse_role_kind, refuse_role_shape, role_kind_text,
+    GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse, Written,
+    note_unknown_role_kind, parse_role_kind, refuse_role_shape, role_kind_text,
 };
 use crate::repo::{RoleRepo, StoreError, StoreResult};
 use openseat_types::id::GroupId;
@@ -401,6 +401,86 @@ impl RoleRepo for SqliteStore {
         tx.commit().await.map_err(map_error)?;
         Ok(Written {
             revision: group_revision + 1,
+            access_revision,
+        })
+    }
+
+    async fn write_group(&self, write: GroupWrite<'_>) -> StoreResult<GroupWritten> {
+        let group = write.group;
+        let id = group.id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if !write.create {
+            let stored: Option<i64> =
+                sqlx::query_scalar("SELECT revision FROM groups WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+            match stored {
+                None => return Err(StoreError::NotFound),
+                Some(stored) if stored != group.revision => return Err(StoreError::Conflict),
+                Some(_) => {}
+            }
+        }
+        if let Some(Some((key, revision))) = write.role {
+            match stored_role(&mut tx, RoleKind::Server, key).await? {
+                None => return Err(StoreError::NotFound),
+                Some(row) if row.revision != revision => return Err(StoreError::Conflict),
+                Some(_) => {}
+            }
+        }
+        let role_key = write.role.flatten().map(|(key, _)| key);
+        let revision = if write.create {
+            sqlx::query(
+                "INSERT INTO groups
+                     (id, created_at, updated_at, revision, name, source, server_role)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(group.created_at)
+            .bind(group.updated_at)
+            .bind(group.revision)
+            .bind(&group.name)
+            .bind(&group.source)
+            .bind(role_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+            group.revision
+        } else {
+            let details = write.members.is_some();
+            sqlx::query(
+                "UPDATE groups SET updated_at = ?1, revision = revision + 1,
+                     name = CASE WHEN ?2 THEN ?3 ELSE name END,
+                     source = CASE WHEN ?2 THEN ?4 ELSE source END,
+                     server_role = CASE WHEN ?5 THEN ?6 ELSE server_role END
+                 WHERE id = ?7",
+            )
+            .bind(group.updated_at)
+            .bind(details)
+            .bind(&group.name)
+            .bind(&group.source)
+            .bind(write.role.is_some())
+            .bind(role_key)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+            group.revision + 1
+        };
+        if let Some(members) = write.members {
+            super::accounts::replace_members(&mut tx, &id, members, group.updated_at).await?;
+        }
+        // A new group with no role changes nobody's permissions.
+        let moves = write.role.is_some() && !(write.create && role_key.is_none());
+        let access_revision = if moves {
+            Some(bump(&mut tx).await?)
+        } else {
+            None
+        };
+        tx.commit().await.map_err(map_error)?;
+        Ok(GroupWritten {
+            revision,
             access_revision,
         })
     }

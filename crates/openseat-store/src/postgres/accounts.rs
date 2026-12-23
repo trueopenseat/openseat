@@ -412,6 +412,33 @@ async fn delete_user_in(
     Ok(End::Commit(()))
 }
 
+/// Makes `users` the members of the group, in the caller's transaction.
+/// Members that stay keep their rows: only the others are removed.
+pub(super) async fn replace_members(
+    tx: &mut Tx<'_>,
+    group: &str,
+    users: &[String],
+    now: Millis,
+) -> TxResult<()> {
+    tx.execute(
+        sql("DELETE FROM group_members WHERE group_id = $1 AND user_id <> ALL($2)")
+            .bind(group.to_owned())
+            .bind(users.to_vec()),
+    )
+    .await?;
+    for user in users {
+        tx.execute(
+            sql(ADD_MEMBER)
+                .bind(EventId::new().to_string())
+                .bind(now)
+                .bind(group.to_owned())
+                .bind(user.clone()),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 impl GroupRepo for PgStore {
     async fn insert_group(&self, group: &Group) -> StoreResult<()> {
         with_retry!(self, "insert_group", |tx| {
@@ -567,24 +594,7 @@ impl GroupRepo for PgStore {
             // The group owns its members: two replacements at once end as
             // one of them, never as a mixture.
             tx.guard_row(sql(LOCK_GROUP).bind(&group)).await?;
-            // Members that stay keep their rows: only the others are
-            // removed.
-            tx.execute(
-                sql("DELETE FROM group_members WHERE group_id = $1 AND user_id <> ALL($2)")
-                    .bind(&group)
-                    .bind(&wanted),
-            )
-            .await?;
-            for user in &wanted {
-                tx.execute(
-                    sql(ADD_MEMBER)
-                        .bind(EventId::new().to_string())
-                        .bind(now)
-                        .bind(&group)
-                        .bind(user),
-                )
-                .await?;
-            }
+            replace_members(tx, &group, &wanted, now).await?;
             Ok(End::Commit(()))
         })
     }
