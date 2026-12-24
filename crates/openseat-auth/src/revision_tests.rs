@@ -7,10 +7,11 @@ use crate::Principal;
 use crate::admin::UserChange;
 use crate::roles::{NewRole, RoleChange};
 use crate::testing::{Hub, hub};
-use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole, User};
+use openseat_store::model::{Principal as RulePrincipal, ServerRole, Space, SpaceRole, User};
 use openseat_store::repo::{AccessRepo, GroupRepo, RoleRepo, SpaceRepo, UserRepo};
 use openseat_store::testing_faults::Faulty;
-use openseat_types::id::UserId;
+use openseat_store::testing_galaxies;
+use openseat_types::id::{GalaxyId, UserId};
 use openseat_types::permissions::RoleKind;
 use openseat_types::project::Visibility;
 use openseat_types::{ErrorCode, Result};
@@ -620,4 +621,184 @@ async fn a_failure_at_the_rules_write_leaves_the_access_of_a_space_unchanged() {
         rules_before
     );
     assert_eq!(hub.events.count("access.changed"), events);
+}
+
+/// Gives the space to a new galaxy, and binds the rule of `principal` to it.
+async fn to_a_galaxy(hub: &Hub, space: &Space, principal: RulePrincipal) {
+    testing_galaxies::add_newer_schema(&hub.store)
+        .await
+        .unwrap();
+    let galaxy = GalaxyId::new();
+    testing_galaxies::insert_galaxy(&hub.store, galaxy, "analytics")
+        .await
+        .unwrap();
+    testing_galaxies::give_to_galaxy(&hub.store, space.id, galaxy)
+        .await
+        .unwrap();
+    testing_galaxies::bind_rule(&hub.store, space.id, principal)
+        .await
+        .unwrap();
+}
+
+/// AC-45: a rule bound to a galaxy counts for the account that is acted on.
+/// It gives nothing here, and a node of a newer release may count it, so
+/// nobody signs in as the account by a node of this release.
+#[tokio::test]
+async fn an_account_with_a_bound_rule_is_no_ones_to_take_over() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let member = hub.user("gmem", ServerRole::Viewer).await;
+    let by_group = hub.user("of-team", ServerRole::Viewer).await;
+    let plain = hub.user("vwr", ServerRole::Viewer).await;
+    let team = hub.group("team", &[&by_group]).await;
+    let space = hub.space("ingest", &owner, Visibility::Private).await;
+    let (to_member, to_team) = (
+        RulePrincipal::User(member.id),
+        RulePrincipal::Group(team.id),
+    );
+    for principal in [to_member, to_team] {
+        hub.grant(&space, principal, SpaceRole::Collaborator).await;
+    }
+    to_a_galaxy(hub, &space, to_member).await;
+    testing_galaxies::bind_rule(&hub.store, space.id, to_team)
+        .await
+        .unwrap();
+    for (user, refused) in [(&member, true), (&by_group, true), (&plain, false)] {
+        let row = hub.store.user(user.id).await.unwrap().unwrap();
+        let answer = hub
+            .auth
+            .reset_password(&cast.manager, row.id, row.revision)
+            .await;
+        match answer {
+            Ok(_) => assert!(!refused, "{} was taken over", user.name),
+            Err(error) => {
+                assert!(refused, "{}: {error}", user.name);
+                assert_eq!(error.code, ErrorCode::RoleTargetExceeds, "{error}");
+                let kept = hub.store.user(user.id).await.unwrap().unwrap();
+                assert_eq!(kept.password_hash, row.password_hash);
+            }
+        }
+    }
+    // The same for an identity linked to it. (A token for another account is
+    // made by an administrator alone, who holds what every space gives.)
+    for (user, code) in [
+        // The provider is not configured, and that is asked after the account.
+        (&plain, ErrorCode::RequestInvalid),
+        (&member, ErrorCode::RoleTargetExceeds),
+        (&by_group, ErrorCode::RoleTargetExceeds),
+    ] {
+        let linked = hub
+            .auth
+            .link_identity(&cast.manager, user.id, "company", "s-1", false)
+            .await;
+        assert_eq!(linked.unwrap_err().code, code, "{}", user.name);
+    }
+    // The account itself holds nothing by the rule, and an administrator,
+    // who holds every space, may act on it.
+    assert!(
+        hub.auth
+            .holdings(member.id)
+            .await
+            .unwrap()
+            .spaces
+            .is_empty()
+    );
+    let row = hub.store.user(member.id).await.unwrap().unwrap();
+    hub.auth
+        .reset_password(&cast.admin, row.id, row.revision)
+        .await
+        .unwrap();
+}
+
+/// AC-50: a rule bound to a galaxy that names a group is given by adding an
+/// account to the group, and taken by removing one or deleting the group.
+#[tokio::test]
+async fn a_group_of_a_bound_rule_is_changed_only_by_who_may_give_the_rule() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let inside = hub.user("inside", ServerRole::Viewer).await;
+    let outside = hub.user("outside", ServerRole::Viewer).await;
+    let space = hub.space("ingest", &owner, Visibility::Private).await;
+    let team = hub.group("team", &[&inside]).await;
+    let principal = RulePrincipal::Group(team.id);
+    hub.grant(&space, principal, SpaceRole::Viewer).await;
+    to_a_galaxy(hub, &space, principal).await;
+    for members in [vec![inside.id, outside.id], vec![]] {
+        let row = hub.store.group(team.id).await.unwrap().unwrap();
+        let error = hub
+            .auth
+            .update_group(&cast.manager, row.id, row.revision, "team", &members)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleNotHeld, "{error}");
+    }
+    let row = hub.store.group(team.id).await.unwrap().unwrap();
+    let error = hub
+        .auth
+        .delete_group(&cast.manager, row.id, row.revision)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RoleNotHeld, "{error}");
+    let members = hub.store.list_group_members(team.id).await.unwrap();
+    assert_eq!(
+        members.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [inside.id]
+    );
+    assert_eq!(
+        hub.store.list_access_rules(space.id).await.unwrap().len(),
+        1
+    );
+}
+
+/// DL-4: the access of a space is not written here when no account owns the
+/// space, or when one of its rules is bound to a galaxy.
+#[tokio::test]
+async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let member = hub.user("gmem", ServerRole::Publisher).await;
+    let principal = RulePrincipal::User(member.id);
+    let set = async |actor: &Principal, space: &Space, revision: i64| {
+        hub.auth
+            .set_access(actor, space.id, revision, Visibility::Public, &[])
+            .await
+    };
+    let ingest = hub.space("ingest", &owner, Visibility::Private).await;
+    hub.grant(&ingest, principal, SpaceRole::Viewer).await;
+    to_a_galaxy(hub, &ingest, principal).await;
+    // An account's space with a bound rule, as no release writes one.
+    let sales = hub.space("sales", &owner, Visibility::Private).await;
+    hub.grant(&sales, principal, SpaceRole::Viewer).await;
+    testing_galaxies::bind_rule(&hub.store, sales.id, principal)
+        .await
+        .unwrap();
+    // No owner at all, and no rule.
+    let odd = hub.space("odd", &owner, Visibility::Private).await;
+    testing_galaxies::write_owners(&hub.store, odd.id, None, None)
+        .await
+        .unwrap();
+    for space in [&ingest, &sales, &odd] {
+        let before = hub.store.space(space.id).await.unwrap().unwrap();
+        let rules = hub.store.list_access_rules(space.id).await.unwrap();
+        // Whatever the revision: the answer is not one to try again on.
+        for revision in [before.revision, before.revision + 1] {
+            let error = set(&cast.admin, space, revision).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::NodeSpaceElsewhere, "{error}");
+        }
+        // Who may not change the access learns nothing of the owner.
+        let error = set(&cast.manager, space, before.revision)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthForbidden, "{error}");
+        let after = hub.store.space(space.id).await.unwrap().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(hub.store.list_access_rules(space.id).await.unwrap(), rules);
+    }
+    assert_eq!(hub.events.count("access.changed"), 0);
+    // Without a bound rule and with an owner it is written.
+    let plain = hub.space("plain", &owner, Visibility::Private).await;
+    set(&cast.admin, &plain, plain.revision).await.unwrap();
 }

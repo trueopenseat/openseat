@@ -8,7 +8,9 @@ use crate::permissions::{
     Act, Holdings, Missing, Power, may_give_server, may_give_space, target_within,
 };
 use crate::{Auth, Principal, db};
-use openseat_store::model::{Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole};
+use openseat_store::model::{
+    AccessRule, Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole,
+};
 use openseat_store::repo::Store;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
 use openseat_types::id::{GroupId, SpaceId, SpaceName, UserId};
@@ -91,6 +93,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// What the account holds: its power, and its permissions in each space
     /// where it holds any.
     pub async fn holdings(&self, user: UserId) -> Result<Holdings> {
+        let subject = self.subject_of(user).await?;
+        self.holdings_of(&subject).await
+    }
+
+    /// [`Auth::holdings`] of an account that somebody else acts on (AC-45):
+    /// a galaxy-bound rule counts as any other. It gives nothing here, but
+    /// a node of a newer release may count it.
+    async fn holdings_as_target(&self, user: UserId) -> Result<Holdings> {
+        let subject = self.subject_of(user).await?;
+        self.holdings_by(&subject, |mut rule| {
+            rule.galaxy_bound = false;
+            rule
+        })
+        .await
+    }
+
+    async fn subject_of(&self, user: UserId) -> Result<Subject> {
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
@@ -102,11 +121,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .into_iter()
             .map(|g| g.id)
             .collect();
-        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
-        self.holdings_of(&subject).await
+        Ok(Subject::new(user.id, user.role, groups, self.roles()?))
     }
 
     pub(crate) async fn holdings_of(&self, subject: &Subject) -> Result<Holdings> {
+        self.holdings_by(subject, |rule| rule).await
+    }
+
+    /// The holdings by the rules as `read` gives them.
+    async fn holdings_by(
+        &self,
+        subject: &Subject,
+        read: impl Fn(AccessRule) -> AccessRule,
+    ) -> Result<Holdings> {
         let store = &self.inner.store;
         let rules = store
             .list_access_rules_of_user(subject.user_id)
@@ -118,6 +145,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .iter()
                 .filter(|r| r.space_id == space.id)
                 .cloned()
+                .map(&read)
                 .collect();
             let held = access::space_permissions(subject, &SpaceAccess::of(&space, &mine));
             if !held.is_empty() {
@@ -321,7 +349,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         act: Act,
         what: &str,
     ) -> Result<()> {
-        let theirs = self.holdings(target).await?;
+        let theirs = self.holdings_as_target(target).await?;
         if target_within(&mine, &theirs, act) {
             return Ok(());
         }

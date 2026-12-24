@@ -571,6 +571,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "Only an owner of the space may change who has access to it.",
             ));
         }
+        // DL-4: this release would write the rules without what binds them
+        // to a galaxy. The store refuses a space no account owns; a bound
+        // rule on another is refused here alone.
+        if space.owner.user().is_none() || current.iter().any(|rule| rule.galaxy_bound) {
+            return Err(db(StoreError::SpaceElsewhere));
+        }
         at_revision(space.revision, revision)?;
         // A role this release does not know is never written: refuse it
         // before anything is.

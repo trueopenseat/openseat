@@ -5363,3 +5363,39 @@ fn a_galaxys_space_is_listed_with_its_galaxy() {
         assert_eq!(shown.get("galaxy"), None);
     }
 }
+
+#[test]
+fn an_owner_text_cannot_steer_the_terminal() {
+    // Colours, a line of its own, a mark that turns the text round, and an
+    // invisible character: each is shown as a space.
+    let owner = "galaxy:a\u{1b}[31mb\nname: c\rd\u{202e}e\u{200b}f";
+    let shown = "galaxy:a [31mb name: c d e f";
+    let mut answer = serde_json::to_value(space(1, Some(4))).unwrap();
+    answer["owner"] = owner.into();
+    answer["owner_kind"] = "galaxy".into();
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces") {
+            let page = serde_json::json!({"items": [&answer], "next": null});
+            return Some(Reply::Json(200, page));
+        }
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return Some(Reply::Json(200, answer.clone()));
+        }
+        let none = serde_json::json!({"items": [], "next": null});
+        r.is("GET", "/api/v1/spaces/demo/instances")
+            .then(|| Reply::Json(200, none))
+    });
+    let home = Home::new();
+    let status = |args: &[&str]| run(home.signed_in(&mock).arg("status").args(args), "").expect(0);
+    let one = status(&["-s", "demo"]);
+    assert!(
+        one.stdout.contains(&format!("\nowner:    {shown}\n")),
+        "{one:#?}"
+    );
+    let list = status(&["--all"]);
+    assert_eq!(list.stdout.lines().count(), 2, "{list:#?}");
+    assert!(list.stdout.contains(&format!("  {shown}  ")), "{list:#?}");
+    // For a program the text is passed on as it is.
+    let json: serde_json::Value = status(&["-s", "demo", "--json"]).parse();
+    assert_eq!(json["space"]["owner"], owner);
+}
