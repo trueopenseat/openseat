@@ -548,6 +548,26 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.code, ErrorCode::RequestInvalid);
         assert_eq!(fake.asked(), ["images", "plan_on_image"]);
+
+        // The known exceptions: what the wrapper does not forward yet. P6 of
+        // the plan for uploaded programs forwards `check_binary` and empties
+        // this list; until then each uploaded program is refused here.
+        let not_forwarded = ["check_binary"];
+        let bundle = tempfile::tempdir().unwrap();
+        std::fs::write(bundle.path().join("app"), "\u{7f}ELF").unwrap();
+        fake.set_environments(Arc::new(openseat_exec::env::EnvBuilder::new(
+            openseat_types::paths::Layout::new(bundle.path().join("data"), "/run/x"),
+            openseat_exec::env::BuildSettings::default(),
+        )));
+        let check = |of: &dyn Environments| of.check_binary(bundle.path(), "app", 1);
+        let checked = check(&fake).unwrap_err();
+        assert_eq!(checked.code, ErrorCode::BinaryTooLarge);
+        let wrapped = check(&backend).unwrap_err();
+        assert_eq!(
+            wrapped.code != checked.code,
+            not_forwarded.contains(&"check_binary"),
+            "`check_binary` is forwarded now: take it off the list. {wrapped}"
+        );
     }
 
     /// [C22] A unit of a remote kind has no socket here: the wrapper binds

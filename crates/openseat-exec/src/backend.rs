@@ -662,6 +662,9 @@ pub struct EnvironmentSpec {
     /// toolchain and the digest of the sources. `Some` exactly for
     /// `EnvKind::RustCargo`.
     pub rust: Option<crate::env::rust_cargo::RustSpec>,
+    /// The uploaded program: the file of `bundle` to copy and what was found
+    /// when it was checked. `Some` exactly for `EnvKind::PrebuiltBinary`.
+    pub prebuilt: Option<crate::env::prebuilt::PrebuiltSpec>,
 }
 
 /// How a line of a kind's own report counts in `openseat-hub check`.
@@ -1955,6 +1958,22 @@ pub trait Environments: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Checks an uploaded program: the file `path` of the unpacked bundle, at
+    /// most `max` bytes, against the sandbox its instances get (RS-26). The
+    /// file is read and never run. A `binary.*` refusal says what to change.
+    ///
+    /// Refused where a kind does not state it: such a kind runs none. A
+    /// wrapper must forward it.
+    fn check_binary(
+        &self,
+        bundle_dir: &Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        let _ = (bundle_dir, path, max);
+        Err(crate::env::uploaded_program_refused())
+    }
+
     /// Whether the finished environment was built for another platform
     /// than this host's. `None` when there is no finished environment.
     fn platform_changed(&self, key: &str) -> Option<bool>;
@@ -2073,6 +2092,15 @@ impl Environments for EnvBuilder {
         Err(no_images())
     }
 
+    fn check_binary(
+        &self,
+        bundle_dir: &Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        EnvBuilder::check_binary(self, bundle_dir, path, max)
+    }
+
     fn platform_changed(&self, key: &str) -> Option<bool> {
         EnvBuilder::platform_changed(self, key)
     }
@@ -2130,6 +2158,15 @@ macro_rules! environments_of_backend {
             ) -> openseat_types::error::Result<$crate::backend::EnvironmentSpec> {
                 let _ = (plan, bundle_dir, space, steps, bundle, image);
                 Err($crate::backend::no_images())
+            }
+
+            fn check_binary(
+                &self,
+                bundle_dir: &std::path::Path,
+                path: &str,
+                max: u64,
+            ) -> openseat_types::error::Result<openseat_types::plan::CheckedBinary> {
+                self.env_builder().check_binary(bundle_dir, path, max)
             }
 
             fn platform_changed(&self, key: &str) -> Option<bool> {
