@@ -9,6 +9,8 @@ pub mod backends;
 pub mod claims;
 pub mod concurrency;
 pub mod crud;
+#[cfg(feature = "testing")]
+pub mod galaxies;
 pub mod hooks;
 pub mod host_accounts;
 pub mod images;

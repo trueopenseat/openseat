@@ -414,7 +414,10 @@ impl VariantRepo for PgStore {
         let mut failed = None;
         for space in spaces {
             let done = with_retry!(self, "purge_gone_variants", |tx| {
-                tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+                // A galaxy's space is a newer release's to clear up.
+                if !tx.guard_if_personal(sql(LOCK_SPACE).bind(&space)).await? {
+                    return Ok(End::Rollback(Vec::new()));
+                }
                 Ok(End::Commit(purge_space(tx, &space, now, before).await?))
             });
             match done {

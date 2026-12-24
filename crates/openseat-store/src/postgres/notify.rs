@@ -5,7 +5,7 @@ use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql, word};
 use crate::model::{
     DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed,
-    NotifyTold, NotifyWait, Owner, SpaceNotify,
+    NotifyTold, NotifyWait, SpaceNotify,
 };
 use crate::notify_body::{test, text};
 use crate::repo::{NotifyRepo, StoreError, StoreResult};
@@ -36,7 +36,7 @@ fn notify_from(row: &PgRow) -> StoreResult<SpaceNotify> {
         secret_ciphertext: get(row, "secret_ciphertext")?,
         on: word(row, "on_what", NotifyOn::parse)?,
         set_by: parsed_opt(row, "set_by")?,
-        owner: Owner::User(parsed(row, "owner_id")?),
+        owner: super::recorded_owner(row)?,
         suspended,
         failures: get(row, "failures")?,
         next_attempt_at: get(row, "next_attempt_at")?,
@@ -248,7 +248,7 @@ impl NotifyRepo for PgStore {
         with_retry!(self, "put_notify", |tx| {
             // The revision compared is that of a row that may not exist:
             // two first writes at once would both see none.
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let Some(owner) = tx
                 .optional(
                     sql("SELECT owner_id FROM spaces WHERE id = $1").bind(&id),
@@ -263,10 +263,13 @@ impl NotifyRepo for PgStore {
             if owner != given {
                 return Err(StoreError::Conflict.into());
             }
-            let current = tx
-                .optional(sql(NOTIFY).bind(&id), notify_from)
-                .await?
-                .map(|row| row.revision);
+            let current = tx.optional(sql(NOTIFY).bind(&id), notify_from).await?;
+            // This release cannot write another kind of owner over the one
+            // the row holds.
+            if let Some(row) = &current {
+                row.owner.refuse_elsewhere()?;
+            }
+            let current = current.map(|row| row.revision);
             if current.unwrap_or(0) != expected {
                 return Err(StoreError::Conflict.into());
             }
@@ -336,7 +339,7 @@ impl NotifyRepo for PgStore {
     ) -> StoreResult<bool> {
         let id = space.to_string();
         with_retry!(self, "clear_notify", |tx| {
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let current = tx
                 .optional(sql(NOTIFY).bind(&id), notify_from)
                 .await?

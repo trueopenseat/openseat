@@ -100,6 +100,7 @@ impl AddressRepo for SqliteStore {
             return Err(StoreError::Conflict);
         }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &alias.space_id.to_string()).await?;
         let stored = fetch_opt(
             sqlx::query("SELECT * FROM addresses WHERE id = ?").bind(alias.id.to_string()),
             &mut *tx,
@@ -165,6 +166,7 @@ impl AddressRepo for SqliteStore {
         now: Millis,
     ) -> StoreResult<Option<Address>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         let Some(alias) = fetch_opt(
             sqlx::query(
                 "SELECT * FROM addresses WHERE space_id = ? AND value = ?
@@ -213,6 +215,7 @@ impl AddressRepo for SqliteStore {
         now: Millis,
     ) -> StoreResult<Option<Address>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         let Some(address) = fetch_opt(
             sqlx::query("SELECT * FROM addresses WHERE space_id = ? AND value = ?")
                 .bind(space.to_string())

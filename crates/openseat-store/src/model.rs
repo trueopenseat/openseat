@@ -193,6 +193,27 @@ pub fn note_unknown_role_kind(kind: &str) -> bool {
     true
 }
 
+/// The spaces with an unknown owner noted so far, at most [`NOTED_LIMIT`].
+static NOTED_OWNERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes a space whose owner, or an owner recorded for it, is not one this
+/// release knows. True the first time this process sees the space, and then
+/// it logs it.
+pub fn note_unknown_owner(space: SpaceId) -> bool {
+    let Some(space) = first_time(&NOTED_OWNERS, &space.to_string()) else {
+        return false;
+    };
+    tracing::warn!(
+        "space.unknown_owner: the space {space} has an owner this release does not know. This \
+         member neither runs nor changes it."
+    );
+    true
+}
+
+/// Why a rule or a grant with a value of a newer release is refused.
+pub(crate) const NEWER_VALUE_NOT_WRITTEN: &str =
+    "this release does not write a rule bound to a galaxy or a control revision";
+
 /// The text of a role's kind, as the database holds it.
 pub fn role_kind_text(kind: RoleKind) -> &'static str {
     match kind {
@@ -476,6 +497,36 @@ impl Owner {
     /// account when a galaxy owns.
     pub fn is_user(&self, user: UserId) -> bool {
         self.user() == Some(user)
+    }
+
+    /// The owner a space's row holds: its account or its galaxy. Both or
+    /// neither is an owner this release does not know.
+    pub(crate) fn from_columns(owner: Option<&str>, galaxy: Option<&str>) -> Option<Owner> {
+        match (owner, galaxy) {
+            (Some(id), None) => id.parse().ok().map(Owner::User),
+            (None, Some(id)) => id.parse().ok().map(Owner::Galaxy),
+            _ => Some(Owner::Unknown),
+        }
+    }
+
+    /// The owner a grant's or a notification's row holds: a kind and an id.
+    /// The kind is `None` before the column was added, when every owner was
+    /// an account. `None` when the id is not one.
+    pub(crate) fn from_kind(kind: Option<&str>, id: &str) -> Option<Owner> {
+        match kind {
+            None | Some("user") => id.parse().ok().map(Owner::User),
+            Some("galaxy") => id.parse().ok().map(Owner::Galaxy),
+            Some(_) => Some(Owner::Unknown),
+        }
+    }
+
+    /// Refuses a write of a row this owner has when it is no account: this
+    /// release does not know all that the row holds (galaxies, DL-4).
+    pub(crate) fn refuse_elsewhere(&self) -> Result<(), StoreError> {
+        match self {
+            Owner::User(_) => Ok(()),
+            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::SpaceElsewhere),
+        }
     }
 
     /// The text of the column `owner_id`: only an account can own what

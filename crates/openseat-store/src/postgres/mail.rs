@@ -307,7 +307,7 @@ impl MailRepo for PgStore {
         with_retry!(self, "put_mail_settings", |tx| {
             // The revision compared is that of a row that may not exist:
             // two first writes at once would both see none.
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             if !space_exists(tx, &id).await? {
                 return Err(StoreError::NotFound.into());
             }

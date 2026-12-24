@@ -295,6 +295,18 @@ impl RoleRepo for SqliteStore {
         {
             return Err(StoreError::InUse);
         }
+        if kind == RoleKind::Space {
+            // What a galaxy's role gives on its spaces: a column of a
+            // newer release.
+            let given: Vec<Option<String>> =
+                fetch_list(sqlx::query("SELECT * FROM roles"), &mut *tx, |row| {
+                    super::get_added(row, "space_role")
+                })
+                .await?;
+            if given.iter().flatten().any(|role| role == key) {
+                return Err(StoreError::InUse);
+            }
+        }
         if let Some(replacement) = replace_with
             && (replacement == key || stored_role(&mut tx, kind, replacement).await?.is_none())
         {
@@ -346,6 +358,9 @@ impl RoleRepo for SqliteStore {
                             .map_err(map_error)?;
                     }
                 }
+                // A role belongs to the whole Hub, so the rules of a
+                // galaxy's spaces take the replacement too. A rule that is
+                // bound to its galaxy stays bound.
                 RoleKind::Space => {
                     sqlx::query("UPDATE access_rules SET role = ? WHERE role = ?")
                         .bind(replacement)

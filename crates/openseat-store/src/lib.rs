@@ -22,6 +22,8 @@ pub mod sqlite;
 #[cfg(feature = "testing")]
 pub mod testing_faults;
 #[cfg(feature = "testing")]
+pub mod testing_galaxies;
+#[cfg(feature = "testing")]
 pub mod testing_postgres;
 #[cfg(feature = "testing")]
 pub mod testing_roles;

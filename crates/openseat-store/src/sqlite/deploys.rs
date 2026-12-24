@@ -396,6 +396,7 @@ impl DeploymentRepo for SqliteStore {
         // the first. A deployment that following started is stored only
         // while the space still follows its source with the deployment's
         // user and has this commit as the one tried and not given up.
+        self.refuse_elsewhere(deployment.space_id).await?;
         let sql = format!(
             "INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
                 user_id, state, error_code, fault, version_id, finished_at, node_id,
@@ -694,6 +695,7 @@ impl DeploymentRepo for SqliteStore {
     async fn insert_version(&self, version: &Version) -> StoreResult<Version> {
         // One statement reads the highest number and stores the next, so
         // two inserts cannot take the same one.
+        self.refuse_elsewhere(version.space_id).await?;
         let number: Option<i64> = sqlx::query_scalar(
             "INSERT INTO versions (id, created_at, space_id, bundle_id, number, plan,
                 plan_version, definition_version, environment_id, interpreter_version,
@@ -773,6 +775,18 @@ impl DeploymentRepo for SqliteStore {
     async fn delete_version(&self, id: VersionId, now: Millis) -> StoreResult<()> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let space: Option<String> =
+            sqlx::query_scalar("SELECT space_id FROM versions WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if let Some(space) = space
+            && super::spaces::owned_elsewhere(&mut tx, &space).await?
+        {
+            // Kept, as one in use: the clean-up goes on without it.
+            return Err(StoreError::InUse);
+        }
         // `spaces.active_version_id` is not a declared reference, so the
         // database would not refuse this by itself.
         let active: Option<i64> =

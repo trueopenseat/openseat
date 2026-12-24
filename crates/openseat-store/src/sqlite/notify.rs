@@ -5,7 +5,7 @@ use super::{
 };
 use crate::model::{
     DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed,
-    NotifyTold, NotifyWait, Owner, SpaceNotify,
+    NotifyTold, NotifyWait, SpaceNotify,
 };
 use crate::notify_body::{test, text};
 use crate::repo::{NotifyRepo, StoreError, StoreResult};
@@ -33,7 +33,7 @@ fn notify_from(row: &SqliteRow) -> StoreResult<SpaceNotify> {
         secret_ciphertext: get(row, "secret_ciphertext")?,
         on: word(row, "on_what", NotifyOn::parse)?,
         set_by: parsed_opt(row, "set_by")?,
-        owner: Owner::User(parsed(row, "owner_id")?),
+        owner: super::recorded_owner(row)?,
         suspended,
         failures: get(row, "failures")?,
         next_attempt_at: get(row, "next_attempt_at")?,
@@ -261,6 +261,7 @@ impl NotifyRepo for SqliteStore {
         let id = notify.space_id.to_string();
         let given = notify.owner.stored()?;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &id).await?;
         let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM spaces WHERE id = ?")
             .bind(&id)
             .fetch_optional(&mut *tx)
@@ -274,12 +275,13 @@ impl NotifyRepo for SqliteStore {
         if owner != given {
             return Err(StoreError::Conflict);
         }
-        let current: Option<i64> =
-            sqlx::query_scalar("SELECT revision FROM space_notify WHERE space_id = ?")
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
+        let current = fetch_opt(sqlx::query(NOTIFY).bind(&id), &mut *tx, notify_from).await?;
+        // This release cannot write another kind of owner over the one the
+        // row holds.
+        if let Some(row) = &current {
+            row.owner.refuse_elsewhere()?;
+        }
+        let current = current.map(|row| row.revision);
         if current.unwrap_or(0) != expected {
             return Err(StoreError::Conflict);
         }
@@ -353,6 +355,7 @@ impl NotifyRepo for SqliteStore {
     ) -> StoreResult<bool> {
         let id = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &id).await?;
         let current: Option<(i64, Millis)> =
             sqlx::query_as("SELECT revision, created_at FROM space_notify WHERE space_id = ?")
                 .bind(&id)

@@ -26,6 +26,7 @@ impl ForeignBundleRepo for SqliteStore {
         max: usize,
     ) -> StoreResult<Vec<ForeignBundle>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &bundle.space_id.to_string()).await?;
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
             .bind(bundle.space_id.to_string())
             .fetch_optional(&mut *tx)
