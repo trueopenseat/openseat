@@ -6452,6 +6452,150 @@ async fn a_node_that_is_behind_is_named_only_to_who_may_read_the_status() {
     assert!(s.hub.store.leave_member(&node, false).await.unwrap());
 }
 
+/// AC-18, AC-51: no entries but the word `admin` add up to an
+/// administrator, so a credential with a mix of them acts on none.
+#[tokio::test]
+async fn a_mix_of_entries_acts_on_no_administrator() {
+    use openseat_types::permissions::RoleKind::Server;
+    let mut config = config();
+    config.groups_may_hold_admin = true;
+    let hub = hub_with(config).await;
+    let adm = hub.user("adm", ServerRole::Admin).await;
+    let adm2 = hub.user("adm2", ServerRole::Admin).await;
+    let vwr = hub.user("vwr", ServerRole::Viewer).await;
+    let auth = &hub.auth;
+    let admin = hub.principal(&adm).await;
+    auth.create_role(&admin, new_role(Server, "ops", &["server.status.read"]))
+        .await
+        .unwrap();
+    let admin = hub.principal(&adm).await;
+    let crew = hub.group("crew", &[&adm2]).await;
+    let admins = hub.group("admins", &[]).await;
+    let admins = auth
+        .set_group_role(&admin, admins.id, admins.revision, Some("admin"))
+        .await
+        .unwrap();
+    let credential = async |texts: &[&str]| {
+        let admin = hub.principal(&adm).await;
+        let issued = auth.create_token(&admin, asks(texts, None)).await.unwrap();
+        auth.authenticate_bearer(&issued.value, None).await.unwrap()
+    };
+    let mixed = credential(&["server-role:admin", "space-role:owner"]).await;
+    let exceeds = |what: &str, r: openseat_types::Result<()>| {
+        let e = r.expect_err(what);
+        assert_eq!(e.code, ErrorCode::RoleTargetExceeds, "{what}: {e}");
+    };
+    let disabled = |disabled| UserChange {
+        disabled: Some(disabled),
+        ..UserChange::default()
+    };
+    // The account, by each act on its identity.
+    exceeds(
+        "a password reset",
+        auth.reset_password(&mixed, adm2.id, adm2.revision)
+            .await
+            .map(|_| ()),
+    );
+    exceeds(
+        "an identity link",
+        auth.link_identity(&mixed, adm2.id, "corp", "s", false)
+            .await
+            .map(|_| ()),
+    );
+    exceeds(
+        "disabling",
+        auth.update_user(&mixed, adm2.id, adm2.revision, disabled(true))
+            .await
+            .map(|_| ()),
+    );
+    let off = auth
+        .update_user(&admin, adm2.id, adm2.revision, disabled(true))
+        .await
+        .unwrap();
+    exceeds(
+        "enabling",
+        auth.update_user(&mixed, adm2.id, off.revision, disabled(false))
+            .await
+            .map(|_| ()),
+    );
+    let on = auth
+        .update_user(&admin, adm2.id, off.revision, disabled(false))
+        .await
+        .unwrap();
+    // By a group: an administrator is not put in or taken out of one, and
+    // the role `admin` of a group is not taken away.
+    exceeds(
+        "leaving a group",
+        auth.update_group(&mixed, crew.id, crew.revision, "crew", &[])
+            .await
+            .map(|_| ()),
+    );
+    exceeds(
+        "a new group",
+        auth.create_group(&mixed, "new", &[adm2.id])
+            .await
+            .map(|_| ()),
+    );
+    exceeds(
+        "deleting the group",
+        auth.delete_group(&mixed, crew.id, crew.revision).await,
+    );
+    for (what, refused) in [
+        (
+            "the role of a group taken away",
+            auth.set_group_role(&mixed, admins.id, admins.revision, None)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "admin given to a group",
+            auth.set_group_role(&mixed, crew.id, crew.revision, Some("admin"))
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a member of a group that holds admin",
+            auth.update_group(&mixed, admins.id, admins.revision, "admins", &[vwr.id])
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a group that holds admin deleted",
+            auth.delete_group(&mixed, admins.id, admins.revision).await,
+        ),
+    ] {
+        let e = refused.expect_err(what);
+        assert_eq!(e.code, ErrorCode::RoleNotHeld, "{what}: {e}");
+    }
+    let now = hub.store.user(adm2.id).await.unwrap().unwrap();
+    assert_eq!(now, on);
+
+    // On an account that is no administrator it acts as before.
+    auth.reset_password(&mixed, vwr.id, vwr.revision)
+        .await
+        .unwrap();
+    // A token for another administrator is bounded by its entries (AC-37,
+    // the exception of AC-51): never the word `admin`.
+    let e = auth
+        .create_token(&mixed, asks(&["admin"], Some(&adm2)))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthForbidden, "{e}");
+    auth.create_token(&mixed, asks(&["server.status.read"], Some(&adm2)))
+        .await
+        .unwrap();
+
+    // The word, and a sign-in, act on an administrator.
+    let word = credential(&["admin"]).await;
+    auth.reset_password(&word, adm2.id, on.revision)
+        .await
+        .unwrap();
+    let on = hub.store.user(adm2.id).await.unwrap().unwrap();
+    auth.reset_password(&admin, adm2.id, on.revision)
+        .await
+        .unwrap();
+}
+
 /// A role made again under a name starts at revision 1, as the first one
 /// did: its key tells them apart.
 #[tokio::test]

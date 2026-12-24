@@ -470,8 +470,13 @@ pub fn may_give_space(actor_here: PermSet, role: PermSet) -> Result<(), Missing>
 /// Whether the target holds nothing the actor does not: its server
 /// permissions, reach and every-space set each lie within the actor's, and
 /// for an act on its identity, so does its set in every space of either.
+/// An administrator is within an administrator only: a credential whose
+/// entries add up to every permission still does not hold `admin` (AC-18).
 pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
     let (a, t) = (&actor.power, &target.power);
+    if t.admin && !a.admin {
+        return false;
+    }
     let server = a.server.is_superset(t.server)
         && a.reach.is_superset(t.reach)
         && a.every_space.is_superset(t.every_space);
@@ -961,6 +966,17 @@ pub(crate) mod tests {
         let admin_actor = holds(admin, owner);
         assert!(target_within(&admin_actor, &above, Act::Identity));
         assert!(target_within(&admin_actor, &actor, Act::Identity));
+        // Everything but the word `admin` is not an administrator (AC-18).
+        let mixed = holds(
+            Power {
+                admin: false,
+                ..admin
+            },
+            owner,
+        );
+        assert!(!target_within(&mixed, &admin_actor, Act::Other));
+        assert!(target_within(&mixed, &mixed, Act::Identity));
+        assert!(target_within(&admin_actor, &mixed, Act::Identity));
     }
 
     #[test]
