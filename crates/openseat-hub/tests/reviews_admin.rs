@@ -3034,6 +3034,25 @@ fn the_words_of_a_role_make_free_text_visible() {
 
 // ------------------------------------------ what the review of AC7 found
 
+impl World {
+    /// The accounts of a group as a sign-in at a provider sets them: the
+    /// group's revision does not move.
+    fn swap_member(&self, group: &str, out: &str, into: &str) {
+        let (out, into) = (self.user(out).unwrap().id, self.user(into).unwrap().id);
+        self.hub.runtime.block_on(async {
+            let store = &self.hub.app.store;
+            let before = store.group_by_name(group).await.unwrap().unwrap();
+            store.remove_group_member(before.id, out).await.unwrap();
+            store
+                .add_group_member(before.id, into, self.hub.app.now())
+                .await
+                .unwrap();
+            let after = store.group_by_name(group).await.unwrap().unwrap();
+            assert_eq!(after.revision, before.revision);
+        });
+    }
+}
+
 /// AC-20: a space role that a server role names is not deleted, with a
 /// replacement or without one, and no review of it is prepared.
 #[test]
@@ -3134,4 +3153,114 @@ fn the_delete_of_a_role_says_what_its_holders_gain_and_lose() {
     let text = w.page(&delete("opener")).text();
     assert!(text.contains("They lose space.logs.read: "), "{text}");
     assert!(!text.contains("They gain"), "{text}");
+}
+
+/// A role changed after the page was made may hold more than the page's
+/// reader knew: it is compared by its revision too.
+#[test]
+fn a_role_edited_in_between_is_not_the_one_a_review_noted() {
+    let w = world();
+    let _ = w.hub.person("vwr", "viewer");
+    w.hub.group("team", &["vwr"]);
+    w.make_deployer();
+    w.make_role(&json!({ "kind": "space", "name": "reader", "permissions": ["space.open"] }));
+    w.make_role(&json!({
+        "kind": "server", "name": "ops", "permissions": ["server.status.read"]
+    }));
+    w.make_role(&json!({
+        "kind": "server", "name": "auditor", "permissions": [], "every_space": "reader"
+    }));
+    for (n, (what, change, name, edited)) in [
+        (
+            "a group's role",
+            json!({ "kind": "group_role", "name": "team", "role": "ops" }),
+            "team",
+            ("server", "ops"),
+        ),
+        (
+            "an account's role",
+            json!({ "kind": "user_role", "name": "vwr", "role": "ops" }),
+            "vwr",
+            ("server", "ops"),
+        ),
+        (
+            "a new account's role",
+            json!({ "kind": "user_create", "name": "new", "role": "ops" }),
+            "new",
+            ("server", "ops"),
+        ),
+        (
+            "the replacement of a deleted role",
+            json!({
+                "kind": "role_delete", "role_kind": "space", "name": "deployer",
+                "replace_with": "reader"
+            }),
+            "deployer",
+            ("space", "reader"),
+        ),
+        (
+            "the reach of a new role",
+            json!({ "kind": "role_create", "role": {
+                "kind": "server", "name": "fresh", "permissions": [], "reach": "reader"
+            } }),
+            "fresh",
+            ("space", "reader"),
+        ),
+        (
+            "the every-space role of a new role",
+            json!({ "kind": "role_create", "role": {
+                "kind": "server", "name": "fresh", "permissions": [], "every_space": "reader"
+            } }),
+            "fresh",
+            ("space", "reader"),
+        ),
+        (
+            "the reach of a changed role",
+            json!({
+                "kind": "role_update", "role_kind": "server", "name": "auditor", "revision": 1,
+                "update": { "reach": "reader" }
+            }),
+            "auditor",
+            ("space", "reader"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = w.prepared(change);
+        let (kind, role) = edited;
+        let more = match (kind, n % 2) {
+            ("server", 0) => json!(["server.status.read", "server.users.read"]),
+            ("server", _) => json!(["server.status.read"]),
+            (_, 0) => json!(["space.open"]),
+            _ => json!(["space.open", "space.logs.read"]),
+        };
+        let revision = w.role(kind, role)["revision"].clone();
+        w.patch_role(kind, role, &json!({ "permissions": more }));
+        assert_ne!(w.role(kind, role)["revision"], revision, "{what}");
+        w.refused_as_changed(&id, name, what);
+    }
+    assert_eq!(w.role_of_group("team"), Value::Null);
+    assert_eq!(
+        w.user("vwr").unwrap().role,
+        openseat_store::model::ServerRole::Viewer
+    );
+    assert!(w.user("new").is_none());
+    assert_eq!(w.role("space", "deployer")["revision"], 1);
+    assert_eq!(w.role("server", "fresh"), Value::Null);
+    assert_eq!(w.role("server", "auditor")["revision"], 1);
+}
+
+#[test]
+fn a_member_changed_in_between_refuses_the_role_of_the_group() {
+    let w = world();
+    for name in ["mia", "ned", "pat"] {
+        let _ = w.hub.person(name, "viewer");
+    }
+    w.hub.group("team", &["mia", "ned"]);
+    let id = w.prepared(json!({ "kind": "group_role", "name": "team", "role": "publisher" }));
+    // As many members, and one of them another.
+    w.swap_member("team", "ned", "pat");
+    w.refused_as_changed(&id, "team", "a group with another member");
+    assert_eq!(w.role_of_group("team"), Value::Null);
 }

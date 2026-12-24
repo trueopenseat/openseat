@@ -288,7 +288,10 @@ and made again under its name), when the name of a new role is taken, and, for a
 delete, when the accounts, groups and rules that hold the role, the server
 roles that name it or the tokens that follow it are no longer the ones the page
 counted. The same holds for the role that `user_create`, `user_role` and
-`group_role` give, and for the space roles that a server role names. The page
+`group_role` give, for the role that takes the place of a deleted one, and for
+the space roles that a server role names: each is noted by its key and its
+revision. A `group_role` is refused too when the members of the group are other
+people than when it was prepared. The page
 lists at most 100 tokens and says how many more there are.
 
 ## The steps

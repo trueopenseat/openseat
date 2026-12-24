@@ -263,6 +263,10 @@ pub enum Stored {
         role: String,
         #[serde(default)]
         role_key: String,
+        /// The revision of that role: a role that was changed may hold more
+        /// than the person knew. A review of an older release has none.
+        #[serde(default)]
+        role_revision: Option<i64>,
     },
     /// An account's role changed; the account is noted by id and revision.
     UserRole {
@@ -273,6 +277,8 @@ pub enum Stored {
         role: String,
         #[serde(default)]
         role_key: String,
+        #[serde(default)]
+        role_revision: Option<i64>,
     },
     UserDisable {
         name: String,
@@ -370,9 +376,9 @@ pub enum Stored {
     /// A role made, as it would be: its permissions sorted, its reach said.
     RoleCreate {
         role: CreateRole,
-        /// The space roles it names, by name and key.
+        /// The space roles it names.
         #[serde(default)]
-        names: Vec<(String, String)>,
+        names: Vec<NotedRole>,
     },
     /// A role changed, on the key and the revision it had: what was asked,
     /// beside the role as it is and as it comes to be, and whom it reaches.
@@ -384,19 +390,19 @@ pub enum Stored {
         was: Shape,
         becomes: Shape,
         reaches: Reach,
-        /// The space roles the change names, by name and key.
+        /// The space roles the changed role names.
         #[serde(default)]
-        names: Vec<(String, String)>,
+        names: Vec<NotedRole>,
     },
     /// A role deleted, on the key and the revision it had, with the role
-    /// (name and key) that takes its place and what held it.
+    /// that takes its place and what held it.
     RoleDelete {
         role_kind: RoleKind,
         name: String,
         key: String,
         revision: i64,
         #[serde(default)]
-        replacement: Option<(String, String)>,
+        replacement: Option<NotedRole>,
         reaches: Reach,
         /// The role as it is, beside the one that takes its place: what its
         /// holders gain and lose.
@@ -415,8 +421,41 @@ pub enum Stored {
         role: Option<String>,
         #[serde(default)]
         role_key: Option<String>,
+        #[serde(default)]
+        role_revision: Option<i64>,
         members: u64,
+        /// The ids of the members, sorted: a sign-in at a provider changes
+        /// them, and the group's revision does not move.
+        #[serde(default)]
+        member_ids: Option<Vec<String>>,
     },
+}
+
+/// A role a change gives or names, as the review noted it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotedRole {
+    pub name: String,
+    pub key: String,
+    /// `None` is not compared.
+    #[serde(default)]
+    pub revision: Option<i64>,
+}
+
+impl NotedRole {
+    fn of(row: &RoleRow) -> Self {
+        Self {
+            name: row.name.clone(),
+            key: row.key.clone(),
+            revision: Some(row.revision),
+        }
+    }
+
+    /// The stored role, where it is still the one noted.
+    fn found(&self, row: Option<RoleRow>) -> Option<RoleRow> {
+        row.filter(|row| {
+            row.key == self.key && self.revision.is_none_or(|noted| noted == row.revision)
+        })
+    }
 }
 
 /// Whom a role reaches, as the review noted it.
@@ -507,18 +546,6 @@ impl Shape {
             reach: row.reach.as_ref().map(name_of),
             every_space: row.every_space.as_ref().map(name_of),
         })
-    }
-
-    /// The space roles it names, by name and key, from the row it is of.
-    fn names(&self, row: &RoleRow) -> Vec<(String, String)> {
-        [
-            (&self.reach, &row.reach),
-            (&self.every_space, &row.every_space),
-        ]
-        .into_iter()
-        .filter_map(|(name, key)| Some((name.clone()?, key.clone()?)))
-        .filter(|(_, key)| key != "*")
-        .collect()
     }
 }
 
@@ -2258,12 +2285,34 @@ async fn group_named(app: &App, name: &str) -> Result<openseat_store::model::Gro
     })
 }
 
-/// The stored role a change names, and its key: any server role there is, by
-/// its name. A name no role has is `role.not_found`.
-fn server_role(app: &App, name: &str) -> Result<(StoredRole, String), Error> {
-    let role = super::users::server_named(app, name).map_err(error_of)?;
-    let key = role.key().map(|key| key.to_string()).unwrap_or_default();
-    Ok((role, key))
+/// The server role a change gives, as the store has it, with what the review
+/// notes of it: any server role there is, by its name. A name no role has is
+/// `role.not_found`.
+async fn server_role(app: &App, name: &str) -> Result<(StoredRole, NotedRole), Error> {
+    // The words of a refusal are those of the route.
+    super::users::server_named(app, name).map_err(error_of)?;
+    app.store
+        .role_by_name(RoleKind::Server, name)
+        .await?
+        .and_then(|row| Some((StoredRole::parse(&row.key)?, NotedRole::of(&row))))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::RoleNotFound,
+                format!("There is no server role named `{}`.", visible(name)),
+            )
+        })
+}
+
+/// The space roles that a server role names as its reach and as what it
+/// gives in every space, as the store has them.
+async fn roles_named_by(app: &App, role: &RoleRow) -> Result<Vec<NotedRole>, Error> {
+    let mut noted = Vec::new();
+    for key in [&role.reach, &role.every_space].into_iter().flatten() {
+        if let Some(row) = app.store.role(RoleKind::Space, key).await? {
+            noted.push(NotedRole::of(&row));
+        }
+    }
+    Ok(noted)
 }
 
 /// Whom a role reaches now.
@@ -2392,6 +2441,17 @@ async fn member_names(app: &App, group: &openseat_store::model::Group) -> Result
     Ok(members)
 }
 
+/// The ids of the members a group has now, sorted.
+async fn member_ids(app: &App, group: &openseat_store::model::Group) -> Result<Vec<String>, Error> {
+    let mut ids: Vec<String> = member_names(app, group)
+        .await?
+        .into_iter()
+        .map(|who| who.id)
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
 /// Prepares the review of one change to an account, a group, a role, an
 /// integration, a backend or a node (D4a, D4b, roles AC7). The person must
 /// hold the permission of the change's route and have signed in afresh within
@@ -2434,21 +2494,22 @@ async fn create_admin(
     if let ReviewChange::UserCreate { role, .. } | ReviewChange::UserRole { role, .. } =
         &body.changes[0]
     {
-        server_role(app, role)?;
+        server_role(app, role).await?;
     }
     // What the person may give, not what the dashboard's token may do.
     let person = caller.p.as_the_person();
     let id = app.auth.new_review_id()?;
     let (stored, name, revision) = match &body.changes[0] {
         ReviewChange::UserCreate { name, email, role } => {
-            let (given, role_key) = server_role(app, role)?;
+            let (given, noted) = server_role(app, role).await?;
             app.auth.check_new_user(&person, name, given).await?;
             (
                 Stored::UserCreate {
                     name: name.clone(),
                     email: email.clone(),
                     role: role.clone(),
-                    role_key,
+                    role_key: noted.key,
+                    role_revision: noted.revision,
                 },
                 name.clone(),
                 0,
@@ -2456,7 +2517,7 @@ async fn create_admin(
         }
         ReviewChange::UserRole { name, role } => {
             let user = user_named(app, name).await?;
-            let (given, role_key) = server_role(app, role)?;
+            let (given, noted) = server_role(app, role).await?;
             if user.role == given {
                 return Err(bad(format!(
                     "The account {} has the role {} already.",
@@ -2483,7 +2544,8 @@ async fn create_admin(
                     revision: user.revision,
                     was: super::users::server_name(app, user.role).map_err(error_of)?,
                     role: role.clone(),
-                    role_key,
+                    role_key: noted.key,
+                    role_revision: noted.revision,
                 },
                 name.clone(),
                 user.revision,
@@ -2827,7 +2889,7 @@ async fn create_admin(
             let shape = Shape::of(app, &row)?;
             (
                 Stored::RoleCreate {
-                    names: shape.names(&row),
+                    names: roles_named_by(app, &row).await?,
                     role: CreateRole {
                         kind: row.kind,
                         name: shape.name,
@@ -2868,7 +2930,7 @@ async fn create_admin(
                     revision: planned.was.revision,
                     update: update.clone(),
                     was: Shape::of(app, &planned.was)?,
-                    names: becomes.names(&planned.becomes),
+                    names: roles_named_by(app, &planned.becomes).await?,
                     becomes,
                     reaches: reach_of(app, &planned.was).await?,
                 },
@@ -2896,7 +2958,7 @@ async fn create_admin(
                     name: planned.role.name.clone(),
                     key: planned.role.key.clone(),
                     revision: planned.role.revision,
-                    replacement: planned.replacement.map(|r| (r.name, r.key)),
+                    replacement: planned.replacement.as_ref().map(NotedRole::of),
                     reaches: reach_of(app, &planned.role).await?,
                 },
                 planned.role.name,
@@ -2910,8 +2972,8 @@ async fn create_admin(
                 .check_group_role(&person, group.id, role.as_deref())
                 .await?;
             let was = role_of_group(app, &group).await?;
-            let given = given.map(|row| (row.name, row.key));
-            if was.as_ref() == given.as_ref().map(|(name, _)| name) {
+            let given = given.map(|row| NotedRole::of(&row));
+            if was.as_ref() == given.as_ref().map(|role| &role.name) {
                 return Err(bad(match &was {
                     Some(role) => format!(
                         "The group {} has the server role {} already.",
@@ -2922,16 +2984,18 @@ async fn create_admin(
                 })
                 .into());
             }
-            let (role, role_key) = given.unzip();
+            let members = member_ids(app, &group).await?;
             (
                 Stored::GroupRole {
                     name: name.clone(),
                     id: group.id.to_string(),
                     revision: group.revision,
                     was,
-                    role,
-                    role_key,
-                    members: app.store.list_group_members(group.id).await?.len() as u64,
+                    role: given.as_ref().map(|role| role.name.clone()),
+                    role_key: given.as_ref().map(|role| role.key.clone()),
+                    role_revision: given.and_then(|role| role.revision),
+                    members: members.len() as u64,
+                    member_ids: Some(members),
                 },
                 name.clone(),
                 group.revision,
@@ -2988,19 +3052,14 @@ async fn create_admin(
     Ok(created(&to_api(&row, now)?))
 }
 
-/// Whether the role of this name is still the one the review noted: the name
-/// stands for a role with the noted key.
+/// The role the review noted, if its name still stands for it: the same key
+/// and, where one was noted, the same revision.
 async fn role_as_noted(
     app: &App,
     kind: RoleKind,
-    name: &str,
-    key: &str,
+    noted: &NotedRole,
 ) -> Result<Option<RoleRow>, Error> {
-    Ok(app
-        .store
-        .role_by_name(kind, name)
-        .await?
-        .filter(|row| row.key == key))
+    Ok(noted.found(app.store.role_by_name(kind, &noted.name).await?))
 }
 
 /// Makes the one change of a review of an account or a group, as the person,
@@ -3024,26 +3083,29 @@ async fn perform_admin(
     let account = |what: &str| changed(&format!("The account {}", visible(what)));
     let group_gone = |what: &str| changed(&format!("The group {}", visible(what)));
     let role_gone = |what: &str| changed(&format!("The role {}", visible(what)));
-    // The server role the review noted, by name and key. A review of an older
-    // release noted no key.
-    let noted_server_role = async |name: &str, key: &str| -> Result<StoredRole, Error> {
-        if !key.is_empty()
-            && role_as_noted(app, RoleKind::Server, name, key)
+    // The server role the review noted: the one the store has, never the one
+    // this node's memory has under the name, which may be older. A review of
+    // an older release noted no key.
+    let noted_server_role =
+        async |name: &str, key: &str, revision: Option<i64>| -> Result<StoredRole, Error> {
+            if key.is_empty() {
+                return Ok(server_role(app, name).await?.0);
+            }
+            let noted = NotedRole {
+                name: name.to_owned(),
+                key: key.to_owned(),
+                revision,
+            };
+            role_as_noted(app, RoleKind::Server, &noted)
                 .await?
-                .is_none()
-        {
-            return Err(role_gone(name));
-        }
-        Ok(server_role(app, name)?.0)
-    };
+                .and_then(|row| StoredRole::parse(&row.key))
+                .ok_or_else(|| role_gone(name))
+        };
     // Every space role a change names still stands for the one noted.
-    let names_as_noted = async |names: &[(String, String)]| -> Result<(), Error> {
-        for (name, key) in names {
-            if role_as_noted(app, RoleKind::Space, name, key)
-                .await?
-                .is_none()
-            {
-                return Err(role_gone(name));
+    let names_as_noted = async |names: &[NotedRole]| -> Result<(), Error> {
+        for noted in names {
+            if role_as_noted(app, RoleKind::Space, noted).await?.is_none() {
+                return Err(role_gone(&noted.name));
             }
         }
         Ok(())
@@ -3081,11 +3143,12 @@ async fn perform_admin(
             email,
             role,
             role_key,
+            role_revision,
         } => {
             if app.store.user_by_name(name).await?.is_some() {
                 return Err(account(name));
             }
-            let role = noted_server_role(role, role_key).await?;
+            let role = noted_server_role(role, role_key, *role_revision).await?;
             let made = app
                 .auth
                 .create_user(&person, name, email.as_deref(), role)
@@ -3101,12 +3164,13 @@ async fn perform_admin(
             revision,
             role,
             role_key,
+            role_revision,
             ..
         } => {
             let user = user_as_noted(app, name, id, *revision)
                 .await
                 .ok_or_else(|| account(name))?;
-            let role = noted_server_role(role, role_key).await?;
+            let role = noted_server_role(role, role_key, *role_revision).await?;
             app.auth
                 .update_user(
                     &person,
@@ -3226,16 +3290,21 @@ async fn perform_admin(
             names,
             ..
         } => {
-            role_as_noted(app, *role_kind, &was.name, key)
+            let noted = NotedRole {
+                name: was.name.clone(),
+                key: key.clone(),
+                revision: Some(*revision),
+            };
+            role_as_noted(app, *role_kind, &noted)
                 .await?
-                .filter(|row| row.revision == *revision)
                 .ok_or_else(|| role_gone(&was.name))?;
             names_as_noted(names).await?;
             app.auth
-                .update_role(
+                .update_noted_role(
                     &person,
                     *role_kind,
                     &was.name,
+                    key,
                     *revision,
                     role_change(update),
                 )
@@ -3252,9 +3321,13 @@ async fn perform_admin(
             reaches,
             ..
         } => {
-            let row = role_as_noted(app, *role_kind, name, key)
+            let noted = NotedRole {
+                name: name.clone(),
+                key: key.clone(),
+                revision: Some(*revision),
+            };
+            let row = role_as_noted(app, *role_kind, &noted)
                 .await?
-                .filter(|row| row.revision == *revision)
                 .ok_or_else(|| role_gone(name))?;
             // What holds it moves and the tokens go: they are the ones the
             // page listed.
@@ -3264,20 +3337,19 @@ async fn perform_admin(
                     visible(name)
                 )));
             }
-            if let Some((other, other_key)) = replacement
-                && role_as_noted(app, *role_kind, other, other_key)
-                    .await?
-                    .is_none()
+            if let Some(other) = replacement
+                && role_as_noted(app, *role_kind, other).await?.is_none()
             {
-                return Err(role_gone(other));
+                return Err(role_gone(&other.name));
             }
             app.auth
-                .delete_role(
+                .delete_noted_role(
                     &person,
                     *role_kind,
                     name,
-                    Some(*revision),
-                    replacement.as_ref().map(|(name, _)| name.as_str()),
+                    key,
+                    *revision,
+                    replacement.as_ref().map(|role| role.name.as_str()),
                 )
                 .await
                 .map_err(|e| role_moved(name, e))?;
@@ -3290,6 +3362,8 @@ async fn perform_admin(
             was,
             role,
             role_key,
+            role_revision,
+            member_ids: noted_members,
             ..
         } => {
             let group = app
@@ -3301,8 +3375,15 @@ async fn perform_admin(
             if role_of_group(app, &group).await? != *was {
                 return Err(group_gone(name));
             }
+            // Whom the change reaches: the members the page counted.
+            if let Some(noted) = noted_members
+                && member_ids(app, &group).await? != *noted
+            {
+                return Err(group_gone(name));
+            }
             if let Some(role) = role {
-                noted_server_role(role, role_key.as_deref().unwrap_or_default()).await?;
+                let key = role_key.as_deref().unwrap_or_default();
+                noted_server_role(role, key, *role_revision).await?;
             }
             app.auth
                 .set_group_role(&person, group.id, *revision, role.as_deref())
@@ -3959,7 +4040,7 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
             } => lines.extend(delete_role_words(
                 *role_kind,
                 name,
-                replacement.as_ref().map(|(name, _)| name.as_str()),
+                replacement.as_ref().map(|role| role.name.as_str()),
                 reaches,
                 change.as_ref(),
             )),
@@ -5948,6 +6029,7 @@ mod tests {
                 email: Some("d@example.test".into()),
                 role: "publisher".into(),
                 role_key: "publisher".into(),
+                role_revision: Some(1),
             }),
             "The account dora is created with the role publisher and the email address \
              d@example.test. It gets a one-time password, which the Hub shows once after you \
@@ -5961,6 +6043,7 @@ mod tests {
                 was: "viewer".into(),
                 role: "admin".into(),
                 role_key: "admin".into(),
+                role_revision: Some(1),
             }),
             "The role of the account dora (id i) changes from viewer to admin."
         );
@@ -6323,6 +6406,7 @@ mod tests {
                 email: None,
                 role: "viewer".into(),
                 role_key: "viewer".into(),
+                role_revision: Some(1),
             },
             "user_role" => Stored::UserRole {
                 name: "u".into(),
@@ -6331,6 +6415,7 @@ mod tests {
                 was: "viewer".into(),
                 role: "admin".into(),
                 role_key: "admin".into(),
+                role_revision: Some(1),
             },
             "user_disable" => Stored::UserDisable {
                 name: "u".into(),
@@ -6412,7 +6497,7 @@ mod tests {
                     reach: Some("viewer".into()),
                     every_space: None,
                 },
-                names: vec![("viewer".into(), "viewer".into())],
+                names: vec![noted("viewer")],
             },
             "role_update" => Stored::RoleUpdate {
                 role_kind: RoleKind::Space,
@@ -6440,9 +6525,19 @@ mod tests {
                 was: None,
                 role: Some("ops".into()),
                 role_key: Some("k".into()),
+                role_revision: Some(1),
                 members: 2,
+                member_ids: None,
             },
             _ => panic!("no sample of {kind}"),
+        }
+    }
+
+    fn noted(name: &str) -> NotedRole {
+        NotedRole {
+            name: name.into(),
+            key: name.into(),
+            revision: Some(1),
         }
     }
 
@@ -6576,10 +6671,16 @@ mod tests {
             ]);
             let read: Vec<Stored> = serde_json::from_value(old).unwrap();
             let [
-                Stored::UserCreate { role, role_key, .. },
+                Stored::UserCreate {
+                    role,
+                    role_key,
+                    role_revision: None,
+                    ..
+                },
                 Stored::UserRole {
                     role: other,
                     role_key: other_key,
+                    role_revision: None,
                     ..
                 },
             ] = &read[..]
@@ -6589,6 +6690,46 @@ mod tests {
             assert_eq!((role.as_str(), role_key.as_str()), (word, ""));
             assert_eq!((other.as_str(), other_key.as_str()), (word, ""));
         }
+    }
+
+    /// The role a review gives is the row the store has under the name, and
+    /// only if it is the one noted.
+    #[test]
+    fn a_noted_role_is_found_by_its_key_and_its_revision() {
+        let row = |key: &str, revision| RoleRow {
+            kind: RoleKind::Server,
+            key: key.into(),
+            name: "ops".into(),
+            description: String::new(),
+            permissions: openseat_store::model::RolePerms::Set(Default::default()),
+            reach: None,
+            every_space: None,
+            locked: false,
+            seeded: false,
+            revision,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let noted = |revision| NotedRole {
+            name: "ops".into(),
+            key: "k1".into(),
+            revision,
+        };
+        assert_eq!(NotedRole::of(&row("k1", 3)), noted(Some(3)));
+        assert_eq!(noted(Some(3)).found(Some(row("k1", 3))), Some(row("k1", 3)));
+        for (found, what) in [
+            (None, "gone"),
+            (Some(row("k2", 3)), "made again"),
+            (Some(row("k1", 4)), "edited"),
+        ] {
+            assert_eq!(noted(Some(3)).found(found), None, "{what}");
+        }
+        // Without a revision the key alone is compared.
+        assert_eq!(noted(None).found(Some(row("k1", 4))), Some(row("k1", 4)));
+        assert_eq!(noted(None).found(Some(row("k2", 4))), None);
+        let read: NotedRole =
+            serde_json::from_value(json!({ "name": "ops", "key": "k1" })).unwrap();
+        assert_eq!(read, noted(None));
     }
 
     #[test]
@@ -6647,7 +6788,7 @@ mod tests {
                 "2 tokens follow it: ci of pub-plain, night\\u{202e} of vwr.".to_owned(),
             ]
         );
-        let delete = |replacement: Option<(String, String)>, reaches| {
+        let delete = |replacement: Option<NotedRole>, reaches| {
             words(&[Stored::RoleDelete {
                 role_kind: RoleKind::Space,
                 name: "deployer".into(),
@@ -6664,7 +6805,7 @@ mod tests {
             }])
         };
         assert_eq!(
-            delete(Some(("viewer".into(), "viewer".into())), two(3)),
+            delete(Some(noted("viewer")), two(3)),
             [
                 "The space role deployer is deleted.",
                 "The space role viewer takes its place: 1 account, 0 groups, 2 access rules in \
@@ -6701,7 +6842,9 @@ mod tests {
                 was: was.map(str::to_owned),
                 role: role.map(str::to_owned),
                 role_key: None,
+                role_revision: None,
                 members,
+                member_ids: None,
             }])
         };
         assert_eq!(

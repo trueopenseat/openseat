@@ -624,12 +624,42 @@ impl<S: Store + Clone + 'static> Auth<S> {
         revision: i64,
         change: RoleChange,
     ) -> Result<RoleRow> {
+        self.update_role_of(actor, kind, name, None, revision, change)
+            .await
+    }
+
+    /// As [`Auth::update_role`], for a caller who read the role's key: a
+    /// role made again under the name is another role, at the same revision
+    /// too (`conflict.revision`).
+    pub async fn update_noted_role(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        key: &str,
+        revision: i64,
+        change: RoleChange,
+    ) -> Result<RoleRow> {
+        self.update_role_of(actor, kind, name, Some(key), revision, change)
+            .await
+    }
+
+    async fn update_role_of(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        key: Option<&str>,
+        revision: i64,
+        change: RoleChange,
+    ) -> Result<RoleRow> {
         let PlannedChange {
             was: old,
             becomes: mut row,
         } = self
             .check_role_update(actor, kind, name, revision, &change)
             .await?;
+        of_key(&old, key)?;
         let (old_perms, permissions) = (old.permissions.set(kind), row.permissions.set(kind));
         row.updated_at = self.now();
         let store = &self.inner.store;
@@ -682,7 +712,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         name: &str,
         replace_with: Option<&str>,
     ) -> Result<PlannedDelete> {
-        self.plan_role_delete(actor, kind, name, None, replace_with)
+        self.plan_role_delete(actor, kind, name, None, None, replace_with)
             .await
     }
 
@@ -691,6 +721,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         actor: &Principal,
         kind: RoleKind,
         name: &str,
+        key: Option<&str>,
         revision: Option<i64>,
         replace_with: Option<&str>,
     ) -> Result<PlannedDelete> {
@@ -699,6 +730,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(role) = store.role_by_name(kind, name).await.map_err(db)? else {
             return Err(not_found("role with this name"));
         };
+        of_key(&role, key)?;
         if let Some(revision) = revision {
             crate::admin::at_revision(role.revision, revision)?;
         }
@@ -791,12 +823,40 @@ impl<S: Store + Clone + 'static> Auth<S> {
         revision: Option<i64>,
         replace_with: Option<&str>,
     ) -> Result<Moved> {
+        self.delete_role_of(actor, kind, name, None, revision, replace_with)
+            .await
+    }
+
+    /// As [`Auth::delete_role`], for a caller who read the role: its key
+    /// and its revision must be the ones read (`conflict.revision`).
+    pub async fn delete_noted_role(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        key: &str,
+        revision: i64,
+        replace_with: Option<&str>,
+    ) -> Result<Moved> {
+        self.delete_role_of(actor, kind, name, Some(key), Some(revision), replace_with)
+            .await
+    }
+
+    async fn delete_role_of(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        key: Option<&str>,
+        revision: Option<i64>,
+        replace_with: Option<&str>,
+    ) -> Result<Moved> {
         let PlannedDelete {
             role,
             held,
             replacement,
         } = self
-            .plan_role_delete(actor, kind, name, revision, replace_with)
+            .plan_role_delete(actor, kind, name, key, revision, replace_with)
             .await?;
         let store = &self.inner.store;
         let written = store
@@ -954,6 +1014,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 why.join("; ")
             ),
         )
+    }
+}
+
+/// Refuses a role that is not the one with this key.
+fn of_key(role: &RoleRow, key: Option<&str>) -> Result<()> {
+    match key {
+        Some(key) if key != role.key => Err(db(StoreError::Conflict)),
+        _ => Ok(()),
     }
 }
 

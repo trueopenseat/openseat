@@ -6451,3 +6451,64 @@ async fn a_node_that_is_behind_is_named_only_to_who_may_read_the_status() {
     }
     assert!(s.hub.store.leave_member(&node, false).await.unwrap());
 }
+
+/// A role made again under a name starts at revision 1, as the first one
+/// did: its key tells them apart.
+#[tokio::test]
+async fn a_noted_role_is_not_the_one_made_again_under_its_name() {
+    use crate::RoleChange;
+    use openseat_store::repo::RoleRepo as _;
+    use openseat_types::permissions::RoleKind::Space;
+    let hub = hub().await;
+    let adm = hub.user("adm", ServerRole::Admin).await;
+    let admin = hub.principal(&adm).await;
+    let auth = &hub.auth;
+    let role = || new_role(Space, "reader", &["space.open"]);
+    let first = auth.create_role(&admin, role()).await.unwrap();
+    auth.delete_role(&admin, Space, "reader", None, None)
+        .await
+        .unwrap();
+    let second = auth.create_role(&admin, role()).await.unwrap();
+    assert_eq!(first.revision, second.revision);
+    assert_ne!(first.key, second.key);
+    let change = || RoleChange {
+        description: Some("Another.".into()),
+        ..RoleChange::default()
+    };
+    let e = auth
+        .update_noted_role(
+            &admin,
+            Space,
+            "reader",
+            &first.key,
+            first.revision,
+            change(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ConflictRevision, "{e}");
+    let e = auth
+        .delete_noted_role(&admin, Space, "reader", &first.key, first.revision, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ConflictRevision, "{e}");
+    let now = hub.store.role_by_name(Space, "reader").await.unwrap();
+    assert_eq!(now.unwrap(), second);
+    // The one that was read is changed and deleted.
+    let changed = auth
+        .update_noted_role(
+            &admin,
+            Space,
+            "reader",
+            &second.key,
+            second.revision,
+            change(),
+        )
+        .await
+        .unwrap();
+    auth.delete_noted_role(&admin, Space, "reader", &second.key, changed.revision, None)
+        .await
+        .unwrap();
+    let now = hub.store.role_by_name(Space, "reader").await.unwrap();
+    assert!(now.is_none());
+}

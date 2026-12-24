@@ -411,6 +411,14 @@ pub async fn decide(
         Ok(proof) => proof,
         Err(response) => return response,
     };
+    // The proof takes its time (a password, the host's PAM): what the person
+    // holds is read again after it, by the same session.
+    let Some(p) = signed_in(&app, &ctx, &headers)
+        .await
+        .filter(|now| now.session == Some(session))
+    else {
+        return to_sign_in(&id);
+    };
     let used = match app.store.use_review(&id, session, app.now()).await {
         Ok(used) => used,
         Err(e) => {
