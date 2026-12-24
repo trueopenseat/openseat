@@ -196,7 +196,9 @@ impl Policy {
             .map(|i| i.path.clone())
             .collect();
         Ok(Self {
-            layout: Layout::new(&config.server.data_dir, run_dir).with_prefix(prefix),
+            layout: Layout::new(&config.server.data_dir, run_dir)
+                .with_prefix(prefix)
+                .with_volumes_dir(config.volumes_dir()),
             run_dir: run_dir.to_path_buf(),
             hub: Owner { uid, gid },
             uid_range: (first, last),
@@ -463,6 +465,11 @@ fn subject(prefix: &Prefix, operation: &Operation) -> Option<String> {
         | Operation::SpaceDataEmpty { space_id }
         | Operation::HandOverSpace { space_id }
         | Operation::TakeSpace { space_id } => format!("space {space_id}"),
+        Operation::VolumeCreate { volume_id, .. }
+        | Operation::VolumeResize { volume_id, .. }
+        | Operation::VolumeMeasure { volume_id }
+        | Operation::VolumeRemove { volume_id }
+        | Operation::VolumeQuota { volume_id, .. } => format!("volume {volume_id}"),
         Operation::StartRun { instance_id, .. }
         | Operation::RunStatus { instance_id, .. }
         | Operation::FinishRun { instance_id, .. }
@@ -477,6 +484,14 @@ fn subject(prefix: &Prefix, operation: &Operation) -> Option<String> {
         }
         Operation::List | Operation::Probe {} => return None,
     })
+}
+
+/// What this release answers to every request with a volume (GX-65).
+fn no_volumes_yet(operation: &Operation) -> Refusal {
+    Refusal::invalid(format!(
+        "`{}`: this release of the helper has no volumes yet",
+        operation.name()
+    ))
 }
 
 /// Whether the operation names a Hub socket directory (version 2).
@@ -679,6 +694,13 @@ impl Helper {
             .validate(&self.policy.validation())
             .map_err(Refusal::invalid)?;
         match operation {
+            // Before the starts: a unit whose volumes were left out would
+            // write into its own `/mnt` as if they were there.
+            Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. }
+                if !volumes.is_empty() =>
+            {
+                Err(no_volumes_yet(operation))
+            }
             Operation::StartInstance { .. } => self.start_instance(operation),
             Operation::StartBuild { .. } => self.start_build(operation),
             Operation::StartResolve { .. } => self.start_resolve(operation),
@@ -740,6 +762,11 @@ impl Helper {
                 deadline_ms,
                 grace_ms,
             } => self.set_deadline(unit, *deadline_ms, *grace_ms),
+            Operation::VolumeCreate { .. }
+            | Operation::VolumeResize { .. }
+            | Operation::VolumeMeasure { .. }
+            | Operation::VolumeRemove { .. }
+            | Operation::VolumeQuota { .. } => Err(no_volumes_yet(operation)),
         }
     }
 
@@ -985,6 +1012,7 @@ impl Helper {
             network,
             env_file: _,
             hub_socket_dir,
+            volumes: _,
         } = operation
         else {
             unreachable!("called for `start_instance` only");
