@@ -913,10 +913,9 @@ mod tests {
         // `admin` now; reviews ask the evaluation when they carry it out
         // (the review's own rule for a person's sign-in).
         ("mod.rs", "rules::holds_admin(&p.subject())"),
-        // The name of a server role in the words of a review's change.
-        ("reviews.rs", "ServerRole::Admin => \"administrator\""),
-        // Fixtures of tests that make an administrator.
-        ("reviews.rs", "role: ServerRole::Admin,"),
+        // The role asked for an account compared with the one it has: a
+        // change that changes nothing.
+        ("reviews.rs", "user.role == given"),
         // A rule's role compared with the earlier one of the same principal.
         ("reviews.rs", "was.role != rule.role"),
         // The `role` of a loss of the status reads (a stage of the node),

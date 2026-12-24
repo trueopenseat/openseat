@@ -27,11 +27,14 @@ use openseat_auth::Principal;
 use openseat_auth::access as rules;
 use openseat_auth::admin::UserChange;
 use openseat_auth::proof::ReviewProof;
+use openseat_auth::{NewRole, RoleChange};
 use openseat_store::model::Review as Row;
+use openseat_store::model::{RoleRow, ServerRole as StoredRole};
 use openseat_store::repo::{
     AccessRepo, BackendRepo, DeploymentRepo, GroupRepo, IntegrationRepo, NotifyRepo, ReviewRepo,
-    SessionRepo, SpaceRepo, UserRepo,
+    RoleRepo, SessionRepo, SpaceRepo, UserRepo,
 };
+use openseat_types::api::PrincipalKind;
 use openseat_types::api::Timestamp;
 use openseat_types::api::access::AccessRule;
 use openseat_types::api::access::PutAccess;
@@ -46,14 +49,14 @@ use openseat_types::api::reviews::{
     MAX_CHANGES, MAX_WAITING, ObjectKind, PrepareReview, REVIEW_SECS, Review, ReviewChange,
     ReviewObject, ReviewState, Strength, is_simple_return,
 };
+use openseat_types::api::roles::{CreateRole, MAX_LISTED_TOKENS, UpdateRole};
 use openseat_types::api::schedules::SetSchedule;
 use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::{self as types, Route};
-use openseat_types::api::{PrincipalKind, ServerRole};
 use openseat_types::id::SpaceName;
-use openseat_types::permissions::Perm;
+use openseat_types::permissions::{CATALOGUE, Perm, RoleKind};
 use openseat_types::project::Visibility;
 use openseat_types::schedule::Missed;
 use openseat_types::settings::{
@@ -254,15 +257,22 @@ pub enum Stored {
         name: String,
         #[serde(default)]
         email: Option<String>,
-        role: ServerRole,
+        /// The role by its name, and the key the name stood for when the
+        /// review was prepared. A review of an older release has no key: it
+        /// is then not compared.
+        role: String,
+        #[serde(default)]
+        role_key: String,
     },
     /// An account's role changed; the account is noted by id and revision.
     UserRole {
         name: String,
         id: String,
         revision: i64,
-        was: ServerRole,
-        role: ServerRole,
+        was: String,
+        role: String,
+        #[serde(default)]
+        role_key: String,
     },
     UserDisable {
         name: String,
@@ -357,6 +367,155 @@ pub enum Stored {
         #[serde(default)]
         instances: Option<u32>,
     },
+    /// A role made, as it would be: its permissions sorted, its reach said.
+    RoleCreate {
+        role: CreateRole,
+        /// The space roles it names, by name and key.
+        #[serde(default)]
+        names: Vec<(String, String)>,
+    },
+    /// A role changed, on the key and the revision it had: what was asked,
+    /// beside the role as it is and as it comes to be, and whom it reaches.
+    RoleUpdate {
+        role_kind: RoleKind,
+        key: String,
+        revision: i64,
+        update: UpdateRole,
+        was: Shape,
+        becomes: Shape,
+        reaches: Reach,
+        /// The space roles the change names, by name and key.
+        #[serde(default)]
+        names: Vec<(String, String)>,
+    },
+    /// A role deleted, on the key and the revision it had, with the role
+    /// (name and key) that takes its place and what held it.
+    RoleDelete {
+        role_kind: RoleKind,
+        name: String,
+        key: String,
+        revision: i64,
+        #[serde(default)]
+        replacement: Option<(String, String)>,
+        reaches: Reach,
+    },
+    /// A group's server role set or taken away, on the group's id and
+    /// revision.
+    GroupRole {
+        name: String,
+        id: String,
+        revision: i64,
+        #[serde(default)]
+        was: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        role_key: Option<String>,
+        members: u64,
+    },
+}
+
+/// Whom a role reaches, as the review noted it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reach {
+    pub users: u64,
+    pub groups: u64,
+    pub rules: u64,
+    pub spaces: u64,
+    /// How many tokens follow it, and at most a hundred of them.
+    pub tokens: u64,
+    pub followers: Vec<Follower>,
+    /// For the space role `viewer`: the spaces open to all users or to
+    /// everyone, which give it to whoever opens them (AC-13).
+    #[serde(default)]
+    pub open_spaces: Option<u64>,
+    /// The server roles that name a space role as their reach or as what
+    /// they give in every space, by name and key.
+    #[serde(default)]
+    pub named_by: Vec<(String, String)>,
+}
+
+/// A token that follows a role: its id, for the comparison, and what the
+/// words say of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Follower {
+    pub id: String,
+    pub label: String,
+    pub user: String,
+}
+
+impl Reach {
+    /// Whether the same accounts, groups and rules are counted, the same
+    /// tokens follow and the same roles name it. A label or a name is only
+    /// words.
+    fn same_as(&self, other: &Reach) -> bool {
+        let ids = |r: &Reach| -> Vec<String> { r.followers.iter().map(|f| f.id.clone()).collect() };
+        let keys = |r: &Reach| -> std::collections::BTreeSet<String> {
+            r.named_by.iter().map(|(_, k)| k.clone()).collect()
+        };
+        (
+            self.users,
+            self.groups,
+            self.rules,
+            self.spaces,
+            self.tokens,
+        ) == (
+            other.users,
+            other.groups,
+            other.rules,
+            other.spaces,
+            other.tokens,
+        ) && ids(self) == ids(other)
+            && keys(self) == keys(other)
+    }
+}
+
+/// A role's shape in words: names, not keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shape {
+    pub name: String,
+    pub description: String,
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub reach: Option<String>,
+    #[serde(default)]
+    pub every_space: Option<String>,
+}
+
+impl Shape {
+    /// The role with the names its keys stand for now.
+    fn of(app: &App, row: &RoleRow) -> Result<Shape, Error> {
+        let roles = app.auth.roles()?;
+        let name_of = |key: &String| match roles.space(key) {
+            Some(entry) => entry.name.clone(),
+            None => key.clone(),
+        };
+        Ok(Shape {
+            name: row.name.clone(),
+            description: row.description.clone(),
+            permissions: row
+                .permissions
+                .set(row.kind)
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            reach: row.reach.as_ref().map(name_of),
+            every_space: row.every_space.as_ref().map(name_of),
+        })
+    }
+
+    /// The space roles it names, by name and key, from the row it is of.
+    fn names(&self, row: &RoleRow) -> Vec<(String, String)> {
+        [
+            (&self.reach, &row.reach),
+            (&self.every_space, &row.every_space),
+        ]
+        .into_iter()
+        .filter_map(|(name, key)| Some((name.clone()?, key.clone()?)))
+        .filter(|(_, key)| key != "*")
+        .collect()
+    }
 }
 
 /// What a review of a new integration shows of it: all of the request but
@@ -445,8 +604,8 @@ fn who_list(list: &[Who]) -> String {
 }
 
 impl Stored {
-    /// The account or group an administration change is of, by kind and
-    /// name; `None` for a change of a space.
+    /// The account, group, role or other object an administration change is
+    /// of, by kind and name; `None` for a change of a space.
     pub fn object(&self) -> Option<ReviewObject> {
         let (kind, name) = match self {
             Stored::UserCreate { name, .. }
@@ -456,7 +615,13 @@ impl Stored {
             | Stored::UserResetPassword { name, .. } => (ObjectKind::User, name),
             Stored::GroupCreate { name, .. }
             | Stored::GroupMembers { name, .. }
-            | Stored::GroupDelete { name, .. } => (ObjectKind::Group, name),
+            | Stored::GroupDelete { name, .. }
+            | Stored::GroupRole { name, .. } => (ObjectKind::Group, name),
+            Stored::RoleCreate { role, .. } => (ObjectKind::Role, &role.name),
+            // The name the role has when the review is prepared, also where
+            // the change renames it.
+            Stored::RoleUpdate { was, .. } => (ObjectKind::Role, &was.name),
+            Stored::RoleDelete { name, .. } => (ObjectKind::Role, name),
             Stored::IntegrationCreate { facts, .. } => (ObjectKind::Integration, &facts.name),
             Stored::IntegrationUpdate { name, .. } | Stored::IntegrationDelete { name, .. } => {
                 (ObjectKind::Integration, name)
@@ -922,8 +1087,8 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             | Stored::SourceUnfollow { .. }
             | Stored::MailSet { .. }
             | Stored::NotifyClear { .. } => Strength::Confirm,
-            // Every change of an account or a group is strong (design §5, C7):
-            // it decides who may do what on the Hub.
+            // Every change of an account, a group or a role is strong (design
+            // §5, C7): it decides who may do what on the Hub.
             _ => Strength::Strong,
         })
         .max()
@@ -974,17 +1139,28 @@ async fn principal_id(
     })
 }
 
+/// The user or group of a rule, by the id a review noted.
+fn rule_principal(kind: PrincipalKind, id: &str) -> Option<openseat_store::model::Principal> {
+    use openseat_store::model::Principal as Of;
+    match kind {
+        PrincipalKind::User => id.parse().ok().map(Of::User),
+        PrincipalKind::Group => id.parse().ok().map(Of::Group),
+    }
+}
+
 /// The access change as words, from the access the space has: what the
 /// review shows is what it makes (DB-26 (1)).
 async fn access_stored(
     app: &App,
+    caller: &Caller,
     space: &openseat_store::model::Space,
     rules: Vec<openseat_store::model::AccessRule>,
     visibility: Visibility,
     target: &[AccessRule],
 ) -> Result<Stored, super::ApiError> {
+    let mut roles = Vec::with_capacity(target.len());
     for rule in target {
-        super::access::space_named(app, &rule.role)?;
+        roles.push(super::access::space_named(app, &rule.role)?);
     }
     let current = super::access::access_out(app, space, rules).await?;
     for (i, rule) in target.iter().enumerate() {
@@ -1061,6 +1237,26 @@ async fn access_stored(
     if shown.is_empty() {
         return Err(bad("the access in this change is the access the space has").into());
     }
+    // What setting it would refuse the person is refused now: a rule given,
+    // changed or taken away that holds more than they do (AC-18).
+    let mut wanted = Vec::with_capacity(target.len());
+    for (rule, role) in target.iter().zip(roles) {
+        let found = noted
+            .iter()
+            .find(|n| n.kind == rule.principal_kind && n.name == rule.principal)
+            .and_then(|n| rule_principal(n.kind, &n.id));
+        let Some(principal) = found else {
+            return Err(bad(format!(
+                "a rule of this review names {}, which has no id",
+                visible(&rule.principal)
+            ))
+            .into());
+        };
+        wanted.push((principal, role));
+    }
+    app.auth
+        .check_access(&caller.p.as_the_person(), space.id, visibility, &wanted)
+        .await?;
     Ok(Stored::Access {
         visibility,
         rules: target.to_vec(),
@@ -1298,14 +1494,18 @@ fn needs_of_stored(change: &Stored) -> Vec<ChangeNeed> {
         | Stored::UserDisable { .. }
         | Stored::UserEnable { .. }
         | Stored::UserResetPassword { .. } => ChangeNeed::Server(Perm::ServerUsersManage),
-        Stored::GroupCreate { .. } | Stored::GroupMembers { .. } | Stored::GroupDelete { .. } => {
-            ChangeNeed::Server(Perm::ServerGroupsManage)
-        }
+        Stored::GroupCreate { .. }
+        | Stored::GroupMembers { .. }
+        | Stored::GroupDelete { .. }
+        | Stored::GroupRole { .. } => ChangeNeed::Server(Perm::ServerGroupsManage),
         Stored::IntegrationCreate { .. }
         | Stored::IntegrationUpdate { .. }
         | Stored::IntegrationDelete { .. } => ChangeNeed::Server(Perm::ServerIntegrationsManage),
         Stored::BackendState { .. } => ChangeNeed::Server(Perm::ServerBackendsManage),
         Stored::NodeDrain { .. } => ChangeNeed::Server(Perm::ServerNodesManage),
+        Stored::RoleCreate { .. } | Stored::RoleUpdate { .. } | Stored::RoleDelete { .. } => {
+            ChangeNeed::Server(Perm::ServerRolesManage)
+        }
     };
     vec![one]
 }
@@ -1608,7 +1808,15 @@ pub async fn create(
                     return Err(bad("a review changes the access of a space once").into());
                 }
                 access = Some(
-                    access_stored(&app, &space, granted.rules.clone(), *visibility, rules).await?,
+                    access_stored(
+                        &app,
+                        &caller,
+                        &space,
+                        granted.rules.clone(),
+                        *visibility,
+                        rules,
+                    )
+                    .await?,
                 );
             }
             ReviewChange::AddressAdd { value, domain } => {
@@ -1851,8 +2059,8 @@ pub async fn create(
             | ReviewChange::RoleDelete { .. }
             | ReviewChange::GroupRole { .. } => {
                 return Err(bad(
-                    "a change of an account, a group, an integration or a backend is the only \
-                     change of its review, and names no space",
+                    "a change of an account, a group, a role, an integration, a backend or a node \
+                     is the only change of its review, and names no space",
                 )
                 .into());
             }
@@ -2046,14 +2254,98 @@ async fn group_named(app: &App, name: &str) -> Result<openseat_store::model::Gro
     })
 }
 
-fn stored_role(role: ServerRole) -> Result<openseat_store::model::ServerRole, Error> {
-    super::users::role_in(role).map_err(error_of)
+/// The stored role a change names, and its key: any server role there is, by
+/// its name. A name no role has is `role.not_found`.
+fn server_role(app: &App, name: &str) -> Result<(StoredRole, String), Error> {
+    let role = super::users::server_named(app, name).map_err(error_of)?;
+    let key = role.key().map(|key| key.to_string()).unwrap_or_default();
+    Ok((role, key))
 }
 
-/// The role a review of an account names, one of the three every Hub has:
-/// any other name reads as unknown, and is refused.
-fn role_named(name: &str) -> ServerRole {
-    serde_json::from_value(name.into()).unwrap_or(ServerRole::Unknown)
+/// Whom a role reaches now.
+async fn reach_of(app: &App, role: &RoleRow) -> Result<Reach, Error> {
+    let held = app.store.role_use(role.kind, &role.key).await?;
+    let (tokens, count) = app
+        .store
+        .tokens_of_role(role.kind, &role.key, app.now(), MAX_LISTED_TOKENS as u32)
+        .await?;
+    let followers = app
+        .auth
+        .role_followers(&tokens)
+        .await
+        .into_iter()
+        .map(|f| Follower {
+            id: f.id.to_string(),
+            label: f.label,
+            user: f.user,
+        })
+        .collect();
+    let open_spaces = if role.kind == RoleKind::Space && role.key == "viewer" {
+        let open = app
+            .store
+            .list_spaces()
+            .await?
+            .iter()
+            .filter(|space| space.visibility != Visibility::Private)
+            .count();
+        Some(open as u64)
+    } else {
+        None
+    };
+    let mut named_by = Vec::new();
+    for (kind, key) in held.named_by {
+        if let Some(row) = app.store.role(kind, &key).await? {
+            named_by.push((row.name, row.key));
+        }
+    }
+    named_by.sort();
+    Ok(Reach {
+        users: held.users,
+        groups: held.groups,
+        rules: held.rules,
+        spaces: held.spaces,
+        tokens: count,
+        followers,
+        open_spaces,
+        named_by,
+    })
+}
+
+/// The name of the server role a group holds now, if it holds one.
+async fn role_of_group(
+    app: &App,
+    group: &openseat_store::model::Group,
+) -> Result<Option<String>, Error> {
+    let held = app.store.group_server_roles().await?;
+    let Some((_, key)) = held.into_iter().find(|(id, _)| *id == group.id) else {
+        return Ok(None);
+    };
+    Ok(app
+        .store
+        .role(RoleKind::Server, &key)
+        .await?
+        .map(|row| row.name))
+}
+
+fn new_role(role: &CreateRole) -> NewRole {
+    NewRole {
+        kind: role.kind,
+        name: role.name.clone(),
+        description: role.description.clone(),
+        permissions: role.permissions.clone(),
+        reach: role.reach.clone(),
+        every_space: role.every_space.clone(),
+    }
+}
+
+fn role_change(update: &UpdateRole) -> RoleChange {
+    RoleChange {
+        name: update.name.clone(),
+        description: update.description.clone(),
+        permissions: update.permissions.clone(),
+        reach: update.reach.clone(),
+        every_space: update.every_space.clone(),
+    }
 }
 
 /// The members of a group by name, in order, each an existing user, with
@@ -2096,11 +2388,12 @@ async fn member_names(app: &App, group: &openseat_store::model::Group) -> Result
     Ok(members)
 }
 
-/// Prepares the review of one change to an account, a group, an integration
-/// or a backend (D4a, D4b). The person must hold the permission of the
-/// change's route and have signed in afresh within 15 minutes (as for the
-/// reads of administrators, design C7); the change is refused now where the
-/// route would refuse it, or where it would change nothing.
+/// Prepares the review of one change to an account, a group, a role, an
+/// integration, a backend or a node (D4a, D4b, roles AC7). The person must
+/// hold the permission of the change's route and have signed in afresh within
+/// 15 minutes (as for the reads of administrators, design C7); the change is
+/// refused now where the route would refuse it, or where it would change
+/// nothing.
 async fn create_admin(
     app: &Arc<App>,
     caller: &Caller,
@@ -2110,14 +2403,15 @@ async fn create_admin(
 ) -> ApiResult<Response> {
     if body.space.is_some() {
         return Err(bad(
-            "a review of an account, a group, an integration or a backend names no space: it is \
-             a review of its own",
+            "a review of an account, a group, a role, an integration, a backend or a node names no \
+             space: it is a review of its own",
         )
         .into());
     }
     if body.changes.len() != 1 {
         return Err(bad(
-            "a review of an account, a group, an integration or a backend holds that one change",
+            "a review of an account, a group, a role, an integration, a backend or a node holds \
+             that one change",
         )
         .into());
     }
@@ -2136,22 +2430,21 @@ async fn create_admin(
     if let ReviewChange::UserCreate { role, .. } | ReviewChange::UserRole { role, .. } =
         &body.changes[0]
     {
-        stored_role(role_named(role))?;
+        server_role(app, role)?;
     }
     // What the person may give, not what the dashboard's token may do.
     let person = caller.p.as_the_person();
     let id = app.auth.new_review_id()?;
     let (stored, name, revision) = match &body.changes[0] {
         ReviewChange::UserCreate { name, email, role } => {
-            let role = role_named(role);
-            app.auth
-                .check_new_user(&person, name, stored_role(role)?)
-                .await?;
+            let (given, role_key) = server_role(app, role)?;
+            app.auth.check_new_user(&person, name, given).await?;
             (
                 Stored::UserCreate {
                     name: name.clone(),
                     email: email.clone(),
-                    role,
+                    role: role.clone(),
+                    role_key,
                 },
                 name.clone(),
                 0,
@@ -2159,13 +2452,12 @@ async fn create_admin(
         }
         ReviewChange::UserRole { name, role } => {
             let user = user_named(app, name).await?;
-            let was = super::users::role_out(user.role);
-            let role = role_named(role);
-            if was == role {
+            let (given, role_key) = server_role(app, role)?;
+            if user.role == given {
                 return Err(bad(format!(
                     "The account {} has the role {} already.",
                     visible(name),
-                    role_word(was)
+                    visible(role)
                 ))
                 .into());
             }
@@ -2175,7 +2467,7 @@ async fn create_admin(
                     user.id,
                     &UserChange {
                         email: None,
-                        role: Some(stored_role(role)?),
+                        role: Some(given),
                         disabled: None,
                     },
                 )
@@ -2185,8 +2477,9 @@ async fn create_admin(
                     name: name.clone(),
                     id: user.id.to_string(),
                     revision: user.revision,
-                    was,
-                    role,
+                    was: super::users::server_name(app, user.role).map_err(error_of)?,
+                    role: role.clone(),
+                    role_key,
                 },
                 name.clone(),
                 user.revision,
@@ -2232,6 +2525,7 @@ async fn create_admin(
         }
         ReviewChange::UserResetPassword { name } => {
             let user = user_named(app, name).await?;
+            app.auth.check_password_reset(&person, user.id).await?;
             (
                 Stored::UserResetPassword {
                     name: name.clone(),
@@ -2295,6 +2589,9 @@ async fn create_admin(
             if members == was {
                 return Err(bad("this changes no member of the group").into());
             }
+            app.auth
+                .check_group_change(&person, group.id, &user_ids(app, &members).await?)
+                .await?;
             (
                 Stored::GroupMembers {
                     name: name.clone(),
@@ -2309,6 +2606,7 @@ async fn create_admin(
         }
         ReviewChange::GroupDelete { name } => {
             let group = group_named(app, name).await?;
+            app.auth.check_group_delete(&person, group.id).await?;
             let members = member_names(app, &group).await?;
             (
                 Stored::GroupDelete {
@@ -2520,14 +2818,119 @@ async fn create_admin(
                 0,
             )
         }
-        ReviewChange::RoleCreate { .. }
-        | ReviewChange::RoleUpdate { .. }
-        | ReviewChange::RoleDelete { .. }
-        | ReviewChange::GroupRole { .. } => {
-            return Err(bad("This change is not built yet.").into());
+        ReviewChange::RoleCreate { role } => {
+            let row = app.auth.check_role_create(&person, &new_role(role)).await?;
+            let shape = Shape::of(app, &row)?;
+            (
+                Stored::RoleCreate {
+                    names: shape.names(&row),
+                    role: CreateRole {
+                        kind: row.kind,
+                        name: shape.name,
+                        description: shape.description,
+                        permissions: shape.permissions,
+                        reach: shape.reach,
+                        every_space: shape.every_space,
+                    },
+                },
+                row.name,
+                0,
+            )
+        }
+        ReviewChange::RoleUpdate {
+            role_kind,
+            name,
+            revision,
+            update,
+        } => {
+            // The revision is the one the person saw: an old one is refused
+            // here, as the route refuses it.
+            let planned = app
+                .auth
+                .check_role_update(&person, *role_kind, name, *revision, &role_change(update))
+                .await?;
+            if planned.becomes == planned.was {
+                return Err(bad(format!(
+                    "This changes nothing of the role {}.",
+                    visible(name)
+                ))
+                .into());
+            }
+            let becomes = Shape::of(app, &planned.becomes)?;
+            (
+                Stored::RoleUpdate {
+                    role_kind: *role_kind,
+                    key: planned.was.key.clone(),
+                    revision: planned.was.revision,
+                    update: update.clone(),
+                    was: Shape::of(app, &planned.was)?,
+                    names: becomes.names(&planned.becomes),
+                    becomes,
+                    reaches: reach_of(app, &planned.was).await?,
+                },
+                planned.was.name.clone(),
+                planned.was.revision,
+            )
+        }
+        ReviewChange::RoleDelete {
+            role_kind,
+            name,
+            replace_with,
+        } => {
+            let planned = app
+                .auth
+                .check_role_delete(&person, *role_kind, name, replace_with.as_deref())
+                .await?;
+            (
+                Stored::RoleDelete {
+                    role_kind: *role_kind,
+                    name: planned.role.name.clone(),
+                    key: planned.role.key.clone(),
+                    revision: planned.role.revision,
+                    replacement: planned.replacement.map(|r| (r.name, r.key)),
+                    reaches: reach_of(app, &planned.role).await?,
+                },
+                planned.role.name,
+                planned.role.revision,
+            )
+        }
+        ReviewChange::GroupRole { name, role } => {
+            let group = group_named(app, name).await?;
+            let given = app
+                .auth
+                .check_group_role(&person, group.id, role.as_deref())
+                .await?;
+            let was = role_of_group(app, &group).await?;
+            let given = given.map(|row| (row.name, row.key));
+            if was.as_ref() == given.as_ref().map(|(name, _)| name) {
+                return Err(bad(match &was {
+                    Some(role) => format!(
+                        "The group {} has the server role {} already.",
+                        visible(name),
+                        visible(role)
+                    ),
+                    None => format!("The group {} has no server role.", visible(name)),
+                })
+                .into());
+            }
+            let (role, role_key) = given.unzip();
+            (
+                Stored::GroupRole {
+                    name: name.clone(),
+                    id: group.id.to_string(),
+                    revision: group.revision,
+                    was,
+                    role,
+                    role_key,
+                    members: app.store.list_group_members(group.id).await?.len() as u64,
+                },
+                name.clone(),
+                group.revision,
+            )
         }
         _ => unreachable!(
-            "only a change of an account, a group, an integration, a backend or a node comes here"
+            "only a change of an account, a group, a role, an integration, a backend or a node \
+             comes here"
         ),
     };
     // Every one is strong: an account that cannot prove is told now, with
@@ -2576,6 +2979,21 @@ async fn create_admin(
     Ok(created(&to_api(&row, now)?))
 }
 
+/// Whether the role of this name is still the one the review noted: the name
+/// stands for a role with the noted key.
+async fn role_as_noted(
+    app: &App,
+    kind: RoleKind,
+    name: &str,
+    key: &str,
+) -> Result<Option<RoleRow>, Error> {
+    Ok(app
+        .store
+        .role_by_name(kind, name)
+        .await?
+        .filter(|row| row.key == key))
+}
+
 /// Makes the one change of a review of an account or a group, as the person,
 /// by the same calls the routes make, on the object as the review noted it.
 async fn perform_admin(
@@ -2596,6 +3014,36 @@ async fn perform_admin(
     };
     let account = |what: &str| changed(&format!("The account {}", visible(what)));
     let group_gone = |what: &str| changed(&format!("The group {}", visible(what)));
+    let role_gone = |what: &str| changed(&format!("The role {}", visible(what)));
+    // The server role the review noted, by name and key. A review of an older
+    // release noted no key.
+    let noted_server_role = async |name: &str, key: &str| -> Result<StoredRole, Error> {
+        if !key.is_empty()
+            && role_as_noted(app, RoleKind::Server, name, key)
+                .await?
+                .is_none()
+        {
+            return Err(role_gone(name));
+        }
+        Ok(server_role(app, name)?.0)
+    };
+    // Every space role a change names still stands for the one noted.
+    let names_as_noted = async |names: &[(String, String)]| -> Result<(), Error> {
+        for (name, key) in names {
+            if role_as_noted(app, RoleKind::Space, name, key)
+                .await?
+                .is_none()
+            {
+                return Err(role_gone(name));
+            }
+        }
+        Ok(())
+    };
+    // The role was read as noted, and moved before it was written.
+    let role_moved = |name: &str, e: Error| match e.code {
+        ErrorCode::ConflictRevision | ErrorCode::RequestNotFound => role_gone(name),
+        _ => e,
+    };
     // The user the review noted, as it is now: the same id and revision.
     async fn user_as_noted(
         app: &App,
@@ -2619,13 +3067,19 @@ async fn perform_admin(
         }
     }
     match change {
-        Stored::UserCreate { name, email, role } => {
+        Stored::UserCreate {
+            name,
+            email,
+            role,
+            role_key,
+        } => {
             if app.store.user_by_name(name).await?.is_some() {
                 return Err(account(name));
             }
+            let role = noted_server_role(role, role_key).await?;
             let made = app
                 .auth
-                .create_user(&person, name, email.as_deref(), stored_role(*role)?)
+                .create_user(&person, name, email.as_deref(), role)
                 .await?;
             Ok(Done::Password {
                 user: made.user.name,
@@ -2637,11 +3091,13 @@ async fn perform_admin(
             id,
             revision,
             role,
+            role_key,
             ..
         } => {
             let user = user_as_noted(app, name, id, *revision)
                 .await
                 .ok_or_else(|| account(name))?;
+            let role = noted_server_role(role, role_key).await?;
             app.auth
                 .update_user(
                     &person,
@@ -2649,7 +3105,7 @@ async fn perform_admin(
                     *revision,
                     UserChange {
                         email: None,
-                        role: Some(stored_role(*role)?),
+                        role: Some(role),
                         disabled: None,
                     },
                 )
@@ -2730,6 +3186,121 @@ async fn perform_admin(
                 return Err(group_gone(name));
             }
             app.auth.delete_group(&person, group.id, *revision).await?;
+            Ok(Done::Made)
+        }
+        Stored::RoleCreate { role, names } => {
+            if app
+                .store
+                .role_by_name(role.kind, &role.name)
+                .await?
+                .is_some()
+            {
+                return Err(role_gone(&role.name));
+            }
+            names_as_noted(names).await?;
+            app.auth
+                .create_role(&person, new_role(role))
+                .await
+                .map_err(|e| match e.code {
+                    // Another role has the name now.
+                    ErrorCode::ConflictNameTaken => role_gone(&role.name),
+                    _ => e,
+                })?;
+            Ok(Done::Made)
+        }
+        Stored::RoleUpdate {
+            role_kind,
+            key,
+            revision,
+            update,
+            was,
+            names,
+            ..
+        } => {
+            role_as_noted(app, *role_kind, &was.name, key)
+                .await?
+                .filter(|row| row.revision == *revision)
+                .ok_or_else(|| role_gone(&was.name))?;
+            names_as_noted(names).await?;
+            app.auth
+                .update_role(
+                    &person,
+                    *role_kind,
+                    &was.name,
+                    *revision,
+                    role_change(update),
+                )
+                .await
+                .map_err(|e| role_moved(&was.name, e))?;
+            Ok(Done::Made)
+        }
+        Stored::RoleDelete {
+            role_kind,
+            name,
+            key,
+            revision,
+            replacement,
+            reaches,
+        } => {
+            let row = role_as_noted(app, *role_kind, name, key)
+                .await?
+                .filter(|row| row.revision == *revision)
+                .ok_or_else(|| role_gone(name))?;
+            // What holds it moves and the tokens go: they are the ones the
+            // page listed.
+            if !reach_of(app, &row).await?.same_as(reaches) {
+                return Err(changed(&format!(
+                    "What holds or follows the role {}",
+                    visible(name)
+                )));
+            }
+            if let Some((other, other_key)) = replacement
+                && role_as_noted(app, *role_kind, other, other_key)
+                    .await?
+                    .is_none()
+            {
+                return Err(role_gone(other));
+            }
+            app.auth
+                .delete_role(
+                    &person,
+                    *role_kind,
+                    name,
+                    Some(*revision),
+                    replacement.as_ref().map(|(name, _)| name.as_str()),
+                )
+                .await
+                .map_err(|e| role_moved(name, e))?;
+            Ok(Done::Made)
+        }
+        Stored::GroupRole {
+            name,
+            id,
+            revision,
+            was,
+            role,
+            role_key,
+            ..
+        } => {
+            let group = app
+                .store
+                .group_by_name(name)
+                .await?
+                .filter(|g| g.id.to_string() == *id && g.revision == *revision)
+                .ok_or_else(|| group_gone(name))?;
+            if role_of_group(app, &group).await? != *was {
+                return Err(group_gone(name));
+            }
+            if let Some(role) = role {
+                noted_server_role(role, role_key.as_deref().unwrap_or_default()).await?;
+            }
+            app.auth
+                .set_group_role(&person, group.id, *revision, role.as_deref())
+                .await
+                .map_err(|e| match e.code {
+                    ErrorCode::ConflictRevision => group_gone(name),
+                    _ => e,
+                })?;
             Ok(Done::Made)
         }
         Stored::IntegrationCreate { facts, sealed } => {
@@ -3270,11 +3841,13 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                     instances(*force)
                 ));
             }
-            Stored::UserCreate { name, email, role } => lines.push(format!(
+            Stored::UserCreate {
+                name, email, role, ..
+            } => lines.push(format!(
                 "The account {} is created with the role {}{}. It gets a one-time password, \
                  which the Hub shows once after you agree and keeps no copy of.",
                 visible(name),
-                role_word(*role),
+                visible(role),
                 match email {
                     Some(email) => format!(" and the email address {}", visible(email)),
                     None => String::new(),
@@ -3290,8 +3863,8 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 "The role of the account {} (id {}) changes from {} to {}.",
                 visible(name),
                 visible(id),
-                role_word(*was),
-                role_word(*role)
+                visible(was),
+                visible(role)
             )),
             Stored::UserDisable { name, id, .. } => lines.push(format!(
                 "The account {} (id {}) is disabled: it cannot sign in, and its sessions end.",
@@ -3357,6 +3930,38 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 visible(name),
                 visible(id),
                 members_text(members)
+            )),
+            Stored::RoleCreate { role, .. } => lines.extend(create_role_words(role)),
+            Stored::RoleUpdate {
+                role_kind,
+                was,
+                becomes,
+                reaches,
+                ..
+            } => lines.extend(update_role_words(*role_kind, was, becomes, reaches)),
+            Stored::RoleDelete {
+                role_kind,
+                name,
+                replacement,
+                reaches,
+                ..
+            } => lines.extend(delete_role_words(
+                *role_kind,
+                name,
+                replacement.as_ref().map(|(name, _)| name.as_str()),
+                reaches,
+            )),
+            Stored::GroupRole {
+                name,
+                was,
+                role,
+                members,
+                ..
+            } => lines.extend(group_role_words(
+                name,
+                was.as_deref(),
+                role.as_deref(),
+                *members,
             )),
             Stored::IntegrationCreate { facts, .. } => {
                 lines.extend(create_integration_words(facts))
@@ -3634,13 +4239,253 @@ fn create_integration_words(facts: &IntegrationFacts) -> Vec<String> {
     lines
 }
 
-fn role_word(role: ServerRole) -> &'static str {
-    match role {
-        ServerRole::Admin => "administrator",
-        ServerRole::Publisher => "publisher",
-        ServerRole::Viewer => "viewer",
-        ServerRole::Unknown => "unknown",
+/// "1 space", "2 spaces".
+fn count(n: u64, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A permission by its name, with what it lets one do.
+fn permission_text(name: &str) -> String {
+    match CATALOGUE.iter().find(|entry| entry.name == name) {
+        Some(entry) => format!("{}: {}", entry.name, entry.description),
+        None => format!("{}.", visible(name)),
     }
+}
+
+/// A server role's reach: the space role that bounds what it lets an account
+/// hold in a space, or `*`.
+fn reach_text(reach: Option<&str>) -> String {
+    match reach {
+        Some("*") => "every space role".to_owned(),
+        Some(name) => format!("the space role {}", visible(name)),
+        None => "no space role".to_owned(),
+    }
+}
+
+fn every_space_text(every_space: Option<&str>) -> String {
+    match every_space {
+        Some(name) => format!("the space role {}", visible(name)),
+        None => "none".to_owned(),
+    }
+}
+
+/// The tokens by label and account, and how many more there are than the
+/// review lists.
+fn followers_text(reaches: &Reach) -> String {
+    let mut text = reaches
+        .followers
+        .iter()
+        .map(|f| format!("{} of {}", visible(&f.label), visible(&f.user)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = reaches
+        .tokens
+        .saturating_sub(reaches.followers.len() as u64);
+    if more > 0 {
+        text.push_str(&format!(", and {more} more"));
+    }
+    text
+}
+
+/// What holds a role: "2 accounts, 0 groups, 3 access rules in 1 space".
+fn held_text(reaches: &Reach) -> String {
+    format!(
+        "{}, {}, {} in {}",
+        count(reaches.users, "account"),
+        count(reaches.groups, "group"),
+        count(reaches.rules, "access rule"),
+        count(reaches.spaces, "space")
+    )
+}
+
+/// "The server role a", "The server roles a, b": those that name a space
+/// role; `None` without one.
+fn named_by_text(reaches: &Reach) -> Option<String> {
+    let names: Vec<String> = reaches.named_by.iter().map(|(n, _)| visible(n)).collect();
+    match names.len() {
+        0 => None,
+        1 => Some(format!("The server role {} names", names[0])),
+        _ => Some(format!("The server roles {} name", names.join(", "))),
+    }
+}
+
+fn create_role_words(role: &CreateRole) -> Vec<String> {
+    let kind = types::roles::kind_word(role.kind);
+    let mut lines = vec![format!(
+        "The {kind} role {} is created.",
+        visible(&role.name)
+    )];
+    if !role.description.is_empty() {
+        lines.push(format!("Its description: {}", visible(&role.description)));
+    }
+    if role.permissions.is_empty() {
+        lines.push("It holds no permission of the Hub.".to_owned());
+    }
+    for name in &role.permissions {
+        lines.push(format!("It holds {}", permission_text(name)));
+    }
+    if role.kind == RoleKind::Server {
+        lines.push(format!(
+            "Its reach is {}: in a space, an account with this role holds no more than that.",
+            reach_text(role.reach.as_deref())
+        ));
+        lines.push(match role.every_space.as_deref() {
+            Some(name) => format!(
+                "It gives the space role {} in every space, private ones too.",
+                visible(name)
+            ),
+            None => "It gives no role in every space.".to_owned(),
+        });
+    }
+    lines
+}
+
+fn update_role_words(
+    role_kind: RoleKind,
+    was: &Shape,
+    becomes: &Shape,
+    reaches: &Reach,
+) -> Vec<String> {
+    let kind = types::roles::kind_word(role_kind);
+    let mut lines = vec![format!("The {kind} role {} changes.", visible(&was.name))];
+    if was.name != becomes.name {
+        lines.push(format!(
+            "Its name changes from {} to {}.",
+            visible(&was.name),
+            visible(&becomes.name)
+        ));
+    }
+    if was.description != becomes.description {
+        let text = |description: &str| {
+            if description.is_empty() {
+                "none".to_owned()
+            } else {
+                format!("\u{201c}{}\u{201d}", visible(description))
+            }
+        };
+        lines.push(format!(
+            "Its description changes from {} to {}.",
+            text(&was.description),
+            text(&becomes.description)
+        ));
+    }
+    for name in &becomes.permissions {
+        if !was.permissions.contains(name) {
+            lines.push(format!("It gains {}", permission_text(name)));
+        }
+    }
+    for name in &was.permissions {
+        if !becomes.permissions.contains(name) {
+            lines.push(format!("It loses {}", permission_text(name)));
+        }
+    }
+    if was.reach != becomes.reach {
+        lines.push(format!(
+            "Its reach changes from {} to {}.",
+            reach_text(was.reach.as_deref()),
+            reach_text(becomes.reach.as_deref())
+        ));
+    }
+    if was.every_space != becomes.every_space {
+        lines.push(format!(
+            "The role it gives in every space changes from {} to {}.",
+            every_space_text(was.every_space.as_deref()),
+            every_space_text(becomes.every_space.as_deref())
+        ));
+    }
+    lines.push(format!("It reaches {}.", held_text(reaches)));
+    lines.push(match reaches.tokens {
+        0 => "No token follows it.".to_owned(),
+        1 => format!("1 token follows it: {}.", followers_text(reaches)),
+        n => format!("{n} tokens follow it: {}.", followers_text(reaches)),
+    });
+    if let Some(who) = named_by_text(reaches) {
+        lines.push(format!(
+            "{who} it, as the reach or as the role given in every space: this changes what an \
+             account with a role of these holds."
+        ));
+    }
+    if let Some(open) = reaches.open_spaces {
+        lines.push(format!(
+            "{} open to all users or to everyone {} this role.",
+            count(open, "space"),
+            if open == 1 { "gives" } else { "give" }
+        ));
+    }
+    lines
+}
+
+fn delete_role_words(
+    role_kind: RoleKind,
+    name: &str,
+    replacement: Option<&str>,
+    reaches: &Reach,
+) -> Vec<String> {
+    let kind = types::roles::kind_word(role_kind);
+    let mut lines = vec![format!("The {kind} role {} is deleted.", visible(name))];
+    let held = reaches.users + reaches.groups + reaches.rules > 0;
+    lines.push(match replacement {
+        Some(other) if held => format!(
+            "The {kind} role {} takes its place: {} move to it.",
+            visible(other),
+            held_text(reaches)
+        ),
+        _ => "No account, group or access rule holds it.".to_owned(),
+    });
+    if let (Some(who), Some(other)) = (named_by_text(reaches), replacement) {
+        lines.push(format!(
+            "{who} it, as the reach or as the role given in every space: the space role {} takes \
+             its place there too.",
+            visible(other)
+        ));
+    }
+    lines.push(match reaches.tokens {
+        0 => "No token follows it, so none is revoked.".to_owned(),
+        1 => format!("This 1 token is revoked: {}.", followers_text(reaches)),
+        n => format!("These {n} tokens are revoked: {}.", followers_text(reaches)),
+    });
+    lines
+}
+
+fn group_role_words(
+    name: &str,
+    was: Option<&str>,
+    role: Option<&str>,
+    members: u64,
+) -> Vec<String> {
+    let mut lines = vec![match (was, role) {
+        (None, Some(role)) => format!(
+            "The group {} gets the server role {}.",
+            visible(name),
+            visible(role)
+        ),
+        (Some(was), Some(role)) => format!(
+            "The server role of the group {} changes from {} to {}.",
+            visible(name),
+            visible(was),
+            visible(role)
+        ),
+        (was, None) => format!(
+            "The group {} loses the server role {}.",
+            visible(name),
+            visible(was.unwrap_or_default())
+        ),
+    }];
+    let its = match members {
+        1 => "Its 1 member".to_owned(),
+        n => format!("Its {n} members"),
+    };
+    lines.push(match (members, role) {
+        (0, _) => "It has no member now.".to_owned(),
+        (1, Some(_)) => format!("{its} holds it at once."),
+        (_, Some(_)) => format!("{its} hold it at once."),
+        (1, None) => format!("{its} loses it at once."),
+        (_, None) => format!("{its} lose it at once."),
+    });
+    if role == Some("admin") {
+        lines.push("Every member becomes an administrator.".to_owned());
+    }
+    lines
 }
 
 fn members_text(members: &[Who]) -> String {
@@ -4491,9 +5336,13 @@ pub async fn perform(
             | Stored::IntegrationUpdate { .. }
             | Stored::IntegrationDelete { .. }
             | Stored::BackendState { .. }
-            | Stored::NodeDrain { .. } => Err(bad(
-                "a change of an account, a group, an integration or a backend is a review of \
-                 its own",
+            | Stored::NodeDrain { .. }
+            | Stored::RoleCreate { .. }
+            | Stored::RoleUpdate { .. }
+            | Stored::RoleDelete { .. }
+            | Stored::GroupRole { .. } => Err(bad(
+                "a change of an account, a group, a role, an integration, a backend or a node is \
+                 a review of its own",
             )),
             Stored::SecretSet {
                 name: secret,
@@ -4592,7 +5441,11 @@ fn route_of(change: &Stored) -> Option<&'static Route> {
         | Stored::IntegrationUpdate { .. }
         | Stored::IntegrationDelete { .. }
         | Stored::BackendState { .. }
-        | Stored::NodeDrain { .. } => return None,
+        | Stored::NodeDrain { .. }
+        | Stored::RoleCreate { .. }
+        | Stored::RoleUpdate { .. }
+        | Stored::RoleDelete { .. }
+        | Stored::GroupRole { .. } => return None,
     })
 }
 
@@ -4693,7 +5546,7 @@ mod tests {
         }
     }
 
-    const ALL_KINDS: [&str; 33] = [
+    const ALL_KINDS: [&str; 37] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -4727,6 +5580,10 @@ mod tests {
         "integration_delete",
         "backend_state",
         "node_drain",
+        "role_create",
+        "role_update",
+        "role_delete",
+        "group_role",
     ];
 
     /// Every route the dashboard's token may not use, as the route table
@@ -4825,7 +5682,10 @@ mod tests {
                 none("users, groups and roles are the administrator's, with the client"),
             ),
             ("t_groups::CREATE", Words::Of(Strong, &["group_create"])),
-            ("t_groups::PUT", Words::Of(Strong, &["group_members"])),
+            (
+                "t_groups::PUT",
+                Words::Of(Strong, &["group_members", "group_role"]),
+            ),
             ("t_groups::DELETE", Words::Of(Strong, &["group_delete"])),
             (
                 "t_tokens::CREATE",
@@ -4878,18 +5738,9 @@ mod tests {
                 "types::nodes::CONFIRM",
                 none("an administrator's change of the Hub"),
             ),
-            (
-                "t_roles::CREATE",
-                none("a role is made with `openseat admin roles`"),
-            ),
-            (
-                "t_roles::UPDATE",
-                none("a role is changed with `openseat admin roles`"),
-            ),
-            (
-                "t_roles::DELETE",
-                none("a role is deleted with `openseat admin roles`"),
-            ),
+            ("t_roles::CREATE", Words::Of(Strong, &["role_create"])),
+            ("t_roles::UPDATE", Words::Of(Strong, &["role_update"])),
+            ("t_roles::DELETE", Words::Of(Strong, &["role_delete"])),
             ("types::nodes::DRAIN", Words::Of(Strong, &["node_drain"])),
             ("t_mail::PUT", Words::Of(Confirm, &["mail_set"])),
             (
@@ -5058,7 +5909,8 @@ mod tests {
             one(Stored::UserCreate {
                 name: "dora".into(),
                 email: Some("d@example.test".into()),
-                role: ServerRole::Publisher,
+                role: "publisher".into(),
+                role_key: "publisher".into(),
             }),
             "The account dora is created with the role publisher and the email address \
              d@example.test. It gets a one-time password, which the Hub shows once after you \
@@ -5069,10 +5921,11 @@ mod tests {
                 name: "dora".into(),
                 id: id(),
                 revision: 2,
-                was: ServerRole::Viewer,
-                role: ServerRole::Admin,
+                was: "viewer".into(),
+                role: "admin".into(),
+                role_key: "admin".into(),
             }),
-            "The role of the account dora (id i) changes from viewer to administrator."
+            "The role of the account dora (id i) changes from viewer to admin."
         );
         assert!(
             one(Stored::UserDisable {
@@ -5431,14 +6284,16 @@ mod tests {
             "user_create" => Stored::UserCreate {
                 name: "u".into(),
                 email: None,
-                role: ServerRole::Viewer,
+                role: "viewer".into(),
+                role_key: "viewer".into(),
             },
             "user_role" => Stored::UserRole {
                 name: "u".into(),
                 id: "i".into(),
                 revision: 1,
-                was: ServerRole::Viewer,
-                role: ServerRole::Admin,
+                was: "viewer".into(),
+                role: "admin".into(),
+                role_key: "admin".into(),
             },
             "user_disable" => Stored::UserDisable {
                 name: "u".into(),
@@ -5511,7 +6366,55 @@ mod tests {
                 spaces: 0,
                 instances: 0,
             },
+            "role_create" => Stored::RoleCreate {
+                role: CreateRole {
+                    kind: RoleKind::Server,
+                    name: "ops".into(),
+                    description: String::new(),
+                    permissions: vec!["server.status.read".into()],
+                    reach: Some("viewer".into()),
+                    every_space: None,
+                },
+                names: vec![("viewer".into(), "viewer".into())],
+            },
+            "role_update" => Stored::RoleUpdate {
+                role_kind: RoleKind::Space,
+                key: "k".into(),
+                revision: 2,
+                update: UpdateRole::default(),
+                was: shape("deployer", &["space.open"]),
+                becomes: shape("deployer", &["space.open", "space.deploy"]),
+                reaches: Reach::default(),
+                names: Vec::new(),
+            },
+            "role_delete" => Stored::RoleDelete {
+                role_kind: RoleKind::Space,
+                name: "deployer".into(),
+                key: "k".into(),
+                revision: 2,
+                replacement: None,
+                reaches: Reach::default(),
+            },
+            "group_role" => Stored::GroupRole {
+                name: "team".into(),
+                id: "i".into(),
+                revision: 1,
+                was: None,
+                role: Some("ops".into()),
+                role_key: Some("k".into()),
+                members: 2,
+            },
             _ => panic!("no sample of {kind}"),
+        }
+    }
+
+    fn shape(name: &str, permissions: &[&str]) -> Shape {
+        Shape {
+            name: name.into(),
+            description: String::new(),
+            permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+            reach: None,
+            every_space: None,
         }
     }
 
@@ -5549,6 +6452,15 @@ mod tests {
             } }),
             "integration_update" => json!({ "name": "g", "update": { "display_name": "B" } }),
             "backend_state" => json!({ "name": "b", "state": "stopped" }),
+            "role_create" => json!({ "role": {
+                "kind": "space", "name": "deployer", "permissions": ["space.open"]
+            } }),
+            "role_update" => json!({
+                "role_kind": "space", "name": "deployer", "revision": 2,
+                "update": { "permissions": ["space.open", "space.deploy"] }
+            }),
+            "role_delete" => json!({ "role_kind": "space", "name": "deployer" }),
+            "group_role" => json!({ "name": "team", "role": "ops" }),
             _ => panic!("no sample of {kind}"),
         };
         body["kind"] = json!(kind);
@@ -5611,6 +6523,163 @@ mod tests {
             [
                 ChangeNeed::Space(Perm::SpaceSettingsEdit),
                 ChangeNeed::Owner(Perm::SpaceAccessManage)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_review_of_an_account_from_the_release_before_is_read() {
+        // The words of before, without a key: it is then not compared.
+        for word in ["viewer", "publisher", "admin"] {
+            let old = json!([
+                { "kind": "user_create", "name": "dora", "email": null, "role": word },
+                { "kind": "user_role", "name": "dora", "id": "i", "revision": 2,
+                  "was": "unknown", "role": word },
+            ]);
+            let read: Vec<Stored> = serde_json::from_value(old).unwrap();
+            let [
+                Stored::UserCreate { role, role_key, .. },
+                Stored::UserRole {
+                    role: other,
+                    role_key: other_key,
+                    ..
+                },
+            ] = &read[..]
+            else {
+                panic!("{read:?}");
+            };
+            assert_eq!((role.as_str(), role_key.as_str()), (word, ""));
+            assert_eq!((other.as_str(), other_key.as_str()), (word, ""));
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_role_say_what_it_holds_and_whom_it_reaches() {
+        let two = |tokens| Reach {
+            users: 1,
+            groups: 0,
+            rules: 2,
+            spaces: 1,
+            tokens,
+            followers: vec![
+                Follower {
+                    id: "1".into(),
+                    label: "ci".into(),
+                    user: "pub-plain".into(),
+                },
+                Follower {
+                    id: "2".into(),
+                    label: "night\u{202e}".into(),
+                    user: "vwr".into(),
+                },
+            ],
+            open_spaces: None,
+            named_by: vec![("ops".into(), "k9".into())],
+        };
+        let mut was = shape("auditor", &["server.status.read", "server.users.read"]);
+        was.reach = Some("viewer".into());
+        was.every_space = Some("viewer".into());
+        let mut becomes = shape("checker", &["server.events.read", "server.status.read"]);
+        becomes.description = "Checks.".into();
+        becomes.reach = Some("*".into());
+        assert_eq!(
+            words(&[Stored::RoleUpdate {
+                role_kind: RoleKind::Server,
+                key: "k".into(),
+                revision: 1,
+                update: UpdateRole::default(),
+                was,
+                becomes,
+                reaches: Reach {
+                    named_by: Vec::new(),
+                    ..two(2)
+                },
+                names: Vec::new(),
+            }]),
+            [
+                "The server role auditor changes.".to_owned(),
+                "Its name changes from auditor to checker.".to_owned(),
+                "Its description changes from none to \u{201c}Checks.\u{201d}.".to_owned(),
+                format!("It gains {}", permission_text("server.events.read")),
+                format!("It loses {}", permission_text("server.users.read")),
+                "Its reach changes from the space role viewer to every space role.".to_owned(),
+                "The role it gives in every space changes from the space role viewer to none."
+                    .to_owned(),
+                "It reaches 1 account, 0 groups, 2 access rules in 1 space.".to_owned(),
+                "2 tokens follow it: ci of pub-plain, night\\u{202e} of vwr.".to_owned(),
+            ]
+        );
+        let delete = |replacement: Option<(String, String)>, reaches| {
+            words(&[Stored::RoleDelete {
+                role_kind: RoleKind::Space,
+                name: "deployer".into(),
+                key: "k".into(),
+                revision: 1,
+                replacement,
+                reaches,
+            }])
+        };
+        assert_eq!(
+            delete(Some(("viewer".into(), "viewer".into())), two(3)),
+            [
+                "The space role deployer is deleted.",
+                "The space role viewer takes its place: 1 account, 0 groups, 2 access rules in \
+                 1 space move to it.",
+                "The server role ops names it, as the reach or as the role given in every space: \
+                 the space role viewer takes its place there too.",
+                "These 3 tokens are revoked: ci of pub-plain, night\\u{202e} of vwr, and 1 more.",
+            ]
+        );
+        assert_eq!(
+            delete(None, Reach::default())[1..],
+            [
+                "No account, group or access rule holds it.",
+                "No token follows it, so none is revoked.",
+            ]
+        );
+        // Another role that names it is another reach; a name is only words.
+        let mut other = two(2);
+        other.named_by[0].0 = "renamed".into();
+        other.followers[0].label = "else".into();
+        assert!(two(2).same_as(&other));
+        other.named_by.push(("dev".into(), "k8".into()));
+        assert!(!two(2).same_as(&other));
+        assert!(!two(2).same_as(&two(3)));
+        // As many tokens, and one of them another.
+        let mut other = two(2);
+        other.followers[1].id = "3".into();
+        assert!(!two(2).same_as(&other));
+        let group = |was: Option<&str>, role: Option<&str>, members| {
+            words(&[Stored::GroupRole {
+                name: "team".into(),
+                id: "i".into(),
+                revision: 1,
+                was: was.map(str::to_owned),
+                role: role.map(str::to_owned),
+                role_key: None,
+                members,
+            }])
+        };
+        assert_eq!(
+            group(None, Some("ops"), 2),
+            [
+                "The group team gets the server role ops.",
+                "Its 2 members hold it at once."
+            ]
+        );
+        assert_eq!(
+            group(Some("ops"), Some("admin"), 1),
+            [
+                "The server role of the group team changes from ops to admin.",
+                "Its 1 member holds it at once.",
+                "Every member becomes an administrator.",
+            ]
+        );
+        assert_eq!(
+            group(Some("ops"), None, 0),
+            [
+                "The group team loses the server role ops.",
+                "It has no member now."
             ]
         );
     }

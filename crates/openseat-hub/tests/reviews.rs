@@ -3623,3 +3623,51 @@ fn a_role_that_lost_the_permission_before_the_agreement_changes_nothing() {
     );
     assert_eq!(c.secrets_of_sales(), Vec::<String>::new());
 }
+
+/// What setting the access would refuse for a rule beyond the person is
+/// refused when the review is prepared, not after the password.
+#[test]
+fn a_rule_beyond_the_person_is_refused_when_the_access_is_prepared() {
+    use openseat_store::model::SpaceRole;
+    let c = cast();
+    let hub = &c.w.hub;
+    let keeper = space_role(
+        hub,
+        "access-keeper",
+        &[
+            "space.open",
+            "space.runs.read",
+            "space.access.read",
+            "space.access.manage",
+        ],
+    );
+    let _ = hub.person("mia", "viewer");
+    hub.grant_user(c.sales, "pub-plain", keeper);
+    hub.grant_user(c.sales, "vwr", SpaceRole::Collaborator);
+    let rule = |name: &str, role: &str| json!({ "principal_kind": "user", "principal": name, "role": role });
+    let access =
+        |rules: Value| json!({ "kind": "access", "visibility": "private", "rules": rules });
+    let mine = rule("pub-plain", "access-keeper");
+    let theirs = rule("vwr", "collaborator");
+    for (what, rules) in [
+        (
+            "less for one who holds more",
+            json!([mine, rule("vwr", "viewer")]),
+        ),
+        ("taken from one who holds more", json!([mine])),
+        (
+            "more than their own",
+            json!([mine, theirs, rule("mia", "collaborator")]),
+        ),
+    ] {
+        let reply = c.try_in(&c.plain.1, "sales", &access(rules));
+        assert_eq!(reply.status, 403, "{what}: {}", reply.text());
+        assert_eq!(code_of(&reply), "role.not_held", "{what}");
+    }
+    let within = c.try_in(
+        &c.plain.1,
+        "sales",
+        &access(json!([mine, theirs, rule("mia", "viewer")])),
+    );
+    assert_eq!(within.status, 201, "{}", within.text());
+}

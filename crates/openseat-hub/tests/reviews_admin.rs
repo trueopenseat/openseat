@@ -2211,3 +2211,812 @@ fn a_manager_who_lost_the_permission_before_agreeing_makes_nothing() {
         assert_eq!(w.node("n2")["state"], "active");
     }
 }
+
+// ------------------------------------------------------ the roles (AC7)
+
+const DEPLOYER: [&str; 4] = [
+    "space.open",
+    "space.deployments.read",
+    "space.settings.read",
+    "space.deploy",
+];
+
+fn space_role_of(key: &str) -> openseat_store::model::SpaceRole {
+    openseat_store::model::SpaceRole::parse(key).unwrap()
+}
+
+impl World {
+    /// The role as the API shows it, or `null`.
+    fn role(&self, kind: &str, name: &str) -> Value {
+        let reply = self.admin_api("GET", &format!("/api/v1/roles/{kind}/{name}"), None);
+        if reply.status == 404 {
+            return Value::Null;
+        }
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()
+    }
+
+    fn key_of(&self, kind: &str, name: &str) -> String {
+        self.role(kind, name)["key"].as_str().unwrap().to_owned()
+    }
+
+    fn make_deployer(&self) {
+        self.make_role(&json!({
+            "kind": "space", "name": "deployer", "description": "Deploys.",
+            "permissions": DEPLOYER
+        }));
+    }
+
+    /// The space `sales` of `pub-owner`, with the visibility given.
+    fn add_space(
+        &self,
+        name: &str,
+        visibility: openseat_types::project::Visibility,
+    ) -> openseat_types::id::SpaceId {
+        self.hub.add_space(
+            name,
+            "pub-owner",
+            visibility,
+            None,
+            "static",
+            plain_hub::T0 + 1,
+        )
+    }
+
+    /// A token of the administrator that follows the space role in `sales`.
+    fn follower(&self, label: &str, role: &str) {
+        let body = json!({ "label": label, "scopes": [format!("space-role:{role}:sales")] });
+        let made = self.admin_api("POST", "/api/v1/tokens", Some(&body.to_string()));
+        assert_eq!(made.status, 201, "{}", made.text());
+    }
+
+    fn labels_of_tokens(&self) -> Vec<String> {
+        use openseat_store::repo::TokenRepo;
+        let mut labels: Vec<String> = self
+            .hub
+            .runtime
+            .block_on(self.hub.app.store.list_tokens(None))
+            .unwrap()
+            .into_iter()
+            .map(|t| t.label)
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    /// The keys of the roles of the rules of a space, sorted.
+    fn rule_keys(&self, space: openseat_types::id::SpaceId) -> Vec<String> {
+        use openseat_store::repo::AccessRepo;
+        let mut keys: Vec<String> = self
+            .hub
+            .runtime
+            .block_on(self.hub.app.store.list_access_rules(space))
+            .unwrap()
+            .into_iter()
+            .map(|rule| rule.role.key().map(|k| k.to_string()).unwrap_or_default())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Agrees to a review whose object is no longer the one it noted.
+    fn refused_as_changed(&self, id: &str, name: &str, what: &str) {
+        let failed = self.agree(id, name);
+        assert_eq!(failed.status, 409, "{what}: {}", failed.text());
+        assert_eq!(self.outcome(id), "review.object_changed", "{what}");
+    }
+
+    /// The role of a group, as the API shows it.
+    fn role_of_group(&self, name: &str) -> Value {
+        let group = self
+            .admin_api("GET", &format!("/api/v1/groups/{name}"), None)
+            .json();
+        group.get("role").cloned().unwrap_or(Value::Null)
+    }
+
+    fn outcome(&self, id: &str) -> String {
+        let outcome = self.row(id).outcome.unwrap_or_default();
+        outcome.split(' ').next().unwrap_or_default().to_owned()
+    }
+
+    fn patch_role(&self, kind: &str, name: &str, body: &Value) {
+        let revision = self.role(kind, name)["revision"].to_string();
+        let reply = common::http(
+            self.hub.port,
+            "PATCH",
+            &self.hub.host(),
+            &format!("/api/v1/roles/{kind}/{name}"),
+            &[
+                ("Authorization", &format!("Bearer {}", self.hub.admin)),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision),
+            ],
+            Some(body.to_string().as_bytes()),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+
+    fn delete_role(&self, kind: &str, name: &str) {
+        let reply = self.admin_api("DELETE", &format!("/api/v1/roles/{kind}/{name}"), None);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+}
+
+#[test]
+fn a_role_is_made_changed_and_deleted_by_strong_reviews() {
+    let w = world();
+    let _ = w.hub.person("pub-owner", "publisher");
+    let _ = w.hub.person("pub-plain", "publisher");
+    w.hub.group("ops", &["pub-plain"]);
+    let sales = w.add_space("sales", openseat_types::project::Visibility::Private);
+
+    // Made.
+    let reply = w.prepare(json!({ "kind": "role_create", "role": {
+        "kind": "space", "name": "deployer", "description": "Deploys.", "permissions": DEPLOYER
+    } }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let review = reply.json();
+    assert_eq!(review["strength"], "strong");
+    assert_eq!(
+        review["object"],
+        json!({ "kind": "role", "name": "deployer" })
+    );
+    let id = review["id"].as_str().unwrap().to_owned();
+    let text = w.page(&id).text();
+    assert!(text.contains("change the role <strong>deployer"), "{text}");
+    assert!(
+        text.contains("The space role deployer is created."),
+        "{text}"
+    );
+    assert!(text.contains("type the name of the role"), "{text}");
+    for name in DEPLOYER {
+        let entry = openseat_types::permissions::CATALOGUE
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap();
+        assert!(
+            text.contains(&format!("It holds {name}: {}", entry.description)),
+            "{name}: {text}"
+        );
+    }
+    assert_eq!(w.agree(&id, "deploy").status, 400);
+    assert_eq!(w.role("space", "deployer"), Value::Null);
+    let done = w.agree(&id, "deployer");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let made = w.role("space", "deployer");
+    let mut held: Vec<&str> = DEPLOYER.to_vec();
+    held.sort_unstable();
+    let shown: Vec<String> = serde_json::from_value(made["permissions"].clone()).unwrap();
+    let mut sorted = shown.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, held);
+
+    // Changed: whom it reaches is on the page (CUJ-R4).
+    let key = space_role_of(made["key"].as_str().unwrap());
+    w.hub.grant_user(sales, "pub-plain", key);
+    w.hub.grant_group(sales, "ops", key);
+    w.follower("ci", "deployer");
+    w.follower("nightly", "deployer");
+    let mut more = DEPLOYER.to_vec();
+    more.push("space.secrets.edit");
+    let id = w.prepared(json!({
+        "kind": "role_update", "role_kind": "space", "name": "deployer",
+        "revision": made["revision"], "update": { "permissions": more }
+    }));
+    let text = w.page(&id).text();
+    for words in [
+        "The space role deployer changes.",
+        "It gains space.secrets.edit: Set and delete the secrets of the space.",
+        "It reaches 0 accounts, 0 groups, 2 access rules in 1 space.",
+        "2 tokens follow it: ",
+        "ci of admin",
+        "nightly of admin",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    assert!(!text.contains("It loses"), "{text}");
+    assert!(!text.contains("It gains space.open"), "{text}");
+    let done = w.agree(&id, "deployer");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let changed = w.role("space", "deployer");
+    assert!(
+        changed["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("space.secrets.edit")),
+        "{changed}"
+    );
+    let events = w.events_of("role.updated");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]
+            .to_string()
+            .contains(r#""added":["space.secrets.edit"]"#),
+        "{events:?}"
+    );
+
+    // Deleted: a role in use needs one to take its place.
+    let reply = w.prepare(json!({
+        "kind": "role_delete", "role_kind": "space", "name": "deployer"
+    }));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(code_of(&reply), "role.in_use");
+    let id = w.prepared(json!({
+        "kind": "role_delete", "role_kind": "space", "name": "deployer",
+        "replace_with": "viewer"
+    }));
+    let text = w.page(&id).text();
+    for words in [
+        "The space role deployer is deleted.",
+        "The space role viewer takes its place: 0 accounts, 0 groups, 2 access rules in 1 space",
+        "These 2 tokens are revoked: ",
+        "ci of admin",
+        "nightly of admin",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    let before = w.labels_of_tokens();
+    assert!(before.contains(&"ci".to_owned()), "{before:?}");
+    let done = w.agree(&id, "deployer");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.role("space", "deployer"), Value::Null);
+    assert_eq!(w.rule_keys(sales), ["viewer", "viewer"]);
+    let left = w.labels_of_tokens();
+    assert!(!left.contains(&"ci".to_owned()), "{left:?}");
+    assert!(!left.contains(&"nightly".to_owned()), "{left:?}");
+    assert_eq!(w.events_of("role.deleted").len(), 1);
+}
+
+#[test]
+fn a_role_is_renamed_by_the_name_it_has() {
+    let w = world();
+    w.make_deployer();
+    let revision = w.role("space", "deployer")["revision"].clone();
+    let id = w.prepared(json!({
+        "kind": "role_update", "role_kind": "space", "name": "deployer",
+        "revision": revision, "update": { "name": "releaser" }
+    }));
+    assert!(
+        w.page(&id)
+            .text()
+            .contains("Its name changes from deployer to releaser.")
+    );
+    assert_eq!(w.agree(&id, "releaser").status, 400);
+    assert_eq!(w.agree(&id, "deployer").status, 303);
+    assert_eq!(w.role("space", "deployer"), Value::Null);
+    assert_eq!(w.role("space", "releaser")["name"], "releaser");
+}
+
+#[test]
+fn an_edit_of_viewer_says_how_many_spaces_are_open_to_all() {
+    use openseat_types::project::Visibility;
+    let w = world();
+    let _ = w.hub.person("pub-owner", "publisher");
+    w.add_space("sales", Visibility::Private);
+    w.add_space("intranet", Visibility::AllUsers);
+    w.add_space("site", Visibility::Public);
+    let viewer = w.role("space", "viewer");
+    let id = w.prepared(json!({
+        "kind": "role_update", "role_kind": "space", "name": "viewer",
+        "revision": viewer["revision"], "update": { "permissions": ["space.open"] }
+    }));
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("2 spaces open to all users or to everyone give this role."),
+        "{text}"
+    );
+    // The server role `viewer` has it as its reach.
+    assert!(
+        text.contains("The server role viewer names it, as the reach"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_group_gets_and_loses_a_server_role_by_a_review() {
+    let w = world();
+    for name in ["mia", "ned"] {
+        let _ = w.hub.person(name, "viewer");
+    }
+    w.hub.group("team", &["mia", "ned"]);
+    let reply = w.prepare(json!({ "kind": "group_role", "name": "team", "role": "publisher" }));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(
+        reply.json()["object"],
+        json!({ "kind": "group", "name": "team" })
+    );
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("The group team gets the server role publisher."),
+        "{text}"
+    );
+    assert!(text.contains("Its 2 members hold it at once."), "{text}");
+    assert_eq!(w.agree(&id, "team").status, 303);
+    assert_eq!(w.role_of_group("team"), "publisher");
+    // The same again changes nothing, and is refused.
+    let reply = w.prepare(json!({ "kind": "group_role", "name": "team", "role": "publisher" }));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert_eq!(code_of(&reply), "request.invalid");
+    let id = w.prepared(json!({ "kind": "group_role", "name": "team", "role": null }));
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("The group team loses the server role publisher."),
+        "{text}"
+    );
+    assert_eq!(w.agree(&id, "team").status, 303);
+    assert_eq!(w.role_of_group("team"), Value::Null);
+    let reply = w.prepare(json!({ "kind": "group_role", "name": "team", "role": null }));
+    assert_eq!(code_of(&reply), "request.invalid", "{}", reply.text());
+    // Groups hold `admin` only where the configuration says so.
+    let reply = w.prepare(json!({ "kind": "group_role", "name": "team", "role": "admin" }));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert_eq!(code_of(&reply), "role.invalid");
+    assert!(
+        reply.text().contains("auth.groups_may_hold_admin"),
+        "{}",
+        reply.text()
+    );
+}
+
+#[test]
+fn a_group_of_a_provider_gets_a_server_role_by_a_review() {
+    let w = world_with_a_provider();
+    // The Hub made the group `devs` of the provider's map as it started, or
+    // it is made here as the first sign-in would.
+    if w.group_members("devs").is_none() {
+        w.hub.runtime.block_on(async {
+            use openseat_store::model::Group;
+            use openseat_types::id::GroupId;
+            let now = w.hub.app.now();
+            w.hub
+                .app
+                .store
+                .insert_group(&Group {
+                    id: GroupId::new(),
+                    created_at: now,
+                    updated_at: now,
+                    revision: 1,
+                    name: "devs".to_owned(),
+                    source: "corp".to_owned(),
+                })
+                .await
+                .unwrap();
+        });
+    }
+    let id = w.prepared(json!({ "kind": "group_role", "name": "devs", "role": "publisher" }));
+    let done = w.agree(&id, "devs");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.role_of_group("devs"), "publisher");
+}
+
+#[test]
+fn an_account_gets_a_custom_role_by_a_review() {
+    let w = world();
+    w.make_account_manager();
+    let key = w.key_of("server", "account-manager");
+    let _ = w.hub.person("erin", "viewer");
+    let id = w.prepared(json!({ "kind": "user_role", "name": "erin", "role": "account-manager" }));
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("changes from viewer to account-manager."),
+        "{text}"
+    );
+    assert_eq!(w.agree(&id, "erin").status, 303);
+    assert_eq!(
+        w.user("erin").unwrap().role.key().map(|k| k.to_string()),
+        Some(key.clone())
+    );
+    // Back, from the custom role by its name.
+    let id = w.prepared(json!({ "kind": "user_role", "name": "erin", "role": "admin" }));
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("changes from account-manager to admin."),
+        "{text}"
+    );
+    let id = w.prepared(json!({
+        "kind": "user_create", "name": "finn", "role": "account-manager"
+    }));
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("The account finn is created with the role account-manager"),
+        "{text}"
+    );
+    assert_eq!(w.agree(&id, "finn").status, 200);
+    assert_eq!(
+        w.user("finn").unwrap().role.key().map(|k| k.to_string()),
+        Some(key)
+    );
+}
+
+#[test]
+fn what_the_role_routes_refuse_is_refused_when_the_review_is_prepared() {
+    let w = world();
+    w.make_deployer();
+    w.make_account_manager();
+    w.make_role(&json!({ "kind": "space", "name": "taken", "permissions": ["space.open"] }));
+    w.hub.group("team", &[]);
+    let role = |kind: &str, name: &str, permissions: &[&str], reach: Option<&str>| {
+        let mut role = json!({ "kind": kind, "name": name, "permissions": permissions });
+        if let Some(reach) = reach {
+            role["reach"] = json!(reach);
+        }
+        json!({ "kind": "role_create", "role": role })
+    };
+    let update = |kind: &str, name: &str, revision: i64, update: Value| {
+        json!({ "kind": "role_update", "role_kind": kind, "name": name, "revision": revision,
+                "update": update })
+    };
+    for (change, status, code) in [
+        (
+            role("space", "blind", &["space.logs.read"], None),
+            400,
+            "role.invalid",
+        ),
+        (
+            role("server", "sneaky", &["server.roles.manage"], None),
+            400,
+            "role.permission_reserved",
+        ),
+        (
+            role("server", "maker", &["server.spaces.create"], Some("viewer")),
+            400,
+            "role.reach_too_narrow",
+        ),
+        (
+            role("server", "lost", &[], Some("nowhere")),
+            400,
+            "role.not_found",
+        ),
+        (
+            role("space", "deployer", &["space.open"], None),
+            409,
+            "conflict.name_taken",
+        ),
+        (
+            update("server", "admin", 1, json!({ "description": "x" })),
+            409,
+            "role.locked",
+        ),
+        (
+            update("space", "viewer", 1, json!({ "name": "reader" })),
+            409,
+            "role.seeded",
+        ),
+        (
+            update("space", "deployer", 1, json!({ "name": "taken" })),
+            409,
+            "conflict.name_taken",
+        ),
+        (
+            update("space", "deployer", 1, json!({ "name": "viewer" })),
+            400,
+            "role.invalid",
+        ),
+        // A revision that is not the role's, and a role that is not there.
+        (
+            update("space", "deployer", 7, json!({ "description": "x" })),
+            409,
+            "conflict.revision",
+        ),
+        (
+            update("space", "ghost", 1, json!({ "description": "x" })),
+            404,
+            "request.not_found",
+        ),
+        // Nothing to change: empty, and what it has already.
+        (
+            update("space", "deployer", 1, json!({})),
+            400,
+            "request.invalid",
+        ),
+        (
+            update(
+                "space",
+                "deployer",
+                1,
+                json!({ "name": "deployer", "description": "Deploys.", "permissions": DEPLOYER }),
+            ),
+            400,
+            "request.invalid",
+        ),
+        (
+            json!({ "kind": "role_delete", "role_kind": "space", "name": "viewer" }),
+            409,
+            "role.seeded",
+        ),
+        (
+            json!({ "kind": "role_delete", "role_kind": "space", "name": "ghost" }),
+            404,
+            "request.not_found",
+        ),
+        (
+            json!({ "kind": "role_delete", "role_kind": "space", "name": "deployer",
+                    "replace_with": "nowhere" }),
+            400,
+            "role.not_found",
+        ),
+        (
+            json!({ "kind": "group_role", "name": "team", "role": "nowhere" }),
+            400,
+            "role.not_found",
+        ),
+        (
+            json!({ "kind": "group_role", "name": "nogroup", "role": "publisher" }),
+            404,
+            "request.not_found",
+        ),
+    ] {
+        let reply = w.prepare(change.clone());
+        assert_eq!(
+            (reply.status, code_of(&reply).as_str()),
+            (status, code),
+            "{change}: {}",
+            reply.text()
+        );
+        assert!(reply.json().get("id").is_none(), "{change}");
+    }
+    assert_eq!(w.role("space", "deployer")["revision"], 1);
+    // No review was kept: five still fit.
+    for n in 0..5 {
+        w.prepared(role("space", &format!("r-{n}"), &["space.open"], None));
+    }
+}
+
+#[test]
+fn a_role_changed_in_between_refuses_its_review_and_nothing_is_made() {
+    let w = world();
+    for name in ["pub-owner", "pub-plain"] {
+        let _ = w.hub.person(name, "publisher");
+    }
+    let sales = w.add_space("sales", openseat_types::project::Visibility::Private);
+    w.make_deployer();
+    let refused = |id: &str, name: &str, what: &str| w.refused_as_changed(id, name, what);
+    let delete = json!({
+        "kind": "role_delete", "role_kind": "space", "name": "deployer", "replace_with": "viewer"
+    });
+
+    // An edit, after another edit and before a delete.
+    let id = w.prepared(json!({
+        "kind": "role_update", "role_kind": "space", "name": "deployer", "revision": 1,
+        "update": { "permissions": ["space.open"] }
+    }));
+    let late = w.prepared(delete.clone());
+    w.patch_role("space", "deployer", &json!({ "description": "Else." }));
+    refused(&id, "deployer", "an update after an edit");
+    refused(&late, "deployer", "a delete after an edit");
+    let role = w.role("space", "deployer");
+    assert_eq!(role["permissions"].as_array().unwrap().len(), 4, "{role}");
+    assert_eq!(role["description"], "Else.");
+
+    // One more rule, then one more token, than the page listed.
+    let key = w.key_of("space", "deployer");
+    let id = w.prepared(delete.clone());
+    w.hub.grant_user(sales, "pub-plain", space_role_of(&key));
+    refused(&id, "deployer", "a delete after one more rule");
+    w.follower("ci", "deployer");
+    let id = w.prepared(delete.clone());
+    // One token gone and one come: the count is the same.
+    let ci = w.role("space", "deployer")["followers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    w.follower("nightly", "deployer");
+    let gone = w.admin_api("DELETE", &format!("/api/v1/tokens/{ci}"), None);
+    assert_eq!(gone.status, 204, "{}", gone.text());
+    refused(&id, "deployer", "a delete after another token");
+    let labels = w.labels_of_tokens();
+    assert!(labels.contains(&"nightly".to_owned()), "{labels:?}");
+    assert_eq!(w.rule_keys(sales), [key.as_str()]);
+
+    // One more server role that names it.
+    let id = w.prepared(delete.clone());
+    w.make_role(&json!({
+        "kind": "server", "name": "namer", "permissions": [], "reach": "deployer"
+    }));
+    refused(&id, "deployer", "a delete after one more role names it");
+    w.delete_role("server", "namer");
+
+    // A name taken since.
+    let id = w.prepared(json!({ "kind": "role_create", "role": {
+        "kind": "space", "name": "late", "permissions": ["space.open", "space.deploy"]
+    } }));
+    w.make_role(&json!({ "kind": "space", "name": "late", "permissions": ["space.open"] }));
+    refused(&id, "late", "a create of a name taken since");
+    assert_eq!(
+        w.role("space", "late")["permissions"],
+        json!(["space.open"])
+    );
+    assert_eq!(w.key_of("space", "deployer"), key);
+    assert_eq!(w.rule_keys(sales), [key]);
+}
+
+/// A role deleted and made again under its name is another role, which may
+/// hold more than the page showed.
+#[test]
+fn a_role_made_again_under_its_name_is_not_the_one_a_review_noted() {
+    use openseat_store::model::ServerRole;
+    let w = world();
+    let _ = w.hub.person("vwr", "viewer");
+    w.hub.group("team", &["vwr"]);
+    w.make_deployer();
+    let key = w.key_of("space", "deployer");
+    let refused = |id: &str, name: &str, what: &str| w.refused_as_changed(id, name, what);
+    let delete = json!({
+        "kind": "role_delete", "role_kind": "space", "name": "deployer", "replace_with": "reader"
+    });
+    // The role that takes the place of a deleted one.
+    let reader = json!({ "kind": "space", "name": "reader", "permissions": ["space.open"] });
+    w.make_role(&reader);
+    let id = w.prepared(delete.clone());
+    w.delete_role("space", "reader");
+    refused(&id, "deployer", "a delete whose replacement is gone");
+    w.make_role(&reader);
+    let id = w.prepared(delete);
+    w.delete_role("space", "reader");
+    w.make_role(&reader);
+    refused(
+        &id,
+        "deployer",
+        "a delete whose replacement is another role",
+    );
+    assert_eq!(w.key_of("space", "deployer"), key);
+
+    // A space role a server role names, made again under its name.
+    let id = w.prepared(json!({ "kind": "role_create", "role": {
+        "kind": "server", "name": "auditor", "permissions": [], "every_space": "reader"
+    } }));
+    w.delete_role("space", "reader");
+    w.make_role(&json!({
+        "kind": "space", "name": "reader", "permissions": ["space.open", "space.logs.read"]
+    }));
+    refused(&id, "auditor", "a create that names another role");
+    assert_eq!(w.role("server", "auditor"), Value::Null);
+
+    // The server role a review gives.
+    let ops = |permissions: &[&str]| {
+        w.make_role(&json!({ "kind": "server", "name": "ops", "permissions": permissions }));
+    };
+    for (what, change, name) in [
+        (
+            "a group's role",
+            json!({ "kind": "group_role", "name": "team", "role": "ops" }),
+            "team",
+        ),
+        (
+            "an account's role",
+            json!({ "kind": "user_role", "name": "vwr", "role": "ops" }),
+            "vwr",
+        ),
+        (
+            "a new account's role",
+            json!({ "kind": "user_create", "name": "new", "role": "ops" }),
+            "new",
+        ),
+    ] {
+        ops(&["server.status.read"]);
+        let id = w.prepared(change);
+        w.delete_role("server", "ops");
+        ops(&[
+            "server.status.read",
+            "server.users.manage",
+            "server.users.read",
+        ]);
+        refused(&id, name, what);
+        w.delete_role("server", "ops");
+    }
+    assert_eq!(w.role_of_group("team"), Value::Null);
+    assert_eq!(w.user("vwr").unwrap().role, ServerRole::Viewer);
+    assert!(w.user("new").is_none());
+}
+
+#[test]
+fn an_account_manager_cannot_prepare_a_role_beyond_their_own() {
+    let w = world();
+    w.make_role(&json!({
+        "kind": "server", "name": "people",
+        "permissions": [
+            "server.spaces.create", "server.users.read", "server.users.manage",
+            "server.groups.read", "server.groups.manage"
+        ],
+        "reach": "*"
+    }));
+    w.make_role(&json!({
+        "kind": "server", "name": "auditor", "permissions": [], "every_space": "viewer"
+    }));
+    let _ = w.hub.person("vwr", "viewer");
+    let _ = w.hub.person("adm2", "admin");
+    let _ = w.hub.person("mgr", "viewer");
+    w.give_role("mgr", "people");
+    w.hub.group("crew", &["adm2"]);
+    let mgr = token_of(&w.hub, &w.hub.cookie_of("mgr"), "mgr-1");
+    for (change, code) in [
+        (
+            json!({ "kind": "user_role", "name": "vwr", "role": "admin" }),
+            "role.not_held",
+        ),
+        (
+            json!({ "kind": "user_create", "name": "new", "role": "auditor" }),
+            "role.not_held",
+        ),
+        // An account or a group that holds more than they do (AC-18).
+        (
+            json!({ "kind": "user_role", "name": "adm2", "role": "viewer" }),
+            "role.target_exceeds",
+        ),
+        (
+            json!({ "kind": "user_disable", "name": "adm2" }),
+            "role.target_exceeds",
+        ),
+        (
+            json!({ "kind": "user_reset_password", "name": "adm2" }),
+            "role.target_exceeds",
+        ),
+        (
+            json!({ "kind": "group_create", "name": "new", "members": ["adm2"] }),
+            "role.target_exceeds",
+        ),
+        (
+            json!({ "kind": "group_members", "name": "crew", "remove": ["adm2"] }),
+            "role.target_exceeds",
+        ),
+        (
+            json!({ "kind": "group_delete", "name": "crew" }),
+            "role.target_exceeds",
+        ),
+    ] {
+        let reply = w.prepare_by(&mgr, &change);
+        assert_eq!(reply.status, 403, "{change}: {}", reply.text());
+        assert_eq!(code_of(&reply), code, "{change}: {}", reply.text());
+    }
+    // The token's scope is the same for what they may give.
+    for change in [
+        json!({ "kind": "user_create", "name": "new", "role": "viewer" }),
+        json!({ "kind": "user_role", "name": "vwr", "role": "people" }),
+        json!({ "kind": "group_role", "name": "crew", "role": "viewer" }),
+    ] {
+        let reply = w.prepare_by(&mgr, &change);
+        assert_eq!(reply.status, 201, "{change}: {}", reply.text());
+    }
+    // A change of a role is the administrator's alone.
+    let reply = w.prepare_by(
+        &mgr,
+        &json!({ "kind": "role_delete", "role_kind": "server", "name": "auditor" }),
+    );
+    assert_eq!(code_of(&reply), "auth.forbidden", "{}", reply.text());
+    assert!(
+        reply.text().contains("server.roles.manage"),
+        "{}",
+        reply.text()
+    );
+}
+
+#[test]
+fn the_words_of_a_role_make_free_text_visible() {
+    let w = world();
+    let _ = w.hub.person("pub-owner", "publisher");
+    w.add_space("sales", openseat_types::project::Visibility::Private);
+    let odd = "<b>bold</b>\u{1b}[31m\u{202e}";
+    let id = w.prepared(json!({ "kind": "role_create", "role": {
+        "kind": "space", "name": "deployer", "description": odd, "permissions": ["space.open"]
+    } }));
+    let plain = |text: &str, written_out: &str| {
+        assert!(!text.contains("<b>bold"), "{text}");
+        assert!(text.contains("&lt;b&gt;bold"), "{text}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text}"
+        );
+        assert!(text.contains(written_out), "{text}");
+    };
+    plain(&w.page(&id).text(), "\\u{202e}");
+    assert_eq!(w.agree(&id, "deployer").status, 303);
+    // The label of a token that follows it: a label holds no control or
+    // direction character, but letters that look like others.
+    w.follower("<b>bold</b>\u{0430}", "deployer");
+    let id = w.prepared(json!({
+        "kind": "role_update", "role_kind": "space", "name": "deployer", "revision": 1,
+        "update": { "permissions": ["space.open", "space.logs.read"] }
+    }));
+    plain(&w.page(&id).text(), "\\u{0430}");
+}
