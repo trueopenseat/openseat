@@ -532,6 +532,10 @@ fn add_header(file: &mut Vec<u8>, header: &[u8]) {
     // The new segment keeps the first one's distance to its address.
     let size = table.len() as u64 + 56;
     table.extend(program_header(1, at, BASE + at, size));
+    // What the file says of the table's own address moves with it.
+    if table[..4] == elf::PT_PHDR.to_le_bytes() {
+        put(&mut table, 16, &(BASE + at).to_le_bytes());
+    }
     file.extend_from_slice(&table);
     put(file, 32, &at.to_le_bytes());
     put(file, 56, &(count + 2).to_le_bytes());
@@ -716,7 +720,7 @@ fn a_program_cannot_show_the_hub_less_than_the_loader() {
     let mut moved = file.clone();
     add_header(&mut moved, &program_header(4, 0, 0, 0));
     let table = u64::from_le_bytes(moved[32..40].try_into().unwrap());
-    let own = table + 56 * 4;
+    let own = table + 56 * 5;
     same(&moved, "a table in a segment of its own");
     let mut unmapped = moved.clone();
     put(&mut unmapped, own, &0u32.to_le_bytes());
@@ -724,6 +728,229 @@ fn a_program_cannot_show_the_hub_less_than_the_loader() {
     let mut elsewhere = moved.clone();
     put(&mut elsewhere, own + 16, &0x900_0000u64.to_le_bytes());
     refused(&elsewhere, "a table the older kernels do not find");
+}
+
+/// The kernel tells the loader where the program headers are, and the
+/// loader counts from there, by `PT_PHDR`, to the dynamic table.
+#[test]
+fn a_program_cannot_send_the_loader_to_another_dynamic_table() {
+    let (file, places) = dynamic();
+    let refused = |file: &[u8], what: &str| {
+        assert_eq!(read_bytes(file), Err(ElfRefusal::Truncated), "{what}");
+    };
+    // At a fixed place too: the loader still takes the distance.
+    for (e_type, kind) in [(2u16, "fixed"), (3, "not fixed")] {
+        let mut file = file.clone();
+        put(&mut file, 16, &e_type.to_le_bytes());
+        assert_eq!(read_bytes(&file).unwrap().needed.len(), 2, "{kind}");
+        for address in [0, BASE, BASE + 64 - 16, BASE + 64 + 4096, u64::MAX] {
+            let mut lies = file.clone();
+            put(&mut lies, places.own + 16, &address.to_le_bytes());
+            refused(&lies, &format!("{kind}: its own address {address:#x}"));
+        }
+        // The loader has not met it when it comes to the dynamic table.
+        let mut late = file.clone();
+        let own = place_of(&file, places.own);
+        let table = place_of(&file, places.dynamic_header);
+        put(&mut late, places.own, &table);
+        put(&mut late, places.dynamic_header, &own);
+        refused(&late, &format!("{kind}: after the dynamic table"));
+        // Two, of which the loader takes the last: also when both are true.
+        let mut two = file.clone();
+        add_header(&mut two, &program_header(4, 0, 0, 0));
+        let at = u64::from_le_bytes(two[32..40].try_into().unwrap());
+        let own = place_of(&two, at);
+        put(&mut two, at + 56 * 2, &own);
+        put(&mut two, at + 56 * 4, &place_of(&file, places.interp));
+        refused(&two, &format!("{kind}: two of them"));
+    }
+    // Without one the loader takes the addresses as they are: right for a
+    // program at a fixed place, and no start for another.
+    let mut none = file.clone();
+    put(&mut none, places.own, &4u32.to_le_bytes());
+    refused(&none, "no address of its own");
+    put(&mut none, 16, &2u16.to_le_bytes());
+    assert_eq!(
+        read_bytes(&none).unwrap().needed,
+        ["libc.so.6", "libm.so.6"]
+    );
+}
+
+/// The program header at `at`.
+fn place_of(file: &[u8], at: u64) -> Vec<u8> {
+    file[at as usize..at as usize + 56].to_vec()
+}
+
+/// Linux 5.18 and later take the last segment that holds the program
+/// headers, not the first.
+#[test]
+fn each_segment_that_holds_the_program_headers_counts() {
+    let (file, places) = dynamic();
+    let own = |file: &[u8]| u64::from_le_bytes(file[32..40].try_into().unwrap());
+    // The segment that `add_header` makes holds the whole table; one more
+    // segment comes after it.
+    let with = |offset: u64, address: u64, size: u64| {
+        let mut file = file.clone();
+        add_header(&mut file, &program_header(4, 0, 0, 0));
+        let at = own(&file);
+        let spare = program_header(1, at + offset, address, size);
+        let last = place_of(&file, at + 56 * 5);
+        put(&mut file, at + 56 * 4, &last);
+        put(&mut file, at + 56 * 5, &spare);
+        read_bytes(&file)
+    };
+    assert_eq!(places.own, 64);
+    let whole = 56 * 6;
+    with(whole - 8, 0x900_0000, 8).expect("a segment that begins after the table's start");
+    for (what, size) in [("all of the table", whole), ("its first bytes", 8)] {
+        assert_eq!(
+            with(0, 0x900_0000, size),
+            Err(ElfRefusal::Truncated),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn what_is_needed_of_glibc_and_is_no_version_is_named() {
+    let read = |glibc: &[&str]| {
+        let facts = read_bytes(&craft(&Craft {
+            glibc,
+            ..Craft::x86_64_dyn()
+        }))
+        .unwrap();
+        (facts.glibc_needed, facts.glibc_unknown)
+    };
+    let known = "GLIBC_2.17";
+    assert_eq!(read(&[known, "GLIBC_ABI_DT_RELR"]), (v(36), None));
+    assert_eq!(read(&["GLIBC_ABI_DT_RELR", "GLIBC_2.38"]), (v(38), None));
+    for unknown in [
+        "GLIBC_PRIVATE",
+        "GLIBC_2.99x",
+        "GLIBC_",
+        "GLIBC_2",
+        "GLIBC_2.1234567890",
+        "GLIBC_ABI_DT_RELR2",
+    ] {
+        for order in [[known, unknown], [unknown, known]] {
+            assert_eq!(read(&order), (v(17), Some(unknown.into())));
+        }
+    }
+    // The versions of other libraries are not glibc's.
+    assert_eq!(read(&["GCC_3.0", known, "OPENSSL_3.0.0"]), (v(17), None));
+    // One marked weak is not asked for.
+    let (mut file, places) = crafted(&Craft {
+        glibc: &[known, "GLIBC_2.99", "GLIBC_PRIVATE"],
+        ..Craft::x86_64_dyn()
+    });
+    for row in [1, 2] {
+        let flags = places.verneed + 16 + 16 * row + 4;
+        put(&mut file, flags, &2u16.to_le_bytes());
+    }
+    let facts = read_bytes(&file).unwrap();
+    assert_eq!((facts.glibc_needed, facts.glibc_unknown), (v(17), None));
+}
+
+/// A file that is longer each time its end is looked for.
+struct Growing(std::io::Cursor<Vec<u8>>);
+
+impl Read for Growing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Seek for Growing {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let end = self.0.seek(pos)?;
+        if matches!(pos, SeekFrom::End(_)) {
+            self.0.get_mut().extend([0; 4096]);
+        }
+        Ok(end)
+    }
+}
+
+/// The limit was compared with the size of before.
+#[test]
+fn a_file_that_grows_after_it_was_measured_is_refused() {
+    let file = craft(&Craft::x86_64_exec());
+    let max = file.len() as u64;
+    let read = read_reader(Growing(std::io::Cursor::new(file)), max);
+    let Err(ElfRefusal::Unreadable(why)) = read else {
+        panic!("{read:?}");
+    };
+    assert_eq!(why, "its size changed while it was read");
+}
+
+/// Files put together from parts that fit each other often enough to come
+/// far: segments that overlap or not, `PT_PHDR`, a dynamic table and version
+/// needs, with places and figures at and beside the limits.
+#[test]
+fn a_file_of_any_structure_is_read_or_refused_and_never_panics() {
+    let mut rng = Xorshift(0xf11e);
+    let (mut read, mut dynamic) = (0, 0);
+    let odds: Vec<u64> = (0..40).collect();
+    for _ in 0..40_000 {
+        let mut pick = |from: &[u64]| from[(rng.next() % from.len() as u64) as usize];
+        let count = pick(&[1, 3, 4, 5, 8]);
+        let (table, names) = (64 + 56 * count, 64 + 56 * count + 32);
+        let (entries, needs) = (names + 32, names + 32 + 16 * 6);
+        let size = needs + 16 * 6;
+        let near = [0, 1, 64, table, names, entries, needs, size, 4096, u64::MAX];
+        let mut file = vec![0u8; size as usize];
+        file[..20].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\x3e\0");
+        put(&mut file, 16, &(pick(&[2, 3, 3]) as u16).to_le_bytes());
+        put(&mut file, 24, &1u64.to_le_bytes());
+        put(
+            &mut file,
+            32,
+            &pick(&[64, 64, 64, 64, 64, 64, 8]).to_le_bytes(),
+        );
+        put(&mut file, 54, &56u16.to_le_bytes());
+        put(&mut file, 56, &(count as u16).to_le_bytes());
+        file[table as usize..][..3].copy_from_slice(b"/l\0");
+        file[names as usize..][..23].copy_from_slice(b"\0libc.so.6\0GLIBC_2.34\0\0");
+        for n in 0..count {
+            let kind = [6, 1, 3, 2, 1].get(n as usize).copied().unwrap_or(1);
+            let kind = pick(&[kind, kind, kind, kind, kind, 1, 2, 3, 6]);
+            let whole = [(0, size), (64, 56 * count), (table, 3), (entries, 96)];
+            let at = [1, 6, 3, 2].iter().position(|k| *k == kind).unwrap();
+            let (mut offset, mut length) = whole[at];
+            // A second segment is in most files a page of its own.
+            let mut address = BASE + offset + if n > 3 && kind == 1 { n << 20 } else { 0 };
+            match pick(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) {
+                0 => offset = pick(&near),
+                1 => length = pick(&near),
+                2 => address = pick(&near).wrapping_add(BASE),
+                3 => address = address.wrapping_sub(pick(&near)),
+                _ => {}
+            }
+            let header = program_header(kind as u32, offset, address, length);
+            put(&mut file, 64 + 56 * n, &header);
+        }
+        let tags = [1u64, 5, 0x6fff_fffe, 0x7fff_ffff, 0, 7];
+        let values = [1, BASE + names, BASE + needs, 1, 0, 0];
+        for n in 0..6 {
+            let from = pick(&[n, n, n, n, n, n, n, 0, 1, 2]) as usize;
+            let other = pick(&near);
+            let value = pick(&[values[from], values[from], values[from], other]);
+            put(&mut file, entries + 16 * n, &tags[from].to_le_bytes());
+            put(&mut file, entries + 16 * n + 8, &value.to_le_bytes());
+        }
+        // One library, its versions, and the steps between them.
+        let row = [0x0001_0001u32, 1, 16, 0, 0, 0, 11, 16, 0, 2, 11, 0];
+        for (n, value) in row.into_iter().enumerate() {
+            let other = pick(&near) as u32;
+            let value = if pick(&odds) == 0 { other } else { value };
+            put(&mut file, needs + 4 * n as u64, &value.to_le_bytes());
+        }
+        if let Ok(facts) = read_bytes(&file) {
+            read += 1;
+            dynamic += u32::from(facts.glibc_needed.is_some());
+        }
+    }
+    // Not every file is refused at its first header.
+    assert!(read > 1_000 && dynamic > 200, "{read} {dynamic}");
 }
 
 #[test]

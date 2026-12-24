@@ -90,6 +90,9 @@ pub struct ElfFacts {
     pub needed: Vec<String>,
     /// The highest `GLIBC_2.x` of the version needs.
     pub glibc_needed: Option<GlibcVersion>,
+    /// The first need of glibc that is no version the Hub knows, such as
+    /// `GLIBC_PRIVATE`: whether the sandbox meets it cannot be said.
+    pub glibc_unknown: Option<String>,
     pub size: u64,
 }
 
@@ -198,16 +201,17 @@ fn facts<'a, R: ReadRef<'a>>(data: R) -> Result<ElfFacts, ElfRefusal> {
         None => Linking::StaticPie,
     };
     // Without a loader nothing looks for libraries.
-    let (needed, glibc_needed) = match linking {
-        Linking::Dynamic { .. } => segments.needs()?,
-        Linking::Static | Linking::StaticPie => (Vec::new(), None),
+    let needs = match linking {
+        Linking::Dynamic { .. } => segments.needs(e_type)?,
+        Linking::Static | Linking::StaticPie => Needs::default(),
     };
     Ok(ElfFacts {
         machine,
         arch: arch_name(machine),
         linking,
-        needed,
-        glibc_needed,
+        needed: needs.libraries,
+        glibc_needed: needs.glibc,
+        glibc_unknown: needs.unknown,
         size,
     })
 }
@@ -245,6 +249,17 @@ struct Segments<R> {
     interpreter: Option<(u64, u64)>,
     /// The address of each `PT_DYNAMIC`.
     dynamic: Vec<u64>,
+    /// The address of each `PT_PHDR`, and whether it comes before the first
+    /// `PT_DYNAMIC`.
+    own: Vec<(u64, bool)>,
+}
+
+/// What a dynamic program needs of the sandbox.
+#[derive(Default)]
+struct Needs {
+    libraries: Vec<String>,
+    glibc: Option<GlibcVersion>,
+    unknown: Option<String>,
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -281,6 +296,7 @@ impl<'a, R: ReadRef<'a>> Segments<R> {
             loads: Vec::new(),
             interpreter: None,
             dynamic: Vec::new(),
+            own: Vec::new(),
         };
         for row in bytes.chunks_exact(HEADER_SIZE as usize) {
             segments.add(row, size).ok_or(ElfRefusal::Truncated)?;
@@ -316,6 +332,7 @@ impl<'a, R: ReadRef<'a>> Segments<R> {
                 self.interpreter = Some((offset, filled));
             }
             elf::PT_DYNAMIC => self.dynamic.push(address),
+            elf::PT_PHDR => self.own.push((address, self.dynamic.is_empty())),
             _ => {}
         }
         Some(())
@@ -378,37 +395,59 @@ impl<'a, R: ReadRef<'a>> Segments<R> {
         bytes.get(..end)
     }
 
-    /// Whether the loader is shown the program headers that were read. The
-    /// kernel gives it their address: before Linux 5.18 counted from the
-    /// first segment, since then from the segment that holds them.
-    fn table_is_the_loaders(&self) -> bool {
+    /// The address at which the kernel shows the loader the program headers.
+    /// Before Linux 5.18 it counts from the first segment, since then from
+    /// the last one that holds them. `None` unless every way to count gives
+    /// one address, and what is there is the table that was read.
+    fn table_address(&self) -> Option<u64> {
         let (offset, size) = self.table;
         let shown = |load: &Load| {
             let address = load.address.wrapping_sub(load.offset).wrapping_add(offset);
             self.place(address)
                 .is_some_and(|(at, left)| at == offset && left >= size)
+                .then_some(address)
         };
         let holds = |load: &&Load| {
             offset
                 .checked_sub(load.offset)
                 .is_some_and(|within| within < load.filled)
         };
-        self.loads.first().is_some_and(shown) && self.loads.iter().find(holds).is_some_and(shown)
+        let address = shown(self.loads.first()?)?;
+        let mut holding = self.loads.iter().filter(holds).peekable();
+        holding.peek()?;
+        holding
+            .all(|load| shown(load) == Some(address))
+            .then_some(address)
     }
 
-    /// The names of the libraries the loader must find, and the highest
-    /// glibc version it must find in them.
-    fn needs(&self) -> Result<(Vec<String>, Option<GlibcVersion>), ElfRefusal> {
+    /// Whether the loader finds the dynamic table at the address its header
+    /// gives. It takes the distance from `PT_PHDR`'s address to the one the
+    /// kernel shows as the program's own, for the headers after `PT_PHDR`.
+    /// A program at no fixed place must have one.
+    fn is_where_it_says(&self, e_type: u16) -> bool {
+        let Some(table) = self.table_address() else {
+            return false;
+        };
+        match self.own[..] {
+            [] => e_type == elf::ET_EXEC,
+            [(address, first)] => first && address == table,
+            _ => false,
+        }
+    }
+
+    /// The names of the libraries the loader must find, and the glibc
+    /// versions it must find in them.
+    fn needs(&self, e_type: u16) -> Result<Needs, ElfRefusal> {
         let [dynamic] = self.dynamic[..] else {
             return Err(ElfRefusal::Truncated);
         };
-        if !self.table_is_the_loaders() {
+        if !self.is_where_it_says(e_type) {
             return Err(ElfRefusal::Truncated);
         }
         self.read_needs(dynamic).ok_or(ElfRefusal::Truncated)
     }
 
-    fn read_needs(&self, dynamic: u64) -> Option<(Vec<String>, Option<GlibcVersion>)> {
+    fn read_needs(&self, dynamic: u64) -> Option<Needs> {
         // The loader reads to `DT_NULL`, whatever size the header gives.
         // Of a tag that comes twice it uses the last.
         let (offset, left) = self.place(dynamic)?;
@@ -440,16 +479,18 @@ impl<'a, R: ReadRef<'a>> Segments<R> {
             self.place(strings)?;
         }
         let text = |at: u64| self.text(strings?.checked_add(at)?);
-        let needed = names
-            .into_iter()
-            .map(|at| Some(String::from_utf8_lossy(text(at)?).into_owned()))
-            .collect::<Option<Vec<_>>>()?;
+        let mut needs = Needs {
+            libraries: names
+                .into_iter()
+                .map(|at| Some(String::from_utf8_lossy(text(at)?).into_owned()))
+                .collect::<Option<Vec<_>>>()?,
+            ..Needs::default()
+        };
         let Some(mut need) = versions else {
-            return Some((needed, None));
+            return Some(needs);
         };
         // Both chains go on until an offset of zero: the loader does not
         // look at the counts beside them.
-        let mut glibc = None;
         let mut left = MAX_ENTRIES;
         loop {
             left = left.checked_sub(1)?;
@@ -461,18 +502,46 @@ impl<'a, R: ReadRef<'a>> Segments<R> {
             loop {
                 left = left.checked_sub(1)?;
                 let entry = self.bytes(version, 16)?;
-                glibc = glibc.max(glibc_name(text(u32_at(entry, 8)?.into())?));
+                let name = text(u32_at(entry, 8)?.into())?;
+                // The loader starts a program without a version marked weak.
+                if u16_at(entry, 4)? & elf::VER_FLG_WEAK == 0 {
+                    match glibc_need(name) {
+                        Ok(version) => needs.glibc = needs.glibc.max(version),
+                        Err(name) => {
+                            needs.unknown.get_or_insert(name);
+                        }
+                    }
+                }
                 match u32_at(entry, 12)? {
                     0 => break,
                     next => version = version.checked_add(next.into())?,
                 }
             }
             match u32_at(entry, 12)? {
-                0 => return Some((needed, glibc)),
+                0 => return Some(needs),
                 next => need = need.checked_add(next.into())?,
             }
         }
     }
+}
+
+/// The glibc version a version need asks for. `None` for a need of another
+/// library's versions; the name itself when it is glibc's and no version.
+fn glibc_need(name: &[u8]) -> Result<Option<GlibcVersion>, String> {
+    // The mark of packed relative relocations, which glibc reads and
+    // defines since 2.36.
+    if name == b"GLIBC_ABI_DT_RELR" {
+        return Ok(Some(GlibcVersion {
+            major: 2,
+            minor: 36,
+        }));
+    }
+    if !name.starts_with(b"GLIBC_") {
+        return Ok(None);
+    }
+    glibc_name(name)
+        .map(Some)
+        .ok_or_else(|| String::from_utf8_lossy(name).into_owned())
 }
 
 fn glibc_name(name: &[u8]) -> Option<GlibcVersion> {
@@ -528,7 +597,15 @@ fn read_reader<R: Read + Seek>(mut reader: R, max: u64) -> Result<ElfFacts, ElfR
         return Err(ElfRefusal::TooLarge { size, max });
     }
     let cache = ReadCache::new(reader);
-    facts(&cache)
+    let facts = facts(&cache)?;
+    // The size is taken a second time by the reader below: a file that grew
+    // in between was not measured.
+    if facts.size != size {
+        return Err(ElfRefusal::Unreadable(
+            "its size changed while it was read".into(),
+        ));
+    }
+    Ok(facts)
 }
 
 /// The names of `std::env::consts::ARCH` for an ELF machine number.

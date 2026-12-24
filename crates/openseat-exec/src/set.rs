@@ -1725,10 +1725,17 @@ impl Backends {
         path: &str,
         max: u64,
     ) -> Result<openseat_types::plan::CheckedBinary> {
-        self.of_space(space)
-            .await?
-            .backend
-            .check_binary(bundle_dir, path, max)
+        let backend = Arc::clone(&self.of_space(space).await?.backend);
+        let (bundle_dir, path) = (bundle_dir.to_path_buf(), path.to_owned());
+        // It reads and hashes the whole file: off the runtime's threads.
+        tokio::task::spawn_blocking(move || backend.check_binary(&bundle_dir, &path, max))
+            .await
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::InstanceLost,
+                    format!("the check of the uploaded program ended early: {e}"),
+                )
+            })?
     }
 
     /// Plans an environment with extra build steps on the space's backend.

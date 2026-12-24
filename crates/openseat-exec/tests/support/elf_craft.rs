@@ -23,8 +23,10 @@ pub struct Craft<'a> {
 /// Where the parts of a crafted file are.
 #[derive(Clone, Copy, Debug)]
 pub struct Places {
-    /// The program headers, in the order `PT_LOAD`, `PT_INTERP` and
-    /// `PT_DYNAMIC` of those there are.
+    /// The program headers, in the order `PT_PHDR`, `PT_LOAD`, `PT_INTERP`
+    /// and `PT_DYNAMIC` of those there are. A file with a loader has a
+    /// `PT_PHDR`, as linkers write it.
+    pub own: u64,
     pub load: u64,
     pub interp: u64,
     pub dynamic_header: u64,
@@ -119,8 +121,9 @@ pub fn crafted(c: &Craft) -> (Vec<u8>, Places) {
     let defines: Vec<u32> = c.defines.iter().map(|n| name(n, &mut strtab)).collect();
 
     let has_dynamic = c.e_type == 3 || c.interp.is_some();
-    let phnum = 1 + u16::from(c.interp.is_some()) + u16::from(has_dynamic);
-    let load = 64;
+    let phnum = 1 + 2 * u16::from(c.interp.is_some()) + u16::from(has_dynamic);
+    let own = 64;
+    let load = own + if c.interp.is_some() { 56 } else { 0 };
     let interp_header = load + 56;
     let dynamic_header = interp_header + if c.interp.is_some() { 56 } else { 0 };
     let mut at = 64 + 56 * u64::from(phnum);
@@ -216,6 +219,9 @@ pub fn crafted(c: &Craft) -> (Vec<u8>, Places) {
     u16le(&mut out, sections.len() as u16);
     // The section names are all empty: the string table is its own names.
     u16le(&mut out, 1);
+    if c.interp.is_some() {
+        out.extend(program_header(6, 64, BASE + 64, 56 * u64::from(phnum)));
+    }
     // One segment holds everything before the section headers.
     out.extend(program_header(1, 0, BASE, shoff));
     if c.interp.is_some() {
@@ -264,6 +270,7 @@ pub fn crafted(c: &Craft) -> (Vec<u8>, Places) {
         u64le(&mut out, s[7]);
     }
     let places = Places {
+        own,
         load,
         interp: interp_header,
         dynamic_header,

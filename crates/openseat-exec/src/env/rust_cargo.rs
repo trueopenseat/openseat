@@ -1686,8 +1686,13 @@ pub(super) fn put_program(
         .open(program)?;
     std::io::copy(source, &mut target)?;
     target.set_permissions(std::fs::Permissions::from_mode(0o555))?;
-    // On the disk before the record that says the environment is finished.
-    target.sync_all()
+    // On the disk, with the names that lead to it, before the record that
+    // says the environment is finished.
+    target.sync_all()?;
+    for dir in [bin, env_dir] {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Rust is not built on a backend that builds in an image (E8). Said at plan,

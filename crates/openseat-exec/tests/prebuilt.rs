@@ -164,6 +164,20 @@ fn each_crafted_file_gets_its_code() {
         ..dynamic.clone()
     });
     refused(new, ErrorCode::BinaryGlibcTooNew, &["2.99", "2.39"]);
+    // No version of glibc that can be compared; told with its name.
+    for need in ["GLIBC_PRIVATE", "GLIBC_2.99x"] {
+        let unknown = elf(Craft {
+            glibc: &["GLIBC_2.17", need],
+            ..dynamic.clone()
+        });
+        let says = [need, "x86_64-unknown-linux-musl"];
+        refused(unknown, ErrorCode::BinaryLibcUnsupported, &says);
+    }
+    let packed = elf(Craft {
+        glibc: &["GLIBC_2.17", "GLIBC_ABI_DT_RELR"],
+        ..dynamic.clone()
+    });
+    assert_eq!(packed.unwrap().glibc.as_deref(), Some("2.36"));
     let missing = elf(Craft {
         needed: &["libc.so.6", "libssl.so.3"],
         glibc: &["GLIBC_2.34"],
@@ -311,6 +325,9 @@ fn what_is_not_a_plain_file_of_the_bundle_is_refused() {
         let not_elf = ErrorCode::BinaryNotElf;
         let no_path = ErrorCode::PlanInvalidProjectFile;
         let long = format!("{}hello", "d/".repeat(254));
+        // A part of 255 bytes can be a name, and is not there.
+        let part = |length| format!("{}/hello", "d".repeat(length));
+        let (longest, too_long) = (part(255), part(256));
         for (path, code) in [
             ("linked", not_elf),
             ("outer", not_elf),
@@ -342,6 +359,8 @@ fn what_is_not_a_plain_file_of_the_bundle_is_refused() {
             ("dist/hello\0", no_path),
             ("dist/hel\nlo", no_path),
             (long.as_str(), no_path),
+            (longest.as_str(), no_path),
+            (too_long.as_str(), no_path),
         ] {
             let result = check_in(&places, path, MAX);
             sent.send((path.to_owned(), code, result)).unwrap();
@@ -368,7 +387,7 @@ fn what_is_not_a_plain_file_of_the_bundle_is_refused() {
         );
         seen += 1;
     }
-    assert_eq!(seen, 30);
+    assert_eq!(seen, 32);
     // A bundle at a place behind a link is the Hub's own affair.
     symlink(&bundle, tmp.path().join("current")).unwrap();
     check_in(&tmp.path().join("current"), BIN, MAX).unwrap();

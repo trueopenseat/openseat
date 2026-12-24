@@ -146,6 +146,14 @@ fn open_in_bundle(bundle: &Path, path: &str) -> Result<File> {
                 shown(path)
             ),
         ),
+        // A part that is longer than a name can be, 255 bytes on Linux.
+        Errno::NAMETOOLONG => Error::new(
+            ErrorCode::PlanInvalidProjectFile,
+            format!(
+                "the program's path `{}` has a part that is too long for a file's name",
+                shown(path)
+            ),
+        ),
         // A link where a directory must be is `ENOTDIR`.
         Errno::LOOP | Errno::NOTDIR | Errno::NXIO => not_a_program(path, &ElfRefusal::NotRegular),
         Errno::ACCESS => not_a_program(path, &ElfRefusal::Unreadable("permission denied".into())),
@@ -250,6 +258,12 @@ fn judge(path: &str, facts: &ElfFacts, sandbox: &Sandbox<'_>) -> Result<()> {
             "`{program}` needs glibc, which this server does not have"
         )));
     };
+    if let Some(need) = &facts.glibc_unknown {
+        return Err(unsupported(format!(
+            "`{program}` needs `{}` of glibc, which is no version that this server can check for",
+            shown(need)
+        )));
+    }
     if let Some(needs) = facts.glibc_needed.filter(|needs| *needs > glibc) {
         return Err(Error::new(
             ErrorCode::BinaryGlibcTooNew,
@@ -326,7 +340,7 @@ pub fn check_binary(
     let failed = |e| io_error("cannot read the uploaded program", &e);
     file.rewind().map_err(failed)?;
     // One byte more than there was: a file that grows is not read on.
-    let mut hashing = Hashing::new(file.take(facts.size.saturating_add(1)));
+    let mut hashing = Hashing::new(file.take(facts.size.min(max).saturating_add(1)));
     std::io::copy(&mut hashing, &mut std::io::sink()).map_err(failed)?;
     if hashing.bytes != facts.size {
         return Err(Error::new(

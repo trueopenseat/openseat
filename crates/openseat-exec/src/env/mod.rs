@@ -5696,9 +5696,16 @@ mod tests {
             Arc::new(tokio::sync::Notify::new()),
         );
 
+        // The note is written before the build makes its tree. A build cut
+        // off in between leaves nothing to discard, so each is waited for
+        // until its tree is there.
+        let builds = |build| {
+            read_note(&note) == Note::Build(build) && env.join("owned-by-the-build").exists()
+        };
+
         let (first, first_task) = start(&first_gate);
-        until(|| read_note(&note) == Note::Build(first)).await;
-        assert_eq!(read_note(&note), Note::Build(first));
+        until(|| builds(first)).await;
+        assert!(builds(first));
         // The second waits for the key's lock before the first is
         // cancelled, so it goes before the first one's clean-up.
         let (second, second_task) = start(&second_gate);
@@ -5706,8 +5713,8 @@ mod tests {
         first_task.abort();
         // The second puts right what the first left, by the note, and
         // builds in turn; then it is cancelled too.
-        until(|| read_note(&note) == Note::Build(second)).await;
-        assert_eq!(read_note(&note), Note::Build(second));
+        until(|| builds(second)).await;
+        assert!(builds(second));
         assert_eq!(*discarded.lock().unwrap(), vec![(key.clone(), first)]);
         second_task.abort();
         tokio::time::sleep(Duration::from_millis(100)).await;
