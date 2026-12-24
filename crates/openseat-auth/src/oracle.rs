@@ -814,6 +814,9 @@ mod tests {
                 SpaceAddressesManage,
                 SpaceNotificationsManage,
                 SpaceDelete,
+                // The one permission that is new since (AC-48): today's
+                // owners and administrators hold it, nobody else.
+                SpaceDeployBinary,
             ] {
                 assert_eq!(
                     p.contains(perm),

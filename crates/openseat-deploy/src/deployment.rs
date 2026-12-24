@@ -2260,6 +2260,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             EnvKind::RRenv => (EnvironmentKind::RRenv, "r_renv"),
             EnvKind::RustCargo => (EnvironmentKind::RustCargo, "rust_cargo"),
+            EnvKind::PrebuiltBinary => (EnvironmentKind::PrebuiltBinary, "prebuilt_binary"),
         };
         log.hub(&format!(
             "environment {} with {} {}",

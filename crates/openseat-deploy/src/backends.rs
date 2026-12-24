@@ -23,7 +23,7 @@
 
 use crate::Deployer;
 use openseat_exec::set::BackendState;
-use openseat_store::model::{BackendRow, Space, Version};
+use openseat_store::model::{BackendRow, EnvironmentKind, Space, Version};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -185,6 +185,15 @@ impl<S: Store + 'static> Deployer<S> {
         .with_detail(json!({ "backend": name })))
     }
 
+    /// [`refuse_uploaded`] for a stored version, with its environment's row.
+    pub(crate) async fn check_uploaded(&self, version: &Version) -> Result<()> {
+        let kind = match version.environment_id {
+            Some(id) => self.inner.store.environment(id).await?.map(|row| row.kind),
+            None => None,
+        };
+        refuse_uploaded(&version.plan, kind)
+    }
+
     /// The checks of a rollback to `version` by `user` (C29, C31): the
     /// version was built on the space's own backend, which is configured,
     /// not stopped, and admits the user. A version of another backend
@@ -198,6 +207,7 @@ impl<S: Store + 'static> Deployer<S> {
         if version.not_understood.is_some() {
             return Err(not_understood(version, space.name.as_str()));
         }
+        self.check_uploaded(version).await?;
         // A version of Rust content is not made the active one while a
         // member of an earlier release could be handed it.
         self.check_cluster_knows(&version.plan).await?;
@@ -587,6 +597,28 @@ pub(crate) fn environment_not_understood(key: &str) -> Error {
             key.escape_default()
         ),
     )
+}
+
+/// `plan.tool_unavailable` for a version whose program was uploaded, by its
+/// plan or by the `kind` of its environment's row: either one is enough,
+/// because a newer node, a restore or a write to the database may have left
+/// a version this release would never have made. This release starts no
+/// uploaded program. This is the one place that says so for a stored
+/// version: every path that makes a spec, asks for a run or launches one
+/// comes through here. The real check (the switch `rust.allow_binary` and
+/// the permission `space.deploy_binary`, task P6) replaces this function.
+pub(crate) fn refuse_uploaded(
+    plan: &openseat_types::plan::VersionPlan,
+    kind: Option<EnvironmentKind>,
+) -> Result<()> {
+    let planned = matches!(
+        plan.environment(),
+        Some(openseat_types::plan::EnvironmentPlan::PrebuiltBinary { .. })
+    );
+    if planned || kind == Some(EnvironmentKind::PrebuiltBinary) {
+        return Err(openseat_exec::env::uploaded_program_refused());
+    }
+    Ok(())
 }
 
 /// The refusal of anything that would act on the contents of a version this

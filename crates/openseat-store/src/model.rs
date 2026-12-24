@@ -696,6 +696,7 @@ pub enum EnvironmentKind {
     PythonUv,
     RRenv,
     RustCargo,
+    PrebuiltBinary,
     /// A kind this release does not know.
     Unknown,
 }
@@ -703,10 +704,11 @@ pub enum EnvironmentKind {
 impl EnvironmentKind {
     /// Every kind this release knows. A new kind is added here, and the
     /// listing of the environments that can be removed follows from it.
-    pub const KNOWN: [EnvironmentKind; 3] = [
+    pub const KNOWN: [EnvironmentKind; 4] = [
         EnvironmentKind::PythonUv,
         EnvironmentKind::RRenv,
         EnvironmentKind::RustCargo,
+        EnvironmentKind::PrebuiltBinary,
     ];
 
     /// The known words, for a query that must leave out the rows of a kind
@@ -725,6 +727,7 @@ impl EnvironmentKind {
             EnvironmentKind::PythonUv => "python_uv",
             EnvironmentKind::RRenv => "r_renv",
             EnvironmentKind::RustCargo => "rust_cargo",
+            EnvironmentKind::PrebuiltBinary => "prebuilt_binary",
             EnvironmentKind::Unknown => "unknown",
         }
     }
@@ -743,6 +746,7 @@ impl EnvironmentKind {
             "python_uv" => Some(EnvironmentKind::PythonUv),
             "r_renv" => Some(EnvironmentKind::RRenv),
             "rust_cargo" => Some(EnvironmentKind::RustCargo),
+            "prebuilt_binary" => Some(EnvironmentKind::PrebuiltBinary),
             _ => None,
         }
     }
@@ -3085,12 +3089,14 @@ mod environment_kind_tests {
             EnvironmentKind::PythonUv,
             EnvironmentKind::RRenv,
             EnvironmentKind::RustCargo,
+            EnvironmentKind::PrebuiltBinary,
             EnvironmentKind::Unknown,
         ] {
             let known = match kind {
-                EnvironmentKind::PythonUv | EnvironmentKind::RRenv | EnvironmentKind::RustCargo => {
-                    true
-                }
+                EnvironmentKind::PythonUv
+                | EnvironmentKind::RRenv
+                | EnvironmentKind::RustCargo
+                | EnvironmentKind::PrebuiltBinary => true,
                 EnvironmentKind::Unknown => false,
             };
             assert_eq!(EnvironmentKind::KNOWN.contains(&kind), known, "{kind:?}");
