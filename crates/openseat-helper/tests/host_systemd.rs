@@ -23,10 +23,10 @@ use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, ProbeOutcome,
     Procedure, Reply, Request, UnitInfo, UnitState,
 };
-use openseat_types::id::{BuildId, BundleId, InstanceId, RunId, SpaceId};
+use openseat_types::id::{BuildId, BundleId, InstanceId, RunId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
-use openseat_types::spec::{Limits, OutputTree, RunEnd, RunStatus};
+use openseat_types::spec::{Limits, OutputTree, RunEnd, RunStatus, VolumeMount};
 use openseat_types::units::ByteSize;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -108,6 +108,8 @@ struct World {
     unit_files: std::cell::RefCell<Vec<PathBuf>>,
     /// Spaces the test asked the helper to prepare.
     spaces: std::cell::RefCell<Vec<SpaceId>>,
+    /// Volumes the test asked the helper to make.
+    volumes: std::cell::RefCell<Vec<VolumeId>>,
     /// Accounts the helper wrote for the test (the ids of the spaces and
     /// builds it prepared) and those the test wrote itself: the only
     /// accounts the world removes (C130(6)).
@@ -201,6 +203,7 @@ impl World {
             "[server]\nhub_host = \"hub.example.com\"\ndata_dir = \"{}\"\nkeys_dir = \"{}\"\n\
              [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\
              [isolation]\nuid_range = [{first_id}, {}]\nnamespace = \"{namespace}\"\n\
+             volume_gids = [{}, {}]\n\
              [limits]\ncpu = 4\nmemory = \"4GiB\"\npids = 512\n\
              output_size = \"4MiB\"\noutput_files = 200\n\
              [builds]\ncpu = 2\nmemory = \"1GiB\"\ntimeout = \"2m\"\n\
@@ -209,6 +212,9 @@ impl World {
             data.display(),
             dir.path().join("keys").display(),
             config_last,
+            // Groups no other world has, above every id of the tests.
+            name_id + 100_000,
+            name_id + 100_009,
             python.display(),
             uv_path.display(),
         );
@@ -249,6 +255,7 @@ impl World {
             host_units: std::cell::RefCell::default(),
             unit_files: std::cell::RefCell::default(),
             spaces: std::cell::RefCell::default(),
+            volumes: std::cell::RefCell::default(),
             accounts: std::cell::RefCell::default(),
         }
     }
@@ -403,6 +410,31 @@ impl World {
         (instance, space, operation)
     }
 
+    /// Makes a volume with a file `marker` its group may read. Its
+    /// directory and its group.
+    fn volume(&self, marker: &str) -> (VolumeId, PathBuf, u32) {
+        let id = VolumeId::new();
+        self.volumes.borrow_mut().push(id);
+        let Reply::Volume { gid, .. } = self.done(Operation::VolumeCreate {
+            volume_id: id,
+            quota_bytes: 0,
+            hard: false,
+        }) else {
+            panic!("a volume was made")
+        };
+        let dir = self.data.join("volumes/systemd").join(id.to_string());
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+            (0, gid, 0o2770)
+        );
+        let file = dir.join("marker");
+        std::fs::write(&file, format!("{marker}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().gid(), gid);
+        (id, dir, gid)
+    }
+
     fn instance_log(&self, instance: &InstanceId) -> String {
         std::fs::read_to_string(
             self.data
@@ -461,6 +493,9 @@ impl Drop for World {
         let spaces: Vec<SpaceId> = self.spaces.borrow().clone();
         for space in spaces {
             let _ = self.call(Operation::RemoveSpace { space_id: space });
+        }
+        for volume in self.volumes.borrow().iter() {
+            let _ = self.call(Operation::VolumeRemove { volume_id: *volume });
         }
         // Only the accounts written for this test: another helper on the
         // host may have accounts of its own (C130(6)).
@@ -1882,6 +1917,166 @@ fn a_directory_swapped_for_a_link_while_an_instance_starts_never_shows_another_d
         stopped > 0,
         "systemd never mounted the link's directory; the race did not happen here:\n{log}"
     );
+}
+
+/// The start of an instance with `mounts`.
+fn mounting(mut operation: Operation, mounts: Vec<VolumeMount>) -> Operation {
+    let Operation::StartInstance { volumes, .. } = &mut operation else {
+        panic!("`{}` is no start of an instance", operation.name())
+    };
+    *volumes = mounts;
+    operation
+}
+
+/// The directory of volumes, whose name the Hub's user can change, is
+/// swapped for a link to a directory with another volume of the same id:
+/// no unit sees it. A unit runs in the volume the helper opened, or not at
+/// all.
+#[test]
+fn a_volume_bind_swapped_before_the_start_is_refused() {
+    if !should_run() {
+        return;
+    }
+    const STARTS: usize = 40;
+    let world = World::new(58800, None, Vec::new());
+    let (volume, dir, gid) = world.volume("own-volume");
+    let other = victim(&world, "victim-volumes", "VICTIM-TOP");
+    let planted = other.join(volume.to_string());
+    std::fs::create_dir(&planted).unwrap();
+    std::fs::write(planted.join("marker"), "VICTIM-VOLUME\n").unwrap();
+    std::os::unix::fs::chown(&planted, Some(0), Some(gid)).unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (instance, _, operation) =
+        world.instance("cat /mnt/shared/marker\necho shown\n", Network::Deny);
+    let operation = mounting(
+        operation,
+        vec![VolumeMount {
+            volume_id: volume,
+            target: "/mnt/shared".into(),
+            read_only: false,
+        }],
+    );
+    let unit = world.instance_unit(&instance);
+    let mut swapping = swapper(&[(dir.parent().unwrap(), &other)]);
+    let (mut started, mut refused) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while started < STARTS && Instant::now() < deadline {
+        match world.call(operation.clone()) {
+            Outcome::Ok { .. } => started += 1,
+            // The helper met the link, or the moment between two renames.
+            Outcome::Error { .. } => refused += 1,
+        }
+        let ended = Instant::now() + Duration::from_secs(20);
+        while world
+            .status(&unit)
+            .is_some_and(|info| matches!(info.state, UnitState::Activating | UnitState::Active))
+        {
+            assert!(Instant::now() < ended, "the instance did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = world.call(Operation::Stop {
+            unit: unit.clone(),
+            grace_ms: 0,
+        });
+        let _ = systemctl(&["reset-failed", &unit]);
+    }
+    swapping.kill().unwrap();
+    swapping.wait().unwrap();
+    // As it was, whatever moment the swapping ended at, so that the world
+    // can remove the volume.
+    let top = dir.parent().unwrap();
+    let real = PathBuf::from(format!("{}.real", top.display()));
+    if real.exists() {
+        let _ = std::fs::remove_file(top);
+        std::fs::rename(&real, top).unwrap();
+    }
+    assert_eq!(started, STARTS, "too few starts ({refused} refused)");
+
+    let log = world.instance_log(&instance);
+    let count = |needle: &str| log.lines().filter(|line| line.contains(needle)).count();
+    let own = count("own-volume");
+    let stopped = count("is not the directory the helper checked");
+    assert_eq!(
+        count("VICTIM-"),
+        0,
+        "an instance saw another volume:\n{log}"
+    );
+    assert_eq!(count("shown"), own, "{log}");
+    assert!(own > 0, "no instance ran with its volume:\n{log}");
+    assert!(
+        stopped > 0,
+        "systemd never mounted the link's directory; the race did not happen here:\n{log}"
+    );
+}
+
+/// GX-25: a volume mounted read-only is so for the unit, whatever the
+/// unit tries; the same volume mounted to be written in another unit is
+/// shared, by the group alone.
+#[test]
+fn a_read_only_volume_is_read_only() {
+    if !should_run() {
+        return;
+    }
+    const TRY: &str = r#"
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+def tried(name, act):
+    try:
+        act()
+        print(name, "done", flush=True)
+    except OSError as e:
+        print(name, e.errno, flush=True)
+def call(function, *arguments):
+    if function(*arguments) != 0:
+        raise OSError(ctypes.get_errno(), "refused")
+print("groups", sorted(os.getgroups()))
+print("read", open("/mnt/shared/marker").read().strip())
+tried("write", lambda: open("/mnt/shared/new", "w").close())
+tried("change", lambda: open("/mnt/shared/marker", "a").close())
+MS_REMOUNT, MS_BIND = 32, 4096
+tried("remount", lambda: call(libc.mount, None, b"/mnt/shared", None, MS_REMOUNT | MS_BIND, None))
+tried("unmount", lambda: call(libc.umount2, b"/mnt/shared", 2))
+tried("write", lambda: open("/mnt/shared/new", "w").close())
+print("ended", flush=True)
+"#;
+    let world = World::new(58600, None, Vec::new());
+    let (volume, dir, gid) = world.volume("own-volume");
+    let run = |read_only: bool| {
+        let (instance, _, operation) = world.instance("", Network::Deny);
+        let mut operation = mounting(
+            operation,
+            vec![VolumeMount {
+                volume_id: volume,
+                target: "/mnt/shared".into(),
+                read_only,
+            }],
+        );
+        if let Operation::StartInstance { command, .. } = &mut operation {
+            *command = vec![
+                world.python.to_str().unwrap().to_owned(),
+                "-c".to_owned(),
+                TRY.to_owned(),
+            ];
+        }
+        world.done(operation);
+        world.wait_for_log(&instance, "ended")
+    };
+    const EPERM: i32 = 1;
+    const EROFS: i32 = 30;
+    let log = run(true);
+    assert!(log.contains("read own-volume"), "{log}");
+    assert!(log.contains(&gid.to_string()), "{log}");
+    assert_eq!(log.matches(&format!("write {EROFS}\n")).count(), 2, "{log}");
+    assert!(log.contains(&format!("remount {EPERM}\n")), "{log}");
+    assert!(log.contains(&format!("unmount {EPERM}\n")), "{log}");
+    assert!(!dir.join("new").exists());
+
+    let log = run(false);
+    assert_eq!(log.matches("write done\n").count(), 2, "{log}");
+    let new = std::fs::metadata(dir.join("new")).unwrap();
+    // The volume's group, by the directory's set-group-ID bit, and the
+    // unit's file mode mask.
+    assert_eq!((new.gid(), new.mode() & 0o777), (gid, 0o660));
 }
 
 #[test]

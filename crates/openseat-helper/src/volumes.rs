@@ -38,9 +38,10 @@ use crate::users;
 use openseat_types::helper_protocol::{HelperErrorCode, UnitState};
 use openseat_types::id::VolumeId;
 use openseat_types::paths::lexical;
+use openseat_types::spec::{VolumeMount, VolumeMountsError};
 use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -143,18 +144,67 @@ pub(crate) struct Work {
     /// project are given back: two never choose the same project id, and no
     /// removal takes away what a volume made meanwhile was given.
     making: Mutex<()>,
-    /// The volumes something is changing now.
-    busy: Mutex<HashSet<VolumeId>>,
+    /// The volumes a request works on now.
+    busy: Mutex<HashMap<VolumeId, Use>>,
     /// Held while a volume is measured: one at a time.
     measuring: Mutex<()>,
 }
 
-/// A volume taken by a request that changes it, until dropped.
+/// What requests do with a volume now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    /// One makes, changes or removes it, and no other request has it.
+    Change,
+    /// So many start units that mount it. Two spaces that share a volume
+    /// do not wait for each other.
+    Starts(u32),
+}
+
+/// A volume taken by a request, until dropped.
 struct Taken<'a>(&'a Work, VolumeId);
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        lock(&self.0.busy).remove(&self.1);
+        let mut busy = lock(&self.0.busy);
+        match busy.get_mut(&self.1) {
+            Some(Use::Starts(count)) if *count > 1 => *count -= 1,
+            _ => {
+                busy.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// A volume of a unit that is being started: open, and taken until the
+/// unit's process has the volume's group, which then keeps it
+/// ([`Volumes::remove`] looks for such processes). Without this, a removal
+/// and a new volume could give the group to other files in between.
+pub(crate) struct StartVolume<'a> {
+    source: PathBuf,
+    dir: OwnedFd,
+    gid: u32,
+    mount: &'a VolumeMount,
+    _taken: Taken<'a>,
+}
+
+impl StartVolume<'_> {
+    pub(crate) fn as_unit(&self) -> Done<unit::UnitVolume<'_>> {
+        Ok(unit::UnitVolume {
+            dir: crate::mounted::checked(&self.source, &self.dir)?,
+            target: &self.mount.target,
+            read_only: self.mount.read_only,
+            gid: self.gid,
+        })
+    }
+}
+
+impl From<VolumeMountsError> for Refusal {
+    fn from(error: VolumeMountsError) -> Self {
+        let code = match error {
+            VolumeMountsError::TooMany(_) => HelperErrorCode::VolumeTooMany,
+            VolumeMountsError::Target(_) => HelperErrorCode::VolumeTargetInvalid,
+        };
+        Self::new(code, error.to_string())
     }
 }
 
@@ -691,6 +741,43 @@ impl Helper {
         })
     }
 
+    /// Opens the volumes of a start and takes each until the result is
+    /// dropped. Their groups get their records, which this node may not
+    /// have: another node of a cluster can have made the volume.
+    pub(crate) fn volumes_of_start<'a>(
+        &'a self,
+        mounts: &'a [VolumeMount],
+    ) -> Done<Vec<StartVolume<'a>>> {
+        if mounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let volumes = self.volumes()?;
+        let root = self.policy.layout.volumes_dir().join(KIND_DIR);
+        let mut opened = Vec::new();
+        for mount in mounts {
+            let id = mount.volume_id;
+            let taken = volumes.take_for_start(id)?;
+            let (dir, gid) = volumes.open(id)?;
+            let _accounts = self.lock_accounts(&format!("writing the group of volume {id}"))?;
+            users::ensure_volume_group(&self.policy.userdb, self.policy.layout.prefix(), gid)
+                .map_err(Refusal::refused)?;
+            opened.push(StartVolume {
+                source: root.join(id.to_string()),
+                dir,
+                gid,
+                mount,
+                _taken: taken,
+            });
+        }
+        Ok(opened)
+    }
+
+    /// Ends a unit with volumes whose start failed, and waits until it is
+    /// gone: systemd may still be about to run it.
+    pub(crate) fn end_failed_start(&self, unit: &str) {
+        drop(Ending(&*self.systemd, unit));
+    }
+
     /// Stops the units of steps that a helper before this one left: it was
     /// ended while it waited for them, and what they do now nobody checks.
     /// For the start of the helper, before anything is served. Returns how
@@ -730,16 +817,32 @@ impl Helper {
     }
 }
 
-impl Volumes<'_> {
+impl<'a> Volumes<'a> {
     /// Takes the volume for a change. Busy while another request has it.
-    fn take(&self, id: VolumeId) -> Done<Taken<'_>> {
+    fn take(&self, id: VolumeId) -> Done<Taken<'a>> {
+        self.take_as(id, Use::Change)
+    }
+
+    /// Takes the volume for the start of a unit. Busy while a request
+    /// changes it.
+    fn take_for_start(&self, id: VolumeId) -> Done<Taken<'a>> {
+        self.take_as(id, Use::Starts(1))
+    }
+
+    fn take_as(&self, id: VolumeId, wanted: Use) -> Done<Taken<'a>> {
         let work = &self.helper.volume_work;
-        if !lock(&work.busy).insert(id) {
-            return Err(Refusal::new(
-                HelperErrorCode::Busy,
-                format!("another request works on volume {id}; ask again when it is done"),
-            ));
-        }
+        let mut busy = lock(&work.busy);
+        let now = match (busy.get(&id), wanted) {
+            (None, wanted) => wanted,
+            (Some(Use::Starts(count)), Use::Starts(_)) => Use::Starts(count + 1),
+            _ => {
+                return Err(Refusal::new(
+                    HelperErrorCode::Busy,
+                    format!("another request works on volume {id}; ask again when it is done"),
+                ));
+            }
+        };
+        busy.insert(id, now);
         Ok(Taken(work, id))
     }
 

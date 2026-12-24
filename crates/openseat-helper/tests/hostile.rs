@@ -97,6 +97,8 @@ struct Steps {
     after: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The next question for a unit's state fails.
     status_fails: std::sync::atomic::AtomicBool,
+    /// What runs while the next unit that is no step is being started.
+    unit_starts: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Steps start and never end.
     hang: std::sync::atomic::AtomicBool,
 }
@@ -149,6 +151,10 @@ impl Systemd for Shared {
             };
             self.0.set_state(&unit.name, state, Some(code.into()));
             return Ok(());
+        }
+        let hook = self.3.unit_starts.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
         let mut script = self.1.lock().unwrap();
         let (Some(play), Some(role)) = (script.as_mut(), probe_role_of(&unit.name)) else {
@@ -476,6 +482,7 @@ impl World {
             tools: policy.quota_tools.clone(),
             before: Mutex::default(),
             after: Mutex::default(),
+            unit_starts: Mutex::default(),
             hang: false.into(),
             status_fails: false.into(),
         });
@@ -7387,55 +7394,346 @@ fn the_trial_as_root_is_refused_in_an_older_version_and_with_a_name_that_leads_o
     world.victim.assert_untouched();
 }
 
-/// This release starts no unit with volumes yet (GX-65): such a start is
-/// refused before anything is made or started, for its unit would
-/// otherwise run without its volume.
-#[test]
-fn a_start_with_a_volume_is_refused_whole() {
-    let world = run_world();
-    let id = VolumeId::new();
-    let mounts = vec![VolumeMount {
-        volume_id: id,
-        target: "/mnt/shared".into(),
-        read_only: false,
-    }];
-    let mut instance = Instance::new(&world).start();
-    let mut run = Run::new(&world).start();
-    for start in [&mut instance, &mut run] {
-        match start {
-            Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } => {
-                volumes.clone_from(&mounts);
-            }
-            _ => unreachable!(),
+/// A start with volumes `mounts`, of an instance or a run.
+fn mounting(mut start: Operation, mounts: Vec<VolumeMount>) -> Operation {
+    match &mut start {
+        Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } => {
+            *volumes = mounts;
         }
+        other => panic!("`{}` has no volumes", other.name()),
     }
-    for operation in [instance.clone(), run] {
-        world.refused(
-            operation,
-            HelperErrorCode::Invalid,
-            "starts no unit with volumes yet",
+    start
+}
+
+fn mount(volume_id: VolumeId, target: &str, read_only: bool) -> VolumeMount {
+    VolumeMount {
+        volume_id,
+        target: target.into(),
+        read_only,
+    }
+}
+
+/// A world for runs whose helper may make volumes, with room for the
+/// users of many spaces.
+fn run_volume_world() -> World {
+    run_world_with(|policy| {
+        policy.volume_gids = Some((FIRST_GID, LAST_GID));
+        policy.uid_range = (FIRST_ID, FIRST_ID + 60);
+    })
+}
+
+/// GX-25: the volumes a start names are bound from the helper's own
+/// directory, with their groups, and are among what the unit's first
+/// program compares.
+#[test]
+fn a_start_mounts_its_volumes() {
+    let world = run_volume_world();
+    let (one, two) = (VolumeId::new(), VolumeId::new());
+    let (first, gid) = made(&world, one);
+    let (second, other_gid) = made(&world, two);
+    // As on a node of a cluster that did not make the volume.
+    openseat_helper::users::remove_volume_group(
+        &world.helper.policy().userdb,
+        &Prefix::default(),
+        gid,
+    );
+    let mounts = || {
+        vec![
+            mount(one, "/mnt/shared", false),
+            mount(two, "/mnt/tables", true),
+        ]
+    };
+    let steps = world.started().len();
+    world.done(mounting(Instance::new(&world).start(), mounts()));
+    assert!(records_of(&world).contains(&format!("openseat-v{gid}.group")));
+    world.done(mounting(Run::new(&world).start(), mounts()));
+    let started = world.started();
+    assert_eq!(started.len(), steps + 2);
+    let numbers = |dir: &Path, target: &str| {
+        let meta = std::fs::metadata(dir).unwrap();
+        format!("{}:{}:{target}", meta.dev(), meta.ino())
+    };
+    for unit in started[steps..].iter().map(|s| &s.unit) {
+        assert_eq!(
+            unit.get("SupplementaryGroups"),
+            Some(&Value::List(vec![gid.to_string(), other_gid.to_string()]))
+        );
+        for (property, dir, target) in [
+            ("BindPaths", &first, "/mnt/shared"),
+            ("BindReadOnlyPaths", &second, "/mnt/tables"),
+        ] {
+            let Some(Value::Binds(binds)) = unit.get(property) else {
+                panic!("{property}")
+            };
+            let found: Vec<_> = binds
+                .iter()
+                .filter(|b| b.destination.starts_with("/mnt"))
+                .map(|b| (b.source.as_str(), b.destination.as_str(), b.optional))
+                .collect();
+            assert_eq!(found, [(dir.to_str().unwrap(), target, false)]);
+        }
+        let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+            panic!()
+        };
+        let argv = &commands[0].argv;
+        let end = argv.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            argv[end - 2..end],
+            [
+                numbers(&first, "/mnt/shared"),
+                numbers(&second, "/mnt/tables")
+            ]
         );
     }
+}
+
+/// Fails unless both starts are refused with `code` and nothing was made
+/// or started.
+fn start_refused(world: &World, mounts: &[VolumeMount], code: HelperErrorCode, word: &str) {
+    let before = world.started().len();
+    for start in [Instance::new(world).start(), Run::new(world).start()] {
+        world.refused(mounting(start, mounts.to_vec()), code, word);
+    }
+    assert_eq!(world.started().len(), before, "a refused unit started");
+}
+
+/// GX-24, GX-65: the helper checks each target itself, whatever the Hub
+/// checked, and answers with the codes of volumes.
+#[test]
+fn a_target_is_checked_again_by_the_helper() {
+    use HelperErrorCode::{VolumeTargetInvalid, VolumeTooMany, VolumeUnknown};
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    let (dir, gid) = made(&world, id);
+    for target in ["/etc", "/mnt/../x", "/mnt", "/usr/bin", "mnt/x"] {
+        let mounts = [mount(id, target, false)];
+        start_refused(&world, &mounts, VolumeTargetInvalid, "under `/mnt`");
+    }
+    let twice = [mount(id, "/mnt/a", false), mount(id, "/mnt/b", true)];
+    start_refused(&world, &twice, VolumeTargetInvalid, "mounted twice");
+    let inside = [
+        mount(id, "/mnt/a", false),
+        mount(VolumeId::new(), "/mnt/a/b", true),
+    ];
+    start_refused(&world, &inside, VolumeTargetInvalid, "inside the other");
+    let nine: Vec<VolumeMount> = (0..9)
+        .map(|n| mount(VolumeId::new(), &format!("/mnt/v{n}"), false))
+        .collect();
+    start_refused(&world, &nine, VolumeTooMany, "at most 8");
+
+    // Not made by this helper: one good volume beside it does not help.
+    let good = mount(id, "/mnt/a", false);
+    let stranger = [good.clone(), mount(VolumeId::new(), "/mnt/b", false)];
+    start_refused(&world, &stranger, VolumeUnknown, "has no directory");
+    chown(&dir, Owner { uid: HUB.uid, gid });
+    start_refused(&world, &[good.clone()], VolumeUnknown, "not root's");
+    chown(&dir, Owner { uid: 0, gid });
+    chmod(&dir, 0o2770);
+    world.done(mounting(Instance::new(&world).start(), vec![good.clone()]));
+
     // An older version cannot carry one at all.
     let request = Request {
         version: 8,
         id: 1,
-        operation: instance,
+        operation: mounting(Instance::new(&world).start(), vec![good]),
     };
-    let caller = Caller {
-        uid: Some(HUB.uid),
-        pid: Some(1),
-    };
-    match world.helper.handle(&request, caller).outcome {
+    match world.helper.handle(&request, Caller::default()).outcome {
         Outcome::Error { code, message } => {
-            assert_eq!(code, HelperErrorCode::Invalid);
+            assert_eq!(code, Invalid);
             assert!(message.contains("protocol version 9"), "{message}");
         }
         other => panic!("{other:?}"),
     }
-    assert!(world.started().is_empty());
-    assert!(!world.data.join("volumes").exists(), "nothing was made");
     world.victim.assert_untouched();
+}
+
+/// No volume covers, holds or lies in a directory of the Hub or of a
+/// program units are shown.
+#[test]
+fn a_volume_covers_nothing_the_hub_or_a_program_uses() {
+    let start = {
+        let world = run_volume_world();
+        [Instance::new(&world).start(), Run::new(&world).start()]
+    };
+    let layout = |data: &str, run: &str, volumes: &str| {
+        openseat_types::paths::Layout::new(data, run).with_volumes_dir(volumes)
+    };
+    type Change = Box<dyn FnOnce(&mut Policy)>;
+    let away = "/srv/x";
+    let cases: [(&str, Change); 6] = [
+        (
+            "data directory",
+            Box::new(move |p| p.layout = layout("/mnt/hub/own", away, away)),
+        ),
+        (
+            "run directory",
+            Box::new(move |p| p.layout = layout(away, "/mnt/hub/own", away)),
+        ),
+        (
+            "volumes",
+            Box::new(move |p| p.layout = layout(away, away, "/mnt/hub/own")),
+        ),
+        (
+            "interpreter",
+            Box::new(|p| p.interpreters = vec!["/mnt/hub/own/bin/python3".into()]),
+        ),
+        (
+            "tool",
+            Box::new(|p| p.tools = vec!["/mnt/hub/own/bin".into()]),
+        ),
+        (
+            "helper",
+            Box::new(|p| p.host.launcher = "/mnt/hub/own".into()),
+        ),
+    ];
+    for (what, change) in cases {
+        let world = World::with(change);
+        for target in ["/mnt/hub/own", "/mnt/hub", "/mnt/hub/own/in"] {
+            for start in &start {
+                let mounts = vec![mount(VolumeId::new(), target, true)];
+                match world.call(mounting(start.clone(), mounts)) {
+                    Outcome::Error { code, message } => {
+                        assert_eq!(
+                            code,
+                            HelperErrorCode::VolumeTargetInvalid,
+                            "{what}: {message}"
+                        );
+                        assert!(
+                            message.contains("meets `/mnt/hub/own`"),
+                            "{what}: {message}"
+                        );
+                    }
+                    other => panic!("{what}, {target}: {other:?}"),
+                }
+            }
+        }
+        // Beside them is allowed: it fails later, for other reasons.
+        let mounts = vec![mount(VolumeId::new(), "/mnt/hub/other", true)];
+        match world.call(mounting(start[0].clone(), mounts)) {
+            Outcome::Error { code, message } => {
+                assert_ne!(
+                    code,
+                    HelperErrorCode::VolumeTargetInvalid,
+                    "{what}: {message}"
+                );
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(world.started().is_empty());
+    }
+}
+
+/// A start has its volumes until the unit's process holds their groups: no
+/// removal gives a group to other files in between. Two starts do not
+/// wait for each other.
+#[test]
+fn a_volume_is_not_removed_while_a_unit_that_mounts_it_starts() {
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    let (dir, gid) = made(&world, id);
+    let start = |start| mounting(start, vec![mount(id, "/mnt/shared", false)]);
+    let remove = || Operation::VolumeRemove { volume_id: id };
+    let resize = Operation::VolumeResize {
+        volume_id: id,
+        quota_bytes: 1,
+    };
+    let requests = [
+        start(Instance::new(&world).start()),
+        start(Run::new(&world).start()),
+    ];
+    for operation in requests {
+        let second = start(Instance::new(&world).start());
+        let (reached, at_start) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        *world.steps.unit_starts.lock().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        }));
+        let helper = &world.helper;
+        std::thread::scope(|scope| {
+            let starting = scope.spawn(move || {
+                let request = Request {
+                    version: PROTOCOL_VERSION,
+                    id: 1,
+                    operation,
+                };
+                helper.handle(&request, Caller::default()).outcome
+            });
+            at_start.recv_timeout(Duration::from_secs(20)).unwrap();
+            world.refused(remove(), HelperErrorCode::Busy, "another request");
+            // Another start has it too, and is done first.
+            world.done(second);
+            world.refused(remove(), HelperErrorCode::Busy, "another request");
+            world.refused(resize.clone(), HelperErrorCode::Busy, "another request");
+            go_on.send(()).unwrap();
+            assert_eq!(starting.join().unwrap(), Outcome::Ok { reply: Reply::Done });
+        });
+    }
+    assert!(dir.exists());
+
+    // Then the unit's process holds the group, which is what a removal
+    // looks for.
+    let process = plant_process(&world, 4242, 5);
+    std::fs::write(
+        process.join("status"),
+        format!("Name:\tx\nUid:\t5\t5\t5\t5\nGid:\t5\t5\t5\t5\nGroups:\t{gid} \n"),
+    )
+    .unwrap();
+    world.refused(remove(), HelperErrorCode::Busy, "holds group");
+    std::fs::remove_dir_all(&process).unwrap();
+
+    // A start that failed leaves no unit that could still get the group,
+    // and lets the volume go.
+    for operation in [Instance::new(&world).start(), Run::new(&world).start()] {
+        let unit = match &operation {
+            Operation::StartInstance { instance_id, .. } => instance_unit(instance_id),
+            Operation::StartRun { instance_id, .. } => run_unit(instance_id),
+            _ => unreachable!(),
+        };
+        world.systemd.fail_next_start("no unit today");
+        match world.call(start(operation)) {
+            Outcome::Error { message, .. } => assert!(message.contains("no unit today")),
+            other => panic!("{other:?}"),
+        }
+        assert!(world.systemd.calls().contains(&Call::Stop(unit)));
+    }
+    assert_eq!(world.done(remove()), Reply::Removed { removed: true });
+    // And while a request changes a volume, nothing starts with it.
+    let slow = VolumeId::new();
+    let (reached, at_step) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    *world.steps.before.lock().unwrap() = Some(Box::new(move |_| {
+        reached.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }));
+    let helper = &world.helper;
+    std::thread::scope(|scope| {
+        let making = scope.spawn(move || helper.volumes().unwrap().create(slow, 1, false));
+        at_step.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mounts = vec![mount(slow, "/mnt/shared", false)];
+        world.refused(
+            mounting(Instance::new(&world).start(), mounts),
+            HelperErrorCode::Busy,
+            "another request",
+        );
+        go_on.send(()).unwrap();
+        assert!(making.join().unwrap().is_ok());
+    });
+}
+
+/// A unit that is there already is not ended by the failure of a second
+/// start of the same name.
+#[test]
+fn a_second_start_with_a_volume_does_not_end_the_first() {
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    made(&world, id);
+    let instance = Instance::new(&world);
+    let start = || mounting(instance.start(), vec![mount(id, "/mnt/shared", false)]);
+    world.done(start());
+    world.refused(start(), Refused, "exists already");
+    assert_eq!(world.systemd.units(), [instance_unit(&instance.id)]);
 }
 
 fn going(world: &World, unit: &str, state: UnitState) {

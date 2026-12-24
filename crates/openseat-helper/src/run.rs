@@ -901,7 +901,7 @@ impl Helper {
             output,
             env_file: _,
             hub_socket_dir,
-            volumes: _,
+            volumes,
         } = operation
         else {
             unreachable!("called for `start_run` only");
@@ -958,6 +958,12 @@ impl Helper {
         })?;
         let user = self.user_of(&space, "the space's data directory")?;
         self.account(user)?;
+        // Taken until this returns: the unit's process exists by then.
+        let volumes = self.volumes_of_start(volumes)?;
+        let unit_volumes = volumes
+            .iter()
+            .map(|volume| volume.as_unit())
+            .collect::<Done<Vec<_>>>()?;
 
         // The runtime directory, the environment file in it, and the
         // result directory, which is root's.
@@ -1086,6 +1092,7 @@ impl Helper {
                 network: *network,
                 loopback: *loopback,
                 timeout: Duration::from_millis(*timeout_ms),
+                volumes: &unit_volumes,
             },
         );
         let started = Self::null().and_then(|null| {
@@ -1099,6 +1106,9 @@ impl Helper {
             )?)
         });
         if started.is_err() {
+            if !volumes.is_empty() {
+                self.end_failed_start(&name);
+            }
             let _ = self.systemd.stop(&name);
             let _ = self.systemd.reset_failed(&name);
             if with_network {
