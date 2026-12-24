@@ -130,7 +130,7 @@ pub fn account_name(claim: &str) -> Option<String> {
         .take(MAX_NAME_CHARS)
         .collect();
     // The rule of every user name: it starts with a letter or digit.
-    crate::admin::check_name("user", &name).ok().map(|()| name)
+    crate::admin::check_account_name(&name).ok().map(|()| name)
 }
 
 fn linked_elsewhere() -> Error {
@@ -1167,6 +1167,23 @@ mod tests {
             );
             assert!(!provider.note_default_missing("log-auditors"));
         }
+    }
+
+    #[tokio::test]
+    async fn an_account_made_at_sign_in_is_not_called_galaxy_something() {
+        let hub = hub_with_provider("publisher").await;
+        let provider = hub.auth.provider("corp").unwrap().clone();
+        // The name is made from the provider's value, and a colon never
+        // stays in it: `galaxy:x` signs up as `galaxy-x`.
+        for (claim, name) in [("galaxy:x", "galaxy-x"), ("galaxy", "galaxy")] {
+            let user = hub
+                .auth
+                .account_of(&provider, &identity(claim), addr("203.0.113.5"))
+                .await
+                .unwrap();
+            assert_eq!(user.name, name, "{claim}");
+        }
+        assert!(hub.store.user_by_name("galaxy:x").await.unwrap().is_none());
     }
 
     #[test]
