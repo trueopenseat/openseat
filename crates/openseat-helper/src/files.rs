@@ -215,10 +215,65 @@ pub fn create_dir(parent: impl AsFd, name: &OsStr, owner: Owner, mode: u32) -> R
         Errno::EXIST => refused(name, "exists already"),
         e => failed("create the directory", name, e),
     })?;
-    let dir = open_dir(parent, name)?;
-    set_owner(&dir, name, owner)?;
-    set_mode(&dir, name, mode)?;
-    Ok(dir)
+    let made = || {
+        reach(Point::Made, name)?;
+        let dir = open_dir(parent, name)?;
+        set_owner(&dir, name, owner)?;
+        set_mode(&dir, name, mode)?;
+        Ok(dir)
+    };
+    // One that is not what was asked for does not stay: the next attempt
+    // would find the name taken. It is empty, or it is not removed.
+    made().inspect_err(|_| {
+        let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
+    })
+}
+
+/// A moment at which a unit test acts as a hostile program would, or lets
+/// a call fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Point {
+    /// `create_dir` made the directory and has not opened it.
+    Made,
+    /// A walk saw a directory of this name and is about to open it.
+    BeforeOpen,
+}
+
+/// Runs the test's hook for this moment; outside unit tests nothing.
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn reach(_: Point, _: &OsStr) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) use hook::reach;
+
+#[cfg(test)]
+pub(crate) mod hook {
+    use super::{OsStr, Point, Result};
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(Point, &OsStr) -> Result<()>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` at each [`Point`] this thread reaches from now on.
+    pub(crate) fn set(hook: impl FnMut(Point, &OsStr) -> Result<()> + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn reach(point: Point, name: &OsStr) -> Result<()> {
+        let Some(mut hook) = HOOK.with(|h| h.borrow_mut().take()) else {
+            return Ok(());
+        };
+        let result = hook(point, name);
+        HOOK.with(|h| *h.borrow_mut() = Some(hook));
+        result
+    }
 }
 
 /// Opens the directory `name` inside `parent`, creating it first, with the
@@ -308,6 +363,16 @@ impl Removal {
 /// Only names are removed. No link is followed, no file is opened, and no
 /// file's owner, mode or content is changed, inside the tree or outside.
 pub fn remove_tree(parent: impl AsFd, name: &OsStr) -> Result<Option<Removal>> {
+    remove_tree_until(parent, name, &|| false)
+}
+
+/// As [`remove_tree`], asking `stop` before each entry: when it says so,
+/// the removal ends with an error, and a later one goes on from there.
+pub fn remove_tree_until(
+    parent: impl AsFd,
+    name: &OsStr,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Removal>> {
     if !is_single_name(name) {
         return Err(refused(name, "is not a single name"));
     }
@@ -327,7 +392,15 @@ pub fn remove_tree(parent: impl AsFd, name: &OsStr) -> Result<Option<Removal>> {
     let top = open_dir(parent, name)?;
     let device = stat_fd(&top)?.st_dev;
     let mut moved = 0u64;
-    empty_dir(top.as_fd(), top.as_fd(), device, 0, &mut report, &mut moved)?;
+    empty_dir(
+        top.as_fd(),
+        top.as_fd(),
+        device,
+        0,
+        &mut report,
+        &mut moved,
+        stop,
+    )?;
     report.entries += 1;
     rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)
         .map_err(|e| failed("remove the directory", name, e))?;
@@ -343,6 +416,7 @@ fn empty_dir(
     depth: usize,
     report: &mut Removal,
     moved: &mut u64,
+    stop: &dyn Fn() -> bool,
 ) -> Result<()> {
     // Passes in a row that removed nothing. A name can be swapped between
     // looking and removing, which is tried again; a tree that something
@@ -355,6 +429,14 @@ fn empty_dir(
         }
         let mut progress = false;
         for name in &batch {
+            if stop() {
+                return Err(FileError::Failed(
+                    "the removal stopped before its end: it took too long, or the call for it \
+                     ended. Stop what still writes to the tree, and ask again: the removal \
+                     goes on where it stopped"
+                        .to_owned(),
+                ));
+            }
             let Some(stat) = stat_at(dir, name)? else {
                 continue;
             };
@@ -394,6 +476,7 @@ fn empty_dir(
                 progress = true;
                 continue;
             }
+            reach(Point::BeforeOpen, name)?;
             let child = match rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()) {
                 Ok(child) => child,
                 // Swapped for a link or a file: the next pass removes it.
@@ -406,7 +489,7 @@ fn empty_dir(
                     "is on another filesystem: something is mounted inside the tree",
                 ));
             }
-            empty_dir(child.as_fd(), top, device, depth + 1, report, moved)?;
+            empty_dir(child.as_fd(), top, device, depth + 1, report, moved, stop)?;
             match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
                 Ok(()) => {
                     report.note(&stat);
@@ -2027,5 +2110,44 @@ for name in os.listdir(d):
             let err = place_new_with(noreplace, &top, name("absent"), &top, name("c")).unwrap_err();
             assert!(matches!(err, FileError::NotFound(_)), "{way}: {err}");
         }
+    }
+
+    /// A directory swapped for a link between the look at it and its
+    /// opening: the link is removed, and what it points to stays.
+    #[test]
+    fn a_directory_swapped_right_before_it_is_opened_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), b"x").unwrap();
+        let tree = dir.path().join("t");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("sub/file"), b"x").unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, target) = (swapped.clone(), outside.clone());
+        hook::set(move |point, name| {
+            if (point, name) == (Point::BeforeOpen, OsStr::new("sub")) && !seen.replace(true) {
+                std::fs::remove_dir_all(tree.join("sub")).unwrap();
+                symlink(&target, tree.join("sub")).unwrap();
+            }
+            Ok(())
+        });
+        let root_fd = open_root(dir.path()).unwrap();
+        remove_tree(&root_fd, OsStr::new("t")).unwrap().unwrap();
+        assert!(swapped.get(), "the hook ran");
+        assert!(outside.join("kept").exists(), "the link was followed");
+        assert!(!dir.path().join("t").exists());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_finished_does_not_stay() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        hook::set(|_, _| Err(FileError::Failed("no descriptor left".to_owned())));
+        assert!(create_dir(&root_fd, OsStr::new("d"), USER, 0o700).is_err());
+        assert!(!dir.path().join("d").exists());
+        hook::set(|_, _| Ok(()));
+        create_dir(&root_fd, OsStr::new("d"), USER, 0o700).unwrap();
     }
 }

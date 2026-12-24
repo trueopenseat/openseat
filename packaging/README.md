@@ -248,10 +248,12 @@ Checked on the files here without starting anything:
     `ConditionDirectoryNotEmpty=|<it>/systemd` for
     `openseat-helper-accounts.service`.
 *   A volume's quota that the filesystem enforces (`storage.project_ids`)
-    needs XFS or ext4 mounted with `prjquota`, `chattr` and `lsattr`
-    (`e2fsprogs`), and `/usr/sbin/setquota` from the package `quota`,
-    which the package does not depend on. The step's unit and a real
-    quota have not been run on a host yet.
+    needs XFS or ext4 (with the feature `project`) mounted with
+    `prjquota`, `chattr` and `lsattr` (`e2fsprogs`), and `setquota` and
+    `repquota` under `/usr/sbin` from the package `quota`, which the
+    package recommends. A quota also limits the files: one for each
+    16 KiB, at least 1024. The step's unit and a real quota have not been
+    run on a host yet.
 *   POSIX access-control lists on the filesystem of `/run` (tmpfs has
     them): the helper sets one on each instance's runtime directory.
 *   cgroup v2 with the memory, pids and cpu controllers, for limits.

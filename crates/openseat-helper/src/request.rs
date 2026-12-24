@@ -38,7 +38,7 @@ use crate::mounted;
 use crate::systemd::{Systemd, SystemdError, stop_with_grace};
 use crate::unit::{self, BuildParams, Handles, Host, InstanceParams, RustUnit};
 use crate::users;
-use crate::volumes::QuotaTools;
+use crate::volumes::{QuotaTools, VolumeLimits};
 use openseat_types::config::{BackendKind, HubConfig};
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
@@ -76,6 +76,8 @@ pub struct Policy {
     pub podman_backends: Vec<String>,
     /// What project quotas are read and set with.
     pub quota_tools: QuotaTools,
+    /// How long, and how much, work on a volume may take.
+    pub volume_limits: VolumeLimits,
     pub interpreters: Vec<PathBuf>,
     pub max_limits: Limits,
     pub build_cpu: f64,
@@ -222,6 +224,7 @@ impl Policy {
                 .map(|b| b.name.clone())
                 .collect(),
             quota_tools: QuotaTools::default(),
+            volume_limits: VolumeLimits::default(),
             interpreters,
             max_limits: Limits {
                 cpu: config.limits.cpu,
@@ -270,6 +273,12 @@ impl Policy {
             && self
                 .volume_gids
                 .is_some_and(|(first, last)| (first..=last).contains(&gid))
+    }
+
+    /// The processes of the host, as [`ids::Processes`] reads them.
+    pub(crate) fn processes(&self) -> Result<ids::Processes, String> {
+        let parent = rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get() as u32);
+        ids::Processes::read(&self.proc_dir, parent)
     }
 
     /// Whether `project` is one the helper may have given to a volume.
@@ -829,7 +838,7 @@ impl Helper {
                 })
             }
             Operation::VolumeRemove { volume_id } => Ok(Reply::Removed {
-                removed: self.volumes()?.remove(*volume_id)?,
+                removed: self.volumes()?.remove(*volume_id, stop)?,
             }),
             Operation::VolumeQuota {
                 backend,
@@ -2028,8 +2037,7 @@ impl Helper {
     /// change, when the helper cannot see the processes of other users
     /// (J2).
     pub(crate) fn processes(&self) -> Done<ids::Processes> {
-        let parent = rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get() as u32);
-        ids::Processes::read(&self.policy.proc_dir, parent).map_err(Refusal::refused)
+        self.policy.processes().map_err(Refusal::refused)
     }
 
     /// [`restore_accounts`] under the helper's lock, as the helper does

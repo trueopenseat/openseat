@@ -3727,6 +3727,17 @@ impl HubConfig {
             )?;
             let data = lexical(&self.server.data_dir);
             let own = data.join(crate::paths::VOLUMES_DIR_NAME);
+            // `state_dir` may be `data_dir` itself or hold it: then the
+            // rule of the data directory below is the one that counts.
+            let state = self.server.state_dir.as_deref().map(lexical);
+            ensure(
+                !state.is_some_and(|state| dir.starts_with(&state) && !data.starts_with(&state)),
+                key,
+                &format!(
+                    "`{}` lies in server.state_dir; choose a directory for volumes alone",
+                    dir.display()
+                ),
+            )?;
             ensure(
                 !dir.starts_with(&data) || dir.starts_with(&own),
                 key,
@@ -8000,6 +8011,7 @@ volume_quota = "200GiB"
             "/etc/openseat",
             "/etc/openseat/keys/v",
             "/srv/state",
+            "/srv/state/v",
         ] {
             let message = check(bad).expect_err(bad);
             assert!(message.contains(bad), "{message}");
@@ -8013,6 +8025,10 @@ volume_quota = "200GiB"
         ] {
             check(good).unwrap_or_else(|e| panic!("{good}: {e}"));
         }
+        // A state directory that is the data directory takes nothing away.
+        config.server.state_dir = Some("/var/lib/openseat".into());
+        config.storage.volumes_dir = Some("/var/lib/openseat/volumes".into());
+        config.validate_storage().unwrap();
     }
 
     /// C156(1): the key is absent by default, and a value that cannot be

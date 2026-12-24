@@ -381,6 +381,22 @@ pub fn ensure_volume_group(dir: &Path, prefix: &Prefix, gid: u32) -> Result<(), 
     })
 }
 
+/// The gids of every volume's group record of this prefix.
+pub fn volume_groups(dir: &Path, prefix: &Prefix) -> Vec<u32> {
+    let start = format!("{}-v", prefix.name());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let gid = name.to_str()?.strip_prefix(&start)?;
+            gid.strip_suffix(".group")?.parse().ok()
+        })
+        .collect()
+}
+
 /// Removes a volume's group record, and the link by its number only where
 /// it points at that record. Missing files are not an error.
 pub fn remove_volume_group(dir: &Path, prefix: &Prefix, gid: u32) {

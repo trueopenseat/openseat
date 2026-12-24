@@ -61,12 +61,77 @@ fn removing_the_package_stops_every_kind_of_unit_the_helper_starts() {
     // Instances, builds, probes, runs, and the network units of instances,
     // which nothing else stops once the helper is gone.
     let prerm = packaged("deb/prerm");
-    for kind in ["i", "b", "p", "r", "n"] {
+    for kind in ["i", "b", "p", "r", "n", "v"] {
         assert!(
             prerm.contains(&format!("'openseat-{kind}-*.service'")),
             "prerm does not stop openseat-{kind}-* units"
         );
     }
+}
+
+/// The accounts of unit users and the groups of volumes go with the
+/// package, each with its link by number, and nothing else does. The loops
+/// of `prerm` are run here on a directory of the test.
+#[test]
+fn removing_the_package_removes_the_records_of_accounts_and_volumes() {
+    let prerm = packaged("deb/prerm");
+    let loops: String = prerm
+        .split_inclusive("        done\n")
+        .filter_map(|part| part.find("for record in").map(|at| &part[at..]))
+        .collect();
+    assert_eq!(loops.matches("for record in").count(), 2, "{loops}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let kept = [
+        "70001.group",
+        "70002.group",
+        "openseat-ns-t-v70001.group",
+        "other.user",
+    ];
+    for name in [
+        "openseat-u61184.user",
+        "openseat-u61184.group",
+        "openseat-v70000.group",
+        "openseat-v70002.group",
+        "openseat-ns-t-v70001.group",
+        "other.user",
+    ] {
+        std::fs::write(path.join(name), "{}").unwrap();
+    }
+    for (link, to) in [
+        ("61184.user", "openseat-u61184.user"),
+        ("61184.group", "openseat-u61184.group"),
+        ("70000.group", "openseat-v70000.group"),
+        ("70001.group", "openseat-ns-t-v70001.group"),
+        // The number is another's.
+        ("70002.group", "other.user"),
+    ] {
+        std::os::unix::fs::symlink(to, path.join(link)).unwrap();
+    }
+    let script = loops.replace("/run/userdb", path.to_str().unwrap());
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-e", "-c", &script])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut left: Vec<String> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, kept);
+}
+
+/// What an enforced quota needs comes with the package where it can.
+#[test]
+fn the_package_recommends_the_quota_programs() {
+    let control = packaged("deb/control");
+    let line = control
+        .lines()
+        .find_map(|l| l.strip_prefix("Recommends: "))
+        .unwrap();
+    assert!(line.split(", ").any(|p| p == "quota"), "{line}");
+    assert!(line.split(", ").any(|p| p == "acl"), "{line}");
 }
 
 #[test]

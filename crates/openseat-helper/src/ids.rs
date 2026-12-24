@@ -41,10 +41,10 @@ const GETENT_MAX_OUTPUT: usize = 1 << 20;
 pub struct Processes {
     /// For each user or group id, every process that holds it.
     by_id: HashMap<u32, Vec<u32>>,
-    /// Every supplementary group some process holds. Apart from `by_id`: a
-    /// group a process was given besides its own is not a user's id, but a
+    /// For each supplementary group, every process that holds it. Apart
+    /// from `by_id`: a group a process was given besides its own is not a user's id, but a
     /// volume's group must not be given again while one holds it.
-    groups: BTreeSet<u32>,
+    groups: HashMap<u32, Vec<u32>>,
     /// When each listed process started (field 22 of `/proc/<pid>/stat`,
     /// in clock ticks since boot): a pid that shows another start time
     /// later is another process.
@@ -146,7 +146,7 @@ impl Processes {
             }
         }
         let mut by_id = HashMap::new();
-        let mut groups = BTreeSet::new();
+        let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut started = HashMap::new();
         let entries = std::fs::read_dir(proc_dir)
             .map_err(|e| format!("the processes of the host cannot be listed: {e}"))?;
@@ -178,18 +178,21 @@ impl Processes {
             let status = String::from_utf8_lossy(&status);
             let mut ids = ids_of(&status)
                 .ok_or_else(|| unreadable("its `status` has no `Uid:` line".into()))?;
-            groups.extend(groups_of(&status));
+            let mut held: BTreeSet<u32> = groups_of(&status).collect();
             // `status` shows the ids of the first thread only. Another
             // thread may run as other ids, set for that thread alone
             // (C130(3)): every thread's count when there is more than one,
             // or when the first has ended.
             if threads_of(&status).is_some_and(|threads| threads > 1) || ended(state) {
-                match thread_ids(&entry.path(), pid, &mut groups).map_err(unreadable)? {
+                match thread_ids(&entry.path(), pid, &mut held).map_err(unreadable)? {
                     Some(more) => ids.extend(more),
                     None => continue,
                 }
             }
             started.insert(pid, start);
+            for group in held {
+                groups.entry(group).or_default().push(pid);
+            }
             for id in ids {
                 let pids: &mut Vec<u32> = by_id.entry(id).or_default();
                 if !pids.contains(&pid) {
@@ -275,7 +278,17 @@ impl Processes {
 
     /// Every supplementary group some process holds.
     pub fn groups(&self) -> impl Iterator<Item = u32> + '_ {
-        self.groups.iter().copied()
+        self.groups.keys().copied()
+    }
+
+    /// A process that still runs and holds `gid`, as its own group or as a
+    /// supplementary one, with the place it runs in.
+    pub fn holder(&self, gid: u32) -> Option<(u32, Place)> {
+        self.all_of(gid)
+            .iter()
+            .chain(self.groups.get(&gid).into_iter().flatten())
+            .map(|pid| (*pid, self.unit_of(*pid)))
+            .find(|(_, place)| *place != Place::Gone)
     }
 }
 
