@@ -86,7 +86,9 @@ without it, logs a warning, and a sign-in through it shows
 ### Where a sign-in ends
 
 A person who asked for a page of the Hub goes on to that page after signing
-in. A return address that could lead to another host is not followed.
+in. A return address that could lead to another host is not followed. A
+return address longer than the Hub keeps through a provider (1024 bytes) is
+dropped, and the person is treated as having asked for no page.
 
 A person who asked for no page, or for the front page, goes to:
 
@@ -101,6 +103,12 @@ Hub without a `[dashboard]` table sends everyone to the front page. So does a
 Hub whose `dashboard.host` is still the example's name (a name under
 `example.com`, while `server.hub_host` is not): the Hub warns of it at start,
 and no page links to it.
+
+Some browsers hold a whole chain of redirects to the `form-action` rule of
+the page that held the sign-in form. If your identity provider's sign-in page
+sets such a rule and names only the Hub, add the dashboard's address there
+too, or the last step to the dashboard is blocked although the person is
+signed in.
 
 ### What the Hub does at sign-in
 

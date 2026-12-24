@@ -56,7 +56,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   same for a password, a host account, OIDC, OAuth 2.0 and SAML. Everyone else
   lands on the list of spaces, as before. The front page and the account page
   link to the dashboard for the same people. With the dashboard off nothing
-  changes, and a `dashboard.host` left over from the example is never used.
+  changes, and with a `dashboard.host` left over from the example nobody is sent
+  there after signing in and no page links to it.
 - The pages with a sign-in form now let the browser go on to the dashboard
   (`form-action`). Before, a browser that applies the rule to redirects could
   stop a sign-in that was started from the dashboard.
