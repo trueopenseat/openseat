@@ -345,9 +345,13 @@ pub enum Stored {
         integration_kind: IntegrationKind,
         connections: u64,
         /// The names of the spaces attached to it or with a Git source
-        /// through it, as noted.
+        /// through it, as noted: all of them, for the comparison.
         #[serde(default)]
         spaces: Vec<String>,
+        /// Those of them that the person cannot open: the page counts them
+        /// and does not name them.
+        #[serde(default)]
+        unnamed: Vec<String>,
     },
     /// A backend's state set, on the revision of its record; the number of
     /// spaces it has and of instances it runs are those of the preparation.
@@ -2769,6 +2773,8 @@ async fn create_admin(
         }
         ReviewChange::IntegrationDelete { name } => {
             let known = super::integrations::by_name(app, name).await?;
+            let spaces = spaces_using(app, known.id).await?;
+            let unnamed = not_opened(app, &person, &spaces).await?;
             (
                 Stored::IntegrationDelete {
                     name: name.clone(),
@@ -2777,7 +2783,8 @@ async fn create_admin(
                     template: known.template,
                     integration_kind: known.kind,
                     connections: app.store.count_connections(known.id).await?,
-                    spaces: spaces_using(app, known.id).await?,
+                    spaces,
+                    unnamed,
                 },
                 name.clone(),
                 known.revision,
@@ -4104,6 +4111,7 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 integration_kind,
                 connections,
                 spaces,
+                unnamed,
                 ..
             } => lines.push(format!(
                 "The integration {} (id {}; template: {}; kind: {}) is deleted, with its {} \
@@ -4115,18 +4123,7 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 template.as_str(),
                 integration_kind.as_str(),
                 connections,
-                if spaces.is_empty() {
-                    "no space uses it".to_owned()
-                } else {
-                    format!(
-                        "the spaces {}",
-                        spaces
-                            .iter()
-                            .map(|n| visible(n))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                }
+                using_text(spaces, unnamed)
             )),
             Stored::BackendState {
                 name,
@@ -4277,6 +4274,44 @@ async fn spaces_using(
     }
     names.sort();
     Ok(names)
+}
+
+/// Those of the spaces that the person cannot open.
+async fn not_opened(app: &App, person: &Principal, names: &[String]) -> Result<Vec<String>, Error> {
+    let subject = person.subject();
+    let mut out = Vec::new();
+    for name in names {
+        let opens = match app.store.space_by_name(name).await? {
+            Some(space) => {
+                let held = app.store.list_access_rules(space.id).await?;
+                rules::space_permissions(&subject, &rules::SpaceAccess::of(&space, &held))
+                    .contains(Perm::SpaceOpen)
+            }
+            None => false,
+        };
+        if !opens {
+            out.push(name.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The spaces that use an integration: those the person can open by name,
+/// the others as a number.
+fn using_text(spaces: &[String], unnamed: &[String]) -> String {
+    let named: Vec<String> = spaces
+        .iter()
+        .filter(|name| !unnamed.contains(name))
+        .map(|name| visible(name))
+        .collect();
+    let named = (!named.is_empty()).then(|| format!("the spaces {}", named.join(", ")));
+    let others = (!unnamed.is_empty())
+        .then(|| format!("{} you cannot open", count(unnamed.len() as u64, "space")));
+    match (named, others) {
+        (Some(named), Some(others)) => format!("{named} and {others}"),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => "no space uses it".to_owned(),
+    }
 }
 
 fn scopes_text(scopes: &[String]) -> String {
@@ -6207,12 +6242,25 @@ mod tests {
                 integration_kind: IntegrationKind::User,
                 connections: 2,
                 spaces: vec!["docs".into(), "report".into()],
+                unnamed: Vec::new(),
             }),
             "The integration github (id i1; template: github; kind: user) is deleted, with its \
              2 connection(s), the attachments of spaces to it, the grants given for them and \
              the Git sources of spaces through it: the spaces docs, report. The service is \
              asked to revoke the tokens of each connection."
         );
+        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+        for (all, unnamed, text) in [
+            (&[][..], &[][..], "no space uses it"),
+            (
+                &["a", "b"],
+                &["b"],
+                "the spaces a and 1 space you cannot open",
+            ),
+            (&["a", "b"], &["a", "b"], "2 spaces you cannot open"),
+        ] {
+            assert_eq!(using_text(&names(all), &names(unnamed)), text);
+        }
         let backend = one(Stored::BackendState {
             name: "default".into(),
             revision: 2,
@@ -6470,6 +6518,7 @@ mod tests {
                 integration_kind: IntegrationKind::User,
                 connections: 0,
                 spaces: Vec::new(),
+                unnamed: Vec::new(),
             },
             "node_drain" => Stored::NodeDrain {
                 name: "n".into(),

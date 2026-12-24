@@ -3035,6 +3035,24 @@ fn the_words_of_a_role_make_free_text_visible() {
 // ------------------------------------------ what the review of AC7 found
 
 impl World {
+    /// An account with this server role: its cookie and a dashboard token.
+    fn holder_of(&self, name: &str, role: &str) -> (String, String) {
+        let _ = self.hub.person(name, "viewer");
+        if role != "viewer" {
+            self.give_role(name, role);
+        }
+        let cookie = self.hub.cookie_of(name);
+        let token = token_of(&self.hub, &cookie, &format!("{name}-1"));
+        (cookie, token)
+    }
+
+    /// A review by this account, prepared.
+    fn prepared_by(&self, token: &str, change: &Value) -> String {
+        let reply = self.prepare_by(token, change);
+        assert_eq!(reply.status, 201, "{change}: {}", reply.text());
+        reply.json()["id"].as_str().unwrap().to_owned()
+    }
+
     /// The accounts of a group as a sign-in at a provider sets them: the
     /// group's revision does not move.
     fn swap_member(&self, group: &str, out: &str, into: &str) {
@@ -3263,4 +3281,66 @@ fn a_member_changed_in_between_refuses_the_role_of_the_group() {
     w.swap_member("team", "ned", "pat");
     w.refused_as_changed(&id, "team", "a group with another member");
     assert_eq!(w.role_of_group("team"), Value::Null);
+}
+
+/// Who may delete an integration does not read the names of private spaces
+/// from the page: the spaces they cannot open are a number.
+#[test]
+fn the_delete_of_an_integration_counts_the_spaces_the_person_cannot_open() {
+    use openseat_store::model::Attachment;
+    use openseat_types::api::hub_socket::AttachedAs;
+    use openseat_types::project::Visibility;
+    let w = world();
+    let _ = w.hub.person("pub-owner", "publisher");
+    w.make_integration("corp-git");
+    let integration = w.integration("corp-git").unwrap();
+    let admin = w.user("admin").unwrap();
+    for (name, visibility) in [
+        ("intranet", Visibility::AllUsers),
+        ("sales", Visibility::Private),
+        ("payroll", Visibility::Private),
+    ] {
+        let space = w.add_space(name, visibility);
+        w.hub
+            .runtime
+            .block_on(w.hub.app.store.put_attachment(&Attachment {
+                space_id: space,
+                integration_id: integration.id,
+                attached_as: AttachedAs::Viewer,
+                attached_by: admin.id,
+                attached_at: 1,
+            }))
+            .unwrap();
+    }
+    w.make_role(&json!({
+        "kind": "server", "name": "connector",
+        "permissions": ["server.integrations.manage"]
+    }));
+    let (cookie, token) = w.holder_of("mgr", "connector");
+    let id = w.prepared_by(
+        &token,
+        &json!({ "kind": "integration_delete", "name": "corp-git" }),
+    );
+    let text = w
+        .hub
+        .page(Some(&cookie), &format!("/auth/review/{id}"))
+        .text();
+    assert!(
+        text.contains("the spaces intranet and 2 spaces you cannot open"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("sales") && !text.contains("payroll"),
+        "{text}"
+    );
+    // An administrator reads every name, and the comparison still sees all.
+    let all = w.prepared(json!({ "kind": "integration_delete", "name": "corp-git" }));
+    assert!(
+        w.page(&all)
+            .text()
+            .contains("the spaces intranet, payroll, sales")
+    );
+    let done = agree(&w.hub, &cookie, &id, PASSWORD, "corp-git");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert!(w.integration("corp-git").is_none());
 }
