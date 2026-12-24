@@ -1,5 +1,6 @@
 # Writes the account of every user id that the data of True Open Seat holds
-# (spaces, builds, environments, trees of a move), early in the boot.
+# (spaces, builds, environments, trees of a move), and the group of every
+# volume, early in the boot.
 #
 # The accounts are records in /run/userdb, which a reboot empties. Until
 # they are written again, systemd may give one of these ids to a service
@@ -23,7 +24,8 @@
 # which comes after this unit.
 #
 # The ids are stored as the owners of what spaces/, builds/, envs/ and
-# moving/ of the data directory hold. The conditions below run the unit
+# moving/ of the data directory hold, and as the groups of the volumes in
+# volumes/systemd/. The conditions below run the unit
 # when one of these is not empty, and skip it, which is not a failure,
 # when all are empty: on a host where the Hub has made nothing yet, or
 # where the data directory is not mounted yet and the package's
@@ -38,7 +40,8 @@
 # beside it. Every start of a unit of a space checks the space's id again
 # in any case. An installation whose `server.data_dir` is not
 # /var/lib/openseat adds a drop-in that names its directories in the
-# conditions and in `ReadWritePaths=` (docs/platforms.md).
+# conditions and in `ReadWritePaths=` (docs/platforms.md); one with its own
+# `storage.volumes_dir` names `systemd` in it in a condition.
 #
 # The lock on the accounts waits at most 10 seconds for another writer;
 # the start has a time limit. `systemctl restart openseat-helper` does
@@ -58,6 +61,7 @@ ConditionDirectoryNotEmpty=|/var/lib/openseat/spaces
 ConditionDirectoryNotEmpty=|/var/lib/openseat/builds
 ConditionDirectoryNotEmpty=|/var/lib/openseat/envs
 ConditionDirectoryNotEmpty=|/var/lib/openseat/moving
+ConditionDirectoryNotEmpty=|/var/lib/openseat/volumes/systemd
 
 [Service]
 Type=oneshot

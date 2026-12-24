@@ -20,6 +20,8 @@ remove | deconfigure)
         systemctl stop openseat-helper.service || true
         # Nothing is left to supervise them: instances, builds, probes and runs.
         systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 'openseat-r-*.service' || true
+        # The step of a volume the helper was waiting for.
+        systemctl stop 'openseat-v-*.service' || true
         # Then the units that hold the network namespaces of instances, one
         # `pasta` process each. Stopping an instance does not stop its
         # network unit; that is the helper's work, and the helper is gone.
@@ -30,6 +32,15 @@ remove | deconfigure)
             [ -e "$record" ] || [ -L "$record" ] || continue
             id="${record##*/openseat-u}"
             rm -f "$record" "/run/userdb/$id"
+        done
+        # The groups of volumes, likewise: openseat-v<gid>.group, and the
+        # link <gid>.group where it is to that record. The volumes stay, and
+        # a helper installed again writes their groups from them.
+        for record in /run/userdb/openseat-v*.group; do
+            [ -e "$record" ] || [ -L "$record" ] || continue
+            link="/run/userdb/${record##*/openseat-v}"
+            if [ "$(readlink "$link")" = "${record##*/}" ]; then rm -f "$link"; fi
+            rm -f "$record"
         done
     fi
     # The runtime directories of the instances, builds and probes that
