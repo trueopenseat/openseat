@@ -710,10 +710,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         self.refuse_while_a_default(&role, "deleted")?;
         let held = store.role_use(kind, &role.key).await.map_err(db)?;
-        let in_use = held.users + held.groups + held.rules > 0 || !held.named_by.is_empty();
+        // A role that another role names stays where it is, with a
+        // replacement too (AC-20).
+        if !held.named_by.is_empty() {
+            return Err(self.in_use(&role, &held).await);
+        }
         let replacement = match replace_with {
             None => {
-                if in_use {
+                if held.users + held.groups + held.rules > 0 {
                     return Err(self.in_use(&role, &held).await);
                 }
                 None
@@ -757,9 +761,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                         self.require_holds_added(actor, "role.delete", &role.name, kind, widened)?;
                     }
                 }
-                // A space role that takes over rules, or the place of one
-                // that server roles name, gives its permissions.
-                if kind == RoleKind::Space && (held.rules > 0 || !held.named_by.is_empty()) {
+                // A space role that takes over rules gives its permissions.
+                if kind == RoleKind::Space && held.rules > 0 {
                     let shape = RoleSets {
                         permissions: other.permissions.set(kind),
                         ..RoleSets::default()
@@ -777,7 +780,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// Deletes a role. What holds it is moved to `replace_with`, a role of
-    /// the same kind; without one, a role in use is refused. With a
+    /// the same kind; without one, a role that is held is refused. A role
+    /// that another role names is refused with one too (AC-20). With a
     /// `revision`, the role must still have it (`conflict.revision`).
     pub async fn delete_role(
         &self,
@@ -795,7 +799,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .plan_role_delete(actor, kind, name, revision, replace_with)
             .await?;
         let store = &self.inner.store;
-        let deleted = store
+        let written = store
             .delete_role(
                 kind,
                 &role.key,
@@ -803,8 +807,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 replacement.as_ref().map(|r| r.key.as_str()),
                 self.now(),
             )
-            .await
-            .map_err(db)?;
+            .await;
+        let deleted = match written {
+            Ok(deleted) => deleted,
+            // Held or named since the checks: the same answer as theirs.
+            Err(StoreError::InUse) => {
+                let held = store.role_use(kind, &role.key).await.map_err(db)?;
+                return Err(self.in_use(&role, &held).await);
+            }
+            Err(e) => return Err(db(e)),
+        };
         let loaded = self.roles_changed(deleted.access_revision).await;
         // This node drops the revoked tokens at once; another does as it
         // does for any revoked token.
@@ -926,11 +938,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if !named.is_empty() {
             why.push(format!("named by {}", named.join(", ")));
         }
+        // A replacement does not help a role that another role names.
+        let what_to_do = if named.is_empty() {
+            "Delete it with a replacement (`--replace-with`), or change what uses it first."
+        } else {
+            "A role that another role names is not deleted: change or delete the roles that name \
+             it first."
+        };
         Error::new(
             ErrorCode::RoleInUse,
             format!(
-                "The {} role `{}` is in use: {}. Delete it with a replacement (`--replace-with`), \
-                 or change what uses it first.",
+                "The {} role `{}` is in use: {}. {what_to_do}",
                 kind_text(role.kind),
                 role.name,
                 why.join("; ")

@@ -21,7 +21,7 @@ dashboard's token, and no review can be made for it.
 | `group_create`, `group_members`, `group_delete` | "The group *name* is created with the members ...", "gains *x*", "loses *y*", "is deleted, with its memberships and the access rules of spaces that name it" | Strong |
 | `role_create` | "The space role *name* is created." (or "The server role"), its description, "It holds *permission*: *what it lets one do*" for each, and for a server role its reach and the role it gives in every space, or that it gives none | Strong |
 | `role_update` | "The space role *name* changes.", then only what differs: the name and the description as old and new, "It gains *permission*: ...", "It loses *permission*: ...", the reach and the every-space role as old and new. Then whom it reaches: "It reaches *a* accounts, *g* groups, *r* access rules in *s* spaces.", and "*t* tokens follow it: *label* of *account*, ...". For the space role `viewer` also how many spaces are open to all users or to everyone, which give it, and the server roles that name the space role as their reach or as what they give in every space | Strong |
-| `role_delete` | "The space role *name* is deleted.", the role that takes its place and how many accounts, groups and rules move to it, or that nothing holds it, the server roles that name it and then name its replacement, and "These *t* tokens are revoked: ..." | Strong |
+| `role_delete` | "The space role *name* is deleted.", the role that takes its place and how many accounts, groups and rules move to it, or that nothing holds it, and "These *t* tokens are revoked: ..." | Strong |
 | `group_role` | "The group *name* gets the server role *role*", "changes from *old* to *new*" or "loses the server role *old*", and "Its *m* members hold it at once". For `admin`: "Every member becomes an administrator." | Strong |
 | `integration_create`, `integration_update`, `integration_delete` | "The integration *name* is registered (template, kind, scopes; its client secret is sealed and never shown)", "changes: display name from *old* to *new*, scopes ..., the client secret is replaced", "is deleted, with its *n* connection(s), the attachments of spaces to it and the Git sources of spaces through it" | Strong |
 | `backend_state` | "The backend *name* changes from *old* to *new*" and what it holds: whether it is the default, and that its instances and runs are stopped | Strong |
@@ -272,7 +272,9 @@ and deleting an account have no words: they remain with the command line.
   changes nothing is refused (`request.invalid`).
 - `{"kind": "role_delete", "role_kind": "space", "name": ...,
   "replace_with": ...}`. A role that something holds is refused without
-  `replace_with` (`role.in_use`).
+  `replace_with` (`role.in_use`). A space role that a server role names as its
+  reach or as what it gives in every space is refused with `replace_with` too:
+  change or delete the server roles that name it first.
 - `{"kind": "group_role", "name": ..., "role": ...}`. `null`, or no `role`,
   takes the role away. A group of a sign-in provider may get a role too.
 

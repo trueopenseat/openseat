@@ -432,7 +432,7 @@ The six roles that come with the Hub (`viewer`, `publisher` and `admin` for the 
 
 HTTP 409. Fault: caller.
 
-The role is held by an account, a group or a rule, is named as the reach or the every-space role of another role, or is the `default_role` of a sign-in provider. The message says which. Move the holders first, or delete the role with `--replace-with <role>` to move them in one step.
+The role is held by an account, a group or a rule, is named as the reach or the every-space role of another role, or is the `default_role` of a sign-in provider. The message says which. Move the holders first, or delete the role with `--replace-with <role>` to move them in one step. A role that another role names is refused with `--replace-with` too: change or delete the roles that name it first.
 
 ### `role.too_many`
 

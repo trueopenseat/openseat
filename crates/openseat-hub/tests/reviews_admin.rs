@@ -2635,6 +2635,10 @@ fn what_the_role_routes_refuse_is_refused_when_the_review_is_prepared() {
     w.make_deployer();
     w.make_account_manager();
     w.make_role(&json!({ "kind": "space", "name": "taken", "permissions": ["space.open"] }));
+    w.make_role(&json!({ "kind": "space", "name": "named", "permissions": ["space.open"] }));
+    w.make_role(&json!({
+        "kind": "server", "name": "namer", "permissions": [], "reach": "named"
+    }));
     w.hub.group("team", &[]);
     let role = |kind: &str, name: &str, permissions: &[&str], reach: Option<&str>| {
         let mut role = json!({ "kind": kind, "name": name, "permissions": permissions });
@@ -2735,6 +2739,13 @@ fn what_the_role_routes_refuse_is_refused_when_the_review_is_prepared() {
                     "replace_with": "nowhere" }),
             400,
             "role.not_found",
+        ),
+        // A role that another role names: with a replacement too (AC-20).
+        (
+            json!({ "kind": "role_delete", "role_kind": "space", "name": "named",
+                    "replace_with": "viewer" }),
+            409,
+            "role.in_use",
         ),
         (
             json!({ "kind": "group_role", "name": "team", "role": "nowhere" }),
@@ -3019,4 +3030,38 @@ fn the_words_of_a_role_make_free_text_visible() {
         "update": { "permissions": ["space.open", "space.logs.read"] }
     }));
     plain(&w.page(&id).text(), "\\u{0430}");
+}
+
+// ------------------------------------------ what the review of AC7 found
+
+/// AC-20: a space role that a server role names is not deleted, with a
+/// replacement or without one, and no review of it is prepared.
+#[test]
+fn a_space_role_that_a_server_role_names_is_not_replaced() {
+    let w = world();
+    w.make_deployer();
+    w.make_role(&json!({
+        "kind": "server", "name": "namer", "permissions": [], "reach": "deployer"
+    }));
+    for replace_with in [None, Some("viewer")] {
+        let mut change = json!({
+            "kind": "role_delete", "role_kind": "space", "name": "deployer"
+        });
+        let mut path = "/api/v1/roles/space/deployer".to_owned();
+        if let Some(other) = replace_with {
+            change["replace_with"] = json!(other);
+            path = format!("{path}?replace_with={other}");
+        }
+        for (how, reply) in [
+            ("a review", w.prepare(change)),
+            ("the route", w.admin_api("DELETE", &path, None)),
+        ] {
+            let text = reply.text();
+            assert_eq!(reply.status, 409, "{how} {replace_with:?}: {text}");
+            assert_eq!(code_of(&reply), "role.in_use", "{how} {replace_with:?}");
+            assert!(text.contains("`namer`"), "{how}: {text}");
+            assert!(!text.contains("--replace-with"), "{how}: {text}");
+        }
+    }
+    assert_eq!(w.role("space", "deployer")["revision"], 1);
 }

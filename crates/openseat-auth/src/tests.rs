@@ -5788,6 +5788,14 @@ async fn a_check_of_a_role_refuses_what_the_change_refuses_and_writes_nothing() 
     s.hub
         .grant(&s.sales, rule, SpaceRole::parse(&held.key).unwrap())
         .await;
+    // A space role that a server role names (AC-20).
+    auth.create_role(&admin, new_role(Space, "named", &["space.open"]))
+        .await
+        .unwrap();
+    let mut namer = new_role(Server, "namer", &[]);
+    namer.reach = Some("named".to_owned());
+    auth.create_role(&admin, namer).await.unwrap();
+    let admin = s.hub.principal(&s.adm).await;
     let team = s.hub.group("team", &[]).await;
     let roles = s.hub.store.list_roles().await.unwrap();
     let events = s.hub.events.kinds();
@@ -5895,6 +5903,8 @@ async fn a_check_of_a_role_refuses_what_the_change_refuses_and_writes_nothing() 
         (Space, "viewer", None, ErrorCode::RoleSeeded),
         (Server, "admin", None, ErrorCode::RoleLocked),
         (Server, "account-manager", None, ErrorCode::RoleInUse),
+        (Space, "named", None, ErrorCode::RoleInUse),
+        (Space, "named", Some("viewer"), ErrorCode::RoleInUse),
     ] {
         let e = auth
             .check_role_delete(&admin, kind, name, replace_with)

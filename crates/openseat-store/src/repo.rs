@@ -402,12 +402,14 @@ pub trait RoleRepo: Send + Sync {
     fn update_role(&self, role: &RoleRow) -> impl Future<Output = StoreResult<Written>> + Send;
     /// Deletes a role, and answers the new access revision and the tokens
     /// it revoked. A role that does not exist is already deleted: nothing
-    /// moves. A seeded role is
-    /// not deleted. A role that another role names, or that is held (by an
-    /// account or a group, or by a rule) is refused with
-    /// [`StoreError::InUse`], unless `replace_with` names another role of
-    /// the kind: then what holds it holds the replacement from the same
-    /// step.
+    /// moves. A seeded role is not deleted.
+    ///
+    /// A role that another role names (as its reach or its every-space
+    /// role) is refused with [`StoreError::InUse`], with `replace_with` and
+    /// without it. A role that is held (by an account or a group, or by a
+    /// rule) is refused with the same error, unless `replace_with` names
+    /// another role of the kind: then what holds it holds the replacement
+    /// from the same step.
     ///
     /// The tokens whose scopes name the role are removed in the same
     /// transaction, with and without a replacement, the expired ones too.

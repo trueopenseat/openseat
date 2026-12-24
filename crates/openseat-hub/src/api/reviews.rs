@@ -4432,13 +4432,6 @@ fn delete_role_words(
         ),
         _ => "No account, group or access rule holds it.".to_owned(),
     });
-    if let (Some(who), Some(other)) = (named_by_text(reaches), replacement) {
-        lines.push(format!(
-            "{who} it, as the reach or as the role given in every space: the space role {} takes \
-             its place there too.",
-            visible(other)
-        ));
-    }
     lines.push(match reaches.tokens {
         0 => "No token follows it, so none is revoked.".to_owned(),
         1 => format!("This 1 token is revoked: {}.", followers_text(reaches)),
@@ -6625,8 +6618,6 @@ mod tests {
                 "The space role deployer is deleted.",
                 "The space role viewer takes its place: 1 account, 0 groups, 2 access rules in \
                  1 space move to it.",
-                "The server role ops names it, as the reach or as the role given in every space: \
-                 the space role viewer takes its place there too.",
                 "These 3 tokens are revoked: ci of pub-plain, night\\u{202e} of vwr, and 1 more.",
             ]
         );
