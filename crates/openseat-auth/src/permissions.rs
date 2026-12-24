@@ -327,7 +327,9 @@ impl RoleSnapshot {
         self.rules_set(user, groups, space.rules)
     }
 
-    /// The sets of the rules that name `user` or one of `groups`.
+    /// The sets of the rules that name `user` or one of `groups`. A
+    /// galaxy-bound rule counts only for a member of the galaxy, and this
+    /// release knows no members: it gives nothing.
     pub(crate) fn rules_set(
         &self,
         user: UserId,
@@ -336,6 +338,7 @@ impl RoleSnapshot {
     ) -> PermSet {
         rules
             .iter()
+            .filter(|rule| !rule.galaxy_bound)
             .filter(|rule| match rule.principal {
                 RulePrincipal::User(id) => id == user,
                 RulePrincipal::Group(id) => groups.contains(&id),
