@@ -9406,6 +9406,86 @@ fn no_unit_of_a_step_is_left() {
     made(&world, id);
 }
 
+/// The group of a removed volume is given back while no volume is made, and
+/// not when another volume has it.
+#[test]
+fn a_removal_leaves_the_record_of_another_volume() {
+    let world = volume_world();
+    let (first, second) = (VolumeId::new(), VolumeId::new());
+    let (dir, gid) = made(&world, first);
+    let record = format!("openseat-v{gid}.group");
+    // Another node gave the same group to a volume of its own.
+    let theirs = volume_dir(&world, VolumeId::new());
+    std::fs::create_dir(&theirs).unwrap();
+    chown(&theirs, Owner { uid: 0, gid });
+    chmod(&theirs, 0o2770);
+    let remove = |volume_id| world.done(Operation::VolumeRemove { volume_id });
+    remove(first);
+    assert!(records_of(&world).contains(&record), "{gid} was forgotten");
+    std::fs::remove_dir(&theirs).unwrap();
+
+    // While a volume is made, the removal of another waits before it
+    // gives anything back.
+    made(&world, first);
+    assert!(records_of(&world).contains(&record));
+    let (reached, at_step) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    *world.steps.before.lock().unwrap() = Some(Box::new(move |_| {
+        reached.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }));
+    let helper = &world.helper;
+    std::thread::scope(|scope| {
+        let making = scope.spawn(move || helper.volumes().unwrap().create(second, 1, false));
+        at_step.recv_timeout(Duration::from_secs(20)).unwrap();
+        let removing = scope.spawn(move || helper.volumes().unwrap().remove(first, &|| false));
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while dir.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let kept = records_of(&world).contains(&record);
+        go_on.send(()).unwrap();
+        assert!(making.join().unwrap().is_ok());
+        assert_eq!(removing.join().unwrap(), Ok(true));
+        assert!(kept, "the record went while a volume was made");
+    });
+    assert!(!records_of(&world).contains(&record));
+}
+
+/// A helper that was ended while it waited for a step leaves the step's
+/// unit: the next one stops it, and no unit of another kind or prefix.
+#[test]
+fn the_steps_an_earlier_helper_left_are_stopped() {
+    let world = volume_world();
+    let id = VolumeId::new();
+    let instance = InstanceId::new();
+    let step = format!("openseat-v-{id}.service");
+    let others = [
+        instance_unit(&instance),
+        format!("openseat-ns-t-v-{id}.service"),
+        "openseat-v-other.service".to_owned(),
+    ];
+    for unit in std::iter::once(&step).chain(&others) {
+        going(&world, unit, UnitState::Active);
+    }
+    assert_eq!(world.helper.sweep_volume_steps(), 1);
+    let mut left = world.systemd.units();
+    left.sort();
+    let mut kept = others.to_vec();
+    kept.sort();
+    assert_eq!(left, kept);
+    assert!(world.systemd.calls().contains(&Call::Stop(step.clone())));
+    assert!(
+        world
+            .events(Event::Done)
+            .iter()
+            .any(|r| r.subject.as_deref() == Some(step.as_str()))
+    );
+    assert_eq!(world.helper.sweep_volume_steps(), 0);
+}
+
 /// A record that no volume and no process holds, as a helper that was
 /// killed leaves it, does not use up the range.
 #[test]
@@ -9435,7 +9515,16 @@ fn a_left_record_of_a_group_is_dropped() {
         ),
     )
     .unwrap();
+    // A request that makes the directory of volumes itself knows no more:
+    // what was there may be on a file system that is not mounted.
     let id = VolumeId::new();
+    world.refused(
+        create(id, false),
+        HelperErrorCode::VolumeNoGid,
+        "every group",
+    );
+    assert_eq!(records_of(&world).len(), 6, "a record was dropped");
+    // Now the directory was there before the request.
     assert_eq!(made(&world, id).1, FIRST_GID);
     assert_eq!(records_of(&world).len(), 6);
 

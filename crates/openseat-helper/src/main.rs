@@ -284,6 +284,8 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     let helper = Arc::new(Helper::new(policy, Box::new(bus), log.clone()));
     // Network units whose instance is gone, from before this start.
     helper.sweep_networks();
+    // Steps of volumes too, before a record is taken for a left one.
+    helper.sweep_volume_steps();
     // The accounts of the ids the helper's data holds are in `/run`; after
     // a reboot they are written again before anything is served.
     for problem in helper.restore_accounts() {

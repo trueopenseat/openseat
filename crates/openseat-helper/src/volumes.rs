@@ -139,7 +139,9 @@ pub struct Measured {
 /// What requests about volumes hold while they work.
 #[derive(Debug, Default)]
 pub(crate) struct Work {
-    /// Held while a volume is made: two never choose the same project id.
+    /// Held while a volume is made, and while a removed one's group and
+    /// project are given back: two never choose the same project id, and no
+    /// removal takes away what a volume made meanwhile was given.
     making: Mutex<()>,
     /// The volumes something is changing now.
     busy: Mutex<HashSet<VolumeId>>,
@@ -688,6 +690,44 @@ impl Helper {
             root: open_kind_dir(&self.policy, false)?,
         })
     }
+
+    /// Stops the units of steps that a helper before this one left: it was
+    /// ended while it waited for them, and what they do now nobody checks.
+    /// For the start of the helper, before anything is served. Returns how
+    /// many there were.
+    pub fn sweep_volume_steps(&self) -> usize {
+        let units = match self.systemd.every_unit() {
+            Ok(units) => units,
+            Err(e) => {
+                self.log.write(&Record::new(
+                    Event::Failed,
+                    format!("left steps of volumes are not looked for: {e}"),
+                ));
+                return 0;
+            }
+        };
+        let start = self.policy.layout.prefix().kind_start('v');
+        let mut stopped = 0;
+        for unit in units.into_iter().map(|record| record.info.unit) {
+            let is_step = unit
+                .strip_prefix(start.as_str())
+                .and_then(|rest| rest.strip_suffix(".service"))
+                .is_some_and(|id| id.parse::<VolumeId>().is_ok());
+            if !is_step {
+                continue;
+            }
+            drop(Ending(&*self.systemd, &unit));
+            stopped += 1;
+            self.log.write(&Record {
+                subject: Some(unit),
+                ..Record::new(
+                    Event::Done,
+                    "stopped a step of a volume left by an earlier helper",
+                )
+            });
+        }
+        stopped
+    }
 }
 
 impl Volumes<'_> {
@@ -736,12 +776,12 @@ impl Volumes<'_> {
             }),
             false => None,
         };
-        let gid = self.free_group(&root)?;
+        let gid = self.free_group(&root, self.root.is_some())?;
         // Until the step is done the directory is root's alone.
         let dir = match files::create_dir(&root, &name, Helper::ROOT, 0o700) {
             Ok(dir) => dir,
             Err(e) => {
-                self.forget_group(gid);
+                self.forget_group(&root, gid);
                 // Another node of a cluster was first.
                 return Err(match e {
                     FileError::Refused(_) => exists(),
@@ -760,7 +800,7 @@ impl Volumes<'_> {
                         .message
                         .push_str(&format!("; what was made of it is still there: {e}"));
                 }
-                self.forget_group(gid);
+                self.forget_group(&root, gid);
                 if let Some(quota) = quota {
                     self.release(&root, id, quota.project_id);
                 }
@@ -903,12 +943,14 @@ impl Volumes<'_> {
         if let Some(removal) = files::remove_tree_until(root, &name, &until)? {
             self.helper.note_removal(&format!("volume {id}"), &removal);
         }
-        // Last: while the directory is there its group is the volume's.
+        // Last: while the directory is there its group is the volume's. And
+        // while no volume is made: one made since the directory went may
+        // have been given the group, and its record is not this removal's.
+        let _making = lock(&self.helper.volume_work.making);
         if let Some(gid) = gid {
-            self.forget_group(gid);
+            self.forget_group(root, gid);
         }
         if let Some(project) = project {
-            let _making = lock(&self.helper.volume_work.making);
             self.release(root, id, project);
         }
         Ok(true)
@@ -1016,14 +1058,17 @@ impl Volumes<'_> {
     /// The lowest group of `isolation.volume_gids` that nothing uses: no
     /// volume, no process (as its group or a supplementary one), no
     /// dynamic user, no record and no account or group of the host. Its
-    /// record is written, which keeps it.
-    fn free_group(&self, root: &OwnedFd) -> Done<u32> {
+    /// record is written, which keeps it. `was_there`: whether the directory
+    /// of volumes was there before this request. One it made itself says
+    /// nothing about the volumes there are: the file system that holds them
+    /// may not be mounted, so no record is taken for a left one.
+    fn free_group(&self, root: &OwnedFd, was_there: bool) -> Done<u32> {
         let policy = &self.helper.policy;
         let mut used: BTreeSet<u32> = files::entries(root)?
             .iter()
             .map(|(_, stat)| stat.st_gid)
             .collect();
-        {
+        if was_there {
             let _accounts = self
                 .helper
                 .lock_accounts("removing the groups of removed volumes")?;
@@ -1071,10 +1116,26 @@ impl Volumes<'_> {
         }
     }
 
-    /// Removes the record of a group whose volume is gone, also when the
-    /// lock on the accounts stays held: that is logged.
-    fn forget_group(&self, gid: u32) {
+    /// Removes the record of a group whose volume is gone, unless a volume
+    /// has it (one of another node, or one made since). Also when the lock
+    /// on the accounts stays held: that is logged. Call while no volume is
+    /// made.
+    fn forget_group(&self, root: &OwnedFd, gid: u32) {
         let policy = &self.helper.policy;
+        match files::entries(root) {
+            Ok(entries) => {
+                if entries
+                    .iter()
+                    .any(|(_, stat)| volume_group(policy, stat) == Some(gid))
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                self.note_failed(format!("the record of volume group {gid} stays: {e}"));
+                return;
+            }
+        }
         let _accounts = self
             .helper
             .lock_accounts(&format!("removing the group of volume group {gid}"))
