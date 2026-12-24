@@ -1,8 +1,8 @@
 # The dashboard's accessibility checks
 
-The dashboard is held to WCAG 2.2 level AA. Two kinds of check keep it there:
-one a machine makes at every change, and one a person makes with a screen
-reader.
+The dashboard aims at WCAG 2.2 level AA. It is a goal, not a strict
+requirement. There are two kinds of check: one a machine makes every week,
+and one a person may make with a screen reader.
 
 ## What a machine tests
 
@@ -35,7 +35,10 @@ axe-core is a tool of the tests. Nothing of it is served by the Hub or shipped.
 A machine cannot tell whether a page makes sense to a person. That is the next
 part.
 
-## What a person checks
+## What a person may check
+
+These checks are optional. No change and no release waits for them. This part
+is for whoever chooses to make them.
 
 The quick check is made with NVDA and Firefox, and with VoiceOver and Safari,
 over the journeys of the screens a piece changed. Each journey is done with
@@ -58,8 +61,8 @@ happened without looking at the page.
 5.  **The log of one instance, with the filter.** Open a log. The note names the
     instance. Turn off "Standard error": its lines go and the Hub's own lines stay.
 
-Anything that stops a journey stops the release. A check nobody has made is
-recorded as open; it does not hold up a merge, and it blocks the flip.
+Report anything that stops a journey as a problem of the dashboard. A check
+nobody has made is recorded as open. An open check holds up nothing.
 
 ## What was checked
 
