@@ -836,6 +836,86 @@ spaces under `content.mode = "subdomain"`, where each space has a host name of
 its own, or uses a content type that supports a prefix. Every built-in type
 does. See [Addresses](addresses.md).
 
+## A program you bring
+
+These codes are about a version that brings a finished program instead of
+source: the setting `[runtime] binary` of `openseat.toml`. The Hub reads the
+headers of the file when the deployment is planned. It does not run the file
+to check it.
+
+### `binary.not_allowed`
+
+HTTP 403. Fault: caller.
+
+You may not put an uploaded program into service here. The message says which
+of these is the reason:
+
+*   The operator has not turned uploaded programs on: `rust.allow_binary` is
+    `false` in `hub.toml`, which is the default. Then nobody may, whatever
+    their role. Ask the operator, or deploy the source.
+*   Your account lacks `space.deploy` or `space.deploy_binary` in this space.
+    The owner of the space and administrators have both. An administrator may
+    add `space.deploy_binary` to a role of yours.
+*   The token you use does not cover `space.deploy_binary` in this space. Make
+    a token that does.
+
+The same check is made for a rollback, for a rebuild and for a push to a
+followed branch. For a rebuild it asks about the person who started it, and
+for a followed branch about the person who set the source.
+
+### `binary.too_large`
+
+HTTP none. Fault: bundle.
+
+The program is larger than `rust.binary_max_size`. Build it for release and
+strip it (`strip = true` in `[profile.release]`), or ask the operator to raise
+the limit.
+
+### `binary.not_elf`
+
+HTTP none. Fault: bundle.
+
+The file is not a program that Linux can start: a 64-bit, little-endian ELF
+program. The message says what the file is. For a script, use a content type
+for scripts. For an object file or a library, name the program itself. For a
+Git LFS pointer, commit the file itself, or upload the bundle from a working
+copy that has it. A dynamically linked program whose list of libraries cannot
+be read is refused with this code too: build it again without a tool that
+changes the finished file.
+
+### `binary.wrong_architecture`
+
+HTTP none. Fault: bundle.
+
+The program was built for another processor than the one of the server. The
+message names both. Build it for the server's architecture, for example with
+`cargo build --release --target x86_64-unknown-linux-gnu`.
+
+### `binary.libc_unsupported`
+
+HTTP none. Fault: bundle.
+
+The program needs a loader that the server does not have, such as the one of
+musl. Only programs that use glibc, and static programs, can run. Build it for
+glibc, or as a static program: `x86_64-unknown-linux-musl` makes one unless
+you turned that off.
+
+### `binary.glibc_too_new`
+
+HTTP none. Fault: bundle.
+
+The program needs a newer glibc than the server has. The message names both
+versions. Build it on a system that is not newer than the server, or build a
+static program for `x86_64-unknown-linux-musl`.
+
+### `binary.library_missing`
+
+HTTP none. Fault: bundle.
+
+The program needs libraries that the server does not have. The message names
+them. A library in the bundle beside the program is not found. Link the
+libraries into the program, or ask the operator to install them.
+
 ## The restore phase
 
 The log that `openseat deploy` prints during `restore` is the output of the

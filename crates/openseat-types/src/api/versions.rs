@@ -27,6 +27,33 @@ pub fn activate_path(space: &SpaceName, number: u32) -> String {
     path(&ACTIVATE, &[space.as_str(), &number.to_string()])
 }
 
+/// Where the program of a version without an interpreter came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Program {
+    /// The Hub built it from the source in the bundle.
+    Built {
+        /// The toolchain it was built with, for example `1.97.0`; `null`
+        /// when it is not known.
+        toolchain: Option<String>,
+    },
+    /// The publisher uploaded it: the Hub did not build it, and says what
+    /// it read from the file.
+    Uploaded {
+        /// The SHA-256 of the file, in hexadecimal.
+        sha256: String,
+        /// Its size in bytes.
+        size: u64,
+        /// For example `x86_64`.
+        arch: String,
+        /// `static`, `static-pie` or `dynamic`.
+        linking: String,
+        /// The lowest glibc it runs with, for example `2.34`; `null` for a
+        /// static program.
+        glibc: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     pub id: VersionId,
@@ -56,6 +83,10 @@ pub struct Version {
     /// is not run or activated here. It names what is not understood.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_understood: Option<String>,
+    /// Where its program came from. Absent for a version that runs with an
+    /// interpreter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<Program>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +119,7 @@ mod tests {
                 backend: None,
                 image: None,
                 not_understood: None,
+                program: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 4,
@@ -108,6 +140,7 @@ mod tests {
                 backend: Some("default".into()),
                 image: None,
                 not_understood: None,
+                program: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 5,
@@ -115,6 +148,70 @@ mod tests {
                 "interpreter_version": null, "trigger": "rebuild",
                 "created_at": "2026-11-29T12:00:00.000Z", "backend": "default"
             }),
+        );
+    }
+
+    #[test]
+    fn a_version_says_where_its_program_came_from() {
+        let version = |program| Version {
+            id: "0193a5b0-0000-7000-8000-000000000060".parse().unwrap(),
+            number: 6,
+            bundle_id: "0193a5b0-0000-7000-8000-000000000030".parse().unwrap(),
+            active: true,
+            interpreter_version: None,
+            source: None,
+            trigger: super::super::deployments::DeploymentTrigger::Follow,
+            created_at: ts("2026-11-29T12:00:00Z"),
+            backend: None,
+            image: None,
+            not_understood: None,
+            program,
+        };
+        // As a release before this one wrote it: without the field.
+        let old = json!({
+            "id": "0193a5b0-0000-7000-8000-000000000060", "number": 6,
+            "bundle_id": "0193a5b0-0000-7000-8000-000000000030", "active": true,
+            "interpreter_version": null, "trigger": "follow",
+            "created_at": "2026-11-29T12:00:00.000Z"
+        });
+        round_trip(&version(None), old.clone());
+        let with = |program: serde_json::Value| {
+            let mut value = old.clone();
+            value["program"] = program;
+            value
+        };
+        round_trip(
+            &version(Some(Program::Built {
+                toolchain: Some("1.97.0".into()),
+            })),
+            with(json!({"kind": "built", "toolchain": "1.97.0"})),
+        );
+        round_trip(
+            &version(Some(Program::Uploaded {
+                sha256: "ab".repeat(32),
+                size: 4_194_304,
+                arch: "x86_64".into(),
+                linking: "dynamic".into(),
+                glibc: Some("2.34".into()),
+            })),
+            with(json!({
+                "kind": "uploaded", "sha256": "ab".repeat(32), "size": 4_194_304,
+                "arch": "x86_64", "linking": "dynamic", "glibc": "2.34"
+            })),
+        );
+        // A static program needs no glibc, and says so.
+        round_trip(
+            &version(Some(Program::Uploaded {
+                sha256: "cd".repeat(32),
+                size: 1,
+                arch: "aarch64".into(),
+                linking: "static".into(),
+                glibc: None,
+            })),
+            with(json!({
+                "kind": "uploaded", "sha256": "cd".repeat(32), "size": 1,
+                "arch": "aarch64", "linking": "static", "glibc": null
+            })),
         );
     }
 

@@ -1,8 +1,10 @@
 //! `GET /admin/status`: what an operator checks first.
 
 use super::meta::ContentMode;
-use super::{Method, Route};
+use super::versions::Program;
+use super::{Method, Route, Timestamp};
 use crate::config::{BackendKind, Protection};
+use crate::id::SpaceName;
 use crate::units::ByteSize;
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +108,10 @@ pub struct AdminStatus {
     /// (C129(1), (3)).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments_held: Vec<HeldEnvironment>,
+    /// The spaces that serve an uploaded program while the operator's
+    /// switch `rust.allow_binary` is off (RS-29). They go on running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploaded_programs_switched_off: Vec<SpaceName>,
     /// The parts of this answer that could not be read: the gate of
     /// `hub.lock` was shut, or the read did not answer in time (C89, C105). Each
     /// is named by its place in the answer (`database`, `versions.uv`,
@@ -115,6 +121,19 @@ pub struct AdminStatus {
     /// known, and a warning says why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<String>,
+}
+
+/// A space that serves a program its publisher uploaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedProgram {
+    pub space: SpaceName,
+    /// The number of the version it serves.
+    pub version: u32,
+    pub program: Program,
+    /// The name of the account that deployed it; `null` when the account is
+    /// gone.
+    pub deployed_by: Option<String>,
+    pub deployed_at: Timestamp,
 }
 
 /// An environment key held because it could not be put right.
@@ -193,6 +212,7 @@ mod tests {
             warnings: vec!["isolation.require does not list network_policy".into()],
             backends: Vec::new(),
             environments_held: Vec::new(),
+            uploaded_programs_switched_off: Vec::new(),
             unknown: Vec::new(),
         };
         round_trip(
@@ -240,8 +260,41 @@ mod tests {
         };
         let said = serde_json::to_value(&unread).unwrap();
         assert_eq!(said["unknown"], json!(["database"]));
+        assert!(said.get("uploaded_programs_switched_off").is_none());
         let back: AdminStatus = serde_json::from_value(said).unwrap();
         assert_eq!(back, unread);
+        // The spaces with an uploaded program are named while the switch is
+        // off, and only then.
+        let off = AdminStatus {
+            uploaded_programs_switched_off: vec!["sales".parse().unwrap()],
+            ..unread
+        };
+        let said = serde_json::to_value(&off).unwrap();
+        assert_eq!(said["uploaded_programs_switched_off"], json!(["sales"]));
+        assert_eq!(serde_json::from_value::<AdminStatus>(said).unwrap(), off);
         assert_eq!(STATUS.path, "/api/v1/admin/status");
+    }
+
+    #[test]
+    fn an_uploaded_program_round_trips() {
+        round_trip(
+            &UploadedProgram {
+                space: "sales".parse().unwrap(),
+                version: 3,
+                program: Program::Uploaded {
+                    sha256: "ab".repeat(32),
+                    size: 1024,
+                    arch: "x86_64".into(),
+                    linking: "static-pie".into(),
+                    glibc: None,
+                },
+                deployed_by: Some("pub-owner".into()),
+                deployed_at: Timestamp::from_millis(1_700_000_000_000),
+            },
+            json!({"space": "sales", "version": 3,
+                "program": {"kind": "uploaded", "sha256": "ab".repeat(32), "size": 1024,
+                    "arch": "x86_64", "linking": "static-pie", "glibc": null},
+                "deployed_by": "pub-owner", "deployed_at": "2023-11-14T22:13:20.000Z"}),
+        );
     }
 }

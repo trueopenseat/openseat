@@ -30,6 +30,13 @@ pub const ROLES_SERIAL: u32 = SERIAL;
 /// release's serial, which no later release changes.
 pub const TOKEN_SCOPES_SERIAL: u32 = SERIAL;
 
+/// The serial of the first release whose members know the kind
+/// `prebuilt_binary` and the permission `space.deploy_binary` (RS6). It is
+/// a plain number and does not follow [`SERIAL`]: the release step that
+/// ships RS6 sets it to that release's serial, which no later release
+/// changes. It can never be greater than `SERIAL`.
+pub const PREBUILT_KINDS_SERIAL: u32 = 1;
+
 /// The marker of a build that reads the serial from the environment. It is
 /// in the binary of such a build, whatever crate turned the feature on, so
 /// that the release scripts, which look for it, refuse the binary.
@@ -89,6 +96,11 @@ mod tests {
     #[test]
     fn the_serial_of_token_scopes_is_not_above_this_release() {
         assert_eq!(TOKEN_SCOPES_SERIAL.max(SERIAL), SERIAL);
+    }
+
+    #[test]
+    fn the_serial_of_uploaded_programs_is_not_above_this_release() {
+        assert_eq!(PREBUILT_KINDS_SERIAL.max(SERIAL), SERIAL);
     }
 
     #[test]

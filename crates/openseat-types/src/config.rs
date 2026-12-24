@@ -760,6 +760,36 @@ fn optional_cpu<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D
     Ok(Option::<Number>::deserialize(d)?.map(|n| n.0))
 }
 
+/// The least a program a publisher brings may be limited to: 1 MiB.
+pub const BINARY_SIZE_FLOOR: ByteSize = ByteSize::from_mib(1);
+
+/// The `[rust]` table: whether a publisher may bring a finished program
+/// instead of source (RS-25).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RustConfig {
+    /// Off: nobody may, whatever their role. It is about the setting
+    /// `[runtime] binary` only.
+    pub allow_binary: bool,
+    /// The largest program that is accepted.
+    pub binary_max_size: ByteSize,
+}
+
+impl Default for RustConfig {
+    fn default() -> Self {
+        Self {
+            allow_binary: false,
+            binary_max_size: ByteSize::from_mib(256),
+        }
+    }
+}
+
+impl RustConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The `[repositories]` table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -3015,6 +3045,9 @@ pub struct HubConfig {
     pub limits: LimitsConfig,
     pub defaults: DefaultsConfig,
     pub builds: BuildsConfig,
+    /// Off without the table. Not written out at its defaults.
+    #[serde(skip_serializing_if = "RustConfig::is_default")]
+    pub rust: RustConfig,
     pub repositories: RepositoriesConfig,
     pub interpreters: InterpretersConfig,
     pub tools: ToolsConfig,
@@ -3073,6 +3106,7 @@ impl Default for HubConfig {
             limits: LimitsConfig::default(),
             defaults: DefaultsConfig::default(),
             builds: BuildsConfig::default(),
+            rust: RustConfig::default(),
             repositories: RepositoriesConfig::default(),
             interpreters: InterpretersConfig::default(),
             tools: ToolsConfig::default(),
@@ -4115,6 +4149,19 @@ impl HubConfig {
         }
         if let Some(cpu) = r.cpu {
             positive_cpu("builds.rust.cpu", cpu)?;
+        }
+        // The default may be more than a small `limits.bundle_size`: such a
+        // configuration, valid before this table was, stays valid (G-6). A
+        // bundle over its own limit is refused first in any case.
+        if !self.rust.is_default() {
+            ensure(
+                (BINARY_SIZE_FLOOR..=self.limits.bundle_size).contains(&self.rust.binary_max_size),
+                "rust.binary_max_size",
+                &format!(
+                    "is {}; it must be from 1MiB to limits.bundle_size ({})",
+                    self.rust.binary_max_size, self.limits.bundle_size
+                ),
+            )?;
         }
         absolute("tools.uv", &self.tools.uv)?;
         ensure(
@@ -7280,6 +7327,61 @@ path = "/usr/bin/python3.12"
             "{small}\n[[interpreters.rust]]\nversion = \"1.97.0\"\npath = \"/opt/rust/1.97.0/bin/cargo\"\n"
         );
         assert!(error_of(&rust).contains("builds.rust.memory"));
+    }
+
+    #[test]
+    fn the_switch_is_off_and_the_size_is_bounded() {
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        assert_eq!(
+            config.rust,
+            RustConfig {
+                allow_binary: false,
+                binary_max_size: ByteSize::from_mib(256),
+            }
+        );
+        assert!(config.rust.is_default());
+        for config in [&config, &HubConfig::default()] {
+            let text = toml::to_string(config).unwrap();
+            assert!(
+                !text.contains("[rust]") && !text.contains("binary"),
+                "{text}"
+            );
+        }
+        // What is set is written back, and read again.
+        let on = HubConfig::parse(&with(
+            "rust",
+            "allow_binary = true\nbinary_max_size = \"300MiB\"",
+        ))
+        .unwrap();
+        assert!(on.rust.allow_binary && !on.rust.is_default());
+        assert_eq!(on.rust.binary_max_size, ByteSize::from_mib(300));
+        let written = toml::to_string(&on).unwrap();
+        assert_eq!(HubConfig::parse(&written).unwrap().rust, on.rust);
+        // The bounds are allowed themselves: 1 MiB and limits.bundle_size.
+        for size in ["1MiB", "1GiB"] {
+            HubConfig::parse(&with("rust", &format!("binary_max_size = \"{size}\""))).unwrap();
+        }
+        for size in ["0B", "512KiB", "1048575B", "2GiB"] {
+            refused(
+                &with("rust", &format!("binary_max_size = \"{size}\"")),
+                "rust.binary_max_size",
+                "must be from 1MiB to limits.bundle_size",
+            );
+        }
+        refused(&with("rust", "allow = true"), "allow", "unknown field");
+        // An older configuration with small bundles and no `[rust]` table
+        // stays valid; once the table says something, the size must fit.
+        let small = with("limits", "bundle_size = \"100MiB\"");
+        HubConfig::parse(&small).unwrap();
+        refused(
+            &format!("{small}\n[rust]\nallow_binary = true\n"),
+            "rust.binary_max_size",
+            "limits.bundle_size",
+        );
+        HubConfig::parse(&format!(
+            "{small}\n[rust]\nallow_binary = true\nbinary_max_size = \"100MiB\"\n"
+        ))
+        .unwrap();
     }
 
     #[test]
