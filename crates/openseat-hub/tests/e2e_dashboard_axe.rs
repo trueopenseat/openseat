@@ -40,7 +40,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
     hub.runtime.block_on(async {
         use openseat_store::conformance::runs::run;
         use openseat_store::conformance::{bundle, deployment, version};
-        use openseat_store::model::{AccessRule, Principal, Space, SpaceKind, SpaceRole};
+        use openseat_store::model::{AccessRule, Owner, Principal, Space, SpaceKind, SpaceRole};
         use openseat_store::repo::{
             AccessRepo, DeploymentRepo, IntegrationRepo, RunRepo, SpaceRepo, UserRepo,
         };
@@ -82,7 +82,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
             kind: SpaceKind::Job,
             title: None,
             external: None,
-            owner_id: owner.id,
+            owner: Owner::User(owner.id),
             visibility: Visibility::Private,
             settings: SpaceSettings::default(),
             active_version_id: None,
@@ -98,6 +98,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
                 space_id: space.id,
                 principal: Principal::User(owner.id),
                 role: SpaceRole::Owner,
+                galaxy_bound: false,
             })
             .await
             .unwrap();

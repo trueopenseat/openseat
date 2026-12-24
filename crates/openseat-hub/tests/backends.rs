@@ -2409,6 +2409,7 @@ fn a_first_deployment_opens_a_space_only_for_a_deployer_who_may_give_the_viewer_
             space_id: space.id,
             principal: Principal::User(user),
             role,
+            galaxy_bound: false,
         }))
         .unwrap();
     }

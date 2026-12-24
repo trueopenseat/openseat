@@ -219,6 +219,7 @@ async fn rule(
             space_id: space.id,
             principal: openseat_store::model::Principal::User(user),
             role,
+            galaxy_bound: false,
         })
         .await
         .unwrap();

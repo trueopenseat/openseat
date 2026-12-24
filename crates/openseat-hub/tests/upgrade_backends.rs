@@ -404,7 +404,7 @@ fn before(dir: &Path, fake: &FakeBackend) -> Before {
         .spec_hash;
     let (owner, version) = hub.on(async {
         let row = hub.app.store.space(svc).await.unwrap().unwrap();
-        (row.owner_id, row.active_version_id.unwrap())
+        (row.owner.user().unwrap(), row.active_version_id.unwrap())
     });
     hub.stop();
     // The owner approved what the service runs, as stage 3d recorded it.

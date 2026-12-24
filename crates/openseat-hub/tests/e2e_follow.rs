@@ -376,6 +376,7 @@ async fn grant(app: &App, space: SpaceId, user: UserId, role: SpaceRole) {
             space_id: space,
             principal: Principal::User(user),
             role,
+            galaxy_bound: false,
         })
         .await
         .unwrap();

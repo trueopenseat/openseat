@@ -857,15 +857,20 @@ mod tests {
         // A field of the answer that lists the server roles reaching a
         // space; nothing is decided by it.
         ("access.rs", "every_space_roles"),
-        ("spaces.rs", "viewer == space.owner_id"),
-        ("spaces.rs", "o != space.owner_id"),
-        ("reviews.rs", "caller.user_id() == space.owner_id"),
+        ("spaces.rs", "space.owner.is_user(viewer)"),
+        ("spaces.rs", "!space.owner.is_user(o)"),
+        ("reviews.rs", "space.owner.is_user(caller.user_id())"),
+        // Whether the approval shown is the present owner's.
+        (
+            "attachments.rs",
+            "if approved.by.is_some_and(|by| space.owner.is_user(by))",
+        ),
         // The cache answers whether the account may open the space, by the
         // evaluation; the page only asks.
         ("web/consent.rs", "user_may_open("),
         // A controller is named by a rule whose role holds `space.deploy`;
         // the owner is the entry `owner`, not one of the others.
-        ("web/consent.rs", "if id == space.owner_id"),
+        ("web/consent.rs", "if space.owner.is_user(id)"),
         // Counts the accounts that hold `admin`, asked of the evaluation.
         ("web/consent.rs", "user_holds_admin("),
         // The `role=collaborator` filter of the list: `role` is the
@@ -926,10 +931,13 @@ mod tests {
         "may_deploy",
         "may_manage_access",
         "may_change_settings",
-        "owner_id ==",
-        "owner_id !=",
-        "== space.owner_id",
-        "!= space.owner_id",
+        ".is_user(",
+        "owner ==",
+        "owner !=",
+        "owner.user() ==",
+        "owner.user() !=",
+        "== space.owner",
+        "!= space.owner",
     ];
 
     /// The lines of `text` that hold `pattern`. `Role::` is the access role

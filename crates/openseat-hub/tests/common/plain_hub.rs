@@ -9,7 +9,7 @@ use crate::common::{Reply, http};
 use openseat_auth::session::CookieKind;
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
-use openseat_store::model::{self, Principal, SpaceRole};
+use openseat_store::model::{self, Owner, Principal, SpaceRole};
 use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::config::HubConfig;
@@ -236,7 +236,7 @@ impl PlainHub {
                 kind: model::SpaceKind::Service,
                 title: title.map(str::to_owned),
                 external: None,
-                owner_id: owner.id,
+                owner: Owner::User(owner.id),
                 visibility,
                 settings: SpaceSettings::default(),
                 active_version_id: None,
@@ -272,6 +272,7 @@ impl PlainHub {
             space_id: space,
             principal,
             role,
+            galaxy_bound: false,
         };
         self.app.store.put_access_rule(&rule).await.unwrap();
     }

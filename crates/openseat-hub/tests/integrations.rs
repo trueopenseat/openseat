@@ -18,7 +18,7 @@ use openseat_hub::state::App;
 use openseat_integrations::http::{CallError, DownloadError, Outbound, OutboundConfig};
 use openseat_integrations::{Integrations, TokenProblem};
 use openseat_store::model;
-use openseat_store::model::ServerRole;
+use openseat_store::model::{Owner, ServerRole};
 use openseat_store::repo::IntegrationRepo;
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
@@ -1027,7 +1027,7 @@ async fn bound_space(
         content_type: "script-python".into(),
         kind,
         title: None,
-        owner_id: f.admin,
+        owner: Owner::User(f.admin),
         visibility: openseat_types::project::Visibility::Private,
         settings: Default::default(),
         active_version_id: None,
@@ -1350,7 +1350,7 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
     // The space gets another owner (nothing in the Hub does this yet):
     // what the previous owner attached and approved does not count.
     let mut moved = f.app.store.space(space.id).await.unwrap().unwrap();
-    moved.owner_id = f.other;
+    moved.owner = Owner::User(f.other);
     moved.updated_at = now();
     f.app.store.update_space(&moved).await.unwrap();
     assert_eq!(code(ask(sockets[0].clone()).await), needed);
@@ -1425,7 +1425,7 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
     // The space gets another owner, who connects, attaches the integration
     // as `owner` and approves the space's state, while the run goes on.
     let mut moved = f.app.store.space(space.id).await.unwrap().unwrap();
-    moved.owner_id = f.other;
+    moved.owner = Owner::User(f.other);
     moved.updated_at = now();
     let moved = f.app.store.update_space(&moved).await.unwrap();
     f.app.store.owner_changed(space.id).await.unwrap();

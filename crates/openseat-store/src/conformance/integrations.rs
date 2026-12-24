@@ -1,7 +1,7 @@
 //! Integrations, connections and sources (stage 2b).
 
 use super::{T0, bundle, deployment, space, user};
-use crate::model::{Connection, DeploymentSource, Integration, SealedTokens, Source};
+use crate::model::{Connection, DeploymentSource, Integration, Owner, SealedTokens, Source};
 use crate::repo::{Store, StoreError};
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Template};
 use openseat_types::id::{ConnectionId, IntegrationId};
@@ -544,7 +544,8 @@ pub fn grant_of(
         integration_id: integration.id,
         account_id: "42".to_owned(),
         granted_scopes: vec!["repo".to_owned()],
-        owner_id: space.owner_id,
+        owner: space.owner,
+        control_revision: None,
         granted_at: T0,
         last_used_at: None,
     }
@@ -613,11 +614,17 @@ pub async fn attachments_and_grants<S: Store>(store: &S) {
     store.put_connection(&ada_github).await.unwrap();
     // For another owner than the space's.
     let mut stale_owner = grant_of(&ada, &team, &github);
-    stale_owner.owner_id = ada.id;
+    stale_owner.owner = Owner::User(ada.id);
     assert_eq!(
         store.put_grant(&stale_owner).await,
         Err(StoreError::Conflict)
     );
+    // An owner that is no account is not stored by this release.
+    stale_owner.owner = Owner::Unknown;
+    assert!(matches!(
+        store.put_grant(&stale_owner).await,
+        Err(StoreError::Invalid(_))
+    ));
     assert_eq!(
         store.attachment(team.id, github.id).await.unwrap(),
         Some(viewer.clone())

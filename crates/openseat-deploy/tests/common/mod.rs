@@ -1676,7 +1676,7 @@ impl Hub {
     pub async fn notify_always(&self, space: SpaceId) {
         use openseat_store::model::{NotifyWait, SpaceNotify};
         use openseat_store::repo::NotifyRepo;
-        let owner = self.store.space(space).await.unwrap().unwrap().owner_id;
+        let owner = self.store.space(space).await.unwrap().unwrap().owner;
         let notify = SpaceNotify {
             space_id: space,
             created_at: 1,
@@ -1689,7 +1689,7 @@ impl Hub {
             secret_ciphertext: Vec::new(),
             on: openseat_types::api::hooks::NotifyOn::Always,
             set_by: Some(self.user),
-            owner_id: owner,
+            owner,
             suspended: None,
             failures: 0,
             next_attempt_at: 0,

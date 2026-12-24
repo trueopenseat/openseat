@@ -999,6 +999,7 @@ mod tests {
             space_id: sales.id,
             principal: Principal::User(carol.id),
             role: SpaceRole::Viewer,
+            galaxy_bound: false,
         };
         store.put_access_rule(&rule).await.unwrap();
         let tok = token(&carol, "hash-1");

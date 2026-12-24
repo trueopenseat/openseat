@@ -1616,7 +1616,7 @@ pub async fn create(
                     renders,
                     following,
                     approval,
-                    by_owner: caller.user_id() == space.owner_id,
+                    by_owner: space.owner.is_user(caller.user_id()),
                 });
             }
             ReviewChange::ScheduleSet {
