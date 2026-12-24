@@ -19,7 +19,6 @@ fn rows_of<'a>(seen: &'a Value, key: &str, name: &str) -> Vec<&'a Vec<Value>> {
 }
 
 #[test]
-#[ignore = "T5"]
 fn an_administrator_makes_changes_and_deletes_a_role_by_reviews() {
     if skipped() {
         return;
@@ -177,7 +176,15 @@ fn an_administrator_makes_changes_and_deletes_a_role_by_reviews() {
         "{seen:#}"
     );
 
-    // A held role goes only with another one in its place, never itself.
+    // A role that a server role names goes with nothing in its place either.
+    holds(
+        "named_view",
+        &["first change or delete the server roles that name it: auditor."],
+    );
+    assert_eq!(seen["named_parts"], json!(["Edit"]), "{seen:#}");
+
+    // A held role goes only with another one in its place, never itself. The
+    // review says what the holders gain and lose by it.
     let moves = seen["moves"].as_array().unwrap();
     assert!(moves.contains(&json!("role-move-viewer")), "{seen:#}");
     assert!(!moves.contains(&json!("role-move-releaser")), "{seen:#}");
@@ -190,7 +197,25 @@ fn an_administrator_makes_changes_and_deletes_a_role_by_reviews() {
     let rules = seen["access_after"].as_array().unwrap();
     let moved = rules.iter().find(|r| r["principal"] == "pub-plain");
     assert_eq!(moved.unwrap()["role"], "viewer", "{seen:#}");
+    holds(
+        "delete_review",
+        &[
+            "The space role viewer takes its place",
+            "They gain space.runs.read",
+            "They lose space.deploy:",
+            "These 2 tokens are revoked",
+        ],
+    );
     assert_eq!(seen["free_moves"], 0, "{seen:#}");
+    holds(
+        "widen_review",
+        &[
+            "They gain server.groups.manage",
+            "Their reach changes from the space role owner to every space role.",
+            "becomes an administrator.",
+        ],
+    );
+    assert_eq!(seen["widened"], "admin", "{seen:#}");
 
     // A role that is not there: the Hub's refusal, and the way back.
     holds("missing_view", &["request.not_found", "All roles"]);

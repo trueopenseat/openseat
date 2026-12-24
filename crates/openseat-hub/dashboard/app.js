@@ -3243,7 +3243,8 @@ function createGroupForm(place) {
 }
 const ROLES_AT = route("admin", "roles");
 async function rolesScreen(mine, body, rest) {
-    const [kind, name = ""] = rest;
+    const kind = rest[0];
+    const name = rest[1] ?? "";
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     mount(body, kind ? h("a", { href: ROLES_AT, class: "crumb" }, icon("back"), "All roles") : null, h("h2", null, kind ? bdi(name) : "Roles"), holder);
     try {
@@ -3284,7 +3285,7 @@ function rolePage(role, server, space, all) {
             ? h("div", null, h("h3", null, "Tokens that follow it"), h("ul", null, ...followers.map((t) => h("li", null, bdi(t.label), " of ", bdi(t.user))), held && held.tokens > followers.length ? h("li", null, `and ${held.tokens - followers.length} more`) : null))
             : null,
         ...(role.locked ? [h("p", null, "Everything; cannot be changed.")] : [permissionGroups(role.permissions, all), roleForm(role.kind, role, space, all)]),
-        role.seeded ? null : deleteForm(role, role.kind === "server" ? server : space),
+        role.seeded ? null : deleteForm(role, server, space),
     ];
 }
 function byClass(some, box) {
@@ -3346,9 +3347,14 @@ function roleForm(kind, now, spaceRoles, all) {
 function roleUpdate(now, form) {
     return Object.fromEntries(Object.entries(form).filter(([key, value]) => String(value ?? "") !== String(now[key] ?? "")));
 }
-function deleteForm(role, same) {
+function deleteForm(role, server, space) {
+    const own = role.kind === "server";
+    const naming = own ? [] : server.filter((r) => r.reach === role.name || r.every_space === role.name);
+    if (naming[0]) {
+        return h("p", null, "To delete this role, first change or delete the server roles that name it: ", bdi(naming.map((r) => r.name).join(", ")), ".");
+    }
     const held = role.holders;
-    const move = rolePicker("role-move", "Move its holders to", same.filter((r) => r.name !== role.name), null, () => []);
+    const move = rolePicker("role-move", "Move its holders to", (own ? server : space).filter((r) => r.name !== role.name), null, () => []);
     const free = held && held.users + held.groups + held.rules === 0;
     return rolePart("Delete", command("openseat admin roles delete"), [h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
         { kind: "role_delete", role_kind: role.kind, name: role.name, replace_with: move.chosen() },
@@ -3569,7 +3575,7 @@ function managePanel(i, at, close) {
             });
         },
     });
-    return h("section", { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) }, h("h3", null, "Manage ", bdi(i.display_name)), redirect, copied, h("p", { class: "help" }, "Enter the redirect address at the service."), h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))), h("p", { class: "help" }, "These cannot change: delete the integration and add it again for other addresses."), h("h4", null, "Change"), display.box, scopes.box, secret.box, h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })), message, h("h4", null, "Delete"), h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens."), h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, removal) })), removal);
+    return h("section", { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) }, h("h3", null, "Manage ", bdi(i.display_name)), redirect, copied, h("p", { class: "help" }, "Enter the redirect address at the service."), h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))), h("p", { class: "help" }, "These cannot change: delete the integration and add it again for other addresses."), h("h4", null, "Change"), display.box, scopes.box, secret.box, h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })), message, h("h4", null, "Delete"), h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens. The review names the spaces that use it, and counts those you cannot open."), h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, removal) })), removal);
 }
 function addPanel(at, close) {
     const copied = note("new-integration-copy-note");

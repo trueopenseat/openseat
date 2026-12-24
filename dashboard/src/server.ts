@@ -290,7 +290,7 @@ function managePanel(i: IntegrationRow, at: string, close: () => void): HTMLElem
     h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })),
     message,
     h("h4", null, "Delete"),
-    h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens."),
+    h("p", null, "This removes the integration, every connection to it and every space source that uses it. The service is asked to revoke the tokens. The review names the spaces that use it, and counts those you cannot open."),
     h("p", { class: "actions" }, on(h("button", { type: "button" }, "Review deleting it"), { click: () => void adminReview({ kind: "integration_delete", name: i.name }, at, removal) })),
     removal,
   );

@@ -351,7 +351,9 @@ server role of the Hub, the custom ones included; the present one is marked. A
 role that holds a server permission the person does not hold is shown and
 cannot be chosen, and the text under it names what is missing. The panel does
 not compare a role's reach or its every-space role: the Hub refuses those when
-the review is prepared, and the panel shows its message.
+the review is prepared, and the panel shows its message. It refuses in the same
+way to change an account that holds more than the person does
+(`role.target_exceeds`).
 **Create a user** takes a name, an optional email and a role from the same
 choice, `viewer` at first. The buttons are
 not drawn for the person's own account: its row says "Your account.
@@ -391,10 +393,15 @@ rest is shown, with **Sign in again**.
     read, the Hub refuses the review; load the page again.
 *   **Delete** is for a role that is not seeded. The role that its holders get
     instead is chosen there; without one the Hub refuses to delete a role that is
-    held. The tokens that follow the role are revoked.
+    held. The tokens that follow the role are revoked. A space role that a server
+    role names, as its reach or as its every-space role, cannot be deleted, not
+    even with another role in its place: the page names those server roles, to
+    change or delete first.
 
 Each is a review of the Hub's own, which says what the role gains or loses and
-whom that reaches. A refusal stands under the button.
+whom that reaches; for a delete, what the holders gain and lose by the role that
+takes its place, and whether that makes them administrators. A refusal stands
+under the button.
 
 Every change is a **strong review** of the Hub's own (see
 [reviews.md](reviews.md)): it names no space, the page asks for the password
@@ -423,7 +430,8 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     secret; **Delete** says what goes with it. Each makes a strong review. The
     secret is typed on the dashboard once, sealed in the review, and shown
     nowhere: not in the words, not on the Hub's page, not in a list. **Delete**
-    names the spaces whose attachment, grants or Git source go with it; if that
+    names the spaces whose attachment, grants or Git source go with it, and
+    counts those the person cannot open; if that
     set has changed when the review is agreed to, the Hub refuses
     (`review.object_changed`). The
     number of connections is not on the list, because the dashboard's token

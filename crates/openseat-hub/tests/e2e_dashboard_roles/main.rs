@@ -145,6 +145,22 @@ pub fn complaints_are(seen: &Value, mut expected: Vec<String>) {
     }
 }
 
+/// A mark left from the time the parts were built apart would hide a test for
+/// ever: `cargo test` passes over it and says nothing that fails.
+#[test]
+fn no_test_of_this_program_is_ignored() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_dashboard_roles");
+    for part in ["access", "main", "people", "roles", "spaces", "tokens"] {
+        let text = std::fs::read_to_string(dir.join(part).with_extension("rs")).unwrap();
+        let lines = || text.lines().map(str::trim_start);
+        assert!(lines().any(|l| l == "#[test]"), "{part}.rs has no test");
+        assert!(
+            !lines().any(|l| l.starts_with("#[ignore")),
+            "{part}.rs has a test that is ignored"
+        );
+    }
+}
+
 /// The helpers do what the scripts' tests take for granted.
 #[test]
 fn the_helpers_make_a_role_a_rule_and_an_old_sign_in() {

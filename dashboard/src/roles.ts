@@ -20,7 +20,8 @@ interface RoleFormValues {
 // `rest` is what follows `#/admin/roles` in the address: nothing for the list,
 // or a role's kind and name.
 async function rolesScreen(mine: number, body: HTMLElement, rest: string[]): Promise<void> {
-  const [kind, name = ""] = rest;
+  const kind = rest[0];
+  const name = rest[1] ?? "";
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   mount(body, kind ? h("a", { href: ROLES_AT, class: "crumb" }, icon("back"), "All roles") : null, h("h2", null, kind ? bdi(name) : "Roles"), holder);
   try {
@@ -81,7 +82,7 @@ function rolePage(role: RoleData, server: RoleData[], space: RoleData[], all: Pe
       ? h("div", null, h("h3", null, "Tokens that follow it"), h("ul", null, ...followers.map((t) => h("li", null, bdi(t.label), " of ", bdi(t.user))), held && held.tokens > followers.length ? h("li", null, `and ${held.tokens - followers.length} more`) : null))
       : null,
     ...(role.locked ? [h("p", null, "Everything; cannot be changed.")] : [permissionGroups(role.permissions, all), roleForm(role.kind, role, space, all)]),
-    role.seeded ? null : deleteForm(role, role.kind === "server" ? server : space),
+    role.seeded ? null : deleteForm(role, server, space),
   ];
 }
 
@@ -171,10 +172,17 @@ function roleUpdate(now: RoleData, form: RoleFormValues): object {
 }
 
 // Without a role for its holders the Hub refuses to delete a role that is held.
-// Where the holders are not known the choice is offered all the same.
-function deleteForm(role: RoleData, same: RoleData[]): HTMLElement {
+// Where the holders are not known the choice is offered all the same. A space
+// role that a server role names stays, whatever takes its place, so there is
+// no form for it.
+function deleteForm(role: RoleData, server: RoleData[], space: RoleData[]): HTMLElement {
+  const own = role.kind === "server";
+  const naming = own ? [] : server.filter((r) => r.reach === role.name || r.every_space === role.name);
+  if (naming[0]) {
+    return h("p", null, "To delete this role, first change or delete the server roles that name it: ", bdi(naming.map((r) => r.name).join(", ")), ".");
+  }
   const held = role.holders;
-  const move = rolePicker("role-move", "Move its holders to", same.filter((r) => r.name !== role.name), null, () => []);
+  const move = rolePicker("role-move", "Move its holders to", (own ? server : space).filter((r) => r.name !== role.name), null, () => []);
   // Not offered where the Hub says that nobody holds it.
   const free = held && held.users + held.groups + held.rules === 0;
   return rolePart("Delete", command("openseat admin roles delete"), [h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [

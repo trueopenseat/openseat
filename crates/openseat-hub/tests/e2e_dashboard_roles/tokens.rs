@@ -56,7 +56,6 @@ fn row<'a>(person: &'a Value, label: &str) -> &'a Value {
 }
 
 #[test]
-#[ignore = "T6"]
 fn a_person_reads_their_own_tokens_and_what_each_gives_now() {
     if skipped() {
         return;

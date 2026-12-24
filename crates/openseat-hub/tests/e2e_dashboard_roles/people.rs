@@ -29,7 +29,6 @@ fn those<'a>(choices: &'a Value, state: &str) -> Vec<&'a str> {
 }
 
 #[test]
-#[ignore = "T4"]
 fn an_administrator_and_an_account_manager_give_roles_from_the_hubs_list() {
     if skipped() {
         return;

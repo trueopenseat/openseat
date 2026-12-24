@@ -203,6 +203,18 @@ run([], async (browser, out, step) => {
   await page.getByRole('link', { name: 'releaser', exact: true }).click();
   await heading('releaser');
   await loaded();
+  // A server role that names it: the Hub would refuse to delete it, with a role
+  // in its place too, so the page has no such form and says what to do first.
+  await api('POST', '/roles', { kind: 'server', name: 'auditor', permissions: ['server.users.read'], reach: 'releaser' });
+  await page.reload();
+  await heading('releaser');
+  await loaded();
+  out.named_view = await view();
+  out.named_parts = await page.locator('#view summary').allInnerTexts();
+  await api('DELETE', '/roles/server/auditor');
+  await page.reload();
+  await heading('releaser');
+  await loaded();
   form = await openPart('Delete');
   out.moves = await page.locator('input[name=role-move]').evaluateAll((all) => all.map((e) => e.id));
   await review(form);
@@ -216,6 +228,20 @@ run([], async (browser, out, step) => {
   await go('#/admin/roles/server/account-manager', 'account-manager');
   await openPart('Delete');
   out.free_moves = await page.locator('input[name=role-move]').count();
+  // Held by an account now, and `admin` takes its place: the Hub's page says
+  // what its holders gain.
+  const manager = await api('GET', '/roles/server/account-manager');
+  await api('PATCH', '/roles/server/account-manager', { reach: 'owner' }, manager.revision);
+  const holder = await api('GET', '/users/pub-owner');
+  await api('PATCH', '/users/pub-owner', { role: 'account-manager' }, holder.revision);
+  await page.reload();
+  await heading('account-manager');
+  await loaded();
+  form = await openPart('Delete');
+  await page.locator('#role-move-admin').check();
+  await review(form);
+  await agree('widen_review', 'account-manager');
+  out.widened = (await api('GET', '/users/pub-owner')).role;
   step('a role is renamed and deleted');
 
   // ---- a role that is not there --------------------------------------------
