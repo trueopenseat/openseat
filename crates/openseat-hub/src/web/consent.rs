@@ -105,6 +105,7 @@ async fn check(app: &App, p: &Principal, target: &Target) -> Result<Checked, Err
             ));
         }
     }
+    personal_owner(&space)?;
     let not_attached = || {
         refusal(
             ErrorCode::IntegrationNotAttached,
@@ -312,11 +313,10 @@ fn controllers_sentence(owner: &str, c: &Controllers) -> String {
 /// The account that controls the space as its owner. The page cannot say
 /// who controls a space that no account owns, so nobody is asked to agree.
 fn personal_owner(space: &Space) -> Result<UserId, Error> {
-    // GX0: A5.
     space
         .owner
         .user()
-        .ok_or_else(|| crate::api::owned_elsewhere(space))
+        .ok_or_else(|| crate::api::changed_elsewhere(space))
 }
 
 async fn user_name(app: &App, id: UserId) -> String {
@@ -462,9 +462,6 @@ pub async fn decide(
     let i = &checked.integration;
     match target.decision.as_deref() {
         Some("agree") => {
-            if let Err(e) = personal_owner(&checked.space) {
-                return error_page(&app, &ctx, &e);
-            }
             let connection = match app.store.connection(p.user.id, i.id).await {
                 Ok(Some(c)) if c.state == ConnectionState::Ok => c,
                 Ok(_) => {

@@ -262,6 +262,48 @@ impl SqliteStore {
         read
     }
 
+    /// The names of the accounts of the database at `path` that start with
+    /// `prefix`, in order. Read as [`Self::read_provider_facts`] reads; none
+    /// for a database that does not exist.
+    pub async fn read_accounts_named(
+        path: &std::path::Path,
+        prefix: &str,
+    ) -> StoreResult<Vec<String>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_table == 0 {
+                return Ok(Vec::new());
+            }
+            sqlx::query_scalar(
+                "SELECT name FROM users WHERE substr(name, 1, length(?1)) = ?1 ORDER BY name",
+            )
+            .bind(prefix)
+            .fetch_all(&pool)
+            .await
+            .map_err(map_error)
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
+    }
+
     /// How many enabled accounts of the database at `path` have an email
     /// address that is not verified, and so get no mail unless the
     /// operator allows it. Read as [`Self::read_provider_facts`] reads; 0

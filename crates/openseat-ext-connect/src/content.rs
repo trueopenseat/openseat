@@ -12,6 +12,7 @@ use openseat_types::api::spaces::{
     self, CreateSpace, ExternalName, OWNER_ME, RoleFilter, SpaceListQuery, SpaceSummary,
 };
 use openseat_types::api::{MAX_LIMIT, Page};
+use openseat_types::galaxies::OwnerKind;
 use openseat_types::id::{SpaceId, SpaceName};
 use serde_json::{Map, Value, json};
 
@@ -99,13 +100,18 @@ pub fn legacy_item(space: &SpaceSummary) -> Value {
         .external
         .as_ref()
         .map_or((String::new(), 0), |e| (e.name.clone(), e.id));
+    // A name of an account, or none: a galaxy is no user of Connect's.
+    let owner = match space.owner_kind {
+        OwnerKind::User => space.owner.as_str(),
+        _ => "",
+    };
     json!({
         "id": id,
         "guid": space.id.to_string(),
         "name": name,
         "title": space.title,
         "url": content_url(space),
-        "owner_username": space.owner,
+        "owner_username": owner,
         "app_mode": app_mode(&space.content_type),
         "created_time": created(space),
         "last_deployed_time": last_deployed(space),
@@ -391,6 +397,35 @@ mod tests {
         ] {
             assert_eq!(app_mode(t), mode, "{t}");
         }
+    }
+
+    /// A space of a galaxy has no account as its owner, and none is named.
+    #[test]
+    fn connect_shows_no_owner() {
+        let id = "0193e9a2-0000-7000-8000-000000000001";
+        let info = ServerInfo {
+            hub_version: "0.0.0".into(),
+            public_spaces: false,
+            hub_origin: "https://hub.example.com".into(),
+            uploads_per_user: 1,
+        };
+        let summary = |owner: &str, kind: &str, owner_id: Option<&str>| {
+            let space = serde_json::from_value(json!({
+                "id": id, "name": "ingest", "type": "fastapi", "kind": "service",
+                "owner": owner, "owner_kind": kind, "visibility": "private",
+                "url": "https://ingest.example.com/", "state": "serving",
+                "active_version": 1, "updated_at": "2026-01-01T00:00:00Z",
+                "owner_id": owner_id,
+            }))
+            .unwrap();
+            space
+        };
+        let space: SpaceSummary = summary("galaxy:analytics", "galaxy", None);
+        assert_eq!(item(&space, &info)["owner_guid"], "");
+        assert_eq!(legacy_item(&space)["owner_username"], "");
+        let space = summary("pub-owner", "user", Some(id));
+        assert_eq!(item(&space, &info)["owner_guid"], id);
+        assert_eq!(legacy_item(&space)["owner_username"], "pub-owner");
     }
 
     #[test]

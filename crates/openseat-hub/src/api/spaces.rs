@@ -3,7 +3,7 @@
 use super::changes::change_out;
 use super::route_table::check::{effective_subject, principal_holds};
 use super::{
-    ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok, owner_name,
+    ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok, owner_out,
 };
 use crate::membership::BEAT_EVERY;
 use crate::shared::{PUBLISHED_FOR_BEATS, Published};
@@ -250,6 +250,7 @@ async fn space_fields(
     } else {
         Vec::new()
     };
+    let (owner, owner_kind, galaxy) = owner_out(app, space.owner).await?;
     Ok(Space {
         id: space.id,
         // A space without a type misses nothing.
@@ -260,10 +261,9 @@ async fn space_fields(
         url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
         kind: kind_out(&space),
-        owner: owner_name(app, space.owner).await,
-        owner_kind: space.owner.kind(),
-        // GX0: A5. The name of the galaxy, once the store reads it.
-        galaxy: None,
+        owner,
+        owner_kind,
+        galaxy,
         visibility: space.visibility,
         state,
         next_probe_at,
@@ -298,16 +298,16 @@ async fn summary_out(
         Some(job) => job.state,
         None => state_of(app, &space).await.0,
     };
+    let (owner, owner_kind, galaxy) = owner_out(app, space.owner).await?;
     Ok(SpaceSummary {
         id: space.id,
         external: external_out(&space),
         url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
         kind: kind_out(&space),
-        owner: owner_name(app, space.owner).await,
-        owner_kind: space.owner.kind(),
-        // GX0: A5. The name of the galaxy, once the store reads it.
-        galaxy: None,
+        owner,
+        owner_kind,
+        galaxy,
         visibility: space.visibility,
         state,
         active_version: active_version(app, &space).await?,

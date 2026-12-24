@@ -51,6 +51,9 @@ pub struct SpaceRoute {
     /// carries `RStudio-Connect-Credentials`, for applications written for
     /// Posit Connect (stage 3b §6).
     pub connect_identity: bool,
+    /// Whether no account owns the space (galaxies, DL-4): a node of a
+    /// newer release serves it, and this proxy answers `503`.
+    pub elsewhere: bool,
 }
 
 /// The answer of [`SpaceResolver::resolve`].

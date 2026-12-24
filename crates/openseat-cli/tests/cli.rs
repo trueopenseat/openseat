@@ -5383,7 +5383,7 @@ fn an_owner_text_cannot_steer_the_terminal() {
         }
         let none = serde_json::json!({"items": [], "next": null});
         r.is("GET", "/api/v1/spaces/demo/instances")
-            .then(|| Reply::Json(200, none))
+            .then_some(Reply::Json(200, none))
     });
     let home = Home::new();
     let status = |args: &[&str]| run(home.signed_in(&mock).arg("status").args(args), "").expect(0);

@@ -942,9 +942,48 @@ mod tests {
         "owner !=",
         "owner.user() ==",
         "owner.user() !=",
-        "== space.owner",
-        "!= space.owner",
     ];
+
+    /// Whether the line compares something with the owner of a value,
+    /// however long the way to it is: `== space.owner`,
+    /// `!= checked.space.owner`, `== of(&x).owner.user()`.
+    fn compares_with_an_owner(line: &str) -> bool {
+        ["==", "!="]
+            .iter()
+            .flat_map(|sign| line.match_indices(sign))
+            .any(|(at, sign)| {
+                let path: String = line[at + sign.len()..]
+                    .chars()
+                    .skip_while(|c| c.is_whitespace())
+                    .take_while(|c| c.is_alphanumeric() || "_.:()&*?".contains(*c))
+                    .collect();
+                path.match_indices(".owner").any(|(at, found)| {
+                    let after = path[at + found.len()..].chars().next();
+                    !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                })
+            })
+    }
+
+    #[test]
+    fn a_comparison_with_an_owner_is_found_by_any_path() {
+        for line in [
+            "if user == space.owner {",
+            "if user != space.owner {",
+            "if Owner::User(id) == checked.space.owner {",
+            "    && p.user.id!=granted.space.owner)",
+            "a.b == *of(&row).owner.user()",
+            "found == &self.space.owner",
+        ] {
+            assert!(compares_with_an_owner(line), "{line}");
+        }
+        for line in [
+            "let owner = checked.space.owner;",
+            "x == space.owner_kind",
+            "x == space.name && show(space.owner)",
+        ] {
+            assert!(!compares_with_an_owner(line), "{line}");
+        }
+    }
 
     /// The lines of `text` that hold `pattern`. `Role::` is the access role
     /// only with no identifier character before it: `ServerRole::` and
@@ -1156,17 +1195,21 @@ mod tests {
             }
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
-            for pattern in BY_HAND {
-                for line in lines_with(&text, pattern) {
-                    let said = text.lines().nth(line - 1).unwrap_or_default();
-                    if NOT_A_CHECK
-                        .iter()
-                        .any(|(f, snippet)| *f == file && said.contains(snippet))
-                    {
-                        continue;
-                    }
-                    found.push(format!("{file}:{line}: `{pattern}`"));
+            let compared = text.lines().enumerate().filter_map(|(n, line)| {
+                compares_with_an_owner(line).then_some((n + 1, "== or != an owner"))
+            });
+            let named = BY_HAND
+                .iter()
+                .flat_map(|&p| lines_with(&text, p).into_iter().map(move |n| (n, p)));
+            for (line, pattern) in named.chain(compared) {
+                let said = text.lines().nth(line - 1).unwrap_or_default();
+                if NOT_A_CHECK
+                    .iter()
+                    .any(|(f, snippet)| *f == file && said.contains(snippet))
+                {
+                    continue;
                 }
+                found.push(format!("{file}:{line}: `{pattern}`"));
             }
         }
         assert!(

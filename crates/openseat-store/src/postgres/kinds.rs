@@ -6,8 +6,9 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, dashboard, environments, events, images, integrations, leases, members,
-    providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules, sessions, spaces,
+    accounts, backends, dashboard, environments, events, hooks, images, integrations, leases,
+    members, providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules, sessions,
+    spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -467,14 +468,28 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("delete_mail_counts_before", Kind::R, Guard::None),
     ("set_mail_off", Kind::R, Guard::None),
     // hooks.rs. A hook is made under its space's guard: the room is
-    // counted there. Everything else is a statement on the row it changes.
+    // counted there. What a person or a caller asks of it is under that
+    // guard too, which says whether an account owns the space. Everything
+    // else is a statement on the row it changes.
     ("insert_hook", Kind::S, Guard::First(spaces::LOCK_SPACE)),
-    ("rotate_hook", Kind::R, Guard::None),
-    ("delete_hook", Kind::R, Guard::None),
-    ("count_hook_call", Kind::R, Guard::None),
+    (
+        "rotate_hook",
+        Kind::S,
+        Guard::First(hooks::LOCK_SPACE_OF_HOOK),
+    ),
+    (
+        "delete_hook",
+        Kind::S,
+        Guard::First(hooks::LOCK_SPACE_OF_HOOK),
+    ),
+    (
+        "count_hook_call",
+        Kind::S,
+        Guard::First(hooks::LOCK_SPACE_OF_HOOK),
+    ),
     ("record_hook_outcome", Kind::R, Guard::None),
     ("tell_hook_expiring", Kind::R, Guard::None),
-    ("request_poll", Kind::R, Guard::None),
+    ("request_poll", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("claim_early_poll", Kind::R, Guard::None),
     ("reseal_hook", Kind::R, Guard::None),
     // notify.rs. The settings, the clearing and a row's writing are

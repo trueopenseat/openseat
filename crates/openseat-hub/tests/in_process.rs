@@ -2747,3 +2747,171 @@ async fn a_start_refused_part_way_keeps_neither_the_lock_nor_the_database() {
         .unwrap_or_else(|e| panic!("the start after the refused ones: {e}"));
     startup::recover(&app).await.unwrap();
 }
+
+// -------------------------------------------------- spaces of a galaxy ----
+
+/// The space `name` given to the galaxy `analytics`, as a node of a newer
+/// release would, and where it is wanted, one with an owner nobody knows.
+async fn give_to_analytics(fixture: &Fixture, name: &str) {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_store::testing_galaxies as newer;
+    let store = &fixture.app.store;
+    let space = store.space_by_name(name).await.unwrap().unwrap();
+    let galaxy = openseat_types::id::GalaxyId::new();
+    newer::add_newer_schema(store).await.unwrap();
+    newer::insert_galaxy(store, galaxy, "analytics")
+        .await
+        .unwrap();
+    newer::give_to_galaxy(store, space.id, galaxy)
+        .await
+        .unwrap();
+}
+
+/// `GET /` of the address of a space over the Hub's own listener, with the
+/// token in `X-OpenSeat-Auth`: the head and the body.
+async fn open_address(fixture: &Fixture, host: &str, token: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = startup::server(&fixture.app);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let serving = tokio::spawn(listener::serve(
+        server,
+        tcp,
+        None,
+        stopping,
+        Duration::from_secs(5),
+    ));
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nX-OpenSeat-Auth: {token}\r\nAccept: text/html\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .expect("the listener stops when asked")
+        .unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_galaxys_space_is_shown_and_not_served() {
+    let fixture = fixture().await;
+    for name in ["ingest", "sales"] {
+        make_space(&fixture, name).await;
+    }
+    give_to_analytics(&fixture, "ingest").await;
+    let get = async |path: &str| {
+        let answer = send(&fixture, "GET", path, Some(&fixture.admin), &[], "").await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+        answer.json()
+    };
+    let one = get("/api/v1/spaces/ingest").await;
+    let list = get("/api/v1/spaces").await;
+    let of = |name: &str| {
+        let items = list["items"].as_array().unwrap();
+        let found = items.iter().find(|item| item["name"] == name);
+        found.unwrap().clone()
+    };
+    for shown in [&one, &of("ingest")] {
+        assert_eq!(shown["owner"], "galaxy:analytics", "{shown}");
+        assert_eq!(shown["owner_kind"], "galaxy", "{shown}");
+        assert_eq!(shown["galaxy"], "analytics", "{shown}");
+        assert!(shown["owner_approval"].is_null(), "{shown}");
+        assert!(shown["owner_id"].is_null(), "{shown}");
+    }
+    let sales = of("sales");
+    assert_eq!(sales["owner"], "admin");
+    assert_eq!(sales["owner_kind"], "user");
+    assert!(sales["galaxy"].is_null());
+
+    // `?owner=` names an account, and no account owns the space.
+    let me = get("/api/v1/users/me").await["id"].clone();
+    for owner in ["admin", me.as_str().unwrap()] {
+        let owned = get(&format!("/api/v1/spaces?owner={owner}")).await;
+        let names: Vec<_> = owned["items"].as_array().unwrap().iter().collect();
+        assert!(names.iter().all(|s| s["name"] == "sales"), "{owned}");
+    }
+    for owner in ["galaxy:analytics", "analytics"] {
+        let path = format!("/api/v1/spaces?owner={owner}");
+        let answer = send(&fixture, "GET", &path, Some(&fixture.admin), &[], "").await;
+        let empty = answer.status.is_success()
+            && answer.json()["items"].as_array().is_some_and(Vec::is_empty);
+        assert!(!answer.status.is_success() || empty, "{path}");
+    }
+
+    // Its address: the error page, and no node is named to go to.
+    let answer = open_address(&fixture, "ingest.apps.test", &fixture.admin).await;
+    let head = answer
+        .split("\r\n\r\n")
+        .next()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 503"), "{answer}");
+    assert!(!head.contains("\r\nlocation:"), "{answer}");
+    assert!(answer.contains("belongs to a galaxy"), "{answer}");
+    // An account's own space, never deployed, is answered as ever.
+    let answer = open_address(&fixture, "sales.apps.test", &fixture.admin).await;
+    assert!(!answer.contains("belongs to a galaxy"), "{answer}");
+    // Who may not open the space learns nothing of it.
+    let answer = open_address(&fixture, "ingest.apps.test", "not-a-token").await;
+    assert!(!answer.contains("belongs to a galaxy"), "{answer}");
+}
+
+/// A galaxy whose name is not stored is shown by its id, and an owner that
+/// cannot be read as an empty name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_without_a_name_is_shown_without_one() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_store::testing_galaxies as newer;
+    let fixture = fixture().await;
+    make_space(&fixture, "board").await;
+    let store = &fixture.app.store;
+    let board = store.space_by_name("board").await.unwrap().unwrap();
+    newer::add_newer_schema(store).await.unwrap();
+    newer::write_owners(store, board.id, None, None)
+        .await
+        .unwrap();
+    let path = "/api/v1/spaces/board";
+    let answer = send(&fixture, "GET", path, Some(&fixture.admin), &[], "").await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let shown = answer.json();
+    assert_eq!(shown["owner"], "", "{shown}");
+    assert_eq!(shown["owner_kind"], "unknown", "{shown}");
+    assert!(shown["galaxy"].is_null(), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_lists_accounts_named_like_a_galaxy() {
+    use openseat_store::repo::UserRepo;
+    let fixture = fixture().await;
+    let lines = async || {
+        let (text, _) = openseat_hub::check::report(&fixture.app.config).await;
+        let found: Vec<String> = text
+            .lines()
+            .filter(|line| line.contains("galaxy:"))
+            .map(str::to_owned)
+            .collect();
+        (found, text)
+    };
+    let (found, text) = lines().await;
+    assert_eq!(found, Vec::<String>::new(), "{text}");
+    // As a release before galaxies let it be made.
+    let mut user = openseat_store::conformance::user("galaxy:x");
+    user.email = None;
+    fixture.app.store.insert_user(&user).await.unwrap();
+    for name in ["galaxy", "galaxy-x"] {
+        let user = openseat_store::conformance::user(name);
+        fixture.app.store.insert_user(&user).await.unwrap();
+    }
+    let (found, text) = lines().await;
+    assert_eq!(found.len(), 1, "{text}");
+    assert!(
+        found[0].starts_with("accounts: WARNING:") && found[0].contains("`galaxy:x`"),
+        "{text}"
+    );
+}
