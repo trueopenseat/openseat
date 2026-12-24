@@ -90,6 +90,26 @@ codes! {
     RoleReachTooNarrow => "role.reach_too_narrow", Some(400), Caller;
     RoleNotHeld => "role.not_held", Some(403), Caller;
     RoleTargetExceeds => "role.target_exceeds", Some(403), Caller;
+    // Galaxies, part A §7.
+    GalaxyNotFound => "galaxy.not_found", Some(404), Caller;
+    GalaxySpaceNotIn => "galaxy.space_not_in", Some(404), Caller;
+    GalaxyNotEmpty => "galaxy.not_empty", Some(409), Caller;
+    GalaxyLastOwner => "galaxy.last_owner", Some(409), Caller;
+    GalaxyClusterMixed => "galaxy.cluster_mixed", Some(409), Operator;
+    GalaxyOwnerAttachment => "galaxy.owner_attachment", Some(409), Caller;
+    GalaxyAtLimit => "galaxy.at_limit", Some(409), Caller;
+    VolumeNotFound => "volume.not_found", Some(404), Caller;
+    VolumeInUse => "volume.in_use", Some(409), Caller;
+    VolumeBackendMismatch => "volume.backend_mismatch", Some(409), Caller;
+    VolumeWriterTaken => "volume.writer_taken", Some(409), Caller;
+    VolumeNoRoom => "volume.no_room", Some(409), Operator;
+    VolumeUnsupported => "volume.unsupported", Some(409), Operator;
+    VolumeQuotaUnavailable => "volume.quota_unavailable", Some(409), Operator;
+    VolumeOverQuota => "volume.over_quota", Some(409), Caller;
+    VolumePathInvalid => "volume.path_invalid", Some(400), Caller;
+    VolumeTooMany => "volume.too_many", Some(400), Caller;
+    OfferNotFound => "offer.not_found", Some(404), Caller;
+    OfferExpired => "offer.expired", Some(409), Caller;
     TokenScopeInvalid => "token.scope_invalid", Some(400), Caller;
     TokenScopeTooMany => "token.scope_too_many", Some(400), Caller;
     TokenScopeNotHeld => "token.scope_not_held", Some(403), Caller;
@@ -224,6 +244,7 @@ codes! {
     // Stage 3b, the Hub API additions.
     SpaceNoType => "space.no_type", Some(409), Caller;
     SpaceExternalNameTaken => "space.external_name_taken", Some(409), Caller;
+    SpaceGalaxyOwned => "space.galaxy_owned", Some(409), Caller;
     ForeignFormatUnknown => "foreign.format_unknown", Some(400), Caller;
     ForeignNotHeld => "foreign.not_held", Some(404), Caller;
     ForeignConvertTimeout => "foreign.convert_timeout", None, Bundle;
@@ -449,7 +470,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 215);
+        assert_eq!(seen.len(), 235);
     }
 
     #[test]
@@ -560,6 +581,64 @@ mod tests {
         ] {
             assert_eq!(code.as_str(), text);
             assert_eq!(code.http_status(), status, "{code}");
+            assert_eq!(code.fault(), fault, "{code}");
+        }
+    }
+
+    #[test]
+    fn the_codes_of_galaxies_have_the_statuses_of_the_design() {
+        use ErrorCode::*;
+        let rows = [
+            (GalaxyNotFound, "galaxy.not_found", 404, Fault::Caller),
+            (GalaxySpaceNotIn, "galaxy.space_not_in", 404, Fault::Caller),
+            (GalaxyNotEmpty, "galaxy.not_empty", 409, Fault::Caller),
+            (GalaxyLastOwner, "galaxy.last_owner", 409, Fault::Caller),
+            (
+                GalaxyClusterMixed,
+                "galaxy.cluster_mixed",
+                409,
+                Fault::Operator,
+            ),
+            (
+                GalaxyOwnerAttachment,
+                "galaxy.owner_attachment",
+                409,
+                Fault::Caller,
+            ),
+            (GalaxyAtLimit, "galaxy.at_limit", 409, Fault::Caller),
+            (SpaceGalaxyOwned, "space.galaxy_owned", 409, Fault::Caller),
+            (VolumeNotFound, "volume.not_found", 404, Fault::Caller),
+            (VolumeInUse, "volume.in_use", 409, Fault::Caller),
+            (
+                VolumeBackendMismatch,
+                "volume.backend_mismatch",
+                409,
+                Fault::Caller,
+            ),
+            (VolumeWriterTaken, "volume.writer_taken", 409, Fault::Caller),
+            (VolumeNoRoom, "volume.no_room", 409, Fault::Operator),
+            (
+                VolumeUnsupported,
+                "volume.unsupported",
+                409,
+                Fault::Operator,
+            ),
+            (
+                VolumeQuotaUnavailable,
+                "volume.quota_unavailable",
+                409,
+                Fault::Operator,
+            ),
+            (VolumeOverQuota, "volume.over_quota", 409, Fault::Caller),
+            (VolumePathInvalid, "volume.path_invalid", 400, Fault::Caller),
+            (VolumeTooMany, "volume.too_many", 400, Fault::Caller),
+            (OfferNotFound, "offer.not_found", 404, Fault::Caller),
+            (OfferExpired, "offer.expired", 409, Fault::Caller),
+        ];
+        assert_eq!(rows.len(), 20);
+        for (code, text, status, fault) in rows {
+            assert_eq!(code.as_str(), text);
+            assert_eq!(code.http_status(), Some(status), "{code}");
             assert_eq!(code.fault(), fault, "{code}");
         }
     }

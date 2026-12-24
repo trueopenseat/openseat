@@ -4039,7 +4039,11 @@ pub async fn perform(
                 &caller(),
                 &row.space_name,
                 row.space_revision,
-                PutAccess { visibility, rules },
+                PutAccess {
+                    visibility,
+                    rules,
+                    end_bound: Vec::new(),
+                },
                 &noted,
             )
             .await

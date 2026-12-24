@@ -86,6 +86,7 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         state_detail: None,
         container_uid: None,
         note: None,
+        mounts: None,
         my_permissions: Vec::new(),
         nodes: Vec::new(),
     }
@@ -1885,6 +1886,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
                 &Access {
                     visibility: Visibility::Private,
                     rules: vec![rule("bob", "viewer")],
+                    galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
                     revision: 4,
                 },
@@ -1898,6 +1900,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
                 &Access {
                     visibility: body.visibility,
                     rules: body.rules,
+                    galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
                     revision: 5,
                 },
@@ -1956,6 +1959,7 @@ fn newer_hub_mock() -> Mock {
             let mut raw = serde_json::to_value(Access {
                 visibility: Visibility::Private,
                 rules: vec![],
+                galaxy_bound: Vec::new(),
                 every_space_roles: Vec::new(),
                 revision: 4,
             })
@@ -1972,6 +1976,7 @@ fn newer_hub_mock() -> Mock {
                 &Access {
                     visibility: body.visibility,
                     rules: body.rules,
+                    galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
                     revision: 5,
                 },
@@ -4435,6 +4440,88 @@ fn roles_mock() -> Mock {
         }
         None
     })
+}
+
+/// A catalogue this `openseat` cannot read stops `create` before the role is
+/// made, not after.
+#[test]
+fn roles_create_reads_the_catalogue_before_it_makes_the_role() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/permissions") {
+            return json(
+                200,
+                &serde_json::json!({"items": [{"name": 1}], "next": null}),
+            );
+        }
+        if r.is("POST", "/api/v1/roles") {
+            return json(201, &a_role("space", "deployer", &["space.open"], 1));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args([
+            "admin",
+            "roles",
+            "create",
+            "deployer",
+            "--kind",
+            "space",
+            "--permission",
+            "space.open",
+        ]),
+        "",
+    );
+    assert_ne!(ran.code, 0, "{ran:#?}");
+    assert!(mock.calls("POST", "/api/v1/roles").is_empty(), "{ran:#?}");
+}
+
+/// A kind of a later release is listed with its word, and does not stop the
+/// lists. What needs the kind says why it cannot go on.
+#[test]
+fn roles_of_a_kind_of_a_later_release_are_listed() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/permissions") {
+            return json(
+                200,
+                &serde_json::json!({"items": [
+                    {"name": "orbit.open", "kind": "orbit", "class": "read", "description": "Open."},
+                    {"name": "space.open", "kind": "space", "class": "read", "description": "Open."},
+                ], "next": null}),
+            );
+        }
+        if r.is("GET", "/api/v1/roles") {
+            let items = [
+                a_role("space", "viewer", &["space.open"], 1),
+                a_role("orbit", "pilot", &["orbit.open"], 1),
+            ];
+            return json(200, &serde_json::json!({"items": items, "next": null}));
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "roles", "list"]), "").expect(0);
+    assert!(
+        ran.stdout
+            .lines()
+            .any(|l| l.split_whitespace().take(2).eq(["pilot", "orbit"])),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "permissions"]),
+        "",
+    )
+    .expect(0);
+    let at = |name: &str| ran.stdout.find(name).unwrap();
+    assert!(at("space.open") < at("orbit.open"), "{ran:#?}");
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "roles", "show", "pilot"]),
+        "",
+    );
+    assert_ne!(ran.code, 0, "{ran:#?}");
+    assert!(ran.stderr.contains("the kind `orbit`"), "{ran:#?}");
 }
 
 #[test]

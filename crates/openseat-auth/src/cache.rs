@@ -830,6 +830,7 @@ impl<D: AccessSource> AccessCache<D> {
                 None => true,
                 Some((RoleKind::Server, key)) => roles.server(key).is_some(),
                 Some((RoleKind::Space, key)) => roles.space(key).is_some(),
+                Some((RoleKind::Galaxy, _)) => false,
             })
         });
     }

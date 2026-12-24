@@ -117,6 +117,8 @@ impl RoleRepo for SqliteStore {
                 .filter_map(|(kind, key)| kind.map(|k| (k, key)))
                 .collect();
             }
+            // GX1: B3 counts the members of galaxies.
+            RoleKind::Galaxy => {}
         }
         Ok(used)
     }
@@ -333,6 +335,8 @@ impl RoleRepo for SqliteStore {
                 )
                 .await?
             }
+            // GX1: B3. No galaxy role is read yet, so none is deleted.
+            RoleKind::Galaxy => return Err(StoreError::NotFound),
         };
         match replace_with {
             None if held > 0 => return Err(StoreError::InUse),
@@ -369,6 +373,7 @@ impl RoleRepo for SqliteStore {
                         .await
                         .map_err(map_error)?;
                 }
+                RoleKind::Galaxy => return Err(StoreError::NotFound),
             },
         }
         let (whole, up_to_space) = role_entry_patterns(kind, key);

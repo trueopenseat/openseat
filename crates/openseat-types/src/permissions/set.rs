@@ -142,7 +142,7 @@ mod tests {
         assert_eq!(a & b, PermSet::of(&[Perm::SpaceDeploy]));
         assert_eq!(a.difference(b), PermSet::of(&[Perm::SpaceOpen]));
         assert!((a | b).is_superset(a) && !a.is_superset(b));
-        assert_eq!(PermSet::all().len(), 36);
+        assert_eq!(PermSet::all().len(), 46);
         assert_eq!(PermSet::EMPTY.iter().count(), 0);
         assert!(PermSet::EMPTY.is_empty() && !a.is_empty());
         assert_eq!(

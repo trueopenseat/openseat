@@ -965,6 +965,8 @@ mod tests {
                 RoleKind::Space => {
                     assert_eq!(SpaceRole::parse(role.key).unwrap().as_str(), role.key);
                 }
+                // The oracle compares personal spaces only.
+                RoleKind::Galaxy => {}
             }
         }
         for word in ["admin", "publisher", "viewer"] {

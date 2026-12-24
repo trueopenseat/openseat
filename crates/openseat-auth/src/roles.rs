@@ -63,10 +63,20 @@ fn invalid(why: impl Into<String>) -> Error {
     Error::new(ErrorCode::RoleInvalid, why)
 }
 
+/// GX1: B5 makes and changes galaxy roles. Each check that differs by kind
+/// refuses them by name until then, so none is taken for a server role.
+fn no_galaxy_role() -> Error {
+    invalid(
+        "This release cannot make or change a galaxy role yet. Use a role of the kind `server` \
+         or `space`.",
+    )
+}
+
 fn kind_text(kind: RoleKind) -> &'static str {
     match kind {
         RoleKind::Server => "server",
         RoleKind::Space => "space",
+        RoleKind::Galaxy => "galaxy",
     }
 }
 
@@ -102,6 +112,7 @@ fn own_kind(kind: RoleKind) -> Kind {
     match kind {
         RoleKind::Server => Kind::Server,
         RoleKind::Space => Kind::Space,
+        RoleKind::Galaxy => Kind::Galaxy,
     }
 }
 
@@ -213,7 +224,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             })
         };
         Ok(match kind {
-            RoleKind::Space => RoleSets {
+            // GX1: B5 adds the space role of a galaxy role.
+            RoleKind::Space | RoleKind::Galaxy => RoleSets {
                 permissions,
                 ..RoleSets::default()
             },
@@ -243,6 +255,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             // A role is held in any space: what the actor holds in every
             // space.
             RoleKind::Space => power.every_space,
+            // GX1: B5 decides who may; until then nobody holds one.
+            RoleKind::Galaxy => PermSet::EMPTY,
         };
         let missing = added.permissions.difference(held)
             | added
@@ -275,19 +289,24 @@ impl<S: Store + Clone + 'static> Auth<S> {
         reach: Option<&str>,
         every_space: Option<&str>,
     ) -> Result<(Option<String>, Option<String>)> {
-        if kind == RoleKind::Space {
-            if !permissions.contains(Perm::SpaceOpen) {
-                return Err(invalid(
-                    "A space role must hold `space.open`: a grant that cannot open the space \
-                     grants nothing.",
-                ));
+        match kind {
+            RoleKind::Space => {
+                if !permissions.contains(Perm::SpaceOpen) {
+                    return Err(invalid(
+                        "A space role must hold `space.open`: a grant that cannot open the space \
+                         grants nothing.",
+                    ));
+                }
+                if reach.is_some() || every_space.is_some() {
+                    return Err(invalid(
+                        "A space role has no reach and no every-space role. They belong to server roles.",
+                    ));
+                }
+                return Ok((None, None));
             }
-            if reach.is_some() || every_space.is_some() {
-                return Err(invalid(
-                    "A space role has no reach and no every-space role. They belong to server roles.",
-                ));
-            }
-            return Ok((None, None));
+            // The rest is the shape of a server role.
+            RoleKind::Server => {}
+            RoleKind::Galaxy => return Err(no_galaxy_role()),
         }
         let reach_key = match reach.unwrap_or("viewer") {
             "*" => "*".to_owned(),
@@ -327,6 +346,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Makes a role. The actor must hold `server.roles.manage`.
     pub async fn create_role(&self, actor: &Principal, new: NewRole) -> Result<RoleRow> {
         require(actor, Perm::ServerRolesManage)?;
+        // GX1: B5 makes them, by the rules of GX-15.
+        if new.kind == RoleKind::Galaxy {
+            return Err(no_galaxy_role());
+        }
         self.require_roles_readable_everywhere().await?;
         check_role_name(&new.name).map_err(|why| invalid(format!("`{}`: {why}.", new.name)))?;
         if new.description.chars().count() > MAX_ROLE_DESCRIPTION {
@@ -446,11 +469,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // AC-12: a space role that a server role (other than `admin`)
         // reaches every space with holds read permissions only, so an edit
         // that adds more is refused, as a choice of such a role is.
-        if kind == RoleKind::Space
-            && !permissions
+        let adds_changes = match kind {
+            RoleKind::Space => !permissions
                 .difference(PermSet::all().of_class(Class::Read))
-                .is_empty()
-        {
+                .is_empty(),
+            RoleKind::Server => false,
+            RoleKind::Galaxy => return Err(no_galaxy_role()),
+        };
+        if adds_changes {
             let snapshot = self.roles()?;
             let holders: Vec<String> = snapshot
                 .server_roles()
@@ -497,26 +523,29 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // A role as it stands keeps a reach or every-space role it already
         // has even where today's rule would not allow it (a seeded role of
         // an earlier release); only what is changed is checked anew.
-        let (reach, every_space) = if kind == RoleKind::Server
-            && change.reach.is_none()
-            && change.every_space.is_none()
-            && change.permissions.is_none()
-        {
-            (old.reach.clone(), old.every_space.clone())
-        } else {
-            self.shape_role(
-                kind,
-                permissions,
-                reach_name.as_deref(),
-                every_name.as_deref(),
-            )
-            .await?
+        let shape_kept =
+            change.reach.is_none() && change.every_space.is_none() && change.permissions.is_none();
+        let (reach, every_space) = match kind {
+            RoleKind::Server if shape_kept => (old.reach.clone(), old.every_space.clone()),
+            RoleKind::Server | RoleKind::Space => {
+                self.shape_role(
+                    kind,
+                    permissions,
+                    reach_name.as_deref(),
+                    every_name.as_deref(),
+                )
+                .await?
+            }
+            RoleKind::Galaxy => return Err(no_galaxy_role()),
         };
-        if kind == RoleKind::Space
-            && change.permissions.is_some()
-            && !permissions.contains(Perm::SpaceOpen)
-        {
-            return Err(invalid("A space role must hold `space.open`."));
+        match kind {
+            RoleKind::Space => {
+                if change.permissions.is_some() && !permissions.contains(Perm::SpaceOpen) {
+                    return Err(invalid("A space role must hold `space.open`."));
+                }
+            }
+            RoleKind::Server => {}
+            RoleKind::Galaxy => return Err(no_galaxy_role()),
         }
         // AC-18: what the change adds lies within what the actor may give.
         let before = self
@@ -624,41 +653,58 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 }
                 // The holders move to a role that older nodes may not read.
                 self.require_roles_readable_everywhere().await?;
-                if kind == RoleKind::Server {
-                    if held.groups > 0
-                        && other.key == "admin"
-                        && !self.inner.config.groups_may_hold_admin
-                    {
-                        return Err(Error::new(
-                            ErrorCode::RoleInvalid,
-                            "A group holds `admin` only while the Hub's configuration sets \
-                             `auth.groups_may_hold_admin`, so groups cannot be moved to it.",
-                        ));
+                match kind {
+                    RoleKind::Server => {
+                        if held.groups > 0
+                            && other.key == "admin"
+                            && !self.inner.config.groups_may_hold_admin
+                        {
+                            return Err(Error::new(
+                                ErrorCode::RoleInvalid,
+                                "A group holds `admin` only while the Hub's configuration sets \
+                                 `auth.groups_may_hold_admin`, so groups cannot be moved to it.",
+                            ));
+                        }
+                        // Moving the holders gives them the replacement.
+                        if held.users + held.groups > 0
+                            && let Some(given) = ServerRole::parse(&other.key)
+                        {
+                            self.require_give_server(actor, given, "role.delete", &role.name)?;
+                            // The holders' reach becomes the replacement's.
+                            let reach = |key: &str| {
+                                actor.roles.server(key).map(|e| e.reach).unwrap_or_default()
+                            };
+                            let widened = RoleSets {
+                                reach: reach(&other.key).difference(reach(&role.key)),
+                                ..RoleSets::default()
+                            };
+                            self.require_holds_added(
+                                actor,
+                                "role.delete",
+                                &role.name,
+                                kind,
+                                widened,
+                            )?;
+                        }
                     }
-                    // Moving the holders gives them the replacement.
-                    if held.users + held.groups > 0
-                        && let Some(given) = ServerRole::parse(&other.key)
-                    {
-                        self.require_give_server(actor, given, "role.delete", &role.name)?;
-                        // The holders' reach becomes the replacement's.
-                        let reach = |key: &str| {
-                            actor.roles.server(key).map(|e| e.reach).unwrap_or_default()
-                        };
-                        let widened = RoleSets {
-                            reach: reach(&other.key).difference(reach(&role.key)),
-                            ..RoleSets::default()
-                        };
-                        self.require_holds_added(actor, "role.delete", &role.name, kind, widened)?;
+                    // A space role that takes over rules, or the place of one
+                    // that server roles name, gives its permissions.
+                    RoleKind::Space => {
+                        if held.rules > 0 || !held.named_by.is_empty() {
+                            let shape = RoleSets {
+                                permissions: other.permissions.set(kind),
+                                ..RoleSets::default()
+                            };
+                            self.require_holds_added(
+                                actor,
+                                "role.delete",
+                                &role.name,
+                                kind,
+                                shape,
+                            )?;
+                        }
                     }
-                }
-                // A space role that takes over rules, or the place of one
-                // that server roles name, gives its permissions.
-                if kind == RoleKind::Space && (held.rules > 0 || !held.named_by.is_empty()) {
-                    let shape = RoleSets {
-                        permissions: other.permissions.set(kind),
-                        ..RoleSets::default()
-                    };
-                    self.require_holds_added(actor, "role.delete", &role.name, kind, shape)?;
+                    RoleKind::Galaxy => return Err(no_galaxy_role()),
                 }
                 Some(other)
             }
@@ -1030,6 +1076,16 @@ mod tests {
                 new_role(RoleKind::Space, "no-open", &["space.logs.read"]),
             )
             .await,
+        )
+        .await;
+        // GX1: B5 makes them; until then none is stored.
+        refused(
+            h,
+            a,
+            "a galaxy role",
+            ErrorCode::RoleInvalid,
+            auth.create_role(a, new_role(RoleKind::Galaxy, "opener", &["galaxy.open"]))
+                .await,
         )
         .await;
         refused(

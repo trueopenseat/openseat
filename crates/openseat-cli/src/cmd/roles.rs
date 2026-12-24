@@ -6,10 +6,10 @@ use crate::client::Client;
 use crate::output::{self, Failure, Result, opt, table};
 use openseat_types::api::roles::{
     self, CreateRole, DeleteRoleQuery, Moved, PermissionOut, Role, RoleFollower, RoleHolders,
-    RoleListQuery, UpdateRole, kind_word, role_path,
+    RoleListQuery, UpdateRole, role_path,
 };
 use openseat_types::api::{Method, Page};
-use openseat_types::permissions::RoleKind;
+use openseat_types::permissions::{Kind, RoleKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(clap::Subcommand)]
@@ -208,6 +208,19 @@ fn descriptions(client: &Client) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
+/// The kind of the role, for a request that names it. A role of a kind this
+/// program does not know is listed, but nothing more can be asked about it.
+fn known_kind(role: &Role) -> Result<RoleKind> {
+    role.kind.known().ok_or_else(|| {
+        Failure::usage(format!(
+            "`{}` is a role of the kind `{}`, which this `openseat` does not know. Use the \
+             release of the Hub.",
+            output::clean(&role.name),
+            output::clean(role.kind.word())
+        ))
+    })
+}
+
 /// The role of this name: of the kind given, or of the only kind that has
 /// the name.
 fn resolve(client: &Client, name: &str, kind: Option<RoleKind>) -> Result<Role> {
@@ -225,7 +238,7 @@ fn resolve(client: &Client, name: &str, kind: Option<RoleKind>) -> Result<Role> 
         // own answer does.
         1 => {
             let role = found.remove(0);
-            client.get(&role_path(role.kind, &role.name))
+            client.get(&role_path(known_kind(&role)?, &role.name))
         }
         _ => Err(Failure::usage(format!(
             "`{}` is a server role and a space role. Say which with `--kind server` or `--kind space`.",
@@ -236,7 +249,7 @@ fn resolve(client: &Client, name: &str, kind: Option<RoleKind>) -> Result<Role> 
 
 fn print_role(role: &Role, described: &BTreeMap<String, String>) {
     println!("role:        {}", output::clean(&role.name));
-    println!("kind:        {}", kind_word(role.kind));
+    println!("kind:        {}", output::clean(role.kind.word()));
     if !role.description.is_empty() {
         println!("description: {}", output::clean(&role.description));
     }
@@ -246,7 +259,7 @@ fn print_role(role: &Role, described: &BTreeMap<String, String>) {
     } else if role.seeded {
         println!("It comes with the Hub: it keeps its name and is not deleted.");
     }
-    if role.kind == RoleKind::Server {
+    if role.kind.known() == Some(RoleKind::Server) {
         println!("reach:       {}", output::clean(&opt(role.reach.as_ref())));
         println!(
             "every space: {}",
@@ -292,7 +305,7 @@ fn list(ctx: &Ctx, kind: Option<RoleKind>) -> Result<()> {
             .map(|r| {
                 vec![
                     r.name.clone(),
-                    kind_word(r.kind).to_owned(),
+                    r.kind.word().to_owned(),
                     if r.permissions.iter().any(|p| p == "*") {
                         "all".to_owned()
                     } else {
@@ -348,9 +361,11 @@ fn create(
         permissions: set.into_iter().collect(),
         reach,
         every_space,
+        space_role: None,
     };
-    let made: Role = client.call(Method::Post, roles::CREATE.path, &body, None)?;
+    // Before the role is made: a failure here must not follow a made role.
     let described = descriptions(&client)?;
+    let made: Role = client.call(Method::Post, roles::CREATE.path, &body, None)?;
     ctx.out.emit(&made, || print_role(&made, &described));
     Ok(())
 }
@@ -416,7 +431,7 @@ fn edit(
     let mut say = |text: &str| lines.push(text.to_owned());
     say(&format!(
         "The {} role `{}`:",
-        kind_word(role.kind),
+        output::clean(role.kind.word()),
         output::clean(&role.name)
     ));
     for name in now.difference(&held) {
@@ -478,10 +493,11 @@ fn edit(
         } else {
             every_space.map(Some)
         },
+        space_role: None,
     };
     let edited: Role = client.call(
         Method::Patch,
-        &role_path(role.kind, &role.name),
+        &role_path(known_kind(&role)?, &role.name),
         &body,
         Some(role.revision),
     )?;
@@ -501,7 +517,7 @@ fn delete(
     if let Some(held) = &role.holders {
         ctx.out.progress(&format!(
             "The {} role `{}` is held by {}.",
-            kind_word(role.kind),
+            output::clean(role.kind.word()),
             output::clean(&role.name),
             holders_text(held)
         ));
@@ -517,7 +533,11 @@ fn delete(
     let query = DeleteRoleQuery {
         replace_with: replace_with.clone(),
     };
-    let path = format!("{}{}", role_path(role.kind, &role.name), query.to_query());
+    let path = format!(
+        "{}{}",
+        role_path(known_kind(&role)?, &role.name),
+        query.to_query()
+    );
     let moved: Moved = client.call_empty(Method::Delete, &path)?;
     ctx.out.emit(&moved, || {
         print!("Deleted the role `{}`.", output::clean(&role.name));
@@ -538,12 +558,15 @@ fn delete(
 fn permissions(ctx: &Ctx) -> Result<()> {
     let client = ctx.client()?;
     let mut all = catalogue(&client)?;
-    // Server permissions first, then space permissions, then the account's;
-    // inside a kind, the order of the catalogue.
-    all.sort_by_key(|p| match p.kind {
-        openseat_types::permissions::Kind::Server => 0,
-        openseat_types::permissions::Kind::Space => 1,
-        openseat_types::permissions::Kind::Account => 2,
+    // Server permissions first, then space permissions, the account's and the
+    // galaxies', then kinds of a later release; inside a kind, the order of
+    // the catalogue.
+    all.sort_by_key(|p| match p.kind.known() {
+        Some(Kind::Server) => 0,
+        Some(Kind::Space) => 1,
+        Some(Kind::Account) => 2,
+        Some(Kind::Galaxy) => 3,
+        None => 4,
     });
     ctx.out.emit(&all, || {
         let rows: Vec<_> = all

@@ -121,6 +121,8 @@ impl RoleRepo for PgStore {
                     .filter_map(|(kind, key)| kind.map(|k| (k, key)))
                     .collect();
             }
+            // GX1: B3 counts the members of galaxies.
+            RoleKind::Galaxy => {}
         }
         Ok(used)
     }
@@ -333,6 +335,8 @@ impl RoleRepo for PgStore {
                     )
                     .await?
                 }
+                // GX1: B3. No galaxy role is read yet, so none is deleted.
+                RoleKind::Galaxy => return Err(StoreError::NotFound.into()),
             };
             match replace_with {
                 None if held > 0 => return Err(StoreError::InUse.into()),
@@ -369,6 +373,7 @@ impl RoleRepo for PgStore {
                         )
                         .await?;
                     }
+                    RoleKind::Galaxy => return Err(StoreError::NotFound.into()),
                 },
             }
             let (whole, up_to_space) = role_entry_patterns(kind, key);

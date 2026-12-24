@@ -1,0 +1,371 @@
+//! The bodies of galaxies, their members and volumes, and of offers of their
+//! spaces (design `galaxies.md`, part A §7). The routes come with the pieces
+//! that serve them.
+
+use super::{PrincipalKind, Timestamp};
+use crate::config::BackendKind;
+use crate::galaxies::{GalaxyBounds, GalaxyName, VolumeName};
+use crate::id::{GalaxyId, SpaceName, VolumeId};
+use serde::{Deserialize, Serialize};
+
+/// A galaxy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Galaxy {
+    pub id: GalaxyId,
+    pub name: GalaxyName,
+    pub title: String,
+    pub description: String,
+    pub revision: i64,
+    pub created_at: Timestamp,
+    pub bounds: GalaxyBounds,
+    pub counts: GalaxyCounts,
+    /// The caller's permissions in this galaxy, sorted.
+    #[serde(default)]
+    pub my_galaxy_permissions: Vec<String>,
+}
+
+/// What a galaxy has now, beside its bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalaxyCounts {
+    pub spaces: u64,
+    pub volumes: u64,
+    /// The sum of the quotas of its volumes, in bytes.
+    pub quota_used: u64,
+}
+
+/// The body that makes a galaxy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateGalaxy {
+    pub name: GalaxyName,
+    /// At most 100 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// At most 1000 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The user name of the first owner; the caller when absent (GX-6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// The body that changes a galaxy: a field that is absent is kept. The name
+/// never changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateGalaxy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The body that sets the bounds of a galaxy: one that is absent is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutBounds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spaces: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_volumes: Option<u32>,
+    /// In bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_quota: Option<u64>,
+}
+
+/// An account or a group that is a member of a galaxy, and its galaxy role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalaxyMember {
+    pub kind: PrincipalKind,
+    /// The user name or group name.
+    pub name: String,
+    /// The name of a galaxy role.
+    pub role: String,
+}
+
+/// The body that gives a member its role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutMember {
+    /// The name of a galaxy role.
+    pub role: String,
+}
+
+/// Where a volume is in its life (design, §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeState {
+    Creating,
+    Ready,
+    /// A measured volume that holds more than its quota.
+    OverQuota,
+    /// Deleted, and can still be restored.
+    Deleting,
+    /// Its data is being removed.
+    Removing,
+    /// A state this program does not know, from a newer Hub.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a volume's quota is kept (GX-29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaMethod {
+    /// The file system stops a write above the quota.
+    Hard,
+    /// The use is counted now and then; a write is not stopped.
+    Measured,
+    /// A method this program does not know, from a newer Hub.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A volume of a galaxy. Sizes are in bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volume {
+    pub id: VolumeId,
+    pub name: VolumeName,
+    pub kind: BackendKind,
+    /// The backend entry of a `podman` volume.
+    pub backend: Option<String>,
+    pub quota: u64,
+    pub method: QuotaMethod,
+    /// What it held when it was last measured.
+    pub used: Option<u64>,
+    pub measured_at: Option<Timestamp>,
+    pub state: VolumeState,
+    /// Whether more than one space may mount it to write.
+    pub shared_writers: bool,
+    /// The files in it that other spaces cannot use, at the last measurement.
+    pub unshared_files: Option<u64>,
+    pub revision: i64,
+    pub mounts: Vec<Mount>,
+}
+
+/// The body that makes a volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateVolume {
+    pub name: VolumeName,
+    pub kind: BackendKind,
+    /// The backend entry, for a `podman` volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// In bytes.
+    pub quota: u64,
+    #[serde(default)]
+    pub shared_writers: bool,
+}
+
+/// The body that changes a volume: a field that is absent is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateVolume {
+    /// In bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_writers: Option<bool>,
+}
+
+/// A mount, as a [`Volume`] lists it: the space that has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    pub space: SpaceName,
+    /// Where the space sees the volume, under `/mnt`.
+    pub path: String,
+    pub read_only: bool,
+}
+
+/// A mount, as a [`Space`](super::spaces::Space) lists it: the volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceMount {
+    pub volume: VolumeName,
+    pub path: String,
+    pub read_only: bool,
+}
+
+/// The body that mounts a volume in a space. Both fields are required: a
+/// forgotten `read_only` must not let a space write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutMount {
+    pub path: String,
+    pub read_only: bool,
+}
+
+/// An offer of a galaxy's space to an account (GX-18).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub space: SpaceName,
+    /// The user name of the account that may accept it.
+    pub to_user: String,
+    /// The user name of the account that made it.
+    pub by_user: String,
+    pub expires_at: Timestamp,
+}
+
+/// The body that offers a space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutOffer {
+    /// A user name.
+    pub to_user: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+    use serde_json::{Value, json};
+
+    const ID: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+    const AT: &str = "2026-12-24T12:00:00.000Z";
+
+    fn at() -> Timestamp {
+        AT.parse().unwrap()
+    }
+
+    /// The three answers of the design's section 7.
+    #[test]
+    fn the_answers_are_those_of_the_design() {
+        round_trip(
+            &Galaxy {
+                id: ID.parse().unwrap(),
+                name: "analytics".parse().unwrap(),
+                title: "Analytics".into(),
+                description: String::new(),
+                revision: 3,
+                created_at: at(),
+                bounds: GalaxyBounds {
+                    volume_quota: 214_748_364_800,
+                    ..GalaxyBounds::default()
+                },
+                counts: GalaxyCounts {
+                    spaces: 2,
+                    volumes: 1,
+                    quota_used: 53_687_091_200,
+                },
+                my_galaxy_permissions: vec!["galaxy.open".into(), "galaxy.volumes.manage".into()],
+            },
+            json!({
+                "id": ID, "name": "analytics", "title": "Analytics", "description": "",
+                "revision": 3, "created_at": AT,
+                "bounds": {"max_spaces": 100, "max_volumes": 10, "volume_quota": 214_748_364_800_u64},
+                "counts": {"spaces": 2, "volumes": 1, "quota_used": 53_687_091_200_u64},
+                "my_galaxy_permissions": ["galaxy.open", "galaxy.volumes.manage"]
+            }),
+        );
+        round_trip(
+            &Volume {
+                id: ID.parse().unwrap(),
+                name: "shared".parse().unwrap(),
+                kind: BackendKind::Systemd,
+                backend: None,
+                quota: 53_687_091_200,
+                method: QuotaMethod::Hard,
+                used: Some(1_073_741_824),
+                measured_at: Some(at()),
+                state: VolumeState::Ready,
+                shared_writers: false,
+                unshared_files: Some(0),
+                revision: 2,
+                mounts: vec![Mount {
+                    space: "ingest".parse().unwrap(),
+                    path: "/mnt/shared".into(),
+                    read_only: false,
+                }],
+            },
+            json!({
+                "id": ID, "name": "shared", "kind": "systemd", "backend": null,
+                "quota": 53_687_091_200_u64, "method": "hard", "used": 1_073_741_824,
+                "measured_at": AT, "state": "ready", "shared_writers": false,
+                "unshared_files": 0, "revision": 2,
+                "mounts": [{"space": "ingest", "path": "/mnt/shared", "read_only": false}]
+            }),
+        );
+        round_trip(
+            &Offer {
+                space: "board".parse().unwrap(),
+                to_user: "someone".into(),
+                by_user: "team-lead".into(),
+                expires_at: at(),
+            },
+            json!({"space": "board", "to_user": "someone", "by_user": "team-lead", "expires_at": AT}),
+        );
+        round_trip(
+            &GalaxyMember {
+                kind: PrincipalKind::Group,
+                name: "team".into(),
+                role: "member".into(),
+            },
+            json!({"kind": "group", "name": "team", "role": "member"}),
+        );
+        round_trip(
+            &SpaceMount {
+                volume: "shared".parse().unwrap(),
+                path: "/mnt/shared".into(),
+                read_only: true,
+            },
+            json!({"volume": "shared", "path": "/mnt/shared", "read_only": true}),
+        );
+    }
+
+    #[test]
+    fn the_bodies_refuse_unknown_fields_and_keep_what_is_absent() {
+        refuses_unknown::<CreateGalaxy>(json!({"name": "analytics"}));
+        refuses_unknown::<UpdateGalaxy>(json!({}));
+        refuses_unknown::<PutBounds>(json!({}));
+        refuses_unknown::<PutMember>(json!({"role": "member"}));
+        refuses_unknown::<CreateVolume>(json!({"name": "shared", "kind": "systemd", "quota": 1}));
+        refuses_unknown::<UpdateVolume>(json!({}));
+        refuses_unknown::<PutMount>(json!({"path": "/mnt/shared", "read_only": true}));
+        refuses_unknown::<PutOffer>(json!({"to_user": "someone"}));
+
+        let bounds: PutBounds = serde_json::from_value(json!({"volume_quota": 5})).unwrap();
+        assert_eq!((bounds.max_spaces, bounds.max_volumes), (None, None));
+        assert_eq!(
+            serde_json::to_value(bounds).unwrap(),
+            json!({"volume_quota": 5})
+        );
+        let made: CreateVolume =
+            serde_json::from_value(json!({"name": "shared", "kind": "podman", "quota": 1}))
+                .unwrap();
+        assert!(!made.shared_writers && made.backend.is_none());
+        // A mount says whether it writes.
+        assert!(serde_json::from_value::<PutMount>(json!({"path": "/mnt/shared"})).is_err());
+        // Names are checked where the body is read.
+        assert!(serde_json::from_value::<CreateGalaxy>(json!({"name": "a--b"})).is_err());
+        assert!(
+            serde_json::from_value::<CreateVolume>(
+                json!({"name": "../x", "kind": "systemd", "quota": 1})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_answer_of_a_newer_hub_is_read() {
+        let read = |text: &str| serde_json::from_value::<VolumeState>(Value::from(text)).unwrap();
+        for (state, text) in [
+            (VolumeState::Creating, "creating"),
+            (VolumeState::Ready, "ready"),
+            (VolumeState::OverQuota, "over_quota"),
+            (VolumeState::Deleting, "deleting"),
+            (VolumeState::Removing, "removing"),
+            (VolumeState::Unknown, "frozen"),
+        ] {
+            assert_eq!(read(text), state);
+        }
+        assert_eq!(
+            serde_json::from_value::<QuotaMethod>(json!("soft")).unwrap(),
+            QuotaMethod::Unknown
+        );
+        let offer: Offer = serde_json::from_value(json!({
+            "space": "board", "to_user": "a", "by_user": "b", "expires_at": AT, "why": "x"
+        }))
+        .unwrap();
+        assert_eq!(offer.to_user, "a");
+    }
+}

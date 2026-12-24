@@ -46,7 +46,8 @@ pub fn crowd_key(n: usize) -> String {
 /// The six seeded roles read as the six sets of the design, and nothing
 /// holds them yet.
 pub async fn the_six_seeded_roles_read_as_the_seeded_sets<S: Store>(store: &S) {
-    for r in SEEDED {
+    // GX1: B2 adds the rows of the galaxy roles.
+    for r in SEEDED.iter().filter(|r| r.kind != RoleKind::Galaxy) {
         let row = store.role(r.kind, r.key).await.unwrap().unwrap();
         assert_eq!(row.name, r.key);
         assert_eq!(
@@ -438,6 +439,9 @@ pub async fn a_role_has_the_shape_of_the_design<S: Store>(store: &S) {
     publisher.reach = Some("viewer".to_owned());
     publisher.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen]));
     assert!(invalid(store.update_role(&publisher).await));
+    // GX1: B2 stores galaxy roles; until then none is written.
+    let galaxy = custom(RoleKind::Galaxy, K2, "steward", &[Perm::GalaxyOpen]);
+    assert!(invalid(store.insert_role(&galaxy).await));
     // Nothing was written, and a role of the right shape still is.
     assert_eq!(store.list_roles().await.unwrap().len(), 6);
     let mut ok = custom(RoleKind::Space, K2, "reader", &[Perm::SpaceOpen]);

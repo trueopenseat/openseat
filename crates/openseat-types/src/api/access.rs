@@ -31,12 +31,26 @@ pub struct AccessRule {
     pub role: String,
 }
 
+/// A user or a group, named as a rule names it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalRef {
+    pub principal_kind: PrincipalKind,
+    /// The user name or group name.
+    pub principal: String,
+}
+
 /// A space's access. The space's owner has the role `owner` without a rule
 /// and is not listed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Access {
     pub visibility: Visibility,
     pub rules: Vec<AccessRule>,
+    /// The rules bound to the galaxy that owns the space: each counts only
+    /// while its principal is a member there (galaxies, GX-16). They are not
+    /// in `rules`, and a change of the access keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub galaxy_bound: Vec<AccessRule>,
     /// The server roles whose every-space role reaches this space.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub every_space_roles: Vec<String>,
@@ -48,8 +62,13 @@ pub struct Access {
 #[serde(deny_unknown_fields)]
 pub struct PutAccess {
     pub visibility: Visibility,
-    /// At most one rule for a principal.
+    /// At most one rule for a principal. They replace the rules that are not
+    /// bound to a galaxy; one for a principal that has a bound rule replaces
+    /// that one too.
     pub rules: Vec<AccessRule>,
+    /// Whose rule bound to the galaxy ends (galaxies, DL-12).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end_bound: Vec<PrincipalRef>,
 }
 
 #[cfg(test)]
@@ -87,6 +106,7 @@ mod tests {
             &Access {
                 visibility: Visibility::Private,
                 rules: rules(),
+                galaxy_bound: Vec::new(),
                 every_space_roles: Vec::new(),
                 revision: 7,
             },
@@ -101,6 +121,7 @@ mod tests {
             &PutAccess {
                 visibility: Visibility::AllUsers,
                 rules: rules(),
+                end_bound: Vec::new(),
             },
             body.clone(),
         );
@@ -108,6 +129,39 @@ mod tests {
         // Both parts are required: a forgotten list must not clear the rules.
         assert!(serde_json::from_value::<PutAccess>(json!({"visibility": "public"})).is_err());
         assert!(serde_json::from_value::<PutAccess>(json!({"rules": []})).is_err());
+    }
+
+    /// DL-12: what an older program sends and reads has neither list, which
+    /// the round trips above pin byte for byte.
+    #[test]
+    fn the_rules_bound_to_a_galaxy_have_a_list_of_their_own() {
+        let bound = rules().remove(1);
+        round_trip(
+            &Access {
+                visibility: Visibility::Private,
+                rules: Vec::new(),
+                galaxy_bound: vec![bound],
+                every_space_roles: Vec::new(),
+                revision: 7,
+            },
+            json!({"visibility": "private", "rules": [], "revision": 7, "galaxy_bound": [
+                {"principal_kind": "user", "principal": "bob", "role": "collaborator"}
+            ]}),
+        );
+        round_trip(
+            &PutAccess {
+                visibility: Visibility::Private,
+                rules: Vec::new(),
+                end_bound: vec![PrincipalRef {
+                    principal_kind: PrincipalKind::User,
+                    principal: "bob".into(),
+                }],
+            },
+            json!({"visibility": "private", "rules": [], "end_bound": [
+                {"principal_kind": "user", "principal": "bob"}
+            ]}),
+        );
+        refuses_unknown::<PrincipalRef>(json!({"principal_kind": "user", "principal": "bob"}));
     }
 
     #[test]
@@ -140,6 +194,7 @@ mod tests {
         let access = Access {
             visibility: Visibility::Private,
             rules: Vec::new(),
+            galaxy_bound: Vec::new(),
             every_space_roles: vec!["admin".into()],
             revision: 1,
         };

@@ -480,11 +480,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     let key = match kind {
                         RoleKind::Server => roles.server_by_name(name).map(|role| &role.key),
                         RoleKind::Space => roles.space_by_name(name).map(|role| &role.key),
+                        // No entry names one (GX-55).
+                        RoleKind::Galaxy => None,
                     };
                     let Some(key) = key.cloned() else {
                         let kind = match kind {
                             RoleKind::Server => "server",
                             RoleKind::Space => "space",
+                            RoleKind::Galaxy => "galaxy",
                         };
                         return Err(Error::new(
                             ErrorCode::RoleNotFound,
@@ -781,8 +784,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 None => false,
                 Some((RoleKind::Server, key)) => roles.server(key).is_none(),
                 Some((RoleKind::Space, key)) => roles.space(key).is_none(),
+                Some((RoleKind::Galaxy, _)) => true,
             };
-            let wanted = gives(&entry, &roles);
+            // GX1: B4 shows what the token gives in galaxies; until then no
+            // account holds any of it.
+            let wanted = gives(&entry, &roles).difference(PermSet::kind(Kind::Galaxy));
             let in_space = match entry.space() {
                 Some(name) => match spaces.iter().find(|s| &s.name == name) {
                     Some(space) => held.spaces.get(&space.id).copied().unwrap_or_default(),
