@@ -154,9 +154,9 @@ impl ScopeGrant {
     }
 
     /// The galaxy permissions the scope covers, in every galaxy: `read` those
-    /// of the read class, `deploy` those of the change class, a sign-in
-    /// session and `admin` all. `run`, a word limited to one space and every
-    /// permission or role entry cover none (galaxies, GX-55).
+    /// of the read class; `deploy`, `admin` and a sign-in session all. `run`,
+    /// a word limited to one space and every permission or role entry cover
+    /// none (galaxies, GX-55).
     pub fn covers_galaxies(&self) -> PermSet {
         self.everywhere & PermSet::kind(Kind::Galaxy)
     }
@@ -207,13 +207,14 @@ mod tests {
             ("sales".parse().unwrap(), "other".parse().unwrap());
         let read_space = PermSet::kind(Kind::Space).of_class(Class::Read);
         let deploy_space = PermSet::kind(Kind::Space).without(SpaceRunsStart);
-        let galaxy = |class| PermSet::kind(Kind::Galaxy).of_class(class);
-        let read = read_space | PermSet::of(&[AccountRead, AccountTokens]) | galaxy(Class::Read);
+        let galaxy = PermSet::kind(Kind::Galaxy);
+        let read =
+            read_space | PermSet::of(&[AccountRead, AccountTokens]) | galaxy.of_class(Class::Read);
         assert_eq!(grant(&["read"]).covers(None), read);
         assert_eq!(grant(&["read"]).covers(Some(&sales)), read);
         let deploy = deploy_space
             | PermSet::of(&[ServerSpacesCreate, AccountRead, AccountTokens, AccountEdit])
-            | galaxy(Class::Change);
+            | galaxy;
         assert_eq!(grant(&["deploy"]).covers(None), deploy);
         assert_eq!(grant(&["deploy:sales"]).covers(None), PermSet::EMPTY);
         assert_eq!(
@@ -531,7 +532,7 @@ mod tests {
         for (texts, want) in [
             (&["admin"][..], all),
             (&["read"], read),
-            (&["deploy"], all.difference(read)),
+            (&["deploy"], all),
             (&["read", "deploy"], all),
             (&["run"], PermSet::EMPTY),
             (&["deploy:sales"], PermSet::EMPTY),

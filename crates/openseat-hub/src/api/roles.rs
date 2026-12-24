@@ -44,7 +44,7 @@ fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUs
         }
     };
     Role {
-        kind: row.kind,
+        kind: row.kind.into(),
         name: row.name,
         key: row.key,
         description: row.description,
@@ -95,7 +95,7 @@ pub async fn permissions(State(_app): State<Arc<App>>, _caller: Caller) -> ApiRe
         .iter()
         .map(|entry| PermissionOut {
             name: entry.name.to_owned(),
-            kind: entry.kind,
+            kind: entry.kind.into(),
             class: entry.class,
             description: entry.description.to_owned(),
         })

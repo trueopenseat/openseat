@@ -2334,7 +2334,7 @@ The space has an integration that uses its owner's own account, and a galaxy has
 
 HTTP 409. Fault: caller.
 
-The galaxy has as many spaces, volumes or members, or as much storage, as it may have, or the Hub has as many galaxies as it may have. The message names the limit. Delete what is not needed, or ask an administrator to raise the bound.
+The galaxy has as many spaces, volumes or members, or as much storage, as it may have, or the Hub has as many galaxies as it may have. The message names the limit. Delete what is not needed. Some limits are fixed: a galaxy never has more than 1,000 members or 100 volumes. An administrator can raise a bound that is set for the galaxy, up to the fixed limits.
 
 ### `space.galaxy_owned`
 

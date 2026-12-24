@@ -98,7 +98,6 @@ codes! {
     GalaxyClusterMixed => "galaxy.cluster_mixed", Some(409), Operator;
     GalaxyOwnerAttachment => "galaxy.owner_attachment", Some(409), Caller;
     GalaxyAtLimit => "galaxy.at_limit", Some(409), Caller;
-    SpaceGalaxyOwned => "space.galaxy_owned", Some(409), Caller;
     VolumeNotFound => "volume.not_found", Some(404), Caller;
     VolumeInUse => "volume.in_use", Some(409), Caller;
     VolumeBackendMismatch => "volume.backend_mismatch", Some(409), Caller;
@@ -245,6 +244,7 @@ codes! {
     // Stage 3b, the Hub API additions.
     SpaceNoType => "space.no_type", Some(409), Caller;
     SpaceExternalNameTaken => "space.external_name_taken", Some(409), Caller;
+    SpaceGalaxyOwned => "space.galaxy_owned", Some(409), Caller;
     ForeignFormatUnknown => "foreign.format_unknown", Some(400), Caller;
     ForeignNotHeld => "foreign.not_held", Some(404), Caller;
     ForeignConvertTimeout => "foreign.convert_timeout", None, Bundle;

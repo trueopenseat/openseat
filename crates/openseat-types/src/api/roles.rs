@@ -40,11 +40,49 @@ pub const MAX_ROLE_DESCRIPTION: usize = 200;
 /// The longest name of a role, in bytes.
 pub const MAX_ROLE_NAME: usize = 32;
 
+/// A kind as an answer names it. A later release may have kinds that this
+/// one does not know: a client reads such an answer instead of failing, and
+/// keeps the word the server sent. A request takes the kind itself, so an
+/// unknown word is refused there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Answered<K> {
+    Known(K),
+    /// The word of a kind this program does not know.
+    Unknown(String),
+}
+
+impl<K> From<K> for Answered<K> {
+    fn from(kind: K) -> Self {
+        Answered::Known(kind)
+    }
+}
+
+impl<K: Copy> Answered<K> {
+    /// The kind, if this program knows it.
+    pub fn known(&self) -> Option<K> {
+        match self {
+            Answered::Known(kind) => Some(*kind),
+            Answered::Unknown(_) => None,
+        }
+    }
+}
+
+impl Answered<RoleKind> {
+    /// The word as the server sent it.
+    pub fn word(&self) -> &str {
+        match self {
+            Answered::Known(kind) => kind_word(*kind),
+            Answered::Unknown(word) => word,
+        }
+    }
+}
+
 /// One line of the permission catalogue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionOut {
     pub name: String,
-    pub kind: Kind,
+    pub kind: Answered<Kind>,
     pub class: Class,
     pub description: String,
 }
@@ -78,7 +116,7 @@ pub struct RoleHolders {
 /// A role.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Role {
-    pub kind: RoleKind,
+    pub kind: Answered<RoleKind>,
     pub name: String,
     /// The role's key: a seeded word or a UUID. It never changes.
     pub key: String,
@@ -294,7 +332,7 @@ mod tests {
         // "owner", and no holders field.
         round_trip(
             &Role {
-                kind: RoleKind::Server,
+                kind: RoleKind::Server.into(),
                 name: "admin".into(),
                 key: "admin".into(),
                 description: "Everything.".into(),
@@ -317,7 +355,7 @@ mod tests {
         );
         round_trip(
             &Role {
-                kind: RoleKind::Space,
+                kind: RoleKind::Space.into(),
                 name: "log-reader".into(),
                 key: "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62".into(),
                 description: String::new(),
@@ -348,7 +386,7 @@ mod tests {
         // A galaxy role: no reach, and a space role.
         round_trip(
             &Role {
-                kind: RoleKind::Galaxy,
+                kind: RoleKind::Galaxy.into(),
                 name: "member".into(),
                 key: "member".into(),
                 description: String::new(),
@@ -393,12 +431,39 @@ mod tests {
         refuses_unknown::<UpdateRole>(json!({}));
     }
 
+    /// The next kind does not break a client of this release, and its word
+    /// is kept. A request still names a kind this release knows.
+    #[test]
+    fn a_kind_of_a_later_release_is_read_and_kept() {
+        let line = json!({
+            "name": "orbit.open", "kind": "orbit", "class": "read", "description": ""
+        });
+        let read: PermissionOut = serde_json::from_value(line.clone()).unwrap();
+        assert_eq!(read.kind, Answered::Unknown("orbit".into()));
+        assert_eq!(read.kind.known(), None);
+        assert_eq!(serde_json::to_value(&read).unwrap(), line);
+        let role = json!({
+            "kind": "orbit", "name": "pilot", "key": "pilot", "description": "",
+            "permissions": ["orbit.open"], "locked": false, "seeded": true, "revision": 1
+        });
+        let read: Role = serde_json::from_value(role.clone()).unwrap();
+        assert_eq!((read.kind.known(), read.kind.word()), (None, "orbit"));
+        assert_eq!(serde_json::to_value(&read).unwrap(), role);
+        assert_eq!(
+            Answered::from(RoleKind::Galaxy).known(),
+            Some(RoleKind::Galaxy)
+        );
+        let asked = json!({"kind": "orbit", "name": "pilot", "permissions": []});
+        assert!(serde_json::from_value::<CreateRole>(asked).is_err());
+        assert!(serde_json::from_value::<RoleListQuery>(json!({"kind": "orbit"})).is_err());
+    }
+
     #[test]
     fn the_catalogue_entry_and_the_paths_are_as_written() {
         round_trip(
             &PermissionOut {
                 name: "space.open".into(),
-                kind: Kind::Space,
+                kind: Kind::Space.into(),
                 class: Class::Read,
                 description: "Open the space.".into(),
             },

@@ -65,9 +65,8 @@ pub(crate) fn check_galaxy_name(name: &str) -> Result<(), &'static str> {
 }
 
 /// The name of a galaxy (GX-1): 3 to 40 lower-case letters, digits and single
-/// hyphens, starting with a letter, not ending with a hyphen, and none of the
-/// names the Hub reserves. The operator's `galaxies.reserved_names` are
-/// checked by the server.
+/// hyphens, starting with a letter and not ending with a hyphen. Only the form:
+/// whether the name is reserved is [`GalaxyName::is_reserved`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GalaxyName(String);
 
@@ -77,6 +76,13 @@ impl GalaxyName {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Whether the name is on the built-in reserved list, that of the names
+    /// of spaces. No new galaxy takes such a name. The operator's
+    /// `galaxies.reserved_names` are checked by the server.
+    pub fn is_reserved(&self) -> bool {
+        RESERVED_SPACE_NAMES.contains(&self.0.as_str())
     }
 }
 
@@ -92,11 +98,6 @@ impl FromStr for GalaxyName {
     fn from_str(s: &str) -> Result<Self, InvalidId> {
         check_galaxy_name(s)
             .map_err(|why| InvalidId(format!("`{s}` is not a valid galaxy name: {why}")))?;
-        if RESERVED_SPACE_NAMES.contains(&s) {
-            return Err(InvalidId(format!(
-                "`{s}` is not a valid galaxy name: the Hub reserves it"
-            )));
-        }
         Ok(Self(s.to_owned()))
     }
 }
@@ -226,10 +227,6 @@ mod tests {
             "abc\n",
             "\u{e4}bc",
             "a\u{301}b",
-            "www",
-            "api",
-            "admin",
-            "hub",
             "",
         ] {
             assert!(bad.parse::<GalaxyName>().is_err(), "{bad:?}");
@@ -237,6 +234,17 @@ mod tests {
                 serde_json::from_value::<GalaxyName>(bad.into()).is_err(),
                 "{bad:?}"
             );
+        }
+    }
+
+    /// As a space's name: the form parses, and who makes one asks.
+    #[test]
+    fn a_reserved_galaxy_name_parses_and_says_so() {
+        for name in ["www", "api", "admin", "hub"] {
+            assert!(name.parse::<GalaxyName>().unwrap().is_reserved(), "{name}");
+        }
+        for name in ["analytics", "hub2", "www-team"] {
+            assert!(!name.parse::<GalaxyName>().unwrap().is_reserved(), "{name}");
         }
     }
 

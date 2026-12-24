@@ -121,8 +121,7 @@ pub async fn put_noting(
     // the request is not answered as if it had been done.
     if !body.end_bound.is_empty() {
         return Err(invalid(
-            "`end_bound` names a rule bound to a galaxy, and this space has none. Leave it out."
-                .to_owned(),
+            "This release cannot end a rule bound to a galaxy.".to_owned(),
         ));
     }
     // Before any check: each reads the space, and a revision ahead of it

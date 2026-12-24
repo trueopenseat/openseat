@@ -61,8 +61,8 @@ A role is a set of these permissions. The token words are the scopes of today's 
 
 | Permission | Class | What it allows | Given by the token words | Split from | Reserved |
 | --- | --- | --- | --- | --- | --- |
-| `galaxy.open` | read | Open the galaxy: its bounds, members and volumes, and the list of its spaces. | `read` |  |  |
-| `galaxy.events.read` | read | Read the audit records of the galaxy. | `read` |  |  |
+| `galaxy.open` | read | Open the galaxy: its bounds, members and volumes, and the list of its spaces. | `read`, `deploy` |  |  |
+| `galaxy.events.read` | read | Read the audit records of the galaxy. | `read`, `deploy` |  |  |
 | `galaxy.spaces.create` | change | Create spaces in the galaxy and move spaces into it. | `deploy` |  |  |
 | `galaxy.members.manage` | change | Add, change and remove the members of the galaxy. | `deploy` |  |  |
 | `galaxy.volumes.manage` | change | Create, resize, delete, mount and unmount the volumes of the galaxy. | `deploy` |  |  |

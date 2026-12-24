@@ -722,6 +722,81 @@ async fn a_put_that_changes_nothing_is_refused_on_a_stale_revision() {
     );
 }
 
+/// GX1: a galaxy's rule cannot be ended and a role has no `space_role` yet.
+/// Each is refused by name, not passed over, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_belongs_to_galaxies_is_refused_and_writes_nothing() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "owner", "publisher").await;
+    let space = make_space(&f, &owner, "sales").await;
+    let path = "/api/v1/spaces/sales/access";
+    let mut body = serde_json::json!({
+        "visibility": "all_users",
+        "rules": [],
+        "end_bound": [
+            {"principal_kind": "user", "principal": "owner"}
+        ],
+    });
+    let refused = call(&f, "PUT", path, &owner, Some(space.revision), body.clone()).await;
+    assert_eq!(
+        refused.outcome(),
+        (400, Some("request.invalid")),
+        "{:?}",
+        refused.json()
+    );
+    assert!(
+        refused.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot end a rule bound to a galaxy"),
+        "{:?}",
+        refused.json()
+    );
+    // `null` is no list.
+    body["end_bound"] = serde_json::Value::Null;
+    let null = call(&f, "PUT", path, &owner, Some(space.revision), body.clone()).await;
+    assert!(null.status.is_client_error(), "{:?}", null.json());
+    let row = f.app.store.space_by_name("sales").await.unwrap().unwrap();
+    assert_eq!(row.revision, space.revision);
+    // An empty list ends nothing, so it is taken.
+    body["end_bound"] = serde_json::json!([]);
+    let taken = call(&f, "PUT", path, &owner, Some(space.revision), body).await;
+    assert_eq!(taken.outcome(), (200, None), "{:?}", taken.json());
+
+    let mut role = serde_json::json!({
+        "kind": "space", "name": "opener", "permissions": ["space.open"],
+        "space_role": "viewer",
+    });
+    let refused = call(&f, "POST", "/api/v1/roles", &f.admin, None, role.clone()).await;
+    assert_eq!(
+        refused.outcome(),
+        (400, Some("role.invalid")),
+        "{:?}",
+        refused.json()
+    );
+    let one = "/api/v1/roles/space/opener";
+    assert_eq!(get(&f, one, &f.admin).await.outcome().0, 404);
+    // `null` is the same as leaving it out of a new role.
+    role["space_role"] = serde_json::Value::Null;
+    let made = call(&f, "POST", "/api/v1/roles", &f.admin, None, role).await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    let revision = made.json()["revision"].as_i64();
+    // In a change `null` clears it, which only a galaxy role could do.
+    for given in [serde_json::json!("viewer"), serde_json::Value::Null] {
+        let change = serde_json::json!({"description": "x", "space_role": given});
+        let refused = call(&f, "PATCH", one, &f.admin, revision, change).await;
+        assert_eq!(
+            refused.outcome(),
+            (400, Some("role.invalid")),
+            "{given}: {:?}",
+            refused.json()
+        );
+    }
+    let after = get(&f, one, &f.admin).await.json();
+    assert_eq!(after["revision"].as_i64(), revision);
+    assert_eq!(after["description"], "");
+}
+
 /// `PUT /access` compares `If-Match` with the space it reads before any
 /// check of the body: a revision ahead is a conflict, whatever the body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -145,17 +145,9 @@ pub(crate) fn require_credential_covers(
     let covered = if matches!(entry, ScopeEntry::Word(TokenScope::Admin)) {
         grant.is_all()
     } else {
-        let mut missing = gives(entry, roles).difference(grant.covers(entry.space()));
-        // The word `deploy` makes a token `read`, as it always did, though of
-        // galaxies it covers only the changes (GX-55). No other entry gives
-        // anything of a galaxy, so a token of permissions and roles that
-        // covers the rest of `read` still does not make one.
-        if matches!(entry, ScopeEntry::Word(TokenScope::Read))
-            && !grant.covers_galaxies().is_empty()
-        {
-            missing = missing.difference(PermSet::kind(Kind::Galaxy));
-        }
-        missing.is_empty()
+        gives(entry, roles)
+            .difference(grant.covers(entry.space()))
+            .is_empty()
     };
     if covered {
         return Ok(());
@@ -794,7 +786,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 Some((RoleKind::Space, key)) => roles.space(key).is_none(),
                 Some((RoleKind::Galaxy, _)) => true,
             };
-            let wanted = gives(&entry, &roles);
+            // GX1: B4 shows what the token gives in galaxies; until then no
+            // account holds any of it.
+            let wanted = gives(&entry, &roles).difference(PermSet::kind(Kind::Galaxy));
             let in_space = match entry.space() {
                 Some(name) => match spaces.iter().find(|s| &s.name == name) {
                     Some(space) => held.spaces.get(&space.id).copied().unwrap_or_default(),

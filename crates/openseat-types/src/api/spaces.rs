@@ -733,6 +733,26 @@ mod tests {
         round_trip(&space, json);
     }
 
+    /// Absent and empty differ: absent is a Hub or a caller that is not
+    /// told, `[]` a space that mounts nothing.
+    #[test]
+    fn a_space_lists_what_it_mounts() {
+        let mut space = space();
+        let mut json = space_json();
+        space.mounts = Some(Vec::new());
+        json["mounts"] = json!([]);
+        round_trip(&space, json.clone());
+        space.mounts = Some(vec![super::super::galaxies::SpaceMount {
+            volume: "models".parse().unwrap(),
+            path: "/data/models".into(),
+            read_only: true,
+        }]);
+        json["mounts"] = json!([
+            {"volume": "models", "path": "/data/models", "read_only": true}
+        ]);
+        round_trip(&space, json);
+    }
+
     #[test]
     fn a_detail_or_protection_of_a_newer_hub_is_read() {
         let mut json = space_json();

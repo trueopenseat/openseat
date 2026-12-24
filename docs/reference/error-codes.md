@@ -89,17 +89,6 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`galaxy.owner_attachment`](../troubleshooting.md#galaxyowner_attachment) | 409 | caller |
 | [`galaxy.at_limit`](../troubleshooting.md#galaxyat_limit) | 409 | caller |
 
-## space
-
-| Code | HTTP | Fault |
-| --- | --- | --- |
-| [`space.galaxy_owned`](../troubleshooting.md#spacegalaxy_owned) | 409 | caller |
-| [`space.not_deployed`](../troubleshooting.md#spacenot_deployed) | 404 | caller |
-| [`space.at_capacity`](../troubleshooting.md#spaceat_capacity) | 503 | operator |
-| [`space.crash_loop`](../troubleshooting.md#spacecrash_loop) | 503 | bundle |
-| [`space.no_type`](../troubleshooting.md#spaceno_type) | 409 | caller |
-| [`space.external_name_taken`](../troubleshooting.md#spaceexternal_name_taken) | 409 | caller |
-
 ## volume
 
 | Code | HTTP | Fault |
@@ -224,6 +213,17 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`run.timed_out`](../troubleshooting.md#runtimed_out) | none | caller |
 | [`run.cancelled`](../troubleshooting.md#runcancelled) | none | caller |
 | [`run.lost`](../troubleshooting.md#runlost) | none | hub |
+
+## space
+
+| Code | HTTP | Fault |
+| --- | --- | --- |
+| [`space.not_deployed`](../troubleshooting.md#spacenot_deployed) | 404 | caller |
+| [`space.at_capacity`](../troubleshooting.md#spaceat_capacity) | 503 | operator |
+| [`space.crash_loop`](../troubleshooting.md#spacecrash_loop) | 503 | bundle |
+| [`space.no_type`](../troubleshooting.md#spaceno_type) | 409 | caller |
+| [`space.external_name_taken`](../troubleshooting.md#spaceexternal_name_taken) | 409 | caller |
+| [`space.galaxy_owned`](../troubleshooting.md#spacegalaxy_owned) | 409 | caller |
 
 ## node
 

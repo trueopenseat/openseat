@@ -517,7 +517,7 @@ pub const CATALOGUE: [Entry; 46] = [
         kind: Kind::Galaxy,
         class: Class::Read,
         description: "Open the galaxy: its bounds, members and volumes, and the list of its spaces.",
-        legacy: &[LegacyWord::Read],
+        legacy: &[LegacyWord::Read, LegacyWord::Deploy],
         parent: None,
         reserved: false,
     },
@@ -527,7 +527,7 @@ pub const CATALOGUE: [Entry; 46] = [
         kind: Kind::Galaxy,
         class: Class::Read,
         description: "Read the audit records of the galaxy.",
-        legacy: &[LegacyWord::Read],
+        legacy: &[LegacyWord::Read, LegacyWord::Deploy],
         parent: None,
         reserved: false,
     },
@@ -850,11 +850,11 @@ mod tests {
             }
             // GX-55: only the two whole words give anything of a galaxy.
             if p.kind() == Kind::Galaxy {
-                let word = match p.class() {
-                    Class::Read => Read,
-                    Class::Change => Deploy,
+                let words = match p.class() {
+                    Class::Read => set(&[Read, Deploy]),
+                    Class::Change => set(&[Deploy]),
                 };
-                assert_eq!(of(p), set(&[word]), "{p}");
+                assert_eq!(of(p), words, "{p}");
             }
         }
         assert_eq!(of(AccountRead), set(&[Read, Deploy, Run]));

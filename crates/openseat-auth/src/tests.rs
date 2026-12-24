@@ -5470,7 +5470,7 @@ async fn a_token_makes_only_what_its_scope_covers() {
 
     // The words `read` and `deploy` give permissions of galaxies too (GX-55),
     // and no other entry does: entries for all the rest of a word do not
-    // make it. `deploy` makes `read`, as before galaxies.
+    // make it. `deploy` gives what `read` gives too, so it makes `read`.
     let reads = [
         "account.read",
         "account.tokens",
@@ -5752,6 +5752,27 @@ async fn a_shown_token_says_what_it_gives_after_its_owner_changed() {
     let (admin, open) = show().await;
     assert_eq!(admin, (Vec::new(), 0));
     assert_eq!(open, (Vec::new(), 0));
+}
+
+/// GX1: until accounts hold permissions in galaxies, a shown token does not
+/// list them, as not held or otherwise.
+#[tokio::test]
+async fn a_shown_word_lists_no_permission_of_galaxies_yet() {
+    let s = scoped().await;
+    let admin = s.hub.principal(&s.adm).await;
+    for word in ["read", "deploy"] {
+        let made = s.made_by(&s.owner, &[word]).await.unwrap();
+        let shown = s.hub.auth.show_token(&admin, made.token.id).await.unwrap();
+        let entry = &shown.gives[0];
+        assert!(
+            entry.permissions.contains(&"space.open".to_owned()),
+            "{word}"
+        );
+        assert!(!entry.held.is_empty(), "{word}");
+        for name in entry.permissions.iter().chain(&entry.held) {
+            assert!(!name.starts_with("galaxy."), "{word}: {name}");
+        }
+    }
 }
 
 #[tokio::test]
