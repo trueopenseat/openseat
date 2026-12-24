@@ -24,6 +24,7 @@ A role is a set of these permissions. The token words are the scopes of today's 
 | `space.addresses.manage` | change | Add and remove addresses and set the primary address. | `deploy`, `deploy:<space>` |  |  |
 | `space.notifications.manage` | change | Manage the mail and notification settings of the space. | `deploy`, `deploy:<space>` |  |  |
 | `space.delete` | change | Delete the space. | `deploy`, `deploy:<space>` |  |  |
+| `space.deploy_binary` | change | Deploy and roll back to a program that was uploaded, not built by the Hub. | `deploy`, `deploy:<space>` |  |  |
 
 ## server
 

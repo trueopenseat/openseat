@@ -1270,6 +1270,8 @@ impl BuildRunner for HelperRunner {
             EnvKind::PythonPylock => (Procedure::PythonPylock, "pylock.toml"),
             EnvKind::RRenv => (Procedure::RRenv, "renv.lock"),
             EnvKind::RustCargo => return Err(crate::env::rust_cargo::not_built_yet()),
+            // It is copied, not built: no unit is started for it.
+            EnvKind::PrebuiltBinary => return Err(crate::env::uploaded_program_refused()),
         };
         let build = |make: fn(openseat_types::id::BuildId, String) -> Operation| {
             make(job.build_id, job.environment_key.clone())

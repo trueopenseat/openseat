@@ -111,6 +111,14 @@ codes! {
     PlanToolUnavailable => "plan.tool_unavailable", None, Operator;
     PlanModeUnsupported => "plan.mode_unsupported", None, Operator;
     PlanClusterMixed => "plan.cluster_mixed", Some(409), Operator;
+    // Rust, RS6: a program the publisher brings, checked at the plan.
+    BinaryNotAllowed => "binary.not_allowed", Some(403), Caller;
+    BinaryTooLarge => "binary.too_large", None, Bundle;
+    BinaryNotElf => "binary.not_elf", None, Bundle;
+    BinaryWrongArchitecture => "binary.wrong_architecture", None, Bundle;
+    BinaryLibcUnsupported => "binary.libc_unsupported", None, Bundle;
+    BinaryGlibcTooNew => "binary.glibc_too_new", None, Bundle;
+    BinaryLibraryMissing => "binary.library_missing", None, Bundle;
     RestorePackageBuildFailed => "restore.package_build_failed", None, Bundle;
     RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
     RestoreLockfileOutdated => "restore.lockfile_outdated", None, Bundle;
@@ -441,7 +449,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 208);
+        assert_eq!(seen.len(), 215);
     }
 
     #[test]
@@ -510,6 +518,49 @@ mod tests {
             assert_eq!(code.as_str(), text);
             assert_eq!(code.http_status(), Some(status), "{code}");
             assert_eq!(code.fault(), Fault::Caller, "{code}");
+        }
+    }
+
+    #[test]
+    fn the_codes_of_uploaded_programs_have_the_statuses_of_the_plan() {
+        use ErrorCode::*;
+        for (code, text, status, fault) in [
+            (
+                BinaryNotAllowed,
+                "binary.not_allowed",
+                Some(403),
+                Fault::Caller,
+            ),
+            (BinaryTooLarge, "binary.too_large", None, Fault::Bundle),
+            (BinaryNotElf, "binary.not_elf", None, Fault::Bundle),
+            (
+                BinaryWrongArchitecture,
+                "binary.wrong_architecture",
+                None,
+                Fault::Bundle,
+            ),
+            (
+                BinaryLibcUnsupported,
+                "binary.libc_unsupported",
+                None,
+                Fault::Bundle,
+            ),
+            (
+                BinaryGlibcTooNew,
+                "binary.glibc_too_new",
+                None,
+                Fault::Bundle,
+            ),
+            (
+                BinaryLibraryMissing,
+                "binary.library_missing",
+                None,
+                Fault::Bundle,
+            ),
+        ] {
+            assert_eq!(code.as_str(), text);
+            assert_eq!(code.http_status(), status, "{code}");
+            assert_eq!(code.fault(), fault, "{code}");
         }
     }
 

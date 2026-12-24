@@ -105,6 +105,9 @@ pub async fn versions_of(
             image: image_ref(app, v.backend.as_deref(), v.image_id.as_deref()).await?,
             backend: v.backend,
             not_understood: v.not_understood.map(str::to_owned),
+            // Read from the version's plan by the piece that runs uploaded
+            // programs.
+            program: None,
         });
     }
     Ok(items)
