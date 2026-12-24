@@ -854,6 +854,7 @@ impl<S: Store + 'static> Deployer<S> {
         if !environment.kind.is_known() {
             return Err(backends::environment_not_understood(&environment.key));
         }
+        backends::refuse_uploaded(&version.plan, Some(environment.kind))?;
         // The minimum is read before the tree: a proof between the two
         // reads then leaves a spec that has the old minimum and the new
         // tree, which the next poll finds stale and gives again. The other
@@ -1088,8 +1089,11 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(environment) = inner.store.environment(environment_id).await? else {
             return Ok(Some("environment"));
         };
-        // A kind a newer release wrote cannot be started here.
-        if !environment.kind.is_known() {
+        // A kind a newer release wrote cannot be started here, nor can an
+        // uploaded program.
+        if !environment.kind.is_known()
+            || backends::refuse_uploaded(&version.plan, Some(environment.kind)).is_err()
+        {
             return Ok(Some("environment_kind"));
         }
         // What is read of the shared data directory is read through the

@@ -53,6 +53,7 @@ impl Harness {
             state: None,
             params_file: None,
             image: None,
+            volumes: Vec::new(),
         }
     }
 }

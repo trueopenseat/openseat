@@ -515,7 +515,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         email: Option<&str>,
         role: ServerRole,
     ) -> Result<OneTimePassword> {
-        crate::admin::check_name("user", name)?;
+        crate::admin::check_account_name(name)?;
         let now = self.now();
         let (password, password_hash) = self.new_one_time_password().await?;
         let user = User {

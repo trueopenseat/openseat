@@ -334,6 +334,7 @@ dashboard on or off, see [addresses.md](./addresses.md#changes-on-the-hubs-own-p
 | `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. The default is also systemd's range for `DynamicUser=` services: the helper never chooses an id that systemd gave out, that has an account it did not make, or that a process holds, and writes its accounts early in the boot so that systemd sees them. For a new installation, choose a range outside systemd's and outside every account, for example `[200000, 299999]`, so that no dynamic user can ever be given a space's id; why, and what the helper does not see (a name service that asks a server itself), is in [platforms.md](platforms.md#differences-found-and-what-the-helper-does). An existing installation keeps its range. |
 | `require` | list of protections | all six | The protections the backend must report. If one is missing, the Hub starts, serves its API, and refuses every deployment with `isolation.protection_missing`. No name may appear twice. |
 | `namespace` | string | absent | For tests, beside an installation: 1 to 8 small letters or digits, starting with a letter. Absent, every name of the `systemd` kind is `openseat...` as it always was. With it, the prefix is `openseat-ns-<namespace>` and every name derives from it: units `<prefix>-i-`, `-r-`, `-b-`, `-p-` and `-n-`, deadline timers `dl-<prefix>-...`, unit users `<prefix>-u<id>`, the runtime directory `/run/<prefix>`, the directory of network namespaces `/run/<prefix>-netns` and the helper's socket `/run/<prefix>-helper/helper.sock` (the socket is derived, not configured, and the helper refuses to serve another). A helper and a Hub that read the same file agree on the names without any message between them. The helper owns that one prefix: it refuses, lists, stops and sweeps no unit of another, and treats another installation's account records as foreign. Not compared between the nodes of a cluster. `/run/userdb` and its lock are shared. The package's units, socket and tmpfiles are those of the default prefix; an AppArmor profile for `pasta` that names `/run/openseat-netns` does not allow `/run/<prefix>-netns`, and the installation's `prerm` stops only `openseat-i-`, `-r-`, `-b-`, `-p-` and `-n-` units. |
+| `volume_gids` | two integers | absent | The first and the last group id the helper may give to the volumes of galaxies. There is no default: without it there are no volumes on the `systemd` backend. The first must not be higher than the last and must be at least 1000. The range must not include 65534, 65535 or 4294967295, and must not meet `uid_range`. Choose one outside every group of the host and every range in `/etc/subgid`, for example `[300000, 300999]`. Read and checked in this release; volumes come later. |
 
 The six protections are `fs_isolation`, `distinct_identity`,
 `resource_limits`, `peer_isolation`, `network_policy` and
@@ -577,6 +578,17 @@ path = "/opt/rust/1.97.0/bin/cargo"
 `openseat-hub check` runs each toolchain, compares the release it reports,
 and looks for the C linker (`cc`) that a Rust build links with.
 
+## `[rust]`
+
+Whether a publisher may bring a finished program instead of source. The table
+is optional. It is read and checked in this release; not used yet: no uploaded
+program is run, whatever the switch says.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `allow_binary` | boolean | `false` | Whether a publisher may bring a finished program. With `false` nobody may, whatever their role. It is not about programs the Hub builds from source. |
+| `binary_max_size` | size | `"256MiB"` | The largest program that is accepted. When the table is changed from the defaults, it must be from `"1MiB"` to `limits.bundle_size`. |
+
 ## `[tools]`
 
 | Key | Type | Default | Meaning |
@@ -818,6 +830,37 @@ Following a branch of a space's Git source
 | `follow` | boolean | `true` | Whether spaces may follow their source. With `false`, turning following on is refused with `source.follow_disabled`, and nothing is polled or stopped; sources that were followed stay so until it is `true` again. |
 | `poll_interval` | duration | `"5m"` | How often each followed source is polled. Less than `"1m"` is refused at start. |
 | `follow_max_idle` | duration | `"90d"` | Following stops (`owner_inactive`) when the person who turned it on has not signed in, in person, for longer than this. |
+
+## `[storage]`
+
+Where the volumes of galaxies are kept. The table is optional. This release
+reads and checks it; volumes come with a later part of the galaxies work.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `volumes_dir` | path | `volumes` in `server.data_dir` | The directory of every volume. A file system of its own is best, so that a full volume does not stop the Hub. It must not contain `..`, must not be or hold `server.data_dir`, `server.keys_dir` or `server.state_dir`, and must not lie in `server.keys_dir`. |
+| `measured_quotas` | boolean | `false` | Whether a volume may be made whose quota is only measured. Such a quota does not stop a program that writes, so the volume can fill its disk. |
+| `project_ids` | two integers | absent | The first and the last project id the helper may give to volumes. Quotas that the file system enforces need it. The first must not be higher than the last, and the range must not include 0 or 4294967295. |
+
+## `[galaxies]`
+
+Galaxies: groups of spaces with members and volumes of their own. The table
+is optional. This release reads and checks it; galaxies come later.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `max` | integer | `1000` | The most galaxies on this Hub. |
+| `reserved_names` | list of names | `[]` | Names no galaxy may take: lower-case letters, digits and hyphens. |
+| `volume_scan_interval` | duration | `"10m"` | How often a volume with a measured quota is counted. Less than `"1m"` is refused at start. |
+| `volume_hold` | duration | `"24h"` | How long a deleted volume can be restored. |
+
+`[galaxies.default_bounds]` holds the bounds a new galaxy starts with:
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `max_spaces` | integer | `100` | The most spaces of the galaxy. |
+| `max_volumes` | integer | `10` | The most volumes of the galaxy. More than 100 is refused at start. |
+| `volume_quota` | size | `"0B"` | The most that the quotas of the galaxy's volumes may add up to. With `"0B"` an administrator decides for each galaxy that it may have storage. |
 
 ## `[email]`
 

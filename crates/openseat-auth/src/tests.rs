@@ -5739,3 +5739,131 @@ async fn new_entries_wait_for_the_whole_cluster() {
     assert!(s.hub.store.leave_member(&node, false).await.unwrap());
     s.made_by(&s.owner, &["space.open:sales"]).await.unwrap();
 }
+
+// ------------------------------------------------- spaces of galaxies ----
+
+/// A private space that a galaxy owns, with an unbound or a galaxy-bound
+/// rule. No row is stored: this release writes none.
+mod of_a_galaxy {
+    use crate::access::{
+        SpaceAccess, Subject, my_role, named_permissions, space_permissions, visible_spaces,
+    };
+    use crate::permissions::RoleSnapshot;
+    use crate::testing::hub;
+    use openseat_store::model::{AccessRule, Owner, Principal, ServerRole, Space, SpaceRole};
+    use openseat_types::ErrorCode;
+    use openseat_types::id::{GalaxyId, GroupId, SpaceId, UserId};
+    use openseat_types::permissions::PermSet;
+    use openseat_types::project::Visibility;
+
+    fn seeded(key: &str) -> PermSet {
+        RoleSnapshot::seeded().space(key).unwrap().perms
+    }
+
+    fn rule(space: SpaceId, principal: Principal, galaxy_bound: bool) -> AccessRule {
+        AccessRule {
+            created_at: 0,
+            space_id: space,
+            principal,
+            role: SpaceRole::Collaborator,
+            galaxy_bound,
+        }
+    }
+
+    #[test]
+    fn a_galaxys_space_has_no_owner_among_accounts() {
+        for owner in [Owner::Galaxy(GalaxyId::new()), Owner::Unknown] {
+            let space = |visibility| SpaceAccess {
+                owner,
+                visibility,
+                rules: &[],
+            };
+            let account = |role| Subject::seeded(UserId::new(), role, vec![GroupId::new()]);
+            for role in [ServerRole::Publisher, ServerRole::Viewer] {
+                let subject = account(role);
+                let private = space(Visibility::Private);
+                assert!(space_permissions(&subject, &private).is_empty());
+                assert_eq!(my_role(&subject, &private), None);
+                // Visibility counts as in any other space.
+                let open = space(Visibility::AllUsers);
+                assert_eq!(space_permissions(&subject, &open), seeded("viewer"));
+            }
+            // What every space gives an administrator is not ownership. The
+            // limited form of the same account holds nothing here.
+            let adm = account(ServerRole::Admin);
+            let private = space(Visibility::Private);
+            assert_eq!(space_permissions(&adm, &private), seeded("owner"));
+            let limited = crate::access::limited(&adm);
+            assert!(space_permissions(&limited, &private).is_empty());
+        }
+        // An account and a galaxy with the same number are still two.
+        let id = UserId::new();
+        let galaxy: GalaxyId = id.to_string().parse().unwrap();
+        let space = SpaceAccess {
+            owner: Owner::Galaxy(galaxy),
+            visibility: Visibility::Private,
+            rules: &[],
+        };
+        let subject = Subject::seeded(id, ServerRole::Publisher, Vec::new());
+        assert!(space_permissions(&subject, &space).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bound_rule_gives_nothing_in_this_release() {
+        let hub = hub().await;
+        let pub_owner = hub.user("pub-owner", ServerRole::Publisher).await;
+        let mut space: Space = hub.space("ingest", &pub_owner, Visibility::Private).await;
+        space.owner = Owner::Galaxy(GalaxyId::new());
+        let team = GroupId::new();
+        let plain = Subject::seeded(UserId::new(), ServerRole::Publisher, Vec::new());
+        let of_team = Subject::seeded(UserId::new(), ServerRole::Publisher, vec![team]);
+        for (subject, principal) in [
+            (&plain, Principal::User(plain.user_id)),
+            (&of_team, Principal::Group(team)),
+        ] {
+            for bound in [true, false] {
+                let rules = [rule(space.id, principal, bound)];
+                let access = SpaceAccess::of(&space, &rules);
+                let (held, role) = if bound {
+                    (PermSet::EMPTY, None)
+                } else {
+                    (seeded("collaborator"), Some(SpaceRole::Collaborator))
+                };
+                let case = format!("{principal:?}, bound: {bound}");
+                assert_eq!(space_permissions(subject, &access), held, "{case}");
+                assert_eq!(my_role(subject, &access), role, "{case}");
+                assert_eq!(named_permissions(subject, &rules), held, "{case}");
+                let seen = visible_spaces(
+                    crate::access::Who::User(subject),
+                    [(&space, rules.as_slice())],
+                );
+                assert_eq!(seen.len(), usize::from(!bound), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_new_account_is_called_galaxy_something() {
+        let hub = hub().await;
+        let adm = hub.user("adm", ServerRole::Admin).await;
+        let adm = hub.principal(&adm).await;
+        let role = ServerRole::Publisher;
+        for name in ["galaxy:x", "galaxy:"] {
+            let refused = [
+                hub.auth.create_user(&adm, name, None, role).await.err(),
+                hub.auth.check_new_user(name).await.err(),
+                hub.auth.insert_user(name, None, role).await.err(),
+            ];
+            for error in refused {
+                let error = error.expect("the name is refused");
+                assert_eq!(error.code, ErrorCode::RequestInvalid);
+                assert!(error.message.contains("starts with `galaxy:`"), "{error:?}");
+            }
+        }
+        for name in ["galaxy", "galaxy-x"] {
+            hub.auth.check_new_user(name).await.unwrap();
+            let made = hub.auth.create_user(&adm, name, None, role).await.unwrap();
+            assert_eq!(made.user.name, name);
+        }
+    }
+}

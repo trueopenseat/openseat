@@ -108,6 +108,10 @@ pub fn layout(config: &HubConfig) -> Layout {
     } else {
         Layout::new(data, data.join("run")).with_prefix(prefix)
     };
+    let layout = match &config.storage.volumes_dir {
+        Some(dir) => layout.with_volumes_dir(dir),
+        None => layout,
+    };
     let layout = match &config.server.state_dir {
         Some(dir) => layout.with_state_dir(dir),
         None => layout,
@@ -645,6 +649,20 @@ mod tests {
 
     fn records() -> Arc<dyn Records> {
         Arc::new(crate::set::MemoryRecords::new())
+    }
+
+    #[test]
+    fn the_layout_has_the_configured_directory_of_volumes() {
+        let mut config = HubConfig::default();
+        assert_eq!(
+            layout(&config).volumes_dir(),
+            config.server.data_dir.join("volumes")
+        );
+        config.storage.volumes_dir = Some("/data/volumes".into());
+        assert_eq!(
+            layout(&config).volumes_dir(),
+            std::path::Path::new("/data/volumes")
+        );
     }
 
     /// The three values of C23 on a declaration that would otherwise be

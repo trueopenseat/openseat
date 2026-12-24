@@ -225,6 +225,152 @@ mod tests {
         );
     }
 
+    /// Review Focus 5: the new permission is the only change to what the
+    /// words and the seeded roles give.
+    #[test]
+    fn the_words_and_seeded_roles_differ_only_by_the_new_permission() {
+        use crate::permissions::{RoleKind, seeded};
+        const NEW: Perm = Perm::SpaceDeployBinary;
+        let sales: SpaceName = "sales".parse().unwrap();
+        let old_names = |set: PermSet| set.without(NEW).names();
+
+        // The words. `admin` is the whole catalogue: the other tests list it.
+        const READ: [&str; 7] = [
+            "space.access.read",
+            "space.deployments.read",
+            "space.logs.read",
+            "space.open",
+            "space.outputs.read",
+            "space.runs.read",
+            "space.settings.read",
+        ];
+        const DEPLOY: [&str; 16] = [
+            "server.spaces.create",
+            "space.access.manage",
+            "space.access.read",
+            "space.addresses.manage",
+            "space.delete",
+            "space.deploy",
+            "space.deployments.read",
+            "space.logs.read",
+            "space.notifications.manage",
+            "space.open",
+            "space.outputs.read",
+            "space.runs.read",
+            "space.schedule.edit",
+            "space.secrets.edit",
+            "space.settings.edit",
+            "space.settings.read",
+        ];
+        let with = |more: &[&'static str], base: &[&'static str]| {
+            let mut all: Vec<&str> = more.iter().chain(base).copied().collect();
+            all.sort_unstable();
+            all
+        };
+        for (word, gives, before) in [
+            (
+                "read",
+                false,
+                with(&["account.read", "account.tokens"], &READ),
+            ),
+            (
+                "deploy",
+                true,
+                with(&["account.edit", "account.read", "account.tokens"], &DEPLOY),
+            ),
+            ("deploy:sales", true, DEPLOY.to_vec()),
+            (
+                "run",
+                false,
+                with(&["account.read", "space.runs.start"], &READ),
+            ),
+            ("run:sales", false, with(&["space.runs.start"], &READ)),
+        ] {
+            let covered = grant(&[word]).covers(Some(&sales));
+            assert_eq!(covered.contains(NEW), gives, "{word}");
+            assert_eq!(old_names(covered), before, "{word}");
+        }
+        assert!(grant(&["admin"]).covers(None).contains(NEW));
+
+        // The seeded roles.
+        const SPACE_VIEWER: [&str; 2] = ["space.open", "space.runs.read"];
+        const SPACE_COLLABORATOR: [&str; 11] = [
+            "space.deploy",
+            "space.deployments.read",
+            "space.logs.read",
+            "space.open",
+            "space.outputs.read",
+            "space.runs.read",
+            "space.runs.start",
+            "space.schedule.edit",
+            "space.secrets.edit",
+            "space.settings.edit",
+            "space.settings.read",
+        ];
+        const SPACE_OWNER: [&str; 16] = [
+            "space.access.manage",
+            "space.access.read",
+            "space.addresses.manage",
+            "space.delete",
+            "space.deploy",
+            "space.deployments.read",
+            "space.logs.read",
+            "space.notifications.manage",
+            "space.open",
+            "space.outputs.read",
+            "space.runs.read",
+            "space.runs.start",
+            "space.schedule.edit",
+            "space.secrets.edit",
+            "space.settings.edit",
+            "space.settings.read",
+        ];
+        const SERVER_ADMIN: [&str; 16] = [
+            "server.backends.manage",
+            "server.content_types.manage",
+            "server.domains.attach",
+            "server.events.read",
+            "server.groups.manage",
+            "server.groups.read",
+            "server.integrations.manage",
+            "server.mail.test",
+            "server.nodes.manage",
+            "server.rebuilds.manage",
+            "server.roles.manage",
+            "server.spaces.create",
+            "server.status.read",
+            "server.tokens.manage",
+            "server.users.manage",
+            "server.users.read",
+        ];
+        for (key, holds, before) in [
+            ("viewer", false, &SPACE_VIEWER[..]),
+            ("collaborator", false, &SPACE_COLLABORATOR[..]),
+            ("owner", true, &SPACE_OWNER[..]),
+        ] {
+            let role = seeded(RoleKind::Space, key).unwrap();
+            assert_eq!(role.perms.contains(NEW), holds, "space role {key}");
+            assert_eq!(old_names(role.perms), before, "space role {key}");
+        }
+        // A server role holds no space permission itself: `admin` gives it
+        // through `owner`, `publisher` may use it and gives it nowhere.
+        for (key, reaches, gives, before) in [
+            ("viewer", false, false, &[][..]),
+            ("publisher", true, false, &["server.spaces.create"][..]),
+            ("admin", true, true, &SERVER_ADMIN[..]),
+        ] {
+            let role = seeded(RoleKind::Server, key).unwrap();
+            assert!(!role.perms.contains(NEW), "server role {key}");
+            assert_eq!(old_names(role.perms), before, "server role {key}");
+            assert_eq!(role.reach_set().contains(NEW), reaches, "reach of {key}");
+            assert_eq!(
+                role.every_space_set().contains(NEW),
+                gives,
+                "every space of {key}"
+            );
+        }
+    }
+
     #[test]
     fn the_words_of_a_token_combine_by_union() {
         for subset in subsets() {

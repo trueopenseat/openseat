@@ -581,10 +581,11 @@ impl<S: Store + 'static> Deployer<S> {
         // A version of a newer release, whose plan, settings or parameters
         // this release cannot read, is not built again from them (C13,
         // §7): the space is skipped, and the node says so.
-        if let Some(version) = self.inner.store.version(active).await?
+        let version = self.inner.store.version(active).await?;
+        if let Some(version) = &version
             && version.not_understood.is_some()
         {
-            let reason = crate::backends::not_understood(&version, space.name.as_str()).message;
+            let reason = crate::backends::not_understood(version, space.name.as_str()).message;
             self.event(
                 "node.version_unavailable",
                 space.id,
@@ -599,6 +600,19 @@ impl<S: Store + 'static> Deployer<S> {
                 }),
             );
             return Ok(Some(reason));
+        }
+        // Nor is a version whose program was uploaded, which this release
+        // does not run.
+        if let Some(version) = &version
+            && let Err(refused) = self.check_uploaded(version).await
+        {
+            if refused.code != ErrorCode::PlanToolUnavailable {
+                return Err(refused);
+            }
+            return Ok(Some(format!(
+                "version {}: {}",
+                version.number, refused.message
+            )));
         }
         if let Some(reason) = self.backend_skip_reason(space).await? {
             return Ok(Some(reason));

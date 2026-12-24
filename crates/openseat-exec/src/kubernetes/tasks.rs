@@ -1647,6 +1647,7 @@ fn spec_of(id: &InstanceId, task: &Task) -> InstanceSpec {
             user_id: None,
         },
         image: None,
+        volumes: Vec::new(),
     }
 }
 

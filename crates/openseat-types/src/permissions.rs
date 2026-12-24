@@ -39,25 +39,26 @@ pub enum Perm {
     SpaceAddressesManage = 13,
     SpaceNotificationsManage = 14,
     SpaceDelete = 15,
-    ServerSpacesCreate = 16,
-    ServerUsersRead = 17,
-    ServerUsersManage = 18,
-    ServerGroupsRead = 19,
-    ServerGroupsManage = 20,
-    ServerStatusRead = 21,
-    ServerEventsRead = 22,
-    ServerBackendsManage = 23,
-    ServerNodesManage = 24,
-    ServerRebuildsManage = 25,
-    ServerIntegrationsManage = 26,
-    ServerContentTypesManage = 27,
-    ServerMailTest = 28,
-    ServerDomainsAttach = 29,
-    ServerTokensManage = 30,
-    ServerRolesManage = 31,
-    AccountRead = 32,
-    AccountEdit = 33,
-    AccountTokens = 34,
+    SpaceDeployBinary = 16,
+    ServerSpacesCreate = 17,
+    ServerUsersRead = 18,
+    ServerUsersManage = 19,
+    ServerGroupsRead = 20,
+    ServerGroupsManage = 21,
+    ServerStatusRead = 22,
+    ServerEventsRead = 23,
+    ServerBackendsManage = 24,
+    ServerNodesManage = 25,
+    ServerRebuildsManage = 26,
+    ServerIntegrationsManage = 27,
+    ServerContentTypesManage = 28,
+    ServerMailTest = 29,
+    ServerDomainsAttach = 30,
+    ServerTokensManage = 31,
+    ServerRolesManage = 32,
+    AccountRead = 33,
+    AccountEdit = 34,
+    AccountTokens = 35,
 }
 
 /// What a permission is about.
@@ -116,7 +117,7 @@ const RN: &[LegacyWord] = &[LegacyWord::Run, LegacyWord::RunIn];
 const NONE: &[LegacyWord] = &[];
 
 /// Every permission, in the order of [`Perm`].
-pub const CATALOGUE: [Entry; 35] = [
+pub const CATALOGUE: [Entry; 36] = [
     Entry {
         perm: Perm::SpaceOpen,
         name: "space.open",
@@ -273,6 +274,16 @@ pub const CATALOGUE: [Entry; 35] = [
         kind: Kind::Space,
         class: Class::Change,
         description: "Delete the space.",
+        legacy: DP,
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::SpaceDeployBinary,
+        name: "space.deploy_binary",
+        kind: Kind::Space,
+        class: Class::Change,
+        description: "Deploy and roll back to a program that was uploaded, not built by the Hub.",
         legacy: DP,
         parent: None,
         reserved: false,
@@ -469,14 +480,14 @@ pub const CATALOGUE: [Entry; 35] = [
     },
 ];
 
-static TABLE: [Entry; 35] = CATALOGUE;
+static TABLE: [Entry; 36] = CATALOGUE;
 
 impl Perm {
     /// Every permission, in catalogue order.
-    pub const ALL: [Perm; 35] = {
-        let mut all = [Perm::SpaceOpen; 35];
+    pub const ALL: [Perm; 36] = {
+        let mut all = [Perm::SpaceOpen; 36];
         let mut i = 0;
-        while i < 35 {
+        while i < 36 {
             all[i] = CATALOGUE[i].perm;
             i += 1;
         }
@@ -536,7 +547,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn the_catalogue_is_the_thirty_five_permissions_of_section_1_in_order() {
+    fn the_catalogue_is_the_thirty_six_permissions_of_section_1_in_order() {
         let names: Vec<_> = Perm::ALL.iter().map(|p| p.name()).collect();
         assert_eq!(
             names,
@@ -557,6 +568,7 @@ mod tests {
                 "space.addresses.manage",
                 "space.notifications.manage",
                 "space.delete",
+                "space.deploy_binary",
                 "server.spaces.create",
                 "server.users.read",
                 "server.users.manage",
@@ -592,7 +604,7 @@ mod tests {
                 PermSet::kind(Kind::Server).len(),
                 PermSet::kind(Kind::Account).len()
             ),
-            (16, 16, 3)
+            (17, 16, 3)
         );
         let read = |k| PermSet::kind(k).of_class(Class::Read).names();
         assert_eq!(
@@ -662,6 +674,7 @@ mod tests {
             SpaceAddressesManage,
             SpaceNotificationsManage,
             SpaceDelete,
+            SpaceDeployBinary,
             ServerSpacesCreate,
         ] {
             assert_eq!(of(p), set(&[Deploy, DeployIn]), "{p}");

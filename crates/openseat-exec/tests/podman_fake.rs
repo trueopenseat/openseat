@@ -6143,6 +6143,20 @@ async fn a_rust_plan_is_refused_on_podman_at_plan() {
     assert!(e.message.contains("`systemd`"), "{e}");
     let e = backend.refused_on_image(&rust, &[]).unwrap_err();
     assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+    // An uploaded program is refused in the same ways (RS6).
+    let uploaded = openseat_types::plan::EnvironmentPlan::PrebuiltBinary {
+        path: "dist/hello".into(),
+        checked: None,
+    };
+    for e in [
+        backend
+            .plan_on_image(&uploaded, &place.bundle, space, &[], "b", &image)
+            .unwrap_err(),
+        backend.refused_on_image(&uploaded, &[]).unwrap_err(),
+    ] {
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+        assert!(e.message.contains("an uploaded program"), "{e}");
+    }
     assert_eq!(place.fake.bodies().len(), creates, "nothing was made");
 }
 
@@ -7165,6 +7179,7 @@ fn run_spec(place: &Place, command: &[&str]) -> openseat_types::spec::RunSpec {
         state: None,
         params_file: Some("{\"n\":7}\n".to_owned()),
         image: Some(IMAGE_REF.into()),
+        volumes: Vec::new(),
     }
 }
 
