@@ -396,6 +396,7 @@ impl DeploymentRepo for SqliteStore {
         // the first. A deployment that following started is stored only
         // while the space still follows its source with the deployment's
         // user and has this commit as the one tried and not given up.
+        self.refuse_elsewhere(deployment.space_id).await?;
         let sql = format!(
             "INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
                 user_id, state, error_code, fault, version_id, finished_at, node_id,
@@ -694,6 +695,7 @@ impl DeploymentRepo for SqliteStore {
     async fn insert_version(&self, version: &Version) -> StoreResult<Version> {
         // One statement reads the highest number and stores the next, so
         // two inserts cannot take the same one.
+        self.refuse_elsewhere(version.space_id).await?;
         let number: Option<i64> = sqlx::query_scalar(
             "INSERT INTO versions (id, created_at, space_id, bundle_id, number, plan,
                 plan_version, definition_version, environment_id, interpreter_version,

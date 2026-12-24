@@ -3123,3 +3123,49 @@ async fn an_environment_kind_this_release_does_not_know_is_read_listed_and_kept(
     )
     .await;
 }
+
+#[tokio::test]
+async fn the_newer_schema_is_read_and_never_corrupt() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_newer_schema_is_read_and_never_corrupt(&store)).await;
+}
+
+#[tokio::test]
+async fn an_owner_of_both_kinds_or_none_is_unknown() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::an_owner_of_both_kinds_or_none_is_unknown(&store)).await;
+}
+
+#[tokio::test]
+async fn the_schema_of_today_reads_as_before() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_schema_of_today_reads_as_before(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_handle_open_before_the_change_reads_after_it() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_handle_open_before_the_change_reads_after_it(&store)).await;
+}
+
+#[tokio::test]
+async fn this_release_writes_no_row_of_a_galaxys_space() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::this_release_writes_no_row_of_a_galaxys_space(&store)).await;
+}
+
+#[tokio::test]
+async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_value_of_a_newer_release_is_refused_and_not_dropped(&store))
+        .await;
+}

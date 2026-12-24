@@ -182,6 +182,7 @@ impl ScheduleRepo for SqliteStore {
         paused: bool,
         now: Millis,
     ) -> StoreResult<Option<ScheduleRow>> {
+        self.refuse_elsewhere(space).await?;
         execute(
             sqlx::query(
                 "UPDATE schedules SET paused = ?, updated_at = ?, revision = revision + 1,

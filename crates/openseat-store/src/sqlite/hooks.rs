@@ -52,6 +52,7 @@ impl HookRepo for SqliteStore {
     async fn insert_hook(&self, hook: &SpaceHook, max_run_hooks: u32) -> StoreResult<HookMade> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let space = hook.space_id.to_string();
+        super::spaces::refuse_elsewhere(&mut tx, &space).await?;
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ?")
             .bind(&space)
             .fetch_optional(&mut *tx)

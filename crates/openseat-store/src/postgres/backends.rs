@@ -118,7 +118,7 @@ async fn waiting_in(tx: &mut Tx<'_>) -> TxResult<(u64, u64)> {
     let spaces = tx
         .one(
             sql("SELECT COUNT(*) AS n FROM spaces
-                 WHERE backend IS NULL
+                 WHERE backend IS NULL AND owner_id IS NOT NULL
                    AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)"),
             number_from,
         )
@@ -152,7 +152,7 @@ async fn assign_in(tx: &mut Tx<'_>, name: &str) -> TxResult<u64> {
     let spaces = tx
         .execute(
             sql("UPDATE spaces SET backend = $1
-                 WHERE backend IS NULL
+                 WHERE backend IS NULL AND owner_id IS NOT NULL
                    AND EXISTS (SELECT 1 FROM deployments
                                WHERE deployments.space_id = spaces.id)")
             .bind(name),
@@ -364,7 +364,7 @@ impl BackendRepo for PgStore {
         let count = self
             .fetch_one(
                 sql("SELECT COUNT(*) AS count FROM spaces
-                     WHERE backend IS NULL
+                     WHERE backend IS NULL AND owner_id IS NOT NULL
                        AND EXISTS (SELECT 1 FROM deployments
                                    WHERE deployments.space_id = spaces.id)"),
                 |r| get::<i64, _>(r, "count"),
@@ -380,7 +380,7 @@ impl BackendRepo for PgStore {
             let spaces = tx
                 .execute(
                     sql("UPDATE spaces SET backend = $1
-                         WHERE backend IS NULL
+                         WHERE backend IS NULL AND owner_id IS NOT NULL
                            AND EXISTS (SELECT 1 FROM deployments
                                        WHERE deployments.space_id = spaces.id)")
                     .bind(name),
@@ -452,7 +452,7 @@ impl BackendRepo for PgStore {
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2). The row decides after it: the first
             // backend recorded stays.
-            tx.guard_row(sql(super::spaces::LOCK_SPACE).bind(&space))
+            tx.guard_personal(sql(super::spaces::LOCK_SPACE).bind(&space))
                 .await?;
             let written = tx
                 .execute(
@@ -486,7 +486,7 @@ impl BackendRepo for PgStore {
             // The space's guard first, as every transaction that writes
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2).
-            tx.guard_row(sql(super::spaces::LOCK_SPACE).bind(&space))
+            tx.guard_personal(sql(super::spaces::LOCK_SPACE).bind(&space))
                 .await?;
             let changed = tx
                 .execute(
@@ -517,7 +517,7 @@ impl BackendRepo for PgStore {
             // space's settings takes it: a deployment's activation, a
             // second move and a delete of the space (which locks the row
             // `FOR UPDATE`) wait for this move, or it for them.
-            tx.guard_row(sql(super::spaces::LOCK_SPACE).bind(&id))
+            tx.guard_personal(sql(super::spaces::LOCK_SPACE).bind(&id))
                 .await?;
             let changed = tx
                 .execute(

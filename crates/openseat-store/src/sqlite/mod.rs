@@ -207,6 +207,13 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Both pools, for the test support that changes the schema under an
+    /// open store: a statement kept from before would read the old columns.
+    #[cfg(feature = "testing")]
+    pub(crate) fn pools_for_tests(&self) -> [&SqlitePool; 2] {
+        [&self.writer, &self.readers]
+    }
+
     /// The connection of writes, for the test support that makes the
     /// database as a newer release would.
     #[cfg(feature = "testing")]
@@ -843,6 +850,31 @@ where
     T: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
 {
     row.try_get(column).map_err(map_error)
+}
+
+/// Reads a column that a newer release added: `None` while the table does
+/// not have it.
+fn get_added<'r, T>(row: &'r SqliteRow, column: &str) -> StoreResult<Option<T>>
+where
+    Option<T>: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+{
+    match row.try_get(column) {
+        Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
+        read => read.map_err(map_error),
+    }
+}
+
+/// The owner recorded in a row of a space (a grant, its notification): the
+/// columns `owner_kind`, which a newer release added, and `owner_id`.
+fn recorded_owner(row: &SqliteRow) -> StoreResult<crate::model::Owner> {
+    use crate::model::{Owner, note_unknown_owner};
+    let kind: Option<String> = get_added(row, "owner_kind")?;
+    let id: String = get(row, "owner_id")?;
+    let owner = Owner::from_kind(kind.as_deref(), &id).ok_or_else(|| corrupt("owner_id", &id))?;
+    if owner == Owner::Unknown {
+        note_unknown_owner(parsed(row, "space_id")?);
+    }
+    Ok(owner)
 }
 
 /// What an insert that changed no row means: the id is already stored. That

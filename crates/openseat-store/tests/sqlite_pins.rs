@@ -220,7 +220,7 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "src/sqlite/backends.rs",
         33,
-        "cef5a056cdbdf166f67b88c176ebe20f298396614afda5d400c9c81e7407ae99",
+        "3754ce75f3042daa8333bf445500aa347c1426c1911433ee2a7867ab26c5b2bf",
     ),
     (
         "src/sqlite/copy.rs",
@@ -304,8 +304,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/notify.rs",
-        36,
-        "6b2c02e053d8c037b12c11c5be99c259b9898dac2319093f0cb4194ef569a745",
+        35,
+        "28ed05aed84ed4a3851e4ba4e923213f88559c6a1f04eef1bf0d0a334b1ef719",
     ),
     (
         "src/sqlite/placement.rs",
@@ -374,8 +374,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        89,
-        "5f4d4f52adaed33fa62e9ff3384e28d12f8d18e732760e2335be93abc1dd5c80",
+        92,
+        "1c2b81b755c20e2865c47607c44811d1b6195ea0d434f2365f8b09e4e0d7a6c1",
     ),
     (
         "src/sqlite/variants.rs",

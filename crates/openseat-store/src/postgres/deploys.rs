@@ -394,7 +394,7 @@ impl DeploymentRepo for PgStore {
         with_retry!(self, "lock_space", |tx| {
             // Of two deployments at once, the second waits here and then
             // sees the first (CR-1: a `NOT EXISTS` alone let both in).
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             let stored = tx
                 .optional(
                     sql(DEPLOYMENT).bind(deployment.id.to_string()),
@@ -767,7 +767,7 @@ impl DeploymentRepo for PgStore {
         with_retry!(self, "insert_version", |tx| {
             // The number is a decision over the space's versions: of two
             // inserts at once, the second waits here and reads the first's.
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             if let Some(stored) = tx
                 .optional(sql(VERSION).bind(version.id.to_string()), version_from)
                 .await?

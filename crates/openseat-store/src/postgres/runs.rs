@@ -359,7 +359,7 @@ impl PgStore {
             return Err(StoreError::NotFound);
         };
         with_retry!(self, method, |tx| {
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             let Some(stored) = tx.optional(sql(OUTPUT).bind(&id), output_from).await? else {
                 return Err(StoreError::NotFound.into());
             };
@@ -890,7 +890,7 @@ impl PgStore {
         with_retry!(self, method, |tx| {
             // Every write of the active version, the output pointers and the
             // variants' rows is under this guard (C36).
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let previous = match tx
                 .optional(
                     sql("SELECT revision, current_output_id FROM spaces WHERE id = $1").bind(&id),

@@ -52,8 +52,8 @@ use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId, OutputId,
-    RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
+    ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId,
+    OutputId, RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::permissions::RoleKind;
 use openseat_types::{Error, ErrorCode};
@@ -965,6 +965,10 @@ pub trait SpaceRepo: Send + Sync {
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     /// All spaces, ordered by name.
     fn list_spaces(&self) -> impl Future<Output = StoreResult<Vec<Space>>> + Send;
+    /// The name of a galaxy of a newer release; `None` when the table or
+    /// the row is not there.
+    fn galaxy_name(&self, id: GalaxyId)
+    -> impl Future<Output = StoreResult<Option<String>>> + Send;
     /// Stores `space` if its `revision` is the stored one. A write that
     /// changes the active version to one that is not a stored version of
     /// the space is refused with [`StoreError::NotFound`], checked in the

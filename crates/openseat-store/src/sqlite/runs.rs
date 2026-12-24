@@ -264,6 +264,7 @@ impl SqliteStore {
         else {
             return Err(StoreError::NotFound);
         };
+        super::spaces::refuse_elsewhere(&mut tx, &stored.space_id.to_string()).await?;
         if let Some(holder) = holder
             && !held_by(&mut tx, stored.run_id, holder).await?
         {
@@ -751,6 +752,7 @@ impl RunRepo for SqliteStore {
         let id = space.id.to_string();
         let output = output.map(|o| o.to_string());
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &id).await?;
         let stored: Option<(i64, Option<String>)> =
             sqlx::query_as("SELECT revision, current_output_id FROM spaces WHERE id = ?")
                 .bind(&id)

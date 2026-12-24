@@ -100,7 +100,7 @@ async fn sync_in(
 async fn waiting_in(conn: &mut SqliteConnection) -> StoreResult<(u64, u64)> {
     let spaces: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM spaces
-         WHERE backend IS NULL
+         WHERE backend IS NULL AND owner_id IS NOT NULL
            AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
     )
     .fetch_one(&mut *conn)
@@ -134,7 +134,7 @@ async fn assign_in(conn: &mut SqliteConnection, name: &str) -> StoreResult<u64> 
     let spaces = execute(
         sqlx::query(
             "UPDATE spaces SET backend = ?
-             WHERE backend IS NULL
+             WHERE backend IS NULL AND owner_id IS NOT NULL
                AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
         )
         .bind(name.to_owned()),
@@ -378,7 +378,7 @@ impl BackendRepo for SqliteStore {
     async fn unassigned(&self) -> StoreResult<u64> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM spaces
-             WHERE backend IS NULL
+             WHERE backend IS NULL AND owner_id IS NOT NULL
                AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
         )
         .fetch_one(&self.readers)
@@ -436,6 +436,7 @@ impl BackendRepo for SqliteStore {
 
     async fn record_space_backend(&self, space: SpaceId, name: &str) -> StoreResult<String> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         let written = execute(
             sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend IS NULL")
                 .bind(name.to_owned())
@@ -464,6 +465,7 @@ impl BackendRepo for SqliteStore {
 
     async fn set_space_backend(&self, space: SpaceId, from: &str, to: &str) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         let changed = execute(
             sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend = ?")
                 .bind(to.to_owned())
@@ -490,6 +492,7 @@ impl BackendRepo for SqliteStore {
 
     async fn update_space_moved(&self, space: &Space, from: &str, to: &str) -> StoreResult<Space> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.id.to_string()).await?;
         let changed = execute(
             sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend = ?")
                 .bind(to.to_owned())
