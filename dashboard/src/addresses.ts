@@ -1,7 +1,8 @@
 // A space's addresses (stage 2a and 2b): shown, and added, taken off and made
-// the one that names the space through a review. The API shows them to the
-// owner alone, and every change is strong (design §5, DB-30): the person gives
-// the password and types the space's name on the Hub's own page.
+// the one that names the space through a review. The API shows them by
+// `space.access.read`, and every change (`space.addresses.manage`) is strong
+// (design §5, DB-30): the person gives the password and types the space's name
+// on the Hub's own page.
 
 interface AddressData {
   value: string;
@@ -9,19 +10,6 @@ interface AddressData {
   primary: boolean;
   url: string;
   certificate?: boolean | null;
-}
-
-// Whether the caller is the space's owner, who alone changes its addresses and
-// its mail. `my_role` is absent for a space seen through its visibility and for
-// an administrator without a role: no button then (the Hub would refuse).
-function isOwner(space: SpaceRow): boolean {
-  return space.my_role === "owner";
-}
-
-// Whether the caller is a collaborator or the owner, who may change what a
-// collaborator may (the Git source).
-function mayChange(space: SpaceRow): boolean {
-  return space.my_role === "collaborator" || space.my_role === "owner";
 }
 
 function kindWords(kind: string): string {
@@ -47,13 +35,13 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
     if (stale(mine)) {
       return;
     }
-    const owner = isOwner(space);
+    const change = can(space, "space.addresses.manage");
     mount(
       holder,
       rows.length === 0
         ? emptyState(
             "The space has no address.",
-            ...(owner ? ["Add one here, or with ", command("openseat addresses add"), "."] : []),
+            ...(change ? ["Add one here, or with ", command("openseat addresses add"), "."] : []),
           )
         : table(
             ["Address", "Kind", "Names the space", "Certificate", "Link", "Action"],
@@ -63,10 +51,10 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
               a.primary ? "Yes" : "",
               a.kind === "domain" ? (a.certificate === true ? "Served" : "Not served: no certificate covers it") : "",
               addressLink(a.url),
-              owner ? addressActions(name, at, a, message) : "",
+              change ? addressActions(name, at, a, message) : "",
             ]),
           ),
-      owner ? addressForm(name, at, message) : h("p", null, "Only the owner of the space changes its addresses."),
+      change ? addressForm(name, at, message) : h("p", null, notLet("change its addresses")),
     );
   } catch (e) {
     if (!stale(mine)) {

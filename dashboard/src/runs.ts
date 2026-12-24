@@ -33,14 +33,6 @@ function valueText(value: unknown): string {
   return visible(cut(text === undefined ? "" : text, 200));
 }
 
-// Whether the caller's role lets them start and cancel runs. The API says
-// the role (`my_role`), which is absent for a space seen only through its
-// visibility. Only a collaborator or an owner may, so only they are shown the
-// buttons; the API's refusal of anything else is shown as it is.
-function mayRun(space: SpaceRow): boolean {
-  return space.my_role === "collaborator" || space.my_role === "owner";
-}
-
 // The runs of a deployment or a rollback are steps of it: to end one is to
 // make the deployment fail, which the dashboard's token may not do (it may
 // cancel a deployment on its own screen).
@@ -61,15 +53,16 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
   const holder = h("div", null);
   const more = h("button", { type: "button", hidden: true }, "Load more");
   const message = h("p", { "aria-live": "polite" });
+  const starts = can(space, "space.runs.start");
   const draw = (): void => {
     mount(
       holder,
       rows.length === 0
         ? emptyState(
             "No run yet.",
-            ...(mayRun(space)
+            ...(starts
               ? ["Start one here, or with ", command("openseat run"), "."]
-              : ["A collaborator or the owner can start one."]),
+              : [notLet("start one")]),
           )
         : table(
             ["Started", "State", "How", "Version", "By", "Variant", "Ended", "Details", "Action"],
@@ -82,7 +75,7 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
               r.variant ? bdi(r.variant) : "",
               when(r.finished_at),
               link(route("spaces", name, "runs", r.id), "Open"),
-              mayRun(space) && mayCancel(r) ? cancelButton(r, message, draw) : "",
+              starts && mayCancel(r) ? cancelButton(r, message, draw) : "",
             ]),
           ),
     );
@@ -112,8 +105,8 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
   const start = h("div", null);
   mount(body, h("h2", null, "Runs"), start, message, holder, more);
   mount(holder, h("p", { "aria-busy": "true" }, "Loading."));
-  const starting = mayRun(space)
-    ? startPanel(mine, name, message, isDocument(space)).then((panel) => {
+  const starting = starts
+    ? startPanel(mine, name, message, space).then((panel) => {
         if (!stale(mine)) {
           mount(start, panel);
         }
@@ -146,17 +139,19 @@ function cancelButton(run: RunRow, message: HTMLElement, redraw: () => void): HT
 // declares any, for the run to use. A value left empty is the default; a
 // value is sent as the text typed, which the API reads in the type's form.
 // A document takes no values for one run: it has the button only ("Render
-// now"), and its values are its variants'.
-async function startPanel(mine: number, name: string, message: HTMLElement, document: boolean): Promise<HTMLElement> {
+// now"), and its values are its variants'. The declarations are asked for only
+// if the person may read them.
+async function startPanel(mine: number, name: string, message: HTMLElement, space: SpaceRow): Promise<HTMLElement> {
   const holder = h("div", null);
   let declared: { [name: string]: ParamDecl } = {};
-  try {
-    if (document) {
-      throw new Error("no values for a document");
+  const document = isDocument(space);
+  const reads = can(space, "space.settings.read");
+  if (!document && reads) {
+    try {
+      declared = await call<{ [name: string]: ParamDecl }>("/api/v1/spaces/" + encodeURIComponent(name) + "/params");
+    } catch {
+      declared = {};
     }
-    declared = await call<{ [name: string]: ParamDecl }>("/api/v1/spaces/" + encodeURIComponent(name) + "/params");
-  } catch {
-    declared = {};
   }
   if (stale(mine)) {
     return holder;
@@ -194,9 +189,11 @@ async function startPanel(mine: number, name: string, message: HTMLElement, docu
       h("summary", null, "Start a run"),
       document
         ? h("p", null, "A document takes no values for one run; its variants render with values. This renders the default.")
-        : inputs.length === 0
-          ? h("p", null, "This space declares no parameters.")
-          : h("p", null, "Leave a value empty to use its default."),
+        : !reads
+          ? h("p", null, notLet("read its parameters. The run uses their defaults"))
+          : inputs.length === 0
+            ? h("p", null, "This space declares no parameters.")
+            : h("p", null, "Leave a value empty to use its default."),
       ...inputs.map(([, field]) => field),
       h("p", null, start),
     ),
@@ -272,7 +269,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
     mount(
       facts,
       h("dl", null, ...rows),
-      mayRun(space) && mayCancel(run)
+      can(space, "space.runs.start") && mayCancel(run)
         ? h(
             "p",
             null,
