@@ -901,6 +901,7 @@ impl Helper {
             output,
             env_file: _,
             hub_socket_dir,
+            volumes: _,
         } = operation
         else {
             unreachable!("called for `start_run` only");

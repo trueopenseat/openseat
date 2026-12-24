@@ -7165,6 +7165,7 @@ fn run_spec(place: &Place, command: &[&str]) -> openseat_types::spec::RunSpec {
         state: None,
         params_file: Some("{\"n\":7}\n".to_owned()),
         image: Some(IMAGE_REF.into()),
+        volumes: Vec::new(),
     }
 }
 

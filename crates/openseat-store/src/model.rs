@@ -779,7 +779,7 @@ fn note_unknown_environment_kind(text: &str) {
         return;
     }
     tracing::warn!(
-        "environment.unknown_kind: the environment kind {text:?} is not one this release knows.          The environment is kept and is neither built, run nor deleted here."
+        "environment.unknown_kind: the environment kind {text:?} is not one this release knows. The environment is kept and is neither built, run nor deleted here."
     );
     noted.push(text);
 }
