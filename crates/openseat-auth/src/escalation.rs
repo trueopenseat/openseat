@@ -5,7 +5,7 @@
 use crate::access::{self, SpaceAccess, Subject};
 use crate::admin::{at_revision, not_found};
 use crate::permissions::{
-    Act, Holdings, Missing, Power, may_give_server, may_give_space, target_within,
+    Act, Holdings, Missing, Power, is_admin, may_give_server, may_give_space, target_within,
 };
 use crate::{Auth, Principal, db};
 use openseat_store::model::{Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole};
@@ -174,7 +174,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
-    /// The actor holds what the server role `role` holds (AC-18).
+    /// The actor holds what the server role `role` holds (AC-18). `admin` is
+    /// given only by an administrator's sign-in or a credential with the word
+    /// `admin`: no other entries add up to it (AC-51).
     pub(crate) fn require_give_server(
         &self,
         actor: &Principal,
@@ -192,7 +194,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     "There is no server role of this name.",
                 )
             })?;
-        may_give_server(&actor.giving_power(), entry).map_err(|missing| {
+        let power = actor.giving_power();
+        may_give_server(&power, entry).map_err(|missing| {
             self.denied(
                 actor,
                 act,
@@ -205,7 +208,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     entry.name
                 ),
             )
-        })
+        })?;
+        if is_admin(entry) && !power.admin {
+            return Err(self.denied(
+                actor,
+                act,
+                target,
+                None,
+                ErrorCode::RoleNotHeld,
+                format!(
+                    "You cannot give `{}` with this token: only an administrator's sign-in, or a \
+                     token of an administrator with the scope `admin`, gives it.",
+                    entry.name
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Giving these accounts the server role `role`: where its reach is
@@ -623,7 +641,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if role.is_none() {
             return self.create_group(actor, name, members).await;
         }
-        self.require_roles_readable_everywhere().await?;
+        self.require_roles_readable_everywhere(actor).await?;
         crate::admin::check_name("group", name)?;
         let planned = self.plan_group_role(actor, name, None, role).await?;
         self.require_new_members(actor, members).await?;
@@ -766,7 +784,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         let mut planned = None;
         if role_changed {
-            self.require_roles_readable_everywhere().await?;
+            self.require_roles_readable_everywhere(actor).await?;
             planned = Some(
                 self.plan_group_role(actor, &stored.name, Some(group), role.flatten())
                     .await?,
@@ -813,7 +831,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         role: Option<&str>,
     ) -> Result<(Group, PlannedRole)> {
         crate::admin::require(actor, openseat_types::permissions::Perm::ServerGroupsManage)?;
-        self.require_roles_readable_everywhere().await?;
+        self.require_roles_readable_everywhere(actor).await?;
         let store = &self.inner.store;
         let Some(stored) = store.group(group).await.map_err(db)? else {
             return Err(not_found("group"));

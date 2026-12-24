@@ -6275,3 +6275,169 @@ async fn the_person_behind_a_token_has_no_scope() {
     );
     give(person).await.unwrap();
 }
+
+/// AC-51: `admin` is given only by a sign-in or a credential with the word
+/// `admin`; no other entries add up to it.
+#[tokio::test]
+async fn no_entries_but_the_word_admin_add_up_to_giving_admin() {
+    use openseat_types::permissions::RoleKind::Server;
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    auth.create_role(&admin, new_role(Server, "ops", &["server.status.read"]))
+        .await
+        .unwrap();
+    let ops = auth
+        .roles()
+        .unwrap()
+        .server_by_name("ops")
+        .unwrap()
+        .key
+        .clone();
+    let holder = s
+        .hub
+        .user("ops-member", ServerRole::parse(&ops).unwrap())
+        .await;
+    // Between them the entries cover all that `admin` holds.
+    let all: &[&str] = &["server-role:admin", "space-role:owner"];
+    let mixed = s.credential(&s.adm, all).await;
+    let refused = |e: openseat_types::Error| {
+        assert_eq!(e.code, ErrorCode::RoleNotHeld, "{e}");
+        assert!(e.message.contains("`admin`"), "{e}");
+    };
+    let promote = UserChange {
+        role: Some(ServerRole::Admin),
+        ..UserChange::default()
+    };
+    refused(
+        auth.create_user(&mixed, "new", None, ServerRole::Admin)
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+    );
+    refused(
+        auth.update_user(&mixed, s.vwr.id, s.vwr.revision, promote.clone())
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+    );
+    refused(
+        auth.delete_role(&mixed, Server, "ops", None, Some("admin"))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+    );
+    let role_of = async |id| s.hub.store.user(id).await.unwrap().unwrap().role;
+    assert_eq!(role_of(s.vwr.id).await, ServerRole::Viewer);
+    assert_eq!(role_of(holder.id).await.key().as_deref(), Some(&*ops));
+    assert!(s.hub.store.user_by_name("new").await.unwrap().is_none());
+
+    // Any other role it gives as before.
+    auth.create_user(&mixed, "pub-new", None, ServerRole::Publisher)
+        .await
+        .unwrap();
+    // The word, and a sign-in, give `admin`.
+    let word = s.credential(&s.adm, &["admin"]).await;
+    auth.create_user(&word, "adm2", None, ServerRole::Admin)
+        .await
+        .unwrap();
+    auth.update_user(&admin, s.vwr.id, s.vwr.revision, promote)
+        .await
+        .unwrap();
+}
+
+/// AC-55 (2): the names of the nodes that are behind are for who may read
+/// the status of the Hub, with the credential in use.
+#[tokio::test]
+async fn a_node_that_is_behind_is_named_only_to_who_may_read_the_status() {
+    use openseat_types::permissions::RoleKind::{Server, Space};
+    use openseat_types::release::ROLES_SERIAL;
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    let made = auth
+        .create_role(&admin, new_role(Space, "deployer", DEPLOYER))
+        .await
+        .unwrap();
+    auth.create_role(
+        &admin,
+        new_role(
+            Server,
+            "group-manager",
+            &["server.groups.read", "server.groups.manage"],
+        ),
+    )
+    .await
+    .unwrap();
+    let key = auth
+        .roles()
+        .unwrap()
+        .server_by_name("group-manager")
+        .unwrap()
+        .key
+        .clone();
+    let keeper = s.hub.user("grp", ServerRole::parse(&key).unwrap()).await;
+    let keeper = s.hub.principal(&keeper).await;
+    let narrow = s
+        .credential(&s.adm, &["server.roles.manage", "server.groups.manage"])
+        .await;
+    let admin = s.hub.principal(&s.adm).await;
+    let team = s.hub.group("team", &[]).await;
+    let node = s.hub.member_of_release(ROLES_SERIAL - 1).await;
+
+    let answers = async |actor: &crate::Principal, roles: bool| {
+        let mut messages = Vec::new();
+        let mut add = |e: openseat_types::Error| {
+            assert_eq!(e.code, ErrorCode::RoleClusterMixed, "{e}");
+            messages.push(e.message);
+        };
+        if roles {
+            add(auth
+                .create_role(actor, new_role(Space, "late", &["space.open"]))
+                .await
+                .unwrap_err());
+            add(auth
+                .update_role(
+                    actor,
+                    Space,
+                    "deployer",
+                    made.revision,
+                    permissions(DEPLOYER),
+                )
+                .await
+                .unwrap_err());
+            add(auth
+                .delete_role(actor, Space, "deployer", None, Some("viewer"))
+                .await
+                .unwrap_err());
+        }
+        add(auth
+            .set_group_role(actor, team.id, team.revision, Some("viewer"))
+            .await
+            .unwrap_err());
+        add(auth
+            .create_group_with_role(actor, "new", &[], Some("viewer"))
+            .await
+            .unwrap_err());
+        add(auth
+            .update_group_with_role(
+                actor,
+                team.id,
+                team.revision,
+                "team",
+                &[],
+                Some(Some("viewer")),
+            )
+            .await
+            .unwrap_err());
+        messages
+    };
+    for message in answers(&admin, true).await {
+        assert!(message.contains("node `old-node`"), "{message}");
+    }
+    for message in [answers(&narrow, true).await, answers(&keeper, false).await].concat() {
+        assert!(!message.contains("old-node"), "{message}");
+        assert!(message.contains("A node runs a release"), "{message}");
+    }
+    assert!(s.hub.store.leave_member(&node, false).await.unwrap());
+}

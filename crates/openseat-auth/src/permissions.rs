@@ -364,7 +364,7 @@ impl RoleSnapshot {
     }
 }
 
-fn is_admin(entry: &ServerRoleEntry) -> bool {
+pub(crate) fn is_admin(entry: &ServerRoleEntry) -> bool {
     entry.seeded && entry.key == "admin"
 }
 

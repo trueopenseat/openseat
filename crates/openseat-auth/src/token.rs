@@ -412,23 +412,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .any(|entry| entry.role().is_some());
         let (entries, roles) = self.entries_by_key(new.scopes, maker_names_a_role).await?;
         let new_entries = entries.iter().any(|entry| !entry.is_word());
-        if new_entries
-            && let Err(refused) = self
-                .require_serial_everywhere(TOKEN_SCOPES_SERIAL, "the entries of this token")
-                .await
-        {
-            // The refusal names the nodes: for who may read the status.
-            if refused.code != ErrorCode::RoleClusterMixed
-                || crate::admin::require(actor, openseat_types::permissions::Perm::ServerStatusRead)
-                    .is_ok()
-            {
-                return Err(refused);
-            }
-            return Err(Error::new(
-                ErrorCode::RoleClusterMixed,
-                "A node runs a release that cannot read the entries of this token. Ask an \
-                 administrator to finish the upgrade of every node, then try again.",
-            ));
+        if new_entries {
+            self.require_serial_everywhere(actor, TOKEN_SCOPES_SERIAL, "the entries of this token")
+                .await?;
         }
         if let Some(entry) = entries
             .iter()

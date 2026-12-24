@@ -159,14 +159,20 @@ fn parse_permissions(kind: RoleKind, given: &[String]) -> Result<PermSet> {
 impl<S: Store + Clone + 'static> Auth<S> {
     /// Refuses while a live member runs a release that cannot read roles
     /// made here (AC-27).
-    pub(crate) async fn require_roles_readable_everywhere(&self) -> Result<()> {
-        self.require_serial_everywhere(ROLES_SERIAL, "roles made here")
+    pub(crate) async fn require_roles_readable_everywhere(&self, actor: &Principal) -> Result<()> {
+        self.require_serial_everywhere(actor, ROLES_SERIAL, "roles made here")
             .await
     }
 
     /// Refuses while a live member runs a release before `serial`, which
-    /// cannot read `what`.
-    pub(crate) async fn require_serial_everywhere(&self, serial: u32, what: &str) -> Result<()> {
+    /// cannot read `what`. The names of the nodes are for who may read the
+    /// status of the Hub, with the credential in use (AC-55).
+    pub(crate) async fn require_serial_everywhere(
+        &self,
+        actor: &Principal,
+        serial: u32,
+        what: &str,
+    ) -> Result<()> {
         let members = self.inner.store.members().await.map_err(db)?;
         let old: Vec<String> = members
             .iter()
@@ -180,6 +186,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .collect();
         if old.is_empty() {
             return Ok(());
+        }
+        if require(actor, Perm::ServerStatusRead).is_err() {
+            return Err(Error::new(
+                ErrorCode::RoleClusterMixed,
+                format!(
+                    "A node runs a release that cannot read {what}. Ask an administrator to \
+                     finish the upgrade of every node, then try again."
+                ),
+            ));
         }
         Err(Error::new(
             ErrorCode::RoleClusterMixed,
@@ -361,7 +376,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// would be, with a key that is not given to anything yet.
     pub async fn check_role_create(&self, actor: &Principal, new: &NewRole) -> Result<RoleRow> {
         require(actor, Perm::ServerRolesManage)?;
-        self.require_roles_readable_everywhere().await?;
+        self.require_roles_readable_everywhere(actor).await?;
         check_role_name(&new.name).map_err(|why| invalid(format!("`{}`: {why}.", new.name)))?;
         if new.description.chars().count() > MAX_ROLE_DESCRIPTION {
             return Err(invalid(format!(
@@ -464,7 +479,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         change: &RoleChange,
     ) -> Result<PlannedChange> {
         require(actor, Perm::ServerRolesManage)?;
-        self.require_roles_readable_everywhere().await?;
+        self.require_roles_readable_everywhere(actor).await?;
         let store = &self.inner.store;
         let Some(old) = store.role_by_name(kind, name).await.map_err(db)? else {
             return Err(not_found("role with this name"));
@@ -714,7 +729,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     return Err(invalid("A role cannot replace itself."));
                 }
                 // The holders move to a role that older nodes may not read.
-                self.require_roles_readable_everywhere().await?;
+                self.require_roles_readable_everywhere(actor).await?;
                 if kind == RoleKind::Server {
                     if held.groups > 0
                         && other.key == "admin"
