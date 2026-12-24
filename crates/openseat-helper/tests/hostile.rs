@@ -24,10 +24,10 @@ use openseat_types::helper_protocol::{
     HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request,
     Response, RustPhase, RustStart, UnitInfo, UnitState, encode_frame, read_frame,
 };
-use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
+use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
-use openseat_types::spec::Limits;
+use openseat_types::spec::{Limits, VolumeMount};
 use openseat_types::units::ByteSize;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -593,6 +593,7 @@ impl Instance {
             network: Network::Deny,
             env_file: self.run_dir.join("env"),
             hub_socket_dir: None,
+            volumes: Vec::new(),
         }
     }
 
@@ -748,6 +749,7 @@ fn with_hub_socket(operation: Operation, dir: &Path) -> Operation {
             network,
             env_file,
             hub_socket_dir: Some(dir.to_owned()),
+            volumes: Vec::new(),
         },
         _ => unreachable!(),
     }
@@ -3428,6 +3430,7 @@ impl Run {
             output: true,
             env_file: self.run_dir.join("env"),
             hub_socket_dir: None,
+            volumes: Vec::new(),
         }
     }
 
@@ -7280,6 +7283,72 @@ fn the_trial_as_root_is_refused_in_an_older_version_and_with_a_name_that_leads_o
         );
     }
     assert!(!world.data.join("probes").exists(), "nothing was made");
+    world.victim.assert_untouched();
+}
+
+/// This release has no volumes yet (GX-65): every request with one is
+/// refused before anything is made or started, a start above all, whose
+/// unit would otherwise run without its volume.
+#[test]
+fn a_request_with_a_volume_is_refused_whole() {
+    let world = run_world();
+    let id = VolumeId::new();
+    let mounts = vec![VolumeMount {
+        volume_id: id,
+        target: "/mnt/shared".into(),
+        read_only: false,
+    }];
+    let mut instance = Instance::new(&world).start();
+    let mut run = Run::new(&world).start();
+    for start in [&mut instance, &mut run] {
+        match start {
+            Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } => {
+                volumes.clone_from(&mounts);
+            }
+            _ => unreachable!(),
+        }
+    }
+    for operation in [
+        instance.clone(),
+        run,
+        Operation::VolumeCreate {
+            volume_id: id,
+            quota_bytes: 1,
+            hard: false,
+        },
+        Operation::VolumeResize {
+            volume_id: id,
+            quota_bytes: 1,
+        },
+        Operation::VolumeMeasure { volume_id: id },
+        Operation::VolumeRemove { volume_id: id },
+        Operation::VolumeQuota {
+            backend: "containers".into(),
+            volume_id: id,
+            quota_bytes: 1,
+        },
+    ] {
+        world.refused(operation, HelperErrorCode::Invalid, "no volumes yet");
+    }
+    // An older version cannot carry one at all.
+    let request = Request {
+        version: 8,
+        id: 1,
+        operation: instance,
+    };
+    let caller = Caller {
+        uid: Some(HUB.uid),
+        pid: Some(1),
+    };
+    match world.helper.handle(&request, caller).outcome {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Invalid);
+            assert!(message.contains("protocol version 9"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(world.started().is_empty());
+    assert!(!world.data.join("volumes").exists(), "nothing was made");
     world.victim.assert_untouched();
 }
 

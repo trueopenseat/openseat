@@ -1,14 +1,14 @@
 //! The spec an instance is started from, and the hash that decides when
 //! running instances are replaced.
 
-use crate::id::{InstanceId, RunId, SpaceId, UserId, VersionId};
+use crate::id::{InstanceId, RunId, SpaceId, UserId, VersionId, VolumeId};
 use crate::plan::Plan;
 use crate::settings::{Identity, Network};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Limits of one instance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +37,84 @@ pub struct InstanceMetadata {
     pub user_id: Option<UserId>,
 }
 
+/// The most volumes one space may mount (GX-24).
+pub const MAX_VOLUMES: usize = 8;
+
+/// A volume an instance or a run sees (GX-64). The Hub names the volume by
+/// its id only: the backend turns the id into a directory and a group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeMount {
+    pub volume_id: VolumeId,
+    /// Where the unit sees it: a path [`check_mount_target`] accepts.
+    pub target: PathBuf,
+    pub read_only: bool,
+}
+
+/// The most components of a mount's target beneath `/mnt`.
+const MAX_TARGET_PARTS: usize = 4;
+/// The longest name of a directory on a Linux file system.
+const MAX_TARGET_PART_BYTES: usize = 255;
+
+/// Checks where a volume is mounted (GX-24): `/mnt/` and one to four
+/// components of `[a-z0-9._-]`, none starting with `.`. The path is checked
+/// as text, because the parts of a `Path` hide a doubled or a last slash.
+pub fn check_mount_target(target: &Path) -> Result<(), String> {
+    let allowed = |part: &str| {
+        !part.is_empty()
+            && part.len() <= MAX_TARGET_PART_BYTES
+            && !part.starts_with('.')
+            && part.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+    };
+    let good = target
+        .to_str()
+        .and_then(|text| text.strip_prefix("/mnt/"))
+        .is_some_and(|rest| {
+            rest.split('/').count() <= MAX_TARGET_PARTS && rest.split('/').all(allowed)
+        });
+    if good {
+        Ok(())
+    } else {
+        Err(format!(
+            "the mount path {target:?} is not a path under `/mnt` with 1 to {MAX_TARGET_PARTS} \
+             names of a-z, 0-9, `.`, `_` and `-`, none starting with `.`, for example \
+             `/mnt/shared`"
+        ))
+    }
+}
+
+/// Checks the mounts of one space together: at most [`MAX_VOLUMES`], each
+/// target as [`check_mount_target`] has it, no volume twice, and no target
+/// that is another or lies inside another, where one would hide the other.
+pub fn check_volume_mounts(volumes: &[VolumeMount]) -> Result<(), String> {
+    if volumes.len() > MAX_VOLUMES {
+        return Err(format!(
+            "{} volumes are mounted; a space mounts at most {MAX_VOLUMES}",
+            volumes.len()
+        ));
+    }
+    for (n, mount) in volumes.iter().enumerate() {
+        check_mount_target(&mount.target)?;
+        for other in &volumes[..n] {
+            let (one, two) = (mount.target.display(), other.target.display());
+            if mount.volume_id == other.volume_id {
+                return Err(format!("the volume {} is mounted twice", mount.volume_id));
+            }
+            if mount.target == other.target {
+                return Err(format!("two volumes are mounted at `{one}`"));
+            }
+            if mount.target.starts_with(&other.target) || other.target.starts_with(&mount.target) {
+                return Err(format!(
+                    "one of the mount paths `{two}` and `{one}` lies inside the other"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Everything a backend needs to start one instance. Placeholders are
 /// already replaced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +137,10 @@ pub struct InstanceSpec {
     /// that a spec without one is written as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The volumes the instance sees (GX-64), sorted by target. Left out of
+    /// the serialised spec when there are none, as the image is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeMount>,
 }
 
 /// The most a run may write to its log by default, in bytes (the runner's
@@ -116,6 +198,9 @@ pub struct RunSpec {
     /// C81). Left out when there is none, as for an instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The volumes the run sees (GX-64), as for an instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeMount>,
 }
 
 /// How a run's process ended.
@@ -278,11 +363,23 @@ pub struct SpecHashInput<'a> {
     /// images.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<&'a str>,
+    /// The volumes the instance sees (GX-64), the same as the spec's. Left
+    /// out of the hashed JSON when there are none, so that the hash of a
+    /// spec without volumes is what it was before volumes. The order they
+    /// are given in does not matter: [`spec_hash`] sorts them.
+    #[serde(skip_serializing_if = "<[VolumeMount]>::is_empty")]
+    pub volumes: &'a [VolumeMount],
 }
 
 /// The spec hash: SHA-256, as lower-case hexadecimal, over the canonical
 /// JSON of the input. Canonical means object keys sorted and no white space.
 pub fn spec_hash(input: &SpecHashInput<'_>) -> String {
+    let mut volumes = input.volumes.to_vec();
+    volumes.sort_by(|a, b| (&a.target, a.volume_id).cmp(&(&b.target, b.volume_id)));
+    let input = SpecHashInput {
+        volumes: &volumes,
+        ..input.clone()
+    };
     let value = serde_json::to_value(input).expect("a spec serialises to JSON");
     let mut canonical = Vec::new();
     write_canonical(&value, &mut canonical);
@@ -409,6 +506,7 @@ mod tests {
         secrets_revision: u64,
         environment_key: String,
         image: Option<String>,
+        volumes: Vec<VolumeMount>,
     }
 
     type Change = Box<dyn Fn(&mut Parts)>;
@@ -428,6 +526,7 @@ mod tests {
                 secrets_revision: 0,
                 environment_key: "k1".into(),
                 image: None,
+                volumes: Vec::new(),
             }
         }
 
@@ -444,6 +543,7 @@ mod tests {
                 interpreter_path: "/usr/bin/python3.13",
                 provided_env: &self.provided,
                 image: self.image.as_deref(),
+                volumes: &self.volumes,
             })
         }
     }
@@ -562,6 +662,7 @@ mod tests {
                 user_id: None,
             },
             image: None,
+            volumes: Vec::new(),
         }
     }
 
@@ -589,6 +690,7 @@ mod tests {
             state: Some("cd".repeat(32)),
             params_file: Some("{\"n\":1}".into()),
             image: None,
+            volumes: Vec::new(),
         }
     }
 
@@ -629,6 +731,206 @@ mod tests {
             serde_json::from_str::<InstanceSpec>(&old).unwrap().image,
             None
         );
+    }
+
+    /// A Python, an R, a Rust and an image spec.
+    fn parts_of_every_kind() -> [(&'static str, Parts); 4] {
+        let mut r = Parts::new();
+        r.plan.environment = EnvironmentPlan::RRenv {
+            lockfile: "renv.lock".into(),
+            r: Some("4.4".into()),
+        };
+        let mut rust = Parts::new();
+        rust.plan.environment = EnvironmentPlan::RustCargo {
+            lockfile: RUST_LOCKFILE.into(),
+            package: None,
+            bin: "app".into(),
+            features: Vec::new(),
+            default_features: true,
+            profile: "release".into(),
+            rust: None,
+            vendor: None,
+        };
+        let mut image = Parts::new();
+        image.image = Some("aa".repeat(32));
+        [
+            ("python", Parts::new()),
+            ("r", r),
+            ("rust", rust),
+            ("image", image),
+        ]
+    }
+
+    /// The hash of a run's spec as it is written.
+    fn written_hash(run: &RunSpec) -> String {
+        Sha256::digest(serde_json::to_vec(run).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Hashes written down before volumes became part of a spec (G-1,
+    /// GX-64): an upgrade replaces no instance of a space without one.
+    #[test]
+    fn the_hashes_of_specs_without_volumes_are_the_ones_of_before() {
+        let pinned = [
+            "6fccdf7322f2a580c9ce947045ea21533657dbfc8e82a512578311c0176e6d1d",
+            "a7d8c6d579d0b6e5f7ee520d11417f6297f819b8a846c4cc32b77e6a1734b01e",
+            "0277261637cb358d033db88609537e41b94a8a2941b2d198a17e4fd4d61430ef",
+            "ef2aa1e025bb2188ba6f785ad4bc9627e41dc389ca33208a4d882729848d4565",
+        ];
+        for ((kind, parts), pinned) in parts_of_every_kind().iter().zip(pinned) {
+            assert_eq!(parts.hash(), pinned, "{kind}");
+        }
+        assert_eq!(
+            written_hash(&recorded_run()),
+            "fc790dedd18fb8d5b6256e7389e5b54488a9b3c8b97df5731ff97f05cc23d62e"
+        );
+        for json in [
+            serde_json::to_string(&recorded_instance()).unwrap(),
+            serde_json::to_string(&recorded_run()).unwrap(),
+        ] {
+            assert!(!json.contains("\"volumes\""), "{json}");
+        }
+        assert!(
+            serde_json::from_str::<InstanceSpec>(
+                &serde_json::to_string(&recorded_instance()).unwrap()
+            )
+            .unwrap()
+            .volumes
+            .is_empty()
+        );
+    }
+
+    fn mount(id: u8, target: &str, read_only: bool) -> VolumeMount {
+        VolumeMount {
+            volume_id: format!("0193a5b0-0000-7000-8000-0000000000{id:02x}")
+                .parse()
+                .unwrap(),
+            target: target.into(),
+            read_only,
+        }
+    }
+
+    /// Every part of a mount is part of the hash (GX-64); the order the
+    /// mounts are given in is not.
+    #[test]
+    fn the_mounts_are_part_of_the_hash_in_no_order() {
+        let of = |volumes: Vec<VolumeMount>| {
+            let mut parts = Parts::new();
+            parts.volumes = volumes;
+            parts.hash()
+        };
+        let one = mount(1, "/mnt/shared", false);
+        let two = mount(2, "/mnt/other", true);
+        let hashes = [
+            of(Vec::new()),
+            of(vec![one.clone()]),
+            of(vec![mount(2, "/mnt/shared", false)]),
+            of(vec![mount(1, "/mnt/moved", false)]),
+            of(vec![mount(1, "/mnt/shared", true)]),
+            of(vec![one.clone(), two.clone()]),
+        ];
+        let distinct: std::collections::BTreeSet<&String> = hashes.iter().collect();
+        assert_eq!(distinct.len(), hashes.len(), "{hashes:?}");
+        assert_eq!(of(vec![one.clone(), two.clone()]), of(vec![two, one]));
+    }
+
+    #[test]
+    fn a_spec_with_volumes_names_them_and_reads_back() {
+        let spec = InstanceSpec {
+            volumes: vec![mount(1, "/mnt/shared", true)],
+            ..recorded_instance()
+        };
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(
+            text.ends_with(
+                r#","volumes":[{"volume_id":"0193a5b0-0000-7000-8000-000000000001","target":"/mnt/shared","read_only":true}]}"#
+            ),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<InstanceSpec>(&text).unwrap(), spec);
+        let run = RunSpec {
+            volumes: spec.volumes,
+            ..recorded_run()
+        };
+        let text = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<RunSpec>(&text).unwrap(), run);
+        // A mount takes nothing else, such as a source.
+        assert!(
+            serde_json::from_str::<VolumeMount>(
+                r#"{"volume_id":"0193a5b0-0000-7000-8000-000000000001","target":"/mnt/a","read_only":true,"source":"/etc"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_mount_target_is_under_mnt() {
+        for good in ["/mnt/a", "/mnt/a/b/c/d", "/mnt/x.y_z-1"] {
+            assert_eq!(check_mount_target(Path::new(good)), Ok(()), "{good}");
+        }
+        let long = format!("/mnt/{}", "a".repeat(256));
+        for bad in [
+            "",
+            "/",
+            "/mnt",
+            "/mnt/",
+            "/mnt/.",
+            "/mnt/.a",
+            "/mnt/a/.b",
+            "/mnt/../x",
+            "/mnt/a/..",
+            "/mnt/a/b/c/d/e",
+            "/mnt/A",
+            "/etc",
+            "/mntx/a",
+            "mnt/a",
+            "/mnt/a\n",
+            "/mnt/a\0",
+            "/mnt/a b",
+            "/mnt/a:b",
+            "/mnt/ä",
+            "/mnt//a",
+            "//mnt/a",
+            "/mnt/a/",
+            &long,
+        ] {
+            assert!(check_mount_target(Path::new(bad)).is_err(), "{bad:?}");
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let not_text = Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xff"));
+        assert!(check_mount_target(not_text).is_err());
+
+        // The mounts of one space together.
+        let mounts = |targets: &[&str]| -> Vec<VolumeMount> {
+            (1..)
+                .zip(targets)
+                .map(|(n, t)| mount(n, t, false))
+                .collect()
+        };
+        let eight = [
+            "/mnt/a", "/mnt/b", "/mnt/c", "/mnt/d", "/mnt/e", "/mnt/f", "/mnt/g", "/mnt/h",
+        ];
+        assert_eq!(check_volume_mounts(&[]), Ok(()));
+        assert_eq!(check_volume_mounts(&mounts(&eight)), Ok(()));
+        assert_eq!(check_volume_mounts(&mounts(&["/mnt/a", "/mnt/ab"])), Ok(()));
+        let mut nine = eight.to_vec();
+        nine.push("/mnt/i");
+        for (refused, part) in [
+            (mounts(&nine), "at most 8"),
+            (mounts(&["/mnt/a", "/mnt/a"]), "two volumes"),
+            (mounts(&["/mnt/a", "/mnt/a/b"]), "inside"),
+            (mounts(&["/mnt/a/b", "/mnt/a"]), "inside"),
+            (mounts(&["/etc"]), "under `/mnt`"),
+            (
+                vec![mount(1, "/mnt/a", false), mount(1, "/mnt/b", true)],
+                "mounted twice",
+            ),
+        ] {
+            let message = check_volume_mounts(&refused).unwrap_err();
+            assert!(message.contains(part), "`{part}` in: {message}");
+        }
     }
 
     #[test]
