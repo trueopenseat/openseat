@@ -336,6 +336,7 @@ impl World {
                     space_id: space.id,
                     principal: Principal::User(user.id),
                     role,
+                    galaxy_bound: false,
                 })
                 .await
                 .unwrap();

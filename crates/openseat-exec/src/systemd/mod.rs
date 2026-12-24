@@ -563,6 +563,7 @@ impl Backend for SystemdBackend {
             limits: spec.limits,
             network: spec.network,
             env_file: run_dir.join(ENV_FILE_NAME),
+            volumes: spec.volumes,
         };
         if let Err(e) = self.client.start(operation).await {
             let _ = runtime_dir::remove(&self.layout, &instance.instance_id);
@@ -850,6 +851,7 @@ impl Backend for SystemdBackend {
             copy: spec.work_path.is_some(),
             output: spec.output_path.is_some(),
             env_file: run_dir.join(ENV_FILE_NAME),
+            volumes: spec.volumes,
         };
         if let Err(e) = self.client.start(operation).await {
             // The helper may have given directories to the space's user
@@ -2782,6 +2784,29 @@ mod tests {
         );
         assert!(!warning.contains("shadow"), "{warning}");
         assert!(warning.contains("uid_range"), "{warning}");
+    }
+
+    /// The mounts of a spec reach the helper, in the version that has
+    /// them (GX-65); a start without any names the version it always did.
+    #[tokio::test]
+    async fn the_volumes_of_a_spec_are_sent_to_the_helper_in_version_nine() {
+        let f = fixture(UnitState::Exited);
+        let mounts = vec![openseat_types::spec::VolumeMount {
+            volume_id: openseat_types::id::VolumeId::new(),
+            target: "/mnt/shared".into(),
+            read_only: true,
+        }];
+        for (volumes, version) in [(Vec::new(), 2), (mounts, 9)] {
+            let mut spec = spec();
+            spec.volumes = volumes.clone();
+            f.backend.start(spec).await.unwrap();
+            let request = f.helper.requests.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(request.version, version);
+            match request.operation {
+                Operation::StartInstance { volumes: sent, .. } => assert_eq!(sent, volumes),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

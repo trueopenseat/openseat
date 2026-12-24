@@ -3011,6 +3011,7 @@ mod tests {
                 state: None,
                 params_file: None,
                 image: None,
+                volumes: Vec::new(),
             }
         };
         // The default: success with an index page.

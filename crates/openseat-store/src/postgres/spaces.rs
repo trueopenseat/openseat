@@ -4,8 +4,8 @@ use super::accounts::LOCK_USER;
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql};
 use crate::model::{
-    AccessRule, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
-    StoredUid,
+    AccessRule, External, Millis, Owner, Principal, Secret, SecretChange, Space, SpaceKind,
+    SpaceRole, StoredUid,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
@@ -115,7 +115,7 @@ pub(super) fn space_from(row: &PgRow) -> StoreResult<Space> {
             (Some(name), Some(id)) => Some(External { name, id }),
             _ => None,
         },
-        owner_id: parsed(row, "owner_id")?,
+        owner: Owner::User(parsed(row, "owner_id")?),
         visibility: match visibility.as_str() {
             "private" => Visibility::Private,
             "all_users" => Visibility::AllUsers,
@@ -196,6 +196,7 @@ pub(super) async fn update_with_output(
     space: &Space,
     output: Option<String>,
 ) -> TxResult<u64> {
+    let owner = space.owner.stored()?;
     let old = stored_settings(tx, &space.id.to_string()).await?;
     tx.execute(
         sql(UPDATE_SPACE_AND_OUTPUT)
@@ -204,7 +205,7 @@ pub(super) async fn update_with_output(
             .bind(space.content_type.clone())
             .bind(kind_text(space))
             .bind(space.title.clone())
-            .bind(space.owner_id.to_string())
+            .bind(owner)
             .bind(visibility_text(space.visibility))
             .bind(settings_json(space, old.as_deref()))
             .bind(space.active_version_id.map(|v| v.to_string()))
@@ -289,6 +290,7 @@ async fn revision_to_delete(tx: &mut Tx<'_>, id: &str, revision: i64) -> TxResul
 /// `update_space_moved`, as SQLite's `update_space_on`.
 pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<Space> {
     let id = space.id.to_string();
+    let owner = space.owner.stored()?;
     // The space as it was, for the variants that leave its settings.
     let before = tx.optional(sql(SPACE).bind(&id), space_from).await?;
     if let Some(before) = &before
@@ -305,7 +307,7 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
                 .bind(&space.content_type)
                 .bind(kind_text(space))
                 .bind(&space.title)
-                .bind(space.owner_id.to_string())
+                .bind(&owner)
                 .bind(visibility_text(space.visibility))
                 .bind(settings_json(space, old.as_deref()))
                 .bind(space.active_version_id.map(|v| v.to_string()))
@@ -327,7 +329,7 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
     // waiting rows, in this transaction, under the space's guard
     // (webhooks, C30).
     if let Some(before) = &before
-        && before.owner_id != space.owner_id
+        && before.owner != space.owner
     {
         super::notify::suspend_for_owner_change(tx, &id, space.updated_at).await?;
     }
@@ -352,7 +354,7 @@ impl SpaceRepo for PgStore {
             return Err(StoreError::NotFound);
         }
         let id = space.id.to_string();
-        let owner = space.owner_id.to_string();
+        let owner = space.owner.stored()?;
         with_retry!(self, "insert_space", |tx| {
             // The owner owns its external names: of two spaces claiming one
             // at once, the second finds the first's (and takes no number).
@@ -633,6 +635,7 @@ fn access_rule_from(row: &PgRow) -> StoreResult<AccessRule> {
             _ => return Err(corrupt("principal_kind")),
         },
         role: SpaceRole::from_stored(&get::<String, _>(row, "role")?),
+        galaxy_bound: false,
     })
 }
 

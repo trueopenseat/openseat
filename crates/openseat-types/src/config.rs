@@ -450,7 +450,18 @@ pub struct IsolationConfig {
     /// nodes of a cluster: it is the node's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// The first and the last group id the helper may give to volumes
+    /// (GX-66). Without it there are no volumes on `systemd`: no default
+    /// range is free on every host.
+    #[serde(
+        deserialize_with = "two_numbers_if_set",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub volume_gids: Option<IdRange>,
 }
+
+/// The first and the last id of a range.
+pub type IdRange = [u32; 2];
 
 impl IsolationConfig {
     /// The prefix of the names the `systemd` kind makes (C156(2)). The
@@ -471,12 +482,17 @@ fn two_numbers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u32; 2], D::Er
     })
 }
 
+fn two_numbers_if_set<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<IdRange>, D::Error> {
+    two_numbers(d).map(Some)
+}
+
 impl Default for IsolationConfig {
     fn default() -> Self {
         Self {
             uid_range: [61184, 65519],
             require: Protection::ALL.to_vec(),
             namespace: None,
+            volume_gids: None,
         }
     }
 }
@@ -3016,6 +3032,95 @@ pub struct SourcesConfig {
     pub follow_max_idle: Duration,
 }
 
+/// The `[storage]` table (galaxies, part A §9): where volumes are kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    /// The directory of every volume (GX-67). Absent: `volumes` in
+    /// `server.data_dir`; [`HubConfig::volumes_dir`] gives the one in use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volumes_dir: Option<PathBuf>,
+    /// Whether a volume may be made whose quota is only measured and does
+    /// not stop a program that writes (GX-29).
+    pub measured_quotas: bool,
+    /// The first and the last project id the helper may give to volumes. A
+    /// hard quota needs one.
+    #[serde(
+        deserialize_with = "two_numbers_if_set",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_ids: Option<IdRange>,
+}
+
+impl StorageConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The `[galaxies]` table (galaxies, part A §9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GalaxiesConfig {
+    /// The most galaxies on this Hub (GX-68).
+    pub max: u32,
+    /// Names no galaxy may take, besides the Hub's own reserved names
+    /// (GX-1).
+    pub reserved_names: Vec<String>,
+    /// How often a volume with a measured quota is counted (GX-29).
+    pub volume_scan_interval: Duration,
+    /// How long a deleted volume can be restored (GX-30).
+    pub volume_hold: Duration,
+    /// The bounds a new galaxy starts with (GX-49).
+    pub default_bounds: DefaultBounds,
+}
+
+impl Default for GalaxiesConfig {
+    fn default() -> Self {
+        Self {
+            max: 1000,
+            reserved_names: Vec::new(),
+            volume_scan_interval: Duration::from_mins(10),
+            volume_hold: Duration::from_mins(24 * 60),
+            default_bounds: DefaultBounds::default(),
+        }
+    }
+}
+
+impl GalaxiesConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The `[galaxies.default_bounds]` table (GX-49).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DefaultBounds {
+    pub max_spaces: u32,
+    /// At most [`MAX_GALAXY_VOLUMES`].
+    pub max_volumes: u32,
+    /// The sum of the quotas of a galaxy's volumes. 0: an administrator of
+    /// the Hub decides for each galaxy that it may have storage.
+    pub volume_quota: ByteSize,
+}
+
+impl Default for DefaultBounds {
+    fn default() -> Self {
+        Self {
+            max_spaces: 100,
+            max_volumes: 10,
+            volume_quota: ByteSize::from_bytes(0),
+        }
+    }
+}
+
+/// The most volumes a galaxy may have, whatever its bound (GX-68).
+pub const MAX_GALAXY_VOLUMES: u32 = 100;
+
+/// The shortest `galaxies.volume_scan_interval`.
+pub const MIN_VOLUME_SCAN_INTERVAL: Duration = Duration::from_mins(1);
+
 /// The shortest `sources.poll_interval`.
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_mins(1);
 
@@ -3064,6 +3169,12 @@ pub struct HubConfig {
     pub notifications: NotificationsConfig,
     pub email: EmailConfig,
     pub sources: SourcesConfig,
+    /// Where volumes are kept. Not written out at its defaults.
+    #[serde(skip_serializing_if = "StorageConfig::is_default")]
+    pub storage: StorageConfig,
+    /// Not written out at its defaults.
+    #[serde(skip_serializing_if = "GalaxiesConfig::is_default")]
+    pub galaxies: GalaxiesConfig,
     pub extensions: ExtensionsConfig,
     /// Off without the table. Not written out at its default.
     #[serde(skip_serializing_if = "DashboardConfig::is_default")]
@@ -3120,6 +3231,8 @@ impl Default for HubConfig {
             notifications: NotificationsConfig::default(),
             email: EmailConfig::default(),
             sources: SourcesConfig::default(),
+            storage: StorageConfig::default(),
+            galaxies: GalaxiesConfig::default(),
             extensions: ExtensionsConfig::default(),
             dashboard: DashboardConfig::default(),
             backends: one_systemd_backend(),
@@ -3511,6 +3624,8 @@ impl HubConfig {
         self.validate_notifications()?;
         self.validate_email()?;
         self.validate_sources()?;
+        self.validate_storage()?;
+        self.validate_galaxies()?;
         self.validate_backends()?;
         self.validate_images()?;
         self.validate_podman()?;
@@ -3596,6 +3711,93 @@ impl HubConfig {
             self.sources.follow_max_idle.as_millis() > 0,
             "sources.follow_max_idle",
             "must be longer than 0s",
+        )
+    }
+
+    /// The directory of every volume: `storage.volumes_dir`, or `volumes`
+    /// in the data directory.
+    pub fn volumes_dir(&self) -> PathBuf {
+        self.storage
+            .volumes_dir
+            .clone()
+            .unwrap_or_else(|| self.server.data_dir.join(crate::paths::VOLUMES_DIR_NAME))
+    }
+
+    fn validate_storage(&self) -> Check {
+        if let Some(dir) = &self.storage.volumes_dir {
+            let key = "storage.volumes_dir";
+            absolute(key, dir)?;
+            ensure(
+                !dir.components()
+                    .any(|part| part == std::path::Component::ParentDir),
+                key,
+                &format!("`{}` must not contain `..`", dir.display()),
+            )?;
+            // A step with root's rights writes in this directory (GX-25), so
+            // it is never one that holds the Hub's own files.
+            for (other, held) in [
+                ("server.data_dir", Some(&self.server.data_dir)),
+                ("server.keys_dir", Some(&self.server.keys_dir)),
+                ("server.state_dir", self.server.state_dir.as_ref()),
+            ] {
+                ensure(
+                    !held.is_some_and(|held| held.starts_with(dir)),
+                    key,
+                    &format!(
+                        "`{}` is {other} or holds it; choose a directory for volumes alone",
+                        dir.display()
+                    ),
+                )?;
+            }
+            ensure(
+                !dir.starts_with(&self.server.keys_dir),
+                key,
+                &format!(
+                    "`{}` lies in server.keys_dir; choose a directory for volumes alone",
+                    dir.display()
+                ),
+            )?;
+        }
+        if let Some([first, last]) = self.storage.project_ids {
+            let key = "storage.project_ids";
+            ensure(
+                first <= last,
+                key,
+                "the first id must not be higher than the last: give the lower one first, for \
+                 example [500000, 500999]",
+            )?;
+            ensure(
+                first != 0,
+                key,
+                "must not include 0, the project of every file that has none",
+            )?;
+            ensure(
+                last != u32::MAX,
+                key,
+                "must not include the reserved id 4294967295",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_galaxies(&self) -> Check {
+        let galaxies = &self.galaxies;
+        for name in &galaxies.reserved_names {
+            ensure(
+                is_dns_label(name),
+                "galaxies.reserved_names",
+                &format!("`{name}` is not a name of lower-case letters, digits and hyphens"),
+            )?;
+        }
+        ensure(
+            galaxies.volume_scan_interval >= MIN_VOLUME_SCAN_INTERVAL,
+            "galaxies.volume_scan_interval",
+            &format!("must be at least {MIN_VOLUME_SCAN_INTERVAL}"),
+        )?;
+        ensure(
+            galaxies.default_bounds.max_volumes <= MAX_GALAXY_VOLUMES,
+            "galaxies.default_bounds.max_volumes",
+            &format!("must not be higher than {MAX_GALAXY_VOLUMES}"),
         )
     }
 
@@ -3935,6 +4137,36 @@ impl HubConfig {
                 !(first..=last).contains(&reserved),
                 key,
                 &format!("must not include the reserved id {reserved}"),
+            )?;
+        }
+        if let Some([low, high]) = self.isolation.volume_gids {
+            let key = "isolation.volume_gids";
+            ensure(
+                low <= high,
+                key,
+                "the first id must not be higher than the last: give the lower one first, for \
+                 example [300000, 300999]",
+            )?;
+            ensure(
+                low >= 1000,
+                key,
+                "must not include ids below 1000, which belong to the system",
+            )?;
+            for reserved in [65_534, 65_535, u32::MAX] {
+                ensure(
+                    !(low..=high).contains(&reserved),
+                    key,
+                    &format!("must not include the reserved id {reserved}"),
+                )?;
+            }
+            // The group of a space's user has the user's number.
+            ensure(
+                high < first || last < low,
+                key,
+                &format!(
+                    "[{low}, {high}] meets isolation.uid_range, [{first}, {last}]; choose a \
+                     range outside it"
+                ),
             )?;
         }
         let mut seen = Vec::new();
@@ -6631,8 +6863,8 @@ path = "/usr/bin/python3.12"
             enabled += 1;
         }
         assert_eq!(
-            enabled, 11,
-            "host_memory, TZ, r, otlp_endpoint, state_dir, outbound_proxy, ca_file twice, port, from and fetch_timeout"
+            enabled, 12,
+            "volume_gids, host_memory, TZ, r, otlp_endpoint, state_dir, outbound_proxy, ca_file twice, port, from and fetch_timeout"
         );
 
         let both = EXAMPLE
@@ -7649,6 +7881,176 @@ path = "/usr/bin/python3.12"
         refused(&range(1000, 4_294_967_296), "line", "");
     }
 
+    #[test]
+    fn the_new_sections_are_optional_and_checked() {
+        // Today's file parses to the defaults, and they are not written.
+        for text in [MINIMAL, EXAMPLE] {
+            let config = HubConfig::parse(text).unwrap();
+            assert_eq!(config.storage, StorageConfig::default());
+            assert_eq!(config.galaxies, GalaxiesConfig::default());
+            assert_eq!(config.isolation.volume_gids, None);
+            let written = toml::to_string(&config).unwrap();
+            for name in ["storage", "galaxies", "volume_gids"] {
+                assert!(!written.contains(name), "{name}: {written}");
+            }
+        }
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        assert_eq!(config.storage.volumes_dir, None);
+        assert_eq!(config.volumes_dir(), Path::new("/var/lib/openseat/volumes"));
+        assert!(!config.storage.measured_quotas);
+        assert_eq!(config.storage.project_ids, None);
+        assert_eq!(config.galaxies.max, 1000);
+        assert!(config.galaxies.reserved_names.is_empty());
+        assert_eq!(config.galaxies.volume_scan_interval.to_string(), "10m");
+        assert_eq!(config.galaxies.volume_hold, "24h".parse().unwrap());
+        let bounds = &config.galaxies.default_bounds;
+        assert_eq!((bounds.max_spaces, bounds.max_volumes), (100, 10));
+        assert_eq!(bounds.volume_quota, ByteSize::from_bytes(0));
+
+        // Every key set, and written back.
+        let text = with("isolation", "volume_gids = [300000, 300999]")
+            + r#"
+[storage]
+volumes_dir = "/data/volumes"
+measured_quotas = true
+project_ids = [500000, 500999]
+
+[galaxies]
+max = 5
+reserved_names = ["finance"]
+volume_scan_interval = "1h"
+volume_hold = "2d"
+
+[galaxies.default_bounds]
+max_spaces = 3
+max_volumes = 100
+volume_quota = "200GiB"
+"#;
+        let config = HubConfig::parse(&text).unwrap();
+        assert_eq!(config.isolation.volume_gids, Some([300_000, 300_999]));
+        assert_eq!(config.volumes_dir(), Path::new("/data/volumes"));
+        assert_eq!(config.storage.project_ids, Some([500_000, 500_999]));
+        assert_eq!(config.galaxies.reserved_names, ["finance"]);
+        assert_eq!(
+            config.galaxies.default_bounds.volume_quota,
+            ByteSize::from_gib(200)
+        );
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&written).unwrap(), config);
+
+        // One key alone leaves the others at their defaults.
+        let config = HubConfig::parse(&with("galaxies.default_bounds", "max_spaces = 7")).unwrap();
+        assert_eq!(config.galaxies.max, 1000);
+        assert_eq!(config.galaxies.default_bounds.max_volumes, 10);
+
+        for (table, line, key, part) in [
+            (
+                "storage",
+                "volumes_dir = \"v\"",
+                "storage.volumes_dir",
+                "absolute",
+            ),
+            (
+                "storage",
+                "volumes_dir = \"/a/../b\"",
+                "storage.volumes_dir",
+                "..",
+            ),
+            (
+                "storage",
+                "volumes_dir = \"/\"",
+                "storage.volumes_dir",
+                "holds",
+            ),
+            (
+                "storage",
+                "volumes_dir = \"/var/lib\"",
+                "storage.volumes_dir",
+                "holds",
+            ),
+            (
+                "storage",
+                "volumes_dir = \"/var/lib/openseat\"",
+                "storage.volumes_dir",
+                "holds",
+            ),
+            (
+                "storage",
+                "volumes_dir = \"/etc/openseat/keys/v\"",
+                "storage.volumes_dir",
+                "server.keys_dir",
+            ),
+            (
+                "storage",
+                "project_ids = [0, 9]",
+                "storage.project_ids",
+                "0",
+            ),
+            (
+                "storage",
+                "project_ids = [9, 8]",
+                "storage.project_ids",
+                "lower",
+            ),
+            (
+                "storage",
+                "project_ids = [9, 4294967295]",
+                "storage.project_ids",
+                "4294967295",
+            ),
+            ("storage", "project_ids = [9]", "line", "two numbers"),
+            ("storage", "size = 1", "size", "unknown field"),
+            ("galaxies", "maximum = 1", "maximum", "unknown field"),
+            (
+                "galaxies",
+                "reserved_names = [\"Finance\"]",
+                "galaxies.reserved_names",
+                "Finance",
+            ),
+            (
+                "galaxies",
+                "volume_scan_interval = \"59s\"",
+                "galaxies.volume_scan_interval",
+                "1m",
+            ),
+            (
+                "galaxies.default_bounds",
+                "max_volumes = 101",
+                "galaxies.default_bounds.max_volumes",
+                "100",
+            ),
+            (
+                "galaxies.default_bounds",
+                "max_members = 1",
+                "max_members",
+                "unknown field",
+            ),
+        ] {
+            refused(&with(table, line), key, part);
+        }
+        for (range, part) in [
+            ("[999, 2000]", "below 1000"),
+            ("[2000, 1999]", "lower"),
+            ("[65534, 65534]", "65534"),
+            ("[65535, 70000]", "65535"),
+            ("[300000, 4294967295]", "4294967295"),
+            // Each way to meet the default `uid_range`, [61184, 65519].
+            ("[61000, 61184]", "isolation.uid_range"),
+            ("[65519, 65530]", "isolation.uid_range"),
+            ("[62000, 62001]", "isolation.uid_range"),
+            ("[60000, 65530]", "isolation.uid_range"),
+        ] {
+            refused(
+                &with("isolation", &format!("volume_gids = {range}")),
+                "isolation.volume_gids",
+                part,
+            );
+        }
+        for good in ["[61000, 61183]", "[65520, 65533]", "[300000, 300000]"] {
+            HubConfig::parse(&with("isolation", &format!("volume_gids = {good}"))).unwrap();
+        }
+    }
+
     /// C156(1): the key is absent by default, and a value that cannot be
     /// part of a unit name, an account name and a path is refused when the
     /// configuration is read.
@@ -8555,7 +8957,7 @@ path = "/usr/bin/python3.12"
             "client_secret_file",
             "tls_client_key",
         ];
-        const NOT_CREDENTIALS: [&str; 14] = [
+        const NOT_CREDENTIALS: [&str; 15] = [
             "tls_cert",
             "cert",
             "ca_file",
@@ -8574,6 +8976,8 @@ path = "/usr/bin/python3.12"
             "socket",
             // The directory of the member's lock (C116(3)).
             "runtime_dir",
+            // What spaces keep in their volumes (GX-67).
+            "volumes_dir",
         ];
         let example = include_str!("../hub.example.toml");
         let mut seen = Vec::new();

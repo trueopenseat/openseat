@@ -8,7 +8,7 @@ use openseat_deploy::Counters;
 use openseat_dispatch::InstanceState;
 use openseat_exec::fake::{Behaviour, Call};
 use openseat_exec::{Capabilities, Established};
-use openseat_store::model::{DeploymentState, EnvironmentState};
+use openseat_store::model::{DeploymentState, EnvironmentState, Owner};
 use openseat_store::repo::{DeploymentRepo, EnvironmentRepo, SpaceRepo};
 use openseat_types::api::Phase;
 use openseat_types::api::deployments::{DeploymentLogEvent, PhaseStatus};
@@ -28,7 +28,7 @@ async fn a_first_deployment_goes_through_every_state_and_serves() {
         .await
         .unwrap();
     assert!(created);
-    assert_eq!(space.owner_id, hub.user);
+    assert_eq!(space.owner, Owner::User(hub.user));
     assert_eq!(space.visibility, Visibility::Private);
     // Asking again finds the same space and creates nothing.
     let (again, created) = hub

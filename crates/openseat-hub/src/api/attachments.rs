@@ -1,7 +1,7 @@
 //! Attaching integrations to spaces, the owner's approval and viewers'
 //! grants (stage 2b, milestone 2b.3).
 
-use super::{ApiResult, Caller, Json, no_content, ok, user_name};
+use super::{ApiResult, Caller, Json, no_content, ok, owned_elsewhere, owner_name, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -46,7 +46,7 @@ pub async fn grant_out(app: &App, g: &model::Grant) -> ApiResult<Grant> {
     Ok(Grant {
         id: g.id.to_string(),
         space: space.map(|s| s.name.to_string()).unwrap_or_default(),
-        owner: user_name(app, g.owner_id).await,
+        owner: owner_name(app, g.owner).await,
         integration: integration.map(|i| i.name).unwrap_or_default(),
         account,
         account_id: g.account_id.clone(),
@@ -201,9 +201,13 @@ pub async fn attach_noting(
                     space.name
                 )));
             }
+            let Some(owner) = space.owner.user() else {
+                // GX0: A5. Nobody's account stands behind the space.
+                return Err(owned_elsewhere(&space).into());
+            };
             let connected = app
                 .store
-                .connection(space.owner_id, integration.id)
+                .connection(owner, integration.id)
                 .await?
                 .is_some_and(|c| c.state == ConnectionState::Ok);
             if !connected {
@@ -418,7 +422,9 @@ pub async fn approval_out(
             names,
             // What the owner approved, only if it was this owner.
             approved_backend: match part {
-                approval::Part::Backend if approved.by == Some(space.owner_id) => {
+                approval::Part::Backend
+                    if approved.by.is_some_and(|by| space.owner.is_user(by)) =>
+                {
                     approved.backend.clone()
                 }
                 _ => None,

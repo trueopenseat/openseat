@@ -996,7 +996,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
             return None;
         }
-        (stored.owner_id == user).then(|| APPROVAL_NOT_RECORDED.to_owned())
+        stored
+            .owner
+            .is_user(user)
+            .then(|| APPROVAL_NOT_RECORDED.to_owned())
     }
 
     /// What a change says besides its error: for now, that the owner's

@@ -274,6 +274,7 @@ impl SpecTemplate for Template {
                 user_id: None,
             },
             image: self.image.clone(),
+            volumes: Vec::new(),
         })
     }
 }
@@ -334,6 +335,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         interpreter_path: &interpreter_text,
         provided_env: &hashed_env,
         image: inputs.image.as_deref(),
+        volumes: &[],
     });
 
     let r = match inputs.plan.environment {
@@ -605,6 +607,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         state: None,
         params_file: params_file.map(|(_, json)| json),
         image: inputs.image,
+        volumes: Vec::new(),
     })
 }
 

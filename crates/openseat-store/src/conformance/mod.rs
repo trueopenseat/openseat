@@ -30,8 +30,8 @@ pub mod types;
 use crate::model::{
     Address, AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
     ContentSessionId, Deployment, DeploymentState, DeviceCode, DeviceCodeId, DeviceCodeState,
-    Environment, EnvironmentKind, EnvironmentState, Group, LOCAL_SOURCE, ServerRole, Session,
-    SessionAddress, Space, SpaceKind, Token, User, Version,
+    Environment, EnvironmentKind, EnvironmentState, Group, LOCAL_SOURCE, Owner, ServerRole,
+    Session, SessionAddress, Space, SpaceKind, Token, User, Version,
 };
 use crate::repo::Store;
 use openseat_types::api::addresses::AddressKind;
@@ -94,6 +94,11 @@ where
 {
     boxed(crud::users, &open().await).await;
     boxed(crud::spaces, &open().await).await;
+    boxed(
+        crud::an_owner_that_is_no_user_is_not_stored_by_this_release,
+        &open().await,
+    )
+    .await;
     boxed(crud::addresses, &open().await).await;
     boxed(crud::content_sessions_of_addresses, &open().await).await;
     boxed(crud::leases, &open().await).await;
@@ -973,7 +978,7 @@ pub fn space(name: &str, owner: &User) -> Space {
         kind: SpaceKind::Service,
         title: None,
         external: None,
-        owner_id: owner.id,
+        owner: Owner::User(owner.id),
         visibility: Visibility::Private,
         settings: SpaceSettings::default(),
         active_version_id: None,

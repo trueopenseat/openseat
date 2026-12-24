@@ -3,7 +3,7 @@
 
 use super::{T0, space, user};
 use crate::model::{
-    NotifyCaps, NotifyEnqueued, NotifySealed, NotifyWait, Space, SpaceNotify, User,
+    NotifyCaps, NotifyEnqueued, NotifySealed, NotifyWait, Owner, Space, SpaceNotify, User,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hooks::{NotifyCap, NotifyOn, NotifySuspended};
@@ -23,7 +23,7 @@ pub fn notify_of(space: &Space, by: &User) -> SpaceNotify {
         secret_ciphertext: vec![4, 5, 6],
         on: NotifyOn::Failure,
         set_by: Some(by.id),
-        owner_id: space.owner_id,
+        owner: space.owner,
         suspended: None,
         failures: 0,
         next_attempt_at: 0,
@@ -60,6 +60,14 @@ pub async fn a_notification_is_set_and_cleared<S: Store>(store: &S) {
     store.insert_user(&ada).await.unwrap();
     let report = space("report", &ada);
     store.insert_space(&report).await.unwrap();
+    assert_eq!(store.notify(report.id).await.unwrap(), None);
+    // An owner that is no account is not stored by this release.
+    let mut elsewhere = notify_of(&report, &ada);
+    elsewhere.owner = Owner::Unknown;
+    assert!(matches!(
+        store.put_notify(&elsewhere, 0, NotifyWait::Keep).await,
+        Err(StoreError::Invalid(_))
+    ));
     assert_eq!(store.notify(report.id).await.unwrap(), None);
 
     // A first write expects no row; the revision starts at 1.
@@ -470,13 +478,17 @@ pub async fn a_change_of_owner_suspends_the_notification<S: Store>(store: &S) {
 
     // A change of owner suspends it and deletes the rows, in the same write.
     let mut moved = retitled.clone();
-    moved.owner_id = bob.id;
+    moved.owner = Owner::User(bob.id);
     moved.updated_at = T0 + 3;
     store.update_space(&moved).await.unwrap();
     let suspended = store.notify(a.id).await.unwrap().unwrap();
     assert_eq!(suspended.suspended, Some(NotifySuspended::OwnerChanged));
     assert_eq!(suspended.revision, put.revision + 1);
-    assert_eq!(suspended.owner_id, ada.id, "the owner it was set under");
+    assert_eq!(
+        suspended.owner,
+        Owner::User(ada.id),
+        "the owner it was set under"
+    );
     assert!(store.notify_rows(a.id).await.unwrap().is_empty());
     // A suspended notification takes no rows and is never due.
     let out = store
@@ -506,7 +518,7 @@ pub async fn a_change_of_owner_suspends_the_notification<S: Store>(store: &S) {
         .await
         .unwrap();
     assert_eq!(lifted.suspended, None);
-    assert_eq!(lifted.owner_id, bob.id);
+    assert_eq!(lifted.owner, Owner::User(bob.id));
 }
 
 pub async fn the_rows_of_a_space_go_with_it<S: Store>(store: &S) {
@@ -662,7 +674,7 @@ pub async fn a_notification_is_written_for_the_spaces_owner<S: Store>(store: &S)
     // given to bob meanwhile.
     let for_ada = notify_of(&report, &ada);
     let mut moved = store.space(report.id).await.unwrap().unwrap();
-    moved.owner_id = bob.id;
+    moved.owner = Owner::User(bob.id);
     moved.updated_at = T0 + 1;
     store.update_space(&moved).await.unwrap();
     assert_eq!(
@@ -693,7 +705,7 @@ pub async fn an_activation_that_changes_the_owner_suspends_the_notification<S: S
         .await
         .unwrap();
     let mut moved = store.space(a.id).await.unwrap().unwrap();
-    moved.owner_id = bob.id;
+    moved.owner = Owner::User(bob.id);
     moved.updated_at = T0 + 2;
     store.activate_job_version(&moved, None).await.unwrap();
     let after = store.notify(a.id).await.unwrap().unwrap();

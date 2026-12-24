@@ -100,6 +100,10 @@ uuid_id! {
     ForeignBundleId;
     /// A rebuild of spaces (stage 4).
     RebuildId;
+    /// A galaxy: what owns spaces that are no account's (galaxies, GX-5).
+    GalaxyId;
+    /// A volume of a galaxy (galaxies, GX-23).
+    VolumeId;
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";

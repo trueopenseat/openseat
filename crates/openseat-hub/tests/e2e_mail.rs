@@ -294,6 +294,7 @@ impl World {
                     space_id: space.id,
                     principal,
                     role,
+                    galaxy_bound: false,
                 })
                 .await
                 .unwrap();

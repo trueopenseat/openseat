@@ -5,8 +5,8 @@ use super::{
     repeated_insert,
 };
 use crate::model::{
-    AccessRule, BackendFacts, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind,
-    SpaceRole, StoredUid,
+    AccessRule, BackendFacts, External, Millis, Owner, Principal, Secret, SecretChange, Space,
+    SpaceKind, SpaceRole, StoredUid,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
@@ -54,7 +54,7 @@ pub(super) fn space_from(row: &SqliteRow) -> StoreResult<Space> {
             (Some(name), Some(id)) => Some(External { name, id }),
             _ => None,
         },
-        owner_id: parsed(row, "owner_id")?,
+        owner: Owner::User(parsed(row, "owner_id")?),
         visibility: match visibility.as_str() {
             "private" => Visibility::Private,
             "all_users" => Visibility::AllUsers,
@@ -119,8 +119,9 @@ pub(super) async fn stored_settings(
 
 /// The update of every column a space's own row holds, with the pointer
 /// to its output: the caller binds the output, the id and the revision.
-pub(super) fn update_query(space: &Space, settings: String) -> super::Query<'static> {
-    sqlx::query(
+pub(super) fn update_query(space: &Space, settings: String) -> StoreResult<super::Query<'static>> {
+    let owner = space.owner.stored()?;
+    Ok(sqlx::query(
         "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
             kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
             active_version_id = ?, secrets_revision = ?, node_id = ?, current_output_id = ?
@@ -131,12 +132,12 @@ pub(super) fn update_query(space: &Space, settings: String) -> super::Query<'sta
     .bind(space.content_type.clone())
     .bind(kind_text(space))
     .bind(space.title.clone())
-    .bind(space.owner_id.to_string())
+    .bind(owner)
     .bind(visibility_text(space.visibility))
     .bind(settings)
     .bind(space.active_version_id.map(|v| v.to_string()))
     .bind(space.secrets_revision)
-    .bind(space.node_id.clone())
+    .bind(space.node_id.clone()))
 }
 
 /// Refuses, with [`StoreError::NotFound`], a write that makes active a
@@ -177,6 +178,7 @@ impl SqliteStore {
         tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
         space: &Space,
     ) -> StoreResult<Space> {
+        let owner = space.owner.stored()?;
         // The space as it was, for the variants that leave its settings.
         let before = fetch_opt(
             sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(space.id.to_string()),
@@ -201,7 +203,7 @@ impl SqliteStore {
         .bind(&space.content_type)
         .bind(kind_text(space))
         .bind(&space.title)
-        .bind(space.owner_id.to_string())
+        .bind(owner)
         .bind(visibility_text(space.visibility))
         .bind(settings_json(space, old.as_deref()))
         .bind(space.active_version_id.map(|v| v.to_string()))
@@ -227,7 +229,7 @@ impl SqliteStore {
         // A change of owner suspends the space's notification and deletes
         // its waiting rows, in this transaction (webhooks, C30).
         if let Some(before) = &before
-            && before.owner_id != space.owner_id
+            && before.owner != space.owner
         {
             super::notify::suspend_for_owner_change(tx, &space.id.to_string(), space.updated_at)
                 .await?;
@@ -253,6 +255,7 @@ impl SpaceRepo for SqliteStore {
         if space.active_version_id.is_some() {
             return Err(StoreError::NotFound);
         }
+        let owner = space.owner.stored()?;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
             .bind(space.id.to_string())
@@ -279,7 +282,7 @@ impl SpaceRepo for SqliteStore {
                     let taken: Option<i64> = sqlx::query_scalar(
                         "SELECT 1 FROM spaces WHERE owner_id = ? AND external_name = ?",
                     )
-                    .bind(space.owner_id.to_string())
+                    .bind(&owner)
                     .bind(&external.name)
                     .fetch_optional(&mut *tx)
                     .await
@@ -312,7 +315,7 @@ impl SpaceRepo for SqliteStore {
         .bind(&space.content_type)
         .bind(kind_text(space))
         .bind(&space.title)
-        .bind(space.owner_id.to_string())
+        .bind(&owner)
         .bind(visibility_text(space.visibility))
         .bind(settings_json(space, None))
         .bind(space.active_version_id.map(|v| v.to_string()))
@@ -680,6 +683,7 @@ fn access_rule_from(row: &SqliteRow) -> StoreResult<AccessRule> {
             _ => return Err(corrupt("principal_kind", &kind)),
         },
         role: SpaceRole::from_stored(&get::<String>(row, "role")?),
+        galaxy_bound: false,
     })
 }
 

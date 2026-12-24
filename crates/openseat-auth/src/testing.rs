@@ -8,8 +8,8 @@ use crate::{Auth, AuthConfig, Clock, Principal, SpaceOrigins};
 use openseat_secrets::Keys;
 use openseat_store::HubStore;
 use openseat_store::model::{
-    AccessRule, Address, ContentSession, Group, Millis, Principal as RulePrincipal, ServerRole,
-    Session, Space, SpaceKind, SpaceRole, Token, User,
+    AccessRule, Address, ContentSession, Group, Millis, Owner, Principal as RulePrincipal,
+    ServerRole, Session, Space, SpaceKind, SpaceRole, Token, User,
 };
 use openseat_store::repo::{
     AccessRepo, AddressRepo, GroupRepo, SpaceRepo, StoreError, StoreResult, UserRepo,
@@ -307,7 +307,7 @@ impl Hub {
             content_type: "fastapi".to_owned(),
             kind: SpaceKind::Service,
             title: None,
-            owner_id: owner.id,
+            owner: Owner::User(owner.id),
             visibility,
             settings: SpaceSettings::default(),
             active_version_id: None,
@@ -385,6 +385,7 @@ impl Hub {
                 space_id: space.id,
                 principal,
                 role,
+                galaxy_bound: false,
             })
             .await
             .unwrap();

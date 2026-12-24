@@ -2410,7 +2410,7 @@ mod naive {
             kind: openseat_store::model::SpaceKind::Service,
             title: None,
             external: None,
-            owner_id: owner.id,
+            owner: openseat_store::model::Owner::User(owner.id),
             visibility: openseat_types::project::Visibility::Private,
             settings: Default::default(),
             active_version_id: None,

@@ -56,6 +56,7 @@ pub fn test_spec(command: Vec<String>, env: BTreeMap<String, String>) -> Instanc
             user_id: None,
         },
         image: None,
+        volumes: Vec::new(),
     }
 }
 
