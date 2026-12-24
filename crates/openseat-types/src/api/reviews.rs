@@ -7,8 +7,10 @@ use super::access::AccessRule;
 use super::backends::BackendState;
 use super::hub_socket::AttachedAs;
 use super::integrations::{CreateIntegration, UpdateIntegration};
-use super::{Method, Route, ServerRole, Timestamp};
+use super::roles::{CreateRole, UpdateRole};
+use super::{Method, Route, Timestamp};
 use crate::id::SpaceName;
+use crate::permissions::RoleKind;
 use crate::project::Visibility;
 use crate::schedule::Missed;
 use crate::settings::SpaceSettings;
@@ -161,18 +163,19 @@ pub enum ReviewChange {
     /// line, since each shows a secret once.
     NotifyClear {},
     /// An account created (`POST /users`): its name, its email address if it
-    /// has one, and its role. The one-time password is shown once, on the
-    /// Hub's page after the review is agreed to. Strong. The only change of
-    /// its review, which names no space.
+    /// has one, and its role: any server role, by its name. The one-time
+    /// password is shown once, on the Hub's page after the review is agreed
+    /// to. Strong. The only change of its review, which names no space.
     UserCreate {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         email: Option<String>,
-        role: ServerRole,
+        role: String,
     },
-    /// An account's role changed (`PATCH /users/{name}`). Strong. The only
-    /// change of its review, which names no space.
-    UserRole { name: String, role: ServerRole },
+    /// An account's role changed to any server role, by its name (`PATCH
+    /// /users/{name}`). Strong. The only change of its review, which names no
+    /// space.
+    UserRole { name: String, role: String },
     /// An account disabled, which ends its sessions (`PATCH /users/{name}`
     /// with `disabled`). Strong. The only change of its review.
     UserDisable { name: String },
@@ -227,11 +230,41 @@ pub enum ReviewChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<Duration>,
     },
+    /// A role made (`POST /roles`), as the route takes it. Strong. The only
+    /// change of its review, which names no space.
+    RoleCreate { role: CreateRole },
+    /// A role changed (`PATCH /roles/{kind}/{name}`), as the route takes it:
+    /// a field that is absent is kept, and `every_space: null` clears it.
+    /// `revision` is the one the person saw: the review is refused if the
+    /// role has another. Strong. The only change of its review.
+    RoleUpdate {
+        role_kind: RoleKind,
+        name: String,
+        revision: i64,
+        update: UpdateRole,
+    },
+    /// A role deleted (`DELETE /roles/{kind}/{name}`), with the role that
+    /// takes its place where it is held. The tokens that follow it are
+    /// revoked. Strong. The only change of its review.
+    RoleDelete {
+        role_kind: RoleKind,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_with: Option<String>,
+    },
+    /// The server role of a group (`role` of `PUT /groups/{name}`), by its
+    /// name; `null` or absent takes the role away. Strong. The only change of
+    /// its review.
+    GroupRole {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
 }
 
 impl ReviewChange {
-    /// Whether the change is to an account, a group, an integration or a
-    /// backend of the Hub, which a review of its own holds, and not to a
+    /// Whether the change is to an account, a group, a role, an integration, a
+    /// backend or a node of the Hub, which a review of its own holds, and not to a
     /// space (D4a, D4b).
     pub fn is_administration(&self) -> bool {
         matches!(
@@ -249,6 +282,10 @@ impl ReviewChange {
                 | Self::IntegrationDelete { .. }
                 | Self::BackendState { .. }
                 | Self::NodeDrain { .. }
+                | Self::RoleCreate { .. }
+                | Self::RoleUpdate { .. }
+                | Self::RoleDelete { .. }
+                | Self::GroupRole { .. }
         )
     }
 }
@@ -425,6 +462,34 @@ impl std::fmt::Debug for ReviewChange {
                 .field("name", name)
                 .field("deadline", deadline)
                 .finish(),
+            Self::RoleCreate { role } => f.debug_struct("RoleCreate").field("role", role).finish(),
+            Self::RoleUpdate {
+                role_kind,
+                name,
+                revision,
+                update,
+            } => f
+                .debug_struct("RoleUpdate")
+                .field("role_kind", role_kind)
+                .field("name", name)
+                .field("revision", revision)
+                .field("update", update)
+                .finish(),
+            Self::RoleDelete {
+                role_kind,
+                name,
+                replace_with,
+            } => f
+                .debug_struct("RoleDelete")
+                .field("role_kind", role_kind)
+                .field("name", name)
+                .field("replace_with", replace_with)
+                .finish(),
+            Self::GroupRole { name, role } => f
+                .debug_struct("GroupRole")
+                .field("name", name)
+                .field("role", role)
+                .finish(),
         }
     }
 }
@@ -433,9 +498,9 @@ impl std::fmt::Debug for ReviewChange {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareReview {
-    /// The space every change is to. Absent for a review of an account or a
-    /// group of the Hub (D4a), which holds one such change and names no
-    /// space; a review of a space names it.
+    /// The space every change is to. Absent for a review of an account, a
+    /// group or a role of the Hub (D4a), which holds one such change and names
+    /// no space; a review of a space names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<SpaceName>,
     /// One to [`MAX_CHANGES`] changes, made in this order.
@@ -479,9 +544,10 @@ pub enum ObjectKind {
     Integration,
     Backend,
     Node,
+    Role,
 }
 
-/// The account or group a review of administration is of, by kind and name.
+/// The account, group or other object a review of administration is of, by kind and name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewObject {
     pub kind: ObjectKind,
@@ -686,7 +752,7 @@ mod tests {
             ReviewChange::UserCreate {
                 name: "dana".to_owned(),
                 email: Some("dana@example.com".to_owned()),
-                role: ServerRole::Publisher,
+                role: "publisher".to_owned(),
             }
         );
         assert_eq!(serde_json::to_value(&read).unwrap(), create);
@@ -751,6 +817,123 @@ mod tests {
                 .unwrap()
                 .contains_key("space")
         );
+    }
+
+    #[test]
+    fn a_change_of_a_role_has_the_shape_of_its_route() {
+        let role = serde_json::json!({
+            "kind": "space", "name": "deployer", "description": "Deploys.",
+            "permissions": ["space.open", "space.deploy"]
+        });
+        let create = serde_json::json!({ "kind": "role_create", "role": role });
+        let read = serde_json::from_value::<ReviewChange>(create.clone()).unwrap();
+        assert_eq!(
+            read,
+            ReviewChange::RoleCreate {
+                role: serde_json::from_value::<CreateRole>(role).unwrap()
+            }
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), create);
+        assert!(read.is_administration());
+
+        let update = serde_json::json!({
+            "kind": "role_update", "role_kind": "server", "name": "auditor", "revision": 3,
+            "update": { "permissions": ["server.events.read"], "every_space": null }
+        });
+        let read = serde_json::from_value::<ReviewChange>(update.clone()).unwrap();
+        assert_eq!(
+            read,
+            ReviewChange::RoleUpdate {
+                role_kind: RoleKind::Server,
+                name: "auditor".to_owned(),
+                revision: 3,
+                update: UpdateRole {
+                    permissions: Some(vec!["server.events.read".to_owned()]),
+                    // `null` clears it: not the same as absent.
+                    every_space: Some(None),
+                    ..UpdateRole::default()
+                },
+            }
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), update);
+        assert!(read.is_administration());
+
+        for replace_with in [None, Some("viewer")] {
+            let mut body = serde_json::json!({
+                "kind": "role_delete", "role_kind": "space", "name": "deployer"
+            });
+            if let Some(other) = replace_with {
+                body["replace_with"] = serde_json::json!(other);
+            }
+            let read = serde_json::from_value::<ReviewChange>(body.clone()).unwrap();
+            assert_eq!(
+                read,
+                ReviewChange::RoleDelete {
+                    role_kind: RoleKind::Space,
+                    name: "deployer".to_owned(),
+                    replace_with: replace_with.map(str::to_owned),
+                }
+            );
+            assert_eq!(serde_json::to_value(&read).unwrap(), body);
+            assert!(read.is_administration());
+        }
+
+        for (body, role) in [
+            (
+                serde_json::json!({ "role": "publisher" }),
+                Some("publisher"),
+            ),
+            (serde_json::json!({ "role": null }), None),
+            (serde_json::json!({}), None),
+        ] {
+            let mut body = body;
+            body["kind"] = serde_json::json!("group_role");
+            body["name"] = serde_json::json!("team");
+            let read = serde_json::from_value::<ReviewChange>(body).unwrap();
+            assert_eq!(
+                read,
+                ReviewChange::GroupRole {
+                    name: "team".to_owned(),
+                    role: role.map(str::to_owned),
+                }
+            );
+            assert!(read.is_administration());
+        }
+
+        for odd in [
+            serde_json::json!({ "kind": "group_role", "name": "team", "x": 1 }),
+            serde_json::json!({ "kind": "role_delete", "role_kind": "space", "name": "a", "x": 1 }),
+            serde_json::json!({ "kind": "role_delete", "role_kind": "other", "name": "a" }),
+            // The revision the person saw is not left out.
+            serde_json::json!({ "kind": "role_update", "role_kind": "space", "name": "a",
+                                "update": {} }),
+            serde_json::json!({ "kind": "role_update", "role_kind": "space", "name": "a",
+                                "revision": 1, "update": { "x": 1 } }),
+            serde_json::json!({ "kind": "role_create",
+                                "role": { "kind": "space", "name": "a", "permissions": [], "x": 1 } }),
+        ] {
+            assert!(
+                serde_json::from_value::<ReviewChange>(odd.clone()).is_err(),
+                "{odd}"
+            );
+        }
+        assert_eq!(serde_json::to_value(ObjectKind::Role).unwrap(), "role");
+    }
+
+    #[test]
+    fn the_old_words_of_a_role_read_as_before() {
+        for word in ["viewer", "publisher", "admin", "log-auditors"] {
+            let body = serde_json::json!({ "kind": "user_role", "name": "x", "role": word });
+            let read = serde_json::from_value::<ReviewChange>(body.clone()).unwrap();
+            assert_eq!(
+                read,
+                ReviewChange::UserRole {
+                    name: "x".to_owned(),
+                    role: word.to_owned(),
+                }
+            );
+            assert_eq!(serde_json::to_value(&read).unwrap(), body);
+        }
     }
 
     #[test]

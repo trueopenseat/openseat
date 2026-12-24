@@ -207,7 +207,7 @@ pub async fn delete(
     let kind = kind_of(&kind)?;
     let mut moved = app
         .auth
-        .delete_role(&caller.p, kind, &name, query.replace_with.as_deref())
+        .delete_role(&caller.p, kind, &name, None, query.replace_with.as_deref())
         .await?;
     // Whose tokens they were is for who manages tokens; the count is for
     // whoever deletes.

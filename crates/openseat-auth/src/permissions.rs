@@ -237,6 +237,14 @@ impl RoleSnapshot {
         self.space.values().find(|entry| entry.name == name)
     }
 
+    /// How many roles of the kind there are, the seeded ones included.
+    pub(crate) fn count(&self, kind: RoleKind) -> usize {
+        match kind {
+            RoleKind::Server => self.server.len(),
+            RoleKind::Space => self.space.len(),
+        }
+    }
+
     /// Whether a group's `admin` role counts (`auth.groups_may_hold_admin`).
     pub fn admin_by_group(&self) -> bool {
         self.admin_by_group

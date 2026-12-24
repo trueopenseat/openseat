@@ -115,14 +115,37 @@ impl<S: Store + Clone + 'static> Auth<S> {
         email: Option<&str>,
         role: ServerRole,
     ) -> Result<OneTimePassword> {
-        require(actor, Perm::ServerUsersManage)?;
-        self.require_give_server(actor, role, "user.create", name)?;
+        self.check_new_user(actor, name, role).await?;
         let created = self.insert_user(name, email, role).await?;
         self.record(
             self.event_by("user.created", actor)
                 .detail(json!({ "user": created.user.name, "role": role.as_str() })),
         );
         Ok(created)
+    }
+
+    /// Whether the account's password could be replaced: every refusal of
+    /// [`Auth::reset_password`] but that of the revision, and nothing
+    /// written.
+    pub async fn check_password_reset(&self, actor: &Principal, user: UserId) -> Result<()> {
+        require(actor, Perm::ServerUsersManage)?;
+        let Some(user) = self.inner.store.user(user).await.map_err(db)? else {
+            return Err(not_found("user"));
+        };
+        self.require_reset_within(actor, &user).await
+    }
+
+    /// Whoever replaces a password can sign in as the account: it holds
+    /// nothing the actor does not, every space included (AC-45).
+    async fn require_reset_within(&self, actor: &Principal, user: &User) -> Result<()> {
+        self.require_target_within(
+            actor,
+            user.id,
+            &user.name,
+            Act::Identity,
+            "user.reset_password",
+        )
+        .await
     }
 
     /// Replaces an account's password with a new one-time password, ends
@@ -141,14 +164,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(not_found("user"));
         };
         at_revision(user.revision, revision)?;
-        self.require_target_within(
-            actor,
-            user.id,
-            &user.name,
-            Act::Identity,
-            "user.reset_password",
-        )
-        .await?;
+        self.require_reset_within(actor, &user).await?;
         let now = self.now();
         let (password, hash) = self.new_one_time_password().await?;
         user.password_hash = Some(hash);
@@ -227,24 +243,56 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok((was, user))
     }
 
+    /// The account as a change by the actor would leave it, beside the
+    /// account as it is, after every refusal of the change but that of the
+    /// revision. Nothing is written.
+    async fn plan_user_change(
+        &self,
+        actor: &Principal,
+        was: User,
+        change: &UserChange,
+    ) -> Result<(User, User)> {
+        let (was, user) = self.changed_user(actor, was, change).await?;
+        // AC-18: the account holds nothing the actor does not, and a new
+        // role is one the actor holds.
+        self.require_target_within(actor, was.id, &was.name, Act::Other, "user.update")
+            .await?;
+        if let Some(role) = change.role.filter(|role| *role != was.role) {
+            self.require_give_server(actor, role, "user.update", &was.name)?;
+            if let Some(key) = role.key() {
+                self.require_widen_within(actor, &key, &[was.id], "user.update", &was.name)
+                    .await?;
+            }
+        }
+        Ok((was, user))
+    }
+
     /// Whether `change` to the account would be made, short of the write:
-    /// what [`Auth::update_user`] refuses without looking at the actor or
-    /// the revision. Used to refuse a review when it is prepared.
+    /// every refusal of [`Auth::update_user`] but that of the revision. Used
+    /// to refuse a review when it is prepared.
     pub async fn check_user_change(
         &self,
         actor: &Principal,
         user: UserId,
         change: &UserChange,
     ) -> Result<()> {
+        require(actor, Perm::ServerUsersManage)?;
         let Some(was) = self.inner.store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
-        self.changed_user(actor, was, change).await.map(|_| ())
+        self.plan_user_change(actor, was, change).await.map(|_| ())
     }
 
-    /// Whether an account of this name can be created: what
-    /// [`Auth::create_user`] refuses without looking at the actor.
-    pub async fn check_new_user(&self, name: &str) -> Result<()> {
+    /// Whether the actor could create an account of this name with this
+    /// role: every refusal of [`Auth::create_user`], and nothing written.
+    pub async fn check_new_user(
+        &self,
+        actor: &Principal,
+        name: &str,
+        role: ServerRole,
+    ) -> Result<()> {
+        require(actor, Perm::ServerUsersManage)?;
+        self.require_give_server(actor, role, "user.create", name)?;
         crate::admin::check_name("user", name)?;
         if self
             .inner
@@ -276,18 +324,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Err(not_found("user"));
         };
         at_revision(was.revision, revision)?;
-        let (was, mut user) = self.changed_user(actor, was, &change).await?;
-        // AC-18: the account holds nothing the actor does not, and a new
-        // role is one the actor holds.
-        self.require_target_within(actor, was.id, &was.name, Act::Other, "user.update")
-            .await?;
-        if let Some(role) = change.role.filter(|role| *role != was.role) {
-            self.require_give_server(actor, role, "user.update", &was.name)?;
-            if let Some(key) = role.key() {
-                self.require_widen_within(actor, &key, &[was.id], "user.update", &was.name)
-                    .await?;
-            }
-        }
+        let (was, mut user) = self.plan_user_change(actor, was, &change).await?;
         let was_disabled = was.disabled;
         user.updated_at = self.now();
         // The check above is a first look (it names the refusal early); the
@@ -386,12 +423,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
-    /// Whether a group of this name can be created: what
-    /// [`Auth::create_group`] refuses without looking at the actor or the
-    /// members.
-    pub async fn check_new_group(&self, name: &str) -> Result<()> {
+    /// Whether the actor could create a group of this name with these
+    /// members: every refusal of [`Auth::create_group`], and nothing
+    /// written.
+    pub async fn check_new_group(
+        &self,
+        actor: &Principal,
+        name: &str,
+        members: &[UserId],
+    ) -> Result<()> {
+        require(actor, Perm::ServerGroupsManage)?;
         check_name("group", name)?;
         self.not_a_provider_group_name(name)?;
+        // A new group holds no role and is named by no rule, so its members
+        // gain nothing by it. They are still held to what adding one later
+        // is held to (AC-18): the actor must be able to take them out and
+        // to delete the group.
+        self.require_new_members(actor, members).await?;
         if self
             .inner
             .store
@@ -412,14 +460,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         name: &str,
         members: &[UserId],
     ) -> Result<Group> {
-        require(actor, Perm::ServerGroupsManage)?;
-        check_name("group", name)?;
-        self.not_a_provider_group_name(name)?;
-        // A new group holds no role and is named by no rule, so its members
-        // gain nothing by it. They are still held to what adding one later
-        // is held to (AC-18): the actor must be able to take them out and
-        // to delete the group.
-        self.require_new_members(actor, members).await?;
+        self.check_new_group(actor, name, members).await?;
         let now = self.now();
         let group = Group {
             id: GroupId::new(),
@@ -446,6 +487,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .detail(json!({ "group": group.name, "members": members.len() })),
         );
         Ok(group)
+    }
+
+    /// Whether the actor could give the group these members: every refusal
+    /// of [`Auth::update_group`] for a group that keeps its name but that of
+    /// the revision, and nothing written.
+    pub async fn check_group_change(
+        &self,
+        actor: &Principal,
+        group: GroupId,
+        members: &[UserId],
+    ) -> Result<()> {
+        require(actor, Perm::ServerGroupsManage)?;
+        let Some(group) = self.inner.store.group(group).await.map_err(db)? else {
+            return Err(not_found("group"));
+        };
+        require_local_group(&group)?;
+        self.check_member_change(actor, &group, members).await
     }
 
     /// Renames a group and replaces its members, if `revision` is the
@@ -492,6 +550,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(group)
     }
 
+    /// Whether the actor could delete the group: every refusal of
+    /// [`Auth::delete_group`] but that of the revision, and nothing written.
+    pub async fn check_group_delete(&self, actor: &Principal, group: GroupId) -> Result<()> {
+        require(actor, Perm::ServerGroupsManage)?;
+        let Some(group) = self.inner.store.group(group).await.map_err(db)? else {
+            return Err(not_found("group"));
+        };
+        self.require_group_delete(actor, &group).await
+    }
+
     /// Deletes a group with its memberships and the rules that name it, if
     /// `revision` is the stored one.
     pub async fn delete_group(
@@ -506,17 +574,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(());
         };
         at_revision(group.revision, revision)?;
-        // Deleting a group takes what it gives away, as leaving it does: an
-        // administrator who holds `admin` only through it keeps it.
-        if crate::access::holds_admin(&actor.subject())
-            && actor.groups.iter().any(|g| g.id == group.id)
-            && !self.admin_without(actor, group.id)
-        {
-            return Err(Self::self_lockout());
-        }
-        // AC-18: the actor could take every member out, and take the
-        // group's role and rules away.
-        self.check_group_delete(actor, &group).await?;
+        self.require_group_delete(actor, &group).await?;
         store.delete_group(group.id, revision).await.map_err(db)?;
         self.inner.cache.invalidate_all();
         self.record(
@@ -526,24 +584,37 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
-    /// Replaces a space's visibility and rules, if `revision` is the
-    /// space's stored one. Only an owner may. Every content session of the
-    /// space ends, so that everyone's access is decided again.
-    pub async fn set_access(
+    /// Whether the actor could give the space this visibility and these
+    /// rules: every refusal of [`Auth::set_access`] but that of the
+    /// revision, and nothing written.
+    pub async fn check_access(
         &self,
         actor: &Principal,
         space: SpaceId,
-        revision: i64,
         visibility: Visibility,
         rules: &[(RulePrincipal, SpaceRole)],
-    ) -> Result<Space> {
-        let store = &self.inner.store;
-        let Some(mut space) = store.space(space).await.map_err(db)? else {
+    ) -> Result<()> {
+        let Some(space) = self.inner.store.space(space).await.map_err(db)? else {
             return Err(not_found("space"));
         };
+        self.plan_access(actor, &space, None, visibility, rules)
+            .await
+    }
+
+    /// Every refusal of a change of the access of `space`, the row read.
+    /// `revision` is compared once the actor is known to manage the access.
+    async fn plan_access(
+        &self,
+        actor: &Principal,
+        space: &Space,
+        revision: Option<i64>,
+        visibility: Visibility,
+        rules: &[(RulePrincipal, SpaceRole)],
+    ) -> Result<()> {
+        let store = &self.inner.store;
         let current = store.list_access_rules(space.id).await.map_err(db)?;
         let allowed =
-            access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current))
+            access::space_permissions(&actor.subject(), &SpaceAccess::of(space, &current))
                 .contains(Perm::SpaceAccessManage)
                 && actor
                     .grant()
@@ -555,7 +626,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "Only an owner of the space may change who has access to it.",
             ));
         }
-        at_revision(space.revision, revision)?;
+        if let Some(revision) = revision {
+            at_revision(space.revision, revision)?;
+        }
         // A role this release does not know is never written: refuse it
         // before anything is.
         if rules.iter().any(|(_, role)| *role == SpaceRole::Unknown) {
@@ -568,7 +641,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // the space, and a rule changed or removed holds none beyond it.
         let here = actor.giving_in(
             &space.name,
-            access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current)),
+            access::space_permissions(&actor.subject(), &SpaceAccess::of(space, &current)),
         );
         let name = space.name.to_string();
         for (principal, role) in rules {
@@ -608,6 +681,26 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Replaces a space's visibility and rules, if `revision` is the
+    /// space's stored one. Only an owner may. Every content session of the
+    /// space ends, so that everyone's access is decided again.
+    pub async fn set_access(
+        &self,
+        actor: &Principal,
+        space: SpaceId,
+        revision: i64,
+        visibility: Visibility,
+        rules: &[(RulePrincipal, SpaceRole)],
+    ) -> Result<Space> {
+        let store = &self.inner.store;
+        let Some(mut space) = store.space(space).await.map_err(db)? else {
+            return Err(not_found("space"));
+        };
+        self.plan_access(actor, &space, Some(revision), visibility, rules)
+            .await?;
         let now = self.now();
         let rows: Vec<AccessRule> = rules
             .iter()

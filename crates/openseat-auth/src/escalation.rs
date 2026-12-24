@@ -484,10 +484,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
-    /// A delete of a group (AC-18): the checks of removing every member,
-    /// and those of the group's role and rules, which go also where it has
-    /// no member.
-    pub(crate) async fn check_group_delete(&self, actor: &Principal, group: &Group) -> Result<()> {
+    /// A delete of a group: the checks of removing every member, and those
+    /// of the group's role and rules, which go also where it has no member
+    /// (AC-18). Deleting a group takes what it gives away, as leaving it
+    /// does: an administrator who holds `admin` only through it keeps it.
+    pub(crate) async fn require_group_delete(
+        &self,
+        actor: &Principal,
+        group: &Group,
+    ) -> Result<()> {
+        if crate::access::holds_admin(&actor.subject())
+            && actor.groups.iter().any(|g| g.id == group.id)
+            && !self.admin_without(actor, group.id)
+        {
+            return Err(Self::lockout_error());
+        }
         self.require_group_grants(actor, group, "group.delete")
             .await?;
         let store = &self.inner.store;
@@ -781,22 +792,35 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
-    /// Gives a group a server role by name, or none, if `revision` is the
-    /// group's stored one (AC-16, AC-18, AC-27).
-    pub async fn set_group_role(
+    /// Whether the actor could give the group this server role, or take the
+    /// one it has away: every refusal of [`Auth::set_group_role`] but that
+    /// of the revision, and nothing written. Answers the role asked for.
+    pub async fn check_group_role(
         &self,
         actor: &Principal,
         group: GroupId,
-        revision: i64,
         role: Option<&str>,
-    ) -> Result<Group> {
+    ) -> Result<Option<RoleRow>> {
+        let (_, (_, new)) = self.planned_group_role(actor, group, None, role).await?;
+        Ok(new)
+    }
+
+    async fn planned_group_role(
+        &self,
+        actor: &Principal,
+        group: GroupId,
+        revision: Option<i64>,
+        role: Option<&str>,
+    ) -> Result<(Group, PlannedRole)> {
         crate::admin::require(actor, openseat_types::permissions::Perm::ServerGroupsManage)?;
         self.require_roles_readable_everywhere().await?;
         let store = &self.inner.store;
         let Some(stored) = store.group(group).await.map_err(db)? else {
             return Err(not_found("group"));
         };
-        at_revision(stored.revision, revision)?;
+        if let Some(revision) = revision {
+            at_revision(stored.revision, revision)?;
+        }
         let (held, new) = self
             .plan_group_role(actor, &stored.name, Some(group), role)
             .await?;
@@ -811,6 +835,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.require_widen_within(actor, &row.key, &members, "group.role", &stored.name)
                 .await?;
         }
+        Ok((stored, (held, new)))
+    }
+
+    /// Gives a group a server role by name, or none, if `revision` is the
+    /// group's stored one (AC-16, AC-18, AC-27).
+    pub async fn set_group_role(
+        &self,
+        actor: &Principal,
+        group: GroupId,
+        revision: i64,
+        role: Option<&str>,
+    ) -> Result<Group> {
+        let (stored, (held, new)) = self
+            .planned_group_role(actor, group, Some(revision), role)
+            .await?;
+        let store = &self.inner.store;
         let written = store
             .set_group_server_role(
                 group,

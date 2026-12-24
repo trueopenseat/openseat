@@ -5739,3 +5739,539 @@ async fn new_entries_wait_for_the_whole_cluster() {
     assert!(s.hub.store.leave_member(&node, false).await.unwrap());
     s.made_by(&s.owner, &["space.open:sales"]).await.unwrap();
 }
+
+// ------------------------------------------ checks that write nothing ----
+
+fn new_role(kind: openseat_types::permissions::RoleKind, name: &str, p: &[&str]) -> crate::NewRole {
+    crate::NewRole {
+        kind,
+        name: name.to_owned(),
+        description: String::new(),
+        permissions: p.iter().map(|p| (*p).to_owned()).collect(),
+        reach: None,
+        every_space: None,
+    }
+}
+
+fn permissions(names: &[&str]) -> crate::RoleChange {
+    crate::RoleChange {
+        permissions: Some(names.iter().map(|p| (*p).to_owned()).collect()),
+        ..crate::RoleChange::default()
+    }
+}
+
+const DEPLOYER: &[&str] = &[
+    "space.open",
+    "space.deployments.read",
+    "space.settings.read",
+    "space.deploy",
+];
+
+#[tokio::test]
+async fn a_check_of_a_role_refuses_what_the_change_refuses_and_writes_nothing() {
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::RoleKind::{Server, Space};
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    auth.create_role(&admin, new_role(Space, "deployer", DEPLOYER))
+        .await
+        .unwrap();
+    let held = s
+        .hub
+        .store
+        .role_by_name(Space, "deployer")
+        .await
+        .unwrap()
+        .unwrap();
+    let rule = RulePrincipal::User(s.plain.id);
+    s.hub
+        .grant(&s.sales, rule, SpaceRole::parse(&held.key).unwrap())
+        .await;
+    let team = s.hub.group("team", &[]).await;
+    let roles = s.hub.store.list_roles().await.unwrap();
+    let events = s.hub.events.kinds();
+
+    // A role to make.
+    let mut narrow = new_role(Server, "maker", &["server.spaces.create"]);
+    narrow.reach = Some("viewer".to_owned());
+    let mut long = new_role(Space, "long", &["space.open"]);
+    long.description = "d".repeat(201);
+    for (new, code) in [
+        (
+            new_role(Space, "blind", &["space.logs.read"]),
+            ErrorCode::RoleInvalid,
+        ),
+        (
+            new_role(Space, "Bad", &["space.open"]),
+            ErrorCode::RoleInvalid,
+        ),
+        (long, ErrorCode::RoleInvalid),
+        (
+            new_role(Server, "sneaky", &["server.roles.manage"]),
+            ErrorCode::RolePermissionReserved,
+        ),
+        (
+            new_role(Space, "typo", &["space.open", "space.nope"]),
+            ErrorCode::RolePermissionUnknown,
+        ),
+        (narrow, ErrorCode::RoleReachTooNarrow),
+        (
+            new_role(Space, "deployer", &["space.open"]),
+            ErrorCode::ConflictNameTaken,
+        ),
+    ] {
+        let e = auth.check_role_create(&admin, &new).await.unwrap_err();
+        assert_eq!(e.code, code, "{}: {e}", new.name);
+        let w = auth.create_role(&admin, new).await.unwrap_err();
+        assert_eq!(w, e);
+    }
+
+    // A role to change.
+    let named = |name: &str| crate::RoleChange {
+        name: Some(name.to_owned()),
+        ..crate::RoleChange::default()
+    };
+    let described = crate::RoleChange {
+        description: Some("x".to_owned()),
+        ..crate::RoleChange::default()
+    };
+    for (kind, name, revision, change, code) in [
+        (
+            Space,
+            "deployer",
+            1,
+            permissions(&["space.deploy"]),
+            ErrorCode::RoleInvalid,
+        ),
+        (
+            Server,
+            "account-manager",
+            1,
+            permissions(&["server.roles.manage"]),
+            ErrorCode::RolePermissionReserved,
+        ),
+        (Space, "owner", 1, described.clone(), ErrorCode::RoleLocked),
+        (
+            Space,
+            "collaborator",
+            1,
+            named("builder"),
+            ErrorCode::RoleSeeded,
+        ),
+        (
+            Space,
+            "deployer",
+            2,
+            described.clone(),
+            ErrorCode::ConflictRevision,
+        ),
+        (
+            Space,
+            "deployer",
+            1,
+            named("log-reader"),
+            ErrorCode::ConflictNameTaken,
+        ),
+        (Space, "ghost", 1, described, ErrorCode::RequestNotFound),
+    ] {
+        let e = auth
+            .check_role_update(&admin, kind, name, revision, &change)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code, "{name}: {e}");
+        let w = auth
+            .update_role(&admin, kind, name, revision, change)
+            .await
+            .unwrap_err();
+        assert_eq!(w, e);
+    }
+
+    // A role to delete.
+    for (kind, name, replace_with, code) in [
+        (Space, "deployer", None, ErrorCode::RoleInUse),
+        (Space, "deployer", Some("deployer"), ErrorCode::RoleInvalid),
+        (Space, "deployer", Some("nowhere"), ErrorCode::RoleNotFound),
+        (Space, "viewer", None, ErrorCode::RoleSeeded),
+        (Server, "admin", None, ErrorCode::RoleLocked),
+        (Server, "account-manager", None, ErrorCode::RoleInUse),
+    ] {
+        let e = auth
+            .check_role_delete(&admin, kind, name, replace_with)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code, "{name}: {e}");
+        let w = auth
+            .delete_role(&admin, kind, name, None, replace_with)
+            .await
+            .unwrap_err();
+        assert_eq!(w, e);
+    }
+
+    // A role for a group.
+    for (role, code) in [
+        ("admin", ErrorCode::RoleInvalid),
+        ("nowhere", ErrorCode::RoleNotFound),
+        ("deployer", ErrorCode::RoleNotFound),
+    ] {
+        let e = auth
+            .check_group_role(&admin, team.id, Some(role))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code, "{role}: {e}");
+        let w = auth
+            .set_group_role(&admin, team.id, team.revision, Some(role))
+            .await
+            .unwrap_err();
+        assert_eq!(w, e);
+    }
+
+    // What is allowed is allowed, and nothing of all this was written.
+    auth.check_role_create(&admin, &new_role(Space, "fresh", &["space.open"]))
+        .await
+        .unwrap();
+    let given = auth
+        .check_group_role(&admin, team.id, Some("account-manager"))
+        .await
+        .unwrap();
+    assert_eq!(given.unwrap().name, "account-manager");
+    assert_eq!(
+        auth.check_group_role(&admin, team.id, None).await.unwrap(),
+        None
+    );
+    assert_eq!(s.hub.store.list_roles().await.unwrap(), roles);
+    assert_eq!(s.hub.events.kinds(), events);
+
+    // Every one asks for the permission of its change first.
+    let plain = s.hub.principal(&s.plain).await;
+    let refused = [
+        auth.check_role_create(&plain, &new_role(Space, "x", &["space.open"]))
+            .await
+            .unwrap_err(),
+        auth.check_role_update(&plain, Space, "ghost", 1, &permissions(&[]))
+            .await
+            .unwrap_err(),
+        auth.check_role_delete(&plain, Space, "ghost", None)
+            .await
+            .unwrap_err(),
+        auth.check_group_role(&plain, team.id, None)
+            .await
+            .unwrap_err(),
+    ];
+    for e in refused {
+        assert_eq!(e.code, ErrorCode::AuthForbidden, "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_check_of_an_allowed_change_answers_both_states() {
+    use openseat_types::permissions::RoleKind::Space;
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    let made = auth
+        .create_role(&admin, new_role(Space, "deployer", DEPLOYER))
+        .await
+        .unwrap();
+    let mut more = DEPLOYER.to_vec();
+    more.push("space.secrets.edit");
+    let planned = auth
+        .check_role_update(
+            &admin,
+            Space,
+            "deployer",
+            made.revision,
+            &permissions(&more),
+        )
+        .await
+        .unwrap();
+    let holds = |row: &openseat_store::model::RoleRow| {
+        row.permissions.set(Space).contains(Perm::SpaceSecretsEdit)
+    };
+    assert!(!holds(&planned.was));
+    assert!(holds(&planned.becomes));
+    assert_eq!(planned.becomes.revision, planned.was.revision);
+    assert_eq!(planned.becomes.key, made.key);
+
+    s.hub
+        .grant(
+            &s.sales,
+            RulePrincipal::User(s.plain.id),
+            SpaceRole::parse(&made.key).unwrap(),
+        )
+        .await;
+    let planned = auth
+        .check_role_delete(&admin, Space, "deployer", Some("viewer"))
+        .await
+        .unwrap();
+    assert_eq!(planned.role.key, made.key);
+    assert_eq!((planned.held.rules, planned.held.spaces), (1, 1));
+    assert_eq!(planned.replacement.unwrap().name, "viewer");
+}
+
+#[tokio::test]
+async fn a_delete_with_an_old_revision_is_refused() {
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::RoleKind::Space;
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    auth.create_role(&admin, new_role(Space, "deployer", DEPLOYER))
+        .await
+        .unwrap();
+    auth.update_role(&admin, Space, "deployer", 1, permissions(&["space.open"]))
+        .await
+        .unwrap();
+    let e = auth
+        .delete_role(&admin, Space, "deployer", Some(1), None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ConflictRevision, "{e}");
+    let there = async || {
+        s.hub
+            .store
+            .role_by_name(Space, "deployer")
+            .await
+            .unwrap()
+            .is_some()
+    };
+    assert!(there().await);
+    auth.delete_role(&admin, Space, "deployer", None, None)
+        .await
+        .unwrap();
+    assert!(!there().await);
+}
+
+#[tokio::test]
+async fn a_check_of_an_account_asks_what_the_actor_holds() {
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let mgr = s.hub.principal(&s.mgr).await;
+    let users = s.hub.store.list_users().await.unwrap();
+    let events = s.hub.events.kinds();
+    let e = auth
+        .check_new_user(&mgr, "new", ServerRole::Admin)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleNotHeld, "{e}");
+    auth.check_new_user(&mgr, "new", ServerRole::Viewer)
+        .await
+        .unwrap();
+    let e = auth
+        .check_new_user(&mgr, "vwr", ServerRole::Viewer)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ConflictNameTaken, "{e}");
+    let disable = UserChange {
+        disabled: Some(true),
+        ..UserChange::default()
+    };
+    // A second administrator, so that it is not the last one that refuses.
+    s.hub.user("adm2", ServerRole::Admin).await;
+    let e = auth
+        .check_user_change(&mgr, s.adm.id, &disable)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleTargetExceeds, "{e}");
+    auth.check_user_change(&mgr, s.vwr.id, &disable)
+        .await
+        .unwrap();
+    let promote = UserChange {
+        role: Some(ServerRole::Admin),
+        ..UserChange::default()
+    };
+    let e = auth
+        .check_user_change(&mgr, s.vwr.id, &promote)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleNotHeld, "{e}");
+    // A credential given for another account: every space counts (AC-45).
+    let e = auth
+        .check_password_reset(&mgr, s.owner.id)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleTargetExceeds, "{e}");
+    auth.check_password_reset(&mgr, s.vwr.id).await.unwrap();
+    // Who may not manage accounts is told that first.
+    let plain = s.hub.principal(&s.plain).await;
+    let e = auth
+        .check_new_user(&plain, "new", ServerRole::Viewer)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthForbidden, "{e}");
+    let e = auth
+        .check_user_change(&plain, s.vwr.id, &disable)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::AuthForbidden, "{e}");
+
+    assert_eq!(
+        s.hub.store.list_users().await.unwrap().len(),
+        users.len() + 1
+    );
+    let vwr = s.hub.store.user(s.vwr.id).await.unwrap().unwrap();
+    assert_eq!(vwr, s.vwr);
+    let added: Vec<String> = s
+        .hub
+        .events
+        .kinds()
+        .split_off(events.len())
+        .into_iter()
+        .filter(|k| k != "sign_in.succeeded")
+        .collect();
+    assert_eq!(added, ["role.denied"]);
+}
+
+#[tokio::test]
+async fn a_check_of_a_group_asks_what_the_actor_holds() {
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    auth.create_role(
+        &admin,
+        new_role(
+            openseat_types::permissions::RoleKind::Server,
+            "group-manager",
+            &["server.groups.read", "server.groups.manage"],
+        ),
+    )
+    .await
+    .unwrap();
+    let key = auth
+        .roles()
+        .unwrap()
+        .server_by_name("group-manager")
+        .unwrap()
+        .key
+        .clone();
+    let keeper = s.hub.user("grp", ServerRole::parse(&key).unwrap()).await;
+    let keeper = s.hub.principal(&keeper).await;
+    let team = s.hub.group("team", &[&s.adm]).await;
+    // An administrator is neither put into a group nor taken out of one by
+    // somebody who holds less.
+    let target = |r: openseat_types::Result<()>| {
+        assert_eq!(r.unwrap_err().code, ErrorCode::RoleTargetExceeds);
+    };
+    target(auth.check_new_group(&keeper, "new", &[s.adm.id]).await);
+    target(auth.check_group_change(&keeper, team.id, &[]).await);
+    target(auth.check_group_delete(&keeper, team.id).await);
+    auth.check_new_group(&keeper, "new", &[s.vwr.id])
+        .await
+        .unwrap();
+    auth.check_group_change(&keeper, team.id, &[s.adm.id, s.vwr.id])
+        .await
+        .unwrap();
+    // The administrator does all of it, and nothing was written.
+    auth.check_group_delete(&admin, team.id).await.unwrap();
+    assert_eq!(
+        s.hub.store.list_group_members(team.id).await.unwrap().len(),
+        1
+    );
+    assert!(s.hub.store.group_by_name("new").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_check_of_the_access_refuses_what_setting_it_refuses() {
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    // A role with the access of a space and no more: its holder may not
+    // give a role that holds more, nor take one away.
+    let admin = s.hub.principal(&s.adm).await;
+    let keeper = auth
+        .create_role(
+            &admin,
+            new_role(
+                openseat_types::permissions::RoleKind::Space,
+                "access-keeper",
+                &[
+                    "space.open",
+                    "space.runs.read",
+                    "space.access.read",
+                    "space.access.manage",
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    let of = |user: &User, role: SpaceRole| (RulePrincipal::User(user.id), role);
+    let keeper = SpaceRole::parse(&keeper.key).unwrap();
+    s.hub
+        .grant(&s.sales, RulePrincipal::User(s.plain.id), keeper)
+        .await;
+    s.hub
+        .grant(
+            &s.sales,
+            RulePrincipal::User(s.vwr.id),
+            SpaceRole::Collaborator,
+        )
+        .await;
+    let actor = s.hub.principal(&s.plain).await;
+    let mine = of(&s.plain, keeper);
+    let theirs = of(&s.vwr, SpaceRole::Collaborator);
+    let rules = s.hub.store.list_access_rules(s.sales.id).await.unwrap();
+    for (what, rules, allowed) in [
+        // The rule of the other account is beyond the actor: it is neither
+        // changed, not even to less, nor taken away.
+        ("changed", vec![mine, of(&s.vwr, SpaceRole::Viewer)], false),
+        ("removed", vec![mine], false),
+        (
+            "given",
+            vec![mine, theirs, of(&s.mgr, SpaceRole::Collaborator)],
+            false,
+        ),
+        (
+            "within",
+            vec![mine, theirs, of(&s.mgr, SpaceRole::Viewer)],
+            true,
+        ),
+    ] {
+        let checked = auth
+            .check_access(&actor, s.sales.id, Visibility::Private, &rules)
+            .await;
+        assert_eq!(checked.is_ok(), allowed, "{what}: {checked:?}");
+        if let Err(e) = checked {
+            assert_eq!(e.code, ErrorCode::RoleNotHeld, "{what}: {e}");
+            let w = auth
+                .set_access(&actor, s.sales.id, 1, Visibility::Private, &rules)
+                .await
+                .unwrap_err();
+            assert_eq!(w, e, "{what}");
+        }
+    }
+    let after = s.hub.store.list_access_rules(s.sales.id).await.unwrap();
+    assert_eq!(after, rules);
+}
+
+#[tokio::test]
+async fn the_person_behind_a_token_has_no_scope() {
+    let s = scoped().await;
+    let mut token = s.hub.principal(&s.adm).await;
+    token.scopes = Some(entries(vec![TokenScope::Read]));
+    token.dashboard = Some(crate::DashboardSession {
+        session: token.session.take().unwrap(),
+        signed_in_at: Some(T0),
+        replaced_at: None,
+    });
+    token.session_signed_in_at = None;
+    let person = token.as_the_person();
+    assert_eq!(person.scopes, None);
+    assert_eq!(person.dashboard, token.dashboard);
+    // It is still never signed in in person.
+    assert_eq!(
+        (
+            person.session,
+            person.signed_in_at,
+            person.session_signed_in_at
+        ),
+        (None, None, None)
+    );
+    let give = |p: crate::Principal| {
+        let auth = s.hub.auth.clone();
+        async move { auth.check_new_user(&p, "new", ServerRole::Admin).await }
+    };
+    assert_eq!(
+        give(token).await.unwrap_err().code,
+        ErrorCode::AuthForbidden
+    );
+    give(person).await.unwrap();
+}

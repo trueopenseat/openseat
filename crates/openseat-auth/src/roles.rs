@@ -48,6 +48,23 @@ pub struct RoleChange {
     pub every_space: Option<Option<String>>,
 }
 
+/// A role as a change would leave it, beside the role as it is. Nothing of
+/// it is written: the revision and the time are those of the role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedChange {
+    pub was: RoleRow,
+    pub becomes: RoleRow,
+}
+
+/// A role a delete would take away, what holds it now, and the role that
+/// would take its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedDelete {
+    pub role: RoleRow,
+    pub held: RoleUse,
+    pub replacement: Option<RoleRow>,
+}
+
 /// What a delete moved to the replacement, and the tokens it revoked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moved {
@@ -324,8 +341,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok((Some(reach_key), every_key))
     }
 
-    /// Makes a role. The actor must hold `server.roles.manage`.
-    pub async fn create_role(&self, actor: &Principal, new: NewRole) -> Result<RoleRow> {
+    /// A name no other role of the kind has: `conflict.name_taken`, as the
+    /// store answers when it writes.
+    async fn require_free_name(&self, kind: RoleKind, name: &str) -> Result<()> {
+        match self
+            .inner
+            .store
+            .role_by_name(kind, name)
+            .await
+            .map_err(db)?
+        {
+            Some(_) => Err(db(StoreError::NameTaken)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the role could be made: every refusal of
+    /// [`Auth::create_role`], and nothing written. Answers the role as it
+    /// would be, with a key that is not given to anything yet.
+    pub async fn check_role_create(&self, actor: &Principal, new: &NewRole) -> Result<RoleRow> {
         require(actor, Perm::ServerRolesManage)?;
         self.require_roles_readable_everywhere().await?;
         check_role_name(&new.name).map_err(|why| invalid(format!("`{}`: {why}.", new.name)))?;
@@ -352,12 +386,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
             )
             .await?;
         self.require_holds_added(actor, "role.create", &new.name, new.kind, shape)?;
+        // The store asks both again, in the step that writes.
+        self.require_free_name(new.kind, &new.name).await?;
+        let loaded = self.roles()?.count(new.kind);
+        if loaded >= MAX_ROLES_PER_KIND {
+            // The roles loaded here may be a moment old: a role deleted
+            // since makes room.
+            let roles = self.inner.store.list_roles().await.map_err(db)?;
+            if roles.iter().filter(|r| r.kind == new.kind).count() >= MAX_ROLES_PER_KIND {
+                return Err(too_many(new.kind));
+            }
+        }
         let now = self.now();
-        let row = RoleRow {
+        Ok(RoleRow {
             kind: new.kind,
             key: uuid::Uuid::now_v7().to_string(),
-            name: new.name,
-            description: new.description,
+            name: new.name.clone(),
+            description: new.description.clone(),
             permissions: RolePerms::Set(permissions),
             reach,
             every_space,
@@ -366,7 +411,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
             revision: 1,
             created_at: now,
             updated_at: now,
-        };
+        })
+    }
+
+    /// Makes a role. The actor must hold `server.roles.manage`.
+    pub async fn create_role(&self, actor: &Principal, new: NewRole) -> Result<RoleRow> {
+        let row = self.check_role_create(actor, &new).await?;
         let written = match self.inner.store.insert_role(&row).await {
             Ok(written) => written,
             Err(StoreError::TooMany) => return Err(too_many(row.kind)),
@@ -379,7 +429,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "kind": kind_text(row.kind),
             "key": row.key,
             "name": row.name,
-            "permissions": names(permissions),
+            "permissions": names(row.permissions.set(row.kind)),
             "reach": self.role_name_of(&row.reach).await,
             "every_space": self.role_name_of(&row.every_space).await,
         })));
@@ -402,15 +452,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
     }
 
-    /// Changes a role. `revision` is the revision the caller read.
-    pub async fn update_role(
+    /// Whether the change could be made to the role at `revision`: every
+    /// refusal of [`Auth::update_role`], and nothing written. Answers the
+    /// role as it is and as the change would leave it.
+    pub async fn check_role_update(
         &self,
         actor: &Principal,
         kind: RoleKind,
         name: &str,
         revision: i64,
-        change: RoleChange,
-    ) -> Result<RoleRow> {
+        change: &RoleChange,
+    ) -> Result<PlannedChange> {
         require(actor, Perm::ServerRolesManage)?;
         self.require_roles_readable_everywhere().await?;
         let store = &self.inner.store;
@@ -531,18 +583,41 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .shape_sets(kind, permissions, reach.as_deref(), every_space.as_deref())
             .await?;
         self.require_holds_added(actor, "role.update", &old.name, kind, after.without(before))?;
-        let now = self.now();
         let mut row = old.clone();
         if let Some(new_name) = renamed {
+            self.require_free_name(kind, new_name).await?;
             row.name = new_name.to_owned();
         }
-        if let Some(text) = change.description {
-            row.description = text;
+        if let Some(text) = &change.description {
+            row.description = text.clone();
         }
         row.permissions = RolePerms::Set(permissions);
         row.reach = reach;
         row.every_space = every_space;
-        row.updated_at = now;
+        Ok(PlannedChange {
+            was: old,
+            becomes: row,
+        })
+    }
+
+    /// Changes a role. `revision` is the revision the caller read.
+    pub async fn update_role(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        revision: i64,
+        change: RoleChange,
+    ) -> Result<RoleRow> {
+        let PlannedChange {
+            was: old,
+            becomes: mut row,
+        } = self
+            .check_role_update(actor, kind, name, revision, &change)
+            .await?;
+        let (old_perms, permissions) = (old.permissions.set(kind), row.permissions.set(kind));
+        row.updated_at = self.now();
+        let store = &self.inner.store;
         let written = match store.update_role(&row).await {
             Ok(written) => written,
             Err(StoreError::TooMany) => return Err(too_many(kind)),
@@ -582,20 +657,36 @@ impl<S: Store + Clone + 'static> Auth<S> {
         })
     }
 
-    /// Deletes a role. What holds it is moved to `replace_with`, a role of
-    /// the same kind; without one, a role in use is refused.
-    pub async fn delete_role(
+    /// Whether the role could be deleted: every refusal of
+    /// [`Auth::delete_role`], and nothing written. Answers what holds the
+    /// role now and the role that would take its place.
+    pub async fn check_role_delete(
         &self,
         actor: &Principal,
         kind: RoleKind,
         name: &str,
         replace_with: Option<&str>,
-    ) -> Result<Moved> {
+    ) -> Result<PlannedDelete> {
+        self.plan_role_delete(actor, kind, name, None, replace_with)
+            .await
+    }
+
+    async fn plan_role_delete(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        revision: Option<i64>,
+        replace_with: Option<&str>,
+    ) -> Result<PlannedDelete> {
         require(actor, Perm::ServerRolesManage)?;
         let store = &self.inner.store;
         let Some(role) = store.role_by_name(kind, name).await.map_err(db)? else {
             return Err(not_found("role with this name"));
         };
+        if let Some(revision) = revision {
+            crate::admin::at_revision(role.revision, revision)?;
+        }
         if role.locked {
             return Err(locked(&role));
         }
@@ -663,6 +754,32 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 Some(other)
             }
         };
+        Ok(PlannedDelete {
+            role,
+            held,
+            replacement,
+        })
+    }
+
+    /// Deletes a role. What holds it is moved to `replace_with`, a role of
+    /// the same kind; without one, a role in use is refused. With a
+    /// `revision`, the role must still have it (`conflict.revision`).
+    pub async fn delete_role(
+        &self,
+        actor: &Principal,
+        kind: RoleKind,
+        name: &str,
+        revision: Option<i64>,
+        replace_with: Option<&str>,
+    ) -> Result<Moved> {
+        let PlannedDelete {
+            role,
+            held,
+            replacement,
+        } = self
+            .plan_role_delete(actor, kind, name, revision, replace_with)
+            .await?;
+        let store = &self.inner.store;
         let deleted = store
             .delete_role(
                 kind,
@@ -979,7 +1096,7 @@ mod tests {
 
         let moved = hub
             .auth
-            .delete_role(&adm, RoleKind::Space, "log-auditor", None)
+            .delete_role(&adm, RoleKind::Space, "log-auditor", None, None)
             .await
             .unwrap();
         assert_eq!(moved, Moved::default());
@@ -1113,7 +1230,8 @@ mod tests {
             a,
             "delete admin",
             ErrorCode::RoleLocked,
-            auth.delete_role(a, RoleKind::Server, "admin", None).await,
+            auth.delete_role(a, RoleKind::Server, "admin", None, None)
+                .await,
         )
         .await;
         refused(
@@ -1139,7 +1257,8 @@ mod tests {
             a,
             "delete viewer",
             ErrorCode::RoleSeeded,
-            auth.delete_role(a, RoleKind::Space, "viewer", None).await,
+            auth.delete_role(a, RoleKind::Space, "viewer", None, None)
+                .await,
         )
         .await;
         for bad in ["Deployer", "-x", "x-", "", "unknown", "owner", "log reader"] {
@@ -1287,7 +1406,7 @@ mod tests {
         }
         let error = hub
             .auth
-            .delete_role(&adm, RoleKind::Space, "log-reader", None)
+            .delete_role(&adm, RoleKind::Space, "log-reader", None, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::RoleInUse);
@@ -1316,7 +1435,7 @@ mod tests {
             .unwrap();
         let moved = hub
             .auth
-            .delete_role(&adm, RoleKind::Space, "log-reader", Some("viewer"))
+            .delete_role(&adm, RoleKind::Space, "log-reader", None, Some("viewer"))
             .await
             .unwrap();
         assert_eq!(
@@ -1347,7 +1466,7 @@ mod tests {
         // A replacement of the other kind is no role of this kind.
         let error = hub
             .auth
-            .delete_role(&adm, RoleKind::Server, "auditor", Some("nowhere"))
+            .delete_role(&adm, RoleKind::Server, "auditor", None, Some("nowhere"))
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::RoleNotFound);
@@ -1369,7 +1488,7 @@ mod tests {
         for replace in [None, Some("other-auditors")] {
             let error = hub
                 .auth
-                .delete_role(&adm, RoleKind::Server, "log-auditors", replace)
+                .delete_role(&adm, RoleKind::Server, "log-auditors", None, replace)
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::RoleInUse);
@@ -1396,7 +1515,7 @@ mod tests {
             .await
             .unwrap();
         hub.auth
-            .delete_role(&adm, RoleKind::Server, "other-auditors", None)
+            .delete_role(&adm, RoleKind::Server, "other-auditors", None, None)
             .await
             .unwrap();
     }
@@ -1732,7 +1851,7 @@ mod tests {
         // a group there by a delete is refused as setting it is.
         let error = hub
             .auth
-            .delete_role(&adm, RoleKind::Server, "ops", Some("admin"))
+            .delete_role(&adm, RoleKind::Server, "ops", None, Some("admin"))
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::RoleInvalid, "{error}");
@@ -1747,13 +1866,13 @@ mod tests {
         let node = hub.member_of_release(ROLES_SERIAL - 1).await;
         let error = hub
             .auth
-            .delete_role(&adm, RoleKind::Server, "ops", Some("other-ops"))
+            .delete_role(&adm, RoleKind::Server, "ops", None, Some("other-ops"))
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::RoleClusterMixed, "{error}");
         assert!(hub.store.leave_member(&node, false).await.unwrap());
         hub.auth
-            .delete_role(&adm, RoleKind::Server, "ops", Some("other-ops"))
+            .delete_role(&adm, RoleKind::Server, "ops", None, Some("other-ops"))
             .await
             .unwrap();
     }
@@ -1811,7 +1930,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::RoleClusterMixed);
         // A delete is allowed.
         hub.auth
-            .delete_role(&adm, RoleKind::Space, "doomed", None)
+            .delete_role(&adm, RoleKind::Space, "doomed", None, None)
             .await
             .unwrap();
         // The member ended: a create is allowed.

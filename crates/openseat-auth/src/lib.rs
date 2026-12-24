@@ -26,7 +26,7 @@ pub mod provider;
 pub mod recipients;
 pub mod review;
 mod roles;
-pub use roles::{Moved, NewRole, RoleChange};
+pub use roles::{Moved, NewRole, PlannedChange, PlannedDelete, RoleChange};
 pub mod saml;
 pub mod saml_flow;
 pub mod session;
@@ -357,6 +357,19 @@ impl Principal {
             self.groups.iter().map(|g| g.id).collect(),
             Arc::clone(&self.roles),
         )
+    }
+
+    /// The person behind the dashboard's token, for a check when a review is
+    /// prepared: the same account with the same roles and no scope, as the
+    /// session that agrees to the review has none. The token's scope says
+    /// what the token may do, not what the person may give. Whoever asks has
+    /// checked the permission and the fresh sign-in before. It is no more
+    /// "signed in in person" than the token is.
+    pub fn as_the_person(&self) -> Principal {
+        Principal {
+            scopes: None,
+            ..self.clone()
+        }
     }
 
     /// What the credential's scope covers, with the roles of this request's

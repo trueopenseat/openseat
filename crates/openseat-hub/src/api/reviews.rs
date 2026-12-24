@@ -1720,7 +1720,11 @@ pub async fn create(
             | ReviewChange::IntegrationUpdate { .. }
             | ReviewChange::IntegrationDelete { .. }
             | ReviewChange::BackendState { .. }
-            | ReviewChange::NodeDrain { .. } => {
+            | ReviewChange::NodeDrain { .. }
+            | ReviewChange::RoleCreate { .. }
+            | ReviewChange::RoleUpdate { .. }
+            | ReviewChange::RoleDelete { .. }
+            | ReviewChange::GroupRole { .. } => {
                 return Err(bad(
                     "a change of an account, a group, an integration or a backend is the only \
                      change of its review, and names no space",
@@ -1920,6 +1924,12 @@ fn stored_role(role: ServerRole) -> Result<openseat_store::model::ServerRole, Er
     super::users::role_in(role).map_err(error_of)
 }
 
+/// The role a review of an account names, one of the three every Hub has:
+/// any other name reads as unknown, and is refused.
+fn role_named(name: &str) -> ServerRole {
+    serde_json::from_value(name.into()).unwrap_or(ServerRole::Unknown)
+}
+
 /// The members of a group by name, in order, each an existing user, with
 /// none twice, each with the id it has now.
 async fn checked_members(app: &App, names: &[String]) -> Result<Vec<Who>, Error> {
@@ -2002,17 +2012,22 @@ async fn create_admin(
     if let ReviewChange::UserCreate { role, .. } | ReviewChange::UserRole { role, .. } =
         &body.changes[0]
     {
-        stored_role(*role)?;
+        stored_role(role_named(role))?;
     }
+    // What the person may give, not what the dashboard's token may do.
+    let person = caller.p.as_the_person();
     let id = app.auth.new_review_id()?;
     let (stored, name, revision) = match &body.changes[0] {
         ReviewChange::UserCreate { name, email, role } => {
-            app.auth.check_new_user(name).await?;
+            let role = role_named(role);
+            app.auth
+                .check_new_user(&person, name, stored_role(role)?)
+                .await?;
             (
                 Stored::UserCreate {
                     name: name.clone(),
                     email: email.clone(),
-                    role: *role,
+                    role,
                 },
                 name.clone(),
                 0,
@@ -2021,7 +2036,8 @@ async fn create_admin(
         ReviewChange::UserRole { name, role } => {
             let user = user_named(app, name).await?;
             let was = super::users::role_out(user.role);
-            if was == *role {
+            let role = role_named(role);
+            if was == role {
                 return Err(bad(format!(
                     "The account {} has the role {} already.",
                     visible(name),
@@ -2031,11 +2047,11 @@ async fn create_admin(
             }
             app.auth
                 .check_user_change(
-                    &caller.p,
+                    &person,
                     user.id,
                     &UserChange {
                         email: None,
-                        role: Some(stored_role(*role)?),
+                        role: Some(stored_role(role)?),
                         disabled: None,
                     },
                 )
@@ -2046,7 +2062,7 @@ async fn create_admin(
                     id: user.id.to_string(),
                     revision: user.revision,
                     was,
-                    role: *role,
+                    role,
                 },
                 name.clone(),
                 user.revision,
@@ -2065,7 +2081,7 @@ async fn create_admin(
             }
             app.auth
                 .check_user_change(
-                    &caller.p,
+                    &person,
                     user.id,
                     &UserChange {
                         email: None,
@@ -2103,8 +2119,10 @@ async fn create_admin(
             )
         }
         ReviewChange::GroupCreate { name, members } => {
-            app.auth.check_new_group(name).await?;
             let members = checked_members(app, members).await?;
+            app.auth
+                .check_new_group(&person, name, &user_ids(app, &members).await?)
+                .await?;
             (
                 Stored::GroupCreate {
                     name: name.clone(),
@@ -2377,6 +2395,12 @@ async fn create_admin(
                 name.clone(),
                 0,
             )
+        }
+        ReviewChange::RoleCreate { .. }
+        | ReviewChange::RoleUpdate { .. }
+        | ReviewChange::RoleDelete { .. }
+        | ReviewChange::GroupRole { .. } => {
+            return Err(bad("This change is not built yet.").into());
         }
         _ => unreachable!(
             "only a change of an account, a group, an integration, a backend or a node comes here"
@@ -4542,6 +4566,10 @@ mod tests {
             ReviewChange::IntegrationDelete { .. } => "integration_delete",
             ReviewChange::BackendState { .. } => "backend_state",
             ReviewChange::NodeDrain { .. } => "node_drain",
+            ReviewChange::RoleCreate { .. } => "role_create",
+            ReviewChange::RoleUpdate { .. } => "role_update",
+            ReviewChange::RoleDelete { .. } => "role_delete",
+            ReviewChange::GroupRole { .. } => "group_role",
         }
     }
 

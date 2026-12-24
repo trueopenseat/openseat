@@ -152,6 +152,7 @@ fn object_word(kind: openseat_types::api::reviews::ObjectKind) -> &'static str {
         openseat_types::api::reviews::ObjectKind::Integration => "integration",
         openseat_types::api::reviews::ObjectKind::Backend => "backend",
         openseat_types::api::reviews::ObjectKind::Node => "node",
+        openseat_types::api::reviews::ObjectKind::Role => "role",
     }
 }
 
