@@ -8,6 +8,7 @@ mod host;
 
 use host::{Host, should_run};
 use openseat_exec::backend::{Backend, Environments, LogSink};
+use openseat_exec::conformance::{http_get, test_spec, wait_ready};
 use openseat_exec::env::BuildSettings;
 use openseat_exec::systemd::SystemdBackend;
 use openseat_exec::systemd::helper_client::HelperClient;
@@ -15,6 +16,7 @@ use openseat_types::id::SpaceId;
 use openseat_types::plan::EnvironmentPlan;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -173,4 +175,130 @@ async fn rust_hostile_finds_nothing_of_the_hub_and_reaches_nothing() {
             .any(|l| l.starts_with("proxy") || l.contains("CONNECT")),
         "{log:?}"
     );
+}
+
+/// An uploaded program is copied by the Hub, with no build unit, and runs as
+/// the space's user with no more than a built one: the set-user-id bit and
+/// the capabilities of the file in the bundle are not on the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uploaded_program_runs_as_the_spaces_user_with_no_extra_right() {
+    if !should_run() {
+        return;
+    }
+    let host = Host::read();
+    let Some(backend) = backend(&host) else {
+        return;
+    };
+    // The program: built here, as a publisher builds it elsewhere.
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    copy(&fixture("rust-std"), &source);
+    let built = backend
+        .prepare(
+            backend
+                .plan(&plan("rust-std"), &source, SpaceId::new())
+                .unwrap(),
+            LogSink::discard(),
+        )
+        .await
+        .unwrap();
+    let space = SpaceId::new();
+    let bundle = host
+        .layout
+        .bundle(space, openseat_types::id::BundleId::new());
+    std::fs::create_dir_all(bundle.join("dist")).unwrap();
+    let file = bundle.join("dist/hello");
+    std::fs::copy(built.path.join("bin/rust-std"), &file).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4755)).unwrap();
+    // `cap_net_admin` and `cap_sys_admin`, permitted and effective, as
+    // `setcap` writes them. Only root may: without it the bit is tested alone.
+    let mut capability = Vec::new();
+    for word in [0x0200_0001u32, (1 << 12) | (1 << 21), 0, 0, 0] {
+        capability.extend_from_slice(&word.to_le_bytes());
+    }
+    let set = rustix::fs::setxattr(
+        &file,
+        "security.capability",
+        &capability,
+        rustix::fs::XattrFlags::empty(),
+    );
+    if let Err(e) = set {
+        eprintln!("the file has no capability in this run: {e}");
+    }
+
+    let checked = backend
+        .check_binary(&bundle, "dist/hello", 64 << 20)
+        .unwrap();
+    let plan = EnvironmentPlan::PrebuiltBinary {
+        path: "dist/hello".into(),
+        checked: Some(checked),
+    };
+    let spec = backend.plan(&plan, &bundle, space).unwrap();
+    let unit = host.layout.prefix().build_unit(spec.build_id);
+    let made = backend.prepare(spec, LogSink::discard()).await.unwrap();
+    // systemd was asked for no build unit of this id.
+    let known = std::process::Command::new("systemctl")
+        .args(["show", "--property=LoadState", "--value", &unit])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&known.stdout).trim(), "not-found");
+    let program = made.path.join("bin/hello");
+    let mode = std::fs::metadata(&program).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o555);
+    let mut value = [0u8; 64];
+    let left = rustix::fs::getxattr(&program, "security.capability", &mut value);
+    assert_eq!(left.unwrap_err(), rustix::io::Errno::NODATA);
+
+    let mut spec = test_spec(
+        vec![program.to_string_lossy().into_owned()],
+        std::collections::BTreeMap::new(),
+    );
+    spec.env.insert(
+        "OPENSEAT_SOCKET".to_owned(),
+        host.layout
+            .instance_socket(&spec.instance_id)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.space_id = space;
+    spec.metadata.space_id = space;
+    spec.workdir = bundle.clone();
+    spec.bundle_path = bundle.clone();
+    spec.env_path = made.path.clone();
+    spec.interpreter_path = PathBuf::new();
+    spec.space_data_path = host.layout.space_data(space);
+    let unit = host.layout.prefix().instance_unit(&spec.instance_id);
+    let instance = backend.start(spec).await.unwrap();
+    wait_ready(&backend, &instance, Duration::from_secs(30)).await;
+    let (status, body) = http_get(&backend, &instance, "/").await.unwrap();
+    assert_eq!((status, body.as_str()), (200, "hello"));
+    let shown = std::process::Command::new("systemctl")
+        .args(["show", "--property=MainPID", "--value", &unit])
+        .output()
+        .unwrap();
+    let pid = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = |name: &str| {
+        let found = status.lines().find_map(|l| l.strip_prefix(name));
+        found.unwrap_or_else(|| panic!("no {name} in\n{status}"))
+    };
+    let users: Vec<u32> = line("Uid:")
+        .split_whitespace()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    let hub = rustix::process::getuid().as_raw();
+    assert!(
+        users
+            .iter()
+            .all(|id| *id == users[0] && *id != 0 && *id != hub),
+        "the space's user alone: {users:?}"
+    );
+    for set in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+        assert_eq!(line(set).trim(), "0000000000000000", "{set}");
+    }
+    assert_eq!(line("NoNewPrivs:").trim(), "1");
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
 }

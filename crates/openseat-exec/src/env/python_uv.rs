@@ -223,6 +223,7 @@ mod tests {
             private_space_id: None,
             image: None,
             rust: None,
+            prebuilt: None,
         }
     }
 

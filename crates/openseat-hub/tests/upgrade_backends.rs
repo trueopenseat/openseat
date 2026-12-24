@@ -54,6 +54,7 @@ impl Environments for Planner {
             before_replacing: None,
             taking_up: None,
             rust: None,
+            prebuilt: None,
         })
     }
 
