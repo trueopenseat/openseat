@@ -5,7 +5,7 @@ use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql, word};
 use crate::model::{
     DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed,
-    NotifyTold, NotifyWait, SpaceNotify,
+    NotifyTold, NotifyWait, Owner, SpaceNotify,
 };
 use crate::notify_body::{test, text};
 use crate::repo::{NotifyRepo, StoreError, StoreResult};
@@ -36,7 +36,7 @@ fn notify_from(row: &PgRow) -> StoreResult<SpaceNotify> {
         secret_ciphertext: get(row, "secret_ciphertext")?,
         on: word(row, "on_what", NotifyOn::parse)?,
         set_by: parsed_opt(row, "set_by")?,
-        owner_id: parsed(row, "owner_id")?,
+        owner: Owner::User(parsed(row, "owner_id")?),
         suspended,
         failures: get(row, "failures")?,
         next_attempt_at: get(row, "next_attempt_at")?,
@@ -157,11 +157,16 @@ pub(super) async fn enqueue_made_in(
         }
         dropped.push((space, cause));
     }
-    let owner = notify.owner_id.to_string();
+    // GX0: A2. What no account owns has no owner's cap yet: the space's own
+    // cap and the Hub's hold.
+    let owner = notify.owner.user().map(|user| user.to_string());
     for (limit, cause, scope) in [
-        (caps.owner, NotifyCap::Owner, Some(owner.as_str())),
+        (caps.owner, NotifyCap::Owner, owner.as_deref()),
         (caps.hub, NotifyCap::Hub, None),
     ] {
+        if cause == NotifyCap::Owner && scope.is_none() {
+            continue;
+        }
         loop {
             let waiting = tx
                 .one(
@@ -239,6 +244,7 @@ impl NotifyRepo for PgStore {
         wait: NotifyWait,
     ) -> StoreResult<SpaceNotify> {
         let id = notify.space_id.to_string();
+        let given = notify.owner.stored()?;
         with_retry!(self, "put_notify", |tx| {
             // The revision compared is that of a row that may not exist:
             // two first writes at once would both see none.
@@ -254,7 +260,7 @@ impl NotifyRepo for PgStore {
             };
             // The owner the row is written for is the space's, under the
             // guard: a transfer made meanwhile is a conflict (C30).
-            if owner != notify.owner_id.to_string() {
+            if owner != given {
                 return Err(StoreError::Conflict.into());
             }
             let current = tx
@@ -283,7 +289,7 @@ impl NotifyRepo for PgStore {
                     .bind(&notify.secret_ciphertext)
                     .bind(notify.on.as_str())
                     .bind(notify.set_by.map(|u| u.to_string()))
-                    .bind(notify.owner_id.to_string())
+                    .bind(&given)
                     .bind(notify.suspended.map(|s| s.as_str())),
                     notify_from,
                 )
@@ -311,7 +317,7 @@ impl NotifyRepo for PgStore {
                     .bind(&notify.secret_ciphertext)
                     .bind(notify.on.as_str())
                     .bind(notify.set_by.map(|u| u.to_string()))
-                    .bind(notify.owner_id.to_string())
+                    .bind(&given)
                     .bind(notify.suspended.map(|s| s.as_str()))
                     .bind(reset)
                     .bind(&id),

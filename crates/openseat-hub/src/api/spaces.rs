@@ -3,7 +3,7 @@
 use super::changes::change_out;
 use super::route_table::check::{effective_subject, principal_holds};
 use super::{
-    ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok, user_name,
+    ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok, owner_name,
 };
 use crate::membership::BEAT_EVERY;
 use crate::shared::{PUBLISHED_FOR_BEATS, Published};
@@ -219,7 +219,7 @@ async fn space_fields(
     with_nodes: bool,
 ) -> ApiResult<Space> {
     let hub = app.store.space_hub(space.id).await?;
-    let owner_approval = if viewer == space.owner_id {
+    let owner_approval = if space.owner.is_user(viewer) {
         Some(super::attachments::approval_out(app, &hub.approved, &space).await?)
     } else {
         None
@@ -260,7 +260,10 @@ async fn space_fields(
         url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
         kind: kind_out(&space),
-        owner: user_name(app, space.owner_id).await,
+        owner: owner_name(app, space.owner).await,
+        owner_kind: space.owner.kind(),
+        // GX0: A5. The name of the galaxy, once the store reads it.
+        galaxy: None,
         visibility: space.visibility,
         state,
         next_probe_at,
@@ -299,14 +302,17 @@ async fn summary_out(
         url: url_of(app, &space).await?,
         content_type: space.content_type.clone(),
         kind: kind_out(&space),
-        owner: user_name(app, space.owner_id).await,
+        owner: owner_name(app, space.owner).await,
+        owner_kind: space.owner.kind(),
+        // GX0: A5. The name of the galaxy, once the store reads it.
+        galaxy: None,
         visibility: space.visibility,
         state,
         active_version: active_version(app, &space).await?,
         name: space.name,
         title: space.title,
         updated_at: Timestamp::from_millis(space.updated_at),
-        owner_id: Some(space.owner_id),
+        owner_id: space.owner.user(),
         created_at: Some(Timestamp::from_millis(space.created_at)),
         revision: space.revision,
         my_role,
@@ -455,7 +461,7 @@ pub async fn list_for(
             .content_type
             .as_ref()
             .is_some_and(|t| *t != space.content_type)
-            || owner.is_some_and(|o| o != space.owner_id)
+            || owner.is_some_and(|o| !space.owner.is_user(o))
             || query.id.is_some_and(|id| id != space.id)
         {
             continue;

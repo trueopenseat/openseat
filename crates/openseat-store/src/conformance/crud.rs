@@ -7,14 +7,14 @@ use super::{
 use crate::model::{
     AccessRule, AddressAdded, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
     DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit, EnvironmentKind, EnvironmentState,
-    Group, Identity, IdentityId, LoginAttempt, LoginReservation, Principal, SecretChange,
+    Group, Identity, IdentityId, LoginAttempt, LoginReservation, Owner, Principal, SecretChange,
     ServerRole, SpaceRole,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::event::Event;
 use openseat_types::id::{
-    BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId, TokenId, UserId,
-    VersionId,
+    BundleId, ChangeId, DeploymentId, EnvironmentId, GalaxyId, GroupId, SessionId, SpaceId,
+    TokenId, UserId, VersionId,
 };
 use openseat_types::project::Visibility;
 use openseat_types::units::Duration;
@@ -133,6 +133,53 @@ pub async fn spaces<S: Store>(store: &S) {
     assert_eq!(store.space(sales.id).await.unwrap(), None);
     // The name is free again.
     store.insert_space(&space("sales", &owner)).await.unwrap();
+}
+
+/// Only an account can own what this release stores: a write with another
+/// owner is refused, and the row stays as it was.
+pub async fn an_owner_that_is_no_user_is_not_stored_by_this_release<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+
+    for owner in [Owner::Galaxy(GalaxyId::new()), Owner::Unknown] {
+        let mut ingest = space("ingest", &ada);
+        ingest.owner = owner;
+        assert!(
+            matches!(
+                store.insert_space(&ingest).await,
+                Err(StoreError::Invalid(_))
+            ),
+            "{owner:?}"
+        );
+        assert_eq!(store.space(ingest.id).await.unwrap(), None);
+
+        let mut given = sales.clone();
+        given.owner = owner;
+        given.title = Some("Given away".to_owned());
+        assert!(
+            matches!(
+                store.update_space(&given).await,
+                Err(StoreError::Invalid(_))
+            ),
+            "{owner:?}"
+        );
+        assert!(
+            matches!(
+                store.write_access(&given, &[]).await,
+                Err(StoreError::Invalid(_))
+            ),
+            "{owner:?}"
+        );
+        let activated = store.activate_job_version(&given, None).await;
+        assert!(
+            matches!(activated, Err(StoreError::Invalid(_))),
+            "{owner:?}: {activated:?}"
+        );
+        // The row and its revision are as they were.
+        assert_eq!(store.space(sales.id).await.unwrap(), Some(sales.clone()));
+    }
 }
 
 pub async fn leases<S: Store>(store: &S) {
@@ -389,6 +436,7 @@ pub async fn groups_and_identities<S: Store>(store: &S) {
             space_id: sales.id,
             principal: Principal::Group(staff.id),
             role: SpaceRole::Viewer,
+            galaxy_bound: false,
         })
         .await
         .unwrap();
@@ -1570,6 +1618,7 @@ pub async fn access_rules<S: Store>(store: &S) {
         space_id: space,
         principal,
         role,
+        galaxy_bound: false,
     };
     let bob_views = rule(sales.id, Principal::User(bob.id), SpaceRole::Viewer);
     let staff_work = rule(
@@ -2417,6 +2466,7 @@ pub async fn deleting_a_space_with_all_it_owns<S: Store>(store: &S) {
                 space_id: sp.id,
                 principal: Principal::User(bob.id),
                 role: SpaceRole::Viewer,
+                galaxy_bound: false,
             })
             .await
             .unwrap();
@@ -2600,6 +2650,7 @@ pub async fn deleting_a_user<S: Store>(store: &S) {
                 space_id: sales.id,
                 principal: Principal::User(who.id),
                 role: SpaceRole::Collaborator,
+                galaxy_bound: false,
             })
             .await
             .unwrap();
@@ -2633,6 +2684,7 @@ pub async fn deleting_a_user<S: Store>(store: &S) {
             space_id: again.id,
             principal: Principal::User(bob.id),
             role: SpaceRole::Viewer,
+            galaxy_bound: false,
         })
         .await
         .unwrap();

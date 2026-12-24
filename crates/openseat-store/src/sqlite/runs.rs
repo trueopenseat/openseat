@@ -786,7 +786,7 @@ impl RunRepo for SqliteStore {
         let old = super::spaces::stored_settings(&mut tx, &id).await?;
         let settings = super::spaces::settings_json(space, old.as_deref());
         let changed = execute(
-            super::spaces::update_query(space, settings)
+            super::spaces::update_query(space, settings)?
                 .bind(output.clone())
                 .bind(id.clone())
                 .bind(space.revision),
@@ -802,7 +802,7 @@ impl RunRepo for SqliteStore {
         super::schedules::sync_schedule(&mut tx, space).await?;
         // An activation that writes another owner suspends the notification
         // like any change of owner (webhooks, C30).
-        if before.owner_id != space.owner_id {
+        if before.owner != space.owner {
             super::notify::suspend_for_owner_change(&mut tx, &id, space.updated_at).await?;
         }
         let moved = super::variants::gone_and_returned(&mut tx, &before, space).await?;

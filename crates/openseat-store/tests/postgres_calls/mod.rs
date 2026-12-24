@@ -121,6 +121,7 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 space_id: sp.id,
                 principal: Principal::User(owner.id),
                 role: SpaceRole::Viewer,
+                galaxy_bound: false,
             })
             .await
             .unwrap(),

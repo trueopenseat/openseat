@@ -16,7 +16,7 @@ use openseat_dispatch::{Gate, WantedSpec};
 use openseat_exec::{EnvKind, EnvironmentSpec, LogSink, ReplaceCheck};
 use openseat_store::model::{
     ChangeState, ClaimEnd, Deployment, DeploymentState, Environment, EnvironmentClaimed,
-    EnvironmentKind, EnvironmentState, NodeId, Space, SpaceKind, Version,
+    EnvironmentKind, EnvironmentState, NodeId, Owner, Space, SpaceKind, Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::deployments::{
@@ -407,7 +407,7 @@ impl<S: Store + 'static> Deployer<S> {
                         // The store gives the number.
                         id: 0,
                     }),
-                owner_id: owner,
+                owner: Owner::User(owner),
                 // Private unless the creator says otherwise.
                 visibility: visibility.unwrap_or(Visibility::Private),
                 settings: Default::default(),
@@ -1306,10 +1306,11 @@ impl<S: Store + 'static> Deployer<S> {
                 // The backend admits the user who started the deployment,
                 // the follower for one that following started, and for a
                 // rebuild the space's owner (C29).
-                if run.row.trigger == DeploymentTrigger::Rebuild {
-                    space.owner_id
-                } else {
-                    run.row.user_id
+                match space.owner.user() {
+                    Some(owner) if run.row.trigger == DeploymentTrigger::Rebuild => owner,
+                    // GX0: A4. A rebuild of a space no account owns is
+                    // admitted for the administrator who started it.
+                    _ => run.row.user_id,
                 },
                 moving.clone(),
                 run.sets_visibility,
@@ -2816,12 +2817,12 @@ impl<S: Store + 'static> Deployer<S> {
         let Ok(space) = self.space(row.space_id).await else {
             return;
         };
-        if row.user_id != space.owner_id {
+        if !space.owner.is_user(row.user_id) {
             return;
         }
         if row.source.is_some() {
             match inner.store.source(space.id).await {
-                Ok(Some(source)) if source.set_by == space.owner_id => {}
+                Ok(Some(source)) if space.owner.is_user(source.set_by) => {}
                 _ => return,
             }
         }
@@ -2866,7 +2867,7 @@ impl<S: Store + 'static> Deployer<S> {
         rows.len() < AT_MOST as usize
             && rows.iter().all(|d| {
                 d.id == row.id
-                    || (d.user_id == space.owner_id
+                    || (space.owner.is_user(d.user_id)
                         && d.trigger == DeploymentTrigger::Request
                         && d.source.is_none())
             })

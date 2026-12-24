@@ -462,6 +462,7 @@ async fn a_rule_beyond_the_actors_own_is_neither_given_nor_changed() {
             space_id: sales.id,
             principal: Rule::User(clerk_id),
             role: SpaceRole::parse(&key).unwrap(),
+            galaxy_bound: false,
         })
         .await
         .unwrap();
@@ -795,6 +796,7 @@ async fn narrowed_fixture() -> (Fixture, String) {
             space_id: sales.id,
             principal: Rule::Group(readers.id),
             role: SpaceRole::Viewer,
+            galaxy_bound: false,
         })
         .await
         .unwrap();

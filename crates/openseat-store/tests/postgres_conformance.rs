@@ -401,6 +401,7 @@ cases! {
         conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
     crud_spaces => conformance::crud::spaces,
+    crud_owner_that_is_no_user => conformance::crud::an_owner_that_is_no_user_is_not_stored_by_this_release,
     crud_addresses => conformance::crud::addresses,
     crud_content_sessions_of_addresses => conformance::crud::content_sessions_of_addresses,
     crud_leases => conformance::crud::leases,
@@ -5144,6 +5145,7 @@ async fn two_rule_writes_at_once_do_not_wait_on_each_other_and_a_role_write_wait
         space_id: space.id,
         principal: Principal::User(owner.id),
         role: SpaceRole::Viewer,
+        galaxy_bound: false,
     };
     // The first write is held with the shared guard taken.
     let mut held = store.pause("put_access_rule", Point::AfterGuard);

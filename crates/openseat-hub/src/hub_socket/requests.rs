@@ -436,6 +436,11 @@ async fn viewer_token(
         )),
         url: Some(url.clone()),
     };
+    // GX0: A5. Who controls a space that no account owns is not known here,
+    // so no grant counts, and none is deleted.
+    if space.owner.user().is_none() {
+        return Err(crate::api::owned_elsewhere(space).into());
+    }
     let grant = app
         .store
         .grant(user, space.id, integration.id)
@@ -444,7 +449,7 @@ async fn viewer_token(
     // A grant lapses when what it was given for changed (B10).
     if grant.account_id != connection.account_id
         || !same_scopes(&grant.granted_scopes, &connection.granted_scopes)
-        || grant.owner_id != space.owner_id
+        || grant.owner != space.owner
     {
         app.store.delete_grant(grant.id).await?;
         return Err(consent_needed());
@@ -464,6 +469,10 @@ async fn owner_token(
     if space.kind != SpaceKind::Job || integration.kind != IntegrationKind::User {
         return Err(not_attached(&integration.name));
     }
+    let Some(owner_id) = space.owner.user() else {
+        // GX0: A5. Nobody's account stands behind the space.
+        return Err(not_attached(&integration.name));
+    };
     let not_approved = |why: &str| {
         refuse(
             ErrorCode::IntegrationOwnerApprovalNeeded,
@@ -475,12 +484,12 @@ async fn owner_token(
         )
     };
     // Attached by an earlier owner: not this owner's consent (L1).
-    if attachment.attached_by != space.owner_id {
+    if attachment.attached_by != owner_id {
         return Err(not_approved(
             "the integration was attached by someone who is not the space's owner",
         ));
     }
-    match app.store.user(space.owner_id).await? {
+    match app.store.user(owner_id).await? {
         Some(owner) if !owner.disabled => {}
         _ => return Err(not_approved("the space's owner's account is disabled")),
     }
@@ -516,11 +525,11 @@ async fn owner_token(
             ));
         }
     }
-    let connection = app.store.connection(space.owner_id, integration.id).await?;
+    let connection = app.store.connection(owner_id, integration.id).await?;
     if let Some(error) = connection_problem(connection.as_ref(), &integration.display_name) {
         return Err(Refusal::from(error));
     }
-    hand_out(app, space.owner_id, integration, now, None).await
+    hand_out(app, owner_id, integration, now, None).await
 }
 
 /// The state each unit of the space was made from (B13): every unit whose
@@ -542,7 +551,8 @@ async fn space_units(app: &App, space: &Space) -> Result<Vec<Option<String>>, Re
         // run gives no values, but counts so too when its values are no
         // longer those of the variant in the present settings, which the
         // approval covers (C10).
-        let mut marked = run.params_given && run.requested_by != Some(space.owner_id);
+        let mut marked =
+            run.params_given && !run.requested_by.is_some_and(|by| space.owner.is_user(by));
         if !marked && !run.variant.is_empty() {
             marked = match app.store.version(run.version_id).await? {
                 // What a version this release cannot read declares is not
@@ -606,7 +616,10 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
     let api = Refusal::from;
     Ok(match what {
         Own::Space => {
-            let owner = space.owner_id;
+            let Some(owner) = space.owner.user() else {
+                // GX0: A5. This release runs no unit of such a space.
+                return Err(crate::api::owned_elsewhere(&space).into());
+            };
             json_answer(
                 StatusCode::OK,
                 // The space's own socket is not an administrator's.
@@ -628,7 +641,7 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
         Own::Run => {
             let run = app
                 .deployer
-                .request_run_by(space.id, Some(space.owner_id), RunTrigger::SelfAccess)
+                .request_run_by(space.id, space.owner.user(), RunTrigger::SelfAccess)
                 .await?;
             json_answer(
                 StatusCode::CREATED,
