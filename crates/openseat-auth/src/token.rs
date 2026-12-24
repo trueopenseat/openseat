@@ -145,9 +145,17 @@ pub(crate) fn require_credential_covers(
     let covered = if matches!(entry, ScopeEntry::Word(TokenScope::Admin)) {
         grant.is_all()
     } else {
-        gives(entry, roles)
-            .difference(grant.covers(entry.space()))
-            .is_empty()
+        let mut missing = gives(entry, roles).difference(grant.covers(entry.space()));
+        // The word `deploy` makes a token `read`, as it always did, though of
+        // galaxies it covers only the changes (GX-55). No other entry gives
+        // anything of a galaxy, so a token of permissions and roles that
+        // covers the rest of `read` still does not make one.
+        if matches!(entry, ScopeEntry::Word(TokenScope::Read))
+            && !grant.covers_galaxies().is_empty()
+        {
+            missing = missing.difference(PermSet::kind(Kind::Galaxy));
+        }
+        missing.is_empty()
     };
     if covered {
         return Ok(());
@@ -480,11 +488,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     let key = match kind {
                         RoleKind::Server => roles.server_by_name(name).map(|role| &role.key),
                         RoleKind::Space => roles.space_by_name(name).map(|role| &role.key),
+                        // No entry names one (GX-55).
+                        RoleKind::Galaxy => None,
                     };
                     let Some(key) = key.cloned() else {
                         let kind = match kind {
                             RoleKind::Server => "server",
                             RoleKind::Space => "space",
+                            RoleKind::Galaxy => "galaxy",
                         };
                         return Err(Error::new(
                             ErrorCode::RoleNotFound,
@@ -781,6 +792,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 None => false,
                 Some((RoleKind::Server, key)) => roles.server(key).is_none(),
                 Some((RoleKind::Space, key)) => roles.space(key).is_none(),
+                Some((RoleKind::Galaxy, _)) => true,
             };
             let wanted = gives(&entry, &roles);
             let in_space = match entry.space() {

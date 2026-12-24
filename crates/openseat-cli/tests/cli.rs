@@ -86,6 +86,7 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         state_detail: None,
         container_uid: None,
         note: None,
+        mounts: None,
         my_permissions: Vec::new(),
         nodes: Vec::new(),
     }
@@ -1885,6 +1886,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
                 &Access {
                     visibility: Visibility::Private,
                     rules: vec![rule("bob", "viewer")],
+                    galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
                     revision: 4,
                 },
@@ -1898,6 +1900,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
                 &Access {
                     visibility: body.visibility,
                     rules: body.rules,
+                    galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
                     revision: 5,
                 },
@@ -1956,6 +1959,7 @@ fn newer_hub_mock() -> Mock {
             let mut raw = serde_json::to_value(Access {
                 visibility: Visibility::Private,
                 rules: vec![],
+                galaxy_bound: Vec::new(),
                 every_space_roles: Vec::new(),
                 revision: 4,
             })
@@ -1972,6 +1976,7 @@ fn newer_hub_mock() -> Mock {
                 &Access {
                     visibility: body.visibility,
                     rules: body.rules,
+                    galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
                     revision: 5,
                 },

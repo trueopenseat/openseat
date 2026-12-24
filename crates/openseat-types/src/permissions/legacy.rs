@@ -87,16 +87,16 @@ impl ScopeGrant {
                 ScopeEntry::Word(TokenScope::Admin) => return ScopeGrant::all(),
                 ScopeEntry::Word(word) => grant.add_word(word),
                 ScopeEntry::Perm { perm, space } => {
-                    grant.add_set(space.as_ref(), PermSet::of(&[*perm]));
+                    grant.add_entry(space.as_ref(), PermSet::of(&[*perm]));
                 }
                 ScopeEntry::SpaceRole { role, space } => {
                     if let Some(set) = roles.space_role_set(role) {
-                        grant.add_set(space.as_ref(), set);
+                        grant.add_entry(space.as_ref(), set);
                     }
                 }
                 ScopeEntry::ServerRole { role } => {
                     if let Some((server, every_space)) = roles.server_role_set(role) {
-                        grant.add_set(None, server | every_space);
+                        grant.add_entry(None, server | every_space);
                     }
                 }
             }
@@ -123,6 +123,12 @@ impl ScopeGrant {
         self.add_set(space, legacy_word(word));
     }
 
+    /// Adds what a permission or a role entry gives. A galaxy permission
+    /// reaches a token through a word only (galaxies, GX-55).
+    fn add_entry(&mut self, space: Option<&SpaceName>, set: PermSet) {
+        self.add_set(space, set.difference(PermSet::kind(Kind::Galaxy)));
+    }
+
     /// Adds a set, and `space.open` where it gives a space permission.
     fn add_set(&mut self, space: Option<&SpaceName>, set: PermSet) {
         let set = if (set & PermSet::kind(Kind::Space)).is_empty() {
@@ -145,6 +151,14 @@ impl ScopeGrant {
             Some(more) => self.everywhere | *more,
             None => self.everywhere,
         }
+    }
+
+    /// The galaxy permissions the scope covers, in every galaxy: `read` those
+    /// of the read class, `deploy` those of the change class, a sign-in
+    /// session and `admin` all. `run`, a word limited to one space and every
+    /// permission or role entry cover none (galaxies, GX-55).
+    pub fn covers_galaxies(&self) -> PermSet {
+        self.everywhere & PermSet::kind(Kind::Galaxy)
     }
 }
 
@@ -193,11 +207,13 @@ mod tests {
             ("sales".parse().unwrap(), "other".parse().unwrap());
         let read_space = PermSet::kind(Kind::Space).of_class(Class::Read);
         let deploy_space = PermSet::kind(Kind::Space).without(SpaceRunsStart);
-        let read = read_space | PermSet::of(&[AccountRead, AccountTokens]);
+        let galaxy = |class| PermSet::kind(Kind::Galaxy).of_class(class);
+        let read = read_space | PermSet::of(&[AccountRead, AccountTokens]) | galaxy(Class::Read);
         assert_eq!(grant(&["read"]).covers(None), read);
         assert_eq!(grant(&["read"]).covers(Some(&sales)), read);
         let deploy = deploy_space
-            | PermSet::of(&[ServerSpacesCreate, AccountRead, AccountTokens, AccountEdit]);
+            | PermSet::of(&[ServerSpacesCreate, AccountRead, AccountTokens, AccountEdit])
+            | galaxy(Class::Change);
         assert_eq!(grant(&["deploy"]).covers(None), deploy);
         assert_eq!(grant(&["deploy:sales"]).covers(None), PermSet::EMPTY);
         assert_eq!(
@@ -225,14 +241,17 @@ mod tests {
         );
     }
 
-    /// Review Focus 5: the new permission is the only change to what the
-    /// words and the seeded roles give.
+    /// Review Focus 5: the permission of uploaded programs and those of
+    /// galaxies are the only change to what the words and the seeded roles
+    /// give. The galaxy permissions of the words are those that
+    /// [`ScopeGrant::covers_galaxies`] answers.
     #[test]
-    fn the_words_and_seeded_roles_differ_only_by_the_new_permission() {
+    fn the_words_and_seeded_roles_differ_only_by_the_new_permissions() {
         use crate::permissions::{RoleKind, seeded};
         const NEW: Perm = Perm::SpaceDeployBinary;
         let sales: SpaceName = "sales".parse().unwrap();
-        let old_names = |set: PermSet| set.without(NEW).names();
+        let galaxy = PermSet::kind(Kind::Galaxy);
+        let old_names = |set: PermSet| set.without(NEW).difference(galaxy).names();
 
         // The words. `admin` is the whole catalogue: the other tests list it.
         const READ: [&str; 7] = [
@@ -289,6 +308,7 @@ mod tests {
             let covered = grant(&[word]).covers(Some(&sales));
             assert_eq!(covered.contains(NEW), gives, "{word}");
             assert_eq!(old_names(covered), before, "{word}");
+            assert_eq!(covered & galaxy, grant(&[word]).covers_galaxies(), "{word}");
         }
         assert!(grant(&["admin"]).covers(None).contains(NEW));
 
@@ -325,11 +345,14 @@ mod tests {
             "space.settings.edit",
             "space.settings.read",
         ];
-        const SERVER_ADMIN: [&str; 16] = [
+        // With the two of GX-6 and GX-7, which `admin` alone holds.
+        const SERVER_ADMIN: [&str; 18] = [
             "server.backends.manage",
             "server.content_types.manage",
             "server.domains.attach",
             "server.events.read",
+            "server.galaxies.create",
+            "server.galaxies.manage",
             "server.groups.manage",
             "server.groups.read",
             "server.integrations.manage",
@@ -351,6 +374,7 @@ mod tests {
             let role = seeded(RoleKind::Space, key).unwrap();
             assert_eq!(role.perms.contains(NEW), holds, "space role {key}");
             assert_eq!(old_names(role.perms), before, "space role {key}");
+            assert!((role.perms & galaxy).is_empty(), "space role {key}");
         }
         // A server role holds no space permission itself: `admin` gives it
         // through `owner`, `publisher` may use it and gives it nowhere.
@@ -362,6 +386,7 @@ mod tests {
             let role = seeded(RoleKind::Server, key).unwrap();
             assert!(!role.perms.contains(NEW), "server role {key}");
             assert_eq!(old_names(role.perms), before, "server role {key}");
+            assert!((role.perms & galaxy).is_empty(), "server role {key}");
             assert_eq!(role.reach_set().contains(NEW), reaches, "reach of {key}");
             assert_eq!(
                 role.every_space_set().contains(NEW),
@@ -492,6 +517,78 @@ mod tests {
         assert_eq!(two.covers(sales), PermSet::of(&[SpaceLogsRead, SpaceOpen]));
         assert_eq!(two.covers(other), PermSet::of(&[SpaceDeploy, SpaceOpen]));
         assert_eq!(two.covers(None), PermSet::EMPTY);
+    }
+
+    #[test]
+    fn what_a_scope_covers_of_galaxies() {
+        use Perm::*;
+        let all = PermSet::kind(Kind::Galaxy);
+        let read = PermSet::of(&[GalaxyOpen, GalaxyEventsRead]);
+        assert_eq!(all.len(), 8);
+        assert_eq!(ScopeGrant::of_scopes(None).covers_galaxies(), all);
+        assert_eq!(ScopeGrant::of_entries(None, &Roles).covers_galaxies(), all);
+        let space_role = format!("space-role:{K2}");
+        for (texts, want) in [
+            (&["admin"][..], all),
+            (&["read"], read),
+            (&["deploy"], all.difference(read)),
+            (&["read", "deploy"], all),
+            (&["run"], PermSet::EMPTY),
+            (&["deploy:sales"], PermSet::EMPTY),
+            (&["run:sales"], PermSet::EMPTY),
+            (&["read", "deploy:sales", "run"], read),
+            (&["server-role:auditor"], PermSet::EMPTY),
+            (&[&space_role], PermSet::EMPTY),
+            (&["space.open", "space.deploy"], PermSet::EMPTY),
+            (
+                &["server.galaxies.create", "server.galaxies.manage"],
+                PermSet::EMPTY,
+            ),
+            (&[], PermSet::EMPTY),
+        ] {
+            assert_eq!(entries(texts).covers_galaxies(), want, "{texts:?}");
+        }
+        // Not in the space the entry names either.
+        let sales: SpaceName = "sales".parse().unwrap();
+        for word in ["deploy:sales", "run:sales"] {
+            assert!(
+                (grant(&[word]).covers(Some(&sales)) & all).is_empty(),
+                "{word}"
+            );
+        }
+    }
+
+    /// GX-55: only a word gives a galaxy permission. A role or an entry that
+    /// held one, by a mistake elsewhere, gives none.
+    #[test]
+    fn no_role_and_no_permission_entry_gives_a_galaxy_permission() {
+        struct Wide;
+        impl RoleSets for Wide {
+            fn space_role_set(&self, _: &str) -> Option<PermSet> {
+                Some(PermSet::all())
+            }
+            fn server_role_set(&self, _: &str) -> Option<(PermSet, PermSet)> {
+                Some((PermSet::all(), PermSet::all()))
+            }
+        }
+        let galaxy = PermSet::kind(Kind::Galaxy);
+        for entry in [
+            ScopeEntry::ServerRole {
+                role: "admin".to_owned(),
+            },
+            ScopeEntry::SpaceRole {
+                role: "owner".to_owned(),
+                space: None,
+            },
+            ScopeEntry::Perm {
+                perm: Perm::GalaxyOpen,
+                space: None,
+            },
+        ] {
+            let grant = ScopeGrant::of_entries(Some(std::slice::from_ref(&entry)), &Wide);
+            assert!(grant.covers_galaxies().is_empty(), "{entry}");
+            assert!((grant.covers(None) & galaxy).is_empty(), "{entry}");
+        }
     }
 
     #[test]

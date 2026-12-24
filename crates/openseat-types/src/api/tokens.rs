@@ -188,7 +188,7 @@ impl ScopeEntry {
         // that no role has, which the Hub says when it looks it up.
         Self::parse(text, |_, role| {
             check_role_name(role).is_ok()
-                || [RoleKind::Server, RoleKind::Space]
+                || [RoleKind::Server, RoleKind::Space, RoleKind::Galaxy]
                     .into_iter()
                     .any(|kind| seeded(kind, role).is_some())
         })
@@ -240,7 +240,16 @@ impl ScopeEntry {
                     role: role.to_owned(),
                 }),
                 (RoleKind::Server, Some(_)) => Err(refuse("a server role takes no space")),
+                // No head above names one: entries for galaxies are part B.
+                (RoleKind::Galaxy, _) => Err(refuse("it has none of the forms")),
             };
+        }
+        if head.starts_with("galaxy.") {
+            // The permission may exist, and no entry holds it (GX-55).
+            return Err(refuse(
+                "a token entry cannot hold a permission of galaxies; the words `read` and \
+                 `deploy` give them",
+            ));
         }
         if ["space.", "server.", "account."]
             .iter()
@@ -693,6 +702,29 @@ mod tests {
             assert!(text.contains(&format!("[31m{}", "z".repeat(36))), "{text}");
             assert!(!text.contains(&"z".repeat(37)), "{text}");
             assert!(text.contains("space-role:<role>"), "{text}");
+        }
+    }
+
+    /// GX-55: the permission exists, and no entry may hold it.
+    #[test]
+    fn no_token_entry_names_a_galaxy_permission() {
+        for perm in Perm::ALL.into_iter().filter(|p| p.kind() == Kind::Galaxy) {
+            for text in [perm.name().to_owned(), format!("{perm}:x")] {
+                for error in [
+                    ScopeEntry::parse_asked(&text).unwrap_err(),
+                    ScopeEntry::parse_stored(&text).unwrap_err(),
+                ] {
+                    let said = error.to_string();
+                    assert!(said.contains("permission of galaxies"), "{said}");
+                }
+            }
+        }
+        assert!(ScopeEntry::parse_asked("galaxy.nope").is_err());
+        // Those of the server are entries as any other, and take no space.
+        for text in ["server.galaxies.create", "server.galaxies.manage"] {
+            assert_eq!(ScopeEntry::parse_asked(text).unwrap().to_string(), text);
+            assert_eq!(ScopeEntry::parse_stored(text).unwrap().to_string(), text);
+            assert!(ScopeEntry::parse_asked(&format!("{text}:x")).is_err());
         }
     }
 

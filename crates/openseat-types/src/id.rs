@@ -241,6 +241,8 @@ macro_rules! serde_as_text {
     };
 }
 
+pub(crate) use serde_as_text;
+
 serde_as_text!(InstanceId);
 serde_as_text!(SpaceName);
 

@@ -198,10 +198,12 @@ pub fn role_kind_text(kind: RoleKind) -> &'static str {
     match kind {
         RoleKind::Server => "server",
         RoleKind::Space => "space",
+        RoleKind::Galaxy => "galaxy",
     }
 }
 
-/// The kind a text names, if it names one.
+/// The kind a text names, if it names one that this release reads. GX1: B2
+/// adds `galaxy`, with the column that holds the space role.
 pub fn parse_role_kind(text: &str) -> Option<RoleKind> {
     match text {
         "server" => Some(RoleKind::Server),
@@ -226,6 +228,7 @@ impl RolePerms {
             RolePerms::All => PermSet::kind(match kind {
                 RoleKind::Server => PermKind::Server,
                 RoleKind::Space => PermKind::Space,
+                RoleKind::Galaxy => PermKind::Galaxy,
             }),
             RolePerms::Set(set) => set,
         }
@@ -240,6 +243,7 @@ impl RolePerms {
         let own = match kind {
             RoleKind::Server => PermKind::Server,
             RoleKind::Space => PermKind::Space,
+            RoleKind::Galaxy => PermKind::Galaxy,
         };
         let mut set = PermSet::EMPTY;
         for name in text.split(' ').filter(|name| !name.is_empty()) {
@@ -355,6 +359,10 @@ pub struct RoleUse {
 /// both stores, and for an insert and an update.
 pub(crate) fn refuse_role_shape(role: &RoleRow) -> Result<(), crate::repo::StoreError> {
     use crate::repo::StoreError::Invalid;
+    // GX1: B2 stores them, with their space role.
+    if role.kind == RoleKind::Galaxy {
+        return Err(Invalid("a galaxy role is not stored yet"));
+    }
     if role.kind == RoleKind::Space && (role.reach.is_some() || role.every_space.is_some()) {
         return Err(Invalid("a space role has no reach and no every-space role"));
     }
@@ -368,6 +376,7 @@ pub(crate) fn refuse_role_shape(role: &RoleRow) -> Result<(), crate::repo::Store
             let own = match role.kind {
                 RoleKind::Server => PermKind::Server,
                 RoleKind::Space => PermKind::Space,
+                RoleKind::Galaxy => PermKind::Galaxy,
             };
             if set.iter().any(|perm| perm.kind() != own) {
                 return Err(Invalid("a role holds only permissions of its own kind"));

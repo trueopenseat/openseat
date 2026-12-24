@@ -1114,6 +1114,8 @@ mod tests {
             let kind = match r.kind {
                 openseat_types::permissions::RoleKind::Server => "server",
                 openseat_types::permissions::RoleKind::Space => "space",
+                // GX1: B2 adds their rows.
+                openseat_types::permissions::RoleKind::Galaxy => continue,
             };
             let text: String =
                 sqlx::query_scalar("SELECT permissions FROM roles WHERE kind = ? AND key = ?")

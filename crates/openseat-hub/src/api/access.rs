@@ -69,6 +69,8 @@ pub(super) async fn access_out(
     Ok(Access {
         visibility: space.visibility,
         rules: listed,
+        // GX2: C4 lists the rules bound to a galaxy.
+        galaxy_bound: Vec::new(),
         every_space_roles,
         revision: space.revision,
     })
@@ -115,6 +117,14 @@ pub async fn put_noting(
     noted: &[super::reviews::Noted],
 ) -> ApiResult<Response> {
     let granted = caller.space(app, name).await?;
+    // GX2: C4 ends a rule bound to a galaxy. Until then no space has one, and
+    // the request is not answered as if it had been done.
+    if !body.end_bound.is_empty() {
+        return Err(invalid(
+            "`end_bound` names a rule bound to a galaxy, and this space has none. Leave it out."
+                .to_owned(),
+        ));
+    }
     // Before any check: each reads the space, and a revision ahead of it
     // would be written on once a writer they did not see reached it.
     if granted.space.revision != revision {

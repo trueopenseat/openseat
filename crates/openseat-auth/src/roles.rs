@@ -67,6 +67,7 @@ fn kind_text(kind: RoleKind) -> &'static str {
     match kind {
         RoleKind::Server => "server",
         RoleKind::Space => "space",
+        RoleKind::Galaxy => "galaxy",
     }
 }
 
@@ -102,6 +103,7 @@ fn own_kind(kind: RoleKind) -> Kind {
     match kind {
         RoleKind::Server => Kind::Server,
         RoleKind::Space => Kind::Space,
+        RoleKind::Galaxy => Kind::Galaxy,
     }
 }
 
@@ -213,7 +215,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             })
         };
         Ok(match kind {
-            RoleKind::Space => RoleSets {
+            // GX1: B5 adds the space role of a galaxy role.
+            RoleKind::Space | RoleKind::Galaxy => RoleSets {
                 permissions,
                 ..RoleSets::default()
             },
@@ -243,6 +246,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             // A role is held in any space: what the actor holds in every
             // space.
             RoleKind::Space => power.every_space,
+            // GX1: B5 decides who may; until then nobody holds one.
+            RoleKind::Galaxy => PermSet::EMPTY,
         };
         let missing = added.permissions.difference(held)
             | added
@@ -327,6 +332,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Makes a role. The actor must hold `server.roles.manage`.
     pub async fn create_role(&self, actor: &Principal, new: NewRole) -> Result<RoleRow> {
         require(actor, Perm::ServerRolesManage)?;
+        // GX1: B5 makes them, by the rules of GX-15.
+        if new.kind == RoleKind::Galaxy {
+            return Err(invalid(
+                "This release cannot make a galaxy role yet. Make a role of the kind `server` \
+                 or `space`.",
+            ));
+        }
         self.require_roles_readable_everywhere().await?;
         check_role_name(&new.name).map_err(|why| invalid(format!("`{}`: {why}.", new.name)))?;
         if new.description.chars().count() > MAX_ROLE_DESCRIPTION {
@@ -1030,6 +1042,16 @@ mod tests {
                 new_role(RoleKind::Space, "no-open", &["space.logs.read"]),
             )
             .await,
+        )
+        .await;
+        // GX1: B5 makes them; until then none is stored.
+        refused(
+            h,
+            a,
+            "a galaxy role",
+            ErrorCode::RoleInvalid,
+            auth.create_role(a, new_role(RoleKind::Galaxy, "opener", &["galaxy.open"]))
+                .await,
         )
         .await;
         refused(

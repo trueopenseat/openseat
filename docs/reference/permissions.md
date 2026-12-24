@@ -46,6 +46,8 @@ A role is a set of these permissions. The token words are the scopes of today's 
 | `server.domains.attach` | change | Attach a custom domain to a space. |  |  |  |
 | `server.tokens.manage` | change | List, create and revoke the tokens of other accounts. |  |  | yes |
 | `server.roles.manage` | change | Create, change and delete roles. |  |  | yes |
+| `server.galaxies.create` | change | Create galaxies and name their first owner. |  |  |  |
+| `server.galaxies.manage` | change | Open every galaxy, set its bounds and restore its volumes. |  |  |  |
 
 ## account
 
@@ -54,3 +56,16 @@ A role is a set of these permissions. The token words are the scopes of today's 
 | `account.read` | read | Read your account, the spaces list and your connections. | `read`, `deploy`, `run` |  |  |
 | `account.edit` | change | Change your mail switch and withdraw your grants. | `deploy` |  |  |
 | `account.tokens` | change | List, create and revoke your own tokens. | `read`, `deploy` |  |  |
+
+## galaxy
+
+| Permission | Class | What it allows | Given by the token words | Split from | Reserved |
+| --- | --- | --- | --- | --- | --- |
+| `galaxy.open` | read | Open the galaxy: its bounds, members and volumes, and the list of its spaces. | `read` |  |  |
+| `galaxy.events.read` | read | Read the audit records of the galaxy. | `read` |  |  |
+| `galaxy.spaces.create` | change | Create spaces in the galaxy and move spaces into it. | `deploy` |  |  |
+| `galaxy.members.manage` | change | Add, change and remove the members of the galaxy. | `deploy` |  |  |
+| `galaxy.volumes.manage` | change | Create, resize, delete, mount and unmount the volumes of the galaxy. | `deploy` |  |  |
+| `galaxy.spaces.transfer` | change | Offer a space of the galaxy to an account, and withdraw the offer. | `deploy` |  |  |
+| `galaxy.settings.edit` | change | Change the title and the description of the galaxy. | `deploy` |  |  |
+| `galaxy.delete` | change | Delete the galaxy when it is empty. | `deploy` |  |  |

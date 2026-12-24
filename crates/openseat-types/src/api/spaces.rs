@@ -244,6 +244,10 @@ pub struct Space {
     /// a space no node says anything of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<SpaceNode>,
+    /// The volumes a galaxy's space mounts. Only for a caller who holds
+    /// `space.settings.read`; absent for a personal space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<Vec<super::galaxies::SpaceMount>>,
     /// The caller's permissions in this space, sorted. Only in the answer of
     /// `GET /spaces/{name}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -710,6 +714,7 @@ mod tests {
             state_detail: None,
             container_uid: None,
             note: None,
+            mounts: None,
             my_permissions: Vec::new(),
             nodes: Vec::new(),
         }

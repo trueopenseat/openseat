@@ -348,6 +348,7 @@ fn create(
         permissions: set.into_iter().collect(),
         reach,
         every_space,
+        space_role: None,
     };
     let made: Role = client.call(Method::Post, roles::CREATE.path, &body, None)?;
     let described = descriptions(&client)?;
@@ -478,6 +479,7 @@ fn edit(
         } else {
             every_space.map(Some)
         },
+        space_role: None,
     };
     let edited: Role = client.call(
         Method::Patch,
@@ -538,12 +540,13 @@ fn delete(
 fn permissions(ctx: &Ctx) -> Result<()> {
     let client = ctx.client()?;
     let mut all = catalogue(&client)?;
-    // Server permissions first, then space permissions, then the account's;
+    // Server permissions first, then space permissions, the account's and the galaxies';
     // inside a kind, the order of the catalogue.
     all.sort_by_key(|p| match p.kind {
         openseat_types::permissions::Kind::Server => 0,
         openseat_types::permissions::Kind::Space => 1,
         openseat_types::permissions::Kind::Account => 2,
+        openseat_types::permissions::Kind::Galaxy => 3,
     });
     ctx.out.emit(&all, || {
         let rows: Vec<_> = all

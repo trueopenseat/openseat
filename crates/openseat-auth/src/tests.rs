@@ -5468,6 +5468,42 @@ async fn a_token_makes_only_what_its_scope_covers() {
         "{refused}"
     );
 
+    // The words `read` and `deploy` give permissions of galaxies too (GX-55),
+    // and no other entry does: entries for all the rest of a word do not
+    // make it. `deploy` makes `read`, as before galaxies.
+    let reads = [
+        "account.read",
+        "account.tokens",
+        "space.open",
+        "space.runs.read",
+        "space.logs.read",
+        "space.deployments.read",
+        "space.settings.read",
+        "space.outputs.read",
+        "space.access.read",
+    ];
+    let changes = [
+        "read",
+        "account.edit",
+        "server.spaces.create",
+        "space.deploy",
+        "space.deploy_binary",
+        "space.settings.edit",
+        "space.schedule.edit",
+        "space.secrets.edit",
+        "space.access.manage",
+        "space.addresses.manage",
+        "space.notifications.manage",
+        "space.delete",
+    ];
+    let reads = s.credential(&s.owner, &reads).await;
+    assert_eq!(code(s.make(&reads, &["read"]).await), forbidden);
+    let changes = s.credential(&s.owner, &changes).await;
+    assert_eq!(code(s.make(&changes, &["deploy"]).await), forbidden);
+    assert_eq!(code(s.make(&changes, &["read"]).await), Ok(()));
+    let deploy = s.credential(&s.owner, &["deploy"]).await;
+    assert_eq!(code(s.make(&deploy, &["read"]).await), Ok(()));
+
     // Every server permission and every space is still not `admin`.
     let role = s
         .credential(&s.adm, &["account.tokens", "server-role:admin"])

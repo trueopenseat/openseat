@@ -812,6 +812,7 @@ pub(crate) mod tests {
                     == PermSet::kind(match role.kind {
                         RoleKind::Server => Kind::Server,
                         RoleKind::Space => Kind::Space,
+                        RoleKind::Galaxy => Kind::Galaxy,
                     }) {
                     RolePerms::All
                 } else {

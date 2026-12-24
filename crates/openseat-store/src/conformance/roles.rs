@@ -46,7 +46,8 @@ pub fn crowd_key(n: usize) -> String {
 /// The six seeded roles read as the six sets of the design, and nothing
 /// holds them yet.
 pub async fn the_six_seeded_roles_read_as_the_seeded_sets<S: Store>(store: &S) {
-    for r in SEEDED {
+    // GX1: B2 adds the rows of the galaxy roles.
+    for r in SEEDED.iter().filter(|r| r.kind != RoleKind::Galaxy) {
         let row = store.role(r.kind, r.key).await.unwrap().unwrap();
         assert_eq!(row.name, r.key);
         assert_eq!(

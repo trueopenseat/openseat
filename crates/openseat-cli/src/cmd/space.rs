@@ -1224,6 +1224,7 @@ fn change_access(
         let mut body = PutAccess {
             visibility: access.visibility,
             rules: access.rules,
+            end_bound: Vec::new(),
         };
         change(&mut body)?;
         match client.call(

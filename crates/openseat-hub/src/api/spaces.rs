@@ -274,6 +274,8 @@ async fn space_fields(
         self_access: hub.self_access,
         owner_approval,
         revision: space.revision,
+        // GX3: D7 shows the mounts of a galaxy's space.
+        mounts: None,
         my_permissions: Vec::new(),
         created_at: Timestamp::from_millis(space.created_at),
         updated_at: Timestamp::from_millis(space.updated_at),

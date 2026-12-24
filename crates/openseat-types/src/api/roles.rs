@@ -2,7 +2,7 @@
 
 use super::{Method, QueryBuilder, Route, path};
 use crate::id::TokenId;
-use crate::permissions::{Class, Kind, RoleKind};
+use crate::permissions::{Class, Kind, RoleKind, SEEDED};
 use serde::{Deserialize, Serialize};
 
 /// `GET /permissions`. `account.read`. Answers `200` with a page of
@@ -91,6 +91,10 @@ pub struct Role {
     /// The name of the space role a server role gives in every space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every_space: Option<String>,
+    /// The name of the space role a galaxy role gives in every space of the
+    /// galaxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_role: Option<String>,
     pub locked: bool,
     pub seeded: bool,
     pub revision: i64,
@@ -123,6 +127,7 @@ pub fn kind_word(kind: RoleKind) -> &'static str {
     match kind {
         RoleKind::Server => "server",
         RoleKind::Space => "space",
+        RoleKind::Galaxy => "galaxy",
     }
 }
 
@@ -140,6 +145,9 @@ pub struct CreateRole {
     pub reach: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every_space: Option<String>,
+    /// The space role a galaxy role gives in every space of the galaxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_role: Option<String>,
 }
 
 /// The body of `PATCH /roles/{kind}/{name}`: a field that is absent is kept.
@@ -163,6 +171,13 @@ pub struct UpdateRole {
         deserialize_with = "super::clearable::deserialize"
     )]
     pub every_space: Option<Option<String>>,
+    /// `null` clears the space role of a galaxy role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::clearable::deserialize"
+    )]
+    pub space_role: Option<Option<String>>,
 }
 
 /// The query of `DELETE /roles/{kind}/{name}`.
@@ -195,8 +210,8 @@ pub struct Moved {
 }
 
 /// Whether `name` may be the name of a role (AC-21). The error says the
-/// rule that failed. The six seeded words are refused here too: a seeded
-/// role keeps its name.
+/// rule that failed. The seeded words of all three kinds are refused here
+/// too: a seeded role keeps its name.
 pub fn check_role_name(name: &str) -> Result<(), &'static str> {
     const RULE: &str = "a role name has 1 to 32 lower-case letters, digits and `-`, starts with a letter and does not end with `-`";
     if name.is_empty() || name.len() > MAX_ROLE_NAME {
@@ -218,10 +233,7 @@ pub fn check_role_name(name: &str) -> Result<(), &'static str> {
     if matches!(name, "unknown" | "other") {
         return Err("`unknown` and `other` are reserved words");
     }
-    if matches!(
-        name,
-        "viewer" | "publisher" | "admin" | "collaborator" | "owner"
-    ) {
+    if SEEDED.iter().any(|role| role.key == name) {
         return Err("the seeded role names are reserved");
     }
     Ok(())
@@ -266,6 +278,7 @@ mod tests {
             "viewer",
             "publisher",
             "collaborator",
+            "member",
             "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62",
             "log reader",
             "lög",
@@ -288,6 +301,7 @@ mod tests {
                 permissions: vec!["*".into()],
                 reach: Some("*".into()),
                 every_space: Some("owner".into()),
+                space_role: None,
                 locked: true,
                 seeded: true,
                 revision: 1,
@@ -310,6 +324,7 @@ mod tests {
                 permissions: vec!["space.logs.read".into(), "space.open".into()],
                 reach: None,
                 every_space: None,
+                space_role: None,
                 locked: false,
                 seeded: false,
                 revision: 4,
@@ -330,12 +345,36 @@ mod tests {
                 "holders": {"users": 1, "groups": 2, "rules": 3, "spaces": 2, "tokens": 0}
             }),
         );
+        // A galaxy role: no reach, and a space role.
+        round_trip(
+            &Role {
+                kind: RoleKind::Galaxy,
+                name: "member".into(),
+                key: "member".into(),
+                description: String::new(),
+                permissions: vec!["galaxy.open".into()],
+                reach: None,
+                every_space: None,
+                space_role: Some("viewer".into()),
+                locked: false,
+                seeded: true,
+                revision: 1,
+                holders: None,
+                followers: None,
+            },
+            json!({
+                "kind": "galaxy", "name": "member", "key": "member",
+                "description": "", "permissions": ["galaxy.open"],
+                "space_role": "viewer",
+                "locked": false, "seeded": true, "revision": 1
+            }),
+        );
         let create = json!({
             "kind": "server", "name": "auditor", "permissions": [], "reach": "viewer"
         });
         let body: CreateRole = serde_json::from_value(create.clone()).unwrap();
         assert_eq!(body.description, "");
-        assert_eq!(body.every_space, None);
+        assert_eq!((body.every_space, body.space_role), (None, None));
         refuses_unknown::<CreateRole>(create);
         // `{}` keeps every field; `null` clears the every-space role.
         let keeps: UpdateRole = serde_json::from_value(json!({})).unwrap();
@@ -345,6 +384,8 @@ mod tests {
         let sets: UpdateRole = serde_json::from_value(json!({"every_space": "viewer"})).unwrap();
         assert_eq!(sets.every_space, Some(Some("viewer".into())));
         assert_eq!(serde_json::to_value(&keeps).unwrap(), json!({}));
+        let clears_role: UpdateRole = serde_json::from_value(json!({"space_role": null})).unwrap();
+        assert_eq!(clears_role.space_role, Some(None));
         assert_eq!(
             serde_json::to_value(&clears).unwrap(),
             json!({"every_space": null})

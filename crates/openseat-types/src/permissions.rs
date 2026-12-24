@@ -1,10 +1,11 @@
-//! The permission catalogue (design `roles.md`, §1): every permission, its
-//! kind and class, and the legacy token words that give it.
+//! The permission catalogue (design `roles.md`, §1, and for galaxies
+//! `galaxies.md`, part A §2): every permission, its kind and class, and the
+//! legacy token words that give it.
 //!
 //! Every access check of the Hub decides from this catalogue, through the
-//! roles read from the database (`openseat-auth`'s evaluation); the six
-//! seeded roles are the sets written here, and the oracle of the access
-//! functions compares them with the checks of before.
+//! roles read from the database (`openseat-auth`'s evaluation); the seeded
+//! roles are the sets written here, and the oracle of the access functions
+//! compares those of before galaxies with the checks of before.
 
 mod legacy;
 mod seeded;
@@ -56,9 +57,19 @@ pub enum Perm {
     ServerDomainsAttach = 30,
     ServerTokensManage = 31,
     ServerRolesManage = 32,
-    AccountRead = 33,
-    AccountEdit = 34,
-    AccountTokens = 35,
+    ServerGalaxiesCreate = 33,
+    ServerGalaxiesManage = 34,
+    AccountRead = 35,
+    AccountEdit = 36,
+    AccountTokens = 37,
+    GalaxyOpen = 38,
+    GalaxyEventsRead = 39,
+    GalaxySpacesCreate = 40,
+    GalaxyMembersManage = 41,
+    GalaxyVolumesManage = 42,
+    GalaxySpacesTransfer = 43,
+    GalaxySettingsEdit = 44,
+    GalaxyDelete = 45,
 }
 
 /// What a permission is about.
@@ -68,6 +79,8 @@ pub enum Kind {
     Space,
     Server,
     Account,
+    /// What an account may do with a galaxy (galaxies, part A §2).
+    Galaxy,
 }
 
 /// Whether a permission only reads or may change something.
@@ -117,7 +130,7 @@ const RN: &[LegacyWord] = &[LegacyWord::Run, LegacyWord::RunIn];
 const NONE: &[LegacyWord] = &[];
 
 /// Every permission, in the order of [`Perm`].
-pub const CATALOGUE: [Entry; 36] = [
+pub const CATALOGUE: [Entry; 46] = [
     Entry {
         perm: Perm::SpaceOpen,
         name: "space.open",
@@ -449,6 +462,26 @@ pub const CATALOGUE: [Entry; 36] = [
         reserved: true,
     },
     Entry {
+        perm: Perm::ServerGalaxiesCreate,
+        name: "server.galaxies.create",
+        kind: Kind::Server,
+        class: Class::Change,
+        description: "Create galaxies and name their first owner.",
+        legacy: NONE,
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::ServerGalaxiesManage,
+        name: "server.galaxies.manage",
+        kind: Kind::Server,
+        class: Class::Change,
+        description: "Open every galaxy, set its bounds and restore its volumes.",
+        legacy: NONE,
+        parent: None,
+        reserved: false,
+    },
+    Entry {
         perm: Perm::AccountRead,
         name: "account.read",
         kind: Kind::Account,
@@ -478,16 +511,96 @@ pub const CATALOGUE: [Entry; 36] = [
         parent: None,
         reserved: false,
     },
+    Entry {
+        perm: Perm::GalaxyOpen,
+        name: "galaxy.open",
+        kind: Kind::Galaxy,
+        class: Class::Read,
+        description: "Open the galaxy: its bounds, members and volumes, and the list of its spaces.",
+        legacy: &[LegacyWord::Read],
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::GalaxyEventsRead,
+        name: "galaxy.events.read",
+        kind: Kind::Galaxy,
+        class: Class::Read,
+        description: "Read the audit records of the galaxy.",
+        legacy: &[LegacyWord::Read],
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::GalaxySpacesCreate,
+        name: "galaxy.spaces.create",
+        kind: Kind::Galaxy,
+        class: Class::Change,
+        description: "Create spaces in the galaxy and move spaces into it.",
+        legacy: &[LegacyWord::Deploy],
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::GalaxyMembersManage,
+        name: "galaxy.members.manage",
+        kind: Kind::Galaxy,
+        class: Class::Change,
+        description: "Add, change and remove the members of the galaxy.",
+        legacy: &[LegacyWord::Deploy],
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::GalaxyVolumesManage,
+        name: "galaxy.volumes.manage",
+        kind: Kind::Galaxy,
+        class: Class::Change,
+        description: "Create, resize, delete, mount and unmount the volumes of the galaxy.",
+        legacy: &[LegacyWord::Deploy],
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::GalaxySpacesTransfer,
+        name: "galaxy.spaces.transfer",
+        kind: Kind::Galaxy,
+        class: Class::Change,
+        description: "Offer a space of the galaxy to an account, and withdraw the offer.",
+        legacy: &[LegacyWord::Deploy],
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::GalaxySettingsEdit,
+        name: "galaxy.settings.edit",
+        kind: Kind::Galaxy,
+        class: Class::Change,
+        description: "Change the title and the description of the galaxy.",
+        legacy: &[LegacyWord::Deploy],
+        parent: None,
+        reserved: false,
+    },
+    Entry {
+        perm: Perm::GalaxyDelete,
+        name: "galaxy.delete",
+        kind: Kind::Galaxy,
+        class: Class::Change,
+        description: "Delete the galaxy when it is empty.",
+        legacy: &[LegacyWord::Deploy],
+        parent: None,
+        reserved: false,
+    },
 ];
 
-static TABLE: [Entry; 36] = CATALOGUE;
+static TABLE: [Entry; 46] = CATALOGUE;
 
 impl Perm {
     /// Every permission, in catalogue order.
-    pub const ALL: [Perm; 36] = {
-        let mut all = [Perm::SpaceOpen; 36];
+    pub const ALL: [Perm; 46] = {
+        let mut all = [Perm::SpaceOpen; 46];
         let mut i = 0;
-        while i < 36 {
+        while i < 46 {
             all[i] = CATALOGUE[i].perm;
             i += 1;
         }
@@ -547,7 +660,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn the_catalogue_is_the_thirty_six_permissions_of_section_1_in_order() {
+    fn the_catalogue_is_the_forty_six_permissions_of_the_designs_in_order() {
         let names: Vec<_> = Perm::ALL.iter().map(|p| p.name()).collect();
         assert_eq!(
             names,
@@ -585,9 +698,19 @@ mod tests {
                 "server.domains.attach",
                 "server.tokens.manage",
                 "server.roles.manage",
+                "server.galaxies.create",
+                "server.galaxies.manage",
                 "account.read",
                 "account.edit",
                 "account.tokens",
+                "galaxy.open",
+                "galaxy.events.read",
+                "galaxy.spaces.create",
+                "galaxy.members.manage",
+                "galaxy.volumes.manage",
+                "galaxy.spaces.transfer",
+                "galaxy.settings.edit",
+                "galaxy.delete",
             ]
         );
         for (i, e) in CATALOGUE.iter().enumerate() {
@@ -602,9 +725,10 @@ mod tests {
             (
                 PermSet::kind(Kind::Space).len(),
                 PermSet::kind(Kind::Server).len(),
-                PermSet::kind(Kind::Account).len()
+                PermSet::kind(Kind::Account).len(),
+                PermSet::kind(Kind::Galaxy).len()
             ),
-            (17, 16, 3)
+            (17, 18, 3, 8)
         );
         let read = |k| PermSet::kind(k).of_class(Class::Read).names();
         assert_eq!(
@@ -639,6 +763,46 @@ mod tests {
             CATALOGUE.iter().all(|e| e.parent.is_none()),
             "no permission is split yet (AC-24)"
         );
+    }
+
+    #[test]
+    fn the_catalogue_has_the_galaxy_permissions() {
+        use Perm::*;
+        assert_eq!(CATALOGUE.len(), 46);
+        // Each fits its own bit of a set.
+        assert_eq!(PermSet::all().len(), 46);
+        assert!(Perm::ALL.iter().all(|p| PermSet::of(&[*p]).len() == 1));
+        let galaxy = PermSet::kind(Kind::Galaxy);
+        assert_eq!(
+            galaxy.of_class(Class::Read),
+            PermSet::of(&[GalaxyOpen, GalaxyEventsRead])
+        );
+        assert_eq!(
+            galaxy.of_class(Class::Change),
+            PermSet::of(&[
+                GalaxySpacesCreate,
+                GalaxyMembersManage,
+                GalaxyVolumesManage,
+                GalaxySpacesTransfer,
+                GalaxySettingsEdit,
+                GalaxyDelete,
+            ])
+        );
+        // GX-6, GX-7: of the seeded roles only `admin` holds the two of the
+        // server, and no server or space role holds a galaxy permission.
+        for p in [ServerGalaxiesCreate, ServerGalaxiesManage] {
+            assert_eq!((p.kind(), p.class()), (Kind::Server, Class::Change), "{p}");
+            let holders: Vec<_> = SEEDED
+                .iter()
+                .filter(|r| r.perms.contains(p))
+                .map(|r| (r.kind, r.key))
+                .collect();
+            assert_eq!(holders, [(RoleKind::Server, "admin")], "{p}");
+        }
+        for r in SEEDED.iter().filter(|r| r.kind != RoleKind::Galaxy) {
+            let all = r.perms | r.reach_set() | r.every_space_set();
+            assert!((all & galaxy).is_empty(), "{:?} {}", r.kind, r.key);
+        }
     }
 
     #[test]
@@ -683,6 +847,14 @@ mod tests {
         for p in Perm::ALL {
             if p.kind() == Kind::Server && p != ServerSpacesCreate {
                 assert!(p.entry().legacy.is_empty(), "{p}");
+            }
+            // GX-55: only the two whole words give anything of a galaxy.
+            if p.kind() == Kind::Galaxy {
+                let word = match p.class() {
+                    Class::Read => Read,
+                    Class::Change => Deploy,
+                };
+                assert_eq!(of(p), set(&[word]), "{p}");
             }
         }
         assert_eq!(of(AccountRead), set(&[Read, Deploy, Run]));
