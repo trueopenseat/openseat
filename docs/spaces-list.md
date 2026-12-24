@@ -21,6 +21,12 @@ from.
 If you are not signed in, the page sends you to the sign-in page. After you
 sign in, you come back to the same list.
 
+There is one exception, on a Hub whose [dashboard](./dashboard.md) is on. If
+you may create spaces and asked for the front page alone, with no search in
+its address, you land on the dashboard. The front page then shows you a link,
+"Open the dashboard", and so does your account page. See
+[Where a sign-in ends](./sign-in.md#where-a-sign-in-ends).
+
 ### Search, filters and sort
 
 The form has four fields. It is a plain form. When you press "Show
