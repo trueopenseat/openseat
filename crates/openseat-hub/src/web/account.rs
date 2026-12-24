@@ -117,6 +117,7 @@ pub async fn show(State(app): State<Arc<App>>, ctx: Ctx, headers: HeaderMap) -> 
         "<p>Signed in as <strong>{}</strong>.</p>",
         escape(&p.user.name)
     );
+    body.push_str(&super::signin::dashboard_link(&app, &p));
     let mut any = false;
     for i in integrations
         .iter()

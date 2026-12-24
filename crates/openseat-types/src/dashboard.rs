@@ -96,6 +96,15 @@ impl DashboardConfig {
         Ok(())
     }
 
+    /// Whether the dashboard is on under a name of the example configuration
+    /// that nobody changed: `host` is under `example.com` and the Hub's own
+    /// name is not. Nobody is sent there (FE-37).
+    pub fn is_left_from_example(&self, config: &HubConfig) -> bool {
+        self.served_host()
+            .is_some_and(|host| is_under(host, "example.com"))
+            && !is_under(&config.server.hub_host, "example.com")
+    }
+
     /// What an operator is warned of at start.
     pub fn warnings(&self, config: &HubConfig) -> Vec<String> {
         let mut warnings = Vec::new();
@@ -112,7 +121,7 @@ impl DashboardConfig {
                     "dashboard.host `{host}` is a name under server.hub_host `{hub}`. The Hub's own host is then a parent of the dashboard's name; use a name beside the Hub's, for example \"dashboard.example.com\"."
                 ));
             }
-            if is_under(host, "example.com") && !is_under(hub, "example.com") {
+            if self.is_left_from_example(config) {
                 warnings.push(format!(
                     "dashboard.host is still the example's name. Give the dashboard a name of its own, for example `dashboard.{hub}`, or set dashboard.enabled = false."
                 ));

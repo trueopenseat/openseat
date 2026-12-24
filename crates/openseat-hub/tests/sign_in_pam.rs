@@ -152,6 +152,12 @@ impl World {
     /// A Hub with the provider `host` of type `pam`, or with none, on a
     /// backend of the `test` kind (see `startup::build_with_backends`).
     fn start(with_pam: bool) -> World {
+        Self::start_as(with_pam, "", "")
+    }
+
+    /// `keys` are further keys of the provider's entry, and `extra` ends the
+    /// configuration.
+    fn start_as(with_pam: bool, keys: &str, extra: &str) -> World {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -168,7 +174,7 @@ impl World {
         let provider = if with_pam {
             format!(
                 "[[auth.providers]]\nid = \"host\"\nname = \"This server\"\ntype = \"pam\"\n\
-                 socket = \"{}\"\ncreate_accounts = [\"developers\"]\n\
+                 socket = \"{}\"\ncreate_accounts = [\"developers\"]\n{keys}\
                  [auth.providers.group_map]\ndevelopers = \"devs\"\n",
                 fake.socket.display()
             )
@@ -182,7 +188,7 @@ impl World {
              [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
              [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
              [[backends]]\nname = \"fake\"\nkind = \"test\"\ndefault = true\n\
-             [auth]\n{provider}",
+             [auth]\n{provider}{extra}",
             dir.path().display()
         );
         // A Hub on the testing backend (`process`) refuses any `pam`
@@ -516,6 +522,42 @@ fn the_form_signs_a_host_account_in_with_its_mapped_groups() {
     assert!(!events.contains("not the password"), "{events}");
     assert!(!events.contains('\u{7}'), "{events}");
     assert!(!wrong.text().contains("not the password"));
+}
+
+/// With the dashboard on, a host account's sign-in ends where one with a
+/// password does, and the page of a refused one may lead there (FE-37).
+#[test]
+fn a_publisher_with_a_host_account_lands_on_the_dashboard() {
+    for role in ["publisher", "viewer"] {
+        let world = World::start_as(
+            true,
+            &format!("default_role = \"{role}\"\n"),
+            "[dashboard]\nenabled = true\nhost = \"dash.test\"\n",
+        );
+        let dashboard = format!("http://dash.test:{}", world.port);
+        let mut browser = world.browser(None);
+        let wrong = browser.host_sign_in("alice", "not the password");
+        assert_eq!(wrong.status, 401, "{}", wrong.text());
+        let policy = wrong.header("content-security-policy").unwrap();
+        assert!(policy.ends_with(&format!(" {dashboard}")), "{policy}");
+        let reply = browser.host_sign_in("alice", HOST_PASSWORD);
+        assert_eq!(reply.status, 303, "{}", reply.text());
+        let landing = if role == "publisher" {
+            format!("{dashboard}/")
+        } else {
+            "/".to_owned()
+        };
+        assert_eq!(reply.header("location"), Some(&*landing), "{role}");
+        let kept = world.browser(None).post(
+            "/auth/signin/host",
+            &[
+                ("username", "alice"),
+                ("password", HOST_PASSWORD),
+                ("return", "/auth/account"),
+            ],
+        );
+        assert_eq!(kept.header("location"), Some("/auth/account"), "{role}");
+    }
 }
 
 #[test]

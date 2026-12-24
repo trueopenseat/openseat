@@ -5,7 +5,7 @@
 //! configured `saml` provider.
 
 use super::provider::private;
-use super::signin::safe_return;
+use super::signin::{landing_of, safe_return};
 use super::{Note, SIGNIN_PATH, add_cookie, escape, page, redirect, status_of};
 use crate::api::{Ctx, session_cookie};
 use crate::state::App;
@@ -137,7 +137,8 @@ pub async fn acs(
             }
             match cookies.set(CookieKind::Session, &sign_in.value, ctx.https) {
                 Some(cookie) => {
-                    let mut response = redirect(StatusCode::SEE_OTHER, &safe_return(&return_to));
+                    let to = landing_of(&app, sign_in.user.id, &safe_return(&return_to)).await;
+                    let mut response = redirect(StatusCode::SEE_OTHER, &to);
                     add_cookie(&mut response, Some(cookie));
                     response
                 }
