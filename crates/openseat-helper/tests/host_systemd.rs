@@ -230,7 +230,7 @@ impl World {
             &accounts,
             "openseat",
             Host {
-                launcher: PathBuf::from(env!("CARGO_BIN_EXE_openseat-helper")),
+                launcher: launcher(),
                 addresses: host::addresses().unwrap(),
                 build_env,
                 netns_dir: prefix.netns_dir(),
@@ -366,8 +366,18 @@ impl World {
     /// Makes what the Hub makes before it asks for an instance, and
     /// returns the request. The instance runs `script` with `/bin/sh`.
     fn instance(&self, script: &str, network: Network) -> (InstanceId, SpaceId, Operation) {
-        let instance = InstanceId::new();
         let space = SpaceId::new();
+        let (instance, operation) = self.instance_in(space, script, network);
+        (instance, space, operation)
+    }
+
+    fn instance_in(
+        &self,
+        space: SpaceId,
+        script: &str,
+        network: Network,
+    ) -> (InstanceId, Operation) {
+        let instance = InstanceId::new();
         let bundle = self
             .data
             .join("bundles")
@@ -408,7 +418,7 @@ impl World {
             hub_socket_dir: None,
             volumes: Vec::new(),
         };
-        (instance, space, operation)
+        (instance, operation)
     }
 
     /// Makes a volume with a file `marker` its group may read. Its
@@ -513,6 +523,23 @@ impl Drop for World {
         let _ = std::fs::remove_dir_all(&self.helper.policy().host.netns_dir);
         let _ = &self.dir;
     }
+}
+
+/// The helper's program with the mode the package gives it, beside the one
+/// that was built.
+fn launcher() -> PathBuf {
+    static MADE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let built = Path::new(env!("CARGO_BIN_EXE_openseat-helper"));
+        let path = built.with_file_name("openseat-helper-packaged");
+        let new = built.with_file_name(format!("openseat-helper-packaged.{}", std::process::id()));
+        std::fs::copy(built, &new).unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o711)).unwrap();
+        // Another run of the tests may be executing the old one.
+        std::fs::rename(&new, &path).unwrap();
+        path
+    })
+    .clone()
 }
 
 fn systemctl(args: &[&str]) -> String {
@@ -2078,6 +2105,70 @@ print("ended", flush=True)
     // The volume's group, by the directory's set-group-ID bit, and the
     // unit's file mode mask.
     assert_eq!((new.gid(), new.mode() & 0o777), (gid, 0o660));
+}
+
+/// GX-29: a program of the space stops each new process of its user and
+/// tries to open its memory, as one would that wants to put its own code
+/// into a unit that is starting. No first program of a unit lets it in. It
+/// may get into an application: that one has its filter already.
+#[test]
+fn a_starting_unit_cannot_be_taken_over_by_a_program_of_its_space() {
+    if !should_run() {
+        return;
+    }
+    const PEER: &str = r#"
+import os, signal, time
+def highest():
+    with open("/proc/loadavg") as f:
+        return int(f.read().split()[-1])
+last = highest()
+print("watching", flush=True)
+end = time.monotonic() + 60
+while time.monotonic() < end:
+    now = highest()
+    for pid in range(last + 1, now + 1):
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except OSError:
+            continue
+        # The signal may take a moment to stop it.
+        time.sleep(0.0005)
+        for name, flags in (("mem", os.O_RDWR), ("environ", os.O_RDONLY)):
+            try:
+                os.close(os.open(f"/proc/{pid}/{name}", flags))
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    first = f.read().split(b"\0")
+                ours = b"mounted" in first or b"launch" in first
+                print(name, "TAKEN" if ours else "application", flush=True)
+            except OSError as e:
+                print(name, "refused", e.errno, flush=True)
+        os.kill(pid, signal.SIGCONT)
+    last = now
+"#;
+    let world = World::new(58400, None, Vec::new());
+    let (peer, space, mut operation) = world.instance("", Network::Deny);
+    if let Operation::StartInstance { command, .. } = &mut operation {
+        *command = vec![
+            world.python.to_str().unwrap().to_owned(),
+            "-c".to_owned(),
+            PEER.to_owned(),
+        ];
+    }
+    world.done(operation);
+    world.wait_for_log(&peer, "watching");
+    for _ in 0..30 {
+        let (instance, operation) = world.instance_in(space, "echo ran\n", Network::Deny);
+        world.done(operation);
+        world.wait_for_log(&instance, "ran");
+        let _ = world.call(Operation::Stop {
+            unit: world.instance_unit(&instance),
+            grace_ms: 0,
+        });
+    }
+    let log = world.instance_log(&peer);
+    assert!(!log.contains("TAKEN"), "{log}");
+    // Without this, the peer never met a process that was starting.
+    assert!(log.contains("mem refused"), "{log}");
 }
 
 /// GX-29: an application owns the files it makes in a volume, and still

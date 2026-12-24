@@ -31,7 +31,8 @@
 //! `mounted` in front: the directories the unit must find mounted, each as
 //! `DEVICE:INODE:PATH`. They are compared with the unit's view before
 //! anything else is done; see `mounted`. Then all of them lose the calls
-//! that change the project of a file; see `project_filter`.
+//! that change the project of a file; before all of it they put themselves
+//! out of reach of other processes of their user. See `project_filter`.
 
 use openseat_helper::host::{self, Accounts};
 use openseat_helper::launch;
@@ -382,6 +383,15 @@ fn is_unit_program(word: &OsString) -> bool {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
+    // First of all in a unit: content of the same user may run beside it.
+    if args
+        .peek()
+        .is_some_and(|a| a == mounted::COMMAND || is_unit_program(a))
+        && let Err(why) = openseat_helper::project_filter::out_of_reach()
+    {
+        eprintln!("openseat-helper: {why}");
+        return ExitCode::from(126);
+    }
     if args.peek().is_some_and(|a| a == mounted::COMMAND) {
         args.next();
         // Inside a unit, before anything else: is every directory here the

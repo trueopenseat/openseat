@@ -14,12 +14,22 @@
 //! can take it off: the kernel only ever adds filters, and no new
 //! privileges are gained (`no_new_privs`, which the installation sets too).
 //! No operation of io_uring makes these requests.
+//!
+//! Until the filter is there, the process must be out of reach of the other
+//! processes of its user, which may be content already: see
+//! [`out_of_reach`] and [`readable_by_others`].
+//!
+//! The filter also refuses `seccomp` itself. The unit allows that call for
+//! this installation alone; after it, a program gets EPERM for it, as it
+//! did when the unit did not allow it. `prctl(PR_SET_SECCOMP)` is as before.
 
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, TargetArch,
 };
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 /// The requests of `ioctl` that change the project id or the flags of a
 /// file. The same numbers on every architecture below.
@@ -36,11 +46,18 @@ const FILE_SETATTR: i64 = 469;
 /// reports as x86_64.
 const X32: i64 = 0x4000_0000;
 
-/// The architecture, and the numbers of `ioctl` on it.
-fn architecture(name: &str) -> Result<(TargetArch, &'static [i64]), String> {
+/// The architecture, and the numbers on it of `ioctl` and of the calls that
+/// are refused whatever their arguments are: `file_setattr` and `seccomp`.
+type Calls = (TargetArch, &'static [i64], &'static [i64]);
+
+fn architecture(name: &str) -> Result<Calls, String> {
     match name {
-        "x86_64" => Ok((TargetArch::x86_64, &[16, X32 | 16, X32 | 514])),
-        "aarch64" => Ok((TargetArch::aarch64, &[29])),
+        "x86_64" => Ok((
+            TargetArch::x86_64,
+            &[16, X32 | 16, X32 | 514],
+            &[FILE_SETATTR, X32 | FILE_SETATTR, 317, X32 | 317],
+        )),
+        "aarch64" => Ok((TargetArch::aarch64, &[29], &[FILE_SETATTR, 277])),
         _ => Err(format!(
             "this program knows no filter for the architecture `{name}` that keeps the project \
              of a file, so nothing is run; use a host with x86_64 or aarch64"
@@ -51,7 +68,7 @@ fn architecture(name: &str) -> Result<(TargetArch, &'static [i64]), String> {
 /// The filter for the architecture `name`: EPERM for the calls above, and
 /// every other call as before.
 fn program(name: &str) -> Result<BpfProgram, String> {
-    let (arch, ioctls) = architecture(name)?;
+    let (arch, ioctls, whole) = architecture(name)?;
     let build = || -> Result<BpfProgram, seccompiler::BackendError> {
         let mut requests = Vec::new();
         for request in REQUESTS {
@@ -67,10 +84,7 @@ fn program(name: &str) -> Result<BpfProgram, String> {
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
             ioctls.iter().map(|nr| (*nr, requests.clone())).collect();
         // No rule: whatever the arguments are.
-        rules.insert(FILE_SETATTR, Vec::new());
-        if arch == TargetArch::x86_64 {
-            rules.insert(X32 | FILE_SETATTR, Vec::new());
-        }
+        rules.extend(whole.iter().map(|nr| (*nr, Vec::new())));
         SeccompFilter::new(
             rules,
             SeccompAction::Allow,
@@ -83,15 +97,58 @@ fn program(name: &str) -> Result<BpfProgram, String> {
 }
 
 /// Puts the filter on this thread and all it starts from now on. Call it
-/// before any other thread is started, and run nothing where it fails.
+/// before any other thread is started, and run nothing where it fails. In
+/// a process that has the filter already, as when one program of this kind
+/// runs another, it is not installed twice.
 pub fn install() -> Result<(), String> {
     let program = program(std::env::consts::ARCH)?;
-    seccompiler::apply_filter(&program).map_err(|e| {
-        format!(
+    match seccompiler::apply_filter(&program) {
+        Ok(()) => Ok(()),
+        Err(_) if is_installed() => Ok(()),
+        Err(e) => Err(format!(
             "cannot install the filter that keeps the project of a file, so nothing is run; \
              the kernel must have seccomp filters: {e}"
-        )
+        )),
+    }
+}
+
+/// Whether a request the filter refuses is refused. A device has no flags,
+/// so without the filter the kernel's answer is another than EPERM.
+fn is_installed() -> bool {
+    std::fs::File::open("/dev/null").is_ok_and(|file| {
+        rustix::fs::ioctl_setflags(&file, rustix::fs::IFlags::empty())
+            == Err(rustix::io::Errno::PERM)
     })
+}
+
+/// Keeps the other processes of this user out of this one: they can stop
+/// it at any moment, and without this could write their own code into it
+/// before it has its filter. The very first thing to do; between the start
+/// of the program and this, only its mode keeps them out
+/// ([`readable_by_others`]). A program this one runs is itself again.
+pub fn out_of_reach() -> Result<(), String> {
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|e| format!("cannot keep other processes out of this one, so nothing is run: {e}"))
+}
+
+/// Refuses a first program of the units that others than root may read.
+/// The kernel protects a process from its user only when that user may not
+/// read the program it runs.
+pub fn readable_by_others(launcher: &Path) -> Result<(), String> {
+    let shown = launcher.display();
+    let mode = std::fs::metadata(launcher)
+        .map_err(|e| format!("the mode of `{shown}` cannot be read: {e}"))?
+        .permissions()
+        .mode();
+    if mode & 0o044 == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "`{shown}` has mode {:04o}, so others than root may read it, and a program of a space \
+         could take over a unit that is starting and leave its hard quota; run `chmod 0711 \
+         {shown}`, or install the package again",
+        mode & 0o7777
+    ))
 }
 
 #[cfg(test)]
@@ -140,8 +197,18 @@ mod tests {
     fn the_calls_that_change_the_project_of_a_file_are_refused() {
         // The numbers of the calls, from the kernel's own tables.
         for (name, audit, ioctl, others) in [
-            ("x86_64", AUDIT_X86_64, 16, [0, 1, 157, 257, 468, 470]),
-            ("aarch64", AUDIT_AARCH64, 29, [16, 63, 64, 167, 468, 470]),
+            (
+                "x86_64",
+                AUDIT_X86_64,
+                16,
+                [0, 1, 157, 257, 316, 318, 468, 470],
+            ),
+            (
+                "aarch64",
+                AUDIT_AARCH64,
+                29,
+                [16, 63, 64, 167, 276, 278, 468, 470],
+            ),
         ] {
             let program = program(name).unwrap();
             let ask = |nr, request| answer(&program, audit, nr, [3, request, 7, 0, 0, 0]);
@@ -159,6 +226,8 @@ mod tests {
                 assert_eq!(ask(ioctl, request), ALLOW, "{name} {request:#x}");
             }
             assert_eq!(ask(469, 0), EPERM, "{name}");
+            let seccomp = if name == "x86_64" { 317 } else { 277 };
+            assert_eq!(ask(seccomp, 0), EPERM, "{name}");
             for nr in others {
                 assert_eq!(ask(nr, 0x401c_5820), ALLOW, "{name} {nr}");
             }
@@ -175,10 +244,10 @@ mod tests {
                 EPERM
             );
         }
-        assert_eq!(
-            answer(&program, AUDIT_X86_64, 0x4000_0000 | 469, [0; 6]),
-            EPERM
-        );
+        for nr in [469, 317] {
+            let nr = 0x4000_0000 | nr;
+            assert_eq!(answer(&program, AUDIT_X86_64, nr, [0; 6]), EPERM, "{nr}");
+        }
     }
 
     /// Without a filter nothing may run, so an architecture nobody wrote
@@ -203,7 +272,9 @@ mod tests {
         // Of its own, since the filter stays on it.
         std::thread::spawn(move || {
             let flags = ioctl_getflags(&file).unwrap_or(IFlags::empty());
+            assert!(!is_installed());
             install().unwrap();
+            assert!(is_installed());
             assert_eq!(
                 ioctl_setflags(&file, flags).unwrap_err(),
                 rustix::io::Errno::PERM
@@ -211,7 +282,13 @@ mod tests {
             // Allowed as before: the file system answers, whatever it says.
             assert_ne!(ioctl_getflags(&file).err(), Some(rustix::io::Errno::PERM));
             assert!(rustix::io::ioctl_fionbio(&file, false).is_ok());
-            // A second one adds to the first and takes nothing away.
+            // No other filter can be added by this call, not even this
+            // one, and asking for it again is no error.
+            let again = seccompiler::apply_filter(&program(std::env::consts::ARCH).unwrap());
+            assert!(
+                matches!(&again, Err(seccompiler::Error::Seccomp(e)) if e.raw_os_error() == Some(1)),
+                "{again:?}"
+            );
             install().unwrap();
             assert_eq!(
                 ioctl_setflags(&file, flags).unwrap_err(),
@@ -227,5 +304,29 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn a_program_others_may_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("program");
+        assert!(readable_by_others(&program).is_err(), "it is not there");
+        std::fs::write(&program, "").unwrap();
+        for (mode, fine) in [
+            (0o711, true),
+            (0o755, false),
+            (0o750, false),
+            (0o715, false),
+        ] {
+            std::fs::set_permissions(&program, PermissionsExt::from_mode(mode)).unwrap();
+            match readable_by_others(&program) {
+                Ok(()) => assert!(fine, "{mode:o}"),
+                Err(why) => {
+                    assert!(!fine, "{mode:o}: {why}");
+                    assert!(why.contains(&format!("mode {mode:04o}")), "{why}");
+                    assert!(why.contains("chmod 0711"), "{why}");
+                }
+            }
+        }
     }
 }

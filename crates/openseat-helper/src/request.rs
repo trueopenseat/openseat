@@ -427,6 +427,8 @@ pub struct Helper {
     /// A second request for the same run is refused meanwhile, so the
     /// long walks of a run's own directories need no other lock.
     pub(crate) busy_runs: Mutex<HashSet<openseat_types::id::RunId>>,
+    /// The units of instances and runs a request is starting now.
+    starting_units: Mutex<HashSet<String>>,
     /// The spaces a move or a start is working on. The operations of a
     /// move are serialised per space by it, and a unit of a space is not
     /// started while its data moves; see [`Helper::moving`] and
@@ -471,6 +473,18 @@ struct SpaceUse {
     since: Option<std::time::SystemTime>,
     /// Starts of the space's units under way.
     starting: u32,
+}
+
+/// A unit a request is starting, until dropped.
+pub(crate) struct UnitTaken<'a>(&'a Mutex<HashSet<String>>, String);
+
+impl Drop for UnitTaken<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
 }
 
 /// A space taken by an operation of a move, or by a start of one of its
@@ -591,6 +605,7 @@ impl Helper {
             poll: Duration::from_millis(100),
             held: Mutex::new(HashMap::new()),
             busy_runs: Mutex::new(HashSet::new()),
+            starting_units: Mutex::new(HashSet::new()),
             spaces: Mutex::new(HashMap::new()),
             move_hook: Mutex::new(None),
             settling_since: Mutex::new(HashMap::new()),
@@ -1117,6 +1132,8 @@ impl Helper {
         // Held until the unit is started: a move of the space waits for
         // it, and sees the unit.
         let _starting = self.starting(*space_id)?;
+        let name = self.policy.layout.prefix().instance_unit(instance_id);
+        let _alone = self.starting_unit(&name)?;
         let policy = &self.policy;
         let layout = &policy.layout;
         let data = self.data_root()?;
@@ -1161,7 +1178,7 @@ impl Helper {
         let user = self.user_of(&space, "the space's data directory")?;
         self.account(user)?;
         // Taken until this returns: the unit's process exists by then.
-        let volumes = self.volumes_of_start(volumes)?;
+        let volumes = self.volumes_of_start(user, volumes)?;
 
         // The runtime directory and the environment file in it.
         let run_root = files::open_root(&policy.run_dir)?;
@@ -1186,7 +1203,6 @@ impl Helper {
         // An instance with network access gets a network namespace of its
         // own first. One that is still known to systemd keeps the network
         // it has: it must be stopped before it is started again.
-        let name = self.policy.layout.prefix().instance_unit(instance_id);
         let with_network = *network == openseat_types::settings::Network::Allow;
         if (with_network || !volumes.is_empty()) && self.systemd.status(&name)?.is_some() {
             return Err(Refusal::refused(format!(
@@ -2427,6 +2443,23 @@ impl Helper {
             space,
             moving: true,
         })
+    }
+
+    /// Takes the unit `name` for its start. Two starts of one unit would
+    /// both find that it is not there, and the one systemd then refuses
+    /// would end the other's unit and network as its own failed start.
+    pub(crate) fn starting_unit(&self, name: &str) -> Done<UnitTaken<'_>> {
+        let mut units = self
+            .starting_units
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !units.insert(name.to_owned()) {
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
+                format!("another request is starting the unit `{name}`"),
+            ));
+        }
+        Ok(UnitTaken(&self.starting_units, name.to_owned()))
     }
 
     /// Takes the space for the start of one of its units: refused while

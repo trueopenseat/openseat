@@ -100,6 +100,12 @@ pub struct Checked<'a> {
     pub inode: u64,
 }
 
+/// The `SyslogIdentifier` of every unit whose first program installs the
+/// filter of `project_filter`. A unit of a helper before that has none: it
+/// goes on without the filter after an upgrade, as the same user as the
+/// space's new units.
+pub const PROJECT_FILTER_MARK: &str = "openseat-project-filter";
+
 /// A volume a unit sees (GX-25). All of it was read or checked by the
 /// caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +404,7 @@ pub const PROPERTIES: &[Since] = &[
     old("StandardInputFileDescriptor"),
     old("StandardOutputFileDescriptor"),
     old("SupplementaryGroups"),
+    old("SyslogIdentifier"),
     old("SystemCallArchitectures"),
     old("SystemCallErrorNumber"),
     old("SystemCallFilter"),
@@ -1124,6 +1131,9 @@ fn sandbox(
                 names: vec!["@system-service".to_owned(), "seccomp".to_owned()],
             },
         ),
+        // Says that the first program adds that filter. No line of the
+        // unit goes to the journal, so nothing else reads this.
+        prop("SyslogIdentifier", s(PROJECT_FILTER_MARK)),
         // Without the kernel's keyrings (`@system-service` has them): the
         // keyring of a user id is the kernel's, shared by every process of
         // the id, and outlives a space's units, so content must not reach
@@ -2539,6 +2549,7 @@ mod tests {
                 "LockPersonality",
                 "KeyringMode",
                 "SystemCallFilter",
+                "SyslogIdentifier",
                 "SystemCallFilter",
                 "SystemCallArchitectures",
                 "SystemCallErrorNumber",
@@ -2647,6 +2658,12 @@ mod tests {
         };
         for unit in units {
             assert_eq!(filters(&unit), [&allow, &deny], "{}", unit.name);
+            assert_eq!(
+                unit.get("SyslogIdentifier"),
+                Some(&Value::Str("openseat-project-filter".into())),
+                "{}",
+                unit.name
+            );
             assert_eq!(unit.get("SystemCallErrorNumber"), Some(&Value::I32(1)));
         }
     }

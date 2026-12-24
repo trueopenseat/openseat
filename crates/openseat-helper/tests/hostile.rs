@@ -3442,8 +3442,10 @@ fn a_program_of_a_unit_cannot_change_the_project_of_a_file() {
     let file = dir.path().join("file");
     std::fs::write(&file, "").unwrap();
     chown(&file, HUB);
-    // 1 is EPERM; without the filter, the file system's own answer.
-    let script = "import ctypes, sys\n\
+    // 1 is EPERM; without the filter, the file system's own answer. An
+    // empty filter for `seccomp` and for `prctl` is 14, EFAULT, where the
+    // call is not refused: only `seccomp` is.
+    let script = "import ctypes, os, sys\n\
         libc = ctypes.CDLL(None, use_errno=True)\n\
         libc.syscall.restype = ctypes.c_long\n\
         file = open(sys.argv[1])\n\
@@ -3456,7 +3458,11 @@ fn a_program_of_a_unit_cannot_change_the_project_of_a_file() {
         print('get', tried(0x801c581f) == 1, 'project', tried(0x401c5820), \
         'flags', tried(0x40086602))\n\
         libc.syscall(ctypes.c_long(469), fd, b'', None, ctypes.c_size_t(0), 0)\n\
-        print('setattr', ctypes.get_errno())\n";
+        print('setattr', ctypes.get_errno())\n\
+        libc.syscall(ctypes.c_long({'x86_64': 317, 'aarch64': 277}[os.uname().machine]), 1, 0, None)\n\
+        print('seccomp', ctypes.get_errno())\n\
+        libc.prctl(22, 2, None)\n\
+        print('prctl', ctypes.get_errno())\n";
     let command = ["python3", "-c", script, file.to_str().unwrap()];
     let limit = u64::MAX.to_string();
     let watched = dir.path().to_str().unwrap();
@@ -3479,13 +3485,115 @@ fn a_program_of_a_unit_cannot_change_the_project_of_a_file() {
         vec!["launch", "--"],
         vec!["mounted", &list[0], "--", "launch", "--"],
         vec!["watch-disk", &limit, watched, "--"],
+        // One under another, as in the units of builds: the inner one
+        // cannot install the filter again and need not.
+        vec![
+            "watch-disk",
+            &limit,
+            watched,
+            "--",
+            env!("CARGO_BIN_EXE_openseat-helper"),
+            "launch",
+            "--",
+        ],
     ] {
         let (out, err) = run(&front);
         assert_eq!(
-            out, "get False project 1 flags 1\nsetattr 1\n",
+            out, "get False project 1 flags 1\nsetattr 1\nseccomp 1\nprctl 14\n",
             "{front:?}: {err}"
         );
     }
+}
+
+/// Whether another process of the Hub's user may look into the process
+/// `pid` and write its memory. The first needs the kernel's lesser right,
+/// which no setting of `kernel.yama.ptrace_scope` takes away.
+fn a_peer_reaches(pid: u32) -> (bool, bool) {
+    use std::os::unix::process::CommandExt;
+    let opens = |file: &str, mode: &str| {
+        std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, sys; os.open(sys.argv[1], getattr(os, sys.argv[2]))",
+            ])
+            .args([&format!("/proc/{pid}/{file}"), mode])
+            .stderr(std::process::Stdio::null())
+            .uid(HUB.uid)
+            .gid(HUB.gid)
+            .status()
+            .unwrap()
+            .success()
+    };
+    (opens("environ", "O_RDONLY"), opens("mem", "O_RDWR"))
+}
+
+/// Whether the kernel leaves the memory of a process to its own user.
+fn peers_may_write() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map_or(true, |scope| scope.trim() == "0")
+}
+
+/// GX-29: before it has its filter, the first program of a unit could be
+/// stopped and given other code by a program of the same user. From its
+/// start, its mode prevents that, and from its first statement on, it
+/// does so itself.
+#[test]
+fn a_starting_unit_is_out_of_reach_of_its_own_user() {
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    chmod(dir.path(), 0o755);
+    let copy = |name: &str, mode: u32| {
+        let path = dir.path().join(name);
+        std::fs::copy(env!("CARGO_BIN_EXE_openseat-helper"), &path).unwrap();
+        chmod(&path, mode);
+        path
+    };
+    let (readable, packaged) = (copy("readable", 0o755), copy("packaged", 0o711));
+
+    // The mode alone, in a process that makes no such statement: serving
+    // begins with a notice, and here nobody reads it.
+    for (program, reached) in [(&readable, true), (&packaged, false)] {
+        let (_reader, writer) = std::io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&writer, true).unwrap();
+        while rustix::io::write(&writer, &[b' '; 4096]).is_ok() {}
+        rustix::io::ioctl_fionbio(&writer, false).unwrap();
+        let mut child = std::process::Command::new(program)
+            .stderr(writer)
+            .uid(HUB.uid)
+            .gid(HUB.gid)
+            .spawn()
+            .unwrap();
+        // `spawn` returns once the program is executed.
+        let found = a_peer_reaches(child.id());
+        assert!(child.try_wait().unwrap().is_none(), "it waits");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found.0, reached, "{}", program.display());
+        if peers_may_write() {
+            assert_eq!(found.1, reached, "{}", program.display());
+        }
+    }
+
+    // The statement alone: a program everybody may read.
+    let mut child = std::process::Command::new(&readable)
+        .args(["launch", "--", "/bin/true"])
+        .stdin(std::process::Stdio::piped())
+        .uid(HUB.uid)
+        .gid(HUB.gid)
+        .spawn()
+        .unwrap();
+    // It waits for its environment. Its files in /proc are root's once it
+    // is out of reach.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let environ = format!("/proc/{}/environ", child.id());
+    while std::fs::metadata(&environ).unwrap().uid() != 0 {
+        assert!(Instant::now() < deadline, "it stays within reach");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(a_peer_reaches(child.id()), (false, false));
+    child.stdin.take();
+    assert!(child.wait().unwrap().success());
 }
 
 // ---------------------------------------------------------------------
@@ -7782,6 +7890,167 @@ fn a_volume_is_not_removed_while_a_unit_that_mounts_it_starts() {
         go_on.send(()).unwrap();
         assert!(making.join().unwrap().is_ok());
     });
+}
+
+/// [`quota_world`] for runs too, with a program of the units in `tools`
+/// that has `mode`; a hard volume and one without a quota.
+fn hard_world(tools: &Path, mode: u32) -> (World, VolumeId, VolumeId) {
+    let launcher = tools.join("openseat-helper");
+    std::fs::write(&launcher, "").unwrap();
+    chmod(&launcher, mode);
+    let world = run_world_with(|policy| {
+        policy.volume_gids = Some((FIRST_GID, LAST_GID));
+        policy.project_ids = Some((500_000, 500_002));
+        policy.quota_tools = quota_tools(tools);
+        policy.uid_range = (FIRST_ID, FIRST_ID + 60);
+        policy.host.launcher = launcher;
+    });
+    let (hard, soft) = (VolumeId::new(), VolumeId::new());
+    world.done(create(hard, true));
+    made(&world, soft);
+    (world, hard, soft)
+}
+
+/// GX-29: with a program of the units that others may read, a unit that is
+/// starting can be taken over, so none starts with a hard quota.
+#[test]
+fn no_unit_with_a_hard_quota_starts_from_a_program_others_may_read() {
+    let tools = tempfile::tempdir().unwrap();
+    let (world, hard, soft) = hard_world(tools.path(), 0o755);
+    let steps = world.started().len();
+    let starts = |id| {
+        [Instance::new(&world).start(), Run::new(&world).start()]
+            .map(|start| mounting(start, vec![mount(id, "/mnt/shared", true)]))
+    };
+    for start in starts(hard) {
+        world.refused(start, Refused, "chmod 0711");
+    }
+    assert_eq!(world.started().len(), steps, "a refused unit started");
+    for start in starts(soft) {
+        world.done(start);
+    }
+    chmod(&world.helper.policy().host.launcher, 0o711);
+    for start in starts(hard) {
+        world.done(start);
+    }
+
+    // Whether a volume has a hard quota must be known, whatever the range
+    // of projects is now.
+    let inode = std::fs::metadata(volume_dir(&world, hard)).unwrap().ino();
+    std::fs::write(tools.path().join(format!("project-{inode}")), "7\n").unwrap();
+    chmod(&world.helper.policy().host.launcher, 0o755);
+    for start in starts(hard) {
+        world.refused(start, Refused, "chmod 0711");
+    }
+    std::fs::write(tools.path().join("lsattr-fails"), "").unwrap();
+    for start in starts(hard) {
+        match world.call(start) {
+            Outcome::Error { code, message } => {
+                assert_eq!(code, HelperErrorCode::Failed);
+                assert!(message.contains("cannot be read"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// GX-29: a unit of a helper from before the filter goes on without it
+/// after an upgrade. While one of the space is there, nothing of the space
+/// starts with a hard quota.
+#[test]
+fn a_unit_of_an_earlier_helper_holds_a_hard_quota_back() {
+    let tools = tempfile::tempdir().unwrap();
+    let (world, hard, soft) = hard_world(tools.path(), 0o711);
+    let earlier = Instance::new(&world);
+    let uid = std::fs::metadata(&earlier.data_dir).unwrap().uid();
+    let unit = instance_unit(&earlier.id);
+    let starts = |id| {
+        let instance = Instance::in_space(&world, earlier.space, earlier.data_dir.clone());
+        mounting(instance.start(), vec![mount(id, "/mnt/shared", false)])
+    };
+    let put = |uid| {
+        world.systemd.insert(
+            openseat_types::helper_protocol::UnitInfo {
+                unit: unit.clone(),
+                state: UnitState::Active,
+                exit_code: None,
+                signal: None,
+                oom_killed: false,
+            },
+            Some(uid),
+        );
+    };
+    // Another space's is none of this one's.
+    put(uid + 1);
+    world.done(starts(hard));
+    put(uid);
+    for state in [
+        UnitState::Activating,
+        UnitState::Active,
+        // Its program ended; what that started may not have.
+        UnitState::Exited,
+    ] {
+        world.systemd.set_state(&unit, state, None);
+        world.refused(starts(hard), Refused, "restart the space's instances");
+        world.refused(starts(hard), Refused, &unit);
+    }
+    // A quota that is only measured asks for nothing of it.
+    world.done(starts(soft));
+    world.done(Operation::Stop {
+        unit: unit.clone(),
+        grace_ms: 0,
+    });
+    world.done(starts(hard));
+    // The units this helper starts, of every kind, do not hold it back.
+    world.done(earlier.start());
+    world.done(starts(hard));
+}
+
+/// Two starts of one unit at the same time: the second is refused, and its
+/// failure ends nothing of the first, neither the unit nor its network.
+#[test]
+fn two_starts_of_one_unit_do_not_end_each_other() {
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    made(&world, id);
+    let instance = Instance::new(&world);
+    let mut online = Instance::new(&world).start();
+    if let Operation::StartInstance { network, .. } = &mut online {
+        *network = Network::Allow;
+    }
+    for start in [instance.start(), Run::new(&world).start(), online] {
+        let start = mounting(start, vec![mount(id, "/mnt/shared", false)]);
+        let before = world.systemd.calls().len();
+        let (reached, at_start) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        // The network unit is started first, where there is one.
+        *world.steps.unit_starts.lock().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        }));
+        let (helper, first) = (&world.helper, start.clone());
+        std::thread::scope(|scope| {
+            let starting = scope.spawn(move || {
+                let request = Request {
+                    version: PROTOCOL_VERSION,
+                    id: 1,
+                    operation: first,
+                };
+                helper.handle(&request, Caller::default()).outcome
+            });
+            at_start.recv_timeout(Duration::from_secs(20)).unwrap();
+            world.refused(start, HelperErrorCode::Busy, "is starting the unit");
+            go_on.send(()).unwrap();
+            assert_eq!(starting.join().unwrap(), Outcome::Ok { reply: Reply::Done });
+        });
+        let calls = world.systemd.calls();
+        assert!(
+            calls[before..].iter().all(|c| matches!(c, Call::Start(_))),
+            "{:?}",
+            &calls[before..]
+        );
+    }
+    assert!(world.systemd.units().contains(&instance_unit(&instance.id)));
 }
 
 /// A unit that is there already is not ended by the failure of a second

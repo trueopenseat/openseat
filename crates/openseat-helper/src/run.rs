@@ -913,6 +913,7 @@ impl Helper {
         let layout = &policy.layout;
         let data = self.data_root()?;
         let name = self.policy.layout.prefix().run_unit(instance_id);
+        let _alone = self.starting_unit(&name)?;
         if self.systemd.status(&name)?.is_some() {
             return Err(Refusal::refused(format!(
                 "the unit `{name}` exists already; a run is started once"
@@ -959,7 +960,7 @@ impl Helper {
         let user = self.user_of(&space, "the space's data directory")?;
         self.account(user)?;
         // Taken until this returns: the unit's process exists by then.
-        let volumes = self.volumes_of_start(volumes)?;
+        let volumes = self.volumes_of_start(user, volumes)?;
         let unit_volumes = volumes
             .iter()
             .map(|volume| volume.as_unit())
@@ -1551,6 +1552,7 @@ mod tests {
                 oom_killed: false,
             },
             uid: None,
+            keeps_projects: true,
             settling: false,
             result: result.to_owned(),
             stop_post: None,

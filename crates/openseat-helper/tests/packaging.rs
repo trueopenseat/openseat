@@ -534,3 +534,29 @@ fn the_hub_unit_gives_the_podman_kind_its_roots_and_a_source_of_liveness() {
     assert!(values(&hub, "PrivatePIDs").iter().all(|v| *v != "yes"));
     assert_ne!(values(&hub, "ProtectControlGroups"), ["private"]);
 }
+
+/// GX-29: the kernel keeps a process from the others of its user only when
+/// that user may not read its program. The helper's program is the first
+/// of every unit, so the package makes it readable by root alone, and
+/// nothing of the package changes that afterwards.
+#[test]
+fn only_root_may_read_the_first_program_of_the_units() {
+    let release = std::fs::read_to_string(root().join("scripts/build-release.sh")).unwrap();
+    let lines: Vec<&str> = release
+        .lines()
+        .filter(|line| line.starts_with("put ") && line.contains("/openseat-helper\""))
+        .collect();
+    assert_eq!(
+        lines,
+        ["put 0711 \"$bin/openseat-helper\" usr/lib/openseat/openseat-helper"]
+    );
+    // Root's, whoever builds the package.
+    assert!(release.contains("dpkg-deb --root-owner-group"));
+    for script in ["postinst", "prerm", "postrm"] {
+        let text = packaged(&format!("deb/{script}"));
+        assert!(!text.contains("chmod"), "{script} changes a mode");
+    }
+    assert!(
+        packaged("README.md").contains("`/usr/lib/openseat/openseat-helper`, root's, mode 0711")
+    );
+}

@@ -28,7 +28,7 @@
 //! system has project quotas at all is read from `mountinfo`.
 
 use crate::deadline::run_limited;
-use crate::files::{self, FileError, VOLUME_MODE};
+use crate::files::{self, FileError, Owner, VOLUME_MODE};
 use crate::ids;
 use crate::log::{Event, Record};
 use crate::request::{Done, Helper, Policy, Refusal};
@@ -362,6 +362,19 @@ impl QuotaTools {
             }
         }
         Ok(device)
+    }
+
+    /// Whether the file system enforces a quota on the open directory: it
+    /// has a project, of whatever range, where projects have quotas.
+    fn is_hard(&self, dir: &OwnedFd) -> Result<bool, String> {
+        let stat = files::stat_fd(dir).map_err(|e| e.to_string())?;
+        let mounts = std::fs::read_to_string(&self.mountinfo)
+            .map_err(|e| format!("`{}` cannot be read: {e}", self.mountinfo.display()))?;
+        if quota_device(&mounts, stat.st_dev).is_err() {
+            return Ok(false);
+        }
+        let projects = self.projects(dir, &["."])?;
+        Ok(projects.into_iter().any(|project| project != 0))
     }
 
     /// The lines of `lsattr` for `names` in the open directory: exactly one
@@ -743,9 +756,11 @@ impl Helper {
 
     /// Opens the volumes of a start and takes each until the result is
     /// dropped. Their groups get their records, which this node may not
-    /// have: another node of a cluster can have made the volume.
+    /// have: another node of a cluster can have made the volume. `user` is
+    /// the space's.
     pub(crate) fn volumes_of_start<'a>(
         &'a self,
+        user: Owner,
         mounts: &'a [VolumeMount],
     ) -> Done<Vec<StartVolume<'a>>> {
         if mounts.is_empty() {
@@ -754,10 +769,17 @@ impl Helper {
         let volumes = self.volumes()?;
         let root = self.policy.layout.volumes_dir().join(KIND_DIR);
         let mut opened = Vec::new();
+        let mut hard = false;
         for mount in mounts {
             let id = mount.volume_id;
             let taken = volumes.take_for_start(id)?;
             let (dir, gid) = volumes.open(id)?;
+            hard |= self.policy.quota_tools.is_hard(&dir).map_err(|why| {
+                Refusal::failed(format!(
+                    "whether volume {id} has a hard quota cannot be read, so nothing starts \
+                     with it: {why}"
+                ))
+            })?;
             let _accounts = self.lock_accounts(&format!("writing the group of volume {id}"))?;
             users::ensure_volume_group(&self.policy.userdb, self.policy.layout.prefix(), gid)
                 .map_err(Refusal::refused)?;
@@ -769,7 +791,35 @@ impl Helper {
                 _taken: taken,
             });
         }
+        if hard {
+            self.refuse_a_way_out_of_a_quota(user)?;
+        }
         Ok(opened)
+    }
+
+    /// Refuses the start of a unit with a hard quota while a program of the
+    /// space could get at its files without the filter of `project_filter`
+    /// (GX-29): through a unit that is starting, or as one of a helper from
+    /// before the filter.
+    fn refuse_a_way_out_of_a_quota(&self, user: Owner) -> Done<()> {
+        crate::project_filter::readable_by_others(&self.policy.host.launcher)
+            .map_err(Refusal::refused)?;
+        // An exited unit counts: what its program started may still run.
+        // Of a failed one systemd has ended everything.
+        let left = self.systemd.every_unit()?.into_iter().find(|record| {
+            record.uid == Some(user.uid)
+                && !record.keeps_projects
+                && record.info.state != UnitState::Failed
+        });
+        match left {
+            None => Ok(()),
+            Some(record) => Err(Refusal::refused(format!(
+                "the unit `{}` of this space was started by an earlier version of the helper, \
+                 and its programs could leave the hard quota of the volume; restart the \
+                 space's instances and let its runs end, then ask again",
+                record.info.unit
+            ))),
+        }
     }
 
     /// Ends a unit with volumes whose start failed, and waits until it is
