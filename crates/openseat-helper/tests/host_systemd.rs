@@ -212,9 +212,10 @@ impl World {
             data.display(),
             dir.path().join("keys").display(),
             config_last,
-            // Groups no other world has, above every id of the tests.
-            name_id + 100_000,
-            name_id + 100_009,
+            // Groups no other world has, beside the ids of the tests and
+            // the subordinate ids a system usually gives its users.
+            name_id + 400_000,
+            name_id + 400_009,
             python.display(),
             uv_path.display(),
         );
@@ -2077,6 +2078,73 @@ print("ended", flush=True)
     // The volume's group, by the directory's set-group-ID bit, and the
     // unit's file mode mask.
     assert_eq!((new.gid(), new.mode() & 0o777), (gid, 0o660));
+}
+
+/// GX-29: an application owns the files it makes in a volume, and still
+/// cannot give them another project or take the inherit flag from a
+/// directory: it would leave the volume's hard quota, or charge another
+/// volume. The owner of a file gets EPERM for this from no file system, so
+/// the answer is the unit's filter.
+#[test]
+fn an_application_cannot_change_the_project_of_its_files() {
+    if !should_run() {
+        return;
+    }
+    const TRY: &str = r#"
+import ctypes, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+FSGETXATTR, FSSETXATTR, SETFLAGS = 0x801c581f, 0x401c5820, 0x40086602
+def tried(name, fd, request, area):
+    ctypes.set_errno(0)
+    result = libc.ioctl(fd, ctypes.c_ulong(request), area)
+    print(name, 0 if result == 0 else ctypes.get_errno(), flush=True)
+def attempts():
+    os.makedirs("/mnt/shared/dir", exist_ok=True)
+    open("/mnt/shared/file", "w").close()
+    for path in ("/mnt/shared/file", "/mnt/shared/dir"):
+        fd = os.open(path, os.O_RDONLY)
+        # xflags without the inherit flag, extsize, nextents, projid, cowextsize
+        area = ctypes.create_string_buffer(struct.pack("5I8x", 0, 0, 0, 12345, 0), 28)
+        tried("project", fd, FSSETXATTR, area)
+        tried("flags", fd, SETFLAGS, ctypes.byref(ctypes.c_long(0)))
+        ctypes.set_errno(0)
+        libc.syscall(ctypes.c_long(469), fd, b"", None, ctypes.c_size_t(0), 0)
+        print("setattr", ctypes.get_errno(), flush=True)
+attempts()
+# What the application starts is refused the same.
+if os.fork() == 0:
+    attempts()
+    os._exit(0)
+os.wait()
+print("ended", flush=True)
+"#;
+    const EPERM: i32 = 1;
+    let world = World::new(58500, None, Vec::new());
+    let (volume, dir, _) = world.volume("own-volume");
+    let (instance, _, operation) = world.instance("", Network::Deny);
+    let mut operation = mounting(
+        operation,
+        vec![VolumeMount {
+            volume_id: volume,
+            target: "/mnt/shared".into(),
+            read_only: false,
+        }],
+    );
+    if let Operation::StartInstance { command, .. } = &mut operation {
+        *command = vec![
+            world.python.to_str().unwrap().to_owned(),
+            "-c".to_owned(),
+            TRY.to_owned(),
+        ];
+    }
+    world.done(operation);
+    let log = world.wait_for_log(&instance, "ended");
+    for call in ["project", "flags", "setattr"] {
+        let refused = log.matches(&format!("{call} {EPERM}\n")).count();
+        assert_eq!(refused, 4, "{call}: {log}");
+    }
+    assert!(dir.join("file").exists());
 }
 
 #[test]

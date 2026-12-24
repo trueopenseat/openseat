@@ -1117,7 +1117,11 @@ fn sandbox(
             "SystemCallFilter",
             Value::Filter {
                 allow: true,
-                names: vec!["@system-service".to_owned()],
+                // `seccomp`, which that set does not have, for the filter
+                // the unit's first program adds (`project_filter`). It
+                // gives a program nothing: a filter only ever takes calls
+                // away, and `prctl`, which the set has, does the same.
+                names: vec!["@system-service".to_owned(), "seccomp".to_owned()],
             },
         ),
         // Without the kernel's keyrings (`@system-service` has them): the
@@ -2600,7 +2604,7 @@ mod tests {
             [
                 &Value::Filter {
                     allow: true,
-                    names: vec!["@system-service".into()]
+                    names: vec!["@system-service".into(), "seccomp".into()]
                 },
                 &Value::Filter {
                     allow: false,
@@ -2636,8 +2640,13 @@ mod tests {
             probe_unit(ProbeProfile::Instance(Network::Deny), None),
             probe_unit(ProbeProfile::Build, None),
         ];
+        // What the first program needs for its own filter (GX-29).
+        let allow = Value::Filter {
+            allow: true,
+            names: vec!["@system-service".into(), "seccomp".into()],
+        };
         for unit in units {
-            assert!(filters(&unit).contains(&&deny), "{}", unit.name);
+            assert_eq!(filters(&unit), [&allow, &deny], "{}", unit.name);
             assert_eq!(unit.get("SystemCallErrorNumber"), Some(&Value::I32(1)));
         }
     }

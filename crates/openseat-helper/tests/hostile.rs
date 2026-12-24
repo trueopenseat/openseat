@@ -3431,6 +3431,63 @@ fn the_first_program_of_a_unit_runs_nothing_where_a_directory_is_not_the_one_che
     assert_eq!(other_program.status.code(), Some(2), "{other_program:?}");
 }
 
+/// GX-29: whatever the first program of a unit is, the calls that change
+/// the project of a file are refused to what it runs, with and without a
+/// list of directories.
+#[test]
+fn a_program_of_a_unit_cannot_change_the_project_of_a_file() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    chmod(dir.path(), 0o755);
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    chown(&file, HUB);
+    // 1 is EPERM; without the filter, the file system's own answer.
+    let script = "import ctypes, sys\n\
+        libc = ctypes.CDLL(None, use_errno=True)\n\
+        libc.syscall.restype = ctypes.c_long\n\
+        file = open(sys.argv[1])\n\
+        fd = file.fileno()\n\
+        area = ctypes.create_string_buffer(64)\n\
+        def tried(request):\n\
+        \x20   ctypes.set_errno(0)\n\
+        \x20   libc.ioctl(fd, ctypes.c_ulong(request), area)\n\
+        \x20   return ctypes.get_errno()\n\
+        print('get', tried(0x801c581f) == 1, 'project', tried(0x401c5820), \
+        'flags', tried(0x40086602))\n\
+        libc.syscall(ctypes.c_long(469), fd, b'', None, ctypes.c_size_t(0), 0)\n\
+        print('setattr', ctypes.get_errno())\n";
+    let command = ["python3", "-c", script, file.to_str().unwrap()];
+    let limit = u64::MAX.to_string();
+    let watched = dir.path().to_str().unwrap();
+    let run = |front: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-helper"))
+            .args(front)
+            .args(command)
+            .stdin(std::process::Stdio::null())
+            .uid(HUB.uid)
+            .gid(HUB.gid)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let list = mounted_list(&[dir.path()]);
+    for front in [
+        vec!["launch", "--"],
+        vec!["mounted", &list[0], "--", "launch", "--"],
+        vec!["watch-disk", &limit, watched, "--"],
+    ] {
+        let (out, err) = run(&front);
+        assert_eq!(
+            out, "get False project 1 flags 1\nsetattr 1\n",
+            "{front:?}: {err}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // Runs (stage 2a).
 // ---------------------------------------------------------------------
@@ -7526,7 +7583,12 @@ fn a_target_is_checked_again_by_the_helper() {
     let stranger = [good.clone(), mount(VolumeId::new(), "/mnt/b", false)];
     start_refused(&world, &stranger, VolumeUnknown, "has no directory");
     chown(&dir, Owner { uid: HUB.uid, gid });
-    start_refused(&world, &[good.clone()], VolumeUnknown, "not root's");
+    start_refused(
+        &world,
+        std::slice::from_ref(&good),
+        VolumeUnknown,
+        "not root's",
+    );
     chown(&dir, Owner { uid: 0, gid });
     chmod(&dir, 0o2770);
     world.done(mounting(Instance::new(&world).start(), vec![good.clone()]));
