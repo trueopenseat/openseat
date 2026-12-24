@@ -407,6 +407,9 @@ impl RunRepo for SqliteStore {
     async fn prune_runs(&self, space: SpaceId, keep: u32, now: Millis) -> StoreResult<Vec<RunId>> {
         let space = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if super::spaces::owned_elsewhere(&mut tx, &space).await? {
+            return Ok(Vec::new());
+        }
         let sql = format!(
             "SELECT id FROM runs
              WHERE space_id = ?1 AND {RUN_OVER}
@@ -844,6 +847,17 @@ impl RunRepo for SqliteStore {
     async fn delete_output(&self, id: OutputId) -> StoreResult<()> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let space: Option<String> = sqlx::query_scalar("SELECT space_id FROM outputs WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        if let Some(space) = space
+            && super::spaces::owned_elsewhere(&mut tx, &space).await?
+        {
+            // Kept, as one in use: the clean-up goes on without it.
+            return Err(StoreError::InUse);
+        }
         // `spaces.current_output_id` is not a declared reference, so the
         // database would not refuse this by itself.
         let current: Option<i64> = sqlx::query_scalar(

@@ -3169,3 +3169,42 @@ async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
     Box::pin(conformance::galaxies::a_value_of_a_newer_release_is_refused_and_not_dropped(&store))
         .await;
 }
+
+#[tokio::test]
+async fn the_clean_up_leaves_a_galaxys_space() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_clean_up_leaves_a_galaxys_space(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn the_upgrade_gives_a_galaxys_space_no_backend() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_upgrade_gives_a_galaxys_space_no_backend(&store)).await;
+}
+
+#[tokio::test]
+async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(
+        conformance::galaxies::a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond(
+            &store,
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_notification_recorded_for_another_owner_is_not_written() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(
+        conformance::galaxies::a_notification_recorded_for_another_owner_is_not_written(&store),
+    )
+    .await;
+}

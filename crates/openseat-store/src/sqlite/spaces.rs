@@ -119,13 +119,26 @@ pub(super) async fn refuse_elsewhere(
     conn: &mut sqlx::SqliteConnection,
     space: &str,
 ) -> StoreResult<()> {
+    if owned_elsewhere(conn, space).await? {
+        Err(StoreError::SpaceElsewhere)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a space's stored owner is no account; false for a space that is
+/// not there.
+pub(super) async fn owned_elsewhere(
+    conn: &mut sqlx::SqliteConnection,
+    space: &str,
+) -> StoreResult<bool> {
     let owner = fetch_opt(
         sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(space.to_owned()),
         &mut *conn,
         owner_from,
     )
     .await?;
-    owner.map_or(Ok(()), |owner| owner.refuse_elsewhere())
+    Ok(owner.is_some_and(|owner| owner.user().is_none()))
 }
 
 /// The settings to store for `space`: its own, and the fields of the

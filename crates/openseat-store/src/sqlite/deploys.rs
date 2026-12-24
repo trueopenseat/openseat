@@ -775,6 +775,18 @@ impl DeploymentRepo for SqliteStore {
     async fn delete_version(&self, id: VersionId, now: Millis) -> StoreResult<()> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let space: Option<String> =
+            sqlx::query_scalar("SELECT space_id FROM versions WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        if let Some(space) = space
+            && super::spaces::owned_elsewhere(&mut tx, &space).await?
+        {
+            // Kept, as one in use: the clean-up goes on without it.
+            return Err(StoreError::InUse);
+        }
         // `spaces.active_version_id` is not a declared reference, so the
         // database would not refuse this by itself.
         let active: Option<i64> =

@@ -1243,6 +1243,11 @@ fn other_kind(e: &sqlx::Error) -> &'static str {
 pub(crate) fn map_error(e: sqlx::Error) -> StoreError {
     match classify(&e) {
         Failure::Store(e) => e,
+        Failure::Retry(sqlstate::CHANGED_PLAN) => StoreError::Unavailable(
+            "a statement does not fit the schema, which changed since it was prepared (SQLSTATE \
+             0A000)"
+                .to_owned(),
+        ),
         Failure::Retry(code) => StoreError::Unavailable(format!(
             "the database could not serialise a statement (SQLSTATE {code})"
         )),

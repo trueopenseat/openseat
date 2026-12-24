@@ -112,26 +112,51 @@ async fn sync_in(
     Ok(clashes)
 }
 
+/// The spaces of before the upgrade: with a deployment and no backend. A
+/// space that no account owns is a newer release's to place. `galaxy_id`
+/// is a column of that release.
+const SPACES_WAITING: &str = "SELECT COUNT(*) AS n FROM spaces
+     WHERE backend IS NULL
+       AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL
+       AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)";
+const ASSIGN_SPACES: &str = "UPDATE spaces SET backend = $1
+     WHERE backend IS NULL
+       AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL
+       AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)";
+/// The versions of an account's spaces.
+const VERSIONS_WAITING: &str = "SELECT COUNT(*) AS n FROM versions
+     WHERE backend IS NULL
+       AND EXISTS (SELECT 1 FROM spaces WHERE spaces.id = versions.space_id
+                     AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL)";
+const ASSIGN_VERSIONS: &str = "UPDATE versions SET backend = $1
+     WHERE backend IS NULL
+       AND EXISTS (SELECT 1 FROM spaces WHERE spaces.id = versions.space_id
+                     AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL)";
+/// Every environment but one that is private to a space no account owns,
+/// or that only versions of such spaces use.
+const ENVIRONMENTS_WAITING: &str = "SELECT COUNT(*) AS n FROM environments
+     WHERE backend IS NULL
+       AND NOT EXISTS (SELECT 1 FROM spaces WHERE spaces.id = environments.private_space_id
+                         AND (owner_id IS NULL OR to_jsonb(spaces) ->> 'galaxy_id' IS NOT NULL))
+       AND (NOT EXISTS (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
+            OR EXISTS (SELECT 1 FROM versions JOIN spaces ON spaces.id = versions.space_id
+                       WHERE versions.environment_id = environments.id
+                         AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL))";
+const ASSIGN_ENVIRONMENTS: &str = "UPDATE environments SET backend = $1
+     WHERE backend IS NULL
+       AND NOT EXISTS (SELECT 1 FROM spaces WHERE spaces.id = environments.private_space_id
+                         AND (owner_id IS NULL OR to_jsonb(spaces) ->> 'galaxy_id' IS NOT NULL))
+       AND (NOT EXISTS (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
+            OR EXISTS (SELECT 1 FROM versions JOIN spaces ON spaces.id = versions.space_id
+                       WHERE versions.environment_id = environments.id
+                         AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL))";
+
 /// What waits for a backend after the upgrade: (spaces that have a
 /// deployment and no backend, versions and environments with none).
 async fn waiting_in(tx: &mut Tx<'_>) -> TxResult<(u64, u64)> {
-    let spaces = tx
-        .one(
-            sql("SELECT COUNT(*) AS n FROM spaces
-                 WHERE backend IS NULL AND owner_id IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)"),
-            number_from,
-        )
-        .await?;
-    let others = tx
-        .one(
-            sql(
-                "SELECT (SELECT COUNT(*) FROM versions WHERE backend IS NULL)
-                      + (SELECT COUNT(*) FROM environments WHERE backend IS NULL) AS n",
-            ),
-            number_from,
-        )
-        .await?;
+    let spaces = tx.one(sql(SPACES_WAITING), number_from).await?;
+    let others = tx.one(sql(VERSIONS_WAITING), number_from).await?
+        + tx.one(sql(ENVIRONMENTS_WAITING), number_from).await?;
     Ok((
         u64::try_from(spaces).unwrap_or(0),
         u64::try_from(others).unwrap_or(0),
@@ -149,21 +174,9 @@ async fn any_backend_in(tx: &mut Tx<'_>) -> TxResult<bool> {
 /// Gives the rows of before the upgrade to `name`, in the caller's
 /// transaction, as SQLite does. Returns how many spaces it assigned.
 async fn assign_in(tx: &mut Tx<'_>, name: &str) -> TxResult<u64> {
-    let spaces = tx
-        .execute(
-            sql("UPDATE spaces SET backend = $1
-                 WHERE backend IS NULL AND owner_id IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM deployments
-                               WHERE deployments.space_id = spaces.id)")
-            .bind(name),
-        )
-        .await?;
-    for statement in [
-        "UPDATE versions SET backend = $1 WHERE backend IS NULL",
-        "UPDATE environments SET backend = $1 WHERE backend IS NULL",
-    ] {
-        tx.execute(sql(statement).bind(name)).await?;
-    }
+    let spaces = tx.execute(sql(ASSIGN_SPACES).bind(name)).await?;
+    tx.execute(sql(ASSIGN_VERSIONS).bind(name)).await?;
+    tx.execute(sql(ASSIGN_ENVIRONMENTS).bind(name)).await?;
     // The owner's approval takes the backend the space is now on, so that
     // nothing differs after the upgrade.
     tx.execute(
@@ -173,6 +186,7 @@ async fn assign_in(tx: &mut Tx<'_>, name: &str) -> TxResult<u64> {
                AND EXISTS (SELECT 1 FROM spaces
                            WHERE spaces.id = space_hub.space_id
                              AND spaces.owner_id = space_hub.approved_by
+                             AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL
                              AND spaces.backend = $1)")
         .bind(name),
     )
@@ -243,10 +257,7 @@ impl BackendRepo for PgStore {
             // is never left unanswered (C124(4)), and the event says so
             // (C129(4)).
             let environments = tx
-                .execute(
-                    sql("UPDATE environments SET backend = $1 WHERE backend IS NULL")
-                        .bind(start.default),
-                )
+                .execute(sql(ASSIGN_ENVIRONMENTS).bind(start.default))
                 .await?;
             if environments > 0 {
                 let event = Event::new("backend.assigned", start.now).detail(serde_json::json!({
@@ -361,15 +372,7 @@ impl BackendRepo for PgStore {
     }
 
     async fn unassigned(&self) -> StoreResult<u64> {
-        let count = self
-            .fetch_one(
-                sql("SELECT COUNT(*) AS count FROM spaces
-                     WHERE backend IS NULL AND owner_id IS NOT NULL
-                       AND EXISTS (SELECT 1 FROM deployments
-                                   WHERE deployments.space_id = spaces.id)"),
-                |r| get::<i64, _>(r, "count"),
-            )
-            .await?;
+        let count = self.fetch_one(sql(SPACES_WAITING), number_from).await?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
@@ -377,35 +380,7 @@ impl BackendRepo for PgStore {
         // Kind N: it runs offline, under the `hub` lease (C44); the
         // transaction only makes the four writes one.
         with_retry!(self, "assign_unassigned", |tx| {
-            let spaces = tx
-                .execute(
-                    sql("UPDATE spaces SET backend = $1
-                         WHERE backend IS NULL AND owner_id IS NOT NULL
-                           AND EXISTS (SELECT 1 FROM deployments
-                                       WHERE deployments.space_id = spaces.id)")
-                    .bind(name),
-                )
-                .await?;
-            for statement in [
-                "UPDATE versions SET backend = $1 WHERE backend IS NULL",
-                "UPDATE environments SET backend = $1 WHERE backend IS NULL",
-            ] {
-                tx.execute(sql(statement).bind(name)).await?;
-            }
-            // The owner's approval takes the backend the space is now on,
-            // so that nothing differs after the upgrade.
-            tx.execute(
-                sql("UPDATE space_hub SET approved_backend = $1
-                     WHERE approved_backend IS NULL
-                       AND approved_by IS NOT NULL
-                       AND EXISTS (SELECT 1 FROM spaces
-                                   WHERE spaces.id = space_hub.space_id
-                                     AND spaces.owner_id = space_hub.approved_by
-                                     AND spaces.backend = $1)")
-                .bind(name),
-            )
-            .await?;
-            Ok(End::Commit(spaces))
+            Ok(End::Commit(assign_in(tx, name).await?))
         })
     }
 

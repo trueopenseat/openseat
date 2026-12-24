@@ -293,8 +293,13 @@ impl RoleRepo for PgStore {
             if kind == RoleKind::Space {
                 let named = tx
                     .one(
-                        sql("SELECT COUNT(*) AS n FROM roles WHERE reach = $1 OR every_space = $1")
-                            .bind(key),
+                        // `space_role` is a newer release's: what a
+                        // galaxy's role gives on its spaces.
+                        sql(
+                            "SELECT COUNT(*) AS n FROM roles WHERE reach = $1 OR every_space = $1
+                               OR to_jsonb(roles) ->> 'space_role' = $1",
+                        )
+                        .bind(key),
                         number,
                     )
                     .await?;
@@ -353,6 +358,9 @@ impl RoleRepo for PgStore {
                         )
                         .await?;
                     }
+                    // A role belongs to the whole Hub, so the rules of a
+                    // galaxy's spaces take the replacement too. A rule that
+                    // is bound to its galaxy stays bound.
                     RoleKind::Space => {
                         tx.execute(
                             sql("UPDATE access_rules SET role = $1 WHERE role = $2")

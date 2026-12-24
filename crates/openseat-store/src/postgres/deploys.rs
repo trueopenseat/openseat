@@ -867,7 +867,10 @@ impl DeploymentRepo for PgStore {
         with_retry!(self, "delete_version", |tx| {
             // Every activation holds this guard, so none can make the
             // version active between the check below and the delete.
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            if !tx.guard_if_personal(sql(LOCK_SPACE).bind(&space)).await? {
+                // Kept, as one in use: the clean-up goes on without it.
+                return Err(StoreError::InUse.into());
+            }
             tx.guard_row(sql(LOCK_VERSION_TO_DELETE).bind(&id)).await?;
             // `spaces.active_version_id` is not a declared reference, so
             // the database would not refuse this by itself.

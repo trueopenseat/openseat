@@ -493,6 +493,38 @@ pub async fn write_owner_kind(store: &HubStore, at: OwnerKindAt, kind: &str) -> 
     changed(rows.map_err(failed)?)
 }
 
+/// Writes the space role that a role gives on its galaxy's spaces.
+pub async fn write_space_role(
+    store: &HubStore,
+    kind: &str,
+    key: &str,
+    space_role: &str,
+) -> StoreResult<()> {
+    let rows = match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("UPDATE roles SET space_role = ? WHERE kind = ? AND key = ?")
+                .bind(space_role)
+                .bind(kind)
+                .bind(key)
+                .execute(s.writer_pool())
+                .await
+                .map(|d| d.rows_affected())
+        }
+        HubStore::Postgres(s) => {
+            writing(
+                s.pool_for_tests(),
+                sqlx::query("UPDATE roles SET space_role = $1 WHERE kind = $2 AND key = $3")
+                    .bind(space_role)
+                    .bind(kind)
+                    .bind(key),
+            )
+            .await
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    };
+    changed(rows.map_err(failed)?)
+}
+
 /// Stores a grant as it is, as raw SQL: with any owner, and without asking
 /// whether the integration is attached or the viewer is connected. It reads
 /// back equal to `grant`, so that a grant whose owner is its space's can be

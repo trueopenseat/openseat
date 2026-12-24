@@ -10,8 +10,8 @@ use super::{T0, alias, bundle, deployment, group, space, user, version};
 use crate::HubStore;
 use crate::model::{
     AccessRule, Approved, ForeignBundle, Grant, Integration, NEWER_VALUE_NOT_WRITTEN, NotifyWait,
-    OWNED_ELSEWHERE, Output, Owner, Principal, SecretChange, Space, SpaceKind, SpaceRole, User,
-    Version, note_unknown_owner,
+    Output, Owner, Principal, SecretChange, Space, SpaceKind, SpaceRole, User, Version,
+    note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
@@ -20,7 +20,7 @@ use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, UserId};
 
-const ELSEWHERE: StoreError = StoreError::Invalid(OWNED_ELSEWHERE);
+const ELSEWHERE: StoreError = StoreError::SpaceElsewhere;
 
 fn rule(space: &Space, principal: Principal, role: SpaceRole) -> AccessRule {
     AccessRule {
@@ -668,12 +668,611 @@ pub async fn this_release_writes_no_row_of_a_galaxys_space(store: &HubStore) {
         assert_eq!(let_through, [], "written on {}", given.space.name);
         assert_eq!(everything(store, given).await, before);
     }
-    for (name, refused) in every_write(store, &sales).await {
-        assert_ne!(refused, Some(ELSEWHERE), "{name} on a personal space");
+    let written = every_write(store, &sales).await;
+    for (name, refused) in &written {
+        assert_ne!(refused, &Some(ELSEWHERE), "{name} on a personal space");
     }
-    // The upgrade that gives spaces a backend leaves them too: they are
-    // neither counted nor assigned.
+    let called: Vec<&str> = written.iter().map(|(name, _)| *name).collect();
+    every_write_method_is_decided_on(&called);
+}
+
+/// The writes that `every_write` does not call, each group with why. A new
+/// write method belongs in one of the two.
+const NOT_REFUSED: &[(&str, &[&str])] = &[
+    (
+        "leaves such a space as it is and answers no error: tested by \
+         `the_clean_up_leaves_a_galaxys_space`",
+        &[
+            "purge_gone_variants",
+            "prune_runs",
+            "delete_version",
+            "delete_output",
+        ],
+    ),
+    (
+        "leaves such a space as it is and answers no error: tested by \
+         `the_upgrade_gives_a_galaxys_space_no_backend`",
+        &[
+            "assign_unassigned",
+            "assign_before_first_start",
+            "record_backends_at_start",
+        ],
+    ),
+    ("makes a personal space only", &["insert_space"]),
+    (
+        "starts work: A4 refuses it before the store is asked",
+        &[
+            "insert_run",
+            "request_run",
+            "take_run",
+            "fire_run",
+            "fire_schedule",
+        ],
+    ),
+    (
+        "work under way, which comes to its end whoever owns the space (A4)",
+        &[
+            "update_run",
+            "update_run_as",
+            "end_run",
+            "end_run_as",
+            "set_run_deadline",
+            "move_run",
+            "move_queued_runs",
+            "set_deployment_run",
+            "insert_output",
+            "insert_output_as",
+            "put_stray_unit",
+            "delete_stray_unit",
+            "update_deployment",
+            "end_deployment",
+            "end_deployment_proving",
+            "update_deployment_proving",
+            "set_deployment_source",
+            "insert_change",
+            "update_change",
+            "insert_end_event",
+            "delete_bundle",
+            "delete_foreign_bundle",
+            "insert_remote_instance",
+            "insert_counted_remote_instance",
+            "change_remote_instance",
+            "take_remote_instance",
+            "delete_ended_remote_instances",
+            "allocate_container_uid",
+            "claim_place",
+            "release_place",
+            "shrink_place",
+            "restamp_place",
+            "declare_place",
+            "make_place",
+            "raise_wanted",
+            "set_own_entries",
+            "hold_space",
+            "free_space",
+            "free_ended_holder",
+            "free_drained_holder",
+            "confirm_several_nodes",
+            "update_rebuild_space",
+            "update_rebuild_space_remains",
+            "insert_remain",
+            "note_remain_try",
+            "delete_remain",
+        ],
+    ),
+    (
+        "asked for by a person: A5 refuses it before the store is asked",
+        &[
+            "insert_bundle",
+            "rotate_hook",
+            "delete_hook",
+            "request_poll",
+            "stop_following",
+            "enqueue_notify_test",
+            "insert_rebuild",
+        ],
+    ),
+    (
+        "only removes access",
+        &[
+            "delete_grant",
+            "delete_user",
+            "delete_user_keeping_an_admin",
+            "delete_group",
+            "delete_integration",
+            "delete_content_sessions_of_space",
+        ],
+    ),
+    (
+        "needed: it is about the whole Hub, and keeps the rows of every space whole",
+        &[
+            "delete_role",
+            "update_integration",
+            "reseal_secret",
+            "reseal_integration_secret",
+            "reseal_connection",
+            "reseal_hook",
+            "reseal_notify",
+        ],
+    ),
+    (
+        "a counter or a mark, or a message to be sent",
+        &[
+            "touch_grant",
+            "set_schedule_next",
+            "forget_schedule_nexts",
+            "reset_schedule_mark",
+            "try_followed_commit",
+            "undo_followed_try",
+            "note_tried_commit",
+            "give_up_tried_commit",
+            "claim_early_poll",
+            "count_hook_call",
+            "record_hook_outcome",
+            "tell_hook_expiring",
+            "enqueue_deployment_notify",
+            "enqueue_notify",
+            "tell_notify",
+            "notify_delivered",
+            "notify_retry",
+            "notify_give_up",
+            "give_up_old_notify_rows",
+            "enqueue_follow_mail",
+            "mark_mail_done",
+            "delete_mail",
+            "postpone_mail",
+            "add_mail_count",
+            "delete_mail_counts_before",
+            "set_mail_off",
+        ],
+    ),
+    (
+        "accounts, groups, roles and sign-ins: nothing that belongs to a space",
+        &[
+            "insert_user",
+            "update_user",
+            "update_user_keeping_an_admin",
+            "insert_group",
+            "update_group",
+            "insert_role",
+            "update_role",
+            "set_group_server_role",
+            "write_group",
+            "add_group_member",
+            "remove_group_member",
+            "set_group_members",
+            "set_groups_of_user_from",
+            "insert_identity",
+            "delete_identity",
+            "insert_token",
+            "touch_token",
+            "delete_token",
+            "delete_credentials_of_user",
+            "delete_expired_tokens",
+            "put_login_attempt",
+            "reserve_login_attempt",
+            "reserve_login_attempts",
+            "delete_login_attempt",
+            "delete_passed_login_attempts",
+            "insert_session",
+            "touch_session",
+            "prove_session",
+            "delete_session",
+            "delete_sessions_of_user",
+            "delete_expired_sessions",
+            "insert_content_session",
+            "delete_expired_content_sessions",
+            "insert_auth_code",
+            "use_auth_code",
+            "delete_expired_auth_codes",
+            "insert_dashboard_code",
+            "use_dashboard_code",
+            "issue_dashboard_token",
+            "end_dashboard_tokens",
+            "delete_expired_dashboard",
+            "insert_review",
+            "use_review",
+            "finish_review",
+            "prove_review",
+            "empty_expired_reviews",
+            "empty_running_reviews",
+            "delete_expired_reviews",
+            "record_provider",
+            "insert_device_code",
+            "start_device_code",
+            "decide_device_code",
+            "poll_device_code",
+            "delete_approved_device_codes_of_user",
+            "delete_expired_device_codes",
+            "insert_saml_request",
+            "count_saml_refusal",
+            "claim_saml_request",
+            "finish_saml_sign_in",
+            "delete_expired_saml_rows",
+            "insert_integration",
+            "put_connection",
+            "replace_connection_tokens",
+            "set_connection_state",
+            "delete_connection",
+            "record_sign_in",
+        ],
+    ),
+    (
+        "the Hub, its members, its backends and what spaces share: nothing that belongs to a space",
+        &[
+            "acquire_lease",
+            "release_lease",
+            "mark_left",
+            "hold_lease",
+            "drop_lease",
+            "renew_lease",
+            "drop_lease_of",
+            "join_member",
+            "activate_member",
+            "witness_member",
+            "record_member_fingerprints",
+            "beat",
+            "drain_member",
+            "declare_gone",
+            "clean_member",
+            "leave_member",
+            "delete_ended_members",
+            "set_member_pod",
+            "set_remote_sweep",
+            "insert_events",
+            "delete_events_before",
+            "insert_environment",
+            "set_environment_state",
+            "touch_environment",
+            "delete_environment",
+            "claim_environment",
+            "finish_environment_claim",
+            "release_environment_claim",
+            "forget_old_tree",
+            "claim_cache",
+            "release_cache",
+            "record_image",
+            "forget_images",
+            "sync_backends",
+            "set_backend_state",
+            "record_protections",
+            "finish_rebuild",
+            "end_rebuild",
+        ],
+    ),
+];
+
+/// Every write method of the store is called by `every_write` or named,
+/// with its reason, in [`NOT_REFUSED`]: one added later is decided on.
+fn every_write_method_is_decided_on(called: &[&'static str]) {
+    let mut decided: Vec<&str> = called.to_vec();
+    for (reason, methods) in NOT_REFUSED {
+        assert!(!reason.is_empty());
+        decided.extend(*methods);
+    }
+    decided.sort_unstable();
+    let mut methods: Vec<&str> = crate::postgres::kinds::KINDS
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect();
+    methods.sort_unstable();
+    let undecided: Vec<_> = methods.iter().filter(|m| !decided.contains(m)).collect();
+    assert_eq!(
+        undecided,
+        Vec::<&&str>::new(),
+        "write methods not decided on"
+    );
+    assert_eq!(decided, methods, "a method named twice, or that is none");
+}
+
+/// Hands `space` to the galaxy `analytics`, in the newer schema.
+async fn given_away(store: &HubStore, space: &Space) -> GalaxyId {
+    testing_galaxies::add_newer_schema(store).await.unwrap();
+    let analytics = GalaxyId::new();
+    testing_galaxies::insert_galaxy(store, analytics, "analytics")
+        .await
+        .unwrap();
+    testing_galaxies::give_to_galaxy(store, space.id, analytics)
+        .await
+        .unwrap();
+    analytics
+}
+
+/// The hourly clean-up takes nothing of a space no account owns, and meets
+/// no error that it would report each time; it goes on with the others.
+pub async fn the_clean_up_leaves_a_galaxys_space(store: &HubStore) {
+    use crate::model::VARIANT_KEPT_MS;
+    use openseat_types::api::runs::RunState;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    // `ingest` and `sales` have a variant that is recorded as gone; `odd`
+    // has one that a Hub before the seven days left, with no record.
+    let mut spaces = Vec::new();
+    for name in ["ingest", "sales", "odd"] {
+        let of = full(store, &ada, name).await;
+        // A version without a run, and a run without an output.
+        let files = bundle(&of.space, &format!("sha256:2-{name}"));
+        store.insert_bundle(&files).await.unwrap();
+        let spare = store.insert_version(&version(&files)).await.unwrap();
+        let mut bare = super::runs::run(&of.version, &ada);
+        store.insert_run(&bare).await.unwrap();
+        bare.state = RunState::Succeeded;
+        bare.finished_at = Some(T0 + 5);
+        let bare = store.update_run(&bare, RunState::Queued).await.unwrap();
+        spaces.push((of, spare, bare));
+    }
+    let rendered = |of: &Full| {
+        let mut run = super::runs::run(&of.version, &ada);
+        run.variant = "apac".to_owned();
+        run
+    };
+    let mail_of = |of: &Full| {
+        let mut mail = super::mail::settings(of.space.id, ada.id, &["owner"], &[]);
+        mail.variant = "apac".to_owned();
+        mail
+    };
+    let mut of_variants = Vec::new();
+    for (of, _, _) in &spaces {
+        let run = rendered(of);
+        store.insert_run(&run).await.unwrap();
+        let output = super::runs::output(&run);
+        let mail = mail_of(of);
+        of_variants.push((output, mail));
+    }
+    for (n, (output, mail)) in of_variants.iter().enumerate() {
+        if n < 2 {
+            store.insert_output(output).await.unwrap();
+            store.put_mail_settings(mail, 0).await.unwrap();
+        }
+    }
+    let gone_at = T0 + 10;
+    assert_eq!(store.purge_gone_variants(gone_at).await.unwrap(), []);
+    store.insert_output(&of_variants[2].0).await.unwrap();
+    store.put_mail_settings(&of_variants[2].1, 0).await.unwrap();
+
+    let (ingest, sales, odd) = (&spaces[0], &spaces[1], &spaces[2]);
+    given_away(store, &ingest.0.space).await;
+    testing_galaxies::write_owners(store, odd.0.space.id, None, None)
+        .await
+        .unwrap();
+    for (of, _, _) in [ingest, odd] {
+        assert_ne!(
+            store.space(of.space.id).await.unwrap().unwrap().owner,
+            Owner::User(ada.id)
+        );
+    }
+    let kept = || async {
+        let mut all = Vec::new();
+        for (of, _, _) in [ingest, odd] {
+            all.push((
+                everything(store, of).await,
+                store.gone_variants(of.space.id).await.unwrap(),
+                store.list_runs(of.space.id, None, 50).await.unwrap(),
+            ));
+        }
+        all
+    };
+    let before = kept().await;
+    assert_eq!((before[0].1.len(), before[1].1.len()), (1, 0));
+
+    let purged = store
+        .purge_gone_variants(gone_at + VARIANT_KEPT_MS)
+        .await
+        .unwrap();
+    assert_eq!(purged.len(), 1);
+    assert_eq!(purged[0].space_id, sales.0.space.id);
+    assert_eq!(purged[0].outputs, [of_variants[1].0.id]);
+    for (of, spare, _) in [ingest, odd] {
+        // As one in use, which the clean-up goes past: `Ok` would have it
+        // remove the files.
+        assert_eq!(
+            store.delete_version(spare.id, T0 + 20).await,
+            Err(StoreError::InUse)
+        );
+        assert_eq!(
+            store.delete_output(of.output.id).await,
+            Err(StoreError::InUse)
+        );
+        assert_eq!(store.prune_runs(of.space.id, 0, T0 + 20).await.unwrap(), []);
+    }
+    assert_eq!(kept().await, before);
+
+    let (of, spare, bare) = sales;
+    store.delete_version(spare.id, T0 + 20).await.unwrap();
+    assert_eq!(store.version(spare.id).await.unwrap(), None);
+    store.delete_output(of.output.id).await.unwrap();
+    assert_eq!(store.output(of.output.id).await.unwrap(), None);
+    let pruned = store.prune_runs(of.space.id, 0, T0 + 20).await.unwrap();
+    assert!(pruned.contains(&bare.id));
+}
+
+/// What gives the rows of before the upgrade a backend neither counts nor
+/// writes a space that no account owns, its versions and its environments.
+pub async fn the_upgrade_gives_a_galaxys_space_no_backend(store: &HubStore) {
+    use crate::model::{AtStart, BackendsAtStart};
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    // A space with a deployment, a version, an environment of its own and
+    // a shared one that only this version uses; none has a backend.
+    let waiting = |name: &'static str| {
+        let ada = &ada;
+        async move {
+            let made = space(name, ada);
+            store.insert_space(&made).await.unwrap();
+            let files = bundle(&made, &format!("sha256:{name}"));
+            store.insert_bundle(&files).await.unwrap();
+            store.lock_space(&deployment(&files, ada)).await.unwrap();
+            let mut own = super::environment(&format!("own-{name}"));
+            own.private_space_id = Some(made.id);
+            store.insert_environment(&own).await.unwrap();
+            let shared = super::environment(&format!("shared-{name}"));
+            store.insert_environment(&shared).await.unwrap();
+            let mut first = version(&files);
+            first.environment_id = Some(shared.id);
+            let first = store.insert_version(&first).await.unwrap();
+            (made, first)
+        }
+    };
+    let backends = |name: &'static str, of: &(Space, Version)| {
+        let (space, version) = (of.0.id, of.1.id);
+        async move {
+            [
+                store.space_backend(space).await.unwrap(),
+                store.version_backend(version).await.unwrap(),
+                store
+                    .environment_backend(&format!("own-{name}"))
+                    .await
+                    .unwrap(),
+                store
+                    .environment_backend(&format!("shared-{name}"))
+                    .await
+                    .unwrap(),
+            ]
+        }
+    };
+    let nothing = [None, None, None, None];
+    let ingest = waiting("ingest").await;
+    let odd = waiting("odd").await;
+    assert_eq!(store.unassigned().await.unwrap(), 2);
+    let analytics = given_away(store, &ingest.0).await;
+    // Both owners at once: `owner_id` alone does not tell.
+    testing_galaxies::write_owners(store, odd.0.id, Some(ada.id), Some(analytics))
+        .await
+        .unwrap();
     assert_eq!(store.unassigned().await.unwrap(), 0);
+
+    let assigned = store
+        .assign_before_first_start("default", None, T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(assigned, Some(0));
+    assert_eq!(backends("ingest", &ingest).await, nothing);
+    assert_eq!(backends("odd", &odd).await, nothing);
+    // The start is not refused for them, and gives them nothing.
+    let configured = super::backends::configured(&[("default", "systemd")]);
+    let start = |default_takes_spaces| BackendsAtStart {
+        configured: &configured,
+        default: "default",
+        default_takes_spaces,
+        now: T0 + 2,
+    };
+    let recorded = store.record_backends_at_start(start(false)).await.unwrap();
+    assert_eq!(
+        recorded,
+        AtStart::Recorded {
+            assigned: None,
+            environments: 0
+        }
+    );
+    assert_eq!(backends("ingest", &ingest).await, nothing);
+    assert_eq!(backends("odd", &odd).await, nothing);
+
+    // A personal space beside them is given one, with what it uses.
+    let sales = waiting("sales").await;
+    assert_eq!(store.unassigned().await.unwrap(), 1);
+    assert_eq!(store.assign_unassigned("default", T0 + 3).await.unwrap(), 1);
+    let given = Some("default".to_owned());
+    assert_eq!(
+        backends("sales", &sales).await,
+        [given.clone(), given.clone(), given.clone(), given]
+    );
+    assert_eq!(backends("ingest", &ingest).await, nothing);
+    assert_eq!(backends("odd", &odd).await, nothing);
+}
+
+/// A space role that a galaxy's role gives on its spaces is named, so it is
+/// in use. A role belongs to the whole Hub: one that is replaced is replaced
+/// in the rules of a galaxy's space too, and a bound rule stays bound.
+pub async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond(store: &HubStore) {
+    use super::roles::{K2, custom};
+    use openseat_types::permissions::{Perm, RoleKind};
+    const GALAXY_ROLE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a71";
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let ingest = space("ingest", &ada);
+    store.insert_space(&ingest).await.unwrap();
+    store
+        .insert_role(&custom(
+            RoleKind::Space,
+            K2,
+            "log-reader",
+            &[Perm::SpaceOpen],
+        ))
+        .await
+        .unwrap();
+    let held = rule(
+        &ingest,
+        Principal::User(ada.id),
+        SpaceRole::Custom(K2.parse().unwrap()),
+    );
+    store.put_access_rule(&held).await.unwrap();
+    given_away(store, &ingest).await;
+    testing_galaxies::bind_rule(store, ingest.id, held.principal)
+        .await
+        .unwrap();
+    testing_roles::insert_raw_role(store, "galaxy", GALAXY_ROLE, "member", "galaxy.open")
+        .await
+        .unwrap();
+    testing_galaxies::write_space_role(store, "galaxy", GALAXY_ROLE, K2)
+        .await
+        .unwrap();
+    for replacement in [None, Some("viewer")] {
+        assert_eq!(
+            store
+                .delete_role(RoleKind::Space, K2, 1, replacement, T0)
+                .await,
+            Err(StoreError::InUse)
+        );
+    }
+    assert!(store.role(RoleKind::Space, K2).await.unwrap().is_some());
+
+    testing_galaxies::write_space_role(store, "galaxy", GALAXY_ROLE, "viewer")
+        .await
+        .unwrap();
+    store
+        .delete_role(RoleKind::Space, K2, 1, Some("viewer"), T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_access_rules(ingest.id).await.unwrap(),
+        [AccessRule {
+            role: SpaceRole::Viewer,
+            galaxy_bound: true,
+            ..held
+        }]
+    );
+}
+
+/// The notification of a personal space whose recorded owner is another
+/// kind is not written over: this release would record an account.
+pub async fn a_notification_recorded_for_another_owner_is_not_written(store: &HubStore) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    testing_galaxies::add_newer_schema(store).await.unwrap();
+    let mut wanted = super::notify::notify_of(&sales.space, &ada);
+    for kind in ["galaxy", UNKNOWN_KIND] {
+        testing_galaxies::write_owner_kind(store, OwnerKindAt::Notify(id), kind)
+            .await
+            .unwrap();
+        let before = store.notify(id).await.unwrap().unwrap();
+        wanted.revision = before.revision;
+        assert_eq!(
+            store
+                .put_notify(&wanted, before.revision, NotifyWait::Keep)
+                .await,
+            Err(ELSEWHERE)
+        );
+        assert_eq!(store.notify(id).await.unwrap(), Some(before));
+    }
+    testing_galaxies::write_owner_kind(store, OwnerKindAt::Notify(id), "user")
+        .await
+        .unwrap();
+    store
+        .put_notify(&wanted, wanted.revision, NotifyWait::Keep)
+        .await
+        .unwrap();
 }
 
 /// A value only a newer release writes is refused, not dropped: a rule that

@@ -210,10 +210,6 @@ pub fn note_unknown_owner(space: SpaceId) -> bool {
     true
 }
 
-/// Why a write on a space whose owner is no account is refused.
-pub(crate) const OWNED_ELSEWHERE: &str =
-    "the space's owner is no account: only a newer release changes it";
-
 /// Why a rule or a grant with a value of a newer release is refused.
 pub(crate) const NEWER_VALUE_NOT_WRITTEN: &str =
     "this release does not write a rule bound to a galaxy or a control revision";
@@ -529,7 +525,7 @@ impl Owner {
     pub(crate) fn refuse_elsewhere(&self) -> Result<(), StoreError> {
         match self {
             Owner::User(_) => Ok(()),
-            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::Invalid(OWNED_ELSEWHERE)),
+            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::SpaceElsewhere),
         }
     }
 

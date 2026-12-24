@@ -390,16 +390,33 @@ impl<'c> Tx<'c> {
     /// As [`Tx::guard_personal`], for a write whose guard goes on with
     /// another lock.
     pub(crate) async fn lock_personal(&mut self, query: Query<'_>) -> TxResult<()> {
-        if !self.unguarded() {
-            self.note(sqlx::Execute::sql(&query));
-            let row = query.fetch_optional(&mut *self.tx).await?;
-            if let Some(row) = row
-                && !super::get::<bool, _>(&row, "personal")?
-            {
-                return Err(StoreError::Invalid(crate::model::OWNED_ELSEWHERE).into());
-            }
+        if self.lock_owned(query).await? {
+            Ok(())
+        } else {
+            Err(StoreError::SpaceElsewhere.into())
         }
-        Ok(())
+    }
+
+    /// Takes a space's own guard, as [`Tx::guard_personal`] does, for a
+    /// write of the clean-up, which leaves a space it may not change:
+    /// answers false for a space whose stored owner is no account.
+    pub(crate) async fn guard_if_personal(&mut self, query: Query<'_>) -> TxResult<bool> {
+        let personal = self.lock_owned(query).await?;
+        self.reached(Point::AfterGuard).await;
+        Ok(personal)
+    }
+
+    /// Locks a space and answers whether an account owns it; true for one
+    /// that is not there.
+    async fn lock_owned(&mut self, query: Query<'_>) -> TxResult<bool> {
+        if self.unguarded() {
+            return Ok(true);
+        }
+        self.note(sqlx::Execute::sql(&query));
+        match query.fetch_optional(&mut *self.tx).await? {
+            Some(row) => Ok(super::get(&row, "personal")?),
+            None => Ok(true),
+        }
     }
 
     /// Takes a row guard, as `guard_row` does, that locks several rows
