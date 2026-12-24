@@ -11,7 +11,8 @@ pub enum OwnerKind {
     #[default]
     User,
     Galaxy,
-    /// Written by a newer release; never sent.
+    /// A kind this release does not know: one that a newer release wrote.
+    /// Sent as `unknown` for a space whose owner is of such a kind.
     #[serde(other)]
     Unknown,
 }

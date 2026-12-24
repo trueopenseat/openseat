@@ -172,6 +172,11 @@ pub async fn an_owner_that_is_no_user_is_not_stored_by_this_release<S: Store>(st
             ),
             "{owner:?}"
         );
+        let activated = store.activate_job_version(&given, None).await;
+        assert!(
+            matches!(activated, Err(StoreError::Invalid(_))),
+            "{owner:?}: {activated:?}"
+        );
         // The row and its revision are as they were.
         assert_eq!(store.space(sales.id).await.unwrap(), Some(sales.clone()));
     }

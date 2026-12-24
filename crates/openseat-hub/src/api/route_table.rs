@@ -936,6 +936,8 @@ mod tests {
         "owner !=",
         "owner.user() ==",
         "owner.user() !=",
+        "== space.owner",
+        "!= space.owner",
     ];
 
     /// The lines of `text` that hold `pattern`. `Role::` is the access role

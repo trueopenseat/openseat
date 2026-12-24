@@ -462,6 +462,9 @@ pub async fn decide(
     let i = &checked.integration;
     match target.decision.as_deref() {
         Some("agree") => {
+            if let Err(e) = personal_owner(&checked.space) {
+                return error_page(&app, &ctx, &e);
+            }
             let connection = match app.store.connection(p.user.id, i.id).await {
                 Ok(Some(c)) if c.state == ConnectionState::Ok => c,
                 Ok(_) => {
