@@ -52,6 +52,10 @@ pub enum Program {
         /// static program.
         glibc: Option<String>,
     },
+    /// A kind this release does not know: a newer Hub wrote it. The version
+    /// is still listed; what the Hub said of the program is not kept.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +216,17 @@ mod tests {
                 "kind": "uploaded", "sha256": "cd".repeat(32), "size": 1,
                 "arch": "aarch64", "linking": "static", "glibc": null
             })),
+        );
+        // A kind of a later Hub does not keep an older command line from
+        // reading the list.
+        let later: Version = serde_json::from_value(with(json!({
+            "kind": "fetched", "from": "a registry", "size": 1
+        })))
+        .unwrap();
+        assert_eq!(later, version(Some(Program::Unknown)));
+        round_trip(
+            &version(Some(Program::Unknown)),
+            with(json!({"kind": "unknown"})),
         );
     }
 

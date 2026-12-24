@@ -351,6 +351,12 @@ poll_interval = "5m"
 # person, for this long.
 follow_max_idle = "90d"
 
+# Whether a publisher may bring a finished program instead of source. Read
+# and checked in this release; not used yet: no uploaded program is run.
+#   [rust]
+#   allow_binary = false             # nobody may, whatever their role
+#   binary_max_size = "256MiB"       # the largest program that is accepted
+
 # Where the volumes of galaxies are kept. Read and checked in this release;
 # volumes come with a later part of the galaxies work. The values are the
 # defaults, but for project_ids, which has none. See docs/configuration.md.

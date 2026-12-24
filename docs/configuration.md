@@ -578,6 +578,17 @@ path = "/opt/rust/1.97.0/bin/cargo"
 `openseat-hub check` runs each toolchain, compares the release it reports,
 and looks for the C linker (`cc`) that a Rust build links with.
 
+## `[rust]`
+
+Whether a publisher may bring a finished program instead of source. The table
+is optional. It is read and checked in this release; not used yet: no uploaded
+program is run, whatever the switch says.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `allow_binary` | boolean | `false` | Whether a publisher may bring a finished program. With `false` nobody may, whatever their role. It is not about programs the Hub builds from source. |
+| `binary_max_size` | size | `"256MiB"` | The largest program that is accepted. When the table is changed from the defaults, it must be from `"1MiB"` to `limits.bundle_size`. |
+
 ## `[tools]`
 
 | Key | Type | Default | Meaning |

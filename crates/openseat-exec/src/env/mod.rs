@@ -534,7 +534,7 @@ pub fn disk_is_low(dir: &Path) -> bool {
 /// returned as it is, with the key every release has computed.
 /// A Rust environment is the Hub's own build, and an uploaded program is
 /// not built at all: neither takes steps.
-pub fn refuse_steps_for_rust(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
+pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
     let why = match plan {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => return Ok(()),
         EnvironmentPlan::RustCargo { .. } => {
@@ -550,9 +550,10 @@ pub fn refuse_steps_for_rust(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Resu
     Err(Error::new(ErrorCode::PlanScriptError, why))
 }
 
-/// What a plan with an uploaded program is answered on every backend: the
-/// kind is known, and nothing runs it yet.
-pub(crate) fn uploaded_program_refused() -> Error {
+/// What a plan with an uploaded program is answered on every backend, and a
+/// stored version of one at every start: the kind is known, and nothing
+/// runs it yet.
+pub fn uploaded_program_refused() -> Error {
     Error::new(
         ErrorCode::PlanToolUnavailable,
         "this release does not run an uploaded program here",
@@ -1382,7 +1383,7 @@ pub fn plan_on_image(
     };
     let builder = EnvBuilder::with_platform(layout.clone(), settings, image.platform.clone())
         .with_uv_version(uv_version);
-    refuse_steps_for_rust(plan, steps)?;
+    refuse_steps_for_programs(plan, steps)?;
     let spec = builder.plan_in_image(plan, bundle_dir, space, &image.id)?;
     Ok(with_steps(spec, steps, bundle_dir, bundle))
 }

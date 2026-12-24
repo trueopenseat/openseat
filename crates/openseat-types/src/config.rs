@@ -780,7 +780,8 @@ fn optional_cpu<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D
 pub const BINARY_SIZE_FLOOR: ByteSize = ByteSize::from_mib(1);
 
 /// The `[rust]` table: whether a publisher may bring a finished program
-/// instead of source (RS-25).
+/// instead of source (RS-25). Read and checked in this release; not used
+/// yet: no uploaded program is run, whatever the switch says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RustConfig {

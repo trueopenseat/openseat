@@ -817,6 +817,14 @@ release. Deploy it on a `systemd` or `process` backend. On a backend that
 does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
+"This release does not run an uploaded program here" means that the version
+brings a finished program instead of source. No backend runs one in this
+release, and `rust.allow_binary` does not change that. A deployment, a
+rollback, a restart, a run and a rebuild of such a version are refused; what
+the space already runs goes on. The version came from a newer node or from a
+restored database. Finish the upgrade of every node, activate another version,
+or deploy the source.
+
 ### `plan.cluster_mixed`
 
 HTTP 409. Fault: operator.
@@ -842,6 +850,11 @@ These codes are about a version that brings a finished program instead of
 source: the setting `[runtime] binary` of `openseat.toml`. The Hub reads the
 headers of the file when the deployment is planned. It does not run the file
 to check it.
+
+This release does not run an uploaded program yet. It refuses every such
+version with [`plan.tool_unavailable`](#plantool_unavailable), also when
+`rust.allow_binary` is `true`, and gives none of the codes below. They are
+listed for the release that uses them, and the texts say what they mean there.
 
 ### `binary.not_allowed`
 

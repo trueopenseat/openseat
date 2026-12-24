@@ -2006,7 +2006,7 @@ pub fn plan_then_steps(
     steps: &[openseat_types::plan::PlanStep],
     bundle: &str,
 ) -> Result<EnvironmentSpec> {
-    crate::env::refuse_steps_for_rust(plan, steps)?;
+    crate::env::refuse_steps_for_programs(plan, steps)?;
     let spec = environments.plan(plan, bundle_dir, space)?;
     Ok(crate::env::with_steps(spec, steps, bundle_dir, bundle))
 }

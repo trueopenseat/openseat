@@ -34,7 +34,11 @@ pub const TOKEN_SCOPES_SERIAL: u32 = SERIAL;
 /// `prebuilt_binary` and the permission `space.deploy_binary` (RS6). It is
 /// a plain number and does not follow [`SERIAL`]: the release step that
 /// ships RS6 sets it to that release's serial, which no later release
-/// changes. It can never be greater than `SERIAL`.
+/// changes. That must be the first release that has all of RS6, not only the
+/// names. The value fails open: one that is too low lets a deployment pass
+/// while a member runs a release that does not know the kind or does not ask
+/// for the permission. So the release step has to set it, and nothing else
+/// reminds of it. It can never be greater than `SERIAL`.
 pub const PREBUILT_KINDS_SERIAL: u32 = 1;
 
 /// The marker of a build that reads the serial from the environment. It is
