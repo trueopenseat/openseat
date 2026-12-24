@@ -119,6 +119,7 @@ fn a_person_reads_their_own_tokens_and_what_each_gives_now() {
     );
     let by_role = row(person, "by role");
     assert_eq!(by_role["entries"], json!(["space-role:log-reader"]));
+    assert_eq!(by_role["about"], "What it can do now: by role", "{by_role}");
     assert_eq!(
         by_role["gives"],
         json!([[

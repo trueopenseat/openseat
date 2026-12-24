@@ -1,6 +1,6 @@
 // The integrations attached to a space (stage 6): which services the space
-// reaches, and as whom. Shown by `space.settings.read`. The owner in person
-// attaches and detaches them, each a strong review (design §5, DB-30): the
+// reaches, and as whom. Shown by `space.settings.read`. The owner in person,
+// with `space.deploy`, attaches and detaches them, each a strong review (design §5, DB-30): the
 // Hub's page names the integration by name, kind and id and as whom it acts,
 // and asks for the password and the name of the space typed. An integration attached
 // as the owner's is bound to the state the owner saw, which the dashboard
@@ -36,8 +36,10 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
     if (stale(mine)) {
       return;
     }
-    // Not a permission: the Hub asks for the owner in person.
-    const owner = space.owner === signedInName;
+    // The Hub asks for the owner in person, and for `space.deploy` to prepare
+    // the review: a server role may reach less than its holder's own space.
+    const own = space.owner === signedInName;
+    const owner = own && can(space, "space.deploy");
     let listed: IntegrationRow[] | null = null;
     if (owner) {
       try {
@@ -72,7 +74,7 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
                 : "",
             ]),
           ),
-      owner ? attachForm(space, name, at, message, listed) : h("p", null, "Only the owner of the space attaches or detaches an integration."),
+      owner ? attachForm(space, name, at, message, listed) : h("p", null, own ? notLet("attach or detach an integration") : "Only the owner of the space attaches or detaches an integration."),
     );
   } catch (e) {
     if (!stale(mine)) {

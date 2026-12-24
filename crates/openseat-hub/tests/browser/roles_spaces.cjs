@@ -8,8 +8,10 @@
 //   cookies         the session cookies, "name=value": `reader` (reads the
 //                   log and the deployments), `secrets` (changes the secrets),
 //                   `deployer` (deploys), `owner` (owns the space),
+//                   `bounded` (owns the space `own` and may not deploy it),
 //                   `old_admin` and `admin` (an administrator with an old and
 //                   with a fresh sign-in)
+//   own             the name of the space of `bounded`
 //   space           the name of a service with two versions, the second serving
 'use strict';
 
@@ -33,8 +35,8 @@ run([], async (browser, out, step) => {
   };
   // Opens a screen of the space by its address. It is there when its own link
   // is the current one and nothing in it is loading.
-  const go = async (page, key, label) => {
-    await page.goto(input.dashboard + '/#/spaces/' + input.space + '/' + key);
+  const go = async (page, key, label, space) => {
+    await page.goto(input.dashboard + '/#/spaces/' + space + '/' + key);
     await page.waitForFunction(
       (want) => Array.from(document.querySelectorAll('nav.more a[aria-current="page"]')).some((a) => a.textContent === want),
       label,
@@ -49,14 +51,14 @@ run([], async (browser, out, step) => {
   };
   // What one person is shown: the parts, the screens, and each screen named. A
   // screen without a link is left out: the test sees that it is missing.
-  const look = async (who, screens) => {
+  const look = async (who, screens, space = input.space) => {
     const { context, page } = await open(who, out);
     const seen = {};
-    seen.status = await go(page, 'status', 'Status');
+    seen.status = await go(page, 'status', 'Status', space);
     seen.parts = await partsOfSpace(page);
     seen.screens = await screensOfSpace(page);
     for (const [key, label] of screens.filter((s) => seen.screens.includes(s[1]))) {
-      seen[key] = await go(page, key, label);
+      seen[key] = await go(page, key, label, space);
     }
     out[who] = seen;
     step(who);
@@ -89,6 +91,8 @@ run([], async (browser, out, step) => {
   ];
   const owner = await look('owner', all);
   await owner.context.close();
+  const bounded = await look('bounded', [['integrations', 'Integrations']], input.own);
+  await bounded.context.close();
 
   // The Hub refuses the space to an administrator whose sign-in is old: that
   // one complaint of the browser is kept apart from the others.

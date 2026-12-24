@@ -54,11 +54,11 @@ async function tokensScreen(mine: number): Promise<void> {
       (e: unknown) => stale(mine) || stopped(place, e),
     );
   };
-  const nowPart = (id: string): HTMLElement => {
+  const nowPart = ({ id, label }: TokenRow): HTMLElement => {
     const place = h("div", { "aria-live": "polite" });
     // Asked each time it is opened, so that it says what is true then. The
     // click comes before the part opens or closes.
-    const summary = on(h("summary", null, "What it can do now"), {
+    const summary = on(h("summary", { "aria-label": "What it can do now: " + visible(cut(label, 60)) }, "What it can do now"), {
       click: () =>
         void (part.hasAttribute("open") || fill(place, call<{ gives: EntryGives[] }>("/api/v1/tokens/" + id).then(({ gives }) => h("ul", null, ...gives.map(givesNow))))),
     });
@@ -80,7 +80,7 @@ async function tokensScreen(mine: number): Promise<void> {
             ["Label", "Scope", "Last used", "Expires"],
             tokens.map((t) => [
               h("div", null, bdi(t.label), t.form === "connect" ? " (for Posit Connect)" : null),
-              h("div", null, h("ul", null, ...(t.entries?.length ? t.entries : t.scopes).map((entry) => h("li", null, bdi(entry)))), nowPart(t.id)),
+              h("div", null, h("ul", null, ...(t.entries?.length ? t.entries : t.scopes).map((entry) => h("li", null, bdi(entry)))), nowPart(t)),
               whenShort(t.last_used_at) || "Never",
               whenShort(t.expires_at),
             ]),

@@ -18,6 +18,7 @@ mod plain_hub;
 mod access;
 mod people;
 mod roles;
+mod server;
 mod spaces;
 mod tokens;
 
@@ -150,15 +151,29 @@ pub fn complaints_are(seen: &Value, mut expected: Vec<String>) {
 #[test]
 fn no_test_of_this_program_is_ignored() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_dashboard_roles");
-    for part in ["access", "main", "people", "roles", "spaces", "tokens"] {
-        let text = std::fs::read_to_string(dir.join(part).with_extension("rs")).unwrap();
-        let lines = || text.lines().map(str::trim_start);
-        assert!(lines().any(|l| l == "#[test]"), "{part}.rs has no test");
+    let mut parts = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let part = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
         assert!(
-            !lines().any(|l| l.starts_with("#[ignore")),
-            "{part}.rs has a test that is ignored"
+            text.lines().any(|l| l.trim() == "#[test]"),
+            "{part} has no test"
         );
+        // Without its spaces, so that an attribute over several lines is one
+        // piece. The patterns are in two pieces: this file is read too.
+        let flat: String = text.split_whitespace().collect();
+        let on_a_condition = flat
+            .split(concat!("#[", "cfg_attr("))
+            .skip(1)
+            .any(|rest| rest.split(']').next().unwrap().contains("ignore"));
+        assert!(
+            !flat.contains(concat!("#[", "ignore")) && !on_a_condition,
+            "{part} has a test that is ignored"
+        );
+        parts += 1;
     }
+    assert!(parts >= 7, "{parts}");
 }
 
 /// The helpers do what the scripts' tests take for granted.

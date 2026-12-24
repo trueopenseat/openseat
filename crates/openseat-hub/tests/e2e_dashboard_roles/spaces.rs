@@ -47,6 +47,23 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
     let reader = hub.person("vwr", "publisher");
     let secrets = hub.person("pub-plain", "publisher");
     let deployer = hub.person("mgr", "publisher");
+    // Owns a space, and a server role that reaches no `space.deploy` in it.
+    role(
+        &hub,
+        "space",
+        "settings-reader",
+        &["space.open", "space.settings.read"],
+        Value::Null,
+    );
+    role(
+        &hub,
+        "server",
+        "bounded",
+        &[],
+        json!({"reach": "settings-reader"}),
+    );
+    let bounded = hub.person("adm2", "bounded");
+    hub.add_space("own", "adm2", Visibility::Private, None, "static", 1);
     let sales = hub.add_space(
         "sales",
         "pub-owner",
@@ -88,11 +105,13 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
             ("secrets", &secrets.cookie),
             ("deployer", &deployer.cookie),
             ("owner", &owner.cookie),
+            ("bounded", &bounded.cookie),
             ("old_admin", &cookie_aged(&hub, "admin", 20)),
             ("admin", &hub.admin_person().cookie),
         ],
     );
     given["space"] = json!("sales");
+    given["own"] = json!("own");
     let seen = drive("roles_spaces.cjs", &given, String::new);
 
     // The log reader: four screens, and no button on any.
@@ -229,6 +248,14 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
     assert_eq!(
         seen["admin"]["integrations"]["buttons"],
         json!([]),
+        "{seen:#}"
+    );
+    // The Hub asks the owner for `space.deploy` too, to prepare the review.
+    let bounded = &seen["bounded"]["integrations"];
+    assert_eq!(bounded["buttons"], json!([]), "{seen:#}");
+    assert_eq!(bounded["forms"], json!([]), "{seen:#}");
+    assert!(
+        says(bounded, "does not let you attach or detach an integration."),
         "{seen:#}"
     );
 

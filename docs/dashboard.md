@@ -280,7 +280,7 @@ the account a name stood for, changed meanwhile.
 The integrations attached to the space, as whom each acts (viewers, the
 service, the owner) and who attached it. The list needs `space.settings.read`.
 The owner of the space, in person and not by a role, has **Detach** and
-**Attach an integration**, a name with a
+**Attach an integration** if they also hold `space.deploy` there: a name with a
 button for each way of acting. Each is a strong review: the Hub's page names
 the integration by name, kind and id, and for an attachment as the owner's the
 parts of the space that changed since the owner last approved it. An
@@ -288,7 +288,7 @@ attachment as the owner's carries the state of the space the owner saw, which
 the dashboard takes from the space's own answer (`owner_approval`); the Hub
 refuses it with `conflict.revision` if the state moved. An attachment for the
 service needs an administrator, as the route does, and the Hub's refusal is
-shown. Registering an integration is an administrator's change (Administration).
+shown. Registering an integration needs `server.integrations.manage` (Administration).
 
 ## Tokens
 
@@ -325,7 +325,7 @@ may make it, or that the person's role does not let them. The commands are
 those of the [command reference](cli.md). A person who may not make the thing
 is not told to.
 
-**The sign-in again.** An administrator's reads (the users, a user, the groups,
+**The sign-in again.** The reads of accounts and groups (the users, a user, the groups,
 a group, a user's identities) are answered to a dashboard token only if its
 session proved who the person is within the last 15 minutes: a password typed,
 or a provider asked again. Otherwise the Hub answers `403
@@ -419,8 +419,8 @@ made with `openseat admin users`.
 
 Beside **Users**, **Groups** and **Roles**, **Administration** has
 these screens. The reads of **Backends**, **Nodes**, **Images**, **Events** and
-**Status** need the same fresh sign-in as the users do (an administrator's
-reads). **Integrations** and **Content types** (and the interpreters on it) are
+**Status** need `server.status.read` (**Events**: `server.events.read`) and the
+same fresh sign-in as the users do. **Integrations** and **Content types** (and the interpreters on it) are
 plain reads of the Hub and need none; their changes are reviews all the same.
 
 *   **Integrations.** The list (name, display name, template, kind, client id, scopes, redirect address). **Register**
@@ -436,7 +436,8 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     (`review.object_changed`). The
     number of connections is not on the list, because the dashboard's token
     reads integrations as an ordinary read.
-*   **Backends.** The list, and **Stop**, **Open** or **Close** for each, as a
+*   **Backends.** The list, and, for a person with `server.backends.manage`,
+    **Stop**, **Open** or **Close** for each, as a
     strong review that says what the backend holds (spaces, instances). The
     default backend cannot be closed: the Hub refuses it when the review is
     prepared. Stopping a backend that is stopped already is allowed: it stops
@@ -459,12 +460,12 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     was decided; `hub.lock` (its mode, whether its gate is open or shut, how
     long ago it was last confirmed, and why it is shut: that text can name the
 path of `hub.lock` and the error the file system gave, as `admin status` does,
-and is read by an administrator with a fresh sign-in only); why the Hub's machine
+and is read with `server.status.read` and a fresh sign-in only); why the Hub's machine
     for the backend stood down, if it has; and the sweep of pods without a row.
     All of it is in the answer of `GET /api/v1/admin/backends` (bounded as the
     status is: a part it did not read is named in the entry's `unknown`)
     (`kubernetes`, `api_token`, `sweep`, `established_at`), which the dashboard's
-    token reads as it reads the other administrator's reads; the namespace,
+    token reads with `server.status.read` and a fresh sign-in; the namespace,
     relay address and the cluster's words are foreign text and reach the page as
     text. **Status** shows the same for each such backend. Other kinds show
     nothing more than before.
@@ -473,8 +474,8 @@ and is read by an administrator with a fresh sign-in only); why the Hub's machin
     it has none, and whether nothing is left on it; and the versions it lists
     and cannot start, with the space and number, and that a newer release wrote
     what this release cannot read (`Version.not_understood`,
-    `node.version_unavailable`). An active node has a **Drain** button, which
-    prepares a review of the kind `node_drain` with the deadline typed under
+    `node.version_unavailable`). For a person with `server.nodes.manage`, an
+    active node has a **Drain** button, which prepares a review of the kind `node_drain` with the deadline typed under
     the table (none, or a duration such as `30m`). The review's page names the
     node and says what draining does: it leaves the balancer, its instances end
     as others take their place, no new work starts there, the deadline, and

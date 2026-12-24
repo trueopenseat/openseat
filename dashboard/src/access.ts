@@ -67,6 +67,9 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     // Everyone holds the role `viewer` in a space that is not private, so the
     // Hub lets only a person who may give that role open or close the space.
     // Where the roles could not be read the buttons stay, and the Hub decides.
+    // The one place that knows a role by its name: the Hub gives visitors the
+    // seeded role of this name, which nobody can rename or delete. It decides
+    // what the role holds, never what the person is.
     const closed = data.visibility === "private";
     const fixed = roles.some((role) => role.name === "viewer" && lacks(role).length > 0);
     const ask: Ask = (edit) => {
@@ -142,7 +145,9 @@ function ruleActions(id: string, rule: AccessRuleData, roles: RoleData[], lacks:
   }
   const place = h("div", null);
   const open = (): void => {
-    if (place.hasChildNodes()) {
+    const shut = place.hasChildNodes();
+    setAria(change, "aria-expanded", String(!shut));
+    if (shut) {
       mount(place);
       return;
     }
@@ -158,13 +163,15 @@ function ruleActions(id: string, rule: AccessRuleData, roles: RoleData[], lacks:
       ),
     );
   };
+  const change = on(h("button", { type: "button", "aria-label": "Change the role of " + label }, "Change the role"), { click: open });
+  setAria(change, "aria-expanded", "false");
   return h(
     "div",
     null,
     h(
       "div",
       { class: "actions" },
-      roles.length === 0 ? null : on(h("button", { type: "button", "aria-label": "Change the role of " + label }, "Change the role"), { click: open }),
+      roles.length === 0 ? null : change,
       on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
         click: () => ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) })),
       }),

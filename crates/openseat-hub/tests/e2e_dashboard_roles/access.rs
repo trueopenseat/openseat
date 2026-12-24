@@ -175,6 +175,11 @@ fn the_picker_disables_a_role_beyond_the_persons_own_and_says_why() {
     }
     assert_eq!(seen["owner_marked"], json!(["log-reader"]), "{seen:#}");
     assert_eq!(seen["owner_closed"], 0, "{seen:#}");
+    assert_eq!(
+        seen["owner_expanded"],
+        json!(["false", "true", "false"]),
+        "{seen:#}"
+    );
     let review = text("change_review");
     assert!(
         review.contains("vwr") && review.contains("as owner"),

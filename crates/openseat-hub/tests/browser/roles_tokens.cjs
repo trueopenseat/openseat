@@ -52,6 +52,7 @@ run([], async (browser, out, step) => {
         text: document.getElementById('view').innerText,
         rows: all(document, '#view tbody tr').map((row) => ({
           label: row.cells[0].textContent,
+          about: row.querySelector('summary').getAttribute('aria-label'),
           entries: all(row, 'td > div > ul > li').map((li) => li.textContent),
           used: row.cells[2].textContent,
           expires: row.cells[3].textContent,

@@ -114,9 +114,13 @@ run([], async (browser, out, step) => {
   out.owner_picker = await picker(owner.page, 'access-role');
   const change = owner.page.getByRole('button', { name: 'Change the role of ' + input.user, exact: true });
   const row = owner.page.getByRole('row').filter({ has: change });
+  const expanded = () => change.getAttribute('aria-expanded');
+  out.owner_expanded = [await expanded()];
   await change.click();
+  out.owner_expanded.push(await expanded());
   out.owner_marked = await row.locator('input[type=radio]:checked').evaluateAll((all) => all.map((el) => el.id.replace(/^access-rule-\d+-/, '')));
   await change.click();
+  out.owner_expanded.push(await expanded());
   out.owner_closed = await row.locator('input[type=radio]').count();
   await change.click();
   await row.locator('input[type=radio][id$="-owner"]').check();

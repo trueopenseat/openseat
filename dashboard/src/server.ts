@@ -616,8 +616,9 @@ async function backendsScreen(mine: number, body: HTMLElement): Promise<void> {
 }
 
 function backendsTable(rows: BackendData[], at: string, message: HTMLElement): HTMLElement {
+  const manage = may("server.backends.manage");
   return table(
-    ["Name", "Kind", "State", "Spaces", "Instances", "Notes", "Protections", "Actions"],
+    ["Name", "Kind", "State", "Spaces", "Instances", "Notes", "Protections", ...(manage ? ["Actions"] : [])],
     rows.map((b) => [
       bdi(b.name),
       bdi(b.kind),
@@ -626,7 +627,7 @@ function backendsTable(rows: BackendData[], at: string, message: HTMLElement): H
       unreadOf(b, "database") ? "Unknown" : String(b.instances),
       backendNotes(b),
       protectionsOf(b),
-      backendActions(b, at, message),
+      ...(manage ? [backendActions(b, at, message)] : []),
     ]),
   );
 }
@@ -888,11 +889,12 @@ async function nodesScreen(mine: number, body: HTMLElement): Promise<void> {
 function nodesTable(nodes: NodeData[], at: string, message: HTMLElement): HTMLElement {
   const deadline = h("input", { type: "text", id: "drain-deadline", "aria-label": "Deadline of a drain, for example 30m or 2h; empty for none" });
   const active = nodes.filter((n) => n.state === "active").length;
+  const manage = may("server.nodes.manage");
   return h(
     "div",
     null,
     table(
-      ["Name", "State", "Release", "Platform", "Process", "Started", "Heartbeat", "Storage", "Instances", "Notes", "Actions"],
+      ["Name", "State", "Release", "Platform", "Process", "Started", "Heartbeat", "Storage", "Instances", "Notes", ...(manage ? ["Actions"] : [])],
       nodes.map((n) => [
         h("span", null, bdi(n.name), n.this === true ? " (this node)" : ""),
         nodeState(n),
@@ -904,10 +906,10 @@ function nodesTable(nodes: NodeData[], at: string, message: HTMLElement): HTMLEl
         n.storage === undefined ? "" : words(n.storage),
         n.instances === undefined ? "" : String(n.instances),
         nodeNotes(n),
-        nodeActions(n, active, deadline, at, message),
+        ...(manage ? [nodeActions(n, active, deadline, at, message)] : []),
       ]),
     ),
-    h("div", { class: "field" }, h("label", null, "Deadline of a drain (optional, for example 30m or 2h) ", deadline)),
+    manage ? h("div", { class: "field" }, h("label", null, "Deadline of a drain (optional, for example 30m or 2h) ", deadline)) : null,
   );
 }
 

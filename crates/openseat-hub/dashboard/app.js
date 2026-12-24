@@ -2797,7 +2797,9 @@ function ruleActions(id, rule, roles, lacks, ask, message) {
     }
     const place = h("div", null);
     const open = () => {
-        if (place.hasChildNodes()) {
+        const shut = place.hasChildNodes();
+        setAria(change, "aria-expanded", String(!shut));
+        if (shut) {
             mount(place);
             return;
         }
@@ -2807,7 +2809,9 @@ function ruleActions(id, rule, roles, lacks, ask, message) {
             rules: now.rules.map((r) => (sameRule(r, rule) ? { principal_kind: r.principal_kind, principal: r.principal, role } : r)),
         }))));
     };
-    return h("div", null, h("div", { class: "actions" }, roles.length === 0 ? null : on(h("button", { type: "button", "aria-label": "Change the role of " + label }, "Change the role"), { click: open }), on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
+    const change = on(h("button", { type: "button", "aria-label": "Change the role of " + label }, "Change the role"), { click: open });
+    setAria(change, "aria-expanded", "false");
+    return h("div", null, h("div", { class: "actions" }, roles.length === 0 ? null : change, on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
         click: () => ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) })),
     })), place);
 }
@@ -2865,7 +2869,8 @@ async function integrationsTab(mine, body, space, name) {
         if (stale(mine)) {
             return;
         }
-        const owner = space.owner === signedInName;
+        const own = space.owner === signedInName;
+        const owner = own && can(space, "space.deploy");
         let listed = null;
         if (owner) {
             try {
@@ -2892,7 +2897,7 @@ async function integrationsTab(mine, body, space, name) {
                         },
                     })
                     : "",
-            ])), owner ? attachForm(space, name, at, message, listed) : h("p", null, "Only the owner of the space attaches or detaches an integration."));
+            ])), owner ? attachForm(space, name, at, message, listed) : h("p", null, own ? notLet("attach or detach an integration") : "Only the owner of the space attaches or detaches an integration."));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -3375,9 +3380,9 @@ async function tokensScreen(mine) {
         mount(place, h("p", { "aria-busy": "true" }, "Loading."));
         return content.then((made) => mount(place, made), (e) => stale(mine) || stopped(place, e));
     };
-    const nowPart = (id) => {
+    const nowPart = ({ id, label }) => {
         const place = h("div", { "aria-live": "polite" });
-        const summary = on(h("summary", null, "What it can do now"), {
+        const summary = on(h("summary", { "aria-label": "What it can do now: " + visible(cut(label, 60)) }, "What it can do now"), {
             click: () => void (part.hasAttribute("open") || fill(place, call("/api/v1/tokens/" + id).then(({ gives }) => h("ul", null, ...gives.map(givesNow))))),
         });
         const part = h("details", null, summary, place);
@@ -3388,7 +3393,7 @@ async function tokensScreen(mine) {
     await fill(holder, myTokens("").then((tokens) => tokens[0]
         ? table(["Label", "Scope", "Last used", "Expires"], tokens.map((t) => [
             h("div", null, bdi(t.label), t.form === "connect" ? " (for Posit Connect)" : null),
-            h("div", null, h("ul", null, ...(t.entries?.length ? t.entries : t.scopes).map((entry) => h("li", null, bdi(entry)))), nowPart(t.id)),
+            h("div", null, h("ul", null, ...(t.entries?.length ? t.entries : t.scopes).map((entry) => h("li", null, bdi(entry)))), nowPart(t)),
             whenShort(t.last_used_at) || "Never",
             whenShort(t.expires_at),
         ]))
@@ -3776,7 +3781,8 @@ async function backendsScreen(mine, body) {
     }
 }
 function backendsTable(rows, at, message) {
-    return table(["Name", "Kind", "State", "Spaces", "Instances", "Notes", "Protections", "Actions"], rows.map((b) => [
+    const manage = may("server.backends.manage");
+    return table(["Name", "Kind", "State", "Spaces", "Instances", "Notes", "Protections", ...(manage ? ["Actions"] : [])], rows.map((b) => [
         bdi(b.name),
         bdi(b.kind),
         words(b.state),
@@ -3784,7 +3790,7 @@ function backendsTable(rows, at, message) {
         unreadOf(b, "database") ? "Unknown" : String(b.instances),
         backendNotes(b),
         protectionsOf(b),
-        backendActions(b, at, message),
+        ...(manage ? [backendActions(b, at, message)] : []),
     ]));
 }
 function unreadOf(b, part) {
@@ -3911,7 +3917,8 @@ async function nodesScreen(mine, body) {
 function nodesTable(nodes, at, message) {
     const deadline = h("input", { type: "text", id: "drain-deadline", "aria-label": "Deadline of a drain, for example 30m or 2h; empty for none" });
     const active = nodes.filter((n) => n.state === "active").length;
-    return h("div", null, table(["Name", "State", "Release", "Platform", "Process", "Started", "Heartbeat", "Storage", "Instances", "Notes", "Actions"], nodes.map((n) => [
+    const manage = may("server.nodes.manage");
+    return h("div", null, table(["Name", "State", "Release", "Platform", "Process", "Started", "Heartbeat", "Storage", "Instances", "Notes", ...(manage ? ["Actions"] : [])], nodes.map((n) => [
         h("span", null, bdi(n.name), n.this === true ? " (this node)" : ""),
         nodeState(n),
         bdi(n.release),
@@ -3922,8 +3929,8 @@ function nodesTable(nodes, at, message) {
         n.storage === undefined ? "" : words(n.storage),
         n.instances === undefined ? "" : String(n.instances),
         nodeNotes(n),
-        nodeActions(n, active, deadline, at, message),
-    ])), h("div", { class: "field" }, h("label", null, "Deadline of a drain (optional, for example 30m or 2h) ", deadline)));
+        ...(manage ? [nodeActions(n, active, deadline, at, message)] : []),
+    ])), manage ? h("div", { class: "field" }, h("label", null, "Deadline of a drain (optional, for example 30m or 2h) ", deadline)) : null);
 }
 function nodeState(n) {
     if (n.ended !== undefined) {
