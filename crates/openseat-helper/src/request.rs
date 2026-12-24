@@ -38,7 +38,8 @@ use crate::mounted;
 use crate::systemd::{Systemd, SystemdError, stop_with_grace};
 use crate::unit::{self, BuildParams, Handles, Host, InstanceParams, RustUnit};
 use crate::users;
-use openseat_types::config::HubConfig;
+use crate::volumes::QuotaTools;
+use openseat_types::config::{BackendKind, HubConfig};
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
     Procedure, Reply, Request, Response, RustPhase, ValidationContext, check_rust_start,
@@ -65,6 +66,16 @@ pub struct Policy {
     pub hub: Owner,
     /// First and last id the helper may give to spaces and builds.
     pub uid_range: (u32, u32),
+    /// First and last group the helper may give to volumes
+    /// (`isolation.volume_gids`). Without them there are no volumes.
+    pub volume_gids: Option<(u32, u32)>,
+    /// First and last project id the helper may give to volumes
+    /// (`storage.project_ids`). Without them no quota is enforced.
+    pub project_ids: Option<(u32, u32)>,
+    /// The names of the configuration's backends of kind `podman`.
+    pub podman_backends: Vec<String>,
+    /// What project quotas are read and set with.
+    pub quota_tools: QuotaTools,
     pub interpreters: Vec<PathBuf>,
     pub max_limits: Limits,
     pub build_cpu: f64,
@@ -202,6 +213,15 @@ impl Policy {
             run_dir: run_dir.to_path_buf(),
             hub: Owner { uid, gid },
             uid_range: (first, last),
+            volume_gids: config.isolation.volume_gids.map(|[a, b]| (a, b)),
+            project_ids: config.storage.project_ids.map(|[a, b]| (a, b)),
+            podman_backends: config
+                .backends
+                .iter()
+                .filter(|b| b.kind == BackendKind::Podman)
+                .map(|b| b.name.clone())
+                .collect(),
+            quota_tools: QuotaTools::default(),
             interpreters,
             max_limits: Limits {
                 cpu: config.limits.cpu,
@@ -242,6 +262,22 @@ impl Policy {
 
     pub(crate) fn in_range(&self, id: u32) -> bool {
         id != 0 && (self.uid_range.0..=self.uid_range.1).contains(&id)
+    }
+
+    /// Whether `gid` is one the helper may have given to a volume.
+    pub(crate) fn is_volume_gid(&self, gid: u32) -> bool {
+        gid != 0
+            && self
+                .volume_gids
+                .is_some_and(|(first, last)| (first..=last).contains(&gid))
+    }
+
+    /// Whether `project` is one the helper may have given to a volume.
+    pub(crate) fn is_volume_project(&self, project: u32) -> bool {
+        project != 0
+            && self
+                .project_ids
+                .is_some_and(|(first, last)| (first..=last).contains(&project))
     }
 
     pub(crate) fn validation(&self) -> ValidationContext {
@@ -376,6 +412,8 @@ pub struct Helper {
     /// What arms a deadline's timer: the service manager's, unless a test
     /// puts another.
     timers: Box<dyn crate::deadline::TimerHost>,
+    /// What requests about volumes hold while they work.
+    pub(crate) volume_work: crate::volumes::Work,
 }
 
 type MoveHook = Arc<dyn Fn(MoveStep, &Helper) + Send + Sync>;
@@ -486,10 +524,10 @@ fn subject(prefix: &Prefix, operation: &Operation) -> Option<String> {
     })
 }
 
-/// What this release answers to every request with a volume (GX-65).
+/// What this release answers to a start with volumes (GX-65).
 fn no_volumes_yet(operation: &Operation) -> Refusal {
     Refusal::invalid(format!(
-        "`{}`: this release of the helper has no volumes yet",
+        "`{}`: this release of the helper starts no unit with volumes yet",
         operation.name()
     ))
 }
@@ -534,6 +572,7 @@ impl Helper {
             settling_since: Mutex::new(HashMap::new()),
             no_noreplace: std::sync::atomic::AtomicBool::new(false),
             timers: Box::new(crate::deadline::SystemdTimers),
+            volume_work: crate::volumes::Work::default(),
         }
     }
 
@@ -762,11 +801,45 @@ impl Helper {
                 deadline_ms,
                 grace_ms,
             } => self.set_deadline(unit, *deadline_ms, *grace_ms),
-            Operation::VolumeCreate { .. }
-            | Operation::VolumeResize { .. }
-            | Operation::VolumeMeasure { .. }
-            | Operation::VolumeRemove { .. }
-            | Operation::VolumeQuota { .. } => Err(no_volumes_yet(operation)),
+            Operation::VolumeCreate {
+                volume_id,
+                quota_bytes,
+                hard,
+            } => {
+                let made = self.volumes()?.create(*volume_id, *quota_bytes, *hard)?;
+                Ok(Reply::Volume {
+                    gid: made.gid,
+                    project_id: made.project_id,
+                })
+            }
+            Operation::VolumeResize {
+                volume_id,
+                quota_bytes,
+            } => {
+                self.volumes()?.resize(*volume_id, *quota_bytes)?;
+                Ok(Reply::Done)
+            }
+            Operation::VolumeMeasure { volume_id } => {
+                let measured = self.volumes()?.measure(*volume_id, stop)?;
+                Ok(Reply::VolumeSize {
+                    bytes: measured.bytes,
+                    files: measured.files,
+                    unshared: measured.unshared,
+                    unshared_paths: measured.unshared_paths,
+                })
+            }
+            Operation::VolumeRemove { volume_id } => Ok(Reply::Removed {
+                removed: self.volumes()?.remove(*volume_id)?,
+            }),
+            Operation::VolumeQuota {
+                backend,
+                volume_id,
+                quota_bytes,
+            } => {
+                self.volumes()?
+                    .quota_of(backend, *volume_id, *quota_bytes)?;
+                Ok(Reply::Done)
+            }
         }
     }
 
@@ -867,7 +940,7 @@ impl Helper {
     /// No thread waits on itself: nothing takes the file while it holds
     /// it, and nothing that holds it waits for the mutex. A thread that
     /// holds the mutex may wait here for at most that long.
-    fn lock_accounts(&self, what: &str) -> Done<Option<users::AccountsLock>> {
+    pub(crate) fn lock_accounts(&self, what: &str) -> Done<Option<users::AccountsLock>> {
         let holder = format!("openseat-helper (pid {}), {what}", std::process::id());
         match users::lock_accounts(&self.policy.userdb, self.policy.accounts_lock_wait, &holder) {
             Ok(lock) => Ok(Some(lock)),
@@ -1731,7 +1804,8 @@ impl Helper {
 }
 
 /// Writes the account of every id of the range that the helper's own trees
-/// hold. The accounts are in `/run`, so a reboot removes them: the package's
+/// hold, and the group of every volume. The accounts are in `/run`, so a
+/// reboot removes them: the package's
 /// `openseat-helper-accounts.service` runs this early in the boot, before
 /// `sysinit.target` and so before any service with a dynamic user starts
 /// (C121(1)), and the helper runs it again when it starts.
@@ -1761,15 +1835,18 @@ pub fn restore_accounts(policy: &Policy) -> Vec<String> {
 
 /// [`restore_accounts`], with the lock on the accounts held.
 fn restore_accounts_locked(policy: &Policy) -> Vec<String> {
-    let data = match files::open_root(policy.layout.data_dir()) {
-        Ok(data) => data,
-        Err(e) => return vec![Refusal::from(e).message],
-    };
-    let own = match own_ids(&data) {
+    // The groups of volumes, whatever the ids of the spaces answer.
+    let mut problems = crate::volumes::restore_groups(policy);
+    let own = files::open_root(policy.layout.data_dir())
+        .map_err(Refusal::from)
+        .and_then(|data| Ok((own_ids(&data)?, data)));
+    let (own, data) = match own {
         Ok(own) => own,
-        Err(refusal) => return vec![refusal.message],
+        Err(refusal) => {
+            problems.push(refusal.message);
+            return problems;
+        }
     };
-    let mut problems = Vec::new();
     let dynamic = match ids::dynamic_ids(&policy.dynamic_uid_dir) {
         Ok(dynamic) => dynamic,
         Err(e) => {
@@ -1950,7 +2027,7 @@ impl Helper {
     /// Every process of the host, read once. Refuses, saying what to
     /// change, when the helper cannot see the processes of other users
     /// (J2).
-    fn processes(&self) -> Done<ids::Processes> {
+    pub(crate) fn processes(&self) -> Done<ids::Processes> {
         let parent = rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get() as u32);
         ids::Processes::read(&self.policy.proc_dir, parent).map_err(Refusal::refused)
     }

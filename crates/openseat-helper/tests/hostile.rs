@@ -19,6 +19,7 @@ use openseat_helper::server::{ServerLimits, check_caller, serve_as, serve_connec
 use openseat_helper::systemd::fake::{Call, FakeSystemd, Started};
 use openseat_helper::systemd::{Result as SystemdResult, Systemd, UnitRecord, UnitTimes};
 use openseat_helper::unit::{Handles, Host, Unit, Value};
+use openseat_helper::volumes::{QuotaTools, STEP_COMMAND, Step, run_step};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request,
@@ -76,8 +77,27 @@ enum Played {
 /// of that role was started before. Without one, the fake runs nothing.
 type Script = Arc<Mutex<Option<Box<dyn FnMut(&str, u32, u32) -> Played + Send>>>>;
 
+/// What runs before the next step of a volume; an error fails the step.
+type BeforeStep = Box<dyn FnOnce(&Step) -> Result<(), String> + Send>;
+
+/// How the fake plays `openseat-helper volume-step`, which systemd would
+/// run in a unit of its own: in the test's process, with these tools.
+struct Steps {
+    tools: QuotaTools,
+    before: Mutex<Option<BeforeStep>>,
+}
+
+impl Steps {
+    fn play(&self, json: &str) -> Result<(), (u8, String)> {
+        if let Some(before) = self.before.lock().unwrap().take() {
+            before(&serde_json::from_str(json).unwrap()).map_err(|why| (1, why))?;
+        }
+        run_step(json, &self.tools)
+    }
+}
+
 /// The fake, shared between the helper and the test.
-struct Shared(Arc<FakeSystemd>, Script, Starts);
+struct Shared(Arc<FakeSystemd>, Script, Starts, Arc<Steps>);
 
 /// How often the probe unit of each role was asked to start.
 type Starts = Arc<Mutex<std::collections::BTreeMap<String, u32>>>;
@@ -92,6 +112,22 @@ fn probe_role_of(unit: &str) -> Option<&str> {
 
 impl Systemd for Shared {
     fn start(&self, unit: &Unit, handles: Handles<'_>) -> SystemdResult<()> {
+        if let Some(Value::Exec(program)) = unit.get("ExecStartEx")
+            && let [_, command, json] = program[0].argv.as_slice()
+            && command == STEP_COMMAND
+        {
+            self.0.start(unit, handles)?;
+            let (state, code) = match self.3.play(json) {
+                Ok(()) => (UnitState::Exited, 0),
+                Err((code, why)) => {
+                    self.0
+                        .set_journal(&unit.name, &[&format!("openseat-helper: {why}")]);
+                    (UnitState::Failed, code)
+                }
+            };
+            self.0.set_state(&unit.name, state, Some(code.into()));
+            return Ok(());
+        }
         let mut script = self.1.lock().unwrap();
         let (Some(play), Some(role)) = (script.as_mut(), probe_role_of(&unit.name)) else {
             return self.0.start(unit, handles);
@@ -246,6 +282,7 @@ struct World {
     systemd: Arc<FakeSystemd>,
     script: Script,
     probe_starts: Starts,
+    steps: Arc<Steps>,
     records: Arc<Mutex<Vec<Record>>>,
     next: std::cell::Cell<u64>,
 }
@@ -404,12 +441,17 @@ impl World {
         let script = Script::default();
         let probe_starts = Starts::default();
         let timers = Arc::new(Timers::default());
+        let steps = Arc::new(Steps {
+            tools: policy.quota_tools.clone(),
+            before: Mutex::default(),
+        });
         let helper = Helper::new(
             policy,
             Box::new(Shared(
                 Arc::clone(&systemd),
                 Arc::clone(&script),
                 Arc::clone(&probe_starts),
+                Arc::clone(&steps),
             )),
             log,
         )
@@ -418,6 +460,7 @@ impl World {
             timers,
             script,
             probe_starts,
+            steps,
             victim: Victim::new(dir.path()),
             _dir: dir,
             data,
@@ -7310,11 +7353,11 @@ fn the_trial_as_root_is_refused_in_an_older_version_and_with_a_name_that_leads_o
     world.victim.assert_untouched();
 }
 
-/// This release has no volumes yet (GX-65): every request with one is
-/// refused before anything is made or started, a start above all, whose
-/// unit would otherwise run without its volume.
+/// This release starts no unit with volumes yet (GX-65): such a start is
+/// refused before anything is made or started, for its unit would
+/// otherwise run without its volume.
 #[test]
-fn a_request_with_a_volume_is_refused_whole() {
+fn a_start_with_a_volume_is_refused_whole() {
     let world = run_world();
     let id = VolumeId::new();
     let mounts = vec![VolumeMount {
@@ -7332,27 +7375,12 @@ fn a_request_with_a_volume_is_refused_whole() {
             _ => unreachable!(),
         }
     }
-    for operation in [
-        instance.clone(),
-        run,
-        Operation::VolumeCreate {
-            volume_id: id,
-            quota_bytes: 1,
-            hard: false,
-        },
-        Operation::VolumeResize {
-            volume_id: id,
-            quota_bytes: 1,
-        },
-        Operation::VolumeMeasure { volume_id: id },
-        Operation::VolumeRemove { volume_id: id },
-        Operation::VolumeQuota {
-            backend: "containers".into(),
-            volume_id: id,
-            quota_bytes: 1,
-        },
-    ] {
-        world.refused(operation, HelperErrorCode::Invalid, "no volumes yet");
+    for operation in [instance.clone(), run] {
+        world.refused(
+            operation,
+            HelperErrorCode::Invalid,
+            "starts no unit with volumes yet",
+        );
     }
     // An older version cannot carry one at all.
     let request = Request {
@@ -8276,4 +8304,739 @@ fn restoring_the_accounts_holds_a_space_whose_id_another_installation_s_record_h
     // The other installation's links survive the helper's own removals.
     openseat_helper::users::remove_account(&userdb, &Prefix::default(), uid);
     assert!(userdb.join(format!("{uid}.user")).exists());
+}
+
+const FIRST_GID: u32 = 70000;
+const LAST_GID: u32 = 70006;
+
+/// A world whose helper may make volumes.
+fn volume_world() -> World {
+    World::with(|policy| policy.volume_gids = Some((FIRST_GID, LAST_GID)))
+}
+
+fn create(id: VolumeId, hard: bool) -> Operation {
+    Operation::VolumeCreate {
+        volume_id: id,
+        quota_bytes: 1_000_000,
+        hard,
+    }
+}
+
+/// Makes a volume; its directory and its group.
+fn made(world: &World, id: VolumeId) -> (PathBuf, u32) {
+    match world.done(create(id, false)) {
+        Reply::Volume {
+            gid,
+            project_id: None,
+        } => (volume_dir(world, id), gid),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn volume_dir(world: &World, id: VolumeId) -> PathBuf {
+    world.data.join("volumes/systemd").join(id.to_string())
+}
+
+fn owner_group_mode(path: &Path) -> (u32, u32, u32) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (meta.uid(), meta.gid(), meta.mode() & 0o7777)
+}
+
+/// Runs `work` while the entries `0` to `199` of `dir` and of `spare` are
+/// swapped, as a program in the volume could.
+fn while_swapped(dir: &Path, spare: &Path, work: impl FnOnce()) {
+    /// Stops the swaps, also when `work` fails.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for n in 0..200 {
+                    let _ = rustix::fs::renameat_with(
+                        rustix::fs::CWD,
+                        dir.join(n.to_string()),
+                        rustix::fs::CWD,
+                        spare.join(n.to_string()),
+                        rustix::fs::RenameFlags::EXCHANGE,
+                    );
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        let _stop = Stop(&stop);
+        work();
+    });
+}
+
+/// The names in the records' directory, but for the lock's file.
+fn records_of(world: &World) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(&world.helper.policy().userdb)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| !name.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_volume_is_made_for_a_group_of_its_own() {
+    let world = volume_world();
+    let (id, second) = (VolumeId::new(), VolumeId::new());
+    let (dir, gid) = made(&world, id);
+    assert_eq!(gid, FIRST_GID);
+    assert_eq!(owner_group_mode(&dir), (0, gid, 0o2770));
+    assert_eq!(owner_group_mode(dir.parent().unwrap()), (0, 0, 0o700));
+    assert_eq!(
+        owner_group_mode(&world.data.join("volumes")),
+        (HUB.uid, HUB.gid, 0o700)
+    );
+    // A group and no user, by its name and by its number.
+    let userdb = world.helper.policy().userdb.clone();
+    let record = format!("openseat-v{gid}.group");
+    assert_eq!(records_of(&world), [format!("{gid}.group"), record.clone()]);
+    assert_eq!(
+        std::fs::read_to_string(userdb.join(format!("{gid}.group"))).unwrap(),
+        format!("{{\"groupName\":\"openseat-v{gid}\",\"gid\":{gid},\"disposition\":\"system\"}}\n")
+    );
+    assert_eq!(owner_group_mode(&userdb.join(record)), (0, 0, 0o644));
+
+    let (other, other_gid) = made(&world, second);
+    assert_ne!(gid, other_gid);
+    assert_eq!(owner_group_mode(&other), (0, other_gid, 0o2770));
+    world.refused(create(id, false), HelperErrorCode::VolumeExists, "already");
+    assert_eq!(owner_group_mode(&dir), (0, gid, 0o2770));
+
+    // The step ran in a unit of its own that is gone, with these rights
+    // and no more.
+    assert_eq!(world.systemd.units(), Vec::<String>::new());
+    let started = world.started();
+    assert_eq!(started.len(), 2);
+    let unit = &started[0].unit;
+    assert_eq!(unit.name, format!("openseat-v-{id}.service"));
+    assert_eq!(
+        unit.get("CapabilityBoundingSet"),
+        Some(&Value::U64(0b10_0000_0000_0000_0001_1011))
+    );
+    assert_eq!(unit.get("RestrictSUIDSGID"), None);
+    assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
+    assert_eq!(
+        unit.get("ProtectSystem"),
+        Some(&Value::Str("strict".into()))
+    );
+    assert_eq!(
+        unit.get("ReadWritePaths"),
+        Some(&Value::List(vec![
+            world.data.join("volumes").to_str().unwrap().to_owned()
+        ]))
+    );
+    for path in ["BindPaths", "BindReadOnlyPaths", "User"] {
+        assert_eq!(unit.get(path), None, "{path}");
+    }
+
+    // Without the range there are no volumes, and nothing is made.
+    let world = World::new();
+    world.refused(
+        create(id, false),
+        HelperErrorCode::VolumeNoGid,
+        "isolation.volume_gids",
+    );
+    assert!(!world.data.join("volumes").exists());
+}
+
+#[test]
+fn a_group_someone_has_is_not_taken() {
+    let world = volume_world();
+    let policy = world.helper.policy();
+    // A group of the host.
+    std::fs::write(
+        policy.getent.with_file_name("group"),
+        format!("staff:x:{FIRST_GID}:\n"),
+    )
+    .unwrap();
+    // A process's own group, and one it holds besides.
+    let process = plant_process(&world, 4242, 1);
+    std::fs::write(
+        process.join("status"),
+        format!(
+            "Name:\tx\nUid:\t1\t1\t1\t1\nGid:\t{0}\t{0}\t{0}\t{0}\nGroups:\t4 {1} \n",
+            FIRST_GID + 1,
+            FIRST_GID + 2
+        ),
+    )
+    .unwrap();
+    // Another prefix's volume, and one of its accounts.
+    let theirs = Prefix::new(Some("t")).unwrap();
+    let volumes = openseat_helper::users::ensure_volume_group;
+    volumes(&policy.userdb, &theirs, FIRST_GID + 3).unwrap();
+    openseat_helper::users::ensure_account(&policy.userdb, &theirs, FIRST_GID + 4).unwrap();
+    // A dynamic user of systemd.
+    std::fs::create_dir(&policy.dynamic_uid_dir).unwrap();
+    std::fs::write(
+        policy.dynamic_uid_dir.join((FIRST_GID + 5).to_string()),
+        b"",
+    )
+    .unwrap();
+    let before = records_of(&world);
+
+    let first = VolumeId::new();
+    assert_eq!(made(&world, first).1, LAST_GID);
+    let second = VolumeId::new();
+    world.refused(
+        create(second, false),
+        HelperErrorCode::VolumeNoGid,
+        "every group",
+    );
+    assert!(!volume_dir(&world, second).exists());
+    // Theirs are as they were, and are theirs to remove.
+    world.done(Operation::VolumeRemove { volume_id: first });
+    assert_eq!(records_of(&world), before);
+    let problem = volumes(&policy.userdb, &Prefix::default(), FIRST_GID + 3).unwrap_err();
+    assert!(problem.contains("another record"), "{problem}");
+    openseat_helper::users::remove_volume_group(&policy.userdb, &Prefix::default(), FIRST_GID + 3);
+    assert_eq!(records_of(&world), before);
+}
+
+#[test]
+fn what_the_helper_did_not_make_is_unknown() {
+    let world = volume_world();
+    let unknown = |id: VolumeId| {
+        for operation in [
+            Operation::VolumeMeasure { volume_id: id },
+            Operation::VolumeResize {
+                volume_id: id,
+                quota_bytes: 1,
+            },
+        ] {
+            world.refused(
+                operation,
+                HelperErrorCode::VolumeUnknown,
+                "not one this helper",
+            );
+        }
+    };
+    // Before there is any volume.
+    unknown(VolumeId::new());
+    assert_eq!(
+        world.done(Operation::VolumeRemove {
+            volume_id: VolumeId::new()
+        }),
+        Reply::Removed { removed: false }
+    );
+    assert!(!world.data.join("volumes").exists(), "a look makes nothing");
+
+    let id = VolumeId::new();
+    let (dir, gid) = made(&world, id);
+    unknown(VolumeId::new());
+    let measured = || world.done(Operation::VolumeMeasure { volume_id: id });
+    measured();
+    let give = |uid, gid, mode| {
+        chown(&dir, Owner { uid, gid });
+        chmod(&dir, mode);
+    };
+    for (uid, group, mode) in [
+        (HUB.uid, gid, 0o2770),
+        (0, FIRST_GID - 1, 0o2770),
+        (0, LAST_GID + 1, 0o2770),
+        (0, gid, 0o770),
+        (0, gid, 0o2775),
+    ] {
+        give(uid, group, mode);
+        unknown(id);
+    }
+    give(0, gid, 0o2770);
+    measured();
+    // A link, even to a directory that is all a volume's is.
+    let elsewhere = world.data.join("elsewhere");
+    std::fs::rename(&dir, &elsewhere).unwrap();
+    symlink(&elsewhere, &dir).unwrap();
+    unknown(id);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::write(&dir, b"").unwrap();
+    unknown(id);
+
+    // The directory around them must be root's alone.
+    let kind = world.data.join("volumes/systemd");
+    chown(&kind, HUB);
+    world.refused(
+        create(VolumeId::new(), false),
+        HelperErrorCode::Refused,
+        "only root can write",
+    );
+}
+
+#[test]
+fn removing_follows_no_link() {
+    let world = volume_world();
+    let id = VolumeId::new();
+    let dir = volume_dir(&world, id);
+    // Directories the content swaps for links to the outside, and back,
+    // while the removal runs; often, for the moment that counts is short.
+    let spare = world.data.join("spare");
+    for _ in 0..20 {
+        made(&world, id);
+        symlink(&world.victim.file, dir.join("file")).unwrap();
+        symlink(&world.victim.dir, dir.join("dir")).unwrap();
+        std::fs::create_dir(&spare).unwrap();
+        for n in 0..200 {
+            std::fs::create_dir(dir.join(n.to_string())).unwrap();
+            std::fs::write(dir.join(n.to_string()).join("shadow"), b"x").unwrap();
+            symlink(&world.victim.dir, spare.join(n.to_string())).unwrap();
+        }
+        while_swapped(&dir, &spare, || {
+            // It may stop at what was swapped; it may not follow it.
+            let _ = world.call(Operation::VolumeRemove { volume_id: id });
+        });
+        world.victim.assert_untouched();
+        if dir.exists() {
+            world.done(Operation::VolumeRemove { volume_id: id });
+        }
+        world.victim.assert_untouched();
+        assert!(!dir.exists());
+        assert_eq!(records_of(&world), Vec::<String>::new());
+        std::fs::remove_dir_all(&spare).unwrap();
+    }
+
+    // A link in a volume's place is removed itself, and what a failure
+    // left of one too.
+    symlink(&world.victim.dir, &dir).unwrap();
+    let removed = Reply::Removed { removed: true };
+    let remove = || world.done(Operation::VolumeRemove { volume_id: id });
+    assert_eq!(remove(), removed);
+    std::fs::create_dir(&dir).unwrap();
+    assert_eq!(remove(), removed);
+    assert_eq!(remove(), Reply::Removed { removed: false });
+    world.victim.assert_untouched();
+    // Its group can be given again.
+    assert_eq!(made(&world, VolumeId::new()).1, FIRST_GID);
+}
+
+#[test]
+fn the_measure_counts_what_the_group_cannot_use() {
+    let world = volume_world();
+    let id = VolumeId::new();
+    let (dir, gid) = made(&world, id);
+    let file = |name: &str, group: u32, mode: u32| {
+        let path = dir.join(name);
+        std::fs::write(&path, SECRET).unwrap();
+        chown(&path, Owner { uid: 5, gid: group });
+        chmod(&path, mode);
+        path
+    };
+    let shared = file("shared", gid, 0o660);
+    file("read", gid, 0o640);
+    file("write", gid, 0o620);
+    file("everyone", 5, 0o604);
+    file("own\nline", gid, 0o600);
+    file("others", 5, 0o660);
+    std::fs::hard_link(&shared, dir.join("again")).unwrap();
+    std::fs::create_dir(dir.join("closed")).unwrap();
+    file("closed/inside", gid, 0o660);
+    chown(&dir.join("closed"), Owner { uid: 5, gid });
+    chmod(&dir.join("closed"), 0o700);
+    // Its links are not followed and its target is not named.
+    symlink(&world.victim.dir, dir.join("link")).unwrap();
+    let measure = || match world.done(Operation::VolumeMeasure { volume_id: id }) {
+        Reply::VolumeSize {
+            bytes,
+            files,
+            unshared,
+            mut unshared_paths,
+        } => {
+            unshared_paths.sort();
+            (bytes, files, unshared, unshared_paths)
+        }
+        other => panic!("{other:?}"),
+    };
+    let blocks = |names: &[&str]| -> u64 {
+        names
+            .iter()
+            .map(|name| std::fs::symlink_metadata(dir.join(name)).unwrap().blocks() * 512)
+            .sum()
+    };
+    let (bytes, files, unshared, paths) = measure();
+    assert_eq!(files, 8, "a file with two names is one, a directory none");
+    assert_eq!(
+        bytes,
+        blocks(&[
+            "shared",
+            "read",
+            "write",
+            "everyone",
+            "own\nline",
+            "others",
+            "closed",
+            "closed/inside",
+            "link"
+        ])
+    );
+    assert_eq!(unshared, 3);
+    assert_eq!(paths, ["closed", "others", "own\u{fffd}line"]);
+
+    // Twenty paths at most, and all are counted.
+    for n in 0..30 {
+        file(&format!("private{n}"), gid, 0o600);
+    }
+    let (_, _, unshared, paths) = measure();
+    assert_eq!((unshared, paths.len()), (33, 20));
+
+    // What is swapped for a link while the walk runs is not followed:
+    // the file at the links' target would be counted as unshared.
+    let swapped = VolumeId::new();
+    let (busy, gid) = made(&world, swapped);
+    let spare = world.data.join("spare");
+    std::fs::create_dir(&spare).unwrap();
+    for n in 0..200 {
+        let inside = busy.join(n.to_string());
+        std::fs::create_dir(&inside).unwrap();
+        chown(&inside, Owner { uid: 5, gid });
+        chmod(&inside, 0o770);
+        symlink(&world.victim.dir, spare.join(n.to_string())).unwrap();
+    }
+    while_swapped(&busy, &spare, || {
+        for _ in 0..300 {
+            match world.done(Operation::VolumeMeasure { volume_id: swapped }) {
+                Reply::VolumeSize { unshared, .. } => assert_eq!(unshared, 0),
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+
+    // It ends with the caller's time, and only one runs.
+    let outcome = world.call_until(Operation::VolumeMeasure { volume_id: id }, &|| true);
+    assert!(
+        matches!(&outcome, Outcome::Error { code: HelperErrorCode::Failed, message }
+            if message.contains("stopped")),
+        "{outcome:?}"
+    );
+    let second = std::cell::RefCell::new(None);
+    world.call_until(Operation::VolumeMeasure { volume_id: id }, &|| {
+        second
+            .borrow_mut()
+            .get_or_insert_with(|| world.call(Operation::VolumeMeasure { volume_id: id }));
+        false
+    });
+    let second = second.into_inner().unwrap();
+    assert!(
+        matches!(
+            second,
+            Outcome::Error {
+                code: HelperErrorCode::Busy,
+                ..
+            }
+        ),
+        "{second:?}"
+    );
+
+    // A tree too deep for the walk is refused, not followed to its end.
+    let deep = VolumeId::new();
+    let mut at = rustix::fs::open(
+        made(&world, deep).0,
+        rustix::fs::OFlags::DIRECTORY,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    for _ in 0..600 {
+        rustix::fs::mkdirat(&at, "d", 0o770.into()).unwrap();
+        at = rustix::fs::openat(
+            &at,
+            "d",
+            rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+    }
+    world.refused(
+        Operation::VolumeMeasure { volume_id: deep },
+        HelperErrorCode::Refused,
+        "levels deep",
+    );
+}
+
+#[test]
+fn a_failed_step_leaves_nothing() {
+    let world = volume_world();
+    let id = VolumeId::new();
+    let nothing = |why: &str| {
+        assert!(!volume_dir(&world, id).exists(), "{why}");
+        assert_eq!(records_of(&world), Vec::<String>::new(), "{why}");
+        assert_eq!(world.systemd.units(), Vec::<String>::new(), "{why}");
+    };
+    let fails = |word: &str| {
+        match world.call(create(id, false)) {
+            Outcome::Error { message, .. } => assert!(message.contains(word), "{message}"),
+            Outcome::Ok { reply } => panic!("{reply:?}"),
+        }
+        nothing(word);
+    };
+    let before = |hook: BeforeStep| *world.steps.before.lock().unwrap() = Some(hook);
+    world.systemd.fail_next_start("no unit today");
+    fails("no unit today");
+    // The step's own words reach the caller.
+    before(Box::new(|_| Err("the disk is gone".into())));
+    fails("the disk is gone");
+    // The directory the helper opened is swapped for another: the step
+    // touches neither.
+    let victim = world.victim.dir.clone();
+    before(Box::new(move |step| {
+        let dir = step.root.join(step.volume_id.to_string());
+        std::fs::remove_dir(&dir).unwrap();
+        symlink(victim, &dir).unwrap();
+        Ok(())
+    }));
+    fails("step of volume");
+    world.victim.assert_untouched();
+    before(Box::new(|step| {
+        let dir = step.root.join(step.volume_id.to_string());
+        std::fs::rename(&dir, step.root.join("aside")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        Ok(())
+    }));
+    fails("not the one the helper opened");
+    std::fs::remove_dir(world.data.join("volumes/systemd/aside")).unwrap();
+    // Another node gives the same group to its volume at the same moment.
+    before(Box::new(|step| {
+        let other = step.root.join("other-node");
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::chown(&other, Some(0), step.gid).unwrap();
+        Ok(())
+    }));
+    fails("same moment");
+    std::fs::remove_dir(world.data.join("volumes/systemd/other-node")).unwrap();
+    made(&world, id);
+
+    // While one request makes a volume, another does not remove it.
+    let slow = VolumeId::new();
+    let (reached, at_step) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    before(Box::new(move |_| {
+        reached.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }));
+    let helper = &world.helper;
+    std::thread::scope(|scope| {
+        let making = scope.spawn(move || helper.volumes().unwrap().create(slow, 1, false));
+        at_step.recv_timeout(Duration::from_secs(20)).unwrap();
+        world.refused(
+            Operation::VolumeRemove { volume_id: slow },
+            HelperErrorCode::Busy,
+            "another request",
+        );
+        go_on.send(()).unwrap();
+        assert!(making.join().unwrap().is_ok());
+    });
+}
+
+/// After a reboot `/run/userdb` is empty: the groups come from the
+/// directories, whatever else fails.
+#[test]
+fn groups_come_back_at_boot() {
+    let world = volume_world();
+    let (_, first) = made(&world, VolumeId::new());
+    let (_, second) = made(&world, VolumeId::new());
+    let before = records_of(&world);
+    assert_eq!(before.len(), 4);
+    // What is no volume gets no group.
+    let stray = volume_dir(&world, VolumeId::new());
+    std::fs::create_dir(&stray).unwrap();
+    chown(
+        &stray,
+        Owner {
+            uid: 0,
+            gid: LAST_GID,
+        },
+    );
+    let userdb = world.helper.policy().userdb.clone();
+    std::fs::remove_dir_all(&userdb).unwrap();
+    assert_eq!(world.helper.restore_accounts(), Vec::<String>::new());
+    assert_eq!(records_of(&world), before);
+    // Again changes nothing.
+    assert_eq!(world.helper.restore_accounts(), Vec::<String>::new());
+    assert_eq!(records_of(&world), before);
+
+    // Another installation was first, and systemd too: both are said, and
+    // the other record stays.
+    std::fs::remove_dir_all(&userdb).unwrap();
+    let theirs = Prefix::new(Some("t")).unwrap();
+    openseat_helper::users::ensure_volume_group(&userdb, &theirs, first).unwrap();
+    let dynamic = world.helper.policy().dynamic_uid_dir.clone();
+    std::fs::create_dir(&dynamic).unwrap();
+    std::fs::write(dynamic.join(second.to_string()), b"").unwrap();
+    let mut problems = world.helper.restore_accounts();
+    problems.sort();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(
+        problems[0].contains(&format!("given id {second}")),
+        "{problems:?}"
+    );
+    assert!(problems[1].contains("another record"), "{problems:?}");
+    assert_eq!(
+        std::fs::read_link(userdb.join(format!("{first}.group"))).unwrap(),
+        Path::new(&format!("openseat-ns-t-v{first}.group"))
+    );
+}
+
+/// Writes a program of a test. Another process writes it: were it this
+/// one, a child of another test could hold it open for writing, and it
+/// could not be started then.
+fn write_program(path: &Path, text: &str) {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// Programs that keep project ids by inode and limits in files of `dir`,
+/// and a `mountinfo` in which `dir`'s file system has project quotas.
+fn quota_tools(dir: &Path) -> QuotaTools {
+    let tools = QuotaTools {
+        mountinfo: dir.join("mountinfo"),
+        chattr: dir.join("chattr"),
+        lsattr: dir.join("lsattr"),
+        setquota: dir.join("setquota"),
+    };
+    let device = std::fs::metadata(dir).unwrap().dev();
+    std::fs::write(
+        &tools.mountinfo,
+        format!(
+            "28 1 {}:{} / / rw shared:1 - ext4 /dev/vda rw,prjquota\n",
+            rustix::fs::major(device),
+            rustix::fs::minor(device)
+        ),
+    )
+    .unwrap();
+    let dir = dir.display();
+    write_program(
+        &tools.chattr,
+        &format!(
+            "#!/bin/sh\n[ \"$1 $3 $4\" = '-p +P .' ] || exit 9\n\
+             echo $2 > {dir}/project-$(/usr/bin/stat -c %i .)\n"
+        ),
+    );
+    write_program(
+        &tools.lsattr,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = -dp ] || exit 9\nshift\nfor name in \"$@\"; do\n\
+             id=$(/bin/cat {dir}/project-$(/usr/bin/stat -c %i $name) 2>/dev/null)\n\
+             echo \"${{id:-0}} ---P---- $name\"\ndone\n"
+        ),
+    );
+    write_program(
+        &tools.setquota,
+        &format!("#!/bin/sh\n[ ! -e {dir}/full ] || exit 1\necho \"$@\" >> {dir}/limits\n"),
+    );
+    tools
+}
+
+/// Stand-ins for the host's quota programs: this shows what they are asked
+/// and never that a file system enforces it.
+#[test]
+fn a_hard_quota_is_a_project_of_its_own_with_a_limit() {
+    let tools = tempfile::tempdir().unwrap();
+    let world = World::with(|policy| {
+        policy.volume_gids = Some((FIRST_GID, LAST_GID));
+        policy.project_ids = Some((500_000, 500_002));
+        policy.quota_tools = quota_tools(tools.path());
+        policy.podman_backends = vec!["containers".into()];
+    });
+    let limits = || std::fs::read_to_string(tools.path().join("limits")).unwrap_or_default();
+    // A project of a volume of another kind is not taken.
+    let podman = world.data.join("volumes/podman/containers/theirs");
+    std::fs::create_dir_all(&podman).unwrap();
+    for dir in ["volumes", "volumes/podman", "volumes/podman/containers"] {
+        chown(&world.data.join(dir), HUB);
+    }
+    let inode = std::fs::metadata(&podman).unwrap().ino();
+    std::fs::write(tools.path().join(format!("project-{inode}")), "500000\n").unwrap();
+
+    let id = VolumeId::new();
+    let resize = |id, quota_bytes| Operation::VolumeResize {
+        volume_id: id,
+        quota_bytes,
+    };
+    assert_eq!(
+        world.done(create(id, true)),
+        Reply::Volume {
+            gid: FIRST_GID,
+            project_id: Some(500_001)
+        }
+    );
+    // Rounded up to a KiB.
+    assert_eq!(limits(), "-P 500001 0 977 0 0 /dev/vda\n");
+    let inode = std::fs::metadata(volume_dir(&world, id)).unwrap().ino();
+    let project = tools.path().join(format!("project-{inode}"));
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), "500001\n");
+    assert_eq!(world.done(resize(id, 4096)), Reply::Done);
+    assert!(limits().ends_with("-P 500001 0 4 0 0 /dev/vda\n"));
+
+    // A quota that cannot be set makes no volume.
+    let quota = HelperErrorCode::VolumeQuotaUnavailable;
+    std::fs::write(tools.path().join("full"), b"").unwrap();
+    let second = VolumeId::new();
+    world.refused(create(second, true), quota, "setquota");
+    assert!(!volume_dir(&world, second).exists());
+    assert_eq!(records_of(&world).len(), 2, "the first volume's only");
+    std::fs::remove_file(tools.path().join("full")).unwrap();
+
+    // A volume without a project has no limit to change, nor has one whose
+    // project is not of the range: nobody else's limit is changed.
+    let (_, gid) = made(&world, second);
+    assert_ne!(gid, FIRST_GID);
+    world.refused(resize(second, 1), quota, "only measured");
+    std::fs::write(&project, "499999\n").unwrap();
+    world.refused(resize(id, 1), quota, "only measured");
+    std::fs::write(&project, "500001\n").unwrap();
+
+    // The range runs out.
+    assert!(matches!(
+        world.done(create(VolumeId::new(), true)),
+        Reply::Volume {
+            project_id: Some(500_002),
+            ..
+        }
+    ));
+    world.refused(create(VolumeId::new(), true), quota, "in use");
+
+    // The podman kind's come later; another backend's name is unknown.
+    let of = |backend: &str| Operation::VolumeQuota {
+        backend: backend.into(),
+        volume_id: id,
+        quota_bytes: 1,
+    };
+    world.refused(of("containers"), quota, "podman");
+    world.refused(of("other"), HelperErrorCode::VolumeUnknown, "other");
+
+    // Every host without project quotas says what is missing.
+    let mounts = std::fs::read_to_string(tools.path().join("mountinfo")).unwrap();
+    for (text, word) in [
+        (mounts.replace(",prjquota", ""), "mount it with `prjquota`"),
+        (mounts.replace("ext4", "btrfs"), "XFS or ext4"),
+        (String::new(), "not among the mounts"),
+    ] {
+        std::fs::write(tools.path().join("mountinfo"), text).unwrap();
+        world.refused(create(VolumeId::new(), true), quota, word);
+    }
+    std::fs::write(tools.path().join("mountinfo"), mounts).unwrap();
+    std::fs::remove_file(tools.path().join("setquota")).unwrap();
+    world.refused(create(VolumeId::new(), true), quota, "package `quota`");
+    let world = volume_world();
+    world.refused(create(id, true), quota, "storage.project_ids");
 }

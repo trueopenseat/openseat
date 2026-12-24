@@ -41,6 +41,10 @@ const GETENT_MAX_OUTPUT: usize = 1 << 20;
 pub struct Processes {
     /// For each user or group id, every process that holds it.
     by_id: HashMap<u32, Vec<u32>>,
+    /// Every supplementary group some process holds. Apart from `by_id`: a
+    /// group a process was given besides its own is not a user's id, but a
+    /// volume's group must not be given again while one holds it.
+    groups: BTreeSet<u32>,
     /// When each listed process started (field 22 of `/proc/<pid>/stat`,
     /// in clock ticks since boot): a pid that shows another start time
     /// later is another process.
@@ -142,6 +146,7 @@ impl Processes {
             }
         }
         let mut by_id = HashMap::new();
+        let mut groups = BTreeSet::new();
         let mut started = HashMap::new();
         let entries = std::fs::read_dir(proc_dir)
             .map_err(|e| format!("the processes of the host cannot be listed: {e}"))?;
@@ -173,12 +178,13 @@ impl Processes {
             let status = String::from_utf8_lossy(&status);
             let mut ids = ids_of(&status)
                 .ok_or_else(|| unreadable("its `status` has no `Uid:` line".into()))?;
+            groups.extend(groups_of(&status));
             // `status` shows the ids of the first thread only. Another
             // thread may run as other ids, set for that thread alone
             // (C130(3)): every thread's count when there is more than one,
             // or when the first has ended.
             if threads_of(&status).is_some_and(|threads| threads > 1) || ended(state) {
-                match thread_ids(&entry.path(), pid).map_err(unreadable)? {
+                match thread_ids(&entry.path(), pid, &mut groups).map_err(unreadable)? {
                     Some(more) => ids.extend(more),
                     None => continue,
                 }
@@ -193,6 +199,7 @@ impl Processes {
         }
         Ok(Processes {
             by_id,
+            groups,
             started,
             proc_dir: proc_dir.to_path_buf(),
         })
@@ -265,6 +272,11 @@ impl Processes {
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_id.keys().copied()
     }
+
+    /// Every supplementary group some process holds.
+    pub fn groups(&self) -> impl Iterator<Item = u32> + '_ {
+        self.groups.iter().copied()
+    }
 }
 
 /// The user and group ids (real, effective, saved and of the file
@@ -285,6 +297,14 @@ fn ids_of(status: &str) -> Option<Vec<u32>> {
     )
 }
 
+/// The supplementary groups of a `status` text (`Groups:`).
+fn groups_of(status: &str) -> impl Iterator<Item = u32> + '_ {
+    status
+        .lines()
+        .filter_map(|line| line.strip_prefix("Groups:"))
+        .flat_map(|ids| ids.split_whitespace().filter_map(|id| id.parse().ok()))
+}
+
 /// The number of threads a `status` text gives (`Threads:`).
 fn threads_of(status: &str) -> Option<u32> {
     status
@@ -296,8 +316,12 @@ fn threads_of(status: &str) -> Option<u32> {
 /// The ids of every thread of `process` (pid `pid`) but the first, from
 /// `task/<tid>/status`. `None` when the process is gone. A thread that is
 /// gone holds nothing; one that cannot be read for another reason is an
-/// error, as a process is.
-fn thread_ids(process: &Path, pid: u32) -> Result<Option<Vec<u32>>, String> {
+/// error, as a process is. Their supplementary groups go to `groups`.
+fn thread_ids(
+    process: &Path,
+    pid: u32,
+    groups: &mut BTreeSet<u32>,
+) -> Result<Option<Vec<u32>>, String> {
     let tasks = process.join("task");
     let entries = match std::fs::read_dir(&tasks) {
         Ok(entries) => entries,
@@ -326,6 +350,7 @@ fn thread_ids(process: &Path, pid: u32) -> Result<Option<Vec<u32>>, String> {
             continue;
         };
         let status = String::from_utf8_lossy(&status);
+        groups.extend(groups_of(&status));
         ids.extend(
             ids_of(&status).ok_or_else(|| format!("`{}` has no `Uid:` line", path.display()))?,
         );
@@ -448,9 +473,24 @@ pub fn foreign_accounts(
     prefix: &Prefix,
     ids: &[u32],
 ) -> Result<BTreeSet<u32>, String> {
-    let mut foreign = BTreeSet::new();
+    named_except(getent, ids, &|id, name| name == prefix.account_name(id))
+}
+
+/// The ids of `ids` that the name service resolves to any user or group.
+pub fn named(getent: &Path, ids: &[u32]) -> Result<BTreeSet<u32>, String> {
+    named_except(getent, ids, &|_, _| false)
+}
+
+/// The ids of `ids` that the name service resolves to a user or a group
+/// `own` does not know as the helper's.
+fn named_except(
+    getent: &Path,
+    ids: &[u32],
+    own: &dyn Fn(u32, &str) -> bool,
+) -> Result<BTreeSet<u32>, String> {
+    let mut found = BTreeSet::new();
     if ids.is_empty() {
-        return Ok(foreign);
+        return Ok(found);
     }
     for database in ["passwd", "group"] {
         let output = ask(getent, database, ids, GETENT_WAIT)?;
@@ -463,12 +503,12 @@ pub fn foreign_accounts(
             let Ok(id) = id.parse::<u32>() else {
                 continue;
             };
-            if ids.contains(&id) && name != prefix.account_name(id) {
-                foreign.insert(id);
+            if ids.contains(&id) && !own(id, name) {
+                found.insert(id);
             }
         }
     }
-    Ok(foreign)
+    Ok(found)
 }
 
 /// Whether `leader`, a child of this process, has ended, and if so its

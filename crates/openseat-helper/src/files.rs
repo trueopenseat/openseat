@@ -193,6 +193,17 @@ fn set_mode(fd: impl AsFd, name: &OsStr, mode: u32) -> Result<()> {
         .map_err(|e| failed("change the mode of", name, e))
 }
 
+/// Gives the open directory of a volume to root and the volume's group,
+/// mode 2770, so that what is made in it gets the group too (GX-25). Only
+/// the step of a volume can: the helper's own unit may not set the bit.
+pub fn give_volume(dir: impl AsFd, name: &OsStr, gid: u32) -> Result<()> {
+    set_owner(&dir, name, Owner { uid: 0, gid })?;
+    set_mode(&dir, name, VOLUME_MODE)
+}
+
+/// The mode of a volume's directory.
+pub const VOLUME_MODE: u32 = 0o2770;
+
 /// Creates the directory `name` inside `parent`, with the owner and mode
 /// given. Fails if the name exists, whatever it is.
 pub fn create_dir(parent: impl AsFd, name: &OsStr, owner: Owner, mode: u32) -> Result<OwnedFd> {

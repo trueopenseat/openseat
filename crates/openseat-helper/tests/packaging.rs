@@ -289,6 +289,8 @@ fn the_directories_have_the_owners_and_modes_of_the_specification() {
         "/var/lib/openseat/spaces",
         // The neutral form of a moving space (C78): the Hub's alone.
         "/var/lib/openseat/moving",
+        // Volumes (GX-25): `systemd` in it is root's, made by the helper.
+        "/var/lib/openseat/volumes",
         "/var/lib/openseat/logs/instances",
         "/var/lib/openseat/logs/builds",
         "/var/lib/openseat/logs/deployments",
@@ -297,6 +299,33 @@ fn the_directories_have_the_owners_and_modes_of_the_specification() {
     }
     assert_eq!(line("/run/openseat/i")[3], "openseat");
     assert!(packaged("openseat.sysusers").contains("\nu     openseat "));
+}
+
+/// Volumes gave the helper's own unit no capability and no call: the two
+/// things it may not do are done by the step's unit (GX-25, DL-16).
+#[test]
+fn the_helpers_unit_gained_nothing_for_volumes() {
+    let unit = packaged("openseat-helper.service");
+    for (key, value) in [
+        (
+            "CapabilityBoundingSet",
+            "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH",
+        ),
+        ("SystemCallFilter", "@system-service"),
+        ("RestrictSUIDSGID", "yes"),
+        ("PrivateDevices", "yes"),
+        ("ProtectSystem", "strict"),
+        (
+            "ReadWritePaths",
+            "/var/lib/openseat /run/openseat /run/userdb /run/openseat-netns",
+        ),
+    ] {
+        assert_eq!(values(&unit, key), [value], "{key}");
+    }
+    let notes = packaged("README.md");
+    for needed in ["volume-step", "package `quota`", "storage.volumes_dir"] {
+        assert!(notes.contains(needed), "{needed}");
+    }
 }
 
 #[test]
@@ -349,10 +378,11 @@ fn the_accounts_are_written_early_in_the_boot_before_any_dynamic_user_can_start(
     let data = default_data.to_str().unwrap();
     assert_eq!(
         values(&unit, "ConditionDirectoryNotEmpty"),
-        ["spaces", "builds", "envs", "moving"].map(|dir| format!("|{data}/{dir}"))
+        ["spaces", "builds", "envs", "moving", "volumes/systemd"]
+            .map(|dir| format!("|{data}/{dir}"))
     );
     let tmpfiles = packaged("openseat.tmpfiles");
-    for dir in ["spaces", "builds", "envs", "moving"] {
+    for dir in ["spaces", "builds", "envs", "moving", "volumes"] {
         assert!(
             tmpfiles.contains(&format!("{data}/{dir} ")),
             "{dir} is not made by tmpfiles.d"
