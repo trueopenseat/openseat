@@ -5,13 +5,18 @@
 // (`auth.fresh_signin_required`) the browser goes to the Hub's page that asks
 // again, and comes back to this screen. Every change is a review of the Hub's
 // own (design §5, "Strong"): the dashboard prepares it, with no space, and the
-// Hub's page asks for the password and the name. An account's one-time password
+// Hub's page asks for the password and the name. A button is drawn for a person
+// with the permission its change needs, and a server role is chosen from the
+// roles of the Hub, custom ones included. An account's one-time password
 // is shown on that page, once.
 
 interface UserRow {
   name: string;
   email: string | null;
+  // The role of the account itself.
   role: string;
+  // Every server role the account holds: `via` is `direct`, or `group:<name>`.
+  roles?: { name: string; via: string }[];
   disabled: boolean;
   groups: string[];
   must_change_password: boolean;
@@ -20,13 +25,20 @@ interface UserRow {
 interface GroupRow {
   name: string;
   members: string[];
+  // The server role the group gives its members, if it has one.
+  role?: string | null;
 }
 
-const ROLES = ["admin", "publisher", "viewer"];
-
-function roleWords(role: string): string {
-  return role === "admin" ? "administrator" : role;
-}
+// The first choice for a group. No role of the Hub can have this name.
+const NO_ROLE: RoleData = {
+  kind: "server",
+  name: "No server role",
+  description: "The group gives its members no server role.",
+  permissions: [],
+  locked: false,
+  seeded: false,
+  revision: 0,
+};
 
 let signedInName = "";
 
@@ -58,6 +70,46 @@ async function adminReview(change: object, at: string, message: HTMLElement): Pr
   } catch (e) {
     mount(message, failed(e));
   }
+}
+
+// The server roles of the Hub, those beyond the person disabled. Their reach
+// and their every-space role are not compared here: the Hub refuses them when
+// the review is prepared.
+async function serverRoles(id: string, now: string, ...first: RoleData[]): Promise<Picker> {
+  const [roles, all] = await Promise.all([rolesOf("server"), catalogue()]);
+  return rolePicker(id, "Server role", [...first, ...roles], now, (role) => lacking(role, mine, all));
+}
+
+// A button that opens the picker for one account or group in the panel of `place`. `now` is
+// the role it has, and `change` makes the change of the review.
+function roleButton(label: string, name: string, now: string, first: RoleData[], change: (role: string) => object, place: Place): HTMLElement {
+  const title = label + " of " + visible(cut(name, 60));
+  const open = async (): Promise<void> => {
+    try {
+      const picker = await serverRoles("role", now, ...first);
+      const said = note("role-note");
+      const review = on(h("button", { type: "button", class: "p" }, "Review the role"), {
+        click: () => {
+          const role = picker.chosen();
+          if (role === null || role === now) {
+            mount(said, "Choose a different role.");
+            return;
+          }
+          void adminReview(change(role), place.at, said);
+        },
+      });
+      const close = on(h("button", { type: "button" }, "Close"), { click: () => closePanel(place.panel, button) });
+      openPanel(place.panel, h("section", { class: "card panel", "aria-label": title }, h("h3", null, label, " of ", bdi(name)), picker.element, h("p", { class: "actions" }, review, close), said));
+    } catch (e) {
+      mount(place.message, failed(e));
+    }
+  };
+  const button = on(h("button", { type: "button", "aria-label": title }, label), {
+    click: () => {
+      void open();
+    },
+  });
+  return button;
 }
 
 // The parts of the administration in the order of the sidebar: its address, its
@@ -124,30 +176,41 @@ async function adminScreen(mine: number, rest: string[]): Promise<void> {
   }
 }
 
-// ---- users -----------------------------------------------------------------
+// Where a list's buttons work: the address of its screen, the panel above the
+// table, and the message below it.
+interface Place {
+  at: string;
+  panel: HTMLElement;
+  message: HTMLElement;
+}
 
-async function usersScreen(mine: number, body: HTMLElement): Promise<void> {
-  const at = route("admin", "users");
+// A list the Hub gives in pages (`part` is its address here and in the API),
+// with the form that adds to it for a person who may.
+async function pagedScreen<T>(
+  mine: number,
+  body: HTMLElement,
+  title: string,
+  part: string,
+  form: ((place: Place) => HTMLElement) | null,
+  drawn: (rows: T[], place: Place) => HTMLElement,
+): Promise<void> {
+  const place: Place = { at: route("admin", part), panel: h("div", null), message: h("p", { "aria-live": "polite" }) };
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const more = h("button", { type: "button", hidden: true }, "Load more");
-  const message = h("p", { "aria-live": "polite" });
-  mount(body, h("h2", null, "Users"), holder, more, message, createUserForm(at, message));
-  const rows: UserRow[] = [];
+  mount(body, h("h2", null, title), place.panel, holder, more, place.message, form && form(place));
+  const rows: T[] = [];
   let next: string | null = null;
-  const draw = (): void => {
-    mount(holder, rows.length === 0 ? emptyState("There are no users.", "Create one here, or with ", command("openseat admin users create"), ".") : usersTable(rows, at, message));
-    more.hidden = next === null;
-  };
   const page = async (): Promise<void> => {
     try {
       const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-      const answer = await call<Page<UserRow>>("/api/v1/users?limit=50" + after);
+      const answer = await call<Page<T>>("/api/v1/" + part + "?limit=50" + after);
       if (stale(mine)) {
         return;
       }
       rows.push(...answer.items);
       next = answer.next;
-      draw();
+      mount(holder, drawn(rows, place));
+      more.hidden = next === null;
     } catch (e) {
       if (!stale(mine)) {
         stopped(holder, e);
@@ -162,41 +225,53 @@ async function usersScreen(mine: number, body: HTMLElement): Promise<void> {
   await page();
 }
 
-function usersTable(rows: UserRow[], at: string, message: HTMLElement): HTMLElement {
+// ---- users -----------------------------------------------------------------
+
+async function usersScreen(mine: number, body: HTMLElement): Promise<void> {
+  await pagedScreen<UserRow>(mine, body, "Users", "users", may("server.users.manage") ? createUserForm : null, (rows, place) =>
+    rows.length === 0 ? emptyState("There are no users.", "Create one here, or with ", command("openseat admin users create"), ".") : usersTable(rows, place),
+  );
+}
+
+function usersTable(rows: UserRow[], place: Place): HTMLElement {
+  const manage = may("server.users.manage");
   return table(
-    ["Name", "Email", "Role", "State", "Groups", "Actions"],
+    ["Name", "Email", "Role", "State", "Groups", ...(manage ? ["Actions"] : [])],
     rows.map((u) => [
       bdi(u.name),
       u.email === null ? "" : bdi(u.email),
-      roleWords(u.role),
+      heldRoles(u),
       u.disabled ? "Disabled" : u.must_change_password ? "Enabled, one-time password" : "Enabled",
       u.groups.length === 0 ? "" : h("span", null, ...u.groups.map((g, i) => (i === 0 ? bdi(g) : h("span", null, ", ", bdi(g))))),
-      userActions(u, at, message),
+      ...(manage ? [userActions(u, place)] : []),
     ]),
   );
+}
+
+// The account's own role, and under it each role it has from a group.
+function heldRoles(user: UserRow): HTMLElement {
+  const through = (user.roles ?? []).filter((r) => r.via.startsWith("group:"));
+  return h("div", null, bdi(user.role), ...through.map((r) => h("div", { class: "help" }, bdi(r.name), " through ", bdi(r.via.slice(6)))));
 }
 
 // The buttons of an account: each one prepares a review. Not for the person's
 // own account (DB-37: an administrator cannot disable, demote or delete
 // themself, here or anywhere; the Hub refuses it with `user.self_lockout`):
 // the row says so instead.
-function userActions(user: UserRow, at: string, message: HTMLElement): HTMLElement {
+function userActions(user: UserRow, place: Place): HTMLElement {
   if (user.name === signedInName) {
     return h("span", null, "Your account. Another administrator disables, demotes or deletes it.");
   }
   const button = (label: string, change: object): HTMLElement =>
     on(h("button", { type: "button", "aria-label": label + " " + visible(cut(user.name, 60)) }, label), {
       click: () => {
-        void adminReview(change, at, message);
+        void adminReview(change, place.at, place.message);
       },
     });
-  const roles = ROLES.filter((r) => r !== user.role).map((r) =>
-    button("Make " + roleWords(r), { kind: "user_role", name: user.name, role: r }),
-  );
   return h(
     "div",
     { class: "actions" },
-    ...roles,
+    roleButton("Change the role", user.name, user.role, [], (role) => ({ kind: "user_role", name: user.name, role }), place),
     user.disabled
       ? button("Enable", { kind: "user_enable", name: user.name })
       : button("Disable", { kind: "user_disable", name: user.name }),
@@ -204,24 +279,37 @@ function userActions(user: UserRow, at: string, message: HTMLElement): HTMLEleme
   );
 }
 
-function createUserForm(at: string, message: HTMLElement): HTMLElement {
+function createUserForm(place: Place): HTMLElement {
   const name = h("input", { type: "text", id: "new-user-name", "aria-label": "Name of the new user" });
   const email = h("input", { type: "text", id: "new-user-email", "aria-label": "Email address of the new user, if any" });
-  const create = (role: string): HTMLElement =>
-    on(h("button", { type: "button" }, "Create as " + roleWords(role)), {
-      click: () => {
-        const given = (email as HTMLInputElement).value.trim();
-        const change: { kind: string; name: string; role: string; email?: string } = {
-          kind: "user_create",
-          name: (name as HTMLInputElement).value.trim(),
-          role,
-        };
-        if (given !== "") {
-          change.email = given;
-        }
-        void adminReview(change, at, message);
-      },
-    });
+  const roles = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+  let picker: Picker | null = null;
+  serverRoles("new-user-role", "viewer").then(
+    (made) => {
+      picker = made;
+      mount(roles, made.element);
+    },
+    (e: unknown) => mount(roles, failed(e)),
+  );
+  const create = on(h("button", { type: "button" }, "Review the new user"), {
+    click: () => {
+      const role = picker?.chosen();
+      if (!role) {
+        mount(place.message, "Choose a role for the new user.");
+        return;
+      }
+      const given = (email as HTMLInputElement).value.trim();
+      const change: { kind: string; name: string; role: string; email?: string } = {
+        kind: "user_create",
+        name: (name as HTMLInputElement).value.trim(),
+        role,
+      };
+      if (given !== "") {
+        change.email = given;
+      }
+      void adminReview(change, place.at, place.message);
+    },
+  });
   return h(
     "details",
     null,
@@ -229,57 +317,37 @@ function createUserForm(at: string, message: HTMLElement): HTMLElement {
     h("p", null, "The Hub shows the new account's one-time password once, on the page where you agree to the change."),
     h("div", { class: "field" }, h("label", null, "Name ", name)),
     h("div", { class: "field" }, h("label", null, "Email address (optional) ", email)),
-    h("p", null, ...ROLES.map((r) => create(r))),
+    roles,
+    h("p", { class: "actions" }, create),
   );
 }
 
 // ---- groups ----------------------------------------------------------------
 
 async function groupsScreen(mine: number, body: HTMLElement): Promise<void> {
-  const at = route("admin", "groups");
-  const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-  const more = h("button", { type: "button", hidden: true }, "Load more");
-  const message = h("p", { "aria-live": "polite" });
-  mount(body, h("h2", null, "Groups"), holder, more, message, createGroupForm(at, message));
-  const rows: GroupRow[] = [];
-  let next: string | null = null;
-  const draw = (): void => {
-    mount(holder, rows.length === 0 ? emptyState("There are no groups.", "Create one here, or with ", command("openseat admin groups create"), ".") : groupsTable(rows, at, message));
-    more.hidden = next === null;
-  };
-  const page = async (): Promise<void> => {
-    try {
-      const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-      const answer = await call<Page<GroupRow>>("/api/v1/groups?limit=50" + after);
-      if (stale(mine)) {
-        return;
-      }
-      rows.push(...answer.items);
-      next = answer.next;
-      draw();
-    } catch (e) {
-      if (!stale(mine)) {
-        stopped(holder, e);
-      }
-    }
-  };
-  on(more, {
-    click: () => {
-      void page();
-    },
-  });
-  await page();
-}
-
-function groupsTable(rows: GroupRow[], at: string, message: HTMLElement): HTMLElement {
-  return table(
-    ["Name", "Members", "Actions"],
-    rows.map((g) => [bdi(g.name), memberList(g, at, message), groupActions(g, at, message)]),
+  const manage = may("server.groups.manage");
+  await pagedScreen<GroupRow>(mine, body, "Groups", "groups", manage ? createGroupForm : null, (rows, place) =>
+    rows.length === 0
+      ? emptyState("There are no groups.", ...(manage ? ["Create one here, or with ", command("openseat admin groups create"), "."] : []))
+      : groupsTable(rows, place),
   );
 }
 
-// Each member with the button that takes it off.
-function memberList(group: GroupRow, at: string, message: HTMLElement): HTMLElement {
+function groupsTable(rows: GroupRow[], place: Place): HTMLElement {
+  const manage = may("server.groups.manage");
+  return table(
+    ["Name", "Server role", "Members", ...(manage ? ["Actions"] : [])],
+    rows.map((g) => [
+      bdi(g.name),
+      g.role ? bdi(g.role) : "None",
+      memberList(g, manage, place),
+      ...(manage ? [groupActions(g, place)] : []),
+    ]),
+  );
+}
+
+// Each member, with the button that takes it off for a person who may.
+function memberList(group: GroupRow, manage: boolean, place: Place): HTMLElement {
   if (group.members.length === 0) {
     return h("span", null, "No members");
   }
@@ -291,38 +359,43 @@ function memberList(group: GroupRow, at: string, message: HTMLElement): HTMLElem
         "li",
         null,
         bdi(m),
-        " ",
-        on(h("button", { type: "button", "aria-label": "Remove " + visible(cut(m, 60)) + " from " + visible(cut(group.name, 60)) }, "Remove"), {
-          click: () => {
-            void adminReview({ kind: "group_members", name: group.name, remove: [m] }, at, message);
-          },
-        }),
+        manage ? " " : null,
+        manage
+          ? on(h("button", { type: "button", "aria-label": "Remove " + visible(cut(m, 60)) + " from " + visible(cut(group.name, 60)) }, "Remove"), {
+              click: () => {
+                void adminReview({ kind: "group_members", name: group.name, remove: [m] }, place.at, place.message);
+              },
+            })
+          : null,
       ),
     ),
   );
 }
 
-function groupActions(group: GroupRow, at: string, message: HTMLElement): HTMLElement {
+function groupActions(group: GroupRow, place: Place): HTMLElement {
+  const change = (role: string): object => ({ kind: "group_role", name: group.name, role: role === NO_ROLE.name ? null : role });
   const add = h("input", { type: "text", "aria-label": "Users to add to " + visible(cut(group.name, 60)) });
   return h(
     "span",
     null,
+    roleButton("Change the server role", group.name, group.role ?? NO_ROLE.name, [NO_ROLE], change, place),
+    " ",
     h("label", null, "Add ", add),
     " ",
     on(h("button", { type: "button" }, "Add members"), {
       click: () => {
         const names = namesOf(add);
         if (names.length === 0) {
-          mount(message, "Give the names of the users to add, separated by commas.");
+          mount(place.message, "Give the names of the users to add, separated by commas.");
           return;
         }
-        void adminReview({ kind: "group_members", name: group.name, add: names }, at, message);
+        void adminReview({ kind: "group_members", name: group.name, add: names }, place.at, place.message);
       },
     }),
     " ",
     on(h("button", { type: "button", "aria-label": "Delete " + visible(cut(group.name, 60)) }, "Delete"), {
       click: () => {
-        void adminReview({ kind: "group_delete", name: group.name }, at, message);
+        void adminReview({ kind: "group_delete", name: group.name }, place.at, place.message);
       },
     }),
   );
@@ -335,7 +408,7 @@ function namesOf(input: HTMLElement): string[] {
     .filter((part) => part !== "");
 }
 
-function createGroupForm(at: string, message: HTMLElement): HTMLElement {
+function createGroupForm(place: Place): HTMLElement {
   const name = h("input", { type: "text", id: "new-group-name", "aria-label": "Name of the new group" });
   const members = h("input", { type: "text", id: "new-group-members", "aria-label": "Members of the new group" });
   return h(
@@ -349,8 +422,8 @@ function createGroupForm(at: string, message: HTMLElement): HTMLElement {
       click: () => {
         void adminReview(
           { kind: "group_create", name: (name as HTMLInputElement).value.trim(), members: namesOf(members) },
-          at,
-          message,
+          place.at,
+          place.message,
         );
       },
     })),

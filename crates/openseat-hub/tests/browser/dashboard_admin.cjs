@@ -73,7 +73,7 @@ run([], async (browser, out, step) => {
   await page.locator('input[name=password]').fill(input.password);
   await page.getByRole('button', { name: 'Sign in again', exact: true }).click();
   await page.waitForURL(input.dashboard + '/**');
-  await page.getByRole('cell', { name: 'admin', exact: true }).waitFor();
+  await page.getByRole('cell', { name: 'admin', exact: true }).first().waitFor();
   out.after_fresh_url = page.url();
   out.users_after_fresh = await view();
   step('the fresh sign-in comes back to the users');
@@ -82,7 +82,9 @@ run([], async (browser, out, step) => {
   await page.getByText('Create a user', { exact: true }).click();
   await page.locator('#new-user-name').fill('dora');
   await page.locator('#new-user-email').fill('dora@example.test');
-  await page.getByRole('button', { name: 'Create as viewer' }).click();
+  // The role `viewer` is chosen from the start.
+  await page.locator('#new-user-role-viewer:checked').waitFor();
+  await page.getByRole('button', { name: 'Review the new user' }).click();
   await agree('create_review', 'dora');
   await page.getByRole('heading', { name: 'Review a change' }).waitFor().catch(() => {});
   await page.locator('code').waitFor();
@@ -92,7 +94,9 @@ run([], async (browser, out, step) => {
   await page.getByText('The change was made.').waitFor();
   await page.getByRole('cell', { name: 'dora', exact: true }).waitFor();
   step('a user is created and its one-time password shown once');
-  await page.getByRole('button', { name: 'Make publisher dora' }).click();
+  await page.getByRole('button', { name: 'Change the role of dora' }).click();
+  await page.locator('#role-publisher').check();
+  await page.getByRole('button', { name: 'Review the role' }).click();
   await agree('role_review', 'dora');
   await back();
   await page.getByRole('row', { name: /dora.*publisher/ }).waitFor();
