@@ -3033,15 +3033,21 @@ fn kept_versions_with(
     of_version: Value,
     of_space: Value,
 ) -> [openseat_types::id::VersionId; 3] {
+    kept_versions_of(w, "report", of_version, of_space)
+}
+
+/// As `kept_versions_with`, for the space `name`.
+fn kept_versions_of(
+    w: &World,
+    name: &str,
+    of_version: Value,
+    of_space: Value,
+) -> [openseat_types::id::VersionId; 3] {
     use openseat_store::conformance::{bundle, version};
     use openseat_store::repo::{BackendRepo, DeploymentRepo, SpaceRepo};
     w.hub.runtime.block_on(async {
         let store = &w.hub.app.store;
-        let mut space = store
-            .space_by_name("report")
-            .await
-            .unwrap()
-            .expect("the space");
+        let mut space = store.space_by_name(name).await.unwrap().expect("the space");
         let bundle = bundle(&space, &"a".repeat(64));
         store.insert_bundle(&bundle).await.unwrap();
         let mut ids = Vec::new();
@@ -3410,4 +3416,210 @@ fn a_rollback_says_what_the_settings_that_come_back_do_to_the_owners_approval() 
     // Settings kept: nothing of the approval is said.
     let kept = w.prepared(json!([{ "kind": "rollback", "version": 1, "keep_settings": true }]));
     assert!(!w.page(&kept).text().contains("the owner approved"));
+}
+
+// ------------------------------------------ one permission for each change
+
+/// A space role made through the API, and its key.
+fn space_role(
+    hub: &PlainHub,
+    name: &str,
+    permissions: &[&str],
+) -> openseat_store::model::SpaceRole {
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::RoleKind;
+    let body = json!({ "kind": "space", "name": name, "permissions": permissions });
+    let made = hub.api(
+        "POST",
+        "/api/v1/roles",
+        Some(&hub.admin),
+        Some(&body.to_string()),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let row = hub
+        .runtime
+        .block_on(hub.app.store.role_by_name(RoleKind::Space, name))
+        .unwrap()
+        .unwrap();
+    openseat_store::model::SpaceRole::parse(&row.key).unwrap()
+}
+
+/// `pub-owner` with the spaces `sales` and `other`, each with kept versions,
+/// and `pub-plain` and `vwr` with a dashboard token each.
+struct Cast {
+    w: World,
+    sales: openseat_types::id::SpaceId,
+    plain: (String, String),
+    vwr: (String, String),
+}
+
+fn cast() -> Cast {
+    let w = world();
+    let _ = w.hub.person("pub-owner", "publisher");
+    let plain = w.hub.person("pub-plain", "publisher").cookie;
+    let vwr = w.hub.person("vwr", "viewer").cookie;
+    let sales = w.hub.add_space(
+        "sales",
+        "pub-owner",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 2,
+    );
+    w.hub.add_space(
+        "other",
+        "pub-owner",
+        Visibility::Private,
+        None,
+        "fastapi",
+        T0 + 3,
+    );
+    let token = |cookie: String| {
+        let token = token_of(&w.hub, &cookie);
+        (cookie, token)
+    };
+    let (plain, vwr) = (token(plain), token(vwr));
+    Cast {
+        w,
+        sales,
+        plain,
+        vwr,
+    }
+}
+
+impl Cast {
+    fn try_in(&self, token: &str, space: &str, change: &Value) -> Reply {
+        let body = json!({ "space": space, "changes": [change], "return_to": "/" });
+        call(&self.w.hub, "POST", "/api/v1/reviews", token, Some(&body))
+    }
+
+    /// The names of the secrets of `sales`, as the store has them.
+    fn secrets_of_sales(&self) -> Vec<String> {
+        use openseat_store::repo::AccessRepo;
+        self.w
+            .hub
+            .runtime
+            .block_on(self.w.hub.app.store.list_secrets(self.sales))
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+}
+
+#[test]
+fn a_custom_role_prepares_what_its_permission_covers_and_no_more() {
+    let c = cast();
+    let hub = &c.w.hub;
+    let editor = space_role(
+        hub,
+        "secrets-editor",
+        &["space.open", "space.settings.read", "space.secrets.edit"],
+    );
+    let deployer = space_role(
+        hub,
+        "deployer",
+        &[
+            "space.open",
+            "space.deployments.read",
+            "space.settings.read",
+            "space.deploy",
+        ],
+    );
+    hub.grant_user(c.sales, "pub-plain", editor);
+    hub.grant_user(c.sales, "vwr", deployer);
+    let secret = json!({ "kind": "secret_set", "name": "API_KEY", "value": "v" });
+    let rollback = json!({ "kind": "rollback", "version": 1 });
+    let settings =
+        json!({ "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } });
+    let forbidden = |token: &str, change: &Value, perm: &str| {
+        let reply = c.try_in(token, "sales", change);
+        assert_eq!(reply.status, 403, "{change}: {}", reply.text());
+        assert_eq!(code_of(&reply), "auth.forbidden", "{change}");
+        assert!(reply.text().contains(perm), "{change}: {}", reply.text());
+    };
+    // Everything but the secret is another permission's.
+    let (_, plain) = &c.plain;
+    for (change, perm) in [
+        (settings.clone(), "space.settings.edit"),
+        (rollback.clone(), "space.deploy"),
+        (
+            json!({ "kind": "schedule_set", "schedule": "0 7 * * *" }),
+            "space.schedule.edit",
+        ),
+        (
+            json!({ "kind": "mail_set", "on_failure": ["owner"] }),
+            "space.notifications.manage",
+        ),
+        (
+            json!({ "kind": "access", "visibility": "public", "rules": [] }),
+            "space.access.manage",
+        ),
+        (json!({ "kind": "delete_space" }), "space.delete"),
+        (
+            json!({ "kind": "address_add", "value": "s2" }),
+            "space.addresses.manage",
+        ),
+    ] {
+        forbidden(plain, &change, perm);
+    }
+    // Beside another change, every one is asked.
+    let body = json!({ "space": "sales", "changes": [secret, settings], "return_to": "/" });
+    let both = call(hub, "POST", "/api/v1/reviews", plain, Some(&body));
+    assert_eq!(both.status, 403, "{}", both.text());
+    assert_eq!(c.secrets_of_sales(), Vec::<String>::new());
+
+    // The secret is prepared, agreed to and there.
+    let made = c.try_in(plain, "sales", &secret);
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    let done = agree_strong(hub, &c.plain.0, &id, PASSWORD, "sales");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let mut tries = 0;
+    while c.secrets_of_sales().is_empty() && tries < 50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        tries += 1;
+    }
+    assert_eq!(c.secrets_of_sales(), ["API_KEY"]);
+
+    // The reach of a viewer account is the role `viewer`: a rule that deploys
+    // gives it no more than that.
+    kept_versions_of(&c.w, "sales", json!({}), json!({}));
+    let (_, vwr) = &c.vwr;
+    forbidden(vwr, &rollback, "space.deploy");
+    // A role that deploys changes the version that serves, and no secret.
+    hub.grant_user(c.sales, "pub-plain", deployer);
+    let made = c.try_in(plain, "sales", &rollback);
+    assert_eq!(made.status, 201, "{}", made.text());
+    forbidden(plain, &secret, "space.secrets.edit");
+
+    // A space neither of them reaches answers as one that does not exist.
+    for token in [plain, vwr] {
+        for change in [&secret, &rollback] {
+            let reply = c.try_in(token, "other", change);
+            assert_eq!(reply.status, 404, "{change}: {}", reply.text());
+        }
+    }
+}
+
+#[test]
+fn a_role_that_lost_the_permission_before_the_agreement_changes_nothing() {
+    let c = cast();
+    let hub = &c.w.hub;
+    let editor = space_role(hub, "secrets-editor", &["space.open", "space.secrets.edit"]);
+    let reader = space_role(hub, "log-reader", &["space.open", "space.logs.read"]);
+    hub.grant_user(c.sales, "pub-plain", editor);
+    let secret = json!({ "kind": "secret_set", "name": "API_KEY", "value": "v" });
+    let made = c.try_in(&c.plain.1, "sales", &secret);
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    hub.grant_user(c.sales, "pub-plain", reader);
+    let failed = agree_strong(hub, &c.plain.0, &id, PASSWORD, "sales");
+    assert_eq!(failed.status, 403, "{}", failed.text());
+    assert!(
+        failed.text().contains("space.secrets.edit"),
+        "{}",
+        failed.text()
+    );
+    assert_eq!(c.secrets_of_sales(), Vec::<String>::new());
 }

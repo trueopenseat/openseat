@@ -1176,26 +1176,159 @@ fn source_not_set(space: &openseat_store::model::Space) -> super::ApiError {
     .into()
 }
 
-/// Whether a change is the owner's to make, as its route is: the access of
-/// the space and its own state, its addresses, the owner's approval, its
-/// deletion, its mail settings and its notification. Preparing a review and
-/// agreeing to it both ask it.
-fn needs_owner(change: &Stored) -> bool {
-    matches!(
-        change,
-        Stored::Access { .. }
-            | Stored::Settings {
-                self_access: Some(_),
-                ..
+/// What a change of a review needs, as its route does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChangeNeed {
+    /// This permission in the space of the review.
+    Space(Perm),
+    /// The owner in person: the route's own check decides at the agreement.
+    /// The permission is asked when the review is prepared, before anything
+    /// the owner alone may read is looked at.
+    Owner(Perm),
+    /// This permission on the Hub.
+    Server(Perm),
+}
+
+impl ChangeNeed {
+    /// The permission asked in the space of the review.
+    fn in_space(self) -> Option<Perm> {
+        match self {
+            ChangeNeed::Space(perm) | ChangeNeed::Owner(perm) => Some(perm),
+            ChangeNeed::Server(_) => None,
+        }
+    }
+}
+
+/// What a change needs, matched without a wildcard: a new kind says here what
+/// it needs.
+fn need_of(change: &ReviewChange) -> ChangeNeed {
+    match change {
+        ReviewChange::Settings { .. } => ChangeNeed::Space(Perm::SpaceSettingsEdit),
+        ReviewChange::SecretSet { .. } | ReviewChange::SecretDelete { .. } => {
+            ChangeNeed::Space(Perm::SpaceSecretsEdit)
+        }
+        ReviewChange::ScheduleSet { .. } | ReviewChange::ScheduleClear {} => {
+            ChangeNeed::Space(Perm::SpaceScheduleEdit)
+        }
+        ReviewChange::Rollback { .. }
+        | ReviewChange::SourceSet { .. }
+        | ReviewChange::SourceClear {}
+        | ReviewChange::SourceUnfollow {} => ChangeNeed::Space(Perm::SpaceDeploy),
+        ReviewChange::Access { .. } => ChangeNeed::Space(Perm::SpaceAccessManage),
+        ReviewChange::AddressAdd { .. }
+        | ReviewChange::AddressRemove { .. }
+        | ReviewChange::AddressPrimary { .. } => ChangeNeed::Space(Perm::SpaceAddressesManage),
+        ReviewChange::MailSet { .. } | ReviewChange::NotifyClear {} => {
+            ChangeNeed::Space(Perm::SpaceNotificationsManage)
+        }
+        ReviewChange::DeleteSpace {} => ChangeNeed::Space(Perm::SpaceDelete),
+        // Both show what the owner alone reads.
+        ReviewChange::SelfAccess { .. } | ReviewChange::OwnerApprove { .. } => {
+            ChangeNeed::Owner(Perm::SpaceAccessManage)
+        }
+        ReviewChange::IntegrationAttach { .. } | ReviewChange::IntegrationDetach { .. } => {
+            ChangeNeed::Owner(Perm::SpaceDeploy)
+        }
+        ReviewChange::UserCreate { .. }
+        | ReviewChange::UserRole { .. }
+        | ReviewChange::UserDisable { .. }
+        | ReviewChange::UserEnable { .. }
+        | ReviewChange::UserResetPassword { .. } => ChangeNeed::Server(Perm::ServerUsersManage),
+        ReviewChange::GroupCreate { .. }
+        | ReviewChange::GroupMembers { .. }
+        | ReviewChange::GroupDelete { .. }
+        | ReviewChange::GroupRole { .. } => ChangeNeed::Server(Perm::ServerGroupsManage),
+        ReviewChange::IntegrationCreate { .. }
+        | ReviewChange::IntegrationUpdate { .. }
+        | ReviewChange::IntegrationDelete { .. } => {
+            ChangeNeed::Server(Perm::ServerIntegrationsManage)
+        }
+        ReviewChange::BackendState { .. } => ChangeNeed::Server(Perm::ServerBackendsManage),
+        ReviewChange::NodeDrain { .. } => ChangeNeed::Server(Perm::ServerNodesManage),
+        ReviewChange::RoleCreate { .. }
+        | ReviewChange::RoleUpdate { .. }
+        | ReviewChange::RoleDelete { .. } => ChangeNeed::Server(Perm::ServerRolesManage),
+    }
+}
+
+/// The same for a change as it is stored, for the agreement. One stored
+/// update may hold settings and the space's access to its own state: it needs
+/// what each of them needs.
+fn needs_of_stored(change: &Stored) -> Vec<ChangeNeed> {
+    let one = match change {
+        Stored::Settings {
+            settings,
+            unset,
+            self_access,
+            ..
+        } => {
+            let mut needs = Vec::new();
+            if settings.is_some() || !unset.is_empty() || self_access.is_none() {
+                needs.push(ChangeNeed::Space(Perm::SpaceSettingsEdit));
             }
-            | Stored::AddressAdd { .. }
-            | Stored::AddressRemove { .. }
-            | Stored::AddressPrimary { .. }
-            | Stored::OwnerApprove { .. }
-            | Stored::DeleteSpace
-            | Stored::MailSet { .. }
-            | Stored::NotifyClear { .. }
-    )
+            if self_access.is_some() {
+                needs.push(ChangeNeed::Owner(Perm::SpaceAccessManage));
+            }
+            return needs;
+        }
+        Stored::SecretSet { .. } | Stored::SecretDelete { .. } => {
+            ChangeNeed::Space(Perm::SpaceSecretsEdit)
+        }
+        Stored::ScheduleSet { .. } | Stored::ScheduleClear { .. } => {
+            ChangeNeed::Space(Perm::SpaceScheduleEdit)
+        }
+        Stored::Rollback { .. }
+        | Stored::SourceSet { .. }
+        | Stored::SourceClear { .. }
+        | Stored::SourceUnfollow { .. } => ChangeNeed::Space(Perm::SpaceDeploy),
+        Stored::Access { .. } => ChangeNeed::Space(Perm::SpaceAccessManage),
+        Stored::AddressAdd { .. }
+        | Stored::AddressRemove { .. }
+        | Stored::AddressPrimary { .. } => ChangeNeed::Space(Perm::SpaceAddressesManage),
+        Stored::MailSet { .. } | Stored::NotifyClear { .. } => {
+            ChangeNeed::Space(Perm::SpaceNotificationsManage)
+        }
+        Stored::DeleteSpace => ChangeNeed::Space(Perm::SpaceDelete),
+        Stored::OwnerApprove { .. } => ChangeNeed::Owner(Perm::SpaceAccessManage),
+        Stored::IntegrationAttach { .. } | Stored::IntegrationDetach { .. } => {
+            ChangeNeed::Owner(Perm::SpaceDeploy)
+        }
+        Stored::UserCreate { .. }
+        | Stored::UserRole { .. }
+        | Stored::UserDisable { .. }
+        | Stored::UserEnable { .. }
+        | Stored::UserResetPassword { .. } => ChangeNeed::Server(Perm::ServerUsersManage),
+        Stored::GroupCreate { .. } | Stored::GroupMembers { .. } | Stored::GroupDelete { .. } => {
+            ChangeNeed::Server(Perm::ServerGroupsManage)
+        }
+        Stored::IntegrationCreate { .. }
+        | Stored::IntegrationUpdate { .. }
+        | Stored::IntegrationDelete { .. } => ChangeNeed::Server(Perm::ServerIntegrationsManage),
+        Stored::BackendState { .. } => ChangeNeed::Server(Perm::ServerBackendsManage),
+        Stored::NodeDrain { .. } => ChangeNeed::Server(Perm::ServerNodesManage),
+    };
+    vec![one]
+}
+
+/// Every permission the changes need in the space.
+fn needed_in_space(changes: &[Stored]) -> impl Iterator<Item = Perm> + '_ {
+    changes
+        .iter()
+        .flat_map(needs_of_stored)
+        .filter_map(ChangeNeed::in_space)
+}
+
+/// `auth.forbidden` with the permission's name when the person does not hold
+/// it. The scope of the dashboard's token is not looked at: it covers the
+/// preparation of a review, and the person agrees to the change.
+fn require_server(subject: &rules::Subject, perm: Perm) -> Result<(), Error> {
+    if rules::server_permissions(subject).contains(perm) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::AuthForbidden,
+        format!("You need the permission `{perm}` to do this. Ask an administrator."),
+    ))
 }
 
 /// A notification cleared: refused, as the route refuses it, when the space
@@ -1398,30 +1531,22 @@ pub async fn create(
     let Some(space_name) = body.space.as_ref() else {
         return Err(invalid("a review of a space names the space in `space`"));
     };
-    // The person could make each change. A change that is the owner's alone
-    // is refused to a collaborator here, before anything the owner alone may
-    // read (the access, an approval's state) is looked at; `needs_owner` asks
-    // again below, once the changes are made into what is stored.
-    let owner_only = body.changes.iter().any(|c| {
-        matches!(
-            c,
-            ReviewChange::Access { .. }
-                | ReviewChange::SelfAccess { .. }
-                | ReviewChange::AddressAdd { .. }
-                | ReviewChange::AddressRemove { .. }
-                | ReviewChange::AddressPrimary { .. }
-                | ReviewChange::OwnerApprove { .. }
-                | ReviewChange::DeleteSpace {}
-                | ReviewChange::MailSet { .. }
-                | ReviewChange::NotifyClear {}
-        )
-    });
-    let perm = if owner_only {
-        Perm::SpaceAccessManage
-    } else {
-        Perm::SpaceDeploy
+    // The person could make each change: the permission of each is asked
+    // before anything of the space is looked at, first that of the first
+    // change, so that a space the person cannot open answers as one that does
+    // not exist.
+    let mut asked: Vec<Perm> = Vec::new();
+    let mut granted = None;
+    for perm in body.changes.iter().filter_map(|c| need_of(c).in_space()) {
+        if !asked.contains(&perm) {
+            asked.push(perm);
+            let found = caller.space_with(&app, space_name.as_str(), perm).await?;
+            granted.get_or_insert(found);
+        }
+    }
+    let Some(granted) = granted else {
+        return Err(invalid("a review holds a change of the space it names"));
     };
-    let granted = caller.space_with(&app, space_name.as_str(), perm).await?;
     let space = granted.space;
     if body
         .changes
@@ -1843,10 +1968,11 @@ pub async fn create(
         stored.push(Stored::DeleteSpace);
     }
     stored.extend(rollback);
-    if stored.iter().any(needs_owner) {
-        caller
-            .space_with(&app, space_name.as_str(), Perm::SpaceAccessManage)
-            .await?;
+    // What is stored needs no more than what was asked for did.
+    for perm in needed_in_space(&stored) {
+        if !asked.contains(&perm) {
+            caller.space_with(&app, space_name.as_str(), perm).await?;
+        }
     }
     // A strong review is agreed to with a proof: an account that cannot
     // give one is told so now, with the command that makes the change
@@ -1971,10 +2097,10 @@ async fn member_names(app: &App, group: &openseat_store::model::Group) -> Result
 }
 
 /// Prepares the review of one change to an account, a group, an integration
-/// or a backend (D4a, D4b). The person must be an administrator who signed
-/// in afresh within 15 minutes (the reads of administrators, design C7); the
-/// change is refused now where the route would refuse it, or where it would
-/// change nothing.
+/// or a backend (D4a, D4b). The person must hold the permission of the
+/// change's route and have signed in afresh within 15 minutes (as for the
+/// reads of administrators, design C7); the change is refused now where the
+/// route would refuse it, or where it would change nothing.
 async fn create_admin(
     app: &Arc<App>,
     caller: &Caller,
@@ -1995,17 +2121,15 @@ async fn create_admin(
         )
         .into());
     }
-    if !rules::holds_admin(&caller.p.subject()) {
-        return Err(super::forbidden(
-            "Only an administrator may change accounts, groups, integrations and backends.",
-        ));
+    if let ChangeNeed::Server(perm) = need_of(&body.changes[0]) {
+        require_server(&caller.p.subject(), perm)?;
     }
     let now = app.now();
     if !caller.p.has_fresh_dashboard_sign_in(now) {
         return Err(Error::new(
             ErrorCode::AuthFreshSigninRequired,
-            "Changing accounts, groups, integrations and backends needs a sign-in within the \
-             last 15 minutes. Sign in again, and the dashboard returns here.",
+            "Changing accounts, groups, roles, integrations, backends and nodes needs a sign-in \
+             within the last 15 minutes. Sign in again, and the dashboard returns here.",
         )
         .into());
     }
@@ -2486,13 +2610,13 @@ async fn perform_admin(
             .flatten()
             .filter(|u| u.id.to_string() == id && u.revision == revision)
     }
-    // Whatever the kind, only an administrator makes these, as the person
-    // is now (the role may have changed since the review was prepared).
-    if !rules::holds_admin(&person.subject()) {
-        return Err(Error::new(
-            ErrorCode::AuthForbidden,
-            "Only an administrator may make this change, and this account no longer is one.",
-        ));
+    // The person holds the permission of the change now (their role may have
+    // changed since the review was prepared). A backend's state and a node's
+    // drain ask nobody after this.
+    for need in needs_of_stored(change) {
+        if let ChangeNeed::Server(perm) = need {
+            require_server(&person.subject(), perm)?;
+        }
     }
     match change {
         Stored::UserCreate { name, email, role } => {
@@ -3802,12 +3926,7 @@ pub async fn perform(
                     .map_err(|e| stopped(e.into(), 0))?;
                 let access = rules::SpaceAccess::of(&space, &stored_rules);
                 let held = rules::space_permissions(&plain, &access);
-                let allowed = if stored.iter().any(needs_owner) {
-                    held.contains(openseat_types::permissions::Perm::SpaceAccessManage)
-                } else {
-                    held.contains(openseat_types::permissions::Perm::SpaceDeploy)
-                };
-                if !allowed {
+                if !needed_in_space(&stored).all(|perm| held.contains(perm)) {
                     return Err(stopped(
                         Error::new(
                             ErrorCode::AuthFreshSigninRequired,
@@ -4518,7 +4637,8 @@ impl std::fmt::Debug for Done {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::route_table::{Dash, table};
+    use crate::api::route_table::{Dash, Need, table};
+    use serde_json::json;
 
     /// What a review does with the change a refused route makes.
     enum Words {
@@ -5207,187 +5327,299 @@ mod tests {
         }
     }
 
+    /// A stored change of each kind, for the tests that go through them all.
+    fn stored_of_kind(kind: &str) -> Stored {
+        match kind {
+            "settings" | "self_access" => Stored::Settings {
+                settings: None,
+                unset: Vec::new(),
+                shown: Vec::new(),
+                self_access: (kind == "self_access").then_some(true),
+                self_access_was: false,
+            },
+            "secret_set" => Stored::SecretSet {
+                name: "A".into(),
+                sealed: String::new(),
+                force: false,
+                replaces: false,
+            },
+            "secret_delete" => Stored::SecretDelete {
+                name: "A".into(),
+                force: false,
+                exists: true,
+            },
+            "delete_space" => Stored::DeleteSpace,
+            "rollback" => Stored::Rollback {
+                version: 2,
+                version_id: "v".into(),
+                was: Some(3),
+                was_id: Some("w".into()),
+                keep_settings: false,
+                shown: Vec::new(),
+                schedule: None,
+                space: RollbackSpace::Service,
+                renders: false,
+                following: false,
+                approval: Vec::new(),
+                by_owner: false,
+            },
+            "access" => Stored::Access {
+                visibility: Visibility::Private,
+                rules: Vec::new(),
+                shown: Vec::new(),
+                noted: Vec::new(),
+            },
+            "address_add" => Stored::AddressAdd {
+                value: "a".into(),
+                domain: false,
+            },
+            "address_remove" => Stored::AddressRemove { value: "a".into() },
+            "address_primary" => Stored::AddressPrimary { value: "a".into() },
+            "integration_attach" => Stored::IntegrationAttach {
+                integration: "i".into(),
+                attached_as: AttachedAs::Viewer,
+                state: None,
+                noted: None,
+                changed: Vec::new(),
+            },
+            "integration_detach" => Stored::IntegrationDetach {
+                integration: "i".into(),
+                noted: None,
+            },
+            "owner_approve" => Stored::OwnerApprove {
+                state: "s".into(),
+                changed: Vec::new(),
+            },
+            "schedule_set" => Stored::ScheduleSet {
+                schedule: "0 7 * * *".into(),
+                timezone: None,
+                missed: None,
+                now: facts("0 7 * * *", "UTC", Missed::Skip),
+                was: None,
+            },
+            "schedule_clear" => Stored::ScheduleClear {
+                was: facts("0 7 * * *", "UTC", Missed::Skip),
+            },
+            "source_set" => Stored::SourceSet {
+                integration: "g".into(),
+                repository: "a/b".into(),
+                git_ref: "main".into(),
+                path: ".".into(),
+                follow: false,
+                noted: None,
+                was: None,
+            },
+            "source_clear" => Stored::SourceClear {
+                was: source_facts_of(),
+            },
+            "source_unfollow" => Stored::SourceUnfollow {
+                was: source_facts_of(),
+            },
+            "notify_clear" => Stored::NotifyClear {
+                space: "s".into(),
+                host: "alerts.example.test".into(),
+                revision: 1,
+                created_at: 1,
+            },
+            "mail_set" => Stored::MailSet {
+                on_success: Vec::new(),
+                on_failure: vec!["owner".into()],
+                was_success: Vec::new(),
+                was_failure: Vec::new(),
+                revision: 0,
+            },
+            "user_create" => Stored::UserCreate {
+                name: "u".into(),
+                email: None,
+                role: ServerRole::Viewer,
+            },
+            "user_role" => Stored::UserRole {
+                name: "u".into(),
+                id: "i".into(),
+                revision: 1,
+                was: ServerRole::Viewer,
+                role: ServerRole::Admin,
+            },
+            "user_disable" => Stored::UserDisable {
+                name: "u".into(),
+                id: "i".into(),
+                revision: 1,
+            },
+            "user_enable" => Stored::UserEnable {
+                name: "u".into(),
+                id: "i".into(),
+                revision: 1,
+            },
+            "user_reset_password" => Stored::UserResetPassword {
+                name: "u".into(),
+                id: "i".into(),
+                revision: 1,
+            },
+            "group_create" => Stored::GroupCreate {
+                name: "g".into(),
+                members: Vec::new(),
+            },
+            "group_members" => Stored::GroupMembers {
+                name: "g".into(),
+                id: "i".into(),
+                revision: 1,
+                was: Vec::new(),
+                members: vec![Who::of("u")],
+            },
+            "group_delete" => Stored::GroupDelete {
+                name: "g".into(),
+                id: "i".into(),
+                revision: 1,
+                members: Vec::new(),
+            },
+            "integration_create" => Stored::IntegrationCreate {
+                facts: github_facts(),
+                sealed: String::new(),
+            },
+            "integration_update" => Stored::IntegrationUpdate {
+                name: "g".into(),
+                id: "i".into(),
+                revision: 1,
+                display_name: Some(("A".into(), "B".into())),
+                sealed: None,
+                scopes: None,
+                connections: 0,
+            },
+            "integration_delete" => Stored::IntegrationDelete {
+                name: "g".into(),
+                id: "i".into(),
+                revision: 1,
+                template: Template::Github,
+                integration_kind: IntegrationKind::User,
+                connections: 0,
+                spaces: Vec::new(),
+            },
+            "node_drain" => Stored::NodeDrain {
+                name: "n".into(),
+                id: "i".into(),
+                deadline: None,
+                others_active: 1,
+                instances: None,
+            },
+            "backend_state" => Stored::BackendState {
+                name: "b".into(),
+                revision: 1,
+                was: BackendState::Open,
+                state: BackendState::Stopped,
+                default: false,
+                configured: true,
+                spaces: 0,
+                instances: 0,
+            },
+            _ => panic!("no sample of {kind}"),
+        }
+    }
+
+    /// A change of each kind, as the dashboard sends it.
+    fn change_of_kind(kind: &str) -> ReviewChange {
+        let mut body = match kind {
+            "settings" => json!({ "unset": ["title"] }),
+            "secret_set" => json!({ "name": "A", "value": "v" }),
+            "secret_delete" => json!({ "name": "A" }),
+            "access" => json!({ "visibility": "private", "rules": [] }),
+            "self_access" => json!({ "enabled": true }),
+            "address_add" | "address_remove" | "address_primary" => json!({ "value": "a" }),
+            "integration_attach" => json!({ "integration": "i", "as": "viewer" }),
+            "integration_detach" => json!({ "integration": "i" }),
+            "owner_approve" => json!({ "state": "s" }),
+            "rollback" => json!({ "version": 2 }),
+            "schedule_set" => json!({ "schedule": "0 7 * * *" }),
+            "source_set" => json!({ "integration": "g", "repository": "a/b", "ref": "main" }),
+            "mail_set" | "delete_space" | "schedule_clear" | "source_clear" | "source_unfollow"
+            | "notify_clear" => json!({}),
+            "user_create" | "user_role" => json!({ "name": "u", "role": "viewer" }),
+            "user_disable"
+            | "user_enable"
+            | "user_reset_password"
+            | "group_create"
+            | "group_members"
+            | "group_delete"
+            | "integration_delete"
+            | "node_drain" => {
+                json!({ "name": "n" })
+            }
+            "integration_create" => json!({ "integration": {
+                "name": "g", "template": "github", "kind": "user", "client_id": "c",
+                "client_secret": "s"
+            } }),
+            "integration_update" => json!({ "name": "g", "update": { "display_name": "B" } }),
+            "backend_state" => json!({ "name": "b", "state": "stopped" }),
+            _ => panic!("no sample of {kind}"),
+        };
+        body["kind"] = json!(kind);
+        serde_json::from_value(body.clone()).unwrap_or_else(|e| panic!("{body}: {e}"))
+    }
+
+    #[test]
+    fn every_change_needs_what_its_route_needs() {
+        let mut seen = 0;
+        for (route, w) in changes() {
+            let Words::Of(_, kinds) = w else { continue };
+            let row = table().iter().find(|e| e.name == route).expect("a row");
+            // `self_access` rides on the update of the space's settings, as a
+            // case of that route.
+            let ride: &[&str] = if route == "t_spaces::UPDATE" {
+                &["self_access"]
+            } else {
+                &[]
+            };
+            for name in kinds.iter().chain(ride) {
+                let change = change_of_kind(name);
+                assert_eq!(kind(&change), *name);
+                let needs = need_of(&change);
+                let route_needs = if *name == "self_access" {
+                    row.case("self access").expect("the case")
+                } else {
+                    row.need
+                };
+                match (route_needs, needs) {
+                    (Need::Space(a), ChangeNeed::Space(b)) => assert_eq!(a, b, "{name}"),
+                    (Need::Server(a), ChangeNeed::Server(b)) => assert_eq!(a, b, "{name}"),
+                    (Need::OwnerPerson { .. }, ChangeNeed::Owner(_)) => {}
+                    (a, b) => panic!("{name}: the route needs {a:?}, the review {b:?}"),
+                }
+                // The agreement asks the same.
+                assert_eq!(needs_of_stored(&stored_of_kind(name)), [needs], "{name}");
+                // And the route that prepares reviews names what is asked in
+                // the space.
+                if let Some(perm) = needs.in_space() {
+                    let create = table()
+                        .iter()
+                        .find(|e| e.route == types::reviews::CREATE)
+                        .expect("a row");
+                    assert!(create.also.contains(&perm), "{name}: {perm:?}");
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, ALL_KINDS.len());
+        // One update may hold settings and the access to its own state.
+        let both = Stored::Settings {
+            settings: Some(SpaceSettings::default()),
+            unset: Vec::new(),
+            shown: Vec::new(),
+            self_access: Some(true),
+            self_access_was: false,
+        };
+        assert_eq!(
+            needs_of_stored(&both),
+            [
+                ChangeNeed::Space(Perm::SpaceSettingsEdit),
+                ChangeNeed::Owner(Perm::SpaceAccessManage)
+            ]
+        );
+    }
+
     #[test]
     fn the_strength_of_each_kind_is_the_one_the_table_names() {
         let stored = |kinds: &[&str], strength: Strength| {
             for name in kinds {
-                let change = match *name {
-                    "secret_set" => Stored::SecretSet {
-                        name: "A".into(),
-                        sealed: String::new(),
-                        force: false,
-                        replaces: false,
-                    },
-                    "secret_delete" => Stored::SecretDelete {
-                        name: "A".into(),
-                        force: false,
-                        exists: true,
-                    },
-                    "delete_space" => Stored::DeleteSpace,
-                    "rollback" => Stored::Rollback {
-                        version: 2,
-                        version_id: "v".into(),
-                        was: Some(3),
-                        was_id: Some("w".into()),
-                        keep_settings: false,
-                        shown: Vec::new(),
-                        schedule: None,
-                        space: RollbackSpace::Service,
-                        renders: false,
-                        following: false,
-                        approval: Vec::new(),
-                        by_owner: false,
-                    },
-                    "access" => Stored::Access {
-                        visibility: Visibility::Private,
-                        rules: Vec::new(),
-                        shown: Vec::new(),
-                        noted: Vec::new(),
-                    },
-                    "address_add" => Stored::AddressAdd {
-                        value: "a".into(),
-                        domain: false,
-                    },
-                    "address_remove" => Stored::AddressRemove { value: "a".into() },
-                    "address_primary" => Stored::AddressPrimary { value: "a".into() },
-                    "integration_attach" => Stored::IntegrationAttach {
-                        integration: "i".into(),
-                        attached_as: AttachedAs::Viewer,
-                        state: None,
-                        noted: None,
-                        changed: Vec::new(),
-                    },
-                    "integration_detach" => Stored::IntegrationDetach {
-                        integration: "i".into(),
-                        noted: None,
-                    },
-                    "owner_approve" => Stored::OwnerApprove {
-                        state: "s".into(),
-                        changed: Vec::new(),
-                    },
-                    "schedule_set" => Stored::ScheduleSet {
-                        schedule: "0 7 * * *".into(),
-                        timezone: None,
-                        missed: None,
-                        now: facts("0 7 * * *", "UTC", Missed::Skip),
-                        was: None,
-                    },
-                    "schedule_clear" => Stored::ScheduleClear {
-                        was: facts("0 7 * * *", "UTC", Missed::Skip),
-                    },
-                    "source_set" => Stored::SourceSet {
-                        integration: "g".into(),
-                        repository: "a/b".into(),
-                        git_ref: "main".into(),
-                        path: ".".into(),
-                        follow: false,
-                        noted: None,
-                        was: None,
-                    },
-                    "source_clear" => Stored::SourceClear {
-                        was: source_facts_of(),
-                    },
-                    "source_unfollow" => Stored::SourceUnfollow {
-                        was: source_facts_of(),
-                    },
-                    "notify_clear" => Stored::NotifyClear {
-                        space: "s".into(),
-                        host: "alerts.example.test".into(),
-                        revision: 1,
-                        created_at: 1,
-                    },
-                    "mail_set" => Stored::MailSet {
-                        on_success: Vec::new(),
-                        on_failure: vec!["owner".into()],
-                        was_success: Vec::new(),
-                        was_failure: Vec::new(),
-                        revision: 0,
-                    },
-                    "user_create" => Stored::UserCreate {
-                        name: "u".into(),
-                        email: None,
-                        role: ServerRole::Viewer,
-                    },
-                    "user_role" => Stored::UserRole {
-                        name: "u".into(),
-                        id: "i".into(),
-                        revision: 1,
-                        was: ServerRole::Viewer,
-                        role: ServerRole::Admin,
-                    },
-                    "user_disable" => Stored::UserDisable {
-                        name: "u".into(),
-                        id: "i".into(),
-                        revision: 1,
-                    },
-                    "user_enable" => Stored::UserEnable {
-                        name: "u".into(),
-                        id: "i".into(),
-                        revision: 1,
-                    },
-                    "user_reset_password" => Stored::UserResetPassword {
-                        name: "u".into(),
-                        id: "i".into(),
-                        revision: 1,
-                    },
-                    "group_create" => Stored::GroupCreate {
-                        name: "g".into(),
-                        members: Vec::new(),
-                    },
-                    "group_members" => Stored::GroupMembers {
-                        name: "g".into(),
-                        id: "i".into(),
-                        revision: 1,
-                        was: Vec::new(),
-                        members: vec![Who::of("u")],
-                    },
-                    "group_delete" => Stored::GroupDelete {
-                        name: "g".into(),
-                        id: "i".into(),
-                        revision: 1,
-                        members: Vec::new(),
-                    },
-                    "integration_create" => Stored::IntegrationCreate {
-                        facts: github_facts(),
-                        sealed: String::new(),
-                    },
-                    "integration_update" => Stored::IntegrationUpdate {
-                        name: "g".into(),
-                        id: "i".into(),
-                        revision: 1,
-                        display_name: Some(("A".into(), "B".into())),
-                        sealed: None,
-                        scopes: None,
-                        connections: 0,
-                    },
-                    "integration_delete" => Stored::IntegrationDelete {
-                        name: "g".into(),
-                        id: "i".into(),
-                        revision: 1,
-                        template: Template::Github,
-                        integration_kind: IntegrationKind::User,
-                        connections: 0,
-                        spaces: Vec::new(),
-                    },
-                    "node_drain" => Stored::NodeDrain {
-                        name: "n".into(),
-                        id: "i".into(),
-                        deadline: None,
-                        others_active: 1,
-                        instances: None,
-                    },
-                    "backend_state" => Stored::BackendState {
-                        name: "b".into(),
-                        revision: 1,
-                        was: BackendState::Open,
-                        state: BackendState::Stopped,
-                        default: false,
-                        configured: true,
-                        spaces: 0,
-                        instances: 0,
-                    },
-                    _ => continue,
-                };
+                let change = stored_of_kind(name);
                 assert_eq!(strength_of(&[change]), strength, "{name}");
             }
         };

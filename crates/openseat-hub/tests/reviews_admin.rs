@@ -2036,3 +2036,178 @@ fn the_versions_a_node_cannot_start_are_listed_with_space_number_and_what_is_not
     // A node that published none lists none.
     assert!(w.node(&w.own_node()).get("unavailable_versions").is_none());
 }
+
+// ------------------------------------------ one permission for each change
+
+impl World {
+    /// A role made through the API.
+    fn make_role(&self, body: &Value) {
+        let made = self.admin_api("POST", "/api/v1/roles", Some(&body.to_string()));
+        assert_eq!(made.status, 201, "{}", made.text());
+    }
+
+    /// The role `account-manager` of the plan.
+    fn make_account_manager(&self) {
+        self.make_role(&json!({
+            "kind": "server", "name": "account-manager",
+            "permissions": ["server.spaces.create", "server.users.read", "server.users.manage"],
+            "reach": "*"
+        }));
+    }
+
+    /// The account's role changed by the administrator, through the API.
+    fn give_role(&self, name: &str, role: &str) {
+        let revision = self.user(name).unwrap().revision.to_string();
+        let reply = common::http(
+            self.hub.port,
+            "PATCH",
+            &self.hub.host(),
+            &format!("/api/v1/users/{name}"),
+            &[
+                ("Authorization", &format!("Bearer {}", self.hub.admin)),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision),
+            ],
+            Some(json!({ "role": role }).to_string().as_bytes()),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+
+    /// A review of one change by the dashboard token of another account.
+    fn prepare_by(&self, token: &str, change: &Value) -> Reply {
+        let body = json!({ "changes": [change], "return_to": "/" });
+        call(&self.hub, "POST", "/api/v1/reviews", token, Some(&body))
+    }
+}
+
+#[test]
+fn an_account_manager_prepares_changes_of_accounts_and_of_nothing_else() {
+    let w = world();
+    w.make_account_manager();
+    let _ = w.hub.person("mgr", "viewer");
+    w.give_role("mgr", "account-manager");
+    let cookie = w.hub.cookie_of("mgr");
+    let mgr = token_of(&w.hub, &cookie, "mgr-1");
+    let create = |name: &str| json!({ "kind": "user_create", "name": name, "role": "viewer" });
+
+    let made = w.prepare_by(&mgr, &create("dora"));
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    let done = agree(&w.hub, &cookie, &id, PASSWORD, "dora");
+    assert_eq!(done.status, 200, "{}", done.text());
+    assert_eq!(
+        w.user("dora").unwrap().role,
+        openseat_store::model::ServerRole::Viewer
+    );
+
+    for (change, perm) in [
+        (
+            json!({ "kind": "group_create", "name": "crew", "members": [] }),
+            "server.groups.manage",
+        ),
+        (
+            json!({ "kind": "integration_create", "integration": corp_git("late") }),
+            "server.integrations.manage",
+        ),
+        (
+            json!({ "kind": "backend_state", "name": "default", "state": "stopped" }),
+            "server.backends.manage",
+        ),
+        (
+            json!({ "kind": "node_drain", "name": "n" }),
+            "server.nodes.manage",
+        ),
+    ] {
+        let reply = w.prepare_by(&mgr, &change);
+        assert_eq!(reply.status, 403, "{change}: {}", reply.text());
+        assert_eq!(code_of(&reply), "auth.forbidden", "{change}");
+        assert!(reply.text().contains(perm), "{change}: {}", reply.text());
+    }
+
+    // The sign-in is as fresh as an administrator's.
+    let stale = cookie_aged(&w.hub, "mgr", 'm', Some(16 * MINUTE));
+    let reply = w.prepare_by(&token_of(&w.hub, &stale, "mgr-2"), &create("emil"));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(code_of(&reply), "auth.fresh_signin_required");
+    // And a viewer manages no account.
+    let _ = w.hub.person("vwr", "viewer");
+    let vwr = token_of(&w.hub, &w.hub.cookie_of("vwr"), "vwr-1");
+    let reply = w.prepare_by(&vwr, &create("emil"));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(code_of(&reply), "auth.forbidden");
+    assert!(
+        reply.text().contains("server.users.manage"),
+        "{}",
+        reply.text()
+    );
+    assert!(w.user("emil").is_none());
+    assert!(w.group_members("crew").is_none());
+}
+
+#[test]
+fn a_manager_who_lost_the_permission_before_agreeing_makes_nothing() {
+    let w = world();
+    w.make_role(&json!({
+        "kind": "server", "name": "operator",
+        "permissions": [
+            "server.spaces.create", "server.users.read", "server.users.manage",
+            "server.groups.read", "server.groups.manage", "server.status.read",
+            "server.backends.manage", "server.nodes.manage"
+        ],
+        "reach": "*"
+    }));
+    let _ = w.hub.person("mgr", "viewer");
+    let backend = || w.admin_api("GET", "/api/v1/admin/backends", None).json()[0].clone();
+    let backend_name = backend()["name"].as_str().unwrap().to_owned();
+    let mut changes = vec![
+        (
+            json!({ "kind": "user_create", "name": "late", "role": "viewer" }),
+            "late",
+            "server.users.manage",
+        ),
+        (
+            json!({ "kind": "group_create", "name": "crew", "members": [] }),
+            "crew",
+            "server.groups.manage",
+        ),
+        (
+            json!({ "kind": "backend_state", "name": backend_name, "state": "stopped" }),
+            backend_name.as_str(),
+            "server.backends.manage",
+        ),
+    ];
+    if !w.on_sqlite() {
+        w.join_node("n2");
+        changes.push((
+            json!({ "kind": "node_drain", "name": "n2" }),
+            "n2",
+            "server.nodes.manage",
+        ));
+    }
+    for (n, (change, name, perm)) in changes.iter().enumerate() {
+        w.give_role("mgr", "operator");
+        let cookie = w.hub.cookie_of("mgr");
+        let token = token_of(&w.hub, &cookie, &format!("mgr-{n}"));
+        let made = w.prepare_by(&token, change);
+        assert_eq!(made.status, 201, "{change}: {}", made.text());
+        let id = made.json()["id"].as_str().unwrap().to_owned();
+        w.give_role("mgr", "viewer");
+        let failed = agree(&w.hub, &cookie, &id, PASSWORD, name);
+        assert_eq!(failed.status, 403, "{change}: {}", failed.text());
+        assert!(failed.text().contains(perm), "{change}: {}", failed.text());
+        assert_eq!(
+            w.row(&id)
+                .outcome
+                .as_deref()
+                .map(|o| o.split(' ').next().unwrap().to_owned()),
+            Some("auth.forbidden".into()),
+            "{change}"
+        );
+    }
+    assert!(w.user("late").is_none());
+    assert!(w.group_members("crew").is_none());
+    assert_eq!(backend()["state"], "open");
+    if !w.on_sqlite() {
+        assert_eq!(w.node("n2")["state"], "active");
+    }
+}

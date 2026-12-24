@@ -55,6 +55,39 @@ review does. A test lists every refused route of the dashboard's
 token and every key of the settings, and fails for one that has neither words
 and a strength nor a refusal.
 
+### Who may prepare which change
+
+The Hub asks the person for the permission that the change's own route needs,
+when the review is prepared and again when it is agreed to. A review with
+several changes needs the permission of each. A person who lacks one gets
+`auth.forbidden`, which names the permission; in a space they cannot open, the
+answer is that there is no such space.
+
+| Changes | Permission |
+| --- | --- |
+| `settings` | `space.settings.edit` |
+| `secret_set`, `secret_delete` | `space.secrets.edit` |
+| `schedule_set`, `schedule_clear` | `space.schedule.edit` |
+| `rollback`, `source_set`, `source_clear`, `source_unfollow` | `space.deploy` |
+| `access` | `space.access.manage` |
+| `address_add`, `address_remove`, `address_primary` | `space.addresses.manage` |
+| `mail_set`, `notify_clear` | `space.notifications.manage` |
+| `delete_space` | `space.delete` |
+| `self_access`, `owner_approve` | `space.access.manage` to prepare it; the owner in person agrees |
+| `integration_attach`, `integration_detach` | `space.deploy` to prepare it; the owner in person agrees where the route asks for the owner |
+| `user_create`, `user_role`, `user_disable`, `user_enable`, `user_reset_password` | `server.users.manage` |
+| `group_create`, `group_members`, `group_delete`, `group_role` | `server.groups.manage` |
+| `role_create`, `role_update`, `role_delete` | `server.roles.manage` (the role `admin` only) |
+| `integration_create`, `integration_update`, `integration_delete` | `server.integrations.manage` |
+| `backend_state` | `server.backends.manage` |
+| `node_drain` | `server.nodes.manage` |
+
+The changes that need a server permission also need a sign-in by proof within
+the last 15 minutes (`auth.fresh_signin_required`). What a person may give to
+others is asked too: a role, an account, a group or an access rule that holds
+more than the person is refused when the review is prepared (`role.not_held`,
+`role.target_exceeds`), not after the password.
+
 A review has the strength of its strongest change. The answer to the
 dashboard says it (`strength`: `confirm` or `strong`). There is no setting
 of "allowed origins" in the Hub, so no review has words for one yet.
@@ -152,11 +185,10 @@ Hub's key, and the row's changes are emptied once the review ends.
   person by their session, so it asks again at the agreement: unless the
   administrator gives a fresh proof (the password, or the provider asked
   again, which a strong review asks for anyway), the review is judged by their
-  plain account, as if they were no administrator. The changes that are the
-  owner's alone (access, the space's own state, addresses, the owner's
-  approval, deletion, mail settings and the notification) need the account to
-  be an owner of the space; the others, a collaborator. Otherwise the review
-  makes nothing and says `auth.fresh_signin_required` (403).
+  plain account, as if they were no administrator: that account must hold, in
+  the space, the permission of every change of the review (the table above).
+  Otherwise the review makes nothing and says `auth.fresh_signin_required`
+  (403).
 - The deletion of a space is the only change of its review.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.
@@ -171,9 +203,9 @@ Hub's key, and the row's changes are emptied once the review ends.
 
 The kinds `integration_create`, `integration_update`, `integration_delete` and
 `backend_state` (dashboard piece D4b) are of the same sort as those for
-accounts and groups: the only change of their review, no space, an
-administrator with a fresh sign-in, strong, with the typed name of the
-integration or backend. The Hub refuses at preparation what the route refuses
+accounts and groups: the only change of their review, no space, a person with
+the permission of the change and a fresh sign-in, strong, with the typed name
+of the integration or backend. The Hub refuses at preparation what the route refuses
 (`integrations::checked_new` and `check_update`, and the backend check
 `check_backend_state`, are the route's own), and what changes nothing (the
 same display name, the same scopes, the state the backend has). The client
@@ -194,10 +226,11 @@ Git source through it, and is refused when that set has changed.
 The kinds above for users and groups (dashboard piece D4a) are the only
 change of their review, and the review **names no space**: `POST /reviews`
 carries no `space`, and the review reads back with `object` (`{kind, name}`)
-in place of `space`. They are prepared by an administrator whose session
-signed in afresh within 15 minutes (else `auth.fresh_signin_required`, as for
-the administrator's reads); a person who is not an administrator gets
-`auth.forbidden`. The Hub refuses when the review is prepared what the route
+in place of `space`. They are prepared by
+a person who holds the permission of the change and whose session signed in
+afresh within 15 minutes (else `auth.fresh_signin_required`, as for the reads
+of an administrator); a person without the permission gets `auth.forbidden`.
+The Hub refuses when the review is prepared what the route
 refuses: a name that is not valid or is taken (`conflict.name_taken`), a
 group named by a provider's `group_map`, a member who is no user, the
 demotion or disabling of the last administrator who can sign in, the disabling

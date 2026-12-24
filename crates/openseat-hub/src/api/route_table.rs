@@ -109,12 +109,17 @@ macro_rules! row {
     };
 }
 
-/// The one route whose read shows an administrator more, and so gives the
-/// `admin` scope to an administrator with a fresh sign-in: the node of a
-/// pod. Kept from the old dashboard table (`ReadAsAdmin`) as a list of one:
-/// whether the admin scope is given is decided by the power beyond a
-/// fresh sign-in's (§3), not by the seeded `admin` role.
-pub const READ_AS_ADMIN: [Route; 1] = [types::instances::LIST];
+/// The routes whose read shows more to a person whose power goes beyond their
+/// own spaces, and so give the `admin` scope to such a person with a fresh
+/// sign-in: the node of a pod, and whom a role reaches (its holders and the
+/// tokens that follow it). Without a fresh sign-in the same route answers
+/// without them and refuses nothing. Whether the scope is given is decided by
+/// the power beyond a fresh sign-in's (§3), not by the seeded `admin` role.
+pub const READ_AS_ADMIN: [Route; 3] = [
+    types::instances::LIST,
+    types::roles::LIST,
+    types::roles::GET,
+];
 
 /// Every route of the API, with its row.
 pub fn table() -> &'static [Row] {
@@ -137,7 +142,16 @@ pub fn table() -> &'static [Row] {
         row!(t_auth::DASHBOARD_RENEW, Need::Open, Dash::Open),
         row!(t_device::START, Need::Open, Dash::Open),
         row!(t_device::TOKEN, Need::Open, Dash::Open),
-        row!(types::reviews::CREATE, Need::DashboardOnly, Dash::Act, also: &[Perm::SpaceDeploy, Perm::SpaceAccessManage]),
+        row!(types::reviews::CREATE, Need::DashboardOnly, Dash::Act, also: &[
+            Perm::SpaceDeploy,
+            Perm::SpaceSettingsEdit,
+            Perm::SpaceScheduleEdit,
+            Perm::SpaceSecretsEdit,
+            Perm::SpaceAccessManage,
+            Perm::SpaceAddressesManage,
+            Perm::SpaceNotificationsManage,
+            Perm::SpaceDelete,
+        ]),
         row!(types::reviews::GET, Need::DashboardOnly, Dash::Read),
         row!(t_users::ME, Need::Account(Perm::AccountRead), Dash::Read),
         row!(t_spaces::LIST, Need::Account(Perm::AccountRead), Dash::Read),
@@ -727,6 +741,14 @@ mod tests {
             };
             assert_eq!(row_for(route).dashboard, want, "{}", route.path);
         }
+        // Of the routes made since, the reads of the roles are the two that
+        // show more after a fresh sign-in: whom a role reaches.
+        let shows_more: Vec<Route> = oracle::ADDED
+            .iter()
+            .filter(|route| READ_AS_ADMIN.contains(route))
+            .copied()
+            .collect();
+        assert_eq!(shows_more, [types::roles::LIST, types::roles::GET]);
         for e in old_dashboard::table() {
             let row = row_for(&e.route);
             let want = match e.rule {
@@ -835,7 +857,20 @@ mod tests {
             (types::runs::GET, &[SpaceOutputsRead]),
             (types::runs::LOG, &[SpaceOutputsRead]),
             (types::runs::CANCEL, &[SpaceOutputsRead]),
-            (types::reviews::CREATE, &[SpaceDeploy, SpaceAccessManage]),
+            // One for each kind of change a review of a space holds.
+            (
+                types::reviews::CREATE,
+                &[
+                    SpaceDeploy,
+                    SpaceSettingsEdit,
+                    SpaceScheduleEdit,
+                    SpaceSecretsEdit,
+                    SpaceAccessManage,
+                    SpaceAddressesManage,
+                    SpaceNotificationsManage,
+                    SpaceDelete,
+                ],
+            ),
             (types::roles::LIST, &[ServerUsersRead]),
             (types::roles::GET, &[ServerUsersRead, ServerTokensManage]),
             (types::roles::DELETE, &[ServerTokensManage]),
@@ -878,10 +913,6 @@ mod tests {
         // `admin` now; reviews ask the evaluation when they carry it out
         // (the review's own rule for a person's sign-in).
         ("mod.rs", "rules::holds_admin(&p.subject())"),
-        // These two are access checks, kept by hand: changes of accounts,
-        // groups, integrations and backends are admin-only until AC5.
-        ("reviews.rs", "rules::holds_admin(&caller.p.subject())"),
-        ("reviews.rs", "rules::holds_admin(&person.subject())"),
         // The name of a server role in the words of a review's change.
         ("reviews.rs", "ServerRole::Admin => \"administrator\""),
         // Fixtures of tests that make an administrator.
