@@ -126,10 +126,10 @@ fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env
             );
             fixed.insert("RENV_CONFIG_AUTOLOADER_ENABLED".into(), "FALSE".into());
         }
-        // The program is the only thing in the environment, and a Rust
-        // instance or run is shown no toolchain: its path is the program's
-        // directory and the system's.
-        EnvironmentPlan::RustCargo { .. } => {
+        // The program is the only thing in the environment, built or
+        // uploaded, and its instance or run is shown no toolchain: its path
+        // is the program's directory and the system's.
+        EnvironmentPlan::RustCargo { .. } | EnvironmentPlan::PrebuiltBinary { .. } => {
             fixed.insert(
                 "PATH".into(),
                 format!("{env}/bin:/usr/local/bin:/usr/bin:/bin"),
@@ -338,7 +338,9 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
 
     let r = match inputs.plan.environment {
         EnvironmentPlan::RRenv { .. } => r_bin(&inputs.interpreter_path),
-        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RustCargo { .. } => None,
+        EnvironmentPlan::PythonUv { .. }
+        | EnvironmentPlan::RustCargo { .. }
+        | EnvironmentPlan::PrebuiltBinary { .. } => None,
     };
     let template = Template {
         space_id: inputs.space_id,
@@ -360,9 +362,9 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         },
         bundle_path: inputs.bundle_path,
         env_path: inputs.env_path,
-        // A Rust program needs no interpreter: the spec names none. The
-        // hash above still covers the toolchain the version was built with.
-        interpreter_path: if matches!(inputs.plan.environment, EnvironmentPlan::RustCargo { .. }) {
+        // A program needs no interpreter: the spec names none. The hash
+        // above still covers the toolchain a built one was built with.
+        interpreter_path: if inputs.plan.environment.is_program() {
             PathBuf::new()
         } else {
             inputs.interpreter_path
@@ -579,7 +581,11 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         workdir: project,
         bundle_path: inputs.bundle_path,
         env_path: inputs.env_path,
-        interpreter_path: if matches!(job.environment, Some(EnvironmentPlan::RustCargo { .. })) {
+        interpreter_path: if job
+            .environment
+            .as_ref()
+            .is_some_and(EnvironmentPlan::is_program)
+        {
             None
         } else {
             inputs.interpreter_path
@@ -1120,6 +1126,149 @@ mod tests {
             profile: "release".into(),
             rust: None,
             vendor: None,
+        }
+    }
+
+    fn prebuilt_plan() -> EnvironmentPlan {
+        EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".into(),
+            checked: None,
+        }
+    }
+
+    /// The run of a job with this environment, started with `interpreter`.
+    fn job_run(environment: EnvironmentPlan, interpreter: &str) -> RunSpec {
+        let mut job = Registry::builtin()
+            .unwrap()
+            .plan(
+                "script-bash",
+                &MemoryBundle::new().with_file("main.sh", "echo hello\n"),
+                &Default::default(),
+                &SpaceInfo {
+                    name: "report".into(),
+                    ..Default::default()
+                },
+                &Platform::default(),
+            )
+            .unwrap()
+            .into_job();
+        job.environment = Some(environment);
+        run_spec(
+            RunInputs {
+                run_id: RunId::new(),
+                instance_id: InstanceId::new(),
+                space_id: SpaceId::new(),
+                space_name: "report".into(),
+                address: PrimaryAddress::generated("report"),
+                content_type: "script-bash".into(),
+                version_id: VersionId::new(),
+                version_number: 1,
+                job,
+                settings: resolve(
+                    &SpaceSettings::default(),
+                    &fastapi_plan().defaults,
+                    &config().server_defaults,
+                    &config().operator_limits,
+                )
+                .unwrap(),
+                bundle_path: "/data/bundles/s/b".into(),
+                env_path: Some("/data/envs/abab".into()),
+                interpreter_path: Some(interpreter.into()),
+                secrets: Env::new(),
+                params: Default::default(),
+                variant: String::new(),
+                image: None,
+                image_tools: None,
+            },
+            &config(),
+            &layout(),
+        )
+        .unwrap()
+    }
+
+    /// The kind of the program is no difference to what starts it: the
+    /// built one and the uploaded one get the same variables.
+    #[test]
+    fn an_uploaded_program_gets_the_variables_of_a_built_one_and_no_interpreter() {
+        // A service. One instance id and one space, so that the variables
+        // can be compared whole.
+        let instance = InstanceId::new();
+        let mut plan = fastapi_plan();
+        plan.environment = rust_plan();
+        let base = inputs(plan);
+        let service = |environment: EnvironmentPlan, interpreter: &str| {
+            let mut made = base.clone();
+            made.plan.environment = environment;
+            made.interpreter_path = interpreter.into();
+            build(made, &config(), &layout())
+                .unwrap()
+                .template
+                .instance_spec(&instance)
+                .unwrap()
+        };
+        let built = service(rust_plan(), "/usr/lib/rust-toolchains/1.97.0/bin/cargo");
+        // An uploaded program has no interpreter at all, and needs none.
+        let uploaded = service(prebuilt_plan(), "");
+        assert_eq!(uploaded.env, built.env);
+        assert_eq!(
+            uploaded.env["PATH"],
+            "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+        assert_eq!(
+            uploaded.env["OPENSEAT_SOCKET"],
+            format!("/run/openseat/i/{instance}/s")
+        );
+        assert_eq!(uploaded.interpreter_path, PathBuf::new());
+
+        // A job.
+        let built = job_run(rust_plan(), "/usr/lib/rust-toolchains/1.97.0/bin/cargo");
+        let uploaded = job_run(prebuilt_plan(), "");
+        assert_eq!(uploaded.interpreter_path, None);
+        assert_eq!(uploaded.env_path, built.env_path);
+        assert_eq!(uploaded.env["PATH"], built.env["PATH"]);
+        assert_eq!(
+            uploaded.env["PATH"],
+            "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+        assert_eq!(
+            uploaded.env.keys().collect::<Vec<_>>(),
+            built.env.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// G-6: a change to one of these values means that every running
+    /// instance of the kind would be replaced on upgrade. They were made
+    /// before `prebuilt_binary` was a kind.
+    #[test]
+    fn the_spec_hash_of_each_older_kind_is_pinned() {
+        let r = EnvironmentPlan::RRenv {
+            lockfile: "renv.lock".into(),
+            r: Some("4.4.1".into()),
+        };
+        for (environment, interpreter, pinned) in [
+            (
+                fastapi_plan().environment,
+                "/usr/bin/python3.13",
+                "d1882c7b9374f3e3a5b1a6f1f34cbb99ee7b81841adc3b8187106fe210cc4dff",
+            ),
+            (
+                r,
+                "/usr/lib/R/bin/R",
+                "39aeb16d591e141240d0ac9e2e7927e84314ab1a24100f399db02e45f730bef5",
+            ),
+            (
+                rust_plan(),
+                "/usr/lib/rust-toolchains/1.97.0/bin/cargo",
+                "b323581945edbba0a8a8aacaa344f102ea3e34ee73a56cd54538bea6b771567c",
+            ),
+        ] {
+            let mut plan = fastapi_plan();
+            plan.environment = environment.clone();
+            let mut made = inputs(plan);
+            made.space_id = "0193a5b0-0000-7000-8000-000000000001".parse().unwrap();
+            made.interpreter_path = interpreter.into();
+            let spec = build(made, &config(), &layout()).unwrap();
+            assert_eq!(spec.spec_hash, pinned, "{environment:?}");
         }
     }
 

@@ -1,7 +1,7 @@
 //! A version whose plan is of an environment kind this release does not
-//! know is listed, never run and reported once (C13, RS-36). The kind
-//! `rust_cargo` is known since the Rust build exists; `prebuilt_binary` and
-//! a kind that nothing has named yet are not.
+//! know is listed, never run and reported once (C13, RS-36). The kinds
+//! `rust_cargo` and `prebuilt_binary` are known; an uploaded program is
+//! still refused, because no backend runs one yet.
 
 mod common;
 
@@ -12,6 +12,7 @@ use openseat_store::testing_postgres::StoreAt;
 const RUST_ENVIRONMENT: &str =
     r#"{"kind":"rust_cargo","lockfile":"Cargo.lock","bin":"hello","profile":"release"}"#;
 const FUTURE_ENVIRONMENT: &str = r#"{"kind":"container_image","image":"example"}"#;
+const WASM_ENVIRONMENT: &str = r#"{"kind":"wasm_module","path":"dist/worker"}"#;
 const BINARY_ENVIRONMENT: &str = r#"{"kind":"prebuilt_binary","path":"dist/worker"}"#;
 
 /// Writes `environment` into the stored plan of the version, as the next
@@ -43,11 +44,13 @@ async fn a_version_with_a_plan_of_an_unknown_kind_is_listed_never_run_and_report
     let version = hub.active_version(space.id).await;
     let ready = hub.instances(space.id, InstanceState::Ready);
     assert_eq!(ready.len(), 1, "{ready:?}");
-    // `rust_cargo` is understood.
-    write_environment(&hub, &version, RUST_ENVIRONMENT).await;
-    let all = hub.store.list_versions(space.id).await.unwrap();
-    let listed = all.iter().find(|v| v.id == version.id).unwrap();
-    assert_eq!(listed.not_understood, None);
+    // `rust_cargo` and `prebuilt_binary` are understood.
+    for known in [RUST_ENVIRONMENT, BINARY_ENVIRONMENT] {
+        write_environment(&hub, &version, known).await;
+        let all = hub.store.list_versions(space.id).await.unwrap();
+        let listed = all.iter().find(|v| v.id == version.id).unwrap();
+        assert_eq!(listed.not_understood, None, "{known}");
+    }
     write_environment(&hub, &version, FUTURE_ENVIRONMENT).await;
     let all = hub.store.list_versions(space.id).await.unwrap();
     let listed = all.iter().find(|v| v.id == version.id).unwrap();
@@ -66,7 +69,7 @@ async fn a_version_with_a_plan_of_an_unknown_kind_is_listed_never_run_and_report
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_job_with_a_binary_plan_is_not_run() {
+async fn a_job_with_a_plan_of_an_unknown_kind_is_not_run() {
     let hub = Hub::new().await;
     hub.deployer.start_runner();
     let space = hub
@@ -88,9 +91,51 @@ async fn a_job_with_a_binary_plan_is_not_run() {
     )
     .await;
     let version = hub.active_version(space.id).await;
-    write_environment(&hub, &version, BINARY_ENVIRONMENT).await;
+    write_environment(&hub, &version, WASM_ENVIRONMENT).await;
     let refused = hub.deployer.request_run(space.id, Some(hub.user)).await;
     assert!(refused.is_err(), "{refused:?}");
     hub.deployer.converge(space.id).await;
     assert!(hub.deployer.wanted_spec(space.id).await.unwrap().is_none());
+}
+
+/// The planner a deployment uses refuses an uploaded program in each of the
+/// ways a plan is asked for, with or without build steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uploaded_program_is_refused_until_a_backend_runs_it() {
+    use openseat_exec::backend::Environments;
+    use openseat_types::error::ErrorCode;
+    use openseat_types::plan::{EnvironmentPlan, PlanStep};
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await.id;
+    let bundle = tempfile::tempdir().unwrap();
+    std::fs::create_dir(bundle.path().join("dist")).unwrap();
+    std::fs::write(bundle.path().join("dist/worker"), "\x7fELF").unwrap();
+    let plan: EnvironmentPlan = serde_json::from_str(BINARY_ENVIRONMENT).unwrap();
+    let refused = |e: openseat_types::error::Error| {
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+        assert!(
+            e.message
+                .contains("this release does not run an uploaded program here"),
+            "{e}"
+        );
+    };
+    refused(Environments::plan(&*hub.envs, &plan, bundle.path(), space).unwrap_err());
+    refused(
+        hub.envs
+            .plan_with_steps(&plan, bundle.path(), space, &[], "b")
+            .unwrap_err(),
+    );
+    refused(openseat_exec::podman::kind::build::plan_refused(&plan, &[]).unwrap_err());
+    // Build steps are refused with it, as with `rust_cargo`.
+    let step = PlanStep {
+        command: vec!["make".into()],
+        env: Default::default(),
+    };
+    let e = hub
+        .envs
+        .plan_with_steps(&plan, bundle.path(), space, &[step], "b")
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanScriptError, "{e}");
+    assert!(e.message.contains("prebuilt_binary()"), "{e}");
+    assert_eq!(hub.starts(), 0, "nothing was started");
 }

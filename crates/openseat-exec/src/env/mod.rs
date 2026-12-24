@@ -284,7 +284,7 @@ pub struct EnvRecord {
 pub fn kind_uses_libc(kind: EnvKind) -> bool {
     match kind {
         EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => false,
-        EnvKind::RustCargo => true,
+        EnvKind::RustCargo | EnvKind::PrebuiltBinary => true,
     }
 }
 
@@ -532,15 +532,41 @@ pub fn disk_is_low(dir: &Path) -> bool {
 /// space, the bundle and every step, and the environment is private to
 /// the space (core specification, section 7). Without steps the spec is
 /// returned as it is, with the key every release has computed.
-/// A Rust environment is the Hub's own build: it takes no steps.
+/// A Rust environment is the Hub's own build, and an uploaded program is
+/// not built at all: neither takes steps.
 pub fn refuse_steps_for_rust(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
-    if matches!(plan, EnvironmentPlan::RustCargo { .. }) && !steps.is_empty() {
-        return Err(Error::new(
-            ErrorCode::PlanScriptError,
-            "rust_cargo() takes no build steps; the build is the Hub's",
-        ));
+    let why = match plan {
+        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => return Ok(()),
+        EnvironmentPlan::RustCargo { .. } => {
+            "rust_cargo() takes no build steps; the build is the Hub's"
+        }
+        EnvironmentPlan::PrebuiltBinary { .. } => {
+            "prebuilt_binary() takes no build steps; the program is not built here"
+        }
+    };
+    if steps.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    Err(Error::new(ErrorCode::PlanScriptError, why))
+}
+
+/// What a plan with an uploaded program is answered on every backend: the
+/// kind is known, and nothing runs it yet.
+pub(crate) fn uploaded_program_refused() -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        "this release does not run an uploaded program here",
+    )
+}
+
+/// Refuses, on a backend of a `kind` that neither builds Rust nor runs an
+/// uploaded program, a plan whose environment is one program (RS-32).
+pub(crate) fn refuse_programs(plan: &EnvironmentPlan, kind: &str) -> Result<()> {
+    match plan {
+        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => Ok(()),
+        EnvironmentPlan::RustCargo { .. } => Err(rust_cargo::rust_refused(kind)),
+        EnvironmentPlan::PrebuiltBinary { .. } => Err(uploaded_program_refused()),
+    }
 }
 
 pub fn with_steps(
@@ -1531,6 +1557,7 @@ impl EnvBuilder {
                 }
                 return self.plan_rust(plan, bundle_dir, space_id);
             }
+            EnvironmentPlan::PrebuiltBinary { .. } => return Err(uploaded_program_refused()),
         };
         let kind = Path::new(lockfile_name)
             .file_name()
@@ -1864,7 +1891,12 @@ impl EnvBuilder {
         if usable(&spec.key).await {
             return Ok(reused(&env_dir));
         }
-        let _slot = self.slots.take(spec.kind == EnvKind::RustCargo).await?;
+        // An uploaded program is not built: it waits for no build's turn.
+        let _slot = if spec.kind == EnvKind::PrebuiltBinary {
+            None
+        } else {
+            Some(self.slots.take(spec.kind == EnvKind::RustCargo).await?)
+        };
 
         // A finished environment for another platform: moved aside until
         // the new one is finished, once the caller has checked again,
@@ -2170,6 +2202,11 @@ impl EnvBuilder {
             )
             .await;
         }
+        // Refused at plan; it has no lockfile, and no build unit is started
+        // for it.
+        if spec.kind == EnvKind::PrebuiltBinary {
+            return Err(uploaded_program_refused());
+        }
         // The lockfile is read again: a spec may be older than the file, and
         // the checks must hold for what is built.
         let text = read_lockfile(&spec.lockfile)?;
@@ -2226,6 +2263,7 @@ impl EnvBuilder {
             EnvKind::PythonUvLock | EnvKind::PythonPylock => python_uv::job(&inputs)?,
             EnvKind::RRenv => r_renv::job(&inputs)?,
             EnvKind::RustCargo => return Err(rust_cargo::not_built_yet()),
+            EnvKind::PrebuiltBinary => return Err(uploaded_program_refused()),
         };
         job.extra = extra_steps(spec, env_dir)?;
         job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
@@ -4011,6 +4049,14 @@ mod tests {
             other.kind = kind;
             assert!(!platform_changed(&other, &now(Some(glibc("2.40")))));
             assert!(!kind_uses_libc(kind));
+        }
+        // The environment of one program is: the program runs with it.
+        for kind in [EnvKind::RustCargo, EnvKind::PrebuiltBinary] {
+            let mut program = with.clone();
+            program.kind = kind;
+            assert!(kind_uses_libc(kind));
+            assert!(platform_changed(&program, &now(Some(glibc("2.40")))));
+            assert!(!platform_changed(&program, &now(Some(glibc("2.39")))));
         }
         // The operating system still counts.
         assert!(platform_changed(
@@ -5941,6 +5987,58 @@ mod tests {
             assert!(builder.record(&key).is_none(), "a build's tree");
             assert_eq!(builder.platform_changed(&key), None);
         }
+    }
+
+    /// Nothing runs an uploaded program yet: each way to plan one is
+    /// refused, and a spec of the kind that comes here all the same waits
+    /// for no build's turn and starts no build.
+    #[tokio::test]
+    async fn an_uploaded_program_is_refused_and_starts_no_build() {
+        struct NoBuild;
+        impl BuildRunner for NoBuild {
+            async fn run(&self, _job: &BuildJob) -> Result<BuildOutcome> {
+                panic!("a build was started for an uploaded program");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let slots = BuildSlots::with_rust(1, 1);
+        let builder = EnvBuilder::with_slots(
+            Layout::new(dir.path(), dir.path().join("run")),
+            BuildSettings::default(),
+            platform(),
+            slots.clone(),
+        );
+        let plan = EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".into(),
+            checked: None,
+        };
+        let refused = |e: Error| {
+            assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+            assert_eq!(
+                e.message,
+                "this release does not run an uploaded program here"
+            );
+        };
+        let space = SpaceId::new();
+        refused(builder.plan(&plan, dir.path(), space).unwrap_err());
+        refused(
+            builder
+                .plan_in_image(&plan, dir.path(), space, "sha256:ab")
+                .unwrap_err(),
+        );
+        let mut spec = shared_spec(space);
+        spec.kind = EnvKind::PrebuiltBinary;
+        // Every turn is taken: a build would wait for ever.
+        let _held = slots.take(true).await.unwrap();
+        refused(
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                builder.prepare(spec, LogSink::discard(), &NoBuild),
+            )
+            .await
+            .expect("it waited for a build's turn")
+            .unwrap_err(),
+        );
     }
 
     #[tokio::test]

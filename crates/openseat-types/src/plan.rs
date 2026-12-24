@@ -65,6 +65,45 @@ pub enum EnvironmentPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vendor: Option<String>,
     },
+    /// A finished program that the publisher brings (RS-25): one file of the
+    /// bundle, which the Hub checks and copies and does not build.
+    PrebuiltBinary {
+        /// The file, relative to the bundle's root.
+        path: String,
+        /// What the Hub found when it checked the file. A definition never
+        /// sets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked: Option<CheckedBinary>,
+    },
+}
+
+impl EnvironmentPlan {
+    /// Whether the environment is one program and no interpreter: built by
+    /// the Hub, or uploaded.
+    pub fn is_program(&self) -> bool {
+        match self {
+            EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => false,
+            EnvironmentPlan::RustCargo { .. } | EnvironmentPlan::PrebuiltBinary { .. } => true,
+        }
+    }
+}
+
+/// What the Hub read from the headers of an uploaded program (RS-26).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedBinary {
+    /// The SHA-256 of the file, in hexadecimal.
+    pub sha256: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The architecture it was built for, for example `x86_64`.
+    pub arch: String,
+    /// `static`, `static-pie` or `dynamic`.
+    pub linking: String,
+    /// The lowest glibc it runs with, for example `2.34`. `None` for a
+    /// static program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glibc: Option<String>,
 }
 
 /// The lockfile of a `rust_cargo` environment, at the root of the bundle.
@@ -1134,6 +1173,78 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_with_an_uploaded_program_round_trips() {
+        // As a definition gives it: nothing was checked yet.
+        let plan = EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".into(),
+            checked: None,
+        };
+        let text = serde_json::to_string(&plan).unwrap();
+        assert_eq!(text, r#"{"kind":"prebuilt_binary","path":"dist/hello"}"#);
+        assert_eq!(
+            serde_json::from_str::<EnvironmentPlan>(&text).unwrap(),
+            plan
+        );
+        // As the Hub stores it: with what it found in the file.
+        let checked = |linking: &str, glibc: Option<&str>| EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".into(),
+            checked: Some(CheckedBinary {
+                sha256: "ab".repeat(32),
+                size: 4_194_304,
+                arch: "x86_64".into(),
+                linking: linking.into(),
+                glibc: glibc.map(str::to_owned),
+            }),
+        };
+        let dynamic = checked("dynamic", Some("2.34"));
+        let text = serde_json::to_string(&dynamic).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"kind":"prebuilt_binary","path":"dist/hello","checked":{{"sha256":"{}","size":4194304,"arch":"x86_64","linking":"dynamic","glibc":"2.34"}}}}"#,
+                "ab".repeat(32)
+            )
+        );
+        for plan in [
+            dynamic,
+            checked("static", None),
+            checked("static-pie", None),
+        ] {
+            let text = serde_json::to_string(&plan).unwrap();
+            assert_eq!(
+                serde_json::from_str::<EnvironmentPlan>(&text).unwrap(),
+                plan
+            );
+            // A key nobody knows is refused, beside the file and in what
+            // was found.
+            let known: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let mut odd = known.clone();
+            odd["surprise"] = true.into();
+            assert!(serde_json::from_value::<EnvironmentPlan>(odd).is_err());
+            let mut odd = known;
+            odd["checked"]["surprise"] = true.into();
+            assert!(serde_json::from_value::<EnvironmentPlan>(odd).is_err());
+        }
+        assert!(serde_json::from_str::<EnvironmentPlan>(r#"{"kind":"prebuilt_binary"}"#).is_err());
+    }
+
+    #[test]
+    fn a_program_is_an_environment_without_an_interpreter() {
+        let of = |text: &str| serde_json::from_str::<EnvironmentPlan>(text).unwrap();
+        for (text, program) in [
+            (r#"{"kind":"python_uv","lockfile":"uv.lock"}"#, false),
+            (r#"{"kind":"r_renv","lockfile":"renv.lock"}"#, false),
+            (
+                r#"{"kind":"rust_cargo","lockfile":"Cargo.lock","bin":"a","profile":"release"}"#,
+                true,
+            ),
+            (r#"{"kind":"prebuilt_binary","path":"dist/hello"}"#, true),
+        ] {
+            assert_eq!(of(text).is_program(), program, "{text}");
+        }
+    }
+
+    #[test]
     fn a_cargo_name_cannot_read_as_an_option() {
         for bad in [
             "--config=build.rustc-wrapper='/bin/sh'",
@@ -1367,8 +1478,8 @@ mod tests {
 
     #[test]
     fn a_plan_of_a_kind_this_release_does_not_know_is_not_read() {
-        // `rust_cargo` is read since the planning of Rust environments (RS3);
-        // `prebuilt_binary` belongs to a later release and is still not.
+        // `rust_cargo` is read since the planning of Rust environments (RS3),
+        // and `prebuilt_binary` since this release knows the kind (RS6).
         let rust = serde_json::json!({
             "kind": "rust_cargo",
             "lockfile": "Cargo.lock",
@@ -1376,7 +1487,8 @@ mod tests {
             "profile": "release",
         });
         let prebuilt = serde_json::json!({"kind": "prebuilt_binary", "path": "dist/worker"});
-        for (environment, known) in [(rust, true), (prebuilt, false)] {
+        let unknown = serde_json::json!({"kind": "wasm_module", "path": "dist/worker"});
+        for (environment, known) in [(rust, true), (prebuilt, true), (unknown, false)] {
             let mut service = serde_json::to_value(VersionPlan::from(fastapi_plan())).unwrap();
             service["environment"] = environment.clone();
             let mut job = serde_json::to_value(VersionPlan::from(quarto_plan())).unwrap();

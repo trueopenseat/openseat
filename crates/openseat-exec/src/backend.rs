@@ -596,6 +596,8 @@ pub enum EnvKind {
     RRenv,
     /// `rust_cargo` from `Cargo.lock`.
     RustCargo,
+    /// `prebuilt_binary`: a program of the bundle, copied and not built.
+    PrebuiltBinary,
 }
 
 impl EnvKind {
@@ -605,6 +607,7 @@ impl EnvKind {
             EnvKind::PythonPylock => "python_uv/pylock.toml",
             EnvKind::RRenv => "r_renv/renv.lock",
             EnvKind::RustCargo => "rust_cargo/Cargo.lock",
+            EnvKind::PrebuiltBinary => "prebuilt_binary",
         }
     }
 }
