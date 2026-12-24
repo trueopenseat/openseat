@@ -242,7 +242,7 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
         .filter(|r| roles.set_of_rule_role(r.role).contains(Perm::SpaceDeploy))
     {
         match rule.principal {
-            RulePrincipal::User(id) if id == space.owner_id => {}
+            RulePrincipal::User(id) if space.owner.is_user(id) => {}
             RulePrincipal::User(id) => people.push(user_name(app, id).await),
             RulePrincipal::Group(id) => {
                 let group = app.store.group(id).await.map_err(Error::from)?;
@@ -270,7 +270,7 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
 /// The sentence of the consent page about who controls the space, as the
 /// page shows it.
 pub async fn controlled_sentence(app: &App, space: &Space) -> Result<String, Error> {
-    let owner = user_name(app, space.owner_id).await;
+    let owner = user_name(app, personal_owner(space)?).await;
     let controllers = controllers(app, space).await?;
     Ok(controllers_sentence(&owner, &controllers))
 }
@@ -307,6 +307,16 @@ fn controllers_sentence(owner: &str, c: &Controllers) -> String {
         escape(owner),
         c.administrators
     )
+}
+
+/// The account that controls the space as its owner. The page cannot say
+/// who controls a space that no account owns, so nobody is asked to agree.
+fn personal_owner(space: &Space) -> Result<UserId, Error> {
+    // GX0: A5.
+    space
+        .owner
+        .user()
+        .ok_or_else(|| crate::api::owned_elsewhere(space))
 }
 
 async fn user_name(app: &App, id: UserId) -> String {
@@ -370,7 +380,10 @@ pub async fn show(
             &targets,
         ));
     };
-    let owner = user_name(&app, checked.space.owner_id).await;
+    let owner = match personal_owner(&checked.space) {
+        Ok(owner) => user_name(&app, owner).await,
+        Err(e) => return error_page(&app, &ctx, &e),
+    };
     let controllers = match controllers(&app, &checked.space).await {
         Ok(c) => c,
         Err(e) => return error_page(&app, &ctx, &e),
@@ -473,7 +486,8 @@ pub async fn decide(
                 integration_id: i.id,
                 account_id: connection.account_id.clone(),
                 granted_scopes: connection.granted_scopes.clone(),
-                owner_id: checked.space.owner_id,
+                owner: checked.space.owner,
+                control_revision: None,
                 granted_at: now,
                 last_used_at: None,
             };

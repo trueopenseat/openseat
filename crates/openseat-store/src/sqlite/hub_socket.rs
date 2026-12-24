@@ -5,7 +5,7 @@
 use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
 };
-use crate::model::{Approved, Attachment, Grant, Millis, Space, SpaceHub};
+use crate::model::{Approved, Attachment, Grant, Millis, Owner, Space, SpaceHub};
 use crate::repo::{StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
@@ -32,7 +32,8 @@ fn grant_from(row: &SqliteRow) -> StoreResult<Grant> {
         integration_id: parsed(row, "integration_id")?,
         account_id: get(row, "account_id")?,
         granted_scopes: json(row, "granted_scopes")?,
-        owner_id: parsed(row, "owner_id")?,
+        owner: Owner::User(parsed(row, "owner_id")?),
+        control_revision: None,
         granted_at: get(row, "granted_at")?,
         last_used_at: get(row, "last_used_at")?,
     })
@@ -241,6 +242,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn hub_put_grant(&self, g: &Grant) -> StoreResult<()> {
+        let owner = g.owner.stored()?;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         // What the viewer agreed to must still hold, in the same
         // transaction: a detach, a disconnect or another account that
@@ -255,7 +257,7 @@ impl SqliteStore {
         )
         .bind(g.space_id.to_string())
         .bind(g.integration_id.to_string())
-        .bind(g.owner_id.to_string())
+        .bind(&owner)
         .bind(g.user_id.to_string())
         .bind(&g.account_id)
         .bind(serde_json::to_string(&g.granted_scopes).expect("texts serialise"))
@@ -290,7 +292,7 @@ impl SqliteStore {
             .bind(g.integration_id.to_string())
             .bind(&g.account_id)
             .bind(serde_json::to_string(&g.granted_scopes).expect("texts serialise"))
-            .bind(g.owner_id.to_string())
+            .bind(&owner)
             .bind(g.granted_at)
             .bind(g.last_used_at),
             &mut *tx,

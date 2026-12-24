@@ -616,6 +616,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 space_id: space.id,
                 principal: *principal,
                 role: *role,
+                galaxy_bound: false,
             })
             .collect();
         space.visibility = visibility;

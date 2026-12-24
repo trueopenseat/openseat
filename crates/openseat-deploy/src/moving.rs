@@ -376,8 +376,19 @@ impl<S: Store + 'static> Deployer<S> {
                 ));
             }
         }
+        let Some(owner) = space.owner.user() else {
+            // GX0: A4. This release moves no space that no account owns.
+            return Ok(Some(Error::new(
+                ErrorCode::NodeSpaceElsewhere,
+                format!(
+                    "space `{}` has an owner this release does not know; a node of a newer \
+                     release moves it",
+                    space.name
+                ),
+            )));
+        };
         // The owner's work runs there from now on (C29).
-        if let Err(refused) = self.check_publishers(to, space.owner_id).await {
+        if let Err(refused) = self.check_publishers(to, owner).await {
             return Ok(Some(refused));
         }
         // The safeguards apply to a move as to a start, whatever
@@ -1440,7 +1451,7 @@ impl<S: Store + 'static> Deployer<S> {
             if let Some(m) = locked(&inner.moves.moves).get_mut(&id) {
                 m.from.clone_from(&from);
                 m.from_known = true;
-                m.by = m.by.or(by).or(Some(space.owner_id));
+                m.by = m.by.or(by).or(space.owner.user());
             }
             from
         };

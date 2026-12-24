@@ -2509,7 +2509,7 @@ async fn the_lists_of_visible_spaces_follow_the_same_rules() {
         names(Who::User(&alice)),
         ["docs", "internal", "secret", "shared"]
     );
-    assert_eq!(secret.owner_id, alice.user_id);
+    assert!(secret.owner.is_user(alice.user_id));
 }
 
 #[tokio::test]

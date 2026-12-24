@@ -30,7 +30,10 @@ pub mod kept {
             ServerRole::Admin => return Some(SpaceRole::Owner),
             _ => {}
         }
-        let owned = (space.owner_id == subject.user_id).then_some(SpaceRole::Owner);
+        let owned = space
+            .owner
+            .is_user(subject.user_id)
+            .then_some(SpaceRole::Owner);
         let granted = space
             .rules
             .iter()
@@ -206,7 +209,7 @@ pub mod reference {
     /// (granted ∩ reach) ∪ every-space.
     pub fn space_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet {
         let mut granted = rules_set(subject.user_id, &subject.groups, space.rules);
-        if space.owner_id == subject.user_id {
+        if space.owner.is_user(subject.user_id) {
             granted = granted | space_set("owner");
         }
         if matches!(space.visibility, Visibility::AllUsers | Visibility::Public) {
@@ -245,7 +248,7 @@ pub mod reference {
 /// The cases the comparisons run over.
 pub mod grid {
     use crate::access::{SpaceAccess, Subject};
-    use openseat_store::model::{AccessRule, Principal, ServerRole, SpaceRole};
+    use openseat_store::model::{AccessRule, Owner, Principal, ServerRole, SpaceRole};
     use openseat_types::api::tokens::TokenScope;
     use openseat_types::id::{GroupId, SpaceId, UserId};
     use openseat_types::project::Visibility;
@@ -255,7 +258,7 @@ pub mod grid {
     pub const OTHER: &str = "other";
 
     pub struct SpaceCase {
-        pub owner_id: UserId,
+        pub owner: Owner,
         pub visibility: Visibility,
         pub rules: Vec<AccessRule>,
     }
@@ -263,7 +266,7 @@ pub mod grid {
     impl SpaceCase {
         pub fn access(&self) -> SpaceAccess<'_> {
             SpaceAccess {
-                owner_id: self.owner_id,
+                owner: self.owner,
                 visibility: self.visibility,
                 rules: &self.rules,
             }
@@ -282,6 +285,7 @@ pub mod grid {
             space_id: space,
             principal,
             role,
+            galaxy_bound: false,
         }
     }
 
@@ -324,7 +328,8 @@ pub mod grid {
                             if let Some(r) = group_rule {
                                 rules.push(rule(space_id, Principal::Group(group), r));
                             }
-                            let owner_id = if owns { subject.user_id } else { UserId::new() };
+                            let owner =
+                                Owner::User(if owns { subject.user_id } else { UserId::new() });
                             let label = format!(
                                 "{role:?} user:{user_rule:?} group:{group_rule:?} owns:{owns} {visibility:?}"
                             );
@@ -332,7 +337,7 @@ pub mod grid {
                                 label,
                                 subject,
                                 space: SpaceCase {
-                                    owner_id,
+                                    owner,
                                     visibility,
                                     rules,
                                 },
@@ -539,7 +544,7 @@ mod tests {
                     r.role = SpaceRole::Unknown;
                 }
                 let a = SpaceAccess {
-                    owner_id: case.space.owner_id,
+                    owner: case.space.owner,
                     visibility: case.space.visibility,
                     rules: &rules,
                 };

@@ -24,7 +24,7 @@ use openseat_secrets::{notify_secret_binding, notify_url_binding};
 use openseat_store::StoreResult;
 use openseat_store::model::{
     Deployment, DeploymentState, DueNotify, Millis, NotifyCaps, NotifyFacts, NotifyLane, NotifyRow,
-    NotifyTold, NotifyWait, Proves, SpaceNotify,
+    NotifyTold, NotifyWait, Owner, Proves, SpaceNotify,
 };
 use openseat_store::repo::Store;
 use openseat_types::api::Timestamp;
@@ -658,7 +658,7 @@ impl<S: Store + 'static> Deployer<S> {
                 let (secret_key_id, secret_ciphertext) =
                     seal(secret.as_bytes(), notify_secret_binding(&id))?;
                 let replaced = existing.is_some();
-                let mut row = existing.unwrap_or_else(|| fresh_notify(space.id, now));
+                let mut row = existing.unwrap_or_else(|| fresh_notify(space.id, space.owner, now));
                 row.host.clone_from(&address.host);
                 row.url_key_id = url_key_id;
                 row.url_ciphertext = url_ciphertext;
@@ -671,7 +671,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // code that makes such a change must then call
                 // `notify_owner_changed` (nothing calls it yet: spaces have
                 // no ownership transfer).
-                row.owner_id = space.owner_id;
+                row.owner = space.owner;
                 row.suspended = None;
                 row.updated_at = now;
                 if replaced {
@@ -837,7 +837,7 @@ fn suspended_error() -> Error {
 }
 
 /// An empty row for a notification that is set for the first time.
-fn fresh_notify(space: SpaceId, now: Millis) -> SpaceNotify {
+fn fresh_notify(space: SpaceId, owner: Owner, now: Millis) -> SpaceNotify {
     SpaceNotify {
         space_id: space,
         created_at: now,
@@ -850,7 +850,7 @@ fn fresh_notify(space: SpaceId, now: Millis) -> SpaceNotify {
         secret_ciphertext: Vec::new(),
         on: NotifyOn::Failure,
         set_by: None,
-        owner_id: UserId::new(),
+        owner,
         suspended: None,
         failures: 0,
         next_attempt_at: 0,

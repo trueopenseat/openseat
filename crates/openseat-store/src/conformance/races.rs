@@ -1493,6 +1493,7 @@ pub async fn a_role_deleted_while_it_is_given_leaves_nothing_naming_it<
         space_id: sales.id,
         principal: Principal::User(mgr.id),
         role,
+        galaxy_bound: false,
     };
     for act in 0..4 {
         for round in 0..5 {

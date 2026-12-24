@@ -932,7 +932,7 @@ impl PgStore {
             super::schedules::sync_schedule(tx, space).await?;
             // An activation that writes another owner suspends the
             // notification like any change of owner (webhooks, C30).
-            if before.owner_id != space.owner_id {
+            if before.owner != space.owner {
                 super::notify::suspend_for_owner_change(tx, &id, space.updated_at).await?;
             }
             let moved = super::variants::gone_and_returned(tx, &before, space).await?;

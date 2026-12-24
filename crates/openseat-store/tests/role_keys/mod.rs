@@ -19,6 +19,7 @@ fn rule(space: openseat_types::id::SpaceId, who: Principal, role: SpaceRole) -> 
         space_id: space,
         principal: who,
         role,
+        galaxy_bound: false,
     }
 }
 

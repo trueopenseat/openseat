@@ -7,7 +7,7 @@ use super::accounts::LOCK_USER;
 use super::spaces::LOCK_SPACE;
 use super::tx::End;
 use super::{PgStore, get, json, parsed, parsed_opt, sql};
-use crate::model::{Approved, Attachment, Grant, Millis, Space, SpaceHub};
+use crate::model::{Approved, Attachment, Grant, Millis, Owner, Space, SpaceHub};
 use crate::repo::{StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
@@ -49,7 +49,8 @@ fn grant_from(row: &PgRow) -> StoreResult<Grant> {
         integration_id: parsed(row, "integration_id")?,
         account_id: get(row, "account_id")?,
         granted_scopes: json(row, "granted_scopes")?,
-        owner_id: parsed(row, "owner_id")?,
+        owner: Owner::User(parsed(row, "owner_id")?),
+        control_revision: None,
         granted_at: get(row, "granted_at")?,
         last_used_at: get(row, "last_used_at")?,
     })
@@ -250,6 +251,7 @@ impl PgStore {
     }
 
     pub(super) async fn hub_put_grant(&self, g: &Grant) -> StoreResult<()> {
+        let owner = g.owner.stored()?;
         let space = g.space_id.to_string();
         let user = g.user_id.to_string();
         let integration = g.integration_id.to_string();
@@ -272,7 +274,7 @@ impl PgStore {
                            AND c.account_id = $5 AND c.granted_scopes = $6) AS holds")
                     .bind(&space)
                     .bind(&integration)
-                    .bind(g.owner_id.to_string())
+                    .bind(&owner)
                     .bind(&user)
                     .bind(&g.account_id)
                     .bind(&scopes),
@@ -305,7 +307,7 @@ impl PgStore {
                 .bind(&integration)
                 .bind(&g.account_id)
                 .bind(&scopes)
-                .bind(g.owner_id.to_string())
+                .bind(&owner)
                 .bind(g.granted_at)
                 .bind(g.last_used_at),
             )

@@ -64,10 +64,16 @@ impl Part {
     }
 }
 
+/// Whether the space's current owner is the account that approved. Never,
+/// for a space no account owns.
+fn by_current_owner(approved: &Approved, space: &Space) -> bool {
+    approved.by.is_some_and(|by| space.owner.is_user(by))
+}
+
 /// The parts of the space's current state that differ from the approved
 /// ones; all of them while nothing was approved by the current owner.
 pub fn differing(approved: &Approved, space: &Space) -> Vec<Part> {
-    let by_owner = approved.by == Some(space.owner_id);
+    let by_owner = by_current_owner(approved, space);
     let mut parts = Vec::new();
     if !by_owner || approved.version_id != space.active_version_id {
         parts.push(Part::Version);
@@ -184,7 +190,7 @@ pub fn state_digest(
 /// active one.
 pub fn is_approved(approved: &Approved, space: &Space, version: Option<VersionId>) -> bool {
     version.is_some()
-        && approved.by == Some(space.owner_id)
+        && by_current_owner(approved, space)
         && approved.version_id == version
         && approved.settings.as_deref() == Some(settings_digest(&space.settings).as_str())
         && approved.secrets_revision == Some(space.secrets_revision)
@@ -209,7 +215,7 @@ pub fn approved_digest(approved: &Approved) -> Option<String> {
 /// the current one or an earlier one. While not, attaching an integration
 /// as the owner's approves the state the owner was shown.
 pub fn has_complete_approval(approved: &Approved, space: &Space) -> bool {
-    approved.by == Some(space.owner_id) && approved_digest(approved).is_some()
+    by_current_owner(approved, space) && approved_digest(approved).is_some()
 }
 
 /// Why the owner's token is withheld from a space.
@@ -302,7 +308,7 @@ pub fn after_change(
     part: Part,
     now: Millis,
 ) -> Option<Approved> {
-    if actor != space.owner_id {
+    if !space.owner.is_user(actor) {
         return None;
     }
     // Parts approved by someone else, a previous owner, are not this
@@ -397,7 +403,7 @@ pub fn everything_but_the_backend(
 /// backend, whose approval keeps no time: while it differs, the last move
 /// of the space is shown, whenever it was.
 pub fn approved_at(approved: &Approved, space: &Space, part: Part) -> Option<Millis> {
-    if approved.by != Some(space.owner_id) {
+    if !by_current_owner(approved, space) {
         return None;
     }
     match part {
@@ -417,7 +423,7 @@ pub async fn record<S: IntegrationRepo>(
     part: Part,
     now: Millis,
 ) -> StoreResult<()> {
-    if actor != space.owner_id {
+    if !space.owner.is_user(actor) {
         return Ok(());
     }
     let hub = store.space_hub(space.id).await?;
@@ -436,7 +442,7 @@ pub async fn record_first_deployment<S: IntegrationRepo>(
     part: Part,
     now: Millis,
 ) -> StoreResult<()> {
-    if actor != space.owner_id {
+    if !space.owner.is_user(actor) {
         return Ok(());
     }
     let hub = store.space_hub(space.id).await?;
@@ -449,7 +455,7 @@ pub async fn record_first_deployment<S: IntegrationRepo>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openseat_store::model::SpaceKind;
+    use openseat_store::model::{Owner, SpaceKind};
     use openseat_types::id::{SpaceId, UserId};
     use openseat_types::project::Visibility;
 
@@ -657,7 +663,7 @@ mod tests {
         assert!(is_approved(&unrecorded, &none, none.active_version_id));
         // An approval by anyone but the owner differs in every part.
         let mut other = none.clone();
-        other.owner_id = UserId::new();
+        other.owner = Owner::User(UserId::new());
         assert_eq!(
             differing(&unrecorded, &other),
             [Part::Version, Part::Settings, Part::Secrets, Part::Backend]
@@ -723,7 +729,7 @@ mod tests {
             kind: SpaceKind::Job,
             title: None,
             external: None,
-            owner_id: owner,
+            owner: Owner::User(owner),
             visibility: Visibility::Private,
             settings: SpaceSettings::default(),
             active_version_id: Some(VersionId::new()),
@@ -814,7 +820,7 @@ mod tests {
         let approved = everything(&space, owner, 1);
         assert!(is_approved(&approved, &space, space.active_version_id));
         // The space got another owner: the previous owner's approval lapses.
-        space.owner_id = UserId::new();
+        space.owner = Owner::User(UserId::new());
         assert!(!is_approved(&approved, &space, space.active_version_id));
         assert!(!view(&approved, &space, false).approved);
         assert_eq!(
@@ -937,7 +943,7 @@ mod tests {
         let mut space = space(previous);
         let approved = everything(&space, previous, 1);
         let owner = UserId::new();
-        space.owner_id = owner;
+        space.owner = Owner::User(owner);
         let after = after_change(&approved, &space, owner, Part::Secrets, 2).unwrap();
         assert_eq!(after.version_id, None);
         assert_eq!(after.settings, None);

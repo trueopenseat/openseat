@@ -5,7 +5,7 @@ use super::{
 };
 use crate::model::{
     DueNotify, Millis, NotifyCaps, NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed,
-    NotifyTold, NotifyWait, SpaceNotify,
+    NotifyTold, NotifyWait, Owner, SpaceNotify,
 };
 use crate::notify_body::{test, text};
 use crate::repo::{NotifyRepo, StoreError, StoreResult};
@@ -33,7 +33,7 @@ fn notify_from(row: &SqliteRow) -> StoreResult<SpaceNotify> {
         secret_ciphertext: get(row, "secret_ciphertext")?,
         on: word(row, "on_what", NotifyOn::parse)?,
         set_by: parsed_opt(row, "set_by")?,
-        owner_id: parsed(row, "owner_id")?,
+        owner: Owner::User(parsed(row, "owner_id")?),
         suspended,
         failures: get(row, "failures")?,
         next_attempt_at: get(row, "next_attempt_at")?,
@@ -162,11 +162,16 @@ pub(super) async fn enqueue_made_in(
     }
     // The owner's spaces together, then the Hub's: the oldest row of the
     // space that holds the most.
-    let owner = notify.owner_id.to_string();
+    // GX0: A2. What no account owns has no owner's cap yet: the space's own
+    // cap and the Hub's hold.
+    let owner = notify.owner.user().map(|user| user.to_string());
     for (limit, cause, scope) in [
-        (caps.owner, NotifyCap::Owner, Some(owner.as_str())),
+        (caps.owner, NotifyCap::Owner, owner.as_deref()),
         (caps.hub, NotifyCap::Hub, None),
     ] {
+        if cause == NotifyCap::Owner && scope.is_none() {
+            continue;
+        }
         loop {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM notify_outbox o
@@ -254,6 +259,7 @@ impl NotifyRepo for SqliteStore {
         wait: NotifyWait,
     ) -> StoreResult<SpaceNotify> {
         let id = notify.space_id.to_string();
+        let given = notify.owner.stored()?;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM spaces WHERE id = ?")
             .bind(&id)
@@ -265,7 +271,7 @@ impl NotifyRepo for SqliteStore {
         };
         // The owner the row is written for is the space's: a transfer made
         // meanwhile is a conflict (C30).
-        if owner != notify.owner_id.to_string() {
+        if owner != given {
             return Err(StoreError::Conflict);
         }
         let current: Option<i64> =
@@ -295,7 +301,7 @@ impl NotifyRepo for SqliteStore {
                 .bind(&notify.secret_ciphertext)
                 .bind(notify.on.as_str())
                 .bind(notify.set_by.map(|u| u.to_string()))
-                .bind(notify.owner_id.to_string())
+                .bind(&given)
                 .bind(notify.suspended.map(|s| s.as_str())),
                 &mut *tx,
             )
@@ -317,7 +323,7 @@ impl NotifyRepo for SqliteStore {
                 .bind(&notify.secret_ciphertext)
                 .bind(notify.on.as_str())
                 .bind(notify.set_by.map(|u| u.to_string()))
-                .bind(notify.owner_id.to_string())
+                .bind(&given)
                 .bind(notify.suspended.map(|s| s.as_str()))
                 .bind(&id),
                 &mut *tx,

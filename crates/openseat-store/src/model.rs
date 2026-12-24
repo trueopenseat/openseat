@@ -1,5 +1,6 @@
 //! Row types, shared by every implementation.
 
+use crate::repo::StoreError;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::deployments::DeploymentTrigger;
@@ -11,10 +12,12 @@ use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
+use openseat_types::galaxies::OwnerKind;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId,
-    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, InvalidId, MailId,
-    OutputId, RebuildId, RoleId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
+    ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, InvalidId,
+    MailId, OutputId, RebuildId, RoleId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId,
+    VersionId,
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::permissions::{Kind as PermKind, Perm, PermSet, RoleKind};
@@ -440,6 +443,53 @@ pub struct User {
     pub email_verified: bool,
 }
 
+/// What owns a space (galaxies, GX-5): every use of the owner decides what
+/// holds when it is no account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Owner {
+    User(UserId),
+    Galaxy(GalaxyId),
+    /// A kind this release does not know. No account is it, nothing runs
+    /// for it.
+    Unknown,
+}
+
+impl Owner {
+    pub fn kind(&self) -> OwnerKind {
+        match self {
+            Owner::User(_) => OwnerKind::User,
+            Owner::Galaxy(_) => OwnerKind::Galaxy,
+            Owner::Unknown => OwnerKind::Unknown,
+        }
+    }
+
+    /// The account, for a personal space. Every caller says what it does
+    /// with `None`.
+    pub fn user(&self) -> Option<UserId> {
+        match self {
+            Owner::User(id) => Some(*id),
+            Owner::Galaxy(_) | Owner::Unknown => None,
+        }
+    }
+
+    /// Whether this account is the owner as a person. False for every
+    /// account when a galaxy owns.
+    pub fn is_user(&self, user: UserId) -> bool {
+        self.user() == Some(user)
+    }
+
+    /// The text of the column `owner_id`: only an account can own what
+    /// this release stores.
+    pub(crate) fn stored(&self) -> Result<String, StoreError> {
+        match self {
+            Owner::User(id) => Ok(id.to_string()),
+            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::Invalid(
+                "this release stores only an account as an owner",
+            )),
+        }
+    }
+}
+
 /// A space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Space {
@@ -459,7 +509,7 @@ pub struct Space {
     /// The store gives the number when the space is inserted; the one
     /// given to [`crate::SpaceRepo::insert_space`] is ignored.
     pub external: Option<External>,
-    pub owner_id: UserId,
+    pub owner: Owner,
     pub visibility: Visibility,
     /// The settings the space itself sets, before defaults.
     pub settings: SpaceSettings,
@@ -1215,6 +1265,9 @@ pub struct AccessRule {
     pub space_id: SpaceId,
     pub principal: Principal,
     pub role: SpaceRole,
+    /// The rule counts only while its account is a member of the galaxy
+    /// that owns the space. This release stores no such rule.
+    pub galaxy_bound: bool,
 }
 
 /// An encrypted environment variable of a space.
@@ -1952,7 +2005,10 @@ pub struct Grant {
     /// The scopes the connection had when it was given.
     pub granted_scopes: Vec<String>,
     /// The space's owner when it was given.
-    pub owner_id: UserId,
+    pub owner: Owner,
+    /// The galaxy's control revision when it was given, for a galaxy's
+    /// space (GX-62). `None` for every grant this release stores.
+    pub control_revision: Option<i64>,
     pub granted_at: Millis,
     pub last_used_at: Option<Millis>,
 }
@@ -2842,7 +2898,7 @@ pub struct SpaceNotify {
     pub set_by: Option<UserId>,
     /// The space's owner when the row was set; counts the owner's cap
     /// (C29).
-    pub owner_id: UserId,
+    pub owner: Owner,
     /// Why it is suspended (C30), while it is.
     pub suspended: Option<NotifySuspended>,
     /// The space's wait: consecutive failures, when the next try is due,
@@ -3044,6 +3100,30 @@ mod environment_kind_tests {
                 known,
                 "{kind:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_user_is_an_account() {
+        let (a, b) = (UserId::new(), UserId::new());
+        let owner = Owner::User(a);
+        assert_eq!(owner.kind(), OwnerKind::User);
+        assert_eq!(owner.user(), Some(a));
+        assert!(owner.is_user(a));
+        assert!(!owner.is_user(b));
+        // A galaxy whose id is an account's is still no account.
+        let galaxy = Owner::Galaxy(GalaxyId::from_uuid(a.as_uuid()));
+        assert_eq!(galaxy.kind(), OwnerKind::Galaxy);
+        assert_eq!(Owner::Unknown.kind(), OwnerKind::Unknown);
+        for owner in [galaxy, Owner::Unknown] {
+            assert_eq!(owner.user(), None, "{owner:?}");
+            assert!(!owner.is_user(a), "{owner:?}");
+            assert!(!owner.is_user(b), "{owner:?}");
         }
     }
 }

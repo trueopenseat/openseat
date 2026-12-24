@@ -455,6 +455,7 @@ async fn grant(fixture: &Fixture, user: &str, role: SpaceRole) {
             space_id: space.id,
             principal: Principal::User(user.id),
             role,
+            galaxy_bound: false,
         })
         .await
         .unwrap();

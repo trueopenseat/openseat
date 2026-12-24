@@ -435,7 +435,7 @@ async fn check_space(
             return Err(fresh_sign_in_needed());
         }
     }
-    let facts = facts_of(p, held, subject.user_id == space.owner_id);
+    let facts = facts_of(p, held, space.owner.is_user(subject.user_id));
     let at = Where::Space(&space.name);
     let decided = if full {
         decide(need, &facts, at)
@@ -517,7 +517,7 @@ impl Caller {
         let subject = self.p.subject();
         let held =
             access::space_permissions(&subject, &SpaceAccess::of(&granted.space, &granted.rules));
-        self.facts(held, subject.user_id == granted.space.owner_id)
+        self.facts(held, granted.space.owner.is_user(subject.user_id))
     }
 
     /// The row of the request.

@@ -80,7 +80,11 @@ impl<S: Store> StoreRecipients<S> {
             return Ok(Vec::new());
         };
         if role == MailRole::Owner {
-            let owner = self.store.user(space.owner_id).await.map_err(db)?;
+            let Some(owner) = space.owner.user() else {
+                // GX0: A3. No account owns the space, so nobody is `owner`.
+                return Ok(Vec::new());
+            };
+            let owner = self.store.user(owner).await.map_err(db)?;
             // An owner whose server role this release does not know has no
             // access here, so it gets no mail as an owner.
             return Ok(owner
@@ -122,7 +126,7 @@ impl<S: Store> StoreRecipients<S> {
         let mut found: Vec<(String, Recipient)> = Vec::new();
         for user in named.values() {
             // The owner is the entry `owner`, not one of the others.
-            if user.id == space.owner_id {
+            if space.owner.is_user(user.id) {
                 continue;
             }
             let groups = self
@@ -425,6 +429,7 @@ mod tests {
             space_id: SpaceId::new(),
             principal,
             role,
+            galaxy_bound: false,
         };
         let rules = [
             rule(RulePrincipal::Group(group), SpaceRole::Viewer),
