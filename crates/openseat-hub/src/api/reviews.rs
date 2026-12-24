@@ -6651,6 +6651,13 @@ mod tests {
 
     #[test]
     fn every_change_needs_what_its_route_needs() {
+        const APART: [&str; 4] = [
+            "self_access",
+            "owner_approve",
+            "integration_attach",
+            "integration_detach",
+        ];
+        let mut apart = 0;
         let mut seen = 0;
         for (route, w) in changes() {
             let Words::Of(_, kinds) = w else { continue };
@@ -6674,7 +6681,12 @@ mod tests {
                 match (route_needs, needs) {
                     (Need::Space(a), ChangeNeed::Space(b)) => assert_eq!(a, b, "{name}"),
                     (Need::Server(a), ChangeNeed::Server(b)) => assert_eq!(a, b, "{name}"),
-                    (Need::OwnerPerson { .. }, ChangeNeed::Owner(_)) => {}
+                    // Four kinds ask something else than their routes: each
+                    // is written out in the test after this one.
+                    (Need::OwnerPerson { .. }, ChangeNeed::Owner(_)) => {
+                        assert!(APART.contains(name), "{name}");
+                        apart += 1;
+                    }
                     (a, b) => panic!("{name}: the route needs {a:?}, the review {b:?}"),
                 }
                 // The agreement asks the same.
@@ -6692,6 +6704,7 @@ mod tests {
             }
         }
         assert_eq!(seen, ALL_KINDS.len());
+        assert_eq!(apart, APART.len());
         // One update may hold settings and the access to its own state.
         let both = Stored::Settings {
             settings: Some(SpaceSettings::default()),
@@ -6707,6 +6720,64 @@ mod tests {
                 ChangeNeed::Owner(Perm::SpaceAccessManage)
             ]
         );
+    }
+
+    /// Where the preparation of a review asks something else than the route
+    /// of the change: what each asks, written out, so that a change of
+    /// either is seen here. The agreement calls the route's own handler, so
+    /// the route's need holds there too.
+    #[test]
+    fn four_changes_ask_something_else_than_their_routes() {
+        let row = |name: &str| table().iter().find(|e| e.name == name).expect("a row");
+        let owner = |scope| Need::OwnerPerson { scope };
+        let review = |name: &str| need_of(&change_of_kind(name));
+
+        // The route: the owner in person, by a credential that reaches
+        // `space.deploy`. The review: `space.access.manage`.
+        for (name, route) in [
+            (
+                "self_access",
+                row("t_spaces::UPDATE")
+                    .case("self access")
+                    .expect("the case"),
+            ),
+            ("owner_approve", row("t_hub::APPROVE").need),
+        ] {
+            assert_eq!(route, owner(Perm::SpaceDeploy), "{name}");
+            assert_eq!(
+                review(name),
+                ChangeNeed::Owner(Perm::SpaceAccessManage),
+                "{name}"
+            );
+        }
+
+        // The route asks by the kind of the integration; the review asks
+        // the same of both kinds: the owner, with `space.deploy`.
+        let manage = Perm::ServerIntegrationsManage;
+        for (name, route, service) in [
+            (
+                "integration_attach",
+                row("t_hub::ATTACH"),
+                Need::Server(manage),
+            ),
+            (
+                "integration_detach",
+                row("t_hub::DETACH"),
+                Need::OwnerOrServer {
+                    space: Perm::SpaceDeploy,
+                    server: manage,
+                },
+            ),
+        ] {
+            assert_eq!(route.need, owner(Perm::SpaceDeploy), "{name}");
+            assert_eq!(
+                route.case("personal"),
+                Some(owner(Perm::SpaceDeploy)),
+                "{name}"
+            );
+            assert_eq!(route.case("service"), Some(service), "{name}");
+            assert_eq!(review(name), ChangeNeed::Owner(Perm::SpaceDeploy), "{name}");
+        }
     }
 
     #[test]

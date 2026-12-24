@@ -3034,7 +3034,22 @@ fn the_words_of_a_role_make_free_text_visible() {
 
 // ------------------------------------------ what the review of AC7 found
 
+/// A Hub where a group may hold `admin`.
+fn world_where_groups_hold_admin() -> World {
+    let hub = PlainHub::start(&format!("{ON}[auth]\ngroups_may_hold_admin = true\n"));
+    let cookie = hub.cookie_of("admin");
+    let token = token_of(&hub, &cookie, "admin-1");
+    World { hub, cookie, token }
+}
+
 impl World {
+    /// The role of a group set by the administrator, through a review.
+    fn set_group_role(&self, group: &str, role: &str) {
+        let id = self.prepared(json!({ "kind": "group_role", "name": group, "role": role }));
+        let done = self.agree(&id, group);
+        assert_eq!(done.status, 303, "{}", done.text());
+    }
+
     /// An account with this server role: its cookie and a dashboard token.
     fn holder_of(&self, name: &str, role: &str) -> (String, String) {
         let _ = self.hub.person(name, "viewer");
@@ -3281,6 +3296,162 @@ fn a_member_changed_in_between_refuses_the_role_of_the_group() {
     w.swap_member("team", "ned", "pat");
     w.refused_as_changed(&id, "team", "a group with another member");
     assert_eq!(w.role_of_group("team"), Value::Null);
+}
+
+#[test]
+fn a_group_gets_admin_where_the_configuration_allows_it() {
+    let w = world_where_groups_hold_admin();
+    let _ = w.hub.person("mia", "viewer");
+    w.hub.group("admins", &["mia"]);
+    let id = w.prepared(json!({ "kind": "group_role", "name": "admins", "role": "admin" }));
+    let text = w.page(&id).text();
+    for words in [
+        "The group admins gets the server role admin.",
+        "Its 1 member holds it at once.",
+        "Every member becomes an administrator.",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    assert_eq!(w.agree(&id, "admins").status, 303);
+    assert_eq!(w.role_of_group("admins"), "admin");
+    // The member holds what an administrator holds.
+    let mia = token_of(&w.hub, &w.hub.cookie_of("mia"), "mia-1");
+    let role = json!({ "kind": "space", "name": "mine", "permissions": ["space.open"] });
+    let made = w.prepare_by(&mia, &json!({ "kind": "role_create", "role": role }));
+    assert_eq!(made.status, 201, "{}", made.text());
+}
+
+/// DB-37: nobody leaves `admin` by a review of a group that gives it to
+/// them, prepared or agreed to.
+#[test]
+fn an_administrator_by_a_group_does_not_lock_themselves_out_by_a_review_of_it() {
+    let w = world_where_groups_hold_admin();
+    let (cookie, token) = w.holder_of("adm2", "admin");
+    w.hub.group("admins", &["adm2"]);
+    w.set_group_role("admins", "admin");
+    let changes = [
+        json!({ "kind": "group_role", "name": "admins", "role": null }),
+        json!({ "kind": "group_role", "name": "admins", "role": "publisher" }),
+        json!({ "kind": "group_delete", "name": "admins" }),
+    ];
+    // While the account holds `admin` itself it may.
+    let ids: Vec<String> = changes.iter().map(|c| w.prepared_by(&token, c)).collect();
+    w.give_role("adm2", "viewer");
+    for (change, id) in changes.iter().zip(&ids) {
+        let failed = agree(&w.hub, &cookie, id, PASSWORD, "admins");
+        assert_eq!(failed.status, 409, "{change}: {}", failed.text());
+        assert_eq!(w.outcome(id), "user.self_lockout", "{change}");
+        let reply = w.prepare_by(&token, change);
+        assert_eq!(reply.status, 409, "{change}: {}", reply.text());
+        assert_eq!(code_of(&reply), "user.self_lockout", "{change}");
+    }
+    assert_eq!(w.role_of_group("admins"), "admin");
+}
+
+/// One change of each of the four kinds of roles, with the name to type and
+/// the permission it needs.
+fn role_changes(w: &World) -> [(Value, &'static str, &'static str); 4] {
+    w.make_deployer();
+    let _ = w.hub.person("vwr", "viewer");
+    w.hub.group("team", &["vwr"]);
+    [
+        (
+            json!({ "kind": "role_create", "role": {
+                "kind": "space", "name": "fresh", "permissions": ["space.open"]
+            } }),
+            "fresh",
+            "server.roles.manage",
+        ),
+        (
+            json!({
+                "kind": "role_update", "role_kind": "space", "name": "deployer", "revision": 1,
+                "update": { "permissions": ["space.open"] }
+            }),
+            "deployer",
+            "server.roles.manage",
+        ),
+        (
+            json!({ "kind": "role_delete", "role_kind": "space", "name": "deployer" }),
+            "deployer",
+            "server.roles.manage",
+        ),
+        (
+            json!({ "kind": "group_role", "name": "team", "role": "viewer" }),
+            "team",
+            "server.groups.manage",
+        ),
+    ]
+}
+
+#[test]
+fn the_reviews_of_roles_need_a_fresh_sign_in() {
+    let w = world();
+    let changes = role_changes(&w);
+    for (mark, age, ok) in [
+        ('a', Some(16 * MINUTE), false),
+        ('b', None, false),
+        ('c', Some(14 * MINUTE), true),
+    ] {
+        let cookie = cookie_aged(&w.hub, "admin", mark, age);
+        let token = token_of(&w.hub, &cookie, &format!("t-{mark}"));
+        for (change, _, _) in &changes {
+            let reply = w.prepare_by(&token, change);
+            if ok {
+                assert_eq!(reply.status, 201, "{change}: {}", reply.text());
+            } else {
+                assert_eq!(reply.status, 403, "{change}: {}", reply.text());
+                assert_eq!(code_of(&reply), "auth.fresh_signin_required", "{change}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_permission_lost_before_the_agreement_makes_none_of_the_changes_of_roles() {
+    let w = world();
+    let changes = role_changes(&w);
+    let (cookie, token) = w.holder_of("adm2", "admin");
+    let ids: Vec<String> = changes
+        .iter()
+        .map(|(change, _, _)| w.prepared_by(&token, change))
+        .collect();
+    w.give_role("adm2", "viewer");
+    for ((change, name, perm), id) in changes.iter().zip(&ids) {
+        let failed = agree(&w.hub, &cookie, id, PASSWORD, name);
+        assert_eq!(failed.status, 403, "{change}: {}", failed.text());
+        assert!(failed.text().contains(perm), "{change}: {}", failed.text());
+        assert_eq!(w.outcome(id), "auth.forbidden", "{change}");
+    }
+    assert_eq!(w.role("space", "fresh"), Value::Null);
+    assert_eq!(w.role("space", "deployer")["revision"], 1);
+    assert_eq!(w.role_of_group("team"), Value::Null);
+}
+
+#[test]
+fn a_page_lists_a_hundred_tokens_and_counts_the_rest() {
+    let w = world();
+    let _ = w.hub.person("pub-owner", "publisher");
+    w.add_space("sales", openseat_types::project::Visibility::Private);
+    w.make_deployer();
+    for n in 0..101 {
+        w.follower(&format!("t-{n:03}"), "deployer");
+    }
+    let delete = json!({ "kind": "role_delete", "role_kind": "space", "name": "deployer" });
+    let id = w.prepared(delete.clone());
+    let text = w.page(&id).text();
+    assert!(text.contains("These 101 tokens are revoked: "), "{text}");
+    assert!(text.contains(", and 1 more."), "{text}");
+    assert_eq!(text.matches(" of admin").count(), 100, "{text}");
+    // One more, beyond those the page lists, is seen by the count.
+    w.follower("late", "deployer");
+    w.refused_as_changed(&id, "deployer", "a delete after one more token");
+    let id = w.prepared(delete);
+    assert_eq!(w.agree(&id, "deployer").status, 303);
+    let left = w.labels_of_tokens();
+    assert!(
+        !left.iter().any(|l| l.starts_with("t-") || l == "late"),
+        "{left:?}"
+    );
 }
 
 /// Who may delete an integration does not read the names of private spaces
