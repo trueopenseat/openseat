@@ -869,7 +869,9 @@ impl PgStore {
 
     /// Runs a read on a connection of the pool, under the client-side
     /// timeout; a connection that does not answer in time is dropped.
-    async fn rows(&self, query: Query<'_>) -> StoreResult<Vec<PgRow>> {
+    /// A statement kept from before the schema changed is made anew, once.
+    async fn rows(&self, mut query: Query<'_>) -> StoreResult<Vec<PgRow>> {
+        use sqlx::Execute;
         // One limit over the wait for a connection and the read (C58(5)).
         let started = tokio::time::Instant::now();
         let late = || {
@@ -882,7 +884,23 @@ impl PgStore {
             .await
             .map_err(|_| late())??;
         let left = self.client_timeout().saturating_sub(started.elapsed());
-        let answered = tokio::time::timeout(left, query.fetch_all(&mut *conn)).await;
+        let arguments = query
+            .take_arguments()
+            .map_err(|e| map_error(sqlx::Error::Encode(e)))?
+            .unwrap_or_default();
+        let text = query.sql();
+        let same = |arguments: PgArguments| sqlx::query_with(text, arguments);
+        let answered = tokio::time::timeout(left, async {
+            let first = same(arguments.clone()).fetch_all(&mut *conn).await;
+            match first {
+                Err(e) if matches!(classify(&e), Failure::Retry(sqlstate::CHANGED_PLAN)) => {
+                    sqlx::Connection::clear_cached_statements(&mut *conn).await?;
+                    same(arguments).fetch_all(&mut *conn).await
+                }
+                read => read,
+            }
+        })
+        .await;
         match answered {
             Ok(rows) => rows.map_err(map_error),
             Err(_) => {
@@ -937,6 +955,11 @@ pub(crate) fn sql<'q>(text: &'static str) -> Query<'q> {
 pub(crate) mod sqlstate {
     pub const SERIALIZATION_FAILURE: &str = "40001";
     pub const DEADLOCK: &str = "40P01";
+    /// A statement kept on a connection whose columns a change of the
+    /// schema changed, as `SELECT *` (galaxies, GX0): "cached plan must
+    /// not change result type". No statement of the store meets the
+    /// code's other meanings.
+    pub const CHANGED_PLAN: &str = "0A000";
     pub const UNIQUE: &str = "23505";
     pub const FOREIGN_KEY: &str = "23503";
     pub const NUL_IN_TEXT: &str = "22021";
@@ -1110,7 +1133,8 @@ fn unique_error(constraint: Option<&str>) -> StoreError {
 pub(crate) enum Failure {
     /// The store's answer.
     Store(StoreError),
-    /// The transaction may be run again: `40001` or `40P01` (C17).
+    /// The transaction may be run again: `40001` or `40P01` (C17), or
+    /// `0A000` once the connection's kept statements are gone.
     Retry(&'static str),
     /// The connection failed; nothing more is known.
     Connection(String),
@@ -1137,6 +1161,7 @@ pub(crate) fn classify(e: &sqlx::Error) -> Failure {
             match code.as_str() {
                 SERIALIZATION_FAILURE => Failure::Retry(SERIALIZATION_FAILURE),
                 DEADLOCK => Failure::Retry(DEADLOCK),
+                CHANGED_PLAN => Failure::Retry(CHANGED_PLAN),
                 UNIQUE => Failure::Store(unique_error(db.constraint())),
                 FOREIGN_KEY => Failure::Store(StoreError::InUse),
                 NUL_IN_TEXT => {
@@ -1218,6 +1243,11 @@ fn other_kind(e: &sqlx::Error) -> &'static str {
 pub(crate) fn map_error(e: sqlx::Error) -> StoreError {
     match classify(&e) {
         Failure::Store(e) => e,
+        Failure::Retry(sqlstate::CHANGED_PLAN) => StoreError::Unavailable(
+            "a statement does not fit the schema, which changed since it was prepared (SQLSTATE \
+             0A000)"
+                .to_owned(),
+        ),
         Failure::Retry(code) => StoreError::Unavailable(format!(
             "the database could not serialise a statement (SQLSTATE {code})"
         )),
@@ -1237,6 +1267,31 @@ where
     I: sqlx::ColumnIndex<PgRow>,
 {
     row.try_get(column).map_err(map_error)
+}
+
+/// Reads a column that a newer release added: `None` while the table does
+/// not have it.
+pub(crate) fn get_added<'r, T>(row: &'r PgRow, column: &str) -> StoreResult<Option<T>>
+where
+    Option<T>: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+{
+    match row.try_get(column) {
+        Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
+        read => read.map_err(map_error),
+    }
+}
+
+/// The owner recorded in a row of a space (a grant, its notification): the
+/// columns `owner_kind`, which a newer release added, and `owner_id`.
+pub(crate) fn recorded_owner(row: &PgRow) -> StoreResult<crate::model::Owner> {
+    use crate::model::{Owner, note_unknown_owner};
+    let kind: Option<String> = get_added(row, "owner_kind")?;
+    let id: String = get(row, "owner_id")?;
+    let owner = Owner::from_kind(kind.as_deref(), &id).ok_or_else(|| corrupt("owner_id"))?;
+    if owner == Owner::Unknown {
+        note_unknown_owner(parsed(row, "space_id")?);
+    }
+    Ok(owner)
 }
 
 /// Reads a text column and parses it.

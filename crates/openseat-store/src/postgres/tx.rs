@@ -14,7 +14,8 @@
 //!
 //! The body runs in a transaction at READ COMMITTED, and again from the
 //! start when the server answers `40001` or `40P01` (at most five times,
-//! with a random wait of 5 to 100 ms), or once more on a new connection
+//! with a random wait of 5 to 100 ms) or `0A000`, a statement kept from
+//! before the schema changed, or once more on a new connection
 //! when the connection failed before `COMMIT` was sent. A connection that
 //! fails while `COMMIT` is under way leaves the outcome unknown: the answer
 //! is `Unavailable`, "outcome unknown". An error that carries a SQLSTATE
@@ -24,11 +25,12 @@
 
 use super::leases::{MEMBER_GATE_ALONE, MEMBER_GATE_SHARED, STALLED_WRITER};
 use super::members::{LOCK_PLACEMENT, PLACE_PLACEMENT};
+use super::sqlstate::CHANGED_PLAN;
 use super::{Failure, PgStore, Query, classify};
 use crate::repo::{StoreError, StoreResult};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnection, PgRow};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Connection, Postgres, Transaction};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -116,6 +118,8 @@ pub(crate) struct Attempt<'s> {
     method: &'static str,
     tries: u32,
     reconnected: bool,
+    /// The connection to run on next, when it is to be the same one.
+    kept: Option<sqlx::pool::PoolConnection<Postgres>>,
     /// One deadline over the whole call (C42, C58(5)): the wait for a
     /// connection, each transaction, the waits between tries and the one
     /// reconnect, so that no call takes longer than the client's limit.
@@ -129,6 +133,7 @@ impl<'s> Attempt<'s> {
             method,
             tries: 0,
             reconnected: false,
+            kept: None,
             deadline: tokio::time::Instant::now() + store.client_timeout(),
         }
     }
@@ -148,6 +153,9 @@ impl<'s> Attempt<'s> {
 
     pub(crate) async fn connection(&mut self) -> StoreResult<sqlx::pool::PoolConnection<Postgres>> {
         self.tries += 1;
+        if let Some(conn) = self.kept.take() {
+            return Ok(conn);
+        }
         match tokio::time::timeout(self.remaining(), self.store.connection()).await {
             Ok(conn) => conn,
             Err(_) => Err(self.late()),
@@ -159,7 +167,7 @@ impl<'s> Attempt<'s> {
         &mut self,
         ran: Result<TxResult<T>, tokio::time::error::Elapsed>,
         committing: &AtomicBool,
-        conn: sqlx::pool::PoolConnection<Postgres>,
+        mut conn: sqlx::pool::PoolConnection<Postgres>,
     ) -> ControlFlow<StoreResult<T>> {
         let committing = committing.load(Ordering::SeqCst);
         match ran {
@@ -173,6 +181,17 @@ impl<'s> Attempt<'s> {
                         "`{}` failed {MAX_TRIES} times on SQLSTATE {code}",
                         self.method
                     ))));
+                }
+                if code == CHANGED_PLAN {
+                    // Other connections of the pool hold the same old
+                    // statement: this one, without it, runs next.
+                    match tokio::time::timeout(self.remaining(), conn.clear_cached_statements())
+                        .await
+                    {
+                        Ok(Ok(())) => self.kept = Some(conn),
+                        Ok(Err(_)) | Err(_) => drop(conn.detach()),
+                    }
+                    return ControlFlow::Continue(());
                 }
                 drop(conn);
                 let wait = backoff();
@@ -356,6 +375,48 @@ impl<'c> Tx<'c> {
         }
         self.reached(Point::AfterGuard).await;
         Ok(())
+    }
+
+    /// Takes a space's own guard, as `guard_row` does, and refuses the
+    /// write when the space's stored owner is no account (galaxies, DL-4):
+    /// `query` is `LOCK_SPACE` or `LOCK_SPACE_TO_DELETE`. A space that is
+    /// not there is the write's to answer.
+    pub(crate) async fn guard_personal(&mut self, query: Query<'_>) -> TxResult<()> {
+        self.lock_personal(query).await?;
+        self.reached(Point::AfterGuard).await;
+        Ok(())
+    }
+
+    /// As [`Tx::guard_personal`], for a write whose guard goes on with
+    /// another lock.
+    pub(crate) async fn lock_personal(&mut self, query: Query<'_>) -> TxResult<()> {
+        if self.lock_owned(query).await? {
+            Ok(())
+        } else {
+            Err(StoreError::SpaceElsewhere.into())
+        }
+    }
+
+    /// Takes a space's own guard, as [`Tx::guard_personal`] does, for a
+    /// write of the clean-up, which leaves a space it may not change:
+    /// answers false for a space whose stored owner is no account.
+    pub(crate) async fn guard_if_personal(&mut self, query: Query<'_>) -> TxResult<bool> {
+        let personal = self.lock_owned(query).await?;
+        self.reached(Point::AfterGuard).await;
+        Ok(personal)
+    }
+
+    /// Locks a space and answers whether an account owns it; true for one
+    /// that is not there.
+    async fn lock_owned(&mut self, query: Query<'_>) -> TxResult<bool> {
+        if self.unguarded() {
+            return Ok(true);
+        }
+        self.note(sqlx::Execute::sql(&query));
+        match query.fetch_optional(&mut *self.tx).await? {
+            Some(row) => Ok(super::get(&row, "personal")?),
+            None => Ok(true),
+        }
     }
 
     /// Takes a row guard, as `guard_row` does, that locks several rows

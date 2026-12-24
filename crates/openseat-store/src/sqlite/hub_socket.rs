@@ -5,7 +5,7 @@
 use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
 };
-use crate::model::{Approved, Attachment, Grant, Millis, Owner, Space, SpaceHub};
+use crate::model::{Approved, Attachment, Grant, Millis, Space, SpaceHub};
 use crate::repo::{StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
@@ -32,8 +32,8 @@ fn grant_from(row: &SqliteRow) -> StoreResult<Grant> {
         integration_id: parsed(row, "integration_id")?,
         account_id: get(row, "account_id")?,
         granted_scopes: json(row, "granted_scopes")?,
-        owner: Owner::User(parsed(row, "owner_id")?),
-        control_revision: None,
+        owner: super::recorded_owner(row)?,
+        control_revision: super::get_added(row, "control_revision")?,
         granted_at: get(row, "granted_at")?,
         last_used_at: get(row, "last_used_at")?,
     })
@@ -86,6 +86,7 @@ impl SqliteStore {
 
     pub(super) async fn hub_put_attachment(&self, a: &Attachment) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &a.space_id.to_string()).await?;
         if a.attached_as == AttachedAs::Owner {
             // Following and the owner's token do not go together (C14).
             let followed = fetch_opt(
@@ -146,6 +147,7 @@ impl SqliteStore {
         integration: IntegrationId,
     ) -> StoreResult<bool> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         execute(
             sqlx::query("DELETE FROM grants WHERE space_id = ? AND integration_id = ?")
                 .bind(space.to_string())
@@ -170,6 +172,7 @@ impl SqliteStore {
 
     pub(super) async fn hub_owner_changed(&self, space: SpaceId) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         execute(
             sqlx::query("DELETE FROM grants WHERE space_id = ?").bind(space.to_string()),
             &mut *tx,
@@ -243,7 +246,11 @@ impl SqliteStore {
 
     pub(super) async fn hub_put_grant(&self, g: &Grant) -> StoreResult<()> {
         let owner = g.owner.stored()?;
+        if g.control_revision.is_some() {
+            return Err(StoreError::Invalid(crate::model::NEWER_VALUE_NOT_WRITTEN));
+        }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &g.space_id.to_string()).await?;
         // What the viewer agreed to must still hold, in the same
         // transaction: a detach, a disconnect or another account that
         // came in between leaves no grant behind (B10).
@@ -345,6 +352,7 @@ impl SqliteStore {
         on: bool,
         now: Millis,
     ) -> StoreResult<()> {
+        self.refuse_elsewhere(space).await?;
         execute(
             sqlx::query(
                 "INSERT INTO space_hub (space_id, updated_at, revision, self_access)
@@ -367,6 +375,7 @@ impl SqliteStore {
         self_access: Option<bool>,
     ) -> StoreResult<Space> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.id.to_string()).await?;
         let old = super::spaces::stored_settings(&mut tx, &space.id.to_string()).await?;
         let changed = execute(
             sqlx::query(
@@ -427,6 +436,7 @@ impl SqliteStore {
         a: &Approved,
         now: Millis,
     ) -> StoreResult<()> {
+        self.refuse_elsewhere(space).await?;
         execute(
             sqlx::query(
                 "INSERT INTO space_hub (space_id, updated_at, revision, approved_version_id,

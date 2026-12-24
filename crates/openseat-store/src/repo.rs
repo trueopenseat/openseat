@@ -52,8 +52,8 @@ use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId, OutputId,
-    RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
+    ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId,
+    OutputId, RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::permissions::RoleKind;
 use openseat_types::{Error, ErrorCode};
@@ -106,6 +106,10 @@ pub enum StoreError {
     /// The Hub holds as many records of this kind as it allows (§11 of the
     /// design of roles). Nothing is written.
     TooMany,
+    /// The space is owned by no account: by a galaxy, or in a way this
+    /// release does not know. Only a newer release changes it (galaxies,
+    /// DL-4). Nothing is written.
+    SpaceElsewhere,
 }
 
 /// How the text of `Unavailable` begins for a stored value that does not
@@ -163,6 +167,10 @@ impl fmt::Display for StoreError {
             StoreError::TooMany => {
                 f.write_str("there are as many records of this kind as the Hub allows")
             }
+            StoreError::SpaceElsewhere => f.write_str(
+                "the space belongs to no account, and this release of the Hub does not change \
+                 such a space; a newer release does",
+            ),
         }
     }
 }
@@ -277,6 +285,7 @@ impl From<StoreError> for Error {
             StoreError::HeldElsewhere(_) => ErrorCode::StorageDatabaseInUse,
             StoreError::UidOutsideRange(_) => ErrorCode::BackendRuntimeRefused,
             StoreError::TooMany => ErrorCode::RequestInvalid,
+            StoreError::SpaceElsewhere => ErrorCode::NodeSpaceElsewhere,
         };
         Error::new(code, e.to_string())
     }
@@ -403,7 +412,9 @@ pub trait RoleRepo: Send + Sync {
     /// Deletes a role, and answers the new access revision and the tokens
     /// it revoked. A role that does not exist is already deleted: nothing
     /// moves. A seeded role is
-    /// not deleted. A role that another role names, or that is held (by an
+    /// not deleted. A role that another role names (as its reach, as its
+    /// role on every space, or, in a newer schema, as the role a galaxy's
+    /// role gives on its spaces), or that is held (by an
     /// account or a group, or by a rule) is refused with
     /// [`StoreError::InUse`], unless `replace_with` names another role of
     /// the kind: then what holds it holds the replacement from the same
@@ -965,6 +976,10 @@ pub trait SpaceRepo: Send + Sync {
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     /// All spaces, ordered by name.
     fn list_spaces(&self) -> impl Future<Output = StoreResult<Vec<Space>>> + Send;
+    /// The name of a galaxy of a newer release; `None` when the table or
+    /// the row is not there.
+    fn galaxy_name(&self, id: GalaxyId)
+    -> impl Future<Output = StoreResult<Option<String>>> + Send;
     /// Stores `space` if its `revision` is the stored one. A write that
     /// changes the active version to one that is not a stored version of
     /// the space is refused with [`StoreError::NotFound`], checked in the
@@ -1295,7 +1310,9 @@ pub trait DeploymentRepo: Send + Sync {
         proves: &crate::model::Proves<'_>,
     ) -> impl Future<Output = StoreResult<Deployment>> + Send;
     /// Deletes a version, and clears it from the deployments that produced
-    /// it. [`StoreError::InUse`] if it is the active version of its space.
+    /// it. [`StoreError::InUse`] if it is the active version of its space,
+    /// or if the space is owned by no account: whoever clears up keeps the
+    /// version then, as an active one, and tries again without an error.
     /// Does nothing if it does not exist.
     fn delete_version(
         &self,
@@ -2094,7 +2111,8 @@ pub trait RunRepo: Send + Sync {
 
     /// Deletes the finished runs of a space beyond the newest `keep`
     /// runs, except those that produced an output that is still stored.
-    /// Returns the ids of the deleted runs, whose logs can go.
+    /// Returns the ids of the deleted runs, whose logs can go: none for a
+    /// space owned by no account.
     fn prune_runs(
         &self,
         space: SpaceId,
@@ -2272,7 +2290,8 @@ pub trait RunRepo: Send + Sync {
         refresh: &[Run],
     ) -> impl Future<Output = StoreResult<Activated>> + Send;
 
-    /// Deletes an output that is not current. `InUse` if it is.
+    /// Deletes an output that is not current. `InUse` if it is, or if its
+    /// space is owned by no account: the caller keeps the files then.
     fn delete_output(&self, id: OutputId) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Records a unit that may still be running though its run is over,
@@ -3219,7 +3238,8 @@ pub trait VariantRepo: Send + Sync {
     /// files of the outputs are the caller's to remove. A store that
     /// purges one space at a time returns what it purged even when a
     /// later space fails, and gives the error only when nothing was
-    /// purged; the space that failed is purged at a later call.
+    /// purged; the space that failed is purged at a later call. A space
+    /// owned by no account is left as it is.
     fn purge_gone_variants(
         &self,
         now: Millis,
@@ -3749,6 +3769,13 @@ mod tests {
         assert_eq!(e.code, ErrorCode::StorageDatabaseUnsupported);
         let e = Error::from(StoreError::HeldElsewhere("the hub lease".to_owned()));
         assert_eq!(e.code, ErrorCode::StorageDatabaseInUse);
+    }
+
+    #[test]
+    fn a_write_on_a_space_no_account_owns_is_elsewhere_and_no_bad_request() {
+        let e = Error::from(StoreError::SpaceElsewhere);
+        assert_eq!(e.code, ErrorCode::NodeSpaceElsewhere);
+        assert_eq!(e.code.http_status(), Some(503));
     }
 
     #[test]

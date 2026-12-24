@@ -2,24 +2,31 @@
 
 use super::accounts::LOCK_USER;
 use super::tx::{End, Tx, TxResult};
-use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql};
+use super::{PgStore, corrupt, get, get_added, parsed, parsed_opt, repeated_insert, sql};
 use crate::model::{
     AccessRule, External, Millis, Owner, Principal, Secret, SecretChange, Space, SpaceKind,
-    SpaceRole, StoredUid,
+    SpaceRole, StoredUid, note_unknown_owner,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
-use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
+use openseat_types::id::{AddressId, EventId, GalaxyId, SpaceId, UserId, VersionId};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use sqlx::postgres::PgRow;
 
 /// The guard of every transaction that reads or writes what a space owns
 /// (kind S): its row, `FOR NO KEY UPDATE`, which does not hold back rows
-/// that refer to it.
-pub(crate) const LOCK_SPACE: &str = "SELECT 1 FROM spaces WHERE id = $1 FOR NO KEY UPDATE";
+/// that refer to it. It answers whether an account owns the space, for the
+/// writes that refuse any other owner (`Tx::guard_personal`). `galaxy_id`
+/// is a newer release's column, so it is read from the row as JSON, where a
+/// column that is missing is null.
+pub(crate) const LOCK_SPACE: &str =
+    "SELECT owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL AS personal
+     FROM spaces WHERE id = $1 FOR NO KEY UPDATE";
 /// The guard of a space deleted (kind P): `FOR UPDATE` also holds back
 /// every new row that would refer to it.
-pub(crate) const LOCK_SPACE_TO_DELETE: &str = "SELECT 1 FROM spaces WHERE id = $1 FOR UPDATE";
+pub(crate) const LOCK_SPACE_TO_DELETE: &str =
+    "SELECT owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL AS personal
+     FROM spaces WHERE id = $1 FOR UPDATE";
 /// The compare-and-set of a change of secrets: it raises the space's
 /// revisions and locks its row, which the transaction's guard holds
 /// already (kind S).
@@ -92,14 +99,27 @@ pub(super) fn kind_text(space: &Space) -> &'static str {
     }
 }
 
+/// The owner a space's row holds. The column `galaxy_id` is a newer
+/// release's: without it every owner is an account.
+pub(super) fn owner_from(row: &PgRow) -> StoreResult<Owner> {
+    let owner: Option<String> = get(row, "owner_id")?;
+    let galaxy: Option<String> = get_added(row, "galaxy_id")?;
+    Owner::from_columns(owner.as_deref(), galaxy.as_deref()).ok_or_else(|| corrupt("owner_id"))
+}
+
 pub(super) fn space_from(row: &PgRow) -> StoreResult<Space> {
+    let id: SpaceId = parsed(row, "id")?;
+    let owner = owner_from(row)?;
+    if owner == Owner::Unknown {
+        note_unknown_owner(id);
+    }
     let kind: String = get(row, "kind")?;
     let external_name: Option<String> = get(row, "external_name")?;
     let external_id: Option<i64> = get(row, "external_id")?;
     let visibility: String = get(row, "visibility")?;
     let settings: String = get(row, "settings")?;
     Ok(Space {
-        id: parsed(row, "id")?,
+        id,
         created_at: get(row, "created_at")?,
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
@@ -115,7 +135,7 @@ pub(super) fn space_from(row: &PgRow) -> StoreResult<Space> {
             (Some(name), Some(id)) => Some(External { name, id }),
             _ => None,
         },
-        owner: Owner::User(parsed(row, "owner_id")?),
+        owner,
         visibility: match visibility.as_str() {
             "private" => Visibility::Private,
             "all_users" => Visibility::AllUsers,
@@ -472,7 +492,7 @@ impl SpaceRepo for PgStore {
         with_retry!(self, "update_space", |tx| {
             // Every write of the active version is under the space's guard,
             // so that the version checked here is not deleted meanwhile.
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let stored = update_space_in(tx, space).await?;
             // The row is written from what a spec is built: an activation,
             // a change of settings, a new name or type. Its number moves
@@ -482,12 +502,31 @@ impl SpaceRepo for PgStore {
         })
     }
 
+    async fn galaxy_name(&self, id: GalaxyId) -> StoreResult<Option<String>> {
+        // The table is a newer release's.
+        let there = self
+            .fetch_one(
+                sql("SELECT to_regclass('galaxies') IS NOT NULL AS there"),
+                |row| get::<bool, _>(row, "there"),
+            )
+            .await?;
+        if !there {
+            return Ok(None);
+        }
+        self.fetch_opt(
+            sql("SELECT name FROM galaxies WHERE id = $1").bind(id.to_string()),
+            |row| get(row, "name"),
+        )
+        .await
+    }
+
     async fn delete_space(&self, id: SpaceId, revision: i64) -> StoreResult<()> {
         let id = id.to_string();
         with_retry!(self, "delete_space", |tx| {
             // The space locked to be deleted: no row that refers to it can
             // be inserted meanwhile.
-            tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE_TO_DELETE).bind(&id))
+                .await?;
             if revision_to_delete(tx, &id, revision).await?.is_none() {
                 return Ok(End::Rollback(()));
             }
@@ -635,7 +674,8 @@ fn access_rule_from(row: &PgRow) -> StoreResult<AccessRule> {
             _ => return Err(corrupt("principal_kind")),
         },
         role: SpaceRole::from_stored(&get::<String, _>(row, "role")?),
-        galaxy_bound: false,
+        // A column of a newer release.
+        galaxy_bound: get_added(row, "galaxy_bound")?.unwrap_or(false),
     })
 }
 
@@ -683,8 +723,13 @@ fn custom_keys(rules: &[AccessRule]) -> Vec<String> {
     keys
 }
 
-/// A rule whose role this release does not know is never written.
+/// A rule whose role this release does not know, or that is bound to a
+/// galaxy, is never written: the second would be stored as unbound, which
+/// gives more.
 fn refuse_unknown_rules(rules: &[AccessRule]) -> StoreResult<()> {
+    if rules.iter().any(|rule| rule.galaxy_bound) {
+        return Err(StoreError::Invalid(crate::model::NEWER_VALUE_NOT_WRITTEN));
+    }
     if rules.iter().any(|rule| rule.role == SpaceRole::Unknown) {
         return Err(StoreError::Invalid(crate::model::UNKNOWN_NOT_WRITTEN));
     }
@@ -719,6 +764,10 @@ impl AccessRepo for PgStore {
         refuse_unknown_rules(std::slice::from_ref(rule))?;
         let custom = custom_keys(std::slice::from_ref(rule));
         with_retry!(self, "put_access_rule", |tx| {
+            // The space's guard first, as every write of its rules takes it
+            // before the one of the roles.
+            tx.lock_personal(sql(LOCK_SPACE).bind(rule.space_id.to_string()))
+                .await?;
             tx.guard_keys_shared(&[super::roles::ROLES]).await?;
             super::roles::require_custom_role(tx, "space", &custom).await?;
             tx.execute(put_rule(rule)).await?;
@@ -729,6 +778,8 @@ impl AccessRepo for PgStore {
     async fn delete_access_rule(&self, space: SpaceId, principal: Principal) -> StoreResult<()> {
         let (kind, principal) = principal_columns(principal);
         with_retry!(self, "delete_access_rule", |tx| {
+            tx.guard_personal(sql(LOCK_SPACE).bind(space.to_string()))
+                .await?;
             tx.execute(
                 sql("DELETE FROM access_rules
                      WHERE space_id = $1 AND principal_kind = $2 AND principal_id = $3")
@@ -751,7 +802,7 @@ impl AccessRepo for PgStore {
         with_retry!(self, "replace_access_rules", |tx| {
             // Two replacements at once end as one of them, never as a
             // mixture.
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             tx.lock_keys_shared(&[super::roles::ROLES]).await?;
             super::roles::require_custom_role(tx, "space", &custom).await?;
             tx.execute(sql("DELETE FROM access_rules WHERE space_id = $1").bind(&id))
@@ -771,7 +822,7 @@ impl AccessRepo for PgStore {
         let id = space.id.to_string();
         let custom = custom_keys(rules);
         with_retry!(self, "write_access", |tx| {
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             tx.lock_keys_shared(&[super::roles::ROLES]).await?;
             super::roles::require_custom_role(tx, "space", &custom).await?;
             let stored = update_space_in(tx, space).await?;
@@ -868,7 +919,7 @@ impl PgStore {
             // The space's guard first, as every transaction that writes
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2).
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             // The space's own revision rises too, so that a writer holding
             // the space as it was cannot store the old `secrets_revision`
             // again.
@@ -986,7 +1037,8 @@ pub(crate) async fn delete_cascade_in(
     revision: i64,
     leaving: Option<super::remains::Leaving>,
 ) -> TxResult<bool> {
-    tx.guard_row(sql(LOCK_SPACE_TO_DELETE).bind(id)).await?;
+    tx.guard_personal(sql(LOCK_SPACE_TO_DELETE).bind(id))
+        .await?;
     if revision_to_delete(tx, id, revision).await?.is_none() {
         return Ok(false);
     }
