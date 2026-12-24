@@ -1,11 +1,12 @@
 // Administration (stages D4a and D4b, design §4 C7, §5): the Hub's users and
 // groups here, its integrations, backends and server reads in `server.ts`,
-// shown to an administrator only. The reads need a sign-in within the last 15
-// minutes: when the Hub says so (`auth.fresh_signin_required`) the browser goes
-// to the Hub's page that asks again, and comes back to this screen. Every
-// change is a review of the Hub's own (design §5, "Strong"): the dashboard
-// prepares it, with no space, and the Hub's page asks for the password and the
-// name. An account's one-time password is shown on that page, once.
+// each shown to a person with the permission it needs. The reads need a sign-in
+// within the last 15 minutes: when the Hub says so
+// (`auth.fresh_signin_required`) the browser goes to the Hub's page that asks
+// again, and comes back to this screen. Every change is a review of the Hub's
+// own (design §5, "Strong"): the dashboard prepares it, with no space, and the
+// Hub's page asks for the password and the name. An account's one-time password
+// is shown on that page, once.
 
 interface UserRow {
   name: string;
@@ -27,17 +28,7 @@ function roleWords(role: string): string {
   return role === "admin" ? "administrator" : role;
 }
 
-// Whether the signed-in person is an administrator, by what `GET /users/me`
-// said when the dashboard started. The screens below are not drawn for anyone
-// else, and the Hub refuses their calls all the same.
-let administrator = false;
 let signedInName = "";
-// The role of the signed-in person, as the Hub names it ("publisher", "admin").
-let signedInRole = "";
-
-function mayAdminister(): boolean {
-  return administrator;
-}
 
 // A button that sends the browser through the Hub's page that asks the person
 // to sign in again, and back to this screen.
@@ -69,30 +60,43 @@ async function adminReview(change: object, at: string, message: HTMLElement): Pr
   }
 }
 
-const ADMIN_PARTS: [string, string][] = [
-  ["users", "Users"],
-  ["groups", "Groups"],
-  ["integrations", "Integrations"],
-  ["backends", "Backends"],
-  ["nodes", "Nodes"],
-  ["images", "Images"],
-  ["types", "Content types"],
-  ["events", "Event log"],
-  ["status", "Server status"],
+// The parts of the administration in the order of the sidebar: its address, its
+// icon, its name and the permission that shows it.
+const ADMIN_PARTS: [string, IconName, string, ServerPermission][] = [
+  ["users", "user", "Users", "server.users.read"],
+  ["groups", "group", "Groups", "server.groups.read"],
+  ["roles", "key", "Roles", "server.roles.manage"],
+  ["integrations", "plug", "Integrations", "server.integrations.manage"],
+  ["backends", "server", "Backends", "server.status.read"],
+  ["nodes", "layers", "Nodes", "server.status.read"],
+  ["images", "gear", "Images", "server.status.read"],
+  ["types", "file", "Content types", "server.status.read"],
+  ["events", "list", "Event log", "server.events.read"],
+  ["status", "pulse", "Server status", "server.status.read"],
 ];
 
-async function adminScreen(mine: number, part: string): Promise<void> {
+// The part an address names, if there is one and the person may read it. An
+// address without a part names the first one they may.
+function adminPart(name: string | undefined): (typeof ADMIN_PARTS)[number] | undefined {
+  return ADMIN_PARTS.find(([key, , , perm]) => may(perm) && (!name || key === name));
+}
+
+// `rest` is the address after `#/admin`: the part, and what the part shows.
+async function adminScreen(mine: number, rest: string[]): Promise<void> {
   const view = root();
-  if (!mayAdminister()) {
+  const part = adminPart(rest[0])?.[0];
+  if (part === undefined) {
     notFound();
     return;
   }
   const body = h("div", null);
-  const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
   mount(view, h("h1", null, "Administration"), body);
-  switch (known) {
+  switch (part) {
     case "groups":
       await groupsScreen(mine, body);
+      break;
+    case "roles":
+      await rolesScreen(mine, body, rest.slice(1));
       break;
     case "integrations":
       await integrationsScreen(mine, body);

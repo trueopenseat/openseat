@@ -277,6 +277,8 @@ legend { font-weight: 560; padding: 0; margin-bottom: 4px; }
 .choice > input { margin-top: 3px; flex: none; }
 .choice > span { display: block; }
 .choice .nm { font-weight: 560; }
+.choice > :disabled + span { color: var(--os-app-mute); }
+.why { margin: 0 28px; }
 .picks { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .pick { display: inline-flex; align-items: center; min-height: 24px; }
 .panel details { margin: 10px 0; }

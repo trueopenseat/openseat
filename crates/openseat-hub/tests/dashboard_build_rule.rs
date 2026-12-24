@@ -1186,3 +1186,204 @@ fn an_empty_list_is_drawn_by_the_constructor() {
         );
     }
 }
+
+/// Names that decide by a role's name what a person may do.
+const BY_NAME: &[&str] = &[
+    "signedInRole",
+    "mayRun",
+    "isOwner",
+    "mayChange",
+    "mayAdminister",
+];
+
+/// The files that still ask for a role by name. Each leaves the list with the
+/// change that ends it, and the list goes when it is empty.
+const LEFT: &[&str] = &[
+    "access.ts",
+    "addresses.ts",
+    "admin.ts",
+    "integrations.ts",
+    "mail.ts",
+    "notify.ts",
+    "runs.ts",
+    "schedule.ts",
+    "screens.ts",
+    "settings.ts",
+    "source.ts",
+];
+
+/// Whether `===` or `!==` starts at `i`.
+fn compares_at(tokens: &[Tok], i: usize) -> bool {
+    tokens.get(i..i + 3).is_some_and(|w| {
+        matches!(w[0].text.as_str(), "=" | "!") && w[1].text == "=" && w[2].text == "="
+    })
+}
+
+/// Whether the member whose last name is at `i` (`space.my_role`) stands on
+/// one side of a comparison.
+fn is_compared(tokens: &[Tok], i: usize) -> bool {
+    let mut start = i;
+    while start > 0 {
+        let t = &tokens[start - 1];
+        if t.kind == Kind::Ident || matches!(t.text.as_str(), "." | "?") {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    compares_at(tokens, i + 1) || (start >= 3 && compares_at(tokens, start - 3))
+}
+
+/// The strings between the bracket at `open` and the one that closes it,
+/// without their quotes.
+fn strings_in(tokens: &[Tok], open: usize) -> Vec<&str> {
+    let mut depth = 0;
+    let mut out = Vec::new();
+    for t in &tokens[open..] {
+        match (t.kind, t.text.as_str()) {
+            (Kind::Punct, "[" | "(" | "{") => depth += 1,
+            (Kind::Punct, "]" | ")" | "}") => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            (Kind::Str, text) => out.push(text.trim_matches(['\'', '"', '`'])),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a source holds that decides by the name of a role.
+fn asks_by_name(file: &str, source: &str) -> BTreeSet<String> {
+    let tokens = lex(source);
+    let mut found = BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == Kind::Ident && BY_NAME.contains(&t.text.as_str()) {
+            found.insert(format!("{file}: `{}`", t.text));
+        }
+        if words_of(&t.text).any(|w| w == "my_role") {
+            if file != "screens.ts" {
+                found.insert(format!("{file}: `my_role`"));
+            } else if is_compared(&tokens, i) {
+                found.insert(format!("{file}: `my_role` is compared"));
+            }
+        }
+        if t.kind == Kind::Punct && t.text == "[" {
+            let held = strings_in(&tokens, i);
+            for names in [
+                &["admin", "publisher", "viewer"][..],
+                &["viewer", "collaborator"][..],
+            ] {
+                if names.iter().all(|n| held.contains(n)) {
+                    found.insert(format!("{file}: a list of the roles {names:?}"));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A button or a tab follows a permission and never the name of a role: a
+/// custom role has a name the dashboard does not know.
+#[test]
+fn no_screen_asks_for_a_role_by_name() {
+    for (file, source, bad) in [
+        ("a.ts", "if (mayRun(space)) { f(); }", true),
+        ("a.ts", "fact(space.my_role)", true),
+        ("screens.ts", "fact(space.my_role)", false),
+        ("screens.ts", "space.my_role = await f()", false),
+        ("screens.ts", "row?.my_role ?? null", false),
+        ("screens.ts", "space.my_role === \"owner\"", true),
+        ("screens.ts", "\"owner\" !== space.my_role", true),
+        (
+            "a.ts",
+            "for (const r of ['viewer', 'collaborator']) {}",
+            true,
+        ),
+        ("a.ts", "f(['admin', 'publisher', 'viewer'])", true),
+        ("a.ts", "f(['viewer'], ['collaborator'])", false),
+    ] {
+        assert_eq!(!asks_by_name(file, source).is_empty(), bad, "{source}");
+    }
+    let mut all = Vec::new();
+    for (name, text) in sources() {
+        if name == "permissions.ts" {
+            continue;
+        }
+        let found = asks_by_name(&name, &text);
+        if LEFT.contains(&name.as_str()) {
+            assert!(
+                !found.is_empty(),
+                "{name} asks for no role by name any more: take it out of LEFT"
+            );
+        } else {
+            all.extend(found);
+        }
+    }
+    assert!(
+        all.is_empty(),
+        "ask may() or can() for a permission:\n{}",
+        all.join("\n")
+    );
+}
+
+/// A misspelt permission would hide a button for ever.
+#[test]
+fn every_permission_the_dashboard_names_is_in_the_catalogue() {
+    use openseat_types::permissions::{CATALOGUE, Kind as PermKind};
+    let of = |kind: PermKind| -> BTreeSet<&str> {
+        CATALOGUE
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.name)
+            .collect()
+    };
+    let (space, server) = (of(PermKind::Space), of(PermKind::Server));
+    let all = sources();
+    let own = &all
+        .iter()
+        .find(|s| s.0 == "permissions.ts")
+        .expect("dashboard/src/permissions.ts")
+        .1;
+    // The two types name every permission of their kind and no other.
+    let tokens = lex(own);
+    for (name, want) in [("SpacePermission", &space), ("ServerPermission", &server)] {
+        let at = tokens
+            .windows(3)
+            .position(|w| w[0].text == "type" && w[1].text == name && w[2].text == "=")
+            .unwrap_or_else(|| panic!("permissions.ts has no type {name}"));
+        let named: BTreeSet<&str> = tokens[at..]
+            .iter()
+            .take_while(|t| t.text != ";")
+            .filter(|t| t.kind == Kind::Str)
+            .map(|t| t.text.trim_matches('"'))
+            .collect();
+        assert_eq!(&named, want, "{name}");
+    }
+    // Each literal a screen asks for.
+    let mut asked = 0;
+    for (name, text) in &all {
+        let tokens = lex(text);
+        for (i, pair) in tokens.windows(2).enumerate() {
+            let kind = match pair[0].text.as_str() {
+                "may" => &server,
+                "can" => &space,
+                _ => continue,
+            };
+            if pair[0].kind != Kind::Ident || pair[1].text != "(" {
+                continue;
+            }
+            for literal in strings_in(&tokens, i + 1) {
+                asked += 1;
+                assert!(
+                    kind.contains(literal),
+                    "{name}: {}() asks for `{literal}`, which is not in the catalogue",
+                    pair[0].text
+                );
+            }
+        }
+    }
+    assert!(asked >= 2, "{asked}");
+}

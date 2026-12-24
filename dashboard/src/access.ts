@@ -39,7 +39,7 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
   mount(body, h("h2", null, "Access"), holder, message);
-  if (!isOwner(space)) {
+  if (!can(space, "space.access.manage")) {
     mount(holder, h("p", null, "Only the owner of the space sees and changes who may open it."));
     return;
   }

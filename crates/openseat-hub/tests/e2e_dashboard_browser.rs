@@ -1103,8 +1103,8 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
     assert!(seen["other_row_buttons"].as_i64().unwrap() >= 3, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert_eq!(seen["other_links"], 0, "{seen}");
-    // The count means something: an administrator has the nine links.
-    assert_eq!(seen["admin_links"], 9, "{seen}");
+    // The count means something: an administrator has the ten links.
+    assert_eq!(seen["admin_links"], 10, "{seen}");
     // Nothing but reviews, and the token's own exchange, was asked of the Hub.
     for post in seen["posts"].as_array().unwrap() {
         let post = post.as_str().unwrap();

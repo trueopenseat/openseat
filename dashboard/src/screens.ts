@@ -14,6 +14,8 @@ interface SpaceRow {
   type: string;
   kind?: string;
   my_role?: string | null;
+  // What the signed-in person may do in the space; read by `can`.
+  my_permissions?: string[];
   active_version: number | null;
   created_at: string;
   updated_at: string;
@@ -96,15 +98,16 @@ function setTitle(...parts: string[]): void {
 function titleOf(parts: string[]): string[] {
   const [first, name, tab] = parts;
   if (first === "admin") {
-    const known = ADMIN_PARTS.find(([key]) => key === (name ?? "users"));
-    return [known === undefined ? "Users" : known[1], "Administration"];
+    // A part the person may not read has no name: `adminScreen` then sets the
+    // title of "Not found".
+    return [adminPart(name)?.[2] ?? "", "Administration"];
   }
   if (first === "spaces" && name !== undefined) {
     const label = TABS.find(([key]) => key === (tab ?? "status"));
     // A part the space does not show is the status (see `spaceScreen`).
     return [label === undefined ? "Status" : label[1], name];
   }
-  return ["Spaces"];
+  return [first === "tokens" ? "Tokens" : "Spaces"];
 }
 
 // The code of a refusal: a link to its entry in the documentation when it has
@@ -128,10 +131,6 @@ function deployLine(): Kid[] {
 
 function deployLineFor(space: SpaceRow): Kid[] {
   return mayRun(space) ? deployLine() : [];
-}
-
-function mayPublish(): boolean {
-  return signedInRole === "publisher" || signedInRole === "admin";
 }
 
 function failureParts(e: unknown): Kid[] {
@@ -270,7 +269,7 @@ async function listScreen(mine: number): Promise<void> {
     const shown = rows.filter((r) => fitsFilter(r, filter));
     let body: HTMLElement;
     if (rows.length === 0 && query === "" && filter !== "mine") {
-      body = mayPublish()
+      body = may("server.spaces.create")
         ? emptyState("You have no spaces.", ...deployLine())
         : emptyState("You have no spaces.", "Ask the owner of a space to give you access.");
     } else if (shown.length === 0) {
@@ -330,7 +329,7 @@ async function listScreen(mine: number): Promise<void> {
       void load();
     },
   });
-  const publish = mayPublish()
+  const publish = may("server.spaces.create")
     ? h(
         "details",
         { class: "deploy" },
@@ -1309,8 +1308,8 @@ async function show(): Promise<void> {
   }
   const parts = routeParts();
   // An address the dashboard has no screen for is no screen. The first part
-  // is empty (the list), `spaces` or `admin`.
-  if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin"].includes(parts[0]))) {
+  // is empty (the list), `spaces`, `admin` or `tokens`.
+  if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin", "tokens"].includes(parts[0]))) {
     notFound();
     focusHeading();
     return;
@@ -1318,7 +1317,9 @@ async function show(): Promise<void> {
   const [first, name, tab, id] = parts;
   setTitle(...titleOf(parts));
   if (first === "admin") {
-    await adminScreen(mine, name ?? "users");
+    await adminScreen(mine, parts.slice(1));
+  } else if (first === "tokens") {
+    await tokensScreen(mine);
   } else if (first === "spaces" && name !== undefined) {
     await spaceScreen(mine, name, tab ?? "status", id ?? null);
   } else {

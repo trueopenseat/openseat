@@ -23,6 +23,7 @@
     "src/text.ts",
     "src/api.ts",
     "src/session.ts",
+    "src/permissions.ts",
     "src/screens.ts",
     "src/runs.ts",
     "src/schedule.ts",
@@ -34,6 +35,8 @@
     "src/access.ts",
     "src/integrations.ts",
     "src/admin.ts",
+    "src/roles.ts",
+    "src/tokens.ts",
     "src/server.ts",
     "src/main.ts"
   ]

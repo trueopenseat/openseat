@@ -817,6 +817,44 @@ function onUnauthenticated() {
         }
     });
 }
+let mine = new Set();
+function may(perm) {
+    return mine.has(perm);
+}
+function can(space, perm) {
+    return space.my_permissions?.includes(perm) ?? false;
+}
+async function rolesOf(kind) {
+    return (await call("/api/v1/roles?kind=" + kind)).items;
+}
+let known = null;
+async function catalogue() {
+    known ??= (await call("/api/v1/permissions")).items;
+    return known;
+}
+function lacking(role, held, all) {
+    const whole = role.permissions.includes("*");
+    return all
+        .filter((p) => (whole ? p.kind === role.kind : role.permissions.includes(p.name)) && !held.has(p.name))
+        .map((p) => p.name);
+}
+function rolePicker(id, legend, roles, now, lacks) {
+    const radios = [];
+    const rows = roles.map((role) => {
+        const missing = lacks(role);
+        const own = id + "-" + role.name;
+        const why = own + "-why";
+        const no = missing.length > 0;
+        const radio = h("input", { type: "radio", name: id, id: own, checked: role.name === now, disabled: no, "aria-describedby": no && why });
+        radios.push(radio);
+        const more = missing.length > 3 ? ` and ${missing.length - 3} more` : "";
+        return h("div", null, h("label", { class: "choice" }, radio, h("span", null, h("span", { class: "nm" }, bdi(role.name)), h("span", { class: "help" }, bdi(role.description)))), no ? h("p", { class: "help why", id: why }, "You do not hold " + missing.slice(0, 3).join(", ") + more + ".") : null);
+    });
+    return {
+        element: h("fieldset", null, h("legend", null, legend), ...rows),
+        chosen: () => roles.find((_, i) => radios[i]?.checked && !radios[i].disabled)?.name ?? null,
+    };
+}
 const MAX_LINES = 2000;
 const LINE_CUT = 1000;
 let stopCurrent = null;
@@ -838,14 +876,13 @@ function setTitle(...parts) {
 function titleOf(parts) {
     const [first, name, tab] = parts;
     if (first === "admin") {
-        const known = ADMIN_PARTS.find(([key]) => key === (name ?? "users"));
-        return [known === undefined ? "Users" : known[1], "Administration"];
+        return [adminPart(name)?.[2] ?? "", "Administration"];
     }
     if (first === "spaces" && name !== undefined) {
         const label = TABS.find(([key]) => key === (tab ?? "status"));
         return [label === undefined ? "Status" : label[1], name];
     }
-    return ["Spaces"];
+    return [first === "tokens" ? "Tokens" : "Spaces"];
 }
 function codeLink(code) {
     if (CODE_FORM.test(code)) {
@@ -858,9 +895,6 @@ function deployLine() {
 }
 function deployLineFor(space) {
     return mayRun(space) ? deployLine() : [];
-}
-function mayPublish() {
-    return signedInRole === "publisher" || signedInRole === "admin";
 }
 function failureParts(e) {
     const f = e;
@@ -960,7 +994,7 @@ async function listScreen(mine) {
         const shown = rows.filter((r) => fitsFilter(r, filter));
         let body;
         if (rows.length === 0 && query === "" && filter !== "mine") {
-            body = mayPublish()
+            body = may("server.spaces.create")
                 ? emptyState("You have no spaces.", ...deployLine())
                 : emptyState("You have no spaces.", "Ask the owner of a space to give you access.");
         }
@@ -1018,7 +1052,7 @@ async function listScreen(mine) {
             void load();
         },
     });
-    const publish = mayPublish()
+    const publish = may("server.spaces.create")
         ? h("details", { class: "deploy" }, h("summary", { class: "btn p" }, icon("up"), "Deploy an app"), h("div", { class: "card" }, h("p", null, "Deploy from the folder of the project:"), h("p", null, command("openseat deploy")), h("p", { class: "sub" }, "The command line signs in once, and then deploys the folder.")))
         : null;
     mount(view, h("div", { class: "top" }, h("div", null, h("h1", null, "Spaces"), sub), publish), h("div", { class: "bar" }, h("div", { class: "find" }, icon("find"), search), h("div", { class: "seg", role: "group", "aria-label": "Show" }, ...filters)), holder, more);
@@ -1647,7 +1681,7 @@ async function show() {
         stopCurrent = null;
     }
     const parts = routeParts();
-    if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin"].includes(parts[0]))) {
+    if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin", "tokens"].includes(parts[0]))) {
         notFound();
         focusHeading();
         return;
@@ -1655,7 +1689,10 @@ async function show() {
     const [first, name, tab, id] = parts;
     setTitle(...titleOf(parts));
     if (first === "admin") {
-        await adminScreen(mine, name ?? "users");
+        await adminScreen(mine, parts.slice(1));
+    }
+    else if (first === "tokens") {
+        await tokensScreen(mine);
     }
     else if (first === "spaces" && name !== undefined) {
         await spaceScreen(mine, name, tab ?? "status", id ?? null);
@@ -2698,7 +2735,7 @@ async function accessTab(mine, body, space, name) {
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     const message = h("p", { "aria-live": "polite" });
     mount(body, h("h2", null, "Access"), holder, message);
-    if (!isOwner(space)) {
+    if (!can(space, "space.access.manage")) {
         mount(holder, h("p", null, "Only the owner of the space sees and changes who may open it."));
         return;
     }
@@ -2900,12 +2937,7 @@ const ROLES = ["admin", "publisher", "viewer"];
 function roleWords(role) {
     return role === "admin" ? "administrator" : role;
 }
-let administrator = false;
 let signedInName = "";
-let signedInRole = "";
-function mayAdminister() {
-    return administrator;
-}
 function freshSignInButton() {
     return on(h("button", { type: "button" }, "Sign in again"), {
         click: () => {
@@ -2932,28 +2964,35 @@ async function adminReview(change, at, message) {
     }
 }
 const ADMIN_PARTS = [
-    ["users", "Users"],
-    ["groups", "Groups"],
-    ["integrations", "Integrations"],
-    ["backends", "Backends"],
-    ["nodes", "Nodes"],
-    ["images", "Images"],
-    ["types", "Content types"],
-    ["events", "Event log"],
-    ["status", "Server status"],
+    ["users", "user", "Users", "server.users.read"],
+    ["groups", "group", "Groups", "server.groups.read"],
+    ["roles", "key", "Roles", "server.roles.manage"],
+    ["integrations", "plug", "Integrations", "server.integrations.manage"],
+    ["backends", "server", "Backends", "server.status.read"],
+    ["nodes", "layers", "Nodes", "server.status.read"],
+    ["images", "gear", "Images", "server.status.read"],
+    ["types", "file", "Content types", "server.status.read"],
+    ["events", "list", "Event log", "server.events.read"],
+    ["status", "pulse", "Server status", "server.status.read"],
 ];
-async function adminScreen(mine, part) {
+function adminPart(name) {
+    return ADMIN_PARTS.find(([key, , , perm]) => may(perm) && (!name || key === name));
+}
+async function adminScreen(mine, rest) {
     const view = root();
-    if (!mayAdminister()) {
+    const part = adminPart(rest[0])?.[0];
+    if (part === undefined) {
         notFound();
         return;
     }
     const body = h("div", null);
-    const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
     mount(view, h("h1", null, "Administration"), body);
-    switch (known) {
+    switch (part) {
         case "groups":
             await groupsScreen(mine, body);
+            break;
+        case "roles":
+            await rolesScreen(mine, body, rest.slice(1));
             break;
         case "integrations":
             await integrationsScreen(mine, body);
@@ -3139,6 +3178,12 @@ function createGroupForm(at, message) {
             void adminReview({ kind: "group_create", name: name.value.trim(), members: namesOf(members) }, at, message);
         },
     })));
+}
+async function rolesScreen(_mine, body, _rest) {
+    mount(body, h("h2", null, "Roles"), h("p", null, "Not built yet."));
+}
+async function tokensScreen(_mine) {
+    mount(root(), h("h1", null, "Tokens"), h("p", null, "Not built yet."));
 }
 const SERVICES = [
     ["github", "GitHub", "GitHub.com, as an OAuth App.", "At GitHub: Settings, Developer settings, OAuth Apps, New OAuth App. Enter it as the authorization callback URL."],
@@ -3941,22 +3986,10 @@ function wordmark() {
 function sideLink(href, iconName, text) {
     return h("a", { href, class: "n", "aria-label": text }, icon(iconName), h("span", null, text));
 }
-const SIDE_ADMIN = [
-    ["users", "user", "Users"],
-    ["groups", "group", "Groups"],
-    ["integrations", "plug", "Integrations"],
-    ["backends", "server", "Backends"],
-    ["nodes", "layers", "Nodes"],
-    ["images", "gear", "Images"],
-    ["types", "file", "Content types"],
-    ["events", "list", "Event log"],
-    ["status", "pulse", "Server status"],
-];
 function markSide() {
     const parts = routeParts() ?? ["?"];
     const first = parts[0] ?? "";
-    const known = first === "" || first === "spaces" || first === "admin";
-    const place = !known ? "" : first === "admin" ? route("admin", parts[1] ?? "users") : route();
+    const place = first === "admin" ? route("admin", adminPart(parts[1])?.[0] ?? "") : route(first === "spaces" ? "" : first);
     const links = document.querySelectorAll("#top a.n");
     links.forEach((el) => {
         if (el instanceof HTMLElement) {
@@ -3965,7 +3998,8 @@ function markSide() {
         }
     });
 }
-function frame(user, admin) {
+function frame(user) {
+    const admin = ADMIN_PARTS.filter(([, , , perm]) => may(perm));
     const top = document.getElementById("top");
     if (top === null) {
         return;
@@ -3978,7 +4012,7 @@ function frame(user, admin) {
                 focusNode(main);
             }
         },
-    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), admin ? h("p", { class: "label" }, "Administration") : null, ...(admin ? SIDE_ADMIN.map(([key, name, text]) => sideLink(route("admin", key), name, text)) : [])), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
+    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), sideLink(route("tokens"), "link", "Tokens"), admin[0] ? h("p", { class: "label" }, "Administration") : null, ...admin.map(([key, name, text]) => sideLink(route("admin", key), name, text))), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
     markSide();
 }
 function problem(text, retry) {
@@ -4046,10 +4080,9 @@ async function start() {
         }
         return;
     }
-    administrator = me.role === "admin";
-    signedInRole = me.role ?? "";
+    mine = new Set(me.permissions);
     signedInName = me.name;
-    frame(me.name, administrator);
+    frame(me.name);
     const review = takeReview();
     whenTheRouteChanges(() => {
         void show();
