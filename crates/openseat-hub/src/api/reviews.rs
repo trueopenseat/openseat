@@ -398,6 +398,10 @@ pub enum Stored {
         #[serde(default)]
         replacement: Option<(String, String)>,
         reaches: Reach,
+        /// The role as it is, beside the one that takes its place: what its
+        /// holders gain and lose.
+        #[serde(default)]
+        change: Option<(Shape, Shape)>,
     },
     /// A group's server role set or taken away, on the group's id and
     /// revision.
@@ -2881,8 +2885,13 @@ async fn create_admin(
                 .auth
                 .check_role_delete(&person, *role_kind, name, replace_with.as_deref())
                 .await?;
+            let change = match &planned.replacement {
+                Some(other) => Some((Shape::of(app, &planned.role)?, Shape::of(app, other)?)),
+                None => None,
+            };
             (
                 Stored::RoleDelete {
+                    change,
                     role_kind: *role_kind,
                     name: planned.role.name.clone(),
                     key: planned.role.key.clone(),
@@ -3241,6 +3250,7 @@ async fn perform_admin(
             revision,
             replacement,
             reaches,
+            ..
         } => {
             let row = role_as_noted(app, *role_kind, name, key)
                 .await?
@@ -3944,12 +3954,14 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 name,
                 replacement,
                 reaches,
+                change,
                 ..
             } => lines.extend(delete_role_words(
                 *role_kind,
                 name,
                 replacement.as_ref().map(|(name, _)| name.as_str()),
                 reaches,
+                change.as_ref(),
             )),
             Stored::GroupRole {
                 name,
@@ -4340,6 +4352,49 @@ fn create_role_words(role: &CreateRole) -> Vec<String> {
     lines
 }
 
+/// Whose permissions change: a role's, or those of the holders of a role
+/// that another one replaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Role,
+    Holders,
+}
+
+/// What a role holds after a change and not before, and the other way
+/// round, with its reach and the role it gives in every space.
+fn gains_and_losses(whose: Whose, was: &Shape, becomes: &Shape) -> Vec<String> {
+    let (gains, loses, reach, gives) = match whose {
+        Whose::Role => ("It gains", "It loses", "Its reach", "The role it gives"),
+        Whose::Holders => ("They gain", "They lose", "Their reach", "The role they get"),
+    };
+    let mut lines = Vec::new();
+    for name in &becomes.permissions {
+        if !was.permissions.contains(name) {
+            lines.push(format!("{gains} {}", permission_text(name)));
+        }
+    }
+    for name in &was.permissions {
+        if !becomes.permissions.contains(name) {
+            lines.push(format!("{loses} {}", permission_text(name)));
+        }
+    }
+    if was.reach != becomes.reach {
+        lines.push(format!(
+            "{reach} changes from {} to {}.",
+            reach_text(was.reach.as_deref()),
+            reach_text(becomes.reach.as_deref())
+        ));
+    }
+    if was.every_space != becomes.every_space {
+        lines.push(format!(
+            "{gives} in every space changes from {} to {}.",
+            every_space_text(was.every_space.as_deref()),
+            every_space_text(becomes.every_space.as_deref())
+        ));
+    }
+    lines
+}
+
 fn update_role_words(
     role_kind: RoleKind,
     was: &Shape,
@@ -4369,30 +4424,7 @@ fn update_role_words(
             text(&becomes.description)
         ));
     }
-    for name in &becomes.permissions {
-        if !was.permissions.contains(name) {
-            lines.push(format!("It gains {}", permission_text(name)));
-        }
-    }
-    for name in &was.permissions {
-        if !becomes.permissions.contains(name) {
-            lines.push(format!("It loses {}", permission_text(name)));
-        }
-    }
-    if was.reach != becomes.reach {
-        lines.push(format!(
-            "Its reach changes from {} to {}.",
-            reach_text(was.reach.as_deref()),
-            reach_text(becomes.reach.as_deref())
-        ));
-    }
-    if was.every_space != becomes.every_space {
-        lines.push(format!(
-            "The role it gives in every space changes from {} to {}.",
-            every_space_text(was.every_space.as_deref()),
-            every_space_text(becomes.every_space.as_deref())
-        ));
-    }
+    lines.extend(gains_and_losses(Whose::Role, was, becomes));
     lines.push(format!("It reaches {}.", held_text(reaches)));
     lines.push(match reaches.tokens {
         0 => "No token follows it.".to_owned(),
@@ -4420,6 +4452,7 @@ fn delete_role_words(
     name: &str,
     replacement: Option<&str>,
     reaches: &Reach,
+    change: Option<&(Shape, Shape)>,
 ) -> Vec<String> {
     let kind = types::roles::kind_word(role_kind);
     let mut lines = vec![format!("The {kind} role {} is deleted.", visible(name))];
@@ -4432,6 +4465,17 @@ fn delete_role_words(
         ),
         _ => "No account, group or access rule holds it.".to_owned(),
     });
+    // A replacement may widen what the holders have: it is shown (AC-20).
+    if held && let Some((was, becomes)) = change {
+        lines.extend(gains_and_losses(Whose::Holders, was, becomes));
+        if role_kind == RoleKind::Server && becomes.name == "admin" {
+            lines.push(
+                "Every account, and every member of a group, that holds it becomes an \
+                 administrator."
+                    .to_owned(),
+            );
+        }
+    }
     lines.push(match reaches.tokens {
         0 => "No token follows it, so none is revoked.".to_owned(),
         1 => format!("This 1 token is revoked: {}.", followers_text(reaches)),
@@ -6387,6 +6431,7 @@ mod tests {
                 revision: 2,
                 replacement: None,
                 reaches: Reach::default(),
+                change: None,
             },
             "group_role" => Stored::GroupRole {
                 name: "team".into(),
@@ -6608,6 +6653,12 @@ mod tests {
                 name: "deployer".into(),
                 key: "k".into(),
                 revision: 1,
+                change: replacement.as_ref().map(|_| {
+                    (
+                        shape("deployer", &["space.open", "space.deploy"]),
+                        shape("viewer", &["space.open", "space.runs.read"]),
+                    )
+                }),
                 replacement,
                 reaches,
             }])
@@ -6618,6 +6669,8 @@ mod tests {
                 "The space role deployer is deleted.",
                 "The space role viewer takes its place: 1 account, 0 groups, 2 access rules in \
                  1 space move to it.",
+                "They gain space.runs.read: Read the runs of the space, without their values.",
+                "They lose space.deploy: Upload, deploy, roll back and restart, and set the source.",
                 "These 3 tokens are revoked: ci of pub-plain, night\\u{202e} of vwr, and 1 more.",
             ]
         );

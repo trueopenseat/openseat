@@ -3065,3 +3065,73 @@ fn a_space_role_that_a_server_role_names_is_not_replaced() {
     }
     assert_eq!(w.role("space", "deployer")["revision"], 1);
 }
+
+/// AC-20: replacing may widen, and the page says what the holders gain.
+#[test]
+fn the_delete_of_a_role_says_what_its_holders_gain_and_lose() {
+    let w = world();
+    w.make_role(&json!({
+        "kind": "server", "name": "ops", "permissions": ["server.status.read"]
+    }));
+    let _ = w.hub.person("vwr", "viewer");
+    w.give_role("vwr", "ops");
+    let id = w.prepared(json!({
+        "kind": "role_delete", "role_kind": "server", "name": "ops", "replace_with": "admin"
+    }));
+    let text = w.page(&id).text();
+    for words in [
+        "The server role admin takes its place: 1 account, 0 groups, 0 access rules in 0 spaces",
+        "They gain server.users.manage: ",
+        "They gain server.roles.manage: ",
+        "Their reach changes from the space role viewer to every space role.",
+        "The role they get in every space changes from none to the space role owner.",
+        "Every account, and every member of a group, that holds it becomes an administrator.",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    assert!(!text.contains("They gain server.status.read"), "{text}");
+    assert!(!text.contains("They lose"), "{text}");
+    let done = w.agree(&id, "ops");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.user("vwr").unwrap().role.key().as_deref(), Some("admin"));
+    assert_eq!(w.role("server", "ops"), Value::Null);
+
+    // A space role, held by a rule.
+    let _ = w.hub.person("pub-owner", "publisher");
+    let _ = w.hub.person("pub-plain", "publisher");
+    let sales = w.add_space("sales", openseat_types::project::Visibility::Private);
+    w.make_role(&json!({
+        "kind": "space", "name": "log-reader",
+        "permissions": ["space.open", "space.logs.read", "space.deployments.read"]
+    }));
+    w.hub.grant_user(
+        sales,
+        "pub-plain",
+        space_role_of(&w.key_of("space", "log-reader")),
+    );
+    let delete = |other: &str| {
+        w.prepared(json!({
+            "kind": "role_delete", "role_kind": "space", "name": "log-reader",
+            "replace_with": other
+        }))
+    };
+    let text = w.page(&delete("owner")).text();
+    for words in [
+        "They gain space.delete: ",
+        "They gain space.access.manage: ",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    for words in [
+        "They lose",
+        "They gain space.open",
+        "becomes an administrator",
+    ] {
+        assert!(!text.contains(words), "{words}: {text}");
+    }
+    // Less than it: the page says what goes.
+    w.make_role(&json!({ "kind": "space", "name": "opener", "permissions": ["space.open"] }));
+    let text = w.page(&delete("opener")).text();
+    assert!(text.contains("They lose space.logs.read: "), "{text}");
+    assert!(!text.contains("They gain"), "{text}");
+}
