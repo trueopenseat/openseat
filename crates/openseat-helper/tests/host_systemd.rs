@@ -2117,33 +2117,79 @@ fn a_starting_unit_cannot_be_taken_over_by_a_program_of_its_space() {
         return;
     }
     const PEER: &str = r#"
-import os, signal, time
-def highest():
-    with open("/proc/loadavg") as f:
-        return int(f.read().split()[-1])
-last = highest()
+import errno, os, signal, time
+def newest():
+    # The id of a new process, the only way to learn it here: `/proc` shows
+    # nothing but processes.
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+    return pid
+def stopped(pid):
+    # Whether it is seen to have stopped; None where `/proc` hides it.
+    for _ in range(100):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] in "Tt":
+                    return True
+        except OSError:
+            return None
+        time.sleep(0.0002)
+    return False
+def look(pid):
+    # Whether the process is an application, which is no longer looked at.
+    if stopped(pid) is False:
+        return False
+    for name, flags in (("mem", os.O_RDWR), ("environ", os.O_RDONLY)):
+        try:
+            os.close(os.open(f"/proc/{pid}/{name}", flags))
+        except OSError as e:
+            if e.errno not in (errno.EACCES, errno.ENOENT):
+                print(name, "ODD", e.errno, flush=True)
+                continue
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            print(name, "refused", flush=True)
+            continue
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            command = f.read()
+        # The application is the shell; anything else is the way there.
+        if command.startswith(b"/bin/sh\0"):
+            print("application", flush=True)
+            return True
+        print(name, "TAKEN", command, flush=True)
+    return False
+last = newest()
 print("watching", flush=True)
-end = time.monotonic() + 60
-while time.monotonic() < end:
-    now = highest()
-    for pid in range(last + 1, now + 1):
+# Each new process, and until when it is tried: it is root's at first.
+watched = {}
+while True:
+    now = newest()
+    until = time.monotonic() + 5
+    # Its own children, `last` and `now`, are gone.
+    watched.update((pid, until) for pid in range(last + 1, now))
+    last = now
+    for pid, until in list(watched.items()):
         try:
             os.kill(pid, signal.SIGSTOP)
-        except OSError:
+        except PermissionError:
+            if time.monotonic() > until:
+                del watched[pid]
             continue
-        # The signal may take a moment to stop it.
-        time.sleep(0.0005)
-        for name, flags in (("mem", os.O_RDWR), ("environ", os.O_RDONLY)):
+        except ProcessLookupError:
+            del watched[pid]
+            continue
+        try:
+            if look(pid):
+                del watched[pid]
+        finally:
             try:
-                os.close(os.open(f"/proc/{pid}/{name}", flags))
-                with open(f"/proc/{pid}/cmdline", "rb") as f:
-                    first = f.read().split(b"\0")
-                ours = b"mounted" in first or b"launch" in first
-                print(name, "TAKEN" if ours else "application", flush=True)
-            except OSError as e:
-                print(name, "refused", e.errno, flush=True)
-        os.kill(pid, signal.SIGCONT)
-    last = now
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                watched.pop(pid, None)
 "#;
     let world = World::new(58400, None, Vec::new());
     let (peer, space, mut operation) = world.instance("", Network::Deny);
@@ -2167,7 +2213,10 @@ while time.monotonic() < end:
     }
     let log = world.instance_log(&peer);
     assert!(!log.contains("TAKEN"), "{log}");
-    // Without this, the peer never met a process that was starting.
+    assert!(!log.contains("ODD"), "{log}");
+    assert!(!log.contains("Traceback"), "{log}");
+    // Without this, the peer never met a process that was starting: each
+    // was there, and stopped, when its memory was refused.
     assert!(log.contains("mem refused"), "{log}");
 }
 

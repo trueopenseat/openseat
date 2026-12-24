@@ -28,7 +28,7 @@ use seccompiler::{
     SeccompRule, TargetArch,
 };
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// The requests of `ioctl` that change the project id or the flags of a
@@ -131,29 +131,30 @@ pub fn out_of_reach() -> Result<(), String> {
         .map_err(|e| format!("cannot keep other processes out of this one, so nothing is run: {e}"))
 }
 
-/// Refuses a first program of the units that others than root may read.
+/// Refuses a first program of the units that others than root may read, as
+/// its owner always can.
 /// The kernel protects a process from its user only when that user may not
 /// read the program it runs.
 pub fn readable_by_others(launcher: &Path) -> Result<(), String> {
     let shown = launcher.display();
-    let mode = std::fs::metadata(launcher)
-        .map_err(|e| format!("the mode of `{shown}` cannot be read: {e}"))?
-        .permissions()
-        .mode();
-    if mode & 0o044 == 0 {
+    let meta = std::fs::metadata(launcher)
+        .map_err(|e| format!("the mode of `{shown}` cannot be read: {e}"))?;
+    if meta.uid() == 0 && meta.mode() & 0o044 == 0 {
         return Ok(());
     }
     Err(format!(
-        "`{shown}` has mode {:04o}, so others than root may read it, and a program of a space \
-         could take over a unit that is starting and leave its hard quota; run `chmod 0711 \
-         {shown}`, or install the package again",
-        mode & 0o7777
+        "`{shown}` belongs to user {} and has mode {:04o}, so others than root may read it, and \
+         a program of a space could take over a unit that is starting and leave its hard quota; \
+         run `chown root:root {shown}` and `chmod 0711 {shown}`, or install the package again",
+        meta.uid(),
+        meta.mode() & 0o7777
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     const ALLOW: u32 = 0x7fff_0000;
     const EPERM: u32 = 0x0005_0001;
@@ -328,5 +329,11 @@ mod tests {
                 }
             }
         }
+        // Its owner can always read it, or make it so.
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o711)).unwrap();
+        std::os::unix::fs::chown(&program, Some(60001), Some(0)).unwrap();
+        let why = readable_by_others(&program).unwrap_err();
+        assert!(why.contains("belongs to user 60001"), "{why}");
+        assert!(why.contains("chown root:root"), "{why}");
     }
 }

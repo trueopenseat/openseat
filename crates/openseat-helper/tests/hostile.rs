@@ -7904,6 +7904,7 @@ fn hard_world(tools: &Path, mode: u32) -> (World, VolumeId, VolumeId) {
         policy.quota_tools = quota_tools(tools);
         policy.uid_range = (FIRST_ID, FIRST_ID + 60);
         policy.host.launcher = launcher;
+        policy.cgroup_dir = tools.join("cgroup");
     });
     let (hard, soft) = (VolumeId::new(), VolumeId::new());
     world.done(create(hard, true));
@@ -7941,6 +7942,30 @@ fn no_unit_with_a_hard_quota_starts_from_a_program_others_may_read() {
     chmod(&world.helper.policy().host.launcher, 0o755);
     for start in starts(hard) {
         world.refused(start, Refused, "chmod 0711");
+    }
+    // Nor do the options its file system is mounted with now, on both
+    // kinds that keep projects.
+    let mountinfo = tools.path().join("mountinfo");
+    let mounts = std::fs::read_to_string(&mountinfo).unwrap();
+    for kind in ["ext4", "xfs"] {
+        let without = mounts
+            .replace("- ext4 ", &format!("- {kind} "))
+            .replace(",prjquota", "");
+        std::fs::write(&mountinfo, without).unwrap();
+        for start in starts(hard) {
+            world.refused(start, Refused, "chmod 0711");
+        }
+        for start in starts(soft) {
+            world.done(start);
+        }
+    }
+    std::fs::write(&mountinfo, mounts).unwrap();
+    // A program of another owner, who can read it whatever its mode is.
+    let launcher = world.helper.policy().host.launcher.clone();
+    chown(&launcher, HUB);
+    chmod(&launcher, 0o711);
+    for start in starts(hard) {
+        world.refused(start, Refused, "chown root:root");
     }
     std::fs::write(tools.path().join("lsattr-fails"), "").unwrap();
     for start in starts(hard) {
@@ -7994,6 +8019,23 @@ fn a_unit_of_an_earlier_helper_holds_a_hard_quota_back() {
         world.refused(starts(hard), Refused, "restart the space's instances");
         world.refused(starts(hard), Refused, &unit);
     }
+    // A failed one, until the kernel says that no process of it is left.
+    world.systemd.set_state(&unit, UnitState::Failed, None);
+    let cgroup = tools.path().join("cgroup");
+    let group = cgroup.join("system.slice").join(&unit);
+    std::fs::create_dir_all(&group).unwrap();
+    let events = group.join("cgroup.events");
+    std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    // Without the unified hierarchy nothing is known of it.
+    world.refused(starts(hard), Refused, &unit);
+    std::fs::write(cgroup.join("cgroup.controllers"), "memory pids\n").unwrap();
+    world.done(starts(hard));
+    std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+    world.refused(starts(hard), Refused, &unit);
+    // systemd removed its group.
+    std::fs::remove_dir_all(&group).unwrap();
+    world.done(starts(hard));
+    world.systemd.set_state(&unit, UnitState::Active, None);
     // A quota that is only measured asks for nothing of it.
     world.done(starts(soft));
     world.done(Operation::Stop {

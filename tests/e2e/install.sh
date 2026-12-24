@@ -218,7 +218,7 @@ sudo apt-get update
 say "the files, their owners and modes (stage 1, section 1)"
 expect_path /usr/bin/openseat-hub root:root 755
 expect_path /usr/bin/openseat root:root 755
-expect_path /usr/lib/openseat/openseat-helper root:root 755
+expect_path /usr/lib/openseat/openseat-helper root:root 711
 expect_path /usr/lib/openseat/uv root:root 755
 if [ "$without_shim" = 1 ]; then
     say "NOT CHECKED: the shim. OPENSEAT_E2E_WITHOUT_SHIM=1 says that $package is from before it (stage 4)"

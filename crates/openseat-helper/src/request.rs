@@ -110,6 +110,9 @@ pub struct Policy {
     /// tests. A move is refused while any process runs as the space's
     /// user (C117), and an id is not chosen while a process holds it.
     pub proc_dir: PathBuf,
+    /// Where the control groups are mounted: `/sys/fs/cgroup`, except in
+    /// tests.
+    pub cgroup_dir: PathBuf,
     /// Where systemd records the ids of its dynamic users:
     /// [`ids::DYNAMIC_UID_DIR`], except in tests.
     pub dynamic_uid_dir: PathBuf,
@@ -256,6 +259,7 @@ impl Policy {
             userdb: users::default_dir(),
             keys_dir: config.server.keys_dir.clone(),
             proc_dir: PathBuf::from("/proc"),
+            cgroup_dir: PathBuf::from("/sys/fs/cgroup"),
             dynamic_uid_dir: PathBuf::from(ids::DYNAMIC_UID_DIR),
             getent: PathBuf::from(ids::GETENT),
             busy_report_after: BUSY_REPORT_AFTER,

@@ -235,48 +235,48 @@ impl Default for QuotaTools {
     }
 }
 
-/// The device whose `mountinfo` line says that it is `device`, when it has
-/// project quotas and enforces them: XFS or ext4 with the option
-/// `prjquota` (XFS also has `pquota`). Otherwise what is missing.
-fn quota_device(mountinfo: &str, device: u64) -> Result<PathBuf, String> {
+/// The kind, the source and the options of the file system on `device`, by
+/// its `mountinfo` line.
+fn file_system(mountinfo: &str, device: u64) -> Option<(&str, &str, &str)> {
     let number = format!(
         "{}:{}",
         rustix::fs::major(device),
         rustix::fs::minor(device)
     );
-    for line in mountinfo.lines() {
+    mountinfo.lines().find_map(|line| {
         // `id parent major:minor root point options [fields] - type source
         // options of the file system`
-        let Some((mount, system)) = line.split_once(" - ") else {
-            continue;
-        };
+        let (mount, system) = line.split_once(" - ")?;
         if mount.split(' ').nth(2) != Some(number.as_str()) {
-            continue;
+            return None;
         }
         let mut fields = system.split(' ');
-        let (Some(kind), Some(source), Some(options)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if !matches!(kind, "ext4" | "xfs") {
-            return Err(format!("it is on {kind}; project quotas need XFS or ext4"));
-        }
-        if !options
-            .split(',')
-            .any(|o| matches!(o, "prjquota" | "pquota"))
-        {
-            return Err(format!(
-                "its file system ({kind}) is mounted without project quotas; mount it with \
-                 `prjquota`"
-            ));
-        }
-        if !source.starts_with("/dev/") {
-            return Err(format!("its file system has no device (`{source}`)"));
-        }
-        return Ok(source.into());
+        Some((fields.next()?, fields.next()?, fields.next()?))
+    })
+}
+
+/// The device whose `mountinfo` line says that it is `device`, when it has
+/// project quotas and enforces them: XFS or ext4 with the option
+/// `prjquota` (XFS also has `pquota`). Otherwise what is missing.
+fn quota_device(mountinfo: &str, device: u64) -> Result<PathBuf, String> {
+    let (kind, source, options) = file_system(mountinfo, device)
+        .ok_or_else(|| "its file system is not among the mounts".to_owned())?;
+    if !matches!(kind, "ext4" | "xfs") {
+        return Err(format!("it is on {kind}; project quotas need XFS or ext4"));
     }
-    Err("its file system is not among the mounts".to_owned())
+    if !options
+        .split(',')
+        .any(|o| matches!(o, "prjquota" | "pquota"))
+    {
+        return Err(format!(
+            "its file system ({kind}) is mounted without project quotas; mount it with \
+             `prjquota`"
+        ));
+    }
+    if !source.starts_with("/dev/") {
+        return Err(format!("its file system has no device (`{source}`)"));
+    }
+    Ok(source.into())
 }
 
 /// One line of `lsattr -dp`: `<id> <flags> <path>`. The path is the rest
@@ -364,13 +364,19 @@ impl QuotaTools {
         Ok(device)
     }
 
-    /// Whether the file system enforces a quota on the open directory: it
-    /// has a project, of whatever range, where projects have quotas.
+    /// Whether the open directory was given a hard quota: it has a project,
+    /// of whatever range. The mount options do not count: a file system
+    /// mounted without `prjquota` for now enforces the quota again later,
+    /// with the projects its files have then. XFS and ext4 always have the
+    /// device number of their mount, so one that is not among the mounts is
+    /// of another kind (btrfs).
     fn is_hard(&self, dir: &OwnedFd) -> Result<bool, String> {
         let stat = files::stat_fd(dir).map_err(|e| e.to_string())?;
         let mounts = std::fs::read_to_string(&self.mountinfo)
             .map_err(|e| format!("`{}` cannot be read: {e}", self.mountinfo.display()))?;
-        if quota_device(&mounts, stat.st_dev).is_err() {
+        if !file_system(&mounts, stat.st_dev)
+            .is_some_and(|(kind, ..)| matches!(kind, "ext4" | "xfs"))
+        {
             return Ok(false);
         }
         let projects = self.projects(dir, &["."])?;
@@ -805,12 +811,19 @@ impl Helper {
         crate::project_filter::readable_by_others(&self.policy.host.launcher)
             .map_err(Refusal::refused)?;
         // An exited unit counts: what its program started may still run.
-        // Of a failed one systemd has ended everything.
-        let left = self.systemd.every_unit()?.into_iter().find(|record| {
-            record.uid == Some(user.uid)
+        // A failed one does until its control group is seen to be empty:
+        // systemd gives up on a process it cannot end.
+        let mut left = None;
+        for record in self.systemd.every_unit()? {
+            if record.uid == Some(user.uid)
                 && !record.keeps_projects
-                && record.info.state != UnitState::Failed
-        });
+                && !(record.info.state == UnitState::Failed
+                    && self.has_no_process(&record.info.unit)?)
+            {
+                left = Some(record);
+                break;
+            }
+        }
         match left {
             None => Ok(()),
             Some(record) => Err(Refusal::refused(format!(
@@ -820,6 +833,28 @@ impl Helper {
                 record.info.unit
             ))),
         }
+    }
+
+    /// Whether the kernel says that the control group of `unit` holds no
+    /// process, in itself or beneath. Not when that cannot be told.
+    fn has_no_process(&self, unit: &str) -> Done<bool> {
+        let Some(group) = self.systemd.control_group(unit)? else {
+            // systemd has forgotten the unit, so its group is gone.
+            return Ok(true);
+        };
+        let root = &self.policy.cgroup_dir;
+        // Only the unified hierarchy has this file at its top.
+        if group.is_empty() || !root.join("cgroup.controllers").exists() {
+            return Ok(false);
+        }
+        let events = root
+            .join(group.trim_start_matches('/'))
+            .join("cgroup.events");
+        Ok(match std::fs::read_to_string(events) {
+            Ok(text) => text.lines().any(|line| line == "populated 0"),
+            // systemd removes the group of a unit that has ended.
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
     }
 
     /// Ends a unit with volumes whose start failed, and waits until it is
