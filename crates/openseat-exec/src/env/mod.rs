@@ -12,6 +12,7 @@ pub mod cargo_lock;
 pub mod elf;
 pub mod interpreters;
 pub mod lock_hosts;
+pub mod prebuilt;
 pub mod python_uv;
 pub mod r_renv;
 pub mod rust_cargo;
@@ -550,9 +551,9 @@ pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> 
     Err(Error::new(ErrorCode::PlanScriptError, why))
 }
 
-/// What a plan with an uploaded program is answered on every backend, and a
-/// stored version of one at every start: the kind is known, and nothing
-/// runs it yet.
+/// What a plan with an uploaded program is answered on a backend that runs
+/// none and where the file was not checked, and a stored version of one at
+/// every start: nothing starts it yet.
 pub fn uploaded_program_refused() -> Error {
     Error::new(
         ErrorCode::PlanToolUnavailable,
@@ -1558,7 +1559,13 @@ impl EnvBuilder {
                 }
                 return self.plan_rust(plan, bundle_dir, space_id);
             }
-            EnvironmentPlan::PrebuiltBinary { .. } => return Err(uploaded_program_refused()),
+            // Nor is an uploaded program: it is copied from the bundle.
+            EnvironmentPlan::PrebuiltBinary { .. } => {
+                if image.is_some() {
+                    return Err(uploaded_program_refused());
+                }
+                return self.plan_prebuilt(plan, bundle_dir, space_id);
+            }
         };
         let kind = Path::new(lockfile_name)
             .file_name()
@@ -1675,6 +1682,7 @@ impl EnvBuilder {
             private_space_id,
             image: image.map(str::to_owned),
             rust: None,
+            prebuilt: None,
         })
     }
 
@@ -1884,10 +1892,15 @@ impl EnvBuilder {
             return Ok(reused(&env_dir));
         }
         let aside = replaced_path(&env_dir, &spec.key);
-        heal_at(&spec.key, &env_dir, &aside, Some(&lease), |build| {
-            runner.discard(&spec.key, build)
-        })
-        .await?;
+        // A copy is the Hub's own: the runner knows nothing of it.
+        let discard = |build| {
+            if spec.kind == EnvKind::PrebuiltBinary {
+                prebuilt::nothing_to_discard()
+            } else {
+                runner.discard(&spec.key, build)
+            }
+        };
+        heal_at(&spec.key, &env_dir, &aside, Some(&lease), discard).await?;
         // Another caller may have finished it while this one waited.
         if usable(&spec.key).await {
             return Ok(reused(&env_dir));
@@ -1933,7 +1946,7 @@ impl EnvBuilder {
             env_dir: env_dir.clone(),
             aside: aside.clone(),
             build: spec.build_id,
-            discard: Some(runner.discard(&spec.key, spec.build_id)),
+            discard: Some(discard(spec.build_id)),
             lock: Arc::clone(&key_lock),
             hold,
             done: false,
@@ -2203,10 +2216,9 @@ impl EnvBuilder {
             )
             .await;
         }
-        // Refused at plan; it has no lockfile, and no build unit is started
-        // for it.
+        // It has no lockfile, and no build unit is started for it.
         if spec.kind == EnvKind::PrebuiltBinary {
-            return Err(uploaded_program_refused());
+            return prebuilt::copy_prebuilt(self, spec, env_dir, log_path, sink, lease).await;
         }
         // The lockfile is read again: a spec may be older than the file, and
         // the checks must hold for what is built.
@@ -3488,6 +3500,7 @@ mod tests {
             before_replacing: None,
             taking_up: None,
             rust: None,
+            prebuilt: None,
         }
     }
 
@@ -5683,9 +5696,16 @@ mod tests {
             Arc::new(tokio::sync::Notify::new()),
         );
 
+        // The note is written before the build makes its tree. A build cut
+        // off in between leaves nothing to discard, so each is waited for
+        // until its tree is there.
+        let builds = |build| {
+            read_note(&note) == Note::Build(build) && env.join("owned-by-the-build").exists()
+        };
+
         let (first, first_task) = start(&first_gate);
-        until(|| read_note(&note) == Note::Build(first)).await;
-        assert_eq!(read_note(&note), Note::Build(first));
+        until(|| builds(first)).await;
+        assert!(builds(first));
         // The second waits for the key's lock before the first is
         // cancelled, so it goes before the first one's clean-up.
         let (second, second_task) = start(&second_gate);
@@ -5693,8 +5713,8 @@ mod tests {
         first_task.abort();
         // The second puts right what the first left, by the note, and
         // builds in turn; then it is cancelled too.
-        until(|| read_note(&note) == Note::Build(second)).await;
-        assert_eq!(read_note(&note), Note::Build(second));
+        until(|| builds(second)).await;
+        assert!(builds(second));
         assert_eq!(*discarded.lock().unwrap(), vec![(key.clone(), first)]);
         second_task.abort();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -5990,11 +6010,12 @@ mod tests {
         }
     }
 
-    /// Nothing runs an uploaded program yet: each way to plan one is
-    /// refused, and a spec of the kind that comes here all the same waits
-    /// for no build's turn and starts no build.
+    /// An uploaded program that was not checked, or would be in an image, is
+    /// refused in each way to plan one. A spec of the kind that says nothing
+    /// of a program is refused too, waits for no build's turn and starts no
+    /// build.
     #[tokio::test]
-    async fn an_uploaded_program_is_refused_and_starts_no_build() {
+    async fn an_unchecked_uploaded_program_is_refused_and_starts_no_build() {
         struct NoBuild;
         impl BuildRunner for NoBuild {
             async fn run(&self, _job: &BuildJob) -> Result<BuildOutcome> {
@@ -6039,6 +6060,37 @@ mod tests {
             .await
             .expect("it waited for a build's turn")
             .unwrap_err(),
+        );
+        // A checked one is copied while every turn is taken.
+        let mut program = b"\x7fELF\x02\x01\x01".to_vec();
+        program.resize(64 + 56, 0);
+        for (at, value) in [(16, 2u16), (18, 62), (24, 1), (32, 64), (54, 56), (56, 1)] {
+            program[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        // One segment, of the whole file: its kind and its two sizes.
+        for (at, value) in [(64, 1), (96, 120), (104, 120)] {
+            program[at] = value;
+        }
+        std::fs::create_dir(dir.path().join("dist")).unwrap();
+        std::fs::write(dir.path().join("dist/hello"), &program).unwrap();
+        let checked = builder.check_binary(dir.path(), "dist/hello", 4096);
+        let plan = EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".into(),
+            checked: Some(checked.unwrap()),
+        };
+        let spec = builder.plan(&plan, dir.path(), space).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            builder.prepare(spec, LogSink::discard(), &NoBuild),
+        )
+        .await
+        .expect("it waited for a build's turn")
+        .unwrap();
+        // In an image it is refused, checked or not.
+        refused(
+            builder
+                .plan_in_image(&plan, dir.path(), space, "sha256:ab")
+                .unwrap_err(),
         );
     }
 

@@ -1,19 +1,25 @@
-//! A program's ELF headers, read without running the file (RS1).
+//! A program's ELF headers, read without running the file (RS1, D5).
 //!
 //! The Hub reads a bundle's program and a sandbox's C library to learn what
 //! machine they are for, how they are linked and which glibc they need or
 //! define. Every function here is pure: it reads bytes or a file and never
 //! runs anything. A file is read through `object`'s cache, so only the
-//! ranges the headers, the program headers, the dynamic section, its string
-//! table and the version tables occupy are touched. A program without
-//! section headers shows no needed libraries and no glibc need.
+//! ranges the headers, the dynamic segment, its strings and its version
+//! needs occupy are touched, and each of them is bounded.
+//!
+//! A publisher controls every byte of a program. What it needs is therefore
+//! found as the kernel and glibc's loader find it: by address, through the
+//! `PT_LOAD` segments, from `PT_DYNAMIC`. Section headers are not read,
+//! as no loader reads them and a file may have none, or false ones. Where a
+//! file could show the loader something else than it shows the Hub, it is
+//! refused as [`ElfRefusal::Truncated`].
 
 use object::LittleEndian;
 use object::elf;
 use object::read::ReadCache;
 use object::read::ReadRef;
 use object::read::StringTable;
-use object::read::elf::{Dyn, FileHeader, ProgramHeader};
+use object::read::elf::FileHeader;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -84,6 +90,9 @@ pub struct ElfFacts {
     pub needed: Vec<String>,
     /// The highest `GLIBC_2.x` of the version needs.
     pub glibc_needed: Option<GlibcVersion>,
+    /// The first need of glibc that is no version the Hub knows, such as
+    /// `GLIBC_PRIVATE`: whether the sandbox meets it cannot be said.
+    pub glibc_unknown: Option<String>,
     pub size: u64,
 }
 
@@ -185,54 +194,354 @@ fn facts<'a, R: ReadRef<'a>>(data: R) -> Result<ElfFacts, ElfRefusal> {
         return Err(ElfRefusal::NoEntry);
     }
     let machine = header.e_machine(LE);
-    let mut interpreter = None;
-    for ph in header.program_headers(LE, data).map_err(bad)? {
-        if let Some(path) = ph.interpreter(LE, data).map_err(bad)? {
-            interpreter = Some(String::from_utf8_lossy(path).into_owned());
-            break;
-        }
-    }
-    let linking = match interpreter {
+    let segments = Segments::read(header, data, size)?;
+    let linking = match segments.interpreter()? {
         Some(interpreter) => Linking::Dynamic { interpreter },
         None if e_type == elf::ET_EXEC => Linking::Static,
         None => Linking::StaticPie,
     };
-    let sections = header.sections(LE, data).map_err(bad)?;
-    let mut needed = Vec::new();
-    if let Some((dynamic, link)) = sections.dynamic(LE, data).map_err(bad)? {
-        let strings = sections.strings(LE, data, link).map_err(bad)?;
-        for entry in dynamic {
-            match entry.tag32(LE) {
-                Some(elf::DT_NULL) => break,
-                Some(elf::DT_NEEDED) => {
-                    let name = entry
-                        .val32(LE)
-                        .and_then(|offset| strings.get(offset).ok())
-                        .ok_or(ElfRefusal::Truncated)?;
-                    needed.push(String::from_utf8_lossy(name).into_owned());
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut glibc_needed: Option<GlibcVersion> = None;
-    if let Some((mut needs, link)) = sections.gnu_verneed(LE, data).map_err(bad)? {
-        let strings = sections.strings(LE, data, link).map_err(bad)?;
-        while let Some((_, mut aux)) = needs.next().map_err(bad)? {
-            while let Some(aux) = aux.next().map_err(bad)? {
-                let name = aux.name(LE, strings).map_err(bad)?;
-                glibc_needed = glibc_needed.max(glibc_name(name));
-            }
-        }
-    }
+    // Without a loader nothing looks for libraries.
+    let needs = match linking {
+        Linking::Dynamic { .. } => segments.needs(e_type)?,
+        Linking::Static | Linking::StaticPie => Needs::default(),
+    };
     Ok(ElfFacts {
         machine,
         arch: arch_name(machine),
         linking,
-        needed,
-        glibc_needed,
+        needed: needs.libraries,
+        glibc_needed: needs.glibc,
+        glibc_unknown: needs.unknown,
         size,
     })
+}
+
+/// The size of a program header, and the most of them: the kernel starts no
+/// program whose table is larger than 64 KiB.
+const HEADER_SIZE: u64 = 56;
+const MAX_HEADERS: u64 = 65_536 / HEADER_SIZE;
+/// The longest path of a loader the kernel reads, its NUL included.
+const MAX_INTERPRETER: u64 = 4096;
+/// The most entries of the dynamic table, and of the version needs.
+const MAX_ENTRIES: usize = 4096;
+/// The longest name of a library or a version.
+const MAX_NAME: u64 = 1024;
+/// The smallest page: segments are mapped in whole pages.
+const PAGE: u64 = 4096;
+
+/// A `PT_LOAD` segment: `filled` bytes of the file at `offset` are mapped at
+/// `address`, and its pages are those from `first` to before `last`.
+struct Load {
+    address: u64,
+    offset: u64,
+    filled: u64,
+    first: u64,
+    last: u64,
+}
+
+/// The program headers of a file, checked against its size.
+struct Segments<R> {
+    data: R,
+    /// Where the table of program headers is in the file, and its length.
+    table: (u64, u64),
+    loads: Vec<Load>,
+    /// The first `PT_INTERP`, which the kernel takes: offset and size.
+    interpreter: Option<(u64, u64)>,
+    /// The address of each `PT_DYNAMIC`.
+    dynamic: Vec<u64>,
+    /// The address of each `PT_PHDR`, and whether it comes before the first
+    /// `PT_DYNAMIC`.
+    own: Vec<(u64, bool)>,
+}
+
+/// What a dynamic program needs of the sandbox.
+#[derive(Default)]
+struct Needs {
+    libraries: Vec<String>,
+    glibc: Option<GlibcVersion>,
+    unknown: Option<String>,
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        bytes.get(at..at.checked_add(8)?)?.try_into().ok()?,
+    ))
+}
+
+impl<'a, R: ReadRef<'a>> Segments<R> {
+    fn read(header: &Header, data: R, size: u64) -> Result<Self, ElfRefusal> {
+        let count = u64::from(header.e_phnum(LE));
+        if u64::from(header.e_phentsize(LE)) != HEADER_SIZE || count > MAX_HEADERS {
+            return Err(ElfRefusal::Truncated);
+        }
+        let table = (header.e_phoff(LE), count * HEADER_SIZE);
+        let bytes = data
+            .read_bytes_at(table.0, table.1)
+            .map_err(|()| ElfRefusal::Truncated)?;
+        let mut segments = Segments {
+            data,
+            table,
+            loads: Vec::new(),
+            interpreter: None,
+            dynamic: Vec::new(),
+            own: Vec::new(),
+        };
+        for row in bytes.chunks_exact(HEADER_SIZE as usize) {
+            segments.add(row, size).ok_or(ElfRefusal::Truncated)?;
+        }
+        // Nothing would be mapped: the kernel cannot start it.
+        if segments.loads.is_empty() {
+            return Err(ElfRefusal::Truncated);
+        }
+        Ok(segments)
+    }
+
+    /// Takes one program header; `None` when it is not one of a whole file.
+    fn add(&mut self, row: &[u8], size: u64) -> Option<()> {
+        let (offset, address) = (u64_at(row, 8)?, u64_at(row, 16)?);
+        let (filled, memory) = (u64_at(row, 32)?, u64_at(row, 40)?);
+        match u32_at(row, 0)? {
+            elf::PT_LOAD => {
+                // A file that was cut short ends within a segment.
+                if filled > memory || offset.checked_add(filled)? > size {
+                    return None;
+                }
+                self.loads.push(Load {
+                    address,
+                    offset,
+                    filled,
+                    first: address - address % PAGE,
+                    last: address
+                        .checked_add(memory)?
+                        .checked_next_multiple_of(PAGE)?,
+                });
+            }
+            elf::PT_INTERP if self.interpreter.is_none() => {
+                self.interpreter = Some((offset, filled));
+            }
+            elf::PT_DYNAMIC => self.dynamic.push(address),
+            elf::PT_PHDR => self.own.push((address, self.dynamic.is_empty())),
+            _ => {}
+        }
+        Some(())
+    }
+
+    /// The loader the kernel would start, as the kernel reads it.
+    fn interpreter(&self) -> Result<Option<String>, ElfRefusal> {
+        let Some((offset, size)) = self.interpreter else {
+            return Ok(None);
+        };
+        if !(2..=MAX_INTERPRETER).contains(&size) {
+            return Err(ElfRefusal::Truncated);
+        }
+        let path = self
+            .data
+            .read_bytes_at(offset, size)
+            .ok()
+            .filter(|path| path.last() == Some(&0))
+            .and_then(|path| path.split(|b| *b == 0).next())
+            .ok_or(ElfRefusal::Truncated)?;
+        Ok(Some(String::from_utf8_lossy(path).into_owned()))
+    }
+
+    /// Where the byte at `address` is in the file, and how many bytes from
+    /// there are the file's too. `None` where the file has none, and where
+    /// two segments share the page: the later one replaces the earlier in
+    /// memory, so the file does not say what is there.
+    fn place(&self, address: u64) -> Option<(u64, u64)> {
+        let mut found = None;
+        let mut next = u64::MAX;
+        for load in &self.loads {
+            if (load.first..load.last).contains(&address) {
+                if found.is_some() {
+                    return None;
+                }
+                let within = address.checked_sub(load.address)?;
+                let left = load.filled.checked_sub(within).filter(|left| *left > 0)?;
+                found = Some((load.offset + within, left));
+            } else if load.first > address {
+                next = next.min(load.first - address);
+            }
+        }
+        found.map(|(offset, left)| (offset, left.min(next)))
+    }
+
+    /// `size` bytes at `address`.
+    fn bytes(&self, address: u64, size: u64) -> Option<&'a [u8]> {
+        let (offset, _) = self.place(address).filter(|(_, left)| *left >= size)?;
+        self.data.read_bytes_at(offset, size).ok()
+    }
+
+    /// The text at `address`, without its NUL.
+    fn text(&self, address: u64) -> Option<&'a [u8]> {
+        let (offset, left) = self.place(address)?;
+        let bytes = self
+            .data
+            .read_bytes_at(offset, left.min(MAX_NAME + 1))
+            .ok()?;
+        let end = bytes.iter().position(|b| *b == 0)?;
+        bytes.get(..end)
+    }
+
+    /// The address at which the kernel shows the loader the program headers.
+    /// Before Linux 5.18 it counts from the first segment, since then from
+    /// the last one that holds them. `None` unless every way to count gives
+    /// one address, and what is there is the table that was read.
+    fn table_address(&self) -> Option<u64> {
+        let (offset, size) = self.table;
+        let shown = |load: &Load| {
+            let address = load.address.wrapping_sub(load.offset).wrapping_add(offset);
+            self.place(address)
+                .is_some_and(|(at, left)| at == offset && left >= size)
+                .then_some(address)
+        };
+        let holds = |load: &&Load| {
+            offset
+                .checked_sub(load.offset)
+                .is_some_and(|within| within < load.filled)
+        };
+        let address = shown(self.loads.first()?)?;
+        let mut holding = self.loads.iter().filter(holds).peekable();
+        holding.peek()?;
+        holding
+            .all(|load| shown(load) == Some(address))
+            .then_some(address)
+    }
+
+    /// Whether the loader finds the dynamic table at the address its header
+    /// gives. It takes the distance from `PT_PHDR`'s address to the one the
+    /// kernel shows as the program's own, for the headers after `PT_PHDR`.
+    /// A program at no fixed place must have one.
+    fn is_where_it_says(&self, e_type: u16) -> bool {
+        let Some(table) = self.table_address() else {
+            return false;
+        };
+        match self.own[..] {
+            [] => e_type == elf::ET_EXEC,
+            [(address, first)] => first && address == table,
+            _ => false,
+        }
+    }
+
+    /// The names of the libraries the loader must find, and the glibc
+    /// versions it must find in them.
+    fn needs(&self, e_type: u16) -> Result<Needs, ElfRefusal> {
+        let [dynamic] = self.dynamic[..] else {
+            return Err(ElfRefusal::Truncated);
+        };
+        if !self.is_where_it_says(e_type) {
+            return Err(ElfRefusal::Truncated);
+        }
+        self.read_needs(dynamic).ok_or(ElfRefusal::Truncated)
+    }
+
+    fn read_needs(&self, dynamic: u64) -> Option<Needs> {
+        // The loader reads to `DT_NULL`, whatever size the header gives.
+        // Of a tag that comes twice it uses the last.
+        let (offset, left) = self.place(dynamic)?;
+        let table = self
+            .data
+            .read_bytes_at(offset, left.min(16 * MAX_ENTRIES as u64))
+            .ok()?;
+        let (mut names, mut strings, mut versions) = (Vec::new(), None, None);
+        let mut ended = false;
+        for entry in table.chunks_exact(16) {
+            let (tag, value) = (u64_at(entry, 0)?, u64_at(entry, 8)?);
+            // Every tag of interest fits 32 bits; a larger one is none.
+            match u32::try_from(tag).unwrap_or(u32::MAX) {
+                elf::DT_NULL => {
+                    ended = true;
+                    break;
+                }
+                // A filter's library is loaded as a needed one is.
+                elf::DT_NEEDED | elf::DT_FILTER => names.push(value),
+                elf::DT_STRTAB => strings = Some(value),
+                elf::DT_VERNEED => versions = Some(value),
+                _ => {}
+            }
+        }
+        if !ended {
+            return None;
+        }
+        if let Some(strings) = strings {
+            self.place(strings)?;
+        }
+        let text = |at: u64| self.text(strings?.checked_add(at)?);
+        let mut needs = Needs {
+            libraries: names
+                .into_iter()
+                .map(|at| Some(String::from_utf8_lossy(text(at)?).into_owned()))
+                .collect::<Option<Vec<_>>>()?,
+            ..Needs::default()
+        };
+        let Some(mut need) = versions else {
+            return Some(needs);
+        };
+        // Both chains go on until an offset of zero: the loader does not
+        // look at the counts beside them.
+        let mut left = MAX_ENTRIES;
+        loop {
+            left = left.checked_sub(1)?;
+            let entry = self.bytes(need, 16)?;
+            if u16_at(entry, 0)? != 1 {
+                return None;
+            }
+            let mut version = need.checked_add(u32_at(entry, 8)?.into())?;
+            loop {
+                left = left.checked_sub(1)?;
+                let entry = self.bytes(version, 16)?;
+                let name = text(u32_at(entry, 8)?.into())?;
+                // The loader starts a program without a version marked weak.
+                if u16_at(entry, 4)? & elf::VER_FLG_WEAK == 0 {
+                    match glibc_need(name) {
+                        Ok(version) => needs.glibc = needs.glibc.max(version),
+                        Err(name) => {
+                            needs.unknown.get_or_insert(name);
+                        }
+                    }
+                }
+                match u32_at(entry, 12)? {
+                    0 => break,
+                    next => version = version.checked_add(next.into())?,
+                }
+            }
+            match u32_at(entry, 12)? {
+                0 => return Some(needs),
+                next => need = need.checked_add(next.into())?,
+            }
+        }
+    }
+}
+
+/// The glibc version a version need asks for. `None` for a need of another
+/// library's versions; the name itself when it is glibc's and no version.
+fn glibc_need(name: &[u8]) -> Result<Option<GlibcVersion>, String> {
+    // The mark of packed relative relocations, which glibc reads and
+    // defines since 2.36.
+    if name == b"GLIBC_ABI_DT_RELR" {
+        return Ok(Some(GlibcVersion {
+            major: 2,
+            minor: 36,
+        }));
+    }
+    if !name.starts_with(b"GLIBC_") {
+        return Ok(None);
+    }
+    glibc_name(name)
+        .map(Some)
+        .ok_or_else(|| String::from_utf8_lossy(name).into_owned())
 }
 
 fn glibc_name(name: &[u8]) -> Option<GlibcVersion> {
@@ -275,6 +584,11 @@ fn open_regular(path: &Path) -> Result<std::fs::File, ElfRefusal> {
     Ok(file)
 }
 
+/// Read the facts of an open file, as [`read_file`] does.
+pub(crate) fn read_open(file: &std::fs::File, max: u64) -> Result<ElfFacts, ElfRefusal> {
+    read_reader(file, max)
+}
+
 fn read_reader<R: Read + Seek>(mut reader: R, max: u64) -> Result<ElfFacts, ElfRefusal> {
     let size = reader
         .seek(SeekFrom::End(0))
@@ -283,7 +597,15 @@ fn read_reader<R: Read + Seek>(mut reader: R, max: u64) -> Result<ElfFacts, ElfR
         return Err(ElfRefusal::TooLarge { size, max });
     }
     let cache = ReadCache::new(reader);
-    facts(&cache)
+    let facts = facts(&cache)?;
+    // The size is taken a second time by the reader below: a file that grew
+    // in between was not measured.
+    if facts.size != size {
+        return Err(ElfRefusal::Unreadable(
+            "its size changed while it was read".into(),
+        ));
+    }
+    Ok(facts)
 }
 
 /// The names of `std::env::consts::ARCH` for an ELF machine number.
@@ -329,7 +651,8 @@ pub fn library_dirs(arch: &str) -> Vec<String> {
 }
 
 /// The highest `GLIBC_2.x` that the version definitions of a `libc.so.6`
-/// define.
+/// define. The library is the host's, not a publisher's: its section
+/// headers are used.
 pub fn glibc_defined(bytes: &[u8]) -> Option<GlibcVersion> {
     let header = Header::parse(bytes).ok()?;
     let sections = header.sections(LE, bytes).ok()?;
@@ -360,12 +683,7 @@ const LIBC_MAX: u64 = 16 * 1024 * 1024;
 /// There is no fallback to a walk of the path, because that walk could read
 /// the host's library and report the host's version.
 pub fn sandbox_glibc(root: &Path, arch: &str) -> Option<(PathBuf, GlibcVersion)> {
-    let root_fd = rustix::fs::open(
-        root,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .ok()?;
+    let root_fd = open_root(root)?;
     for dir in library_dirs(arch) {
         let relative = Path::new(dir.trim_start_matches('/')).join("libc.so.6");
         let Some(bytes) = read_in_root(&root_fd, &relative, LIBC_MAX) else {
@@ -378,7 +696,17 @@ pub fn sandbox_glibc(root: &Path, arch: &str) -> Option<(PathBuf, GlibcVersion)>
     None
 }
 
-fn read_in_root(root: &impl std::os::fd::AsFd, relative: &Path, max: u64) -> Option<Vec<u8>> {
+fn open_root(root: &Path) -> Option<std::os::fd::OwnedFd> {
+    rustix::fs::open(
+        root,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()
+}
+
+/// A regular file beneath `root`, opened as [`sandbox_glibc`] says.
+fn open_in_root(root: &impl std::os::fd::AsFd, relative: &Path) -> Option<std::fs::File> {
     use rustix::fs::{Mode, OFlags, ResolveFlags};
     let fd = rustix::fs::openat2(
         root,
@@ -389,13 +717,47 @@ fn read_in_root(root: &impl std::os::fd::AsFd, relative: &Path, max: u64) -> Opt
     )
     .ok()?;
     let file = std::fs::File::from(fd);
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max {
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn read_in_root(root: &impl std::os::fd::AsFd, relative: &Path, max: u64) -> Option<Vec<u8>> {
+    let file = open_in_root(root, relative)?;
+    if file.metadata().ok()?.len() > max {
         return None;
     }
     let mut bytes = Vec::new();
     file.take(max).read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+/// Whether `path`, an absolute path of the sandbox, is a file in it.
+pub(crate) fn sandbox_has(root: &Path, path: &str) -> bool {
+    open_root(root)
+        .and_then(|root| open_in_root(&root, Path::new(path.trim_start_matches('/'))))
+        .is_some()
+}
+
+/// Whether the loader finds the library `name` in the sandbox's library
+/// directories: a 64-bit library of `arch`. Another one of the name, such
+/// as a 32-bit one, is passed over, as the loader does. A name that is a
+/// path is never found.
+pub(crate) fn sandbox_has_library(root: &Path, arch: &str, name: &str) -> bool {
+    if name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let Some(root) = open_root(root) else {
+        return false;
+    };
+    library_dirs(arch).iter().any(|dir| {
+        let relative = Path::new(dir.trim_start_matches('/')).join(name);
+        let mut head = [0u8; 20];
+        open_in_root(&root, &relative)
+            .and_then(|mut file| file.read_exact(&mut head).ok())
+            .is_some()
+            && head.starts_with(b"\x7fELF")
+            && (head[4], head[5]) == (elf::ELFCLASS64, elf::ELFDATA2LSB)
+            && u16_at(&head, 18).and_then(arch_name) == Some(arch)
+    })
 }
 
 #[cfg(test)]

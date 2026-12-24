@@ -2892,6 +2892,7 @@ async fn create_admin(
             )
         }
         ReviewChange::RoleCreate { role } => {
+            super::roles::refuse_space_role(role.space_role.is_some())?;
             let row = app.auth.check_role_create(&person, &new_role(role)).await?;
             let shape = Shape::of(app, &row)?;
             (
@@ -2904,6 +2905,7 @@ async fn create_admin(
                         permissions: shape.permissions,
                         reach: shape.reach,
                         every_space: shape.every_space,
+                        space_role: None,
                     },
                 },
                 row.name,
@@ -2916,6 +2918,7 @@ async fn create_admin(
             revision,
             update,
         } => {
+            super::roles::refuse_space_role(update.space_role.is_some())?;
             // The revision is the one the person saw: an old one is refused
             // here, as the route refuses it.
             let planned = app
@@ -5180,7 +5183,11 @@ pub async fn perform(
                 &caller(),
                 &row.space_name,
                 row.space_revision,
-                PutAccess { visibility, rules },
+                PutAccess {
+                    visibility,
+                    rules,
+                    end_bound: Vec::new(),
+                },
                 &noted,
             )
             .await
@@ -6545,6 +6552,7 @@ mod tests {
                     permissions: vec!["server.status.read".into()],
                     reach: Some("viewer".into()),
                     every_space: None,
+                    space_role: None,
                 },
                 names: vec![noted("viewer")],
             },

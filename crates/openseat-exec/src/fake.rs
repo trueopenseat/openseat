@@ -2556,6 +2556,18 @@ impl Environments for FakeBackend {
         }
     }
 
+    fn check_binary(
+        &self,
+        bundle_dir: &Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        match self.environments() {
+            Some(environments) => environments.check_binary(bundle_dir, path, max),
+            None => Err(crate::env::uploaded_program_refused()),
+        }
+    }
+
     fn platform_changed(&self, key: &str) -> Option<bool> {
         match self.environments() {
             Some(environments) => environments.platform_changed(key),
@@ -2829,6 +2841,7 @@ mod tests {
             private_space_id: None,
             image: None,
             rust: None,
+            prebuilt: None,
         };
         let (sink, lines) = LogSink::collect();
         let first = Backend::prepare(&fake, env.clone(), sink).await.unwrap();

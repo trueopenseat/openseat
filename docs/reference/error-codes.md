@@ -77,6 +77,40 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`role.not_held`](../troubleshooting.md#rolenot_held) | 403 | caller |
 | [`role.target_exceeds`](../troubleshooting.md#roletarget_exceeds) | 403 | caller |
 
+## galaxy
+
+| Code | HTTP | Fault |
+| --- | --- | --- |
+| [`galaxy.not_found`](../troubleshooting.md#galaxynot_found) | 404 | caller |
+| [`galaxy.space_not_in`](../troubleshooting.md#galaxyspace_not_in) | 404 | caller |
+| [`galaxy.not_empty`](../troubleshooting.md#galaxynot_empty) | 409 | caller |
+| [`galaxy.last_owner`](../troubleshooting.md#galaxylast_owner) | 409 | caller |
+| [`galaxy.cluster_mixed`](../troubleshooting.md#galaxycluster_mixed) | 409 | operator |
+| [`galaxy.owner_attachment`](../troubleshooting.md#galaxyowner_attachment) | 409 | caller |
+| [`galaxy.at_limit`](../troubleshooting.md#galaxyat_limit) | 409 | caller |
+
+## volume
+
+| Code | HTTP | Fault |
+| --- | --- | --- |
+| [`volume.not_found`](../troubleshooting.md#volumenot_found) | 404 | caller |
+| [`volume.in_use`](../troubleshooting.md#volumein_use) | 409 | caller |
+| [`volume.backend_mismatch`](../troubleshooting.md#volumebackend_mismatch) | 409 | caller |
+| [`volume.writer_taken`](../troubleshooting.md#volumewriter_taken) | 409 | caller |
+| [`volume.no_room`](../troubleshooting.md#volumeno_room) | 409 | operator |
+| [`volume.unsupported`](../troubleshooting.md#volumeunsupported) | 409 | operator |
+| [`volume.quota_unavailable`](../troubleshooting.md#volumequota_unavailable) | 409 | operator |
+| [`volume.over_quota`](../troubleshooting.md#volumeover_quota) | 409 | caller |
+| [`volume.path_invalid`](../troubleshooting.md#volumepath_invalid) | 400 | caller |
+| [`volume.too_many`](../troubleshooting.md#volumetoo_many) | 400 | caller |
+
+## offer
+
+| Code | HTTP | Fault |
+| --- | --- | --- |
+| [`offer.not_found`](../troubleshooting.md#offernot_found) | 404 | caller |
+| [`offer.expired`](../troubleshooting.md#offerexpired) | 409 | caller |
+
 ## token
 
 | Code | HTTP | Fault |
@@ -189,6 +223,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`space.crash_loop`](../troubleshooting.md#spacecrash_loop) | 503 | bundle |
 | [`space.no_type`](../troubleshooting.md#spaceno_type) | 409 | caller |
 | [`space.external_name_taken`](../troubleshooting.md#spaceexternal_name_taken) | 409 | caller |
+| [`space.galaxy_owned`](../troubleshooting.md#spacegalaxy_owned) | 409 | caller |
 
 ## node
 

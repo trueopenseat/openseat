@@ -5468,6 +5468,42 @@ async fn a_token_makes_only_what_its_scope_covers() {
         "{refused}"
     );
 
+    // The words `read` and `deploy` give permissions of galaxies too (GX-55),
+    // and no other entry does: entries for all the rest of a word do not
+    // make it. `deploy` gives what `read` gives too, so it makes `read`.
+    let reads = [
+        "account.read",
+        "account.tokens",
+        "space.open",
+        "space.runs.read",
+        "space.logs.read",
+        "space.deployments.read",
+        "space.settings.read",
+        "space.outputs.read",
+        "space.access.read",
+    ];
+    let changes = [
+        "read",
+        "account.edit",
+        "server.spaces.create",
+        "space.deploy",
+        "space.deploy_binary",
+        "space.settings.edit",
+        "space.schedule.edit",
+        "space.secrets.edit",
+        "space.access.manage",
+        "space.addresses.manage",
+        "space.notifications.manage",
+        "space.delete",
+    ];
+    let reads = s.credential(&s.owner, &reads).await;
+    assert_eq!(code(s.make(&reads, &["read"]).await), forbidden);
+    let changes = s.credential(&s.owner, &changes).await;
+    assert_eq!(code(s.make(&changes, &["deploy"]).await), forbidden);
+    assert_eq!(code(s.make(&changes, &["read"]).await), Ok(()));
+    let deploy = s.credential(&s.owner, &["deploy"]).await;
+    assert_eq!(code(s.make(&deploy, &["read"]).await), Ok(()));
+
     // Every server permission and every space is still not `admin`.
     let role = s
         .credential(&s.adm, &["account.tokens", "server-role:admin"])
@@ -5716,6 +5752,27 @@ async fn a_shown_token_says_what_it_gives_after_its_owner_changed() {
     let (admin, open) = show().await;
     assert_eq!(admin, (Vec::new(), 0));
     assert_eq!(open, (Vec::new(), 0));
+}
+
+/// GX1: until accounts hold permissions in galaxies, a shown token does not
+/// list them, as not held or otherwise.
+#[tokio::test]
+async fn a_shown_word_lists_no_permission_of_galaxies_yet() {
+    let s = scoped().await;
+    let admin = s.hub.principal(&s.adm).await;
+    for word in ["read", "deploy"] {
+        let made = s.made_by(&s.owner, &[word]).await.unwrap();
+        let shown = s.hub.auth.show_token(&admin, made.token.id).await.unwrap();
+        let entry = &shown.gives[0];
+        assert!(
+            entry.permissions.contains(&"space.open".to_owned()),
+            "{word}"
+        );
+        assert!(!entry.held.is_empty(), "{word}");
+        for name in entry.permissions.iter().chain(&entry.held) {
+            assert!(!name.starts_with("galaxy."), "{word}: {name}");
+        }
+    }
 }
 
 #[tokio::test]

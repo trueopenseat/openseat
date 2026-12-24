@@ -399,6 +399,7 @@ impl EnvBuilder {
                 lock_version: lock.version,
                 asked: rust.clone(),
             }),
+            prebuilt: None,
         })
     }
 }
@@ -1100,7 +1101,7 @@ fn minutes(limit: std::time::Duration) -> String {
     }
 }
 
-fn mib(bytes: u64) -> String {
+pub(super) fn mib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
 }
 
@@ -1605,7 +1606,7 @@ pub(super) async fn build(
 /// What an environment holds besides `bin/<bin>`, said as a short text, or
 /// `None` when `bin/<bin>` is a plain file and the only entry. Nothing is
 /// followed: a link is something besides.
-fn only_the_program(env_dir: &Path, bin: &str) -> Option<String> {
+pub(super) fn only_the_program(env_dir: &Path, bin: &str) -> Option<String> {
     let shown = |name: &std::ffi::OsStr| format!("`{}`", name.to_string_lossy());
     let top = match std::fs::read_dir(env_dir) {
         Ok(entries) => entries,
@@ -1641,7 +1642,7 @@ fn only_the_program(env_dir: &Path, bin: &str) -> Option<String> {
 /// is opened without following a link and checked as a regular file on the
 /// open handle; `Ok(false)` when it is not one (or is not there).
 fn hand_over(built: &Path, env_dir: &Path, program: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
     let mut source = match std::fs::OpenOptions::new()
         .read(true)
@@ -1660,6 +1661,19 @@ fn hand_over(built: &Path, env_dir: &Path, program: &Path) -> std::io::Result<bo
     if !source.metadata()?.is_file() {
         return Ok(false);
     }
+    put_program(&mut source, env_dir, program)?;
+    Ok(true)
+}
+
+/// Writes what `source` gives to the new file `program` of the environment,
+/// with the mode `0o555`. Nothing else of a source file, such as a set-id
+/// bit or an attribute, is taken over.
+pub(super) fn put_program(
+    source: &mut impl std::io::Read,
+    env_dir: &Path,
+    program: &Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     std::fs::create_dir_all(env_dir)?;
     std::fs::set_permissions(env_dir, std::fs::Permissions::from_mode(0o755))?;
     let bin = program.parent().unwrap_or(env_dir);
@@ -1670,9 +1684,15 @@ fn hand_over(built: &Path, env_dir: &Path, program: &Path) -> std::io::Result<bo
         .create_new(true)
         .mode(0o555)
         .open(program)?;
-    std::io::copy(&mut source, &mut target)?;
+    std::io::copy(source, &mut target)?;
     target.set_permissions(std::fs::Permissions::from_mode(0o555))?;
-    Ok(true)
+    // On the disk, with the names that lead to it, before the record that
+    // says the environment is finished.
+    target.sync_all()?;
+    for dir in [bin, env_dir] {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Rust is not built on a backend that builds in an image (E8). Said at plan,

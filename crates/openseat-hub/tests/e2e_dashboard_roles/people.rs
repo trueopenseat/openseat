@@ -109,12 +109,12 @@ fn an_administrator_and_an_account_manager_give_roles_from_the_hubs_list() {
     let choices = &seen["mgr_choices"];
     assert_eq!(names(choices), all, "{seen}");
     assert_eq!(those(choices, "disabled"), ["admin"], "{seen}");
-    // The reason belongs to the button and names what is missing: 3 of the 16
+    // The reason belongs to the button and names what is missing: 3 of the 18
     // server permissions are held, 3 are named.
     assert_eq!(seen["mgr_described"], "role-admin.why", "{seen}");
     let why = text("mgr_why");
     assert!(
-        why.starts_with("You do not hold server.") && why.ends_with(" and 10 more."),
+        why.starts_with("You do not hold server.") && why.ends_with(" and 12 more."),
         "{seen}"
     );
     assert_eq!(seen["new_user_role"], "new-user-role-viewer", "{seen}");

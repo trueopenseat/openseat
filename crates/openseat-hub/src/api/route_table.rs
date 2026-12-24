@@ -892,6 +892,15 @@ mod tests {
         // A field of the answer that lists the server roles reaching a
         // space; nothing is decided by it.
         ("access.rs", "every_space_roles"),
+        // The field of a role that names a galaxy role's space role, and
+        // its refusal; nothing is decided by a caller's role here.
+        ("roles.rs", "space_role: None"),
+        ("roles.rs", "refuse_space_role("),
+        ("roles.rs", "a `space_role`, which only a galaxy role has"),
+        ("roles.rs", "Leave `space_role` out."),
+        // The same refusal for the review of a role.
+        ("reviews.rs", "refuse_space_role("),
+        ("reviews.rs", "space_role: None"),
         ("spaces.rs", "space.owner.is_user(viewer)"),
         ("spaces.rs", "!space.owner.is_user(o)"),
         ("reviews.rs", "space.owner.is_user(caller.user_id())"),

@@ -2697,6 +2697,35 @@ fn what_the_role_routes_refuse_is_refused_when_the_review_is_prepared() {
             400,
             "role.invalid",
         ),
+        // What only a galaxy role has, and a galaxy role: not in this release.
+        (
+            json!({ "kind": "role_create", "role": {
+                "kind": "space", "name": "orbit", "permissions": ["space.open"],
+                "space_role": "viewer"
+            } }),
+            400,
+            "role.invalid",
+        ),
+        (
+            update(
+                "space",
+                "deployer",
+                1,
+                json!({ "description": "x", "space_role": "viewer" }),
+            ),
+            400,
+            "role.invalid",
+        ),
+        (
+            role("galaxy", "orbit", &["galaxy.open"], None),
+            400,
+            "role.invalid",
+        ),
+        (
+            update("galaxy", "member", 1, json!({ "description": "x" })),
+            404,
+            "request.not_found",
+        ),
         // A revision that is not the role's, and a role that is not there.
         (
             update("space", "deployer", 7, json!({ "description": "x" })),

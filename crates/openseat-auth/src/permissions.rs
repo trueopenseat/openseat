@@ -242,6 +242,8 @@ impl RoleSnapshot {
         match kind {
             RoleKind::Server => self.server.len(),
             RoleKind::Space => self.space.len(),
+            // GX1: B5 loads them; until then none is stored.
+            RoleKind::Galaxy => 0,
         }
     }
 
@@ -825,6 +827,7 @@ pub(crate) mod tests {
                     == PermSet::kind(match role.kind {
                         RoleKind::Server => Kind::Server,
                         RoleKind::Space => Kind::Space,
+                        RoleKind::Galaxy => Kind::Galaxy,
                     }) {
                     RolePerms::All
                 } else {

@@ -850,7 +850,7 @@ is optional. This release reads and checks it; galaxies come later.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `max` | integer | `1000` | The most galaxies on this Hub. |
-| `reserved_names` | list of names | `[]` | Names no galaxy may take: lower-case letters, digits and hyphens. |
+| `reserved_names` | list of names | `[]` | Names no galaxy may take, besides the Hub's own reserved names. Each is a name that a galaxy could have: 3 to 40 lower-case letters, digits and single hyphens, starting with a letter and not ending with a hyphen. Any other is refused at start. |
 | `volume_scan_interval` | duration | `"10m"` | How often a volume with a measured quota is counted. Less than `"1m"` is refused at start. |
 | `volume_hold` | duration | `"24h"` | How long a deleted volume can be restored. |
 

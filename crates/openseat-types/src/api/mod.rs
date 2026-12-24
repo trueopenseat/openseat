@@ -16,6 +16,7 @@ pub mod content_types;
 pub mod deployments;
 pub mod device;
 pub mod foreign_bundles;
+pub mod galaxies;
 pub mod groups;
 pub mod hooks;
 pub mod hub_socket;

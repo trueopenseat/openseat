@@ -40,11 +40,13 @@ type ServerPermission =
   | "server.mail.test"
   | "server.domains.attach"
   | "server.tokens.manage"
-  | "server.roles.manage";
+  | "server.roles.manage"
+  | "server.galaxies.create"
+  | "server.galaxies.manage";
 
 interface PermissionData {
   name: string;
-  kind: "space" | "server" | "account";
+  kind: "space" | "server" | "account" | "galaxy";
   class: "read" | "change";
   description: string;
 }
