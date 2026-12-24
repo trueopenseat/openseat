@@ -51,7 +51,7 @@ use crate::files::Owner;
 use openseat_types::helper_protocol::{
     Procedure, RUN_STOP_TIME, RustPhase, RustStart, UNIT_STOP_TIME, check_rust_start,
 };
-use openseat_types::id::{BuildId, InstanceId};
+use openseat_types::id::{BuildId, InstanceId, VolumeId};
 use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
 use openseat_types::spec::Limits;
@@ -338,6 +338,8 @@ pub const PROPERTIES: &[Since] = &[
     old("ProtectKernelModules"),
     old("ProtectKernelTunables"),
     old("ProtectProc"),
+    old("ProtectSystem"),
+    old("ReadWritePaths"),
     old("RemainAfterExit"),
     old("RemoveIPC"),
     old("RestrictAddressFamilies"),
@@ -785,6 +787,89 @@ pub fn network_removal(host: &Host, main_unit: &str) -> Option<Unit> {
         prop("TimeoutStartUSec", U64(10_000_000)),
     ];
     Some(Unit { name, properties })
+}
+
+/// How long the step of a volume may take before systemd ends it.
+pub const VOLUME_STEP_TIME: Duration = Duration::from_secs(10);
+
+/// The unit that does the one step of a volume the helper's own unit may
+/// not (DL-16): `openseat-helper volume-step <json>`, which sets the owner
+/// and the mode of the volume's directory, its project id and the limit.
+/// `volumes_dir` is all it can write to, and it has no network.
+///
+/// There is no `RestrictSUIDSGID`, which would refuse mode 2770. The
+/// capabilities are CAP_CHOWN (0), CAP_DAC_OVERRIDE (1), CAP_FOWNER (3),
+/// CAP_FSETID (4) and, for the quota, CAP_SYS_ADMIN (21). The directory of
+/// the helper stays visible, so there is no `ProtectHome` that could hide a
+/// `volumes_dir`.
+///
+/// It stays known after its end, so that the helper can read how it ended.
+pub fn volume_step(host: &Host, volumes_dir: &Path, id: VolumeId, json: String) -> Unit {
+    use Value::{Bool, U64};
+    let launcher = path_text(&host.launcher);
+    let properties = vec![
+        prop(
+            "Description",
+            s(format!("True Open Seat step of volume {id}")),
+        ),
+        prop("Type", s("oneshot")),
+        prop("RemainAfterExit", Bool(true)),
+        prop(
+            "ExecStartEx",
+            Value::Exec(vec![Exec {
+                path: launcher.clone(),
+                argv: vec![launcher, crate::volumes::STEP_COMMAND.to_owned(), json],
+                flags: vec!["no-env-expand".to_owned()],
+            }]),
+        ),
+        prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
+        prop("NoNewPrivileges", Bool(true)),
+        prop(
+            "CapabilityBoundingSet",
+            U64(1 | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 21)),
+        ),
+        prop("AmbientCapabilities", U64(0)),
+        prop("UMask", Value::U32(0o077)),
+        prop("ProtectSystem", s("strict")),
+        prop("ReadWritePaths", Value::List(vec![path_text(volumes_dir)])),
+        prop("PrivateNetwork", Bool(true)),
+        families(&["AF_UNIX"]),
+        prop("PrivateIPC", Bool(true)),
+        prop("DevicePolicy", s("closed")),
+        prop("ProtectKernelTunables", Bool(true)),
+        prop("ProtectKernelModules", Bool(true)),
+        prop("ProtectKernelLogs", Bool(true)),
+        prop("ProtectControlGroups", Bool(true)),
+        prop("ProtectClock", Bool(true)),
+        prop("ProtectHostname", Bool(true)),
+        prop("RestrictNamespaces", U64(0)),
+        prop("RestrictRealtime", Bool(true)),
+        prop("LockPersonality", Bool(true)),
+        prop("MemoryDenyWriteExecute", Bool(true)),
+        prop(
+            "SystemCallFilter",
+            Value::Filter {
+                allow: true,
+                names: vec!["@system-service".to_owned(), "quotactl".to_owned()],
+            },
+        ),
+        prop(
+            "SystemCallArchitectures",
+            Value::List(vec!["native".into()]),
+        ),
+        prop("SystemCallErrorNumber", Value::I32(1)),
+        prop("MemoryMax", U64(NETWORK_MEMORY)),
+        prop("MemorySwapMax", U64(0)),
+        prop("TasksMax", U64(16)),
+        prop("KillMode", s("control-group")),
+        prop("SendSIGKILL", Bool(true)),
+        prop("TimeoutStartUSec", U64(micros(VOLUME_STEP_TIME))),
+        prop("TimeoutStopUSec", U64(5_000_000)),
+    ];
+    Unit {
+        name: format!("{}{id}.service", host.prefix.kind_start('v')),
+        properties,
+    }
 }
 
 /// The unit whose namespace an entry of `Host::netns_dir` is: for the
@@ -3717,6 +3802,12 @@ mod tests {
             )
             .unwrap(),
         );
+        units.push(volume_step(
+            &host(),
+            Path::new("/var/lib/openseat/volumes"),
+            VolumeId::new(),
+            "{}".into(),
+        ));
         units
     }
 

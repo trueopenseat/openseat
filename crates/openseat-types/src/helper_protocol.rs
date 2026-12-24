@@ -1037,11 +1037,22 @@ fn check_limits(limits: &Limits, max: &Limits) -> Result<(), String> {
     }
 }
 
+/// The largest quota of a volume, 1 EiB. The kernel counts in bytes and in
+/// blocks and shifts between them: far above this, a limit can wrap to a
+/// small one, or to 0, which is none.
+pub const MAX_VOLUME_QUOTA: u64 = 1 << 60;
+
 /// A volume's quota: at least one byte, because 0 means "no limit" to the
-/// kernel's quotas.
+/// kernel's quotas, and at most [`MAX_VOLUME_QUOTA`].
 fn check_quota(bytes: u64) -> Result<(), String> {
     if bytes == 0 {
         return Err("the quota of a volume is at least one byte".to_owned());
+    }
+    if bytes > MAX_VOLUME_QUOTA {
+        return Err(format!(
+            "the quota of a volume is at most {MAX_VOLUME_QUOTA} bytes (1 EiB); choose a \
+             smaller one"
+        ));
     }
     Ok(())
 }
@@ -3118,6 +3129,32 @@ mod tests {
             },
         ] {
             assert!(op.validate(&ctx()).is_err(), "{op:?}");
+        }
+        // Nor is one so large that the kernel's own count wraps.
+        for (quota_bytes, valid) in [
+            (1 << 60, true),
+            ((1 << 60) + 1, false),
+            (1 << 63, false),
+            (u64::MAX, false),
+        ] {
+            for op in [
+                Operation::VolumeCreate {
+                    volume_id: id,
+                    quota_bytes,
+                    hard: true,
+                },
+                Operation::VolumeResize {
+                    volume_id: id,
+                    quota_bytes,
+                },
+                Operation::VolumeQuota {
+                    backend: "containers".into(),
+                    volume_id: id,
+                    quota_bytes,
+                },
+            ] {
+                assert_eq!(op.validate(&ctx()).is_ok(), valid, "{op:?}");
+            }
         }
     }
 

@@ -2809,6 +2809,51 @@ mod tests {
         }
     }
 
+    /// A run's mounts reach the helper as an instance's do.
+    #[tokio::test]
+    async fn the_volumes_of_a_run_are_sent_to_the_helper_in_version_nine() {
+        let f = fixture(UnitState::Exited);
+        let mounts = vec![openseat_types::spec::VolumeMount {
+            volume_id: openseat_types::id::VolumeId::new(),
+            target: "/mnt/shared".into(),
+            read_only: false,
+        }];
+        for (volumes, version) in [(Vec::new(), 2), (mounts, 9)] {
+            let like = spec();
+            let run = RunSpec {
+                run_id: openseat_types::id::RunId::new(),
+                instance_id: like.instance_id,
+                space_id: like.space_id,
+                version_id: like.version_id,
+                command: like.command,
+                env: like.env,
+                workdir: like.workdir,
+                bundle_path: like.bundle_path,
+                env_path: Some(like.env_path),
+                interpreter_path: Some(like.interpreter_path),
+                space_data_path: like.space_data_path,
+                work_path: None,
+                output_path: None,
+                tool_paths: Vec::new(),
+                limits: like.limits,
+                network: like.network,
+                loopback: false,
+                timeout: openseat_types::units::Duration::from_mins(1),
+                state: None,
+                params_file: None,
+                image: None,
+                volumes: volumes.clone(),
+            };
+            Backend::start_run(&f.backend, run).await.unwrap();
+            let request = f.helper.requests.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(request.version, version);
+            match request.operation {
+                Operation::StartRun { volumes: sent, .. } => assert_eq!(sent, volumes),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn starting_writes_the_runtime_directory_and_sends_no_secret_to_the_helper() {
         let f = fixture(UnitState::Exited);

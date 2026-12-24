@@ -236,6 +236,24 @@ Checked on the files here without starting anything:
     needs a default IPv4 route and `/dev/net/tun`. The package depends on
     it. `unshare`, `umount`, `touch` and `rm` under `/usr/bin`
     (`util-linux`, `coreutils`) make and remove the namespaces.
+*   **Volumes** (`isolation.volume_gids`). `openseat-helper.service` got no
+    right for them. It may not give a directory mode 2770 or set a quota,
+    so it starts `openseat-helper volume-step` for that, in a unit of its
+    own, `openseat-v-<volume>.service`: root with `CAP_CHOWN`,
+    `CAP_FOWNER`, `CAP_FSETID`, `CAP_DAC_OVERRIDE` and `CAP_SYS_ADMIN`,
+    no network, and only `storage.volumes_dir` to write to. It ends at
+    once. A `storage.volumes_dir` outside `/var/lib/openseat` must exist
+    and needs drop-ins: `ReadWritePaths=<it>` for
+    `openseat-helper.service`, and the same and
+    `ConditionDirectoryNotEmpty=|<it>/systemd` for
+    `openseat-helper-accounts.service`.
+*   A volume's quota that the filesystem enforces (`storage.project_ids`)
+    needs XFS or ext4 (with the feature `project`) mounted with
+    `prjquota`, `chattr` and `lsattr` (`e2fsprogs`), and `setquota` and
+    `repquota` under `/usr/sbin` from the package `quota`, which the
+    package recommends. A quota also limits the files: one for each
+    16 KiB, at least 1024. The step's unit and a real quota have not been
+    run on a host yet.
 *   POSIX access-control lists on the filesystem of `/run` (tmpfs has
     them): the helper sets one on each instance's runtime directory.
 *   cgroup v2 with the memory, pids and cpu controllers, for limits.
@@ -295,9 +313,9 @@ and a run without one is not started again by itself.
 | `openseat-hub.service` | `/usr/lib/systemd/system/` | User `openseat`; the only capability is `CAP_NET_BIND_SERVICE`, for port 443. |
 | `openseat-helper.socket` | `/usr/lib/systemd/system/` | `/run/openseat-helper/helper.sock`, owner `openseat`, mode 0600. |
 | `openseat-helper.service` | `/usr/lib/systemd/system/` | Root; no network but TCP on the loopback address, for the probe. The binary is `/usr/lib/openseat/openseat-helper` and must stay under `/usr`: it is also the first program of every instance unit and of every probe unit, and the relay of every build unit. May write the data directory, `/run/openseat`, `/run/userdb` and `/run/openseat-netns`. |
-| `openseat-helper-accounts.service` | `/usr/lib/systemd/system/` | Root; a oneshot without the default dependencies, wanted by and ordered before `sysinit.target`, after the local file systems and `systemd-tmpfiles-setup.service`. Runs `openseat-helper restore-accounts`, which writes the account of every id the data holds into `/run/userdb` and exits, so that systemd does not give one of those ids to a service with `DynamicUser=` after a reboot (C121). `RemainAfterExit=yes`, `TimeoutStartSec=90`; requires no mount, so a data directory on a network mount makes no ordering cycle; skipped while `spaces`, `builds`, `envs` and `moving` of `/var/lib/openseat`, which hold the stored ids, are all empty (`ConditionDirectoryNotEmpty=|…`; another data directory needs a drop-in, see `docs/platforms.md`); holds the lock file on the accounts `/run/userdb/.openseat-helper.lock` while it writes them, waiting for it at most 10 seconds (C124(9), C128(10), (11), C130(4), (5)). No network. Enabled by `postinst`, disabled by `prerm`. Not yet started in a real boot. |
+| `openseat-helper-accounts.service` | `/usr/lib/systemd/system/` | Root; a oneshot without the default dependencies, wanted by and ordered before `sysinit.target`, after the local file systems and `systemd-tmpfiles-setup.service`. Runs `openseat-helper restore-accounts`, which writes the account of every id the data holds, and the group of every volume, into `/run/userdb` and exits, so that systemd does not give one of those ids to a service with `DynamicUser=` after a reboot (C121). `RemainAfterExit=yes`, `TimeoutStartSec=90`; requires no mount, so a data directory on a network mount makes no ordering cycle; skipped while `spaces`, `builds`, `envs`, `moving` and `volumes/systemd` of `/var/lib/openseat`, which hold the stored ids, are all empty (`ConditionDirectoryNotEmpty=|…`; another data directory needs a drop-in, see `docs/platforms.md`); holds the lock file on the accounts `/run/userdb/.openseat-helper.lock` while it writes them, waiting for it at most 10 seconds (C124(9), C128(10), (11), C130(4), (5)). No network. Enabled by `postinst`, disabled by `prerm`. Not yet started in a real boot. |
 | `openseat.sysusers` | `/usr/lib/sysusers.d/openseat.conf` | The user `openseat`. |
-| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, and `/run/openseat-helper` (`root:openseat`, 0750), `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`, `/etc/openseat/content-types` (`root:root`, 0755) for the operator's content types, and `/run/openseat-pam/u` (`root:root`, 0700) for openseat-pam's per-account locks, without which its unit does not start. |
+| `openseat.tmpfiles` | `/usr/lib/tmpfiles.d/openseat.conf` | Directories and modes of stage 1, section 1, `/var/lib/openseat/volumes` (`openseat:openseat`, 0700), and `/run/openseat-helper` (`root:openseat`, 0750), `/run/userdb`, `/run/openseat/b`, `/run/openseat-netns`, `/etc/openseat/content-types` (`root:root`, 0755) for the operator's content types, and `/run/openseat-pam/u` (`root:root`, 0700) for openseat-pam's per-account locks, without which its unit does not start. |
 | `seccomp.json` | `/usr/lib/openseat/seccomp.json` | Root's, 0644. The system-call filter of every container of the `podman` kind (C101): Podman 4.9's default filter, with user namespaces refused. Made by `scripts/seccomp.sh` from a pinned Ubuntu package; CI checks the file is what the script makes; its SHA-256 is pinned in `scripts/verify-release.sh`, which with `seccomp.sh --check` also checks what the filter means (default `SCMP_ACT_ERRNO`; `unshare` `EPERM`, `clone3` `ENOSYS`, `clone` only without `CLONE_NEWUSER`). Rules for x86_64 and aarch64 only. Changes no existing path. |
 | `openseat-pasta.apparmor` | `/etc/apparmor.d/openseat-pasta` | The AppArmor profile `openseat-pasta`, which the network units ask systemd to run `pasta` under (`AppArmorProfile=`, ignored where AppArmor or the profile is absent): the rules of the `pasta` profile of Ubuntu 26.04's `passt` and read access to `/run/openseat*-netns/`. A configuration file of the package (`deb/conffiles`). Not yet parsed or loaded on any host with AppArmor. |
 | `openseat-pam.socket` | `/usr/lib/systemd/system/` | `/run/openseat-pam/pam.sock`, owner `openseat`, mode 0600; `Accept=yes`, at most 16 connections. Not enabled by the package: the operator enables it when the Hub's configuration asks for host accounts. |
