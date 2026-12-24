@@ -5,8 +5,8 @@
 //! logged, not shown again, and wiped from the form when the request is
 //! done.
 
-use super::signin::{safe_return, signin_body};
-use super::{Note, SIGNIN_PATH, add_cookie, escape, page, redirect, status_of};
+use super::signin::{landing_of, safe_return, signin_page};
+use super::{Note, SIGNIN_PATH, add_cookie, escape, redirect, status_of};
 use crate::api::{Ctx, HostTransport, cookie_value};
 use crate::state::App;
 use axum::extract::{Form, Path, State};
@@ -103,19 +103,20 @@ pub async fn submit(
                 .and_then(|c| HeaderValue::from_str(&c).ok())
             else {
                 let _ = app.auth.sign_out(done.sign_in.session.id).await;
-                return page(
+                return signin_page(
                     &app,
                     &ctx,
                     StatusCode::BAD_REQUEST,
-                    "Sign in",
                     Note::Error(
                         "This Hub was reached over plain HTTP, where it sets no cookies. Use \
                          its https address.",
                     ),
-                    &signin_body(&app, &form.username, &return_to),
+                    &form.username,
+                    &return_to,
                 );
             };
-            let mut response = redirect(StatusCode::SEE_OTHER, &return_to);
+            let to = landing_of(&app, done.sign_in.user.id, &return_to).await;
+            let mut response = redirect(StatusCode::SEE_OTHER, &to);
             response.headers_mut().insert(header::SET_COOKIE, cookie);
             add_cookie(
                 &mut response,
@@ -140,13 +141,13 @@ pub async fn submit(
     } else {
         ""
     };
-    let mut response = page(
+    let mut response = signin_page(
         &app,
         &ctx,
         status_of(error.code),
-        "Sign in",
         Note::Error(&error.message),
-        &signin_body(&app, username, &return_to),
+        username,
+        &return_to,
     );
     if let Some(seconds) = error
         .detail

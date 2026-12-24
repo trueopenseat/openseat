@@ -51,6 +51,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   alone call `createElementNS`, and a test fixes the shapes and the attributes.
 
 ### The dashboard, piece FE-P1
+- On a Hub whose dashboard is on, whoever may create spaces lands on the
+  dashboard after signing in, when they asked for no other page. This is the
+  same for a password, a host account, OIDC, OAuth 2.0 and SAML. Everyone else
+  lands on the list of spaces, as before. The front page and the account page
+  link to the dashboard for the same people. With the dashboard off nothing
+  changes, and a `dashboard.host` left over from the example is never used.
+- The pages with a sign-in form now let the browser go on to the dashboard
+  (`form-action`). Before, a browser that applies the rule to redirects could
+  stop a sign-in that was started from the dashboard.
 - axe-core checks the dashboard's screens in both colour schemes at 320 and
   1280 pixels, in a weekly job (`docs/dashboard-accessibility.md`, which also
   lists the checks a person makes). It found, and the dashboard now fixes:

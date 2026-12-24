@@ -83,6 +83,25 @@ A provider that cannot be used does not stop the Hub. The Hub starts
 without it, logs a warning, and a sign-in through it shows
 `auth.provider_misconfigured`. Local sign-in keeps working.
 
+### Where a sign-in ends
+
+A person who asked for a page of the Hub goes on to that page after signing
+in. A return address that could lead to another host is not followed.
+
+A person who asked for no page, or for the front page, goes to:
+
+*   the dashboard, if it is on and their account may create spaces (the
+    permission `server.spaces.create`, from their own role or from the role
+    of a group);
+*   the Hub's front page, the [list of spaces](./spaces-list.md), in every
+    other case.
+
+This is the same for a password, a host account, OIDC, OAuth 2.0 and SAML. A
+Hub without a `[dashboard]` table sends everyone to the front page. So does a
+Hub whose `dashboard.host` is still the example's name (a name under
+`example.com`, while `server.hub_host` is not): the Hub warns of it at start,
+and no page links to it.
+
 ### What the Hub does at sign-in
 
 For `type = "oidc"` the Hub uses the authorization code flow with PKCE
