@@ -116,13 +116,14 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
   const message = h("p", { "aria-live": "polite" });
   mount(body, h("h2", null, "Schedule"), holder, message);
   mount(holder, h("p", { "aria-busy": "true" }, "Loading."));
-  const form = scheduleForm(name, at, message);
+  const edits = can(space, "space.schedule.edit");
+  const form = edits ? scheduleForm(name, at, message) : null;
   const draw = (data: ScheduleData | null): void => {
     if (data === null) {
       mount(
         holder,
-        emptyState("No schedule is set.", ...(mayRun(space) ? ["Set one here, or with ", command("openseat schedule"), "."] : [])),
-        mayRun(space) ? form : null,
+        emptyState("No schedule is set.", ...(edits ? ["Set one here, or with ", command("openseat schedule"), "."] : [])),
+        form,
       );
       return;
     }
@@ -148,10 +149,10 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
           null,
           data.last === null
             ? "None yet"
-            : h("span", null, visible(cut(data.last.scheduled_for, 40)), " ", link(route("spaces", name, "runs", data.last.run_id), "Open its run")),
+            : h("span", null, visible(cut(data.last.scheduled_for, 40)), " ", runLink(space, name, data.last.run_id, "Open its run")),
         ),
       ),
-      mayRun(space)
+      edits
         ? h(
             "div",
             { class: "actions" },
@@ -175,7 +176,7 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
             }),
           )
         : null,
-      mayRun(space) ? form : null,
+      form,
     );
   };
   try {
@@ -236,6 +237,11 @@ function scheduleForm(name: string, at: string, message: HTMLElement): HTMLEleme
   );
 }
 
+// A link to a run, for a person who may read it; the same words for another.
+function runLink(space: SpaceRow, name: string, id: string, text: string): Kid {
+  return can(space, "space.runs.read") ? link(route("spaces", name, "runs", id), text) : text;
+}
+
 // ---- parameters and variants -----------------------------------------------
 
 async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
@@ -263,10 +269,10 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     ),
   );
   const drawParams = async (): Promise<void> => {
-    // The declarations are read by collaborators and owners only (DB-36): a
-    // viewer is shown the variants, and the declarations are not asked for.
-    if (!mayRun(space)) {
-      mount(declared, h("p", null, "The parameters a space declares are shown to its collaborators and owners."));
+    // The variants are for everyone who may open the space (DB-36), the
+    // declarations for who may read its settings: nobody else asks for them.
+    if (!can(space, "space.settings.read")) {
+      mount(declared, h("p", null, notLet("read the parameters it declares")));
       return;
     }
     try {
@@ -340,11 +346,11 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
                       "span",
                       null,
                       "Version " + String(v.output.version) + ", ",
-                      link(route("spaces", name, "runs", v.output.run_id), "run"),
+                      runLink(space, name, v.output.run_id, "run"),
                       ", " + when(v.output.published_at),
                     ),
                 addressLink(v.address),
-                mayRun(space) ? variantActions(base, name, v, message, () => void drawVariants()) : "",
+                variantActions(space, base, name, v, message, () => void drawVariants()),
               ]),
             ),
       );
@@ -363,18 +369,21 @@ function valuesText(values: { [name: string]: unknown }): string {
 }
 
 // Render a variant now, and pause or resume its schedule: what the dashboard's
-// token may do about a variant. Its values and its schedule are in the project
-// file.
-function variantActions(base: string, name: string, variant: VariantData, message: HTMLElement, redraw: () => void): HTMLElement {
+// token may do about a variant, for a person who may. Its values and its
+// schedule are in the project file.
+function variantActions(space: SpaceRow, base: string, name: string, variant: VariantData, message: HTMLElement, redraw: () => void): HTMLElement {
   const query = "?variant=" + encodeURIComponent(variant.name);
-  const buttons: Kid[] = [
-    on(h("button", { type: "button", "aria-label": "Render now: the variant " + visible(cut(variant.name, 60)) }, "Render now"), {
-      click: () => {
-        void startRun(name, { variant: variant.name }, message);
-      },
-    }),
-  ];
-  if (variant.schedule !== null) {
+  const buttons: Kid[] = [];
+  if (can(space, "space.runs.start")) {
+    buttons.push(
+      on(h("button", { type: "button", "aria-label": "Render now: the variant " + visible(cut(variant.name, 60)) }, "Render now"), {
+        click: () => {
+          void startRun(name, { variant: variant.name }, message);
+        },
+      }),
+    );
+  }
+  if (variant.schedule !== null && can(space, "space.schedule.edit")) {
     const paused = variant.schedule.state === "paused";
     buttons.push(
       on(

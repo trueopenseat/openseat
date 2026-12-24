@@ -1,0 +1,184 @@
+// The Roles screens (Administration, design `roles.md` §9): the roles of both
+// kinds, one role with whom it reaches, and the forms that make, change and
+// delete one. Every change is a review of the Hub's own, as the changes of an
+// account are. Whoever holds a role is shown only after a sign-in within the
+// last 15 minutes: the Hub leaves it out before that, and the screen offers to
+// sign in again.
+
+const ROLES_AT = route("admin", "roles");
+
+// What a role's form holds. The last two belong to a server role.
+interface RoleFormValues {
+  name: string;
+  description: string;
+  // Sorted, as the Hub answers those of a role.
+  permissions: string[];
+  reach?: string;
+  every_space?: string | null;
+}
+
+// `rest` is what follows `#/admin/roles` in the address: nothing for the list,
+// or a role's kind and name.
+async function rolesScreen(mine: number, body: HTMLElement, rest: string[]): Promise<void> {
+  const [kind, name = ""] = rest;
+  const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+  mount(body, kind ? h("a", { href: ROLES_AT, class: "crumb" }, icon("back"), "All roles") : null, h("h2", null, kind ? bdi(name) : "Roles"), holder);
+  try {
+    // The role first: where there is none, its refusal is the only one. The
+    // path of a role is written as a screen's address is, without the `#`.
+    const role = kind ? await call<RoleData>("/api/v1/roles" + route(kind, name).slice(1)) : null;
+    const [server, space, all] = await Promise.all([rolesOf("server"), rolesOf("space"), catalogue()]);
+    if (!stale(mine)) {
+      mount(
+        holder,
+        server[0]?.holders ? null : h("p", { class: "note" }, "Sign in again to see who holds each role. ", freshSignInButton()),
+        ...(role
+          ? rolePage(role, server, space, all)
+          : [rolesTable("Server roles", server), rolesTable("Space roles", space), roleForm("space", null, space, all), roleForm("server", null, space, all)]),
+      );
+    }
+  } catch (e) {
+    if (!stale(mine)) {
+      stopped(holder, e);
+    }
+  }
+}
+
+// Who holds a role, in words: only what there is.
+function heldBy(held: RoleHolders): string {
+  return ([[held.users, "account"], [held.rules, "rule"], [held.groups, "group"], [held.tokens, "token"]] as [number, string][]).filter(([n]) => n > 0).map(([n, one]) => count(n, one, one + "s") + (one === "rule" ? " in " + count(held.spaces, "space", "spaces") : "")).join(", ") || "Nobody";
+}
+
+// ---- the list --------------------------------------------------------------
+
+function rolesTable(title: string, rows: RoleData[]): HTMLElement {
+  const cells = rows.map((r) => [
+    link(route("admin", "roles", r.kind, r.name), bdi(r.name)),
+    bdi(r.description),
+    r.seeded ? "Seeded" : "Yours",
+    ...(r.holders ? [heldBy(r.holders)] : []),
+  ]);
+  return h("div", null, h("h3", null, title), table(["Name", "Description", "Origin", ...(rows[0]?.holders ? ["Held by"] : [])], cells));
+}
+
+// ---- one role --------------------------------------------------------------
+
+function rolePage(role: RoleData, server: RoleData[], space: RoleData[], all: PermissionData[]): Kid[] {
+  const fact = (name: string, value: string | null | undefined): Kid[] => (value ? [h("dt", null, name), h("dd", null, bdi(value))] : []);
+  const held = role.holders;
+  const followers = role.followers ?? [];
+  return [
+    h("p", null, bdi(role.description)),
+    h(
+      "dl",
+      null,
+      ...fact("Kind", role.kind),
+      ...fact("Reach", role.reach === "*" ? "Everything" : role.reach),
+      ...fact("Every-space role", role.reach && (role.every_space ?? "None")),
+      ...fact("Held by", held && heldBy(held)),
+    ),
+    followers[0]
+      ? h("div", null, h("h3", null, "Tokens that follow it"), h("ul", null, ...followers.map((t) => h("li", null, bdi(t.label), " of ", bdi(t.user))), held && held.tokens > followers.length ? h("li", null, `and ${held.tokens - followers.length} more`) : null))
+      : null,
+    ...(role.locked ? [h("p", null, "Everything; cannot be changed.")] : [permissionGroups(role.permissions, all), roleForm(role.kind, role, space, all)]),
+    role.seeded ? null : deleteForm(role, role.kind === "server" ? server : space),
+  ];
+}
+
+// Permissions under "Read" and "Change", in the order of the catalogue, each
+// with its description. `box` makes the checkbox of a form; its second argument
+// is the id of the words that belong to it.
+function byClass(some: PermissionData[], box?: (name: string, help: string) => HTMLElement): HTMLElement[] {
+  return ["Read", "Change"].flatMap((title) => {
+    const rows = some.filter((p) => p.class === title.toLowerCase()).map((p) => {
+      const help = "help-" + p.name;
+      return h("div", null, h(box ? "label" : "span", null, box?.(p.name, help), h("code", null, p.name)), h("p", { class: "help why", id: box ? help : false }, p.description, box && FIXED.get(p.name)));
+    });
+    return rows[0] ? [h("fieldset", null, h("legend", null, title), ...rows)] : [];
+  });
+}
+
+function permissionGroups(names: string[], all: PermissionData[]): HTMLElement {
+  const groups = byClass(all.filter((p) => names.includes(p.name)));
+  return groups[0] ? h("div", null, ...groups) : emptyState("The role has no permissions.");
+}
+
+// ---- the forms -------------------------------------------------------------
+
+// Why a form does not let a person choose a permission.
+const FIXED = new Map([["space.open", " Every space role holds it."], ["server.roles.manage", " Only the role admin holds it."]]);
+
+// A part that opens: the command that does the same, the fields, and the button
+// that prepares the review, with the words of a refusal right under it.
+// `change` answers the change and the screen to come back to.
+function rolePart(title: string, same: HTMLElement, fields: Kid[], change: () => [object, string]): HTMLElement {
+  const message = h("p", { "aria-live": "polite" });
+  const review = on(h("button", { type: "button" }, "Review the change"), { click: () => void adminReview(...change(), message) });
+  return h("details", null, h("summary", null, title), h("p", null, "Or with ", same), ...fields, review, message);
+}
+
+// Makes a role (`now` is null) or changes one. The browser comes back to the
+// role's page after a change, and to the list after a new role and a new name.
+// The Hub checks what is asked, and its refusal stands under the button.
+function roleForm(kind: "server" | "space", now: RoleData | null, spaceRoles: RoleData[], all: PermissionData[]): HTMLElement {
+  const name = control("Name", kind + "-role-name", "text", "Letters a to z, digits and -, at most 32.", now?.name);
+  const description = control("Description", kind + "-role-description", "text", null, now?.description);
+  const boxes: HTMLInputElement[] = [];
+  const box = (value: string, help: string): HTMLElement => {
+    const input = h("input", { type: "checkbox", id: "role-" + value, value, checked: (now?.permissions ?? ["space.open"]).includes(value), disabled: FIXED.has(value), "aria-describedby": help }) as HTMLInputElement;
+    boxes.push(input);
+    return input;
+  };
+  const asChoices = (roles: RoleData[]): [string, string, string][] => roles.map((r) => [r.name, r.name, visible(r.description)]);
+  // What a server role has besides.
+  const wide: { reach?: string; every_space?: string | null } = {};
+  const change = (): [object, string] => {
+    const form: RoleFormValues = {
+      name: valueOf(name.input),
+      description: valueOf(description.input),
+      permissions: boxes.filter((b) => b.checked).map((b) => b.value).sort(),
+      ...wide,
+    };
+    return [
+      now ? { kind: "role_update", role_kind: kind, name: now.name, revision: now.revision, update: roleUpdate(now, form) } : { kind: "role_create", role: { kind, ...form } },
+      now?.name === form.name ? route("admin", "roles", kind, form.name) : ROLES_AT,
+    ];
+  };
+  const fields = [
+    now?.seeded ? h("p", null, "A seeded role keeps its name.") : name.box,
+    description.box,
+    ...byClass(all.filter((p) => p.kind === kind), box),
+  ];
+  if (kind === "server") {
+    wide.reach = now?.reach ?? "viewer";
+    wide.every_space = now?.every_space ?? null;
+    const reads = new Set(all.filter((p) => p.class === "read").map((p) => p.name));
+    // An every-space role holds read permissions only (AC-12); the one the role
+    // has stays on the list whatever it holds.
+    const everywhere = spaceRoles.filter((r) => r.name === wide.every_space || !lacking(r, reads, all)[0]);
+    fields.push(
+      choices("Reach: the most an account may hold in a space", "role-reach", [["*", "Everything", ""], ...asChoices(spaceRoles)], wide.reach, (value) => (wide.reach = value)),
+      choices("Every-space role", "role-every", [["", "None", ""], ...asChoices(everywhere)], wide.every_space ?? "", (value) => (wide.every_space = value || null)),
+    );
+  }
+  return rolePart(now ? "Edit" : `Create a ${kind} role`, now ? command("openseat admin roles edit") : command("openseat admin roles create"), fields, change);
+}
+
+// Only what differs from the role; `every_space: null` clears it. The Hub
+// refuses a change of nothing.
+function roleUpdate(now: RoleData, form: RoleFormValues): object {
+  return Object.fromEntries(Object.entries(form).filter(([key, value]) => String(value ?? "") !== String((now as unknown as { [key: string]: unknown })[key] ?? "")));
+}
+
+// Without a role for its holders the Hub refuses to delete a role that is held.
+// Where the holders are not known the choice is offered all the same.
+function deleteForm(role: RoleData, same: RoleData[]): HTMLElement {
+  const held = role.holders;
+  const move = rolePicker("role-move", "Move its holders to", same.filter((r) => r.name !== role.name), null, () => []);
+  // Not offered where the Hub says that nobody holds it.
+  const free = held && held.users + held.groups + held.rules === 0;
+  return rolePart("Delete", command("openseat admin roles delete"), [h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
+    { kind: "role_delete", role_kind: role.kind, name: role.name, replace_with: move.chosen() },
+    ROLES_AT,
+  ]);
+}

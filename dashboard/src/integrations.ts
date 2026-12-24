@@ -1,8 +1,8 @@
 // The integrations attached to a space (stage 6): which services the space
-// reaches, and as whom. Shown to collaborators and owners. The owner attaches
-// and detaches them, each a strong review (design §5, DB-30): the Hub's page
-// names the integration by name, kind and id and as whom it acts, and asks
-// for the password and the name of the space typed. An integration attached
+// reaches, and as whom. Shown by `space.settings.read`. The owner in person
+// attaches and detaches them, each a strong review (design §5, DB-30): the
+// Hub's page names the integration by name, kind and id and as whom it acts,
+// and asks for the password and the name of the space typed. An integration attached
 // as the owner's is bound to the state the owner saw, which the dashboard
 // takes from the space's own answer.
 
@@ -36,7 +36,8 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
     if (stale(mine)) {
       return;
     }
-    const owner = isOwner(space);
+    // Not a permission: the Hub asks for the owner in person.
+    const owner = space.owner === signedInName;
     let listed: IntegrationRow[] | null = null;
     if (owner) {
       try {
