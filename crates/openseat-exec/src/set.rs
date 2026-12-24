@@ -1716,6 +1716,21 @@ impl Backends {
             .plan(plan, bundle_dir, space)
     }
 
+    /// Checks an uploaded program on the space's backend: against the sandbox
+    /// its instances will run in ([`Environments::check_binary`]).
+    pub async fn check_binary(
+        &self,
+        space: SpaceId,
+        bundle_dir: &Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        self.of_space(space)
+            .await?
+            .backend
+            .check_binary(bundle_dir, path, max)
+    }
+
     /// Plans an environment with extra build steps on the space's backend.
     pub async fn plan_with_steps(
         &self,

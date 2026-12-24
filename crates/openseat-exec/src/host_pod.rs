@@ -987,6 +987,14 @@ impl Environments for HostPodBackend {
         self.inner
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
     }
+    fn check_binary(
+        &self,
+        bundle_dir: &Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        self.inner.check_binary(bundle_dir, path, max)
+    }
     fn platform_changed(&self, key: &str) -> Option<bool> {
         self.inner.platform_changed(key)
     }

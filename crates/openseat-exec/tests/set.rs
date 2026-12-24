@@ -130,6 +130,7 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         before_replacing: None,
         taking_up: None,
         rust: None,
+        prebuilt: None,
     }
 }
 
@@ -867,6 +868,10 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "heal" => answer(set.remove_environment(route.key, None).await),
         "platform_changed" => answer(set.platform_changed(route.key).await),
         "plan" => answer(set.plan(route.space, &uv_plan(), Path::new("/b")).await),
+        "check_binary" => answer(
+            set.check_binary(route.space, Path::new("/b"), "dist/app", 1)
+                .await,
+        ),
         "plan_with_steps" => answer(
             set.plan_with_steps(route.space, &uv_plan(), Path::new("/b"), &[], "bundle")
                 .await,
@@ -941,6 +946,30 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
             "the operation `{other}` of the backend interface is not driven through `Backends`: \
              route it in `set.rs` and add it here"
         ),
+    }
+}
+
+/// The set hands the check to the backend of the space: here only `b` can
+/// check a program, `a` refuses each.
+#[tokio::test]
+async fn an_uploaded_program_is_checked_by_the_spaces_backend() {
+    let two = Two::new();
+    let set = two.set();
+    let bundle = tempfile::tempdir().unwrap();
+    let layout = openseat_types::paths::Layout::new(bundle.path().join("data"), "/run/x");
+    two.b
+        .set_environments(Arc::new(openseat_exec::env::EnvBuilder::new(
+            layout,
+            openseat_exec::env::BuildSettings::default(),
+        )));
+    std::fs::write(bundle.path().join("app"), "\u{7f}ELF").unwrap();
+    for (backend, code) in [
+        ("a", ErrorCode::PlanToolUnavailable),
+        ("b", ErrorCode::BinaryTooLarge),
+    ] {
+        let (space, _) = two.space_on(backend);
+        let refused = set.check_binary(space, bundle.path(), "app", 1).await;
+        assert_eq!(refused.unwrap_err().code, code, "{backend}");
     }
 }
 
