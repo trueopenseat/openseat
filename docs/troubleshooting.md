@@ -488,7 +488,7 @@ The account or group holds more than you do, so only an administrator can do thi
 
 HTTP 400. Fault: caller.
 
-An entry of a token's scope has none of the forms, is longer than 128 bytes, or gives no permission. The forms are `read`, `deploy[:<space>]`, `run[:<space>]`, `admin`, a permission such as `space.logs.read[:<space>]`, `space-role:<role>[:<space>]` and `server-role:<role>`. Correct the entry the message names, or leave it out.
+An entry of a token's scope has none of the forms, is longer than 128 bytes, or gives no permission. The forms are `read`, `deploy[:<space>]`, `run[:<space>]`, `admin`, a permission such as `space.logs.read[:<space>]`, `space-role:<role>[:<space>]` and `server-role:<role>`. A permission of galaxies, such as `galaxy.open`, cannot be an entry: use the words `read` and `deploy`. Correct the entry the message names, or leave it out.
 
 ### `token.scope_too_many`
 
@@ -2289,6 +2289,130 @@ when it can read it. When the Hub ends the upload while the CLI is still
 sending, the CLI may see only a connection that was reset or closed; it
 then says that the Hub may have refused the upload as too slow or too
 long.
+
+## Galaxies and volumes
+
+Galaxies own spaces together, and volumes hold files that their spaces share.
+
+### `galaxy.not_found`
+
+HTTP 404. Fault: caller.
+
+There is no galaxy of this name, or you may not open it: the answer is the same for both. Check the name. If it is right, ask an owner of the galaxy to add you as a member.
+
+### `galaxy.space_not_in`
+
+HTTP 404. Fault: caller.
+
+The space is not one of this galaxy. Check both names. `openseat status <space>` shows the owner of a space you may open.
+
+### `galaxy.not_empty`
+
+HTTP 409. Fault: caller.
+
+A galaxy is deleted only when it has no spaces and no volumes. Delete or move out its spaces, delete its volumes, and wait until the volumes are removed.
+
+### `galaxy.last_owner`
+
+HTTP 409. Fault: caller.
+
+The change would leave the galaxy without an account that is its owner itself, not through a group. Make another account an owner first.
+
+### `galaxy.cluster_mixed`
+
+HTTP 409. Fault: operator.
+
+A node of the cluster runs a release that does not know galaxies. Finish the rolling upgrade, so that every node runs the new release, and try again.
+
+### `galaxy.owner_attachment`
+
+HTTP 409. Fault: caller.
+
+The space has an integration that uses its owner's own account, and a galaxy has no such account. The message names the integrations. Detach them, then move the space.
+
+### `galaxy.at_limit`
+
+HTTP 409. Fault: caller.
+
+The galaxy has as many spaces, volumes or members, or as much storage, as it may have, or the Hub has as many galaxies as it may have. The message names the limit. Delete what is not needed. Some limits are fixed: a galaxy never has more than 1,000 members or 100 volumes. An administrator can raise a bound that is set for the galaxy, up to the fixed limits.
+
+### `space.galaxy_owned`
+
+HTTP 409. Fault: caller.
+
+A galaxy owns the space, and what you asked is an act of one person who owns a space, such as attaching an integration as its owner. No account can do it for a galaxy's space. Use a service integration, or move the space out of the galaxy.
+
+### `volume.not_found`
+
+HTTP 404. Fault: caller.
+
+The galaxy has no volume of this name. Check the name.
+
+### `volume.in_use`
+
+HTTP 409. Fault: caller.
+
+Spaces still mount the volume. The message names them. Unmount it in each, then delete it.
+
+### `volume.backend_mismatch`
+
+HTTP 409. Fault: caller.
+
+A volume belongs to one kind of backend, and a `podman` volume to one backend. The space runs on another one. Mount a volume that was made for the backend of the space.
+
+### `volume.writer_taken`
+
+HTTP 409. Fault: caller.
+
+Another space already mounts the volume to write, and the volume allows one writer. Mount it read-only, or turn on shared writers for the volume if its programs can write at the same time.
+
+### `volume.no_room`
+
+HTTP 409. Fault: operator.
+
+The quotas of all volumes together would be larger than the file system of `storage.volumes_dir`. Ask for a smaller quota, delete a volume that is not needed, or give the file system more space.
+
+### `volume.unsupported`
+
+HTTP 409. Fault: operator.
+
+The backend cannot give this galaxy volumes. The message says why: for example the helper is older than the Hub, the Podman set-up is an older version, or the kind of backend has no volumes. Do what the message names, then try again.
+
+### `volume.quota_unavailable`
+
+HTTP 409. Fault: operator.
+
+The file system of `storage.volumes_dir` cannot stop a program at a quota, and the Hub does not accept quotas that are only measured. Use XFS, or ext4 with `prjquota`, and set `storage.project_ids`; or set `storage.measured_quotas = true` if a volume may fill its disk.
+
+### `volume.over_quota`
+
+HTTP 409. Fault: caller.
+
+The volume holds more than its quota, or more than the quota you asked for. A new mount that writes and a lower quota are refused until it holds less. Delete files in it, or raise its quota.
+
+### `volume.path_invalid`
+
+HTTP 400. Fault: caller.
+
+The path of a mount is not one that is allowed. It lies under `/mnt` and has one to four parts of lower-case letters, digits, `.`, `_` and `-`, none of which starts with a `.`; for example `/mnt/shared`. Two mounts of a space cannot have the same path.
+
+### `volume.too_many`
+
+HTTP 400. Fault: caller.
+
+A space mounts at most 8 volumes. Unmount one first.
+
+### `offer.not_found`
+
+HTTP 404. Fault: caller.
+
+There is no offer of this space to you. It may have been withdrawn, declined or accepted already. Ask who offered it to offer it again.
+
+### `offer.expired`
+
+HTTP 409. Fault: caller.
+
+An offer of a space can be accepted for seven days, and this one is older. Ask who offered it to offer it again.
 
 ## Schedules
 

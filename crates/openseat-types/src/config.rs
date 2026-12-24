@@ -3117,8 +3117,7 @@ impl Default for DefaultBounds {
     }
 }
 
-/// The most volumes a galaxy may have, whatever its bound (GX-68).
-pub const MAX_GALAXY_VOLUMES: u32 = 100;
+pub use crate::galaxies::MAX_GALAXY_VOLUMES;
 
 /// The shortest `galaxies.volume_scan_interval`.
 pub const MIN_VOLUME_SCAN_INTERVAL: Duration = Duration::from_mins(1);
@@ -3527,7 +3526,7 @@ fn cpu_quantity_millis(text: &str) -> Option<u64> {
     whole.checked_mul(1000)?.checked_add(frac_milli)
 }
 
-fn is_dns_label(name: &str) -> bool {
+pub(crate) fn is_dns_label(name: &str) -> bool {
     let bytes = name.as_bytes();
     let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     edge(bytes.first())
@@ -3809,10 +3808,14 @@ impl HubConfig {
     fn validate_galaxies(&self) -> Check {
         let galaxies = &self.galaxies;
         for name in &galaxies.reserved_names {
+            // The form only: a name the Hub reserves itself may stand here too.
             ensure(
-                is_dns_label(name),
+                crate::galaxies::check_galaxy_name(name).is_ok(),
                 "galaxies.reserved_names",
-                &format!("`{name}` is not a name of lower-case letters, digits and hyphens"),
+                &format!(
+                    "`{name}` is not a name a galaxy could take: {}",
+                    crate::galaxies::GALAXY_NAME_RULE
+                ),
             )?;
         }
         ensure(
@@ -7943,7 +7946,7 @@ project_ids = [500000, 500999]
 
 [galaxies]
 max = 5
-reserved_names = ["finance"]
+reserved_names = ["finance", "www"]
 volume_scan_interval = "1h"
 volume_hold = "2d"
 
@@ -7956,7 +7959,7 @@ volume_quota = "200GiB"
         assert_eq!(config.isolation.volume_gids, Some([70_000, 70_999]));
         assert_eq!(config.volumes_dir(), Path::new("/data/volumes"));
         assert_eq!(config.storage.project_ids, Some([500_000, 500_999]));
-        assert_eq!(config.galaxies.reserved_names, ["finance"]);
+        assert_eq!(config.galaxies.reserved_names, ["finance", "www"]);
         assert_eq!(
             config.galaxies.default_bounds.volume_quota,
             ByteSize::from_gib(200)
@@ -8044,6 +8047,25 @@ volume_quota = "200GiB"
                 "reserved_names = [\"Finance\"]",
                 "galaxies.reserved_names",
                 "Finance",
+            ),
+            // Names that no galaxy can take: the entry would do nothing.
+            (
+                "galaxies",
+                "reserved_names = [\"fi--nance\"]",
+                "galaxies.reserved_names",
+                "fi--nance",
+            ),
+            (
+                "galaxies",
+                "reserved_names = [\"finance\", \"hr\"]",
+                "galaxies.reserved_names",
+                "`hr`",
+            ),
+            (
+                "galaxies",
+                "reserved_names = [\"1st\"]",
+                "galaxies.reserved_names",
+                "1st",
             ),
             (
                 "galaxies",

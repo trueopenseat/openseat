@@ -14,6 +14,7 @@ use openseat_types::api::roles::{
     CreateRole, DeleteRoleQuery, MAX_LISTED_TOKENS, Moved, PermissionOut, Role, RoleHolders,
     RoleListQuery, UpdateRole,
 };
+use openseat_types::error::{Error, ErrorCode};
 use openseat_types::permissions::{CATALOGUE, Perm, RoleKind};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -43,13 +44,15 @@ fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUs
         }
     };
     Role {
-        kind: row.kind,
+        kind: row.kind.into(),
         name: row.name,
         key: row.key,
         description: row.description,
         permissions,
         reach: row.reach.map(&name_of),
         every_space: row.every_space.map(name_of),
+        // GX1: B6 shows the space role of a galaxy role.
+        space_role: None,
         locked: row.locked,
         seeded: row.seeded,
         revision: row.revision,
@@ -62,6 +65,18 @@ fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUs
         }),
         followers: None,
     }
+}
+
+/// Refuses a `space_role`, which only a galaxy role has. GX1: B6 takes it.
+fn refuse_space_role(given: bool) -> ApiResult<()> {
+    if given {
+        return Err(Error::new(
+            ErrorCode::RoleInvalid,
+            "Only a galaxy role has a space role. Leave `space_role` out.",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 async fn space_names(app: &App) -> ApiResult<BTreeMap<String, String>> {
@@ -80,7 +95,7 @@ pub async fn permissions(State(_app): State<Arc<App>>, _caller: Caller) -> ApiRe
         .iter()
         .map(|entry| PermissionOut {
             name: entry.name.to_owned(),
-            kind: entry.kind,
+            kind: entry.kind.into(),
             class: entry.class,
             description: entry.description.to_owned(),
         })
@@ -152,6 +167,7 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<CreateRole>,
 ) -> ApiResult<Response> {
+    refuse_space_role(body.space_role.is_some())?;
     let row = app
         .auth
         .create_role(
@@ -177,6 +193,7 @@ pub async fn update(
     IfMatch(revision): IfMatch,
     Json(body): Json<UpdateRole>,
 ) -> ApiResult<Response> {
+    refuse_space_role(body.space_role.is_some())?;
     let kind = kind_of(&kind)?;
     let row = app
         .auth

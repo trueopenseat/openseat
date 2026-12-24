@@ -156,12 +156,13 @@ fn permissions_page() -> String {
          a token with one of the words holds the permission. `deploy:<space>` and `run:<space>` \
          are the words limited to one space.\n",
     );
-    for kind in [Kind::Space, Kind::Server, Kind::Account] {
+    for kind in [Kind::Space, Kind::Server, Kind::Account, Kind::Galaxy] {
         // Exhaustive: a new kind is a compile error here, not a missing section.
         let title = match kind {
             Kind::Space => "space",
             Kind::Server => "server",
             Kind::Account => "account",
+            Kind::Galaxy => "galaxy",
         };
         let _ = write!(
             out,
