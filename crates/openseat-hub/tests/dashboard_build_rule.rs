@@ -1149,6 +1149,8 @@ const EMPTY_SENTENCES: &[&str] = &[
     "There are no content types.",
     "There are no nodes.",
     "There are no events in this window.",
+    "You have no API tokens.",
+    "The role has no permissions.",
 ];
 
 #[test]
@@ -1194,22 +1196,6 @@ const BY_NAME: &[&str] = &[
     "isOwner",
     "mayChange",
     "mayAdminister",
-];
-
-/// The files that still ask for a role by name. Each leaves the list with the
-/// change that ends it, and the list goes when it is empty.
-const LEFT: &[&str] = &[
-    "access.ts",
-    "addresses.ts",
-    "admin.ts",
-    "integrations.ts",
-    "mail.ts",
-    "notify.ts",
-    "runs.ts",
-    "schedule.ts",
-    "screens.ts",
-    "settings.ts",
-    "source.ts",
 ];
 
 /// Whether `===` or `!==` starts at `i`.
@@ -1312,15 +1298,7 @@ fn no_screen_asks_for_a_role_by_name() {
         if name == "permissions.ts" {
             continue;
         }
-        let found = asks_by_name(&name, &text);
-        if LEFT.contains(&name.as_str()) {
-            assert!(
-                !found.is_empty(),
-                "{name} asks for no role by name any more: take it out of LEFT"
-            );
-        } else {
-            all.extend(found);
-        }
+        all.extend(asks_by_name(&name, &text));
     }
     assert!(
         all.is_empty(),

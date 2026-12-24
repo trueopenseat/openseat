@@ -12,25 +12,35 @@ From piece FE-P1b a space's page has five parts, Overview, Deploys, Logs, Access
 Access, Integrations, Deployments, Logs, Runs, Schedule, Parameters,
 Addresses, Source, Mail and Notifications, of which
 it shows the parts of the space's kind: a service has no Runs, Schedule or
-Parameters; a script or a document has them. Notifications, Settings, Secrets
-and Integrations are shown to collaborators and owners of a space of any kind,
-and not to a viewer; Access is shown to the owner alone. Every part has an address of its own
+Parameters; a script or a document has them. A part is shown to a person
+whose role in the space, a custom one included, holds the permission its reads
+need:
+
+| Permission | Parts |
+| --- | --- |
+| `space.open` | Status, Parameters |
+| `space.deployments.read` | Versions, Deployments |
+| `space.logs.read` | Logs, and the instances on Status |
+| `space.runs.read` | Runs |
+| `space.settings.read` | Settings, Secrets, Integrations, Schedule, Source, Mail, Notifications |
+| `space.access.read` | Access, Addresses |
+
+Every part has an address of its own
 (`#/spaces/<name>/runs`), so that it can be linked and reloaded. The page
 shows what the API answers for the signed-in person, and does nothing the API
-would refuse them: a button is shown only to a collaborator or an owner of the space (a
-space seen only through its visibility, or by an administrator with no role of
-its own, has none), and where the API
+would refuse them: a button is shown only to a person who holds the permission
+of its change in the space (the Hub lists them in `my_permissions`), and a part
+with no button for the person says so. Where the API
 refuses all the same, its message and its code are shown. The code is a link to
 its entry in the documentation site's page of error codes (the link sends no referrer), and a few refusals add a sentence that says what to
 do. A code that is not of the form `area.reason` is shown as text. The
 server's list of
 features (`GET /meta`) holds `notifications` when the operator turned them on, which
 the Notifications part uses to say that they are off; no part is hidden by it.
-A viewer of a script or a document sees its Runs, which the Hub lets
-viewers read, and its Parameters part with the variants only (the declared
-parameters are shown to collaborators and owners), and not its Schedule, which
-only collaborators and owners read; where the API refuses a part all the same, the part shows the
-refusal's message.
+The seeded role `viewer` sees the Runs of a script or a document, and its
+Parameters part with the variants only: the declared parameters need
+`space.settings.read`, as the Schedule does. Where the API refuses a part all the
+same, the part shows the refusal's message.
 
 ### Logs
 
@@ -64,9 +74,10 @@ Hub is not asked again.
 
 ### Runs
 
-For a script or a document; a service has no such part. Viewers read it too:
-the list, one run and its log, without the values a run was given and
-without any button. The list shows each run's state, what started it,
+For a script or a document; a service has no such part. It needs
+`space.runs.read`, which the seeded role `viewer` holds: the list, one run and
+its log. The values a run was given need `space.settings.read`, and the buttons
+`space.runs.start`. The list shows each run's state, what started it,
 its version, who asked, its variant and when it ended, newest first, fifty to
 a page. **Open** shows one run: its state, version, exit code, the reason it
 did not succeed, the values it ran with, and its log, followed until it ends.
@@ -117,8 +128,8 @@ them, so the dashboard shows where to change them and does not offer to.
 
 The addresses of a space: the one made from its name, its aliases and its
 custom domains, with which one names the space, whether a domain has a
-certificate, and a link to each. Only the owner of the space sees and changes
-them. **Add an address** (an alias, or a custom domain), **Take off** and
+certificate, and a link to each. The part needs `space.access.read`, and its
+buttons `space.addresses.manage`. **Add an address** (an alias, or a custom domain), **Take off** and
 **Make primary** are each a strong review ([reviews.md](reviews.md)): the Hub's
 page says what changes, and asks for your password (or a sign-in again at your
 provider) and the name of the space typed before its button works. The address
@@ -129,7 +140,7 @@ list is a read the dashboard's token makes with the scope `read` (DB-35).
 Where the space's code comes from when it is deployed from a Git repository:
 the integration, repository, ref, directory, who set it and when, whether the
 space follows the ref and, when it was tried, the commit and the number of
-tries; when following stopped, why. A collaborator or an owner may change it.
+tries; when following stopped, why. Changing it needs `space.deploy`.
 **Set the source** is a strong review (it chooses the code later deployments
 run); you need a working connection to the integration, as on the command line.
 **Stop following** and **Remove the source** are reviews of the first strength.
@@ -142,8 +153,9 @@ of this screen.
 ### Mail
 
 Whom the runs of a script or a document are mailed to when they succeed and
-when they fail, for the space itself. A collaborator sees it; the owner changes
-it with **Change the mail settings**, a review of the first strength that shows
+when they fail, for the space itself. A person with
+`space.notifications.manage` changes it
+with **Change the mail settings**, a review of the first strength that shows
 each list as old and new. A variant's own mail settings are shown and changed
 with the command line. A Hub with no mail server, a service, and an address
 outside the allowed domains are refused when the review is prepared.
@@ -151,17 +163,17 @@ outside the allowed domains are refused when the review is prepared.
 ### Notifications
 
 The one address the Hub tells when a run or a deployment of the space ends (see
-[notifications.md](notifications.md)). Collaborators and the owner see it; a
-viewer is shown no such part. The part shows the **host** the Hub posts to, and
+[notifications.md](notifications.md)). It needs `space.settings.read`. The part shows the **host** the Hub posts to, and
 never the address or the signing secret: neither is in what the API answers. It
 shows what the notification is told (`failure` or `always`), whether it is active
 or suspended (when the owner of the space changed, the new owner sets it again),
 who set it, the last delivery and when, and the counts of calls given up and
-dropped. The owner has **Clear the notification**, a review of the first strength
+dropped. A person with `space.notifications.manage` has **Clear the
+notification**, a review of the first strength
 that names the space and the host, and makes the same change as
-`openseat notify --clear` (`DELETE /spaces/{name}/notify`, which needs the owner
-of the space) and records `notify.cleared`; a collaborator is told that only the
-owner clears it. **Setting** a notification, **making a new secret** and **asking
+`openseat notify --clear` (`DELETE /spaces/{name}/notify`) and records
+`notify.cleared`; another person is told that their role does not let them
+clear it. **Setting** a notification, **making a new secret** and **asking
 for a test delivery** are not done here, because each shows a secret once and the
 dashboard never sees one; the part shows the commands (`openseat notify -s
 <space> --url ...`, `--rotate-secret`, `--test`). When notifications are off on
@@ -172,8 +184,8 @@ still shown and Clear still works, and nothing is sent.
 
 The versions the space keeps, newest first: number, whether it serves, when
 it was made, how (a request, a followed source, a rebuild), its source and
-its interpreter. A collaborator or an owner has **Roll back** on each version
-that does not serve and that this release can read. A rollback is a review of
+its interpreter. A person with `space.deploy` has **Roll back** on each version that
+does not serve and that this release can read. A rollback is a review of
 the first strength ([reviews.md](reviews.md)) unless it brings back a strong
 setting: the Hub's page says which version the space goes back to, what that
 does by the kind of space (a service's instances are replaced; a job or a
@@ -217,13 +229,13 @@ password and the name of the space typed. The launch environment is listed
 apart, with **Remove** for each variable and **Set a variable**. The launch
 command, a job's schedule (the Schedule part has it) and the settings of
 variants are not changed here: the command line and the project file have
-them. Collaborators and owners may change settings; the Hub's review refuses
+them. The changes need `space.settings.edit`; the Hub's review refuses
 a key its words do not cover.
 
 ### Secrets
 
 The names of the space's secrets and when each was changed: never a value,
-because the API never gives one back. **Delete** is a review of the first
+because the API never gives one back. The changes need `space.secrets.edit`. **Delete** is a review of the first
 strength. **Set a secret** takes a name and a value and is a strong review
 (a secret reaches the instances as an environment variable, as `launch.env`
 does): the person gives the password and the name of the space on the Hub's
@@ -235,23 +247,40 @@ and the dashboard's token cannot read it back.
 
 ### Access
 
-For the owner alone: who may open the space (private, all users, public) and
-the rules that give a user or a group the role of viewer or collaborator. The
-owner has every role with no rule. Each button prepares a review that carries
-the whole list as it would be, so that **Make it public**, **Make a
-collaborator**, **Take away** and **Give a user or a group a role** (a name and
-whether it is a group) are each a strong review: the Hub's page lists the
+Who may open the space (private, all users, public) and the rules that give a
+user or a group a role in it. The owner has every role with no rule. A person
+with `space.access.read` sees the part; one with `space.access.manage` also has
+its buttons:
+
+*   **Make it all users**, **Make it public** and **Make it private**. Everyone
+    holds the role `viewer` in a space that is not private, so opening a space
+    and making it private again need every permission of `viewer` too. A person
+    who lacks one has no such button, and a sentence says so.
+*   **Give a user or a group a role**: a name, whether it is a group, and the
+    role.
+*   **Change the role** and **Take away**, beside each rule. A rule whose role
+    holds more than the person does has neither, and says so.
+
+A role is picked from all the space roles of the Hub, the custom ones and
+`owner` included, each with its description. A role that holds a permission
+the person does not hold in the space is shown and cannot be chosen; the text
+under it names what is missing (three permissions at most, and how many more).
+If the Hub's roles cannot be read, the part says so, and rules can only be
+taken away.
+
+Each button prepares a strong review that carries the whole list as it would
+be: the Hub's page lists the
 visibility and each rule given, replaced or lost, each person by name, kind and
 id, and asks for the password and the name of the space. The review is made on
 the revision the space had when it was prepared, and refused if the space, or
-the account a name stood for, changed meanwhile. Giving the role of owner is
-not offered.
+the account a name stood for, changed meanwhile.
 
 ### Integrations
 
 The integrations attached to the space, as whom each acts (viewers, the
-service, the owner) and who attached it. Collaborators and owners see the
-list; the owner has **Detach** and **Attach an integration**, a name with a
+service, the owner) and who attached it. The list needs `space.settings.read`.
+The owner of the space, in person and not by a role, has **Detach** and
+**Attach an integration**, a name with a
 button for each way of acting. Each is a strong review: the Hub's page names
 the integration by name, kind and id, and for an attachment as the owner's the
 parts of the space that changed since the owner last approved it. An
@@ -261,16 +290,38 @@ refuses it with `conflict.revision` if the state moved. An attachment for the
 service needs an administrator, as the route does, and the Hub's refusal is
 shown. Registering an integration is an administrator's change (Administration).
 
+## Tokens
+
+**Tokens** (`#/tokens`), under Spaces in the frame, lists the signed-in person's
+own API tokens: the label, the scope as it was written (a role by the name it
+has now), the last use and the end. **What it can do now** asks the Hub, each
+time it is opened, what each entry of the scope gives at that moment: the
+permissions the account still holds, and the spaces where it holds them (at most
+100 by name, and how many more). The screen changes nothing: tokens are made
+and revoked on the Hub's account page, which it links to, or with
+`openseat tokens`. The dashboard's own token and the tokens of other people are
+not listed.
+
 ## Administration
 
-An administrator sees **Administration** in the frame, with **Users** and
-**Groups**. Nobody else sees the link, and the address `#/admin/...` is "Not
-found" for them (the Hub refuses their calls all the same, with
-`auth.forbidden`).
+**Administration** is in the frame for a person whose server role holds the
+permission of one of its parts, and shows those parts only:
+
+| Permission | Parts |
+| --- | --- |
+| `server.users.read` | Users |
+| `server.groups.read` | Groups |
+| `server.roles.manage` | Roles |
+| `server.integrations.manage` | Integrations |
+| `server.status.read` | Backends, Nodes, Images, Content types, Server status |
+| `server.events.read` | Event log |
+
+The address of a part the person may not read is "Not found" (the Hub refuses
+their calls all the same, with `auth.forbidden`).
 
 **Empty lists.** A list with nothing in it says why, in its first sentence, and
 below it what to do: the command that makes the thing (named in code), or who
-may make it ("A collaborator or the owner can start one."). The commands are
+may make it, or that the person's role does not let them. The commands are
 those of the [command reference](cli.md). A person who may not make the thing
 is not told to.
 
@@ -291,25 +342,63 @@ with no password) gets a page that says so and names the command line:
 `openseat login --admin`, then `openseat admin users ...` or `openseat admin
 groups ...`.
 
-**Users.** The list (name, email, role, state, groups). Per user, the buttons
-make a review: a role (`Make administrator`, `Make publisher`, `Make viewer`,
-for the roles the user does not have), `Disable` or `Enable`, `Reset password`.
-**Create a user** takes a name, an optional email and a role. The buttons are
-not drawn for the administrator's own account: its row says "Your account.
+**Users.** The list (name, email, role, state, groups). The role is the
+account's own; under it stands each role the account has from a group, with the
+group's name. A person with `server.users.manage` has these buttons for each
+account, and each makes a review: **Change the role**, `Disable` or `Enable`,
+`Reset password`. **Change the role** opens a panel above the list with every
+server role of the Hub, the custom ones included; the present one is marked. A
+role that holds a server permission the person does not hold is shown and
+cannot be chosen, and the text under it names what is missing. The panel does
+not compare a role's reach or its every-space role: the Hub refuses those when
+the review is prepared, and the panel shows its message.
+**Create a user** takes a name, an optional email and a role from the same
+choice, `viewer` at first. The buttons are
+not drawn for the person's own account: its row says "Your account.
 Another administrator disables, demotes or deletes it." An administrator cannot
 disable, demote or delete their own account, whoever else is an administrator;
 the Hub refuses it with `409` `user.self_lockout`, for a review when it is
 prepared and again when it is agreed to. Resetting one's own password is not
 affected.
 
-**Groups.** The list with members. A group is created with members, members are
+**Groups.** The list with members and the server role each group gives them, if
+any. A person with `server.groups.manage` has **Change the server role**, the
+same panel with "No server role" first (the Hub refuses `admin` for a group
+unless its configuration sets `auth.groups_may_hold_admin`), and changes the
+members. A group is created with members, members are
 taken off one by one or added by name, and a group is deleted. A group of a
 sign-in provider is changed at the provider: the Hub refuses its members with
 the reason when the review is prepared.
 
+**Roles.** For a person with `server.roles.manage`, which only the role `admin`
+can hold. The list (`#/admin/roles`) shows the server roles and the space roles:
+name, description, and whether the role came with the Hub ("Seeded") or was made
+here ("Yours"). A role's page (`#/admin/roles/space/<name>`) shows its
+permissions under Read and Change, each with its description, and for a server
+role its reach (the most an account may hold in a space) and its every-space
+role. Both also say who holds each role, in numbers of accounts, groups, rules
+and tokens, and the page names the tokens that follow the role. The Hub gives
+that only within 15 minutes of a proof of who the person is; before that the
+rest is shown, with **Sign in again**.
+
+*   **Create a space role** and **Create a server role**, under the list, take a
+    name, a description and the permissions. Every space role holds
+    `space.open`, and no custom role can hold `server.roles.manage`: these two
+    boxes are fixed. A server role also takes a reach and an every-space role,
+    which may hold read permissions only.
+*   **Edit** sends only what differs. A seeded role keeps its name, and a locked
+    one (`admin`, `owner`) has no form. If the role changed after its page was
+    read, the Hub refuses the review; load the page again.
+*   **Delete** is for a role that is not seeded. The role that its holders get
+    instead is chosen there; without one the Hub refuses to delete a role that is
+    held. The tokens that follow the role are revoked.
+
+Each is a review of the Hub's own, which says what the role gains or loses and
+whom that reaches. A refusal stands under the button.
+
 Every change is a **strong review** of the Hub's own (see
 [reviews.md](reviews.md)): it names no space, the page asks for the password
-and the name of the account or group, and the Hub makes it as the person. A
+and the name of the account, group or role, and the Hub makes it as the person. A
 one-time password (a new account, a reset) is shown once, on the Hub's page
 after the agreement, with a back link; it is in no redirect and no row.
 A fresh sign-in made through the dashboard also counts as the Hub's
@@ -321,7 +410,7 @@ made with `openseat admin users`.
 
 ## The server's parts
 
-Beside **Users** and **Groups**, an administrator's **Administration** has
+Beside **Users**, **Groups** and **Roles**, **Administration** has
 these screens. The reads of **Backends**, **Nodes**, **Images**, **Events** and
 **Status** need the same fresh sign-in as the users do (an administrator's
 reads). **Integrations** and **Content types** (and the interpreters on it) are

@@ -87,7 +87,9 @@ function roleButton(label: string, name: string, now: string, first: RoleData[],
   const open = async (): Promise<void> => {
     try {
       const picker = await serverRoles("role", now, ...first);
-      const said = note("role-note");
+      // With a dot, which no role's name has: the button of a role `note` is
+      // `role-note`.
+      const said = note("role.note");
       const review = on(h("button", { type: "button", class: "p" }, "Review the role"), {
         click: () => {
           const role = picker.chosen();

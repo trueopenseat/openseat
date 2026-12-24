@@ -112,7 +112,7 @@ fn an_administrator_and_an_account_manager_give_roles_from_the_hubs_list() {
     assert_eq!(those(choices, "disabled"), ["admin"], "{seen}");
     // The reason belongs to the button and names what is missing: 3 of the 16
     // server permissions are held, 3 are named.
-    assert_eq!(seen["mgr_described"], "role-admin-why", "{seen}");
+    assert_eq!(seen["mgr_described"], "role-admin.why", "{seen}");
     let why = text("mgr_why");
     assert!(
         why.starts_with("You do not hold server.") && why.ends_with(" and 10 more."),

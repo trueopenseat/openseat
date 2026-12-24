@@ -125,6 +125,26 @@ fn the_picker_disables_a_role_beyond_the_persons_own_and_says_why() {
         "{rules:#}"
     );
 
+    // Opening the space gives everyone the role `viewer`, which is beyond the
+    // manager and not beyond the owner.
+    let opening = |key: &str| {
+        let all = seen[key].as_array().unwrap();
+        all.iter()
+            .filter(|b| b.as_str().unwrap().starts_with("Make it "))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(opening("manager_buttons"), Vec::<Value>::new(), "{seen:#}");
+    assert!(
+        text("manager_text").contains("does not let you open it to all users or the public."),
+        "{seen:#}"
+    );
+    assert_eq!(
+        opening("owner_buttons"),
+        ["Make it all users", "Make it public"],
+        "{seen:#}"
+    );
+
     // The role given: the review says it, and the list shows it.
     let review = text("give_review");
     assert!(

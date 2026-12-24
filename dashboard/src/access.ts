@@ -43,7 +43,7 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
   const message = h("p", { "aria-live": "polite" });
   mount(body, h("h2", null, "Access"), holder, message);
   if (!can(space, "space.access.read")) {
-    mount(holder, h("p", null, "Your role in this space does not let you see who may open it."));
+    mount(holder, h("p", null, notLet("see who may open it")));
     return;
   }
   const manages = can(space, "space.access.manage");
@@ -64,6 +64,11 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     }
     const held = new Set(space.my_permissions);
     const lacks: Lacks = (role) => lacking(role, held, all);
+    // Everyone holds the role `viewer` in a space that is not private, so the
+    // Hub lets only a person who may give that role open or close the space.
+    // Where the roles could not be read the buttons stay, and the Hub decides.
+    const closed = data.visibility === "private";
+    const fixed = roles.some((role) => role.name === "viewer" && lacks(role).length > 0);
     const ask: Ask = (edit) => {
       void (async () => {
         try {
@@ -86,16 +91,17 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         h("dd", null, bdi(space.owner), " has every role, with no rule."),
       ),
       !manages
-        ? h("p", null, "Your role in this space does not let you change this.")
+        ? h("p", null, notLet("change this"))
         : h(
             "div",
             { class: "actions" },
-            ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) =>
+            ...VISIBILITIES.filter(([key]) => key !== data.visibility && !(fixed && (key === "private") !== closed)).map(([key, label]) =>
               on(h("button", { type: "button", "aria-label": "Make it " + label.toLowerCase() + ": review making the space " + label }, "Make it " + label.toLowerCase()), {
                 click: () => ask((now) => ({ visibility: key, rules: now.rules })),
               }),
             ),
           ),
+      manages && fixed ? h("p", null, notLet(closed ? "open it to all users or the public" : "make it private")) : null,
       h("h3", null, "Rules"),
       data.rules.length === 0
         ? emptyState("No rule gives a user or a group a role.", ...(manages ? ["Give one here, or with ", command("openseat access grant"), "."] : []))

@@ -80,6 +80,8 @@ run([], async (browser, out, step) => {
   // ---- a person who manages the access by a custom role --------------------
   const manager = await open('manager');
   out.manager_rules = await rules(manager.page);
+  out.manager_buttons = await buttons(manager.page);
+  out.manager_text = await text(manager.page);
   await manager.page.getByText('Give a user or a group a role', { exact: true }).click();
   out.manager_picker = await picker(manager.page, 'access-role');
   out.manager_images = await manager.page.locator('#tab fieldset img, #tab fieldset b').count();
@@ -107,6 +109,7 @@ run([], async (browser, out, step) => {
 
   // ---- the owner -----------------------------------------------------------
   const owner = await open('owner');
+  out.owner_buttons = await buttons(owner.page);
   await owner.page.getByText('Give a user or a group a role', { exact: true }).click();
   out.owner_picker = await picker(owner.page, 'access-role');
   const change = owner.page.getByRole('button', { name: 'Change the role of ' + input.user, exact: true });

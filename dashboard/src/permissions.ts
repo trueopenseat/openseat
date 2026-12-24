@@ -118,13 +118,14 @@ interface Picker {
 // A role that lacks something is disabled and says what, in text that belongs
 // to its button. `now` is marked from the start. The Hub decides in the end:
 // this is a help and no check. `id` is one name on the page; the button of a
-// role has the id `<id>-<role>`.
+// role has the id `<id>-<role>`, and its reason `<id>-<role>.why`: a role's name
+// has no dot, so no role `x-why` can have the id of the reason of `x`.
 function rolePicker(id: string, legend: string, roles: RoleData[], now: string | null, lacks: (role: RoleData) => string[]): Picker {
   const radios: HTMLInputElement[] = [];
   const rows = roles.map((role) => {
     const missing = lacks(role);
     const own = id + "-" + role.name;
-    const why = own + "-why";
+    const why = own + ".why";
     const no = missing.length > 0;
     const radio = h("input", { type: "radio", name: id, id: own, checked: role.name === now, disabled: no, "aria-describedby": no && why });
     radios.push(radio as HTMLInputElement);

@@ -96,8 +96,8 @@ run([], async (browser, out, step) => {
   await admin.page.getByRole('button', { name: 'Close', exact: true }).click();
   await admin.pick('Change the server role of team', 'admin');
   // The Hub's refusal, in the panel.
-  await admin.page.locator('#role-note .problem').waitFor();
-  out.refusal = await admin.page.locator('#role-note').innerText();
+  await admin.page.locator('[id="role.note"] .problem').waitFor();
+  out.refusal = await admin.page.locator('[id="role.note"]').innerText();
   out.refused_here = admin.page.url().startsWith(input.dashboard);
   await admin.page.locator('#role-publisher').check();
   await admin.page.getByRole('button', { name: 'Review the role', exact: true }).click();
@@ -126,7 +126,7 @@ run([], async (browser, out, step) => {
   await mgr.page.locator('#role-viewer').waitFor();
   out.mgr_choices = await mgr.choices();
   out.mgr_described = await mgr.page.locator('#role-admin').getAttribute('aria-describedby');
-  out.mgr_why = await mgr.page.locator('#role-admin-why').innerText();
+  out.mgr_why = await mgr.page.locator('[id="role-admin.why"]').innerText();
   await mgr.page.getByRole('button', { name: 'Close', exact: true }).click();
   await mgr.page.getByText('Create a user', { exact: true }).click();
   await mgr.page.locator('#new-user-name').fill('newcomer');
