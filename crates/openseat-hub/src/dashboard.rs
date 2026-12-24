@@ -285,6 +285,17 @@ pub fn origin(config: &HubConfig) -> Option<String> {
     Some(format!("{}://{host}{port}", crate::config::scheme(config)))
 }
 
+/// The address the Hub sends a person to who works with the dashboard, after
+/// signing in and by the links of its own pages (FE-37). `None` when the
+/// dashboard is off, and when its name is still the example's, which leads
+/// to nothing of this Hub.
+pub fn landing(config: &HubConfig) -> Option<String> {
+    if config.dashboard.is_left_from_example(config) {
+        return None;
+    }
+    origin(config).map(|origin| format!("{origin}/"))
+}
+
 impl Served {
     fn new(config: &HubConfig, host: &str) -> Served {
         let origin = origin(config).unwrap_or_default();

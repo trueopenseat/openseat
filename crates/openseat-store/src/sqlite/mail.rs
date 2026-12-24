@@ -295,6 +295,7 @@ impl MailRepo for SqliteStore {
     ) -> StoreResult<Option<SpaceMail>> {
         let id = settings.space_id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &id).await?;
         let exists: Option<String> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = ?")
             .bind(&id)
             .fetch_optional(&mut *tx)

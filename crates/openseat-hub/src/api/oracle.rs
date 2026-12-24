@@ -411,7 +411,7 @@ impl OldFacts {
             admin: kept::may_administer(s) && kept::allows_credential(scopes, Needed::Admin, None),
             may_create: kept::may_create_space(s),
             may_tokens: kept::may_manage_tokens(scopes),
-            is_owner: s.user_id == case.space.owner_id,
+            is_owner: case.space.owner.is_user(s.user_id),
             covers: NEEDS.map(|n| kept::allows_credential(scopes, n, Some(name))),
             covers_none: NEEDS.map(|n| kept::allows_credential(scopes, n, None)),
         }
@@ -480,7 +480,7 @@ impl NewFacts {
             server_none: server & grant.covers(None),
             // `POST /spaces` asks for the name it creates.
             server_at_name: server & grant.covers(Some(name)),
-            is_owner: s.user_id == case.space.owner_id,
+            is_owner: case.space.owner.is_user(s.user_id),
         }
     }
 
@@ -741,7 +741,7 @@ fn detaching_a_service_integration_is_also_the_owners_and_the_permission_alone_w
                 if old == new {
                     continue;
                 }
-                let by_owner = case.subject.user_id == case.space.owner_id;
+                let by_owner = case.space.owner.is_user(case.subject.user_id);
                 if old == Outcome::Allowed && new == Outcome::Forbidden && by_owner {
                     changed += 1;
                 } else {
@@ -801,7 +801,7 @@ fn the_route_table_decides_as_the_oracle_for_every_route_and_case() {
                     held,
                     server,
                     grant: ScopeGrant::of_scopes(scopes.as_deref()),
-                    is_owner: s.user_id == case.space.owner_id,
+                    is_owner: case.space.owner.is_user(s.user_id),
                 };
                 for (row, need) in rows.iter().zip(&needs) {
                     let at = match row.old {

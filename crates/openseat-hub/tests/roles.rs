@@ -258,7 +258,7 @@ async fn the_catalogue_and_the_roles_are_read_by_any_account() {
     let permissions = get(&f, "/api/v1/permissions", &plain).await;
     assert_eq!(permissions.outcome(), (200, None));
     let items = permissions.json()["items"].as_array().unwrap().clone();
-    assert_eq!(items.len(), 35);
+    assert_eq!(items.len(), 36);
     assert_eq!(items[0]["name"], "space.open");
     assert_eq!(items[0]["kind"], "space");
     assert_eq!(items[0]["class"], "read");

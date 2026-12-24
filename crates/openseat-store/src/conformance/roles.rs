@@ -700,6 +700,7 @@ pub async fn a_custom_key_is_given_to_an_account_and_a_rule_and_read_back<S: Sto
         space_id: sales.id,
         principal: Principal::User(made.id),
         role: k2,
+        galaxy_bound: false,
     };
     store.put_access_rule(&rule).await.unwrap();
     assert_eq!(store.list_access_rules(sales.id).await.unwrap(), [rule]);
@@ -742,6 +743,7 @@ pub async fn a_custom_key_that_names_no_role_is_refused<S: Store>(store: &S) {
         space_id: sales.id,
         principal: Principal::User(mgr.id),
         role,
+        galaxy_bound: false,
     };
     assert_eq!(
         store.put_access_rule(&rule(k2)).await,
@@ -790,6 +792,7 @@ pub async fn a_space_s_access_is_written_together<S: Store>(store: &S) {
         space_id: sales.id,
         principal: Principal::User(owner.id),
         role,
+        galaxy_bound: false,
     };
     store
         .put_access_rule(&rule(SpaceRole::Viewer))
@@ -957,6 +960,7 @@ pub async fn a_refused_delete_revokes_nothing<S: Store>(store: &S) {
             space_id: sales.id,
             principal: Principal::User(owner.id),
             role: SpaceRole::parse(K2).unwrap(),
+            galaxy_bound: false,
         })
         .await
         .unwrap();
@@ -988,6 +992,7 @@ pub async fn a_delete_with_a_replacement_revokes_too<S: Store>(store: &S) {
             space_id: sales.id,
             principal: Principal::User(owner.id),
             role: SpaceRole::parse(K2).unwrap(),
+            galaxy_bound: false,
         })
         .await
         .unwrap();
@@ -1103,6 +1108,7 @@ mod with_raw_writes {
                 space_id: sales.id,
                 principal: Principal::User(u),
                 role: SpaceRole::Viewer,
+                galaxy_bound: false,
             })
             .collect();
         for rule in &rules {
@@ -1338,6 +1344,7 @@ mod with_raw_writes {
                     space_id: s.id,
                     principal: Principal::User(carol.id),
                     role: SpaceRole::Viewer,
+                    galaxy_bound: false,
                 })
                 .await
                 .unwrap();

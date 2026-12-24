@@ -65,6 +65,8 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         external: None,
         title: None,
         owner: "alice".into(),
+        owner_kind: Default::default(),
+        galaxy: None,
         visibility: Visibility::Private,
         url: URL.into(),
         state: SpaceState::Serving,
@@ -1564,6 +1566,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
             backend: None,
             image: None,
             not_understood: None,
+            program: None,
         })
         .collect();
     let expected = versions.clone();
@@ -1593,6 +1596,8 @@ fn lists_follow_every_page_and_print_the_api_types() {
                     external: None,
                     title: None,
                     owner: s.owner,
+                    owner_kind: s.owner_kind,
+                    galaxy: s.galaxy,
                     visibility: s.visibility,
                     url: s.url,
                     state: s.state,
@@ -4247,6 +4252,7 @@ fn status_and_versions_show_the_backend() {
             backend: Some(backend.into()),
             image: None,
             not_understood: None,
+            program: None,
         })
         .collect();
     let mock = Mock::start(move |r| {
@@ -5189,4 +5195,84 @@ fn a_role_is_not_deleted_before_its_tokens_are_shown() {
         mock.calls("DELETE", "/api/v1/roles/space/log-reader").len(),
         1
     );
+}
+
+#[test]
+fn a_galaxys_space_is_listed_with_its_galaxy() {
+    // The space as a Hub sends it that knows galaxies, and as one sends it
+    // that knows a kind of owner this command line does not.
+    let answer = |name: &str, owner: &str, kind: &str, galaxy: Option<&str>| {
+        let mut shown = space(1, Some(4));
+        shown.name = name.parse().unwrap();
+        let mut value = serde_json::to_value(shown).unwrap();
+        value["owner"] = owner.into();
+        value["owner_kind"] = kind.into();
+        if let Some(galaxy) = galaxy {
+            value["galaxy"] = galaxy.into();
+        }
+        value
+    };
+    let ingest = answer("ingest", "galaxy:analytics", "galaxy", Some("analytics"));
+    let ops = answer("ops", "steward:night-shift", "steward", None);
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces") {
+            let items = [&ingest, &ops];
+            return Some(Reply::Json(
+                200,
+                serde_json::json!({"items": items, "next": null}),
+            ));
+        }
+        for (path, shown) in [("ingest", &ingest), ("ops", &ops)] {
+            if r.is("GET", &format!("/api/v1/spaces/{path}")) {
+                return Some(Reply::Json(200, shown.clone()));
+            }
+            if r.is("GET", &format!("/api/v1/spaces/{path}/instances")) {
+                let none = serde_json::json!({"items": [], "next": null});
+                return Some(Reply::Json(200, none));
+            }
+        }
+        None
+    });
+    let home = Home::new();
+    let status = |args: &[&str]| run(home.signed_in(&mock).arg("status").args(args), "").expect(0);
+
+    let list = status(&["--all"]);
+    let line = |name: &str| {
+        let found = list.stdout.lines().find(|l| l.starts_with(name));
+        let words: Vec<_> = found.unwrap().split_whitespace().collect();
+        words.join(" ")
+    };
+    assert_eq!(
+        line("ingest"),
+        format!("ingest fastapi serving 4 galaxy:analytics {URL}")
+    );
+    assert_eq!(
+        line("ops"),
+        format!("ops fastapi serving 4 steward:night-shift {URL}")
+    );
+    for (name, owner) in [
+        ("ingest", "galaxy:analytics"),
+        ("ops", "steward:night-shift"),
+    ] {
+        let shown = status(&["-s", name]);
+        assert!(
+            shown.stdout.contains(&format!("\nowner:    {owner}\n")),
+            "{shown:#?}"
+        );
+    }
+
+    // `--json` passes the fields on. A kind it does not know is `unknown`.
+    let page: serde_json::Value = status(&["--all", "--json"]).parse();
+    let one: serde_json::Value = status(&["-s", "ingest", "--json"]).parse();
+    for shown in [&page["items"][0], &one["space"]] {
+        assert_eq!(shown["owner"], "galaxy:analytics");
+        assert_eq!(shown["owner_kind"], "galaxy");
+        assert_eq!(shown["galaxy"], "analytics");
+    }
+    let other: serde_json::Value = status(&["-s", "ops", "--json"]).parse();
+    for shown in [&page["items"][1], &other["space"]] {
+        assert_eq!(shown["owner"], "steward:night-shift");
+        assert_eq!(shown["owner_kind"], "unknown");
+        assert_eq!(shown.get("galaxy"), None);
+    }
 }

@@ -58,6 +58,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use bytes::Bytes;
 use openseat_auth::Principal;
 use openseat_auth::session::CookieKind;
+use openseat_store::model::{Owner, Space};
 use openseat_store::repo::{StoreError, UserRepo};
 use openseat_types::api::{self as types, ErrorBody, Method, Page, Route};
 use openseat_types::id::UserId;
@@ -588,6 +589,30 @@ pub fn page<T>(
 }
 
 /// A user's name for display; empty for an account that was deleted.
+/// What the API shows as the owner: the account's name, or
+/// `galaxy:<id>` for a galaxy, whose name this release cannot read yet.
+pub(crate) async fn owner_name(app: &App, owner: Owner) -> String {
+    match owner {
+        Owner::User(id) => user_name(app, id).await,
+        // GX0: A5. The galaxy's name, once the store reads it.
+        Owner::Galaxy(id) => openseat_types::galaxies::owner_text(&id.to_string()),
+        Owner::Unknown => String::new(),
+    }
+}
+
+/// The refusal of what needs an account behind the space, for a space
+/// that no account owns.
+pub(crate) fn owned_elsewhere(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::NodeSpaceElsewhere,
+        format!(
+            "Space `{}` has an owner this release does not know; a node of a newer release \
+             serves it.",
+            space.name
+        ),
+    )
+}
+
 pub async fn user_name(app: &App, id: UserId) -> String {
     match app.store.user(id).await {
         Ok(Some(user)) => user.name,

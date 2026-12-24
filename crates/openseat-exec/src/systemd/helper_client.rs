@@ -586,6 +586,9 @@ fn unexpected(name: &str, reply: &Reply) -> HelperError {
         Reply::Run { .. } => "the status of a run",
         Reply::RunFinished { .. } => "the end of a run",
         Reply::Empty { .. } => "whether a directory is empty",
+        Reply::Volume { .. } => "a volume's group",
+        Reply::VolumeSize { .. } => "the size of a volume",
+        Reply::Removed { .. } => "whether a volume was removed",
     };
     HelperError::Protocol(format!("`{name}` was answered with {kind}"))
 }

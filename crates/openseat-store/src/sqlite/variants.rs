@@ -383,6 +383,8 @@ impl VariantRepo for SqliteStore {
                 super::spaces::space_from,
             )
             .await?
+                // A galaxy's space is a newer release's to clear up.
+                && row.owner.user().is_some()
             {
                 record_unrecorded(&mut tx, &row, now).await?;
             }
@@ -407,6 +409,9 @@ impl VariantRepo for SqliteStore {
                 forget(&mut tx, &space, &variant).await?;
                 continue;
             };
+            if row.owner.user().is_none() {
+                continue;
+            }
             // Back in the settings: what is kept is the variant's again,
             // as its return decided.
             if row

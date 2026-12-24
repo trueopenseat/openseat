@@ -431,6 +431,9 @@ impl<S: Store + 'static> Deployer<S> {
                 let Some(version) = version else {
                     return Err(not_deployed(&space).into());
                 };
+                // Without numbers the spec in hand is started again, which
+                // is not built anew from the version: it is asked here.
+                self.check_uploaded(&version).await?;
                 let startup = self.startup_timeout(&space.settings, &version)?;
                 // Where places are asked for among nodes, the spec in hand
                 // may carry a number the row has left: an activation raises
@@ -996,7 +999,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
             return None;
         }
-        (stored.owner_id == user).then(|| APPROVAL_NOT_RECORDED.to_owned())
+        stored
+            .owner
+            .is_user(user)
+            .then(|| APPROVAL_NOT_RECORDED.to_owned())
     }
 
     /// What a change says besides its error: for now, that the owner's

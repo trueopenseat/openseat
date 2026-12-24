@@ -989,6 +989,51 @@ fn a_return_address_on_another_site_is_not_followed() {
     );
 }
 
+/// With the dashboard on, a sign-in through a provider ends where one with a
+/// password does (FE-37).
+#[test]
+fn a_publisher_who_signs_in_through_a_provider_lands_on_the_dashboard() {
+    for (role, on, dashboard) in [
+        ("publisher", true, true),
+        ("viewer", true, false),
+        ("publisher", false, false),
+    ] {
+        let world = World::start_with("", |issuer, secret| {
+            format!(
+                "{}{}",
+                oidc_provider("corp", issuer, secret).replace(
+                    "create_accounts",
+                    &format!("default_role = \"{role}\"\ncreate_accounts")
+                ),
+                if on {
+                    "[dashboard]\nenabled = true\nhost = \"dash.test\"\n"
+                } else {
+                    ""
+                }
+            )
+        });
+        world.idp.person(ada());
+        let landing = if dashboard {
+            format!("http://dash.test:{}/", world.port)
+        } else {
+            "/".to_owned()
+        };
+        let reply = world.browser().sign_in("corp", "sub-ada");
+        assert_eq!(reply.status, 303, "{}", reply.text());
+        assert_eq!(reply.header("location"), Some(&*landing), "{role} {on}");
+        // An address that was asked for is kept; a hostile one is not.
+        for (asked, ends) in [
+            ("/auth/account", "/auth/account"),
+            ("//evil.example/", &*landing),
+        ] {
+            let mut browser = world.browser();
+            let callback = browser.go_to_provider_and_back("corp", "sub-ada", asked);
+            let reply = browser.get(&callback);
+            assert_eq!(reply.header("location"), Some(ends), "{role} {on} {asked}");
+        }
+    }
+}
+
 #[test]
 fn a_provider_account_with_the_email_address_of_a_local_account_does_not_sign_in_as_it() {
     let world = World::start();

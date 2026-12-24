@@ -1143,9 +1143,7 @@ impl Environments for KubernetesBackend {
         bundle_dir: &Path,
         space: SpaceId,
     ) -> Result<EnvironmentSpec> {
-        if matches!(plan, EnvironmentPlan::RustCargo { .. }) {
-            return Err(crate::env::rust_cargo::rust_refused("kubernetes"));
-        }
+        crate::env::refuse_programs(plan, "kubernetes")?;
         if let Some(inner) = self.stand_in() {
             return inner.plan(plan, bundle_dir, space);
         }
@@ -1161,9 +1159,7 @@ impl Environments for KubernetesBackend {
         steps: &[PlanStep],
         bundle: &str,
     ) -> Result<EnvironmentSpec> {
-        if matches!(plan, EnvironmentPlan::RustCargo { .. }) {
-            return Err(crate::env::rust_cargo::rust_refused("kubernetes"));
-        }
+        crate::env::refuse_programs(plan, "kubernetes")?;
         if let Some(inner) = self.stand_in() {
             return inner.plan_with_steps(plan, bundle_dir, space, steps, bundle);
         }
@@ -1180,9 +1176,7 @@ impl Environments for KubernetesBackend {
         bundle: &str,
         image: &ImageUse,
     ) -> Result<EnvironmentSpec> {
-        if matches!(plan, EnvironmentPlan::RustCargo { .. }) {
-            return Err(crate::env::rust_cargo::rust_refused("kubernetes"));
-        }
+        crate::env::refuse_programs(plan, "kubernetes")?;
         if let Some(inner) = self.stand_in() {
             return inner.plan_on_image(plan, bundle_dir, space, steps, bundle, image);
         }
@@ -1201,9 +1195,7 @@ impl Environments for KubernetesBackend {
         )
     }
     fn refused_on_image(&self, plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
-        if matches!(plan, EnvironmentPlan::RustCargo { .. }) {
-            return Err(crate::env::rust_cargo::rust_refused("kubernetes"));
-        }
+        crate::env::refuse_programs(plan, "kubernetes")?;
         if self.stand_in().is_none() && !steps.is_empty() {
             return Err(super::build::steps_refused());
         }

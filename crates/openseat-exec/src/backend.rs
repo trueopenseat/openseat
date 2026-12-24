@@ -596,6 +596,8 @@ pub enum EnvKind {
     RRenv,
     /// `rust_cargo` from `Cargo.lock`.
     RustCargo,
+    /// `prebuilt_binary`: a program of the bundle, copied and not built.
+    PrebuiltBinary,
 }
 
 impl EnvKind {
@@ -605,6 +607,7 @@ impl EnvKind {
             EnvKind::PythonPylock => "python_uv/pylock.toml",
             EnvKind::RRenv => "r_renv/renv.lock",
             EnvKind::RustCargo => "rust_cargo/Cargo.lock",
+            EnvKind::PrebuiltBinary => "prebuilt_binary",
         }
     }
 }
@@ -2003,7 +2006,7 @@ pub fn plan_then_steps(
     steps: &[openseat_types::plan::PlanStep],
     bundle: &str,
 ) -> Result<EnvironmentSpec> {
-    crate::env::refuse_steps_for_rust(plan, steps)?;
+    crate::env::refuse_steps_for_programs(plan, steps)?;
     let spec = environments.plan(plan, bundle_dir, space)?;
     Ok(crate::env::with_steps(spec, steps, bundle_dir, bundle))
 }

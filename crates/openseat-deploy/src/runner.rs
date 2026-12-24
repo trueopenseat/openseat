@@ -978,6 +978,7 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             ));
         };
+        self.check_uploaded(&version).await?;
         let job = version
             .plan
             .job()
@@ -1083,7 +1084,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// owner chooses values (C10). Checked first: whoever may not give
     /// values learns nothing else of the space from the refusal.
     async fn owner_rule(&self, space: &Space, user: Option<UserId>) -> Result<()> {
-        if user != Some(space.owner_id)
+        if !user.is_some_and(|user| space.owner.is_user(user))
             && self
                 .inner
                 .store
@@ -3506,8 +3507,17 @@ impl<S: Store + 'static> Deployer<S> {
             // What the Hub or the host got wrong is not the bundle's
             // failure. A refusal of the set keeps its own code, such as
             // `backend.stopped`: the run is not lost, it was not started.
+            // So does the refusal of an uploaded program: another try would
+            // be refused too, so it is not counted as a lost run.
+            let uploaded = made_nothing
+                && error.code == ErrorCode::PlanToolUnavailable
+                && matches!(
+                    self.check_uploaded(&context.version).await,
+                    Err(e) if e.code == ErrorCode::PlanToolUnavailable
+                );
             let reason = match error.code {
                 ErrorCode::RunFailed => ErrorCode::RunFailed,
+                code if uploaded => code,
                 // The version's image has no record (C139(7)): refused
                 // before anything was made, with its own code.
                 ErrorCode::BackendImageMissing if made_nothing => ErrorCode::BackendImageMissing,
@@ -4167,6 +4177,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// Prepares a run's start and returns what to ask the backend for.
     async fn launch(&self, run: &Run, target: &RunRef, context: &Context) -> Result<RunSpec> {
         let inner = &self.inner;
+        // Asked here too: the run may have been stored by another node, or
+        // before the version was as it is now.
+        self.check_uploaded(&context.version).await?;
         // On its version's backend: a move's render runs on the target
         // before the space's record names it (C57). Any other run of a
         // version built elsewhere than the space is now would find no data
@@ -4292,7 +4305,10 @@ impl<S: Store + 'static> Deployer<S> {
         // integration may have been attached after the run was asked for.
         // So does a variant's run whose values are no longer the variant's
         // in the present settings, which the approval covers (C10).
-        let marked = (run.params_given && run.requested_by != Some(context.space.owner_id))
+        let marked = (run.params_given
+            && !run
+                .requested_by
+                .is_some_and(|by| context.space.owner.is_user(by)))
             || !crate::variant_values_hold(&context.space, &context.version.params, run);
         spec.state = (!marked).then_some(state);
         if let Some(id) = context.version.environment_id {

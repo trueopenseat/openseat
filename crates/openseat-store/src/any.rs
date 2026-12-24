@@ -54,8 +54,8 @@ use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId, OutputId,
-    RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
+    ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId,
+    OutputId, RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::permissions::RoleKind;
 use std::collections::BTreeMap;
@@ -869,6 +869,7 @@ forward! {
         fn space(id: SpaceId) -> StoreResult<Option<Space>>;
         fn space_by_name(name: &str) -> StoreResult<Option<Space>>;
         fn list_spaces() -> StoreResult<Vec<Space>>;
+        fn galaxy_name(id: GalaxyId) -> StoreResult<Option<String>>;
         fn update_space(space: &Space) -> StoreResult<Space>;
         fn delete_space(id: SpaceId, revision: i64) -> StoreResult<()>;
         fn delete_space_cascade(id: SpaceId, revision: i64) -> StoreResult<()>;

@@ -23,21 +23,21 @@ pub enum KeyAt {
     GroupRole(GroupId),
 }
 
-fn columns(principal: Principal) -> (&'static str, String) {
+pub(crate) fn columns(principal: Principal) -> (&'static str, String) {
     match principal {
         Principal::User(id) => ("user", id.to_string()),
         Principal::Group(id) => ("group", id.to_string()),
     }
 }
 
-fn failed(e: sqlx::Error) -> StoreError {
+pub(crate) fn failed(e: sqlx::Error) -> StoreError {
     StoreError::Unavailable(format!("the test support failed: {e}"))
 }
 
 /// Runs one write on a connection of the pool, in a transaction that may
 /// write (a session of the store is read-only unless a transaction says it
 /// writes).
-async fn writing(
+pub(crate) async fn writing(
     pool: &sqlx::PgPool,
     query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
 ) -> Result<u64, sqlx::Error> {

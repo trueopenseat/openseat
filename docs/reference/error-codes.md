@@ -126,6 +126,18 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`plan.mode_unsupported`](../troubleshooting.md#planmode_unsupported) | none | operator |
 | [`plan.cluster_mixed`](../troubleshooting.md#plancluster_mixed) | 409 | operator |
 
+## binary
+
+| Code | HTTP | Fault |
+| --- | --- | --- |
+| [`binary.not_allowed`](../troubleshooting.md#binarynot_allowed) | 403 | caller |
+| [`binary.too_large`](../troubleshooting.md#binarytoo_large) | none | bundle |
+| [`binary.not_elf`](../troubleshooting.md#binarynot_elf) | none | bundle |
+| [`binary.wrong_architecture`](../troubleshooting.md#binarywrong_architecture) | none | bundle |
+| [`binary.libc_unsupported`](../troubleshooting.md#binarylibc_unsupported) | none | bundle |
+| [`binary.glibc_too_new`](../troubleshooting.md#binaryglibc_too_new) | none | bundle |
+| [`binary.library_missing`](../troubleshooting.md#binarylibrary_missing) | none | bundle |
+
 ## restore
 
 | Code | HTTP | Fault |

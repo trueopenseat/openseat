@@ -589,7 +589,7 @@ async fn attach_as_owner(hub: &Hub, space: &Space) {
             space_id: space.id,
             integration_id: integration.id,
             attached_as: AttachedAs::Owner,
-            attached_by: space.owner_id,
+            attached_by: space.owner.user().unwrap(),
             attached_at: now,
         })
         .await

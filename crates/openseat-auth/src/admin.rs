@@ -11,6 +11,7 @@ use openseat_store::model::{
     SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
+use openseat_types::galaxies::OWNER_PREFIX;
 use openseat_types::id::{GroupId, SpaceId, UserId};
 use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
@@ -48,6 +49,21 @@ pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
             ),
         ))
     }
+}
+
+/// Whether a new account may have this name: not one that starts with
+/// `galaxy:`, which the API shows as the owner of a galaxy's space.
+pub(crate) fn check_account_name(name: &str) -> Result<()> {
+    if name.starts_with(OWNER_PREFIX) {
+        return Err(Error::new(
+            ErrorCode::RequestInvalid,
+            format!(
+                "`{name}` cannot be a user name: what starts with `{OWNER_PREFIX}` stands for \
+                 a galaxy that owns a space. Choose another name."
+            ),
+        ));
+    }
+    check_name("user", name)
 }
 
 /// Refuses unless the actor holds the server permission `perm` and the
@@ -293,7 +309,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<()> {
         require(actor, Perm::ServerUsersManage)?;
         self.require_give_server(actor, role, "user.create", name)?;
-        crate::admin::check_name("user", name)?;
+        check_account_name(name)?;
         if self
             .inner
             .store
@@ -709,6 +725,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 space_id: space.id,
                 principal: *principal,
                 role: *role,
+                galaxy_bound: false,
             })
             .collect();
         space.visibility = visibility;

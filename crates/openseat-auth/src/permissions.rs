@@ -317,7 +317,7 @@ impl RoleSnapshot {
         space: &SpaceAccess<'_>,
     ) -> PermSet {
         let mut granted = self.granted_by_name(user, groups, space);
-        if space.owner_id == user {
+        if space.owner.is_user(user) {
             granted = granted | self.space_set("owner");
         }
         granted
@@ -335,7 +335,9 @@ impl RoleSnapshot {
         self.rules_set(user, groups, space.rules)
     }
 
-    /// The sets of the rules that name `user` or one of `groups`.
+    /// The sets of the rules that name `user` or one of `groups`. A
+    /// galaxy-bound rule counts only for a member of the galaxy, and this
+    /// release knows no members: it gives nothing.
     pub(crate) fn rules_set(
         &self,
         user: UserId,
@@ -344,6 +346,7 @@ impl RoleSnapshot {
     ) -> PermSet {
         rules
             .iter()
+            .filter(|rule| !rule.galaxy_bound)
             .filter(|rule| match rule.principal {
                 RulePrincipal::User(id) => id == user,
                 RulePrincipal::Group(id) => groups.contains(&id),
@@ -778,7 +781,7 @@ impl RoleView {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use openseat_store::model::RolePerms;
+    use openseat_store::model::{Owner, RolePerms};
     use std::sync::Mutex;
 
     pub(crate) const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
@@ -895,7 +898,7 @@ pub(crate) mod tests {
 
     fn private(owner: UserId, rules: &[AccessRule]) -> SpaceAccess<'_> {
         SpaceAccess {
-            owner_id: owner,
+            owner: Owner::User(owner),
             visibility: Visibility::Private,
             rules,
         }
@@ -907,6 +910,7 @@ pub(crate) mod tests {
             space_id: openseat_types::id::SpaceId::new(),
             principal,
             role,
+            galaxy_bound: false,
         }
     }
 
@@ -1114,7 +1118,7 @@ pub(crate) mod tests {
         );
 
         let public = SpaceAccess {
-            owner_id: UserId::new(),
+            owner: Owner::User(UserId::new()),
             visibility: Visibility::Public,
             rules: &[],
         };

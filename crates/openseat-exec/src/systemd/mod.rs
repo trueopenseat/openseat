@@ -563,6 +563,7 @@ impl Backend for SystemdBackend {
             limits: spec.limits,
             network: spec.network,
             env_file: run_dir.join(ENV_FILE_NAME),
+            volumes: spec.volumes,
         };
         if let Err(e) = self.client.start(operation).await {
             let _ = runtime_dir::remove(&self.layout, &instance.instance_id);
@@ -850,6 +851,7 @@ impl Backend for SystemdBackend {
             copy: spec.work_path.is_some(),
             output: spec.output_path.is_some(),
             env_file: run_dir.join(ENV_FILE_NAME),
+            volumes: spec.volumes,
         };
         if let Err(e) = self.client.start(operation).await {
             // The helper may have given directories to the space's user
@@ -1268,6 +1270,8 @@ impl BuildRunner for HelperRunner {
             EnvKind::PythonPylock => (Procedure::PythonPylock, "pylock.toml"),
             EnvKind::RRenv => (Procedure::RRenv, "renv.lock"),
             EnvKind::RustCargo => return Err(crate::env::rust_cargo::not_built_yet()),
+            // It is copied, not built: no unit is started for it.
+            EnvKind::PrebuiltBinary => return Err(crate::env::uploaded_program_refused()),
         };
         let build = |make: fn(openseat_types::id::BuildId, String) -> Operation| {
             make(job.build_id, job.environment_key.clone())
@@ -2780,6 +2784,74 @@ mod tests {
         );
         assert!(!warning.contains("shadow"), "{warning}");
         assert!(warning.contains("uid_range"), "{warning}");
+    }
+
+    /// The mounts of a spec reach the helper, in the version that has
+    /// them (GX-65); a start without any names the version it always did.
+    #[tokio::test]
+    async fn the_volumes_of_a_spec_are_sent_to_the_helper_in_version_nine() {
+        let f = fixture(UnitState::Exited);
+        let mounts = vec![openseat_types::spec::VolumeMount {
+            volume_id: openseat_types::id::VolumeId::new(),
+            target: "/mnt/shared".into(),
+            read_only: true,
+        }];
+        for (volumes, version) in [(Vec::new(), 2), (mounts, 9)] {
+            let mut spec = spec();
+            spec.volumes = volumes.clone();
+            f.backend.start(spec).await.unwrap();
+            let request = f.helper.requests.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(request.version, version);
+            match request.operation {
+                Operation::StartInstance { volumes: sent, .. } => assert_eq!(sent, volumes),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// A run's mounts reach the helper as an instance's do.
+    #[tokio::test]
+    async fn the_volumes_of_a_run_are_sent_to_the_helper_in_version_nine() {
+        let f = fixture(UnitState::Exited);
+        let mounts = vec![openseat_types::spec::VolumeMount {
+            volume_id: openseat_types::id::VolumeId::new(),
+            target: "/mnt/shared".into(),
+            read_only: false,
+        }];
+        for (volumes, version) in [(Vec::new(), 2), (mounts, 9)] {
+            let like = spec();
+            let run = RunSpec {
+                run_id: openseat_types::id::RunId::new(),
+                instance_id: like.instance_id,
+                space_id: like.space_id,
+                version_id: like.version_id,
+                command: like.command,
+                env: like.env,
+                workdir: like.workdir,
+                bundle_path: like.bundle_path,
+                env_path: Some(like.env_path),
+                interpreter_path: Some(like.interpreter_path),
+                space_data_path: like.space_data_path,
+                work_path: None,
+                output_path: None,
+                tool_paths: Vec::new(),
+                limits: like.limits,
+                network: like.network,
+                loopback: false,
+                timeout: openseat_types::units::Duration::from_mins(1),
+                state: None,
+                params_file: None,
+                image: None,
+                volumes: volumes.clone(),
+            };
+            Backend::start_run(&f.backend, run).await.unwrap();
+            let request = f.helper.requests.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(request.version, version);
+            match request.operation {
+                Operation::StartRun { volumes: sent, .. } => assert_eq!(sent, volumes),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

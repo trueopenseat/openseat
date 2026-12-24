@@ -1,5 +1,6 @@
 //! Row types, shared by every implementation.
 
+use crate::repo::StoreError;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::deployments::DeploymentTrigger;
@@ -11,10 +12,12 @@ use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
+use openseat_types::galaxies::OwnerKind;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId,
-    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, InvalidId, MailId,
-    OutputId, RebuildId, RoleId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
+    ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, InvalidId,
+    MailId, OutputId, RebuildId, RoleId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId,
+    VersionId,
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::permissions::{Kind as PermKind, Perm, PermSet, RoleKind};
@@ -189,6 +192,27 @@ pub fn note_unknown_role_kind(kind: &str) -> bool {
     );
     true
 }
+
+/// The spaces with an unknown owner noted so far, at most [`NOTED_LIMIT`].
+static NOTED_OWNERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes a space whose owner, or an owner recorded for it, is not one this
+/// release knows. True the first time this process sees the space, and then
+/// it logs it.
+pub fn note_unknown_owner(space: SpaceId) -> bool {
+    let Some(space) = first_time(&NOTED_OWNERS, &space.to_string()) else {
+        return false;
+    };
+    tracing::warn!(
+        "space.unknown_owner: the space {space} has an owner this release does not know. This \
+         member neither runs nor changes it."
+    );
+    true
+}
+
+/// Why a rule or a grant with a value of a newer release is refused.
+pub(crate) const NEWER_VALUE_NOT_WRITTEN: &str =
+    "this release does not write a rule bound to a galaxy or a control revision";
 
 /// The text of a role's kind, as the database holds it.
 pub fn role_kind_text(kind: RoleKind) -> &'static str {
@@ -440,6 +464,83 @@ pub struct User {
     pub email_verified: bool,
 }
 
+/// What owns a space (galaxies, GX-5): every use of the owner decides what
+/// holds when it is no account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Owner {
+    User(UserId),
+    Galaxy(GalaxyId),
+    /// A kind this release does not know. No account is it, nothing runs
+    /// for it.
+    Unknown,
+}
+
+impl Owner {
+    pub fn kind(&self) -> OwnerKind {
+        match self {
+            Owner::User(_) => OwnerKind::User,
+            Owner::Galaxy(_) => OwnerKind::Galaxy,
+            Owner::Unknown => OwnerKind::Unknown,
+        }
+    }
+
+    /// The account, for a personal space. Every caller says what it does
+    /// with `None`.
+    pub fn user(&self) -> Option<UserId> {
+        match self {
+            Owner::User(id) => Some(*id),
+            Owner::Galaxy(_) | Owner::Unknown => None,
+        }
+    }
+
+    /// Whether this account is the owner as a person. False for every
+    /// account when a galaxy owns.
+    pub fn is_user(&self, user: UserId) -> bool {
+        self.user() == Some(user)
+    }
+
+    /// The owner a space's row holds: its account or its galaxy. Both or
+    /// neither is an owner this release does not know.
+    pub(crate) fn from_columns(owner: Option<&str>, galaxy: Option<&str>) -> Option<Owner> {
+        match (owner, galaxy) {
+            (Some(id), None) => id.parse().ok().map(Owner::User),
+            (None, Some(id)) => id.parse().ok().map(Owner::Galaxy),
+            _ => Some(Owner::Unknown),
+        }
+    }
+
+    /// The owner a grant's or a notification's row holds: a kind and an id.
+    /// The kind is `None` before the column was added, when every owner was
+    /// an account. `None` when the id is not one.
+    pub(crate) fn from_kind(kind: Option<&str>, id: &str) -> Option<Owner> {
+        match kind {
+            None | Some("user") => id.parse().ok().map(Owner::User),
+            Some("galaxy") => id.parse().ok().map(Owner::Galaxy),
+            Some(_) => Some(Owner::Unknown),
+        }
+    }
+
+    /// Refuses a write of a row this owner has when it is no account: this
+    /// release does not know all that the row holds (galaxies, DL-4).
+    pub(crate) fn refuse_elsewhere(&self) -> Result<(), StoreError> {
+        match self {
+            Owner::User(_) => Ok(()),
+            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::SpaceElsewhere),
+        }
+    }
+
+    /// The text of the column `owner_id`: only an account can own what
+    /// this release stores.
+    pub(crate) fn stored(&self) -> Result<String, StoreError> {
+        match self {
+            Owner::User(id) => Ok(id.to_string()),
+            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::Invalid(
+                "this release stores only an account as an owner",
+            )),
+        }
+    }
+}
+
 /// A space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Space {
@@ -459,7 +560,7 @@ pub struct Space {
     /// The store gives the number when the space is inserted; the one
     /// given to [`crate::SpaceRepo::insert_space`] is ignored.
     pub external: Option<External>,
-    pub owner_id: UserId,
+    pub owner: Owner,
     pub visibility: Visibility,
     /// The settings the space itself sets, before defaults.
     pub settings: SpaceSettings,
@@ -646,6 +747,7 @@ pub enum EnvironmentKind {
     PythonUv,
     RRenv,
     RustCargo,
+    PrebuiltBinary,
     /// A kind this release does not know.
     Unknown,
 }
@@ -653,10 +755,11 @@ pub enum EnvironmentKind {
 impl EnvironmentKind {
     /// Every kind this release knows. A new kind is added here, and the
     /// listing of the environments that can be removed follows from it.
-    pub const KNOWN: [EnvironmentKind; 3] = [
+    pub const KNOWN: [EnvironmentKind; 4] = [
         EnvironmentKind::PythonUv,
         EnvironmentKind::RRenv,
         EnvironmentKind::RustCargo,
+        EnvironmentKind::PrebuiltBinary,
     ];
 
     /// The known words, for a query that must leave out the rows of a kind
@@ -675,6 +778,7 @@ impl EnvironmentKind {
             EnvironmentKind::PythonUv => "python_uv",
             EnvironmentKind::RRenv => "r_renv",
             EnvironmentKind::RustCargo => "rust_cargo",
+            EnvironmentKind::PrebuiltBinary => "prebuilt_binary",
             EnvironmentKind::Unknown => "unknown",
         }
     }
@@ -693,6 +797,7 @@ impl EnvironmentKind {
             "python_uv" => Some(EnvironmentKind::PythonUv),
             "r_renv" => Some(EnvironmentKind::RRenv),
             "rust_cargo" => Some(EnvironmentKind::RustCargo),
+            "prebuilt_binary" => Some(EnvironmentKind::PrebuiltBinary),
             _ => None,
         }
     }
@@ -729,7 +834,7 @@ fn note_unknown_environment_kind(text: &str) {
         return;
     }
     tracing::warn!(
-        "environment.unknown_kind: the environment kind {text:?} is not one this release knows.          The environment is kept and is neither built, run nor deleted here."
+        "environment.unknown_kind: the environment kind {text:?} is not one this release knows. The environment is kept and is neither built, run nor deleted here."
     );
     noted.push(text);
 }
@@ -1215,6 +1320,9 @@ pub struct AccessRule {
     pub space_id: SpaceId,
     pub principal: Principal,
     pub role: SpaceRole,
+    /// The rule counts only while its account is a member of the galaxy
+    /// that owns the space. This release stores no such rule.
+    pub galaxy_bound: bool,
 }
 
 /// An encrypted environment variable of a space.
@@ -1952,7 +2060,10 @@ pub struct Grant {
     /// The scopes the connection had when it was given.
     pub granted_scopes: Vec<String>,
     /// The space's owner when it was given.
-    pub owner_id: UserId,
+    pub owner: Owner,
+    /// The galaxy's control revision when it was given, for a galaxy's
+    /// space (GX-62). `None` for every grant this release stores.
+    pub control_revision: Option<i64>,
     pub granted_at: Millis,
     pub last_used_at: Option<Millis>,
 }
@@ -2842,7 +2953,7 @@ pub struct SpaceNotify {
     pub set_by: Option<UserId>,
     /// The space's owner when the row was set; counts the owner's cap
     /// (C29).
-    pub owner_id: UserId,
+    pub owner: Owner,
     /// Why it is suspended (C30), while it is.
     pub suspended: Option<NotifySuspended>,
     /// The space's wait: consecutive failures, when the next try is due,
@@ -3029,12 +3140,14 @@ mod environment_kind_tests {
             EnvironmentKind::PythonUv,
             EnvironmentKind::RRenv,
             EnvironmentKind::RustCargo,
+            EnvironmentKind::PrebuiltBinary,
             EnvironmentKind::Unknown,
         ] {
             let known = match kind {
-                EnvironmentKind::PythonUv | EnvironmentKind::RRenv | EnvironmentKind::RustCargo => {
-                    true
-                }
+                EnvironmentKind::PythonUv
+                | EnvironmentKind::RRenv
+                | EnvironmentKind::RustCargo
+                | EnvironmentKind::PrebuiltBinary => true,
                 EnvironmentKind::Unknown => false,
             };
             assert_eq!(EnvironmentKind::KNOWN.contains(&kind), known, "{kind:?}");
@@ -3044,6 +3157,30 @@ mod environment_kind_tests {
                 known,
                 "{kind:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_user_is_an_account() {
+        let (a, b) = (UserId::new(), UserId::new());
+        let owner = Owner::User(a);
+        assert_eq!(owner.kind(), OwnerKind::User);
+        assert_eq!(owner.user(), Some(a));
+        assert!(owner.is_user(a));
+        assert!(!owner.is_user(b));
+        // A galaxy whose id is an account's is still no account.
+        let galaxy = Owner::Galaxy(GalaxyId::from_uuid(a.as_uuid()));
+        assert_eq!(galaxy.kind(), OwnerKind::Galaxy);
+        assert_eq!(Owner::Unknown.kind(), OwnerKind::Unknown);
+        for owner in [galaxy, Owner::Unknown] {
+            assert_eq!(owner.user(), None, "{owner:?}");
+            assert!(!owner.is_user(a), "{owner:?}");
+            assert!(!owner.is_user(b), "{owner:?}");
         }
     }
 }

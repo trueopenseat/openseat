@@ -6,9 +6,8 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, dashboard, environments, events, hub_socket, images, integrations, leases,
-    members, providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules, sessions,
-    spaces,
+    accounts, backends, dashboard, environments, events, images, integrations, leases, members,
+    providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules, sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -325,12 +324,12 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::P,
         Guard::First(spaces::LOCK_SPACE_TO_DELETE),
     ),
+    ("put_access_rule", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     (
-        "put_access_rule",
-        Kind::R,
-        Guard::AdvisoryShared(roles::ROLES.0),
+        "delete_access_rule",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
     ),
-    ("delete_access_rule", Kind::R, Guard::None),
     (
         "replace_access_rules",
         Kind::S,
@@ -407,17 +406,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("put_grant", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_grant", Kind::R, Guard::None),
     ("touch_grant", Kind::R, Guard::None),
-    (
-        "set_self_access",
-        Kind::R,
-        Guard::First(hub_socket::PUT_SELF_ACCESS),
-    ),
+    ("set_self_access", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     (
         "update_title_settings_and_self_access",
         Kind::S,
         Guard::First(spaces::LOCK_SPACE),
     ),
-    ("set_approved", Kind::R, Guard::None),
+    ("set_approved", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     // integrations.rs
     ("insert_integration", Kind::R, Guard::None),
     // The spaces that have it attached are locked first, in the order of
@@ -451,7 +446,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("give_up_tried_commit", Kind::R, Guard::None),
     ("stop_following", Kind::R, Guard::None),
     ("record_sign_in", Kind::R, Guard::None),
-    ("delete_source", Kind::R, Guard::None),
+    ("delete_source", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("set_deployment_source", Kind::R, Guard::None),
     ("reseal_secret", Kind::R, Guard::None),
     ("reseal_integration_secret", Kind::R, Guard::None),
@@ -543,7 +538,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     // schedules.rs
     ("forget_schedule_nexts", Kind::R, Guard::None),
     ("set_schedule_next", Kind::R, Guard::None),
-    ("set_schedule_paused", Kind::R, Guard::None),
+    (
+        "set_schedule_paused",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
     ("fire_schedule", Kind::R, Guard::First(schedules::FIRE)),
     ("fire_run", Kind::C, Guard::First(members::PLACE_PLACEMENT)),
     ("reset_schedule_mark", Kind::R, Guard::None),

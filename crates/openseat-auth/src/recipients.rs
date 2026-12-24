@@ -1,9 +1,10 @@
 //! Who the entries of a space's mail lists name, worked out when a mail is
 //! sent (C10), not when the run ended.
 //!
-//! `owner` is the space's owner. `collaborators` and `viewers` are the
-//! users the space's access rules name with that role, directly or through
-//! a group, by [`access::named_permissions`]. Being an `admin`, or a space visible to all
+//! `owner` is the space's owner; for a space that a galaxy owns it names
+//! nobody. `collaborators` and `viewers` are the users the space's access
+//! rules name with that role, directly or through a group, by
+//! [`access::named_permissions`]: a galaxy-bound rule names nobody. Being an `admin`, or a space visible to all
 //! users or public, makes nobody a recipient. Only enabled accounts with a
 //! valid address that have not switched mail off are named, and, when the
 //! operator asks for it (`email.verified_addresses_only`), only at a
@@ -16,7 +17,7 @@
 use crate::access::{self, SpaceAccess, Subject};
 use crate::db;
 use crate::permissions::{RoleSnapshot, RoleView};
-use openseat_store::model::{Principal, ServerRole, User};
+use openseat_store::model::{AccessRule, Principal, ServerRole, Space, User};
 use openseat_store::repo::Store;
 use openseat_types::Result;
 use openseat_types::id::{SpaceId, UserId};
@@ -79,8 +80,23 @@ impl<S: Store> StoreRecipients<S> {
         let Some(space) = self.store.space(space).await.map_err(db)? else {
             return Ok(Vec::new());
         };
+        let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
+        self.resolve_in(&space, &rules, role).await
+    }
+
+    /// The recipients in a space whose row and rules were read.
+    async fn resolve_in(
+        &self,
+        space: &Space,
+        rules: &[AccessRule],
+        role: MailRole,
+    ) -> Result<Vec<Recipient>> {
         if role == MailRole::Owner {
-            let owner = self.store.user(space.owner_id).await.map_err(db)?;
+            let Some(owner) = space.owner.user() else {
+                // No account owns the space, so nobody is `owner`.
+                return Ok(Vec::new());
+            };
+            let owner = self.store.user(owner).await.map_err(db)?;
             // An owner whose server role this release does not know has no
             // access here, so it gets no mail as an owner.
             return Ok(owner
@@ -90,10 +106,9 @@ impl<S: Store> StoreRecipients<S> {
                 .into_iter()
                 .collect());
         }
-        let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
         // Every user a rule names, with the groups through which it does.
         let mut named: BTreeMap<UserId, User> = BTreeMap::new();
-        for rule in &rules {
+        for rule in rules {
             match rule.principal {
                 Principal::User(id) => {
                     if !named.contains_key(&id)
@@ -122,7 +137,7 @@ impl<S: Store> StoreRecipients<S> {
         let mut found: Vec<(String, Recipient)> = Vec::new();
         for user in named.values() {
             // The owner is the entry `owner`, not one of the others.
-            if user.id == space.owner_id {
+            if space.owner.is_user(user.id) {
                 continue;
             }
             let groups = self
@@ -134,7 +149,7 @@ impl<S: Store> StoreRecipients<S> {
                 .map(|g| g.id)
                 .collect();
             let subject = Subject::new(user.id, user.role, groups, roles.clone());
-            if wanted(access::named_permissions(&subject, &rules))
+            if wanted(access::named_permissions(&subject, rules))
                 && let Some(recipient) = self.recipient(user)
             {
                 found.push((user.name.clone(), recipient));
@@ -211,9 +226,9 @@ mod tests {
     use super::*;
     use crate::access::{Subject, named_permissions};
     use crate::testing::*;
-    use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
+    use openseat_store::model::{Owner, Principal as RulePrincipal, ServerRole, SpaceRole};
     use openseat_store::repo::{MailRepo, UserRepo};
-    use openseat_types::id::GroupId;
+    use openseat_types::id::{GalaxyId, GroupId};
     use openseat_types::project::Visibility;
 
     async fn with_address(hub: &Hub, name: &str, role: ServerRole) -> User {
@@ -415,6 +430,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_mail_lists_of_a_galaxys_space() {
+        let hub = hub().await;
+        let owner = with_address(&hub, "pub-owner", ServerRole::Publisher).await;
+        let plain = with_address(&hub, "pub-plain", ServerRole::Publisher).await;
+        let bound = with_address(&hub, "bound", ServerRole::Publisher).await;
+        let member = with_address(&hub, "member", ServerRole::Publisher).await;
+        let reader = with_address(&hub, "reader", ServerRole::Publisher).await;
+        let team = hub.group("team", &[&member]).await;
+        // The space as a newer release gave it to a galaxy. This release
+        // stores no such row, so the values are made here.
+        let mut space = hub.space("ingest", &owner, Visibility::AllUsers).await;
+        space.owner = Owner::Galaxy(GalaxyId::new());
+        let rule = |principal, role, galaxy_bound| AccessRule {
+            created_at: 0,
+            space_id: space.id,
+            principal,
+            role,
+            galaxy_bound,
+        };
+        let (viewer, collaborator) = (SpaceRole::Viewer, SpaceRole::Collaborator);
+        let rules = [
+            rule(RulePrincipal::User(plain.id), collaborator, false),
+            rule(RulePrincipal::User(reader.id), viewer, false),
+            rule(RulePrincipal::User(bound.id), collaborator, true),
+            rule(RulePrincipal::Group(team.id), viewer, true),
+        ];
+        let recipients = StoreRecipients::new(Arc::new(hub.store.clone()));
+        let listed = async |space: &Space, rules: &[AccessRule], role| {
+            names(&recipients.resolve_in(space, rules, role).await.unwrap())
+        };
+        assert!(listed(&space, &rules, MailRole::Owner).await.is_empty());
+        assert_eq!(
+            listed(&space, &rules, MailRole::Collaborators).await,
+            ["pub-plain"]
+        );
+        assert_eq!(listed(&space, &rules, MailRole::Viewers).await, ["reader"]);
+
+        // The same rules unbound name their accounts, so it is the bond
+        // that left them out. An owner this release does not know is like
+        // a galaxy.
+        let unbound = rules.clone().map(|rule| AccessRule {
+            galaxy_bound: false,
+            ..rule
+        });
+        space.owner = Owner::Unknown;
+        assert!(listed(&space, &unbound, MailRole::Owner).await.is_empty());
+        assert_eq!(
+            listed(&space, &unbound, MailRole::Collaborators).await,
+            ["bound", "pub-plain"]
+        );
+        assert_eq!(
+            listed(&space, &unbound, MailRole::Viewers).await,
+            ["member", "reader"]
+        );
+    }
+
     #[test]
     fn a_named_role_ignores_ownership_and_the_admin_role() {
         use openseat_store::model::AccessRule;
@@ -425,6 +497,7 @@ mod tests {
             space_id: SpaceId::new(),
             principal,
             role,
+            galaxy_bound: false,
         };
         let rules = [
             rule(RulePrincipal::Group(group), SpaceRole::Viewer),

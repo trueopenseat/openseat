@@ -359,7 +359,7 @@ impl PgStore {
             return Err(StoreError::NotFound);
         };
         with_retry!(self, method, |tx| {
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             let Some(stored) = tx.optional(sql(OUTPUT).bind(&id), output_from).await? else {
                 return Err(StoreError::NotFound.into());
             };
@@ -496,7 +496,9 @@ impl RunRepo for PgStore {
         let space = space.to_string();
         with_retry!(self, "prune_runs", |tx| {
             // The count kept is a decision over the space's runs.
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            if !tx.guard_if_personal(sql(LOCK_SPACE).bind(&space)).await? {
+                return Ok(End::Rollback(Vec::new()));
+            }
             let listed = tx
                 .all(sql(PRUNABLE).bind(&space).bind(i64::from(keep)), text_from)
                 .await?;
@@ -798,7 +800,10 @@ impl RunRepo for PgStore {
         };
         with_retry!(self, "delete_output", |tx| {
             // The pointers at outputs are written under the space's guard.
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            if !tx.guard_if_personal(sql(LOCK_SPACE).bind(&space)).await? {
+                // Kept, as one in use: the clean-up goes on without it.
+                return Err(StoreError::InUse.into());
+            }
             tx.guard_row(sql(LOCK_OUTPUT_TO_DELETE).bind(&id)).await?;
             // `spaces.current_output_id` is not a declared reference, so
             // the database would not refuse this by itself.
@@ -890,7 +895,7 @@ impl PgStore {
         with_retry!(self, method, |tx| {
             // Every write of the active version, the output pointers and the
             // variants' rows is under this guard (C36).
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let previous = match tx
                 .optional(
                     sql("SELECT revision, current_output_id FROM spaces WHERE id = $1").bind(&id),
@@ -932,7 +937,7 @@ impl PgStore {
             super::schedules::sync_schedule(tx, space).await?;
             // An activation that writes another owner suspends the
             // notification like any change of owner (webhooks, C30).
-            if before.owner_id != space.owner_id {
+            if before.owner != space.owner {
                 super::notify::suspend_for_owner_change(tx, &id, space.updated_at).await?;
             }
             let moved = super::variants::gone_and_returned(tx, &before, space).await?;

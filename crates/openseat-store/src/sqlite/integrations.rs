@@ -504,6 +504,7 @@ impl IntegrationRepo for SqliteStore {
 
     async fn put_source(&self, s: &Source) -> StoreResult<Source> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &s.space_id.to_string()).await?;
         if s.follow {
             let owner = fetch_opt(
                 sqlx::query(
@@ -736,6 +737,7 @@ impl IntegrationRepo for SqliteStore {
     }
 
     async fn delete_source(&self, space: SpaceId) -> StoreResult<bool> {
+        self.refuse_elsewhere(space).await?;
         let changed = execute(
             sqlx::query("DELETE FROM sources WHERE space_id = ?").bind(space.to_string()),
             &self.writer,

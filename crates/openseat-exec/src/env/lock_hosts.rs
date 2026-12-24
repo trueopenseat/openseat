@@ -53,6 +53,8 @@ pub fn read(kind: EnvKind, text: &str) -> Result<LockInfo> {
         EnvKind::PythonPylock => read_pylock(text),
         EnvKind::RRenv => read_renv_lock(text),
         EnvKind::RustCargo => Err(super::rust_cargo::not_built_yet()),
+        // It has no lockfile.
+        EnvKind::PrebuiltBinary => Err(super::uploaded_program_refused()),
     }
 }
 

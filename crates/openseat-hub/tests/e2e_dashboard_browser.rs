@@ -295,7 +295,7 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     hub.runtime.block_on(async {
         use openseat_store::conformance::runs::run;
         use openseat_store::conformance::{bundle, version};
-        use openseat_store::model::{AccessRule, Principal, Space, SpaceKind, SpaceRole};
+        use openseat_store::model::{AccessRule, Owner, Principal, Space, SpaceKind, SpaceRole};
         use openseat_store::repo::{AccessRepo, DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
         use openseat_types::api::runs::RunState;
         use openseat_types::id::SpaceId;
@@ -323,7 +323,7 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
             kind: SpaceKind::Job,
             title: None,
             external: None,
-            owner_id: owner.id,
+            owner: Owner::User(owner.id),
             visibility: Visibility::Private,
             settings,
             active_version_id: None,
@@ -340,6 +340,7 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
                 space_id: space.id,
                 principal: Principal::User(owner.id),
                 role: SpaceRole::Owner,
+                galaxy_bound: false,
             })
             .await
             .unwrap();
@@ -402,7 +403,7 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
             kind: SpaceKind::Job,
             title: None,
             external: None,
-            owner_id: bob.id,
+            owner: Owner::User(bob.id),
             visibility: Visibility::AllUsers,
             settings: SpaceSettings::default(),
             active_version_id: None,
@@ -640,7 +641,7 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
     let alice = hub.person("alice", "publisher");
     hub.runtime.block_on(async {
         use openseat_store::conformance::integrations::{connection, integration};
-        use openseat_store::model::{Space, SpaceKind};
+        use openseat_store::model::{Owner, Space, SpaceKind};
         use openseat_store::repo::{IntegrationRepo, SpaceRepo, UserRepo};
         use openseat_types::id::SpaceId;
         use openseat_types::settings::SpaceSettings;
@@ -655,7 +656,7 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
             kind: SpaceKind::Job,
             title: None,
             external: None,
-            owner_id: owner.id,
+            owner: Owner::User(owner.id),
             visibility: Visibility::Private,
             settings: SpaceSettings::default(),
             active_version_id: None,
@@ -775,7 +776,7 @@ const NOTIFY_URL: &str = "https://127.0.0.1:9/hooks/pathsecret0123456789";
 
 #[test]
 fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_review() {
-    use openseat_store::model::{Space, SpaceKind, SpaceRole};
+    use openseat_store::model::{Owner, Space, SpaceKind, SpaceRole};
     use openseat_store::repo::{SpaceRepo, UserRepo};
     use openseat_types::id::SpaceId;
     use openseat_types::settings::SpaceSettings;
@@ -796,7 +797,7 @@ fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_r
                 kind: SpaceKind::Job,
                 title: None,
                 external: None,
-                owner_id: owner.id,
+                owner: Owner::User(owner.id),
                 visibility: Visibility::Private,
                 settings: SpaceSettings::default(),
                 active_version_id: None,
@@ -1741,7 +1742,7 @@ async fn kind_space(
     content_type: &str,
     kind: openseat_store::model::SpaceKind,
 ) -> openseat_store::model::Space {
-    use openseat_store::model::{AccessRule, Principal, Space, SpaceRole};
+    use openseat_store::model::{AccessRule, Owner, Principal, Space, SpaceRole};
     use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
     use openseat_types::id::SpaceId;
     use openseat_types::settings::SpaceSettings;
@@ -1757,7 +1758,7 @@ async fn kind_space(
         kind,
         title: None,
         external: None,
-        owner_id: owner.id,
+        owner: Owner::User(owner.id),
         visibility: Visibility::Private,
         settings: SpaceSettings::default(),
         active_version_id: None,
@@ -1774,6 +1775,7 @@ async fn kind_space(
                 space_id: space.id,
                 principal: Principal::User(user),
                 role,
+                galaxy_bound: false,
             })
             .await
             .unwrap();

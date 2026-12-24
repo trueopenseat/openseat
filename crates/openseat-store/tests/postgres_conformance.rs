@@ -401,6 +401,7 @@ cases! {
         conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
     crud_spaces => conformance::crud::spaces,
+    crud_owner_that_is_no_user => conformance::crud::an_owner_that_is_no_user_is_not_stored_by_this_release,
     crud_addresses => conformance::crud::addresses,
     crud_content_sessions_of_addresses => conformance::crud::content_sessions_of_addresses,
     crud_leases => conformance::crud::leases,
@@ -4700,8 +4701,9 @@ fn no_query_is_built_at_run_time() {
     // reach it without being leaked.
     let module = std::fs::read_to_string(root.join("src/postgres/mod.rs")).unwrap();
     // So does `script`, the one way to a migration's text. Their bodies
-    // are the only calls with a text that is not written there.
-    const WRAPPERS: [(&str, &str); 2] = [
+    // are the only calls with a text that is not written there, but for a
+    // read that runs again: its text is the one of the query it was given.
+    const WRAPPERS: [(&str, &str); 3] = [
         (
             "pub(crate) fn sql<'q>(text: &'static str) -> Query<'q> {",
             "sqlx::query(text)",
@@ -4709,6 +4711,10 @@ fn no_query_is_built_at_run_time() {
         (
             "pub(crate) fn script(text: &'static str) -> sqlx::RawSql<'static> {",
             "sqlx::raw_sql(text)",
+        ),
+        (
+            "let text = query.sql();",
+            "let same = |arguments: PgArguments| sqlx::query_with(text, arguments);",
         ),
     ];
     for (signature, _) in WRAPPERS {
@@ -4875,19 +4881,33 @@ fn statements_of_the_source() -> Vec<(String, String)> {
 #[tokio::test]
 async fn every_statement_of_the_source_is_prepared_by_the_server() {
     // L-2: each text is parsed and planned against a migrated schema, with
-    // no type given for its parameters, as the server sees it first.
+    // no type given for its parameters, as the server sees it first. Then
+    // again against the schema of the release that has galaxies, which this
+    // one runs on too; the one statement on a table of that release is not
+    // sent before the table is there.
+    const NEWER: &str = "SELECT name FROM galaxies WHERE id = $1";
     let Some(case) = case().await else { return };
-    let _store = case.open().await;
+    let store = openseat_store::HubStore::from(case.open().await);
     let mut conn = case.admin().await;
     let statements = statements_of_the_source();
     assert!(statements.len() > 300, "{} statements", statements.len());
-    let mut refused = Vec::new();
-    for (file, text) in &statements {
-        if let Err(e) = sqlx::Executor::prepare(&mut conn, text.as_str()).await {
-            refused.push(format!("{file}: {e}: {text}"));
+    for newer in [false, true] {
+        if newer {
+            openseat_store::testing_galaxies::add_newer_schema(&store)
+                .await
+                .unwrap();
         }
+        let mut refused = Vec::new();
+        for (file, text) in &statements {
+            if !newer && text == NEWER {
+                continue;
+            }
+            if let Err(e) = sqlx::Executor::prepare(&mut conn, text.as_str()).await {
+                refused.push(format!("{file}: {e}: {text}"));
+            }
+        }
+        assert!(refused.is_empty(), "{}", refused.join("\n\n"));
     }
-    assert!(refused.is_empty(), "{}", refused.join("\n\n"));
 }
 
 // ---------------------------------------------------------------------
@@ -5144,6 +5164,7 @@ async fn two_rule_writes_at_once_do_not_wait_on_each_other_and_a_role_write_wait
         space_id: space.id,
         principal: Principal::User(owner.id),
         role: SpaceRole::Viewer,
+        galaxy_bound: false,
     };
     // The first write is held with the shared guard taken.
     let mut held = store.pause("put_access_rule", Point::AfterGuard);
@@ -5177,4 +5198,89 @@ async fn two_rule_writes_at_once_do_not_wait_on_each_other_and_a_role_write_wait
     held.release();
     writing.await.unwrap().unwrap();
     making.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_newer_schema_is_read_and_never_corrupt() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_newer_schema_is_read_and_never_corrupt(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_of_both_kinds_or_none_is_unknown() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::an_owner_of_both_kinds_or_none_is_unknown(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_schema_of_today_reads_as_before() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_schema_of_today_reads_as_before(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_open_before_the_change_reads_after_it() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_handle_open_before_the_change_reads_after_it(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn this_release_writes_no_row_of_a_galaxys_space() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::this_release_writes_no_row_of_a_galaxys_space(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_value_of_a_newer_release_is_refused_and_not_dropped(&store))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_clean_up_leaves_a_galaxys_space() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_clean_up_leaves_a_galaxys_space(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_upgrade_gives_a_galaxys_space_no_backend() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_upgrade_gives_a_galaxys_space_no_backend(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(
+        conformance::galaxies::a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond(
+            &store,
+        ),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notification_recorded_for_another_owner_is_not_written() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(
+        conformance::galaxies::a_notification_recorded_for_another_owner_is_not_written(&store),
+    )
+    .await;
 }

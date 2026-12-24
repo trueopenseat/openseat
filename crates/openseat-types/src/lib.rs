@@ -22,6 +22,7 @@ pub mod error;
 pub mod event;
 pub mod fence;
 pub mod foreign;
+pub mod galaxies;
 pub mod helper_protocol;
 pub mod id;
 pub mod mail;

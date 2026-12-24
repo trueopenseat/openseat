@@ -120,12 +120,16 @@ fn as_json(shown: Option<&(String, String, Missed)>) -> serde_json::Value {
 
 /// Whether an error of starting a run is one of the refusals after which
 /// a firing is dealt with without a run: a run already active under
-/// `concurrency = "skip"`, a full queue, or no active version. Any other
-/// error leaves the mark where it was.
+/// `concurrency = "skip"`, a full queue, no active version, or one whose
+/// program this release does not run. Any other error leaves the mark where
+/// it was.
 fn is_refusal(code: ErrorCode) -> bool {
     matches!(
         code,
-        ErrorCode::RunAlreadyActive | ErrorCode::RunQueueFull | ErrorCode::SpaceNotDeployed
+        ErrorCode::RunAlreadyActive
+            | ErrorCode::RunQueueFull
+            | ErrorCode::SpaceNotDeployed
+            | ErrorCode::PlanToolUnavailable
     )
 }
 
@@ -696,7 +700,11 @@ impl<S: Store + 'static> Deployer<S> {
             (false, None) => ScheduleState::Waiting,
             // A version this release cannot read starts no run here.
             (false, Some(version)) if version.not_understood.is_some() => ScheduleState::Waiting,
-            (false, Some(_)) => ScheduleState::Active,
+            (false, Some(version)) => match self.check_uploaded(&version).await {
+                Ok(()) => ScheduleState::Active,
+                Err(e) if e.code == ErrorCode::PlanToolUnavailable => ScheduleState::Waiting,
+                Err(e) => return Err(e),
+            },
         };
         let next = schedule
             .firings_between(self.now(), Millis::MAX, SHOWN_FIRINGS)

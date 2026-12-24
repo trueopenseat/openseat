@@ -6,6 +6,7 @@
 //! gives at `GET /api/v1/spaces`, asked for the session's user.
 
 use super::account::signed_in;
+use super::signin::dashboard_link;
 use super::{Note, SIGNIN_PATH, SIGNOUT_PATH, escape, page, redirect, status_of};
 use crate::api::Ctx;
 use crate::api::spaces::list_for;
@@ -124,6 +125,7 @@ pub async fn show(
          <button type=\"submit\">Sign out</button></form>",
         escape(&principal.user.name)
     );
+    body.push_str(&dashboard_link(&app, &principal));
     let (status, note, list) = match query.list_query() {
         Err(message) => (StatusCode::BAD_REQUEST, Some(message), None),
         Ok(asked) => match list_for(&app, &principal, &asked).await {

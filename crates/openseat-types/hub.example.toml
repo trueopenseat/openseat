@@ -137,6 +137,10 @@ uid_range = [61184, 65519]
 # letters or digits, starting with a letter). Absent on an installation:
 # the units are then `openseat-*`. For tests; see docs/configuration.md.
 # namespace = "t"
+# Group ids the helper may give to volumes: first and last. No default:
+# without it there are no volumes on systemd. Outside uid_range, every
+# group of the host and every range of /etc/subgid.
+# volume_gids = [70000, 70999]
 # Protections that must be present. Shorten only on a development machine.
 require = [
     "fs_isolation",
@@ -346,6 +350,32 @@ poll_interval = "5m"
 # Following stops when the person who set it up has not signed in, in
 # person, for this long.
 follow_max_idle = "90d"
+
+# Whether a publisher may bring a finished program instead of source. Read
+# and checked in this release; not used yet: no uploaded program is run.
+#   [rust]
+#   allow_binary = false             # nobody may, whatever their role
+#   binary_max_size = "256MiB"       # the largest program that is accepted
+
+# Where the volumes of galaxies are kept. Read and checked in this release;
+# volumes come with a later part of the galaxies work. The values are the
+# defaults, but for project_ids, which has none. See docs/configuration.md.
+#   [storage]
+#   volumes_dir = "/var/lib/openseat/volumes"   # best a file system of its own
+#   measured_quotas = false          # allow quotas that are only measured
+#   project_ids = [500000, 500999]   # needed for quotas the disk enforces
+
+# Galaxies: groups of spaces with members and volumes of their own. Read
+# and checked in this release; galaxies come with a later part of the work.
+#   [galaxies]
+#   max = 1000
+#   reserved_names = []              # names no galaxy may take
+#   volume_scan_interval = "10m"     # how often measured volumes are counted
+#   volume_hold = "24h"              # how long a deleted volume can be restored
+#   [galaxies.default_bounds]        # what a new galaxy may have
+#   max_spaces = 100
+#   max_volumes = 10
+#   volume_quota = "0B"              # the sum of its volumes' quotas
 
 [retention]
 env_unused = "30d"

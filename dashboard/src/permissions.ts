@@ -14,6 +14,7 @@ type SpacePermission =
   | "space.settings.read"
   | "space.outputs.read"
   | "space.deploy"
+  | "space.deploy_binary"
   | "space.settings.edit"
   | "space.schedule.edit"
   | "space.secrets.edit"

@@ -33,7 +33,7 @@ fn notify_from(row: &SqliteRow) -> StoreResult<SpaceNotify> {
         secret_ciphertext: get(row, "secret_ciphertext")?,
         on: word(row, "on_what", NotifyOn::parse)?,
         set_by: parsed_opt(row, "set_by")?,
-        owner_id: parsed(row, "owner_id")?,
+        owner: super::recorded_owner(row)?,
         suspended,
         failures: get(row, "failures")?,
         next_attempt_at: get(row, "next_attempt_at")?,
@@ -162,11 +162,16 @@ pub(super) async fn enqueue_made_in(
     }
     // The owner's spaces together, then the Hub's: the oldest row of the
     // space that holds the most.
-    let owner = notify.owner_id.to_string();
+    // GX0: A2. What no account owns has no owner's cap yet: the space's own
+    // cap and the Hub's hold.
+    let owner = notify.owner.user().map(|user| user.to_string());
     for (limit, cause, scope) in [
-        (caps.owner, NotifyCap::Owner, Some(owner.as_str())),
+        (caps.owner, NotifyCap::Owner, owner.as_deref()),
         (caps.hub, NotifyCap::Hub, None),
     ] {
+        if cause == NotifyCap::Owner && scope.is_none() {
+            continue;
+        }
         loop {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM notify_outbox o
@@ -254,7 +259,9 @@ impl NotifyRepo for SqliteStore {
         wait: NotifyWait,
     ) -> StoreResult<SpaceNotify> {
         let id = notify.space_id.to_string();
+        let given = notify.owner.stored()?;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &id).await?;
         let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM spaces WHERE id = ?")
             .bind(&id)
             .fetch_optional(&mut *tx)
@@ -265,15 +272,16 @@ impl NotifyRepo for SqliteStore {
         };
         // The owner the row is written for is the space's: a transfer made
         // meanwhile is a conflict (C30).
-        if owner != notify.owner_id.to_string() {
+        if owner != given {
             return Err(StoreError::Conflict);
         }
-        let current: Option<i64> =
-            sqlx::query_scalar("SELECT revision FROM space_notify WHERE space_id = ?")
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_error)?;
+        let current = fetch_opt(sqlx::query(NOTIFY).bind(&id), &mut *tx, notify_from).await?;
+        // This release cannot write another kind of owner over the one the
+        // row holds.
+        if let Some(row) = &current {
+            row.owner.refuse_elsewhere()?;
+        }
+        let current = current.map(|row| row.revision);
         if current.unwrap_or(0) != expected {
             return Err(StoreError::Conflict);
         }
@@ -295,7 +303,7 @@ impl NotifyRepo for SqliteStore {
                 .bind(&notify.secret_ciphertext)
                 .bind(notify.on.as_str())
                 .bind(notify.set_by.map(|u| u.to_string()))
-                .bind(notify.owner_id.to_string())
+                .bind(&given)
                 .bind(notify.suspended.map(|s| s.as_str())),
                 &mut *tx,
             )
@@ -317,7 +325,7 @@ impl NotifyRepo for SqliteStore {
                 .bind(&notify.secret_ciphertext)
                 .bind(notify.on.as_str())
                 .bind(notify.set_by.map(|u| u.to_string()))
-                .bind(notify.owner_id.to_string())
+                .bind(&given)
                 .bind(notify.suspended.map(|s| s.as_str()))
                 .bind(&id),
                 &mut *tx,
@@ -347,6 +355,7 @@ impl NotifyRepo for SqliteStore {
     ) -> StoreResult<bool> {
         let id = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &id).await?;
         let current: Option<(i64, Millis)> =
             sqlx::query_as("SELECT revision, created_at FROM space_notify WHERE space_id = ?")
                 .bind(&id)

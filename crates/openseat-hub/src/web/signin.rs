@@ -11,11 +11,15 @@ use crate::state::App;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use openseat_auth::Principal;
+use openseat_auth::access::server_permissions;
 use openseat_auth::pam::KnownCookie;
 use openseat_auth::session::CookieKind;
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{MIN_PASSWORD_LEN, PasswordChangeRequired};
 use openseat_types::api::encode_segment;
+use openseat_types::id::UserId;
+use openseat_types::permissions::Perm;
 use openseat_types::ports::ReturnPath;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -49,6 +53,78 @@ pub struct ChangeForm {
 /// that could be read as another host goes to the front page.
 pub(super) fn safe_return(path: &str) -> String {
     ReturnPath::or_root(path).as_str().to_owned()
+}
+
+/// Where a sign-in ends (FE-37): `return_to`, which has been through
+/// [`safe_return`]; or the dashboard, when no address but the front page's
+/// was asked for, the account may make spaces and the dashboard is on.
+pub(super) fn landing(app: &App, publishes: bool, return_to: &str) -> String {
+    if return_to == "/" && publishes {
+        crate::dashboard::landing(&app.config).unwrap_or_else(|| return_to.to_owned())
+    } else {
+        return_to.to_owned()
+    }
+}
+
+/// [`landing`] for the account that has just signed in. What it may do is
+/// read only when the answer depends on it. When it cannot be read, the
+/// person goes to the front page: the sign-in itself is done.
+pub(super) async fn landing_of(app: &App, user: UserId, return_to: &str) -> String {
+    let asked = return_to == "/" && crate::dashboard::landing(&app.config).is_some();
+    let publishes = asked
+        && match app
+            .auth
+            .user_holds_server_permission(user, Perm::ServerSpacesCreate)
+            .await
+        {
+            Ok(holds) => holds,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "what a new sign-in may do could not be read; it goes to the front page: {}",
+                    error.message
+                );
+                false
+            }
+        };
+    landing(app, publishes, return_to)
+}
+
+/// The link to the dashboard on the Hub's own pages, for whoever may make
+/// spaces; empty for everyone else and when nobody is sent there.
+pub(super) fn dashboard_link(app: &App, p: &Principal) -> String {
+    if !server_permissions(&p.subject()).contains(Perm::ServerSpacesCreate) {
+        return String::new();
+    }
+    crate::dashboard::landing(&app.config).map_or_else(String::new, |address| {
+        format!(
+            "<p><a class=\"choice\" href=\"{}\">Open the dashboard</a></p>",
+            escape(&address)
+        )
+    })
+}
+
+/// A page with a sign-in form. A browser applies the form's policy to the
+/// redirects that follow it: to a space, or to the dashboard when it is on.
+pub(super) fn signin_page(
+    app: &App,
+    ctx: &Ctx,
+    status: StatusCode,
+    note: Note<'_>,
+    username: &str,
+    return_to: &str,
+) -> Response {
+    let mut targets = vec![crate::config::space_host_sources(&app.config)];
+    targets.extend(crate::dashboard::origin(&app.config));
+    super::page_with_targets(
+        app,
+        ctx,
+        status,
+        "Sign in",
+        note,
+        &signin_body(app, username, return_to),
+        &targets,
+    )
 }
 
 fn signin_form(username: &str, return_to: &str) -> String {
@@ -89,7 +165,7 @@ fn change_form(username: &str, change_token: &str, return_to: &str) -> String {
 use super::status_of;
 
 /// The sign-in page's form, and under it the providers that can be used.
-pub(super) fn signin_body(app: &App, username: &str, return_to: &str) -> String {
+fn signin_body(app: &App, username: &str, return_to: &str) -> String {
     let mut body = signin_form(username, return_to);
     // Host accounts sign in with a form of their own (stage 3c).
     body.push_str(&super::host::forms(app, username, return_to));
@@ -120,14 +196,7 @@ pub async fn show(
     Query(query): Query<PageQuery>,
 ) -> Response {
     let return_to = safe_return(query.return_to.as_deref().unwrap_or("/"));
-    super::page(
-        &app,
-        &ctx,
-        StatusCode::OK,
-        "Sign in",
-        Note::None,
-        &signin_body(&app, "", &return_to),
-    )
+    signin_page(&app, &ctx, StatusCode::OK, Note::None, "", &return_to)
 }
 
 pub async fn submit(
@@ -155,19 +224,20 @@ pub async fn submit(
                 // No cookie may be set on this request; the session is
                 // of no use to anyone.
                 let _ = app.auth.sign_out(signed_in.session.id).await;
-                return super::page(
+                return signin_page(
                     &app,
                     &ctx,
                     StatusCode::BAD_REQUEST,
-                    "Sign in",
                     Note::Error(
                         "This Hub was reached over plain HTTP, where it sets no cookies. Use \
                          its https address.",
                     ),
-                    &signin_body(&app, &form.username, &return_to),
+                    &form.username,
+                    &return_to,
                 );
             };
-            let mut response = redirect(StatusCode::SEE_OTHER, &return_to);
+            let to = landing_of(&app, signed_in.user.id, &return_to).await;
+            let mut response = redirect(StatusCode::SEE_OTHER, &to);
             response.headers_mut().insert(header::SET_COOKIE, cookie);
             return response;
         }
@@ -189,13 +259,13 @@ pub async fn submit(
             );
         }
     }
-    super::page(
+    signin_page(
         &app,
         &ctx,
         status_of(error.code),
-        "Sign in",
         Note::Error(&error.message),
-        &signin_body(&app, &form.username, &return_to),
+        &form.username,
+        &return_to,
     )
 }
 
@@ -226,28 +296,28 @@ pub async fn change(
         .change_password_with_token(&form.change_token, &form.new_password, Some(ctx.client))
         .await;
     match changed {
-        Ok(_) => super::page(
+        Ok(_) => signin_page(
             &app,
             &ctx,
             StatusCode::OK,
-            "Sign in",
             Note::Info(
                 "The password is changed. Sign in with it. Tokens made before the change are \
                  revoked: run `openseat login` again where one was used.",
             ),
-            &signin_body(&app, &form.username, &return_to),
+            &form.username,
+            &return_to,
         ),
         // The policy refused the password: the token is still good.
         Err(error) if error.code == ErrorCode::RequestInvalid => {
             again(&error.message, StatusCode::BAD_REQUEST)
         }
-        Err(error) => super::page(
+        Err(error) => signin_page(
             &app,
             &ctx,
             status_of(error.code),
-            "Sign in",
             Note::Error(&error.message),
-            &signin_body(&app, &form.username, &return_to),
+            &form.username,
+            &return_to,
         ),
     }
 }
@@ -282,7 +352,7 @@ pub(super) async fn known_update(
     app: &App,
     ctx: &Ctx,
     headers: &HeaderMap,
-    user: openseat_types::id::UserId,
+    user: UserId,
 ) -> Option<KnownCookie> {
     let value = cookie_value(app, headers, CookieKind::Known, ctx.https)?;
     app.auth.known_after_sign_out(user, value).await.ok()

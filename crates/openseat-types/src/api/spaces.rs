@@ -4,6 +4,7 @@ use super::changes::Change;
 use super::runs::RunState;
 use super::{Method, QueryBuilder, Route, SpaceRole, Timestamp, path};
 use crate::error::{Error, ErrorCode};
+use crate::galaxies::OwnerKind;
 use crate::id::{RunId, SpaceId, SpaceName, UserId, VersionId};
 use crate::project::Visibility;
 use crate::settings::{SpaceSettings, check_env_name};
@@ -169,8 +170,15 @@ pub struct Space {
     /// The name and number another program knows the space by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<External>,
-    /// The owner's user name.
+    /// The owner's user name, or `galaxy:<name>` for a galaxy's space.
     pub owner: String,
+    /// What kind of principal owns the space (galaxies, GX-5). `user` in the
+    /// answers of older Hubs.
+    #[serde(default)]
+    pub owner_kind: OwnerKind,
+    /// The name of the galaxy that owns the space, for a galaxy's space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub galaxy: Option<String>,
     pub visibility: Visibility,
     /// The primary address.
     pub url: String,
@@ -300,13 +308,20 @@ pub struct SpaceSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<External>,
     pub owner: String,
+    /// What kind of principal owns the space (galaxies, GX-5). `user` in the
+    /// answers of older Hubs.
+    #[serde(default)]
+    pub owner_kind: OwnerKind,
+    /// The name of the galaxy that owns the space, for a galaxy's space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub galaxy: Option<String>,
     pub visibility: Visibility,
     pub url: String,
     pub state: SpaceState,
     pub active_version: Option<u32>,
     pub updated_at: Timestamp,
-    /// The owner's user id (stage 3b). Absent from the answers of older
-    /// Hubs.
+    /// The owner's user id (stage 3b). Absent for a galaxy's space, and
+    /// from the answers of older Hubs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<UserId>,
     /// When the space was created (stage 3b). Absent from the answers of
@@ -674,6 +689,8 @@ mod tests {
             title: Some("Sales dashboard".into()),
             external: None,
             owner: "alice".into(),
+            owner_kind: OwnerKind::User,
+            galaxy: None,
             visibility: Visibility::AllUsers,
             url: "https://sales-dashboard.example-apps.com/".into(),
             state: SpaceState::Serving,
@@ -726,7 +743,7 @@ mod tests {
         json!({
             "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",
             "type": "shiny-r", "kind": "service", "title": "Sales dashboard",
-            "owner": "alice", "visibility": "all_users",
+            "owner": "alice", "owner_kind": "user", "visibility": "all_users",
             "url": "https://sales-dashboard.example-apps.com/",
             "state": "serving", "next_probe_at": null, "active_version": 4,
             "settings": { "capacity": { "max_instances": 3 }, "session": {},
@@ -777,6 +794,8 @@ mod tests {
                 title: None,
                 external: None,
                 owner: "alice".into(),
+                owner_kind: OwnerKind::User,
+                galaxy: None,
                 visibility: Visibility::Private,
                 url: "https://sales-dashboard.example-apps.com/".into(),
                 state: SpaceState::CrashLoop,
@@ -791,6 +810,7 @@ mod tests {
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",
                 "type": "shiny-r", "kind": "service", "title": null, "owner": "alice",
+                "owner_kind": "user",
                 "visibility": "private", "url": "https://sales-dashboard.example-apps.com/",
                 "state": "crash_loop", "active_version": null,
                 "updated_at": "2026-11-29T12:00:00.000Z",
@@ -798,6 +818,28 @@ mod tests {
                 "created_at": "2026-11-28T12:00:00.000Z", "revision": 3
             }),
         );
+    }
+
+    #[test]
+    fn an_answer_without_the_new_fields_still_reads() {
+        // The answers of a Hub from before galaxies.
+        let mut old = space_json();
+        old.as_object_mut().unwrap().remove("owner_kind").unwrap();
+        let space: Space = serde_json::from_value(old).unwrap();
+        assert_eq!(space.owner_kind, OwnerKind::User);
+        assert_eq!(space.galaxy, None);
+        let summary: SpaceSummary = serde_json::from_value(json!({
+            "id": "0193a5b0-0000-7000-8000-000000000010", "name": "sales-dashboard",
+            "type": "shiny-r", "kind": "service", "title": null, "owner": "alice",
+            "visibility": "private", "url": "https://sales-dashboard.example-apps.com/",
+            "state": "crash_loop", "active_version": null,
+            "updated_at": "2026-11-29T12:00:00.000Z",
+            "owner_id": "0193a5b0-0000-7000-8000-000000000001",
+            "created_at": "2026-11-28T12:00:00.000Z", "revision": 3
+        }))
+        .unwrap();
+        assert_eq!(summary.owner_kind, OwnerKind::User);
+        assert_eq!(summary.galaxy, None);
     }
 
     #[test]

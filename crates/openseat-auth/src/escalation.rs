@@ -485,7 +485,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if let Some(role) = held.as_deref().and_then(ServerRole::parse) {
             self.require_give_server(actor, role, what, &group.name)?;
         }
-        // The rules that name the group, in their spaces.
+        // The rules that name the group, in their spaces. A galaxy-bound
+        // one is checked too: it gives nothing here, but a node of a newer
+        // release counts it.
         let mine = self.holdings_within(actor).await?;
         for space in store.list_spaces().await.map_err(db)? {
             for rule in store.list_access_rules(space.id).await.map_err(db)? {

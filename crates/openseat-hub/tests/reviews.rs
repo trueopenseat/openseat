@@ -963,7 +963,7 @@ fn with_the_dashboard_off_no_review_is_shown_confirmed_or_read() {
     mine.space_id = space.id;
     mine.space_revision = space.revision;
     mine.session_id = session;
-    mine.user_id = space.owner_id;
+    mine.user_id = space.owner.user().unwrap();
     let now = hub.app.now();
     mine.created_at = now;
     mine.expires_at = now + 300_000;
@@ -1638,7 +1638,7 @@ fn add_job(w: &World) {
 /// A job space of alice's with the given name and a stored schedule that
 /// need not be valid.
 fn add_job_with(w: &World, name: &str, schedule: Option<&str>) {
-    use openseat_store::model::{Space, SpaceKind};
+    use openseat_store::model::{Owner, Space, SpaceKind};
     use openseat_store::repo::{SpaceRepo, UserRepo};
     use openseat_types::id::{SpaceId, SpaceName};
     use openseat_types::settings::SpaceSettings;
@@ -1661,7 +1661,7 @@ fn add_job_with(w: &World, name: &str, schedule: Option<&str>) {
             kind: SpaceKind::Job,
             title: None,
             external: None,
-            owner_id: owner.id,
+            owner: Owner::User(owner.id),
             visibility: Visibility::Private,
             settings: {
                 let mut settings = SpaceSettings::default();
@@ -2181,7 +2181,7 @@ fn the_mail_settings_are_set_by_a_review_of_the_first_strength_in_words() {
             .deployer
             .set_mail_settings(
                 space.id,
-                space.owner_id,
+                space.owner.user().unwrap(),
                 1,
                 &openseat_types::api::mail::SetMailSettings {
                     on_success: Vec::new(),
@@ -2691,7 +2691,7 @@ fn a_notification_changed_between_the_check_and_the_clearing_is_not_cleared() {
             app.deployer
                 .set_notify(
                     &space,
-                    space.owner_id,
+                    space.owner.user().unwrap(),
                     shown.revision,
                     &address,
                     NotifyOn::Always,
@@ -2719,7 +2719,7 @@ fn a_notification_changed_between_the_check_and_the_clearing_is_not_cleared() {
     });
     let stale = w.hub.runtime.block_on(w.hub.app.deployer.clear_notify(
         space.id,
-        space.owner_id,
+        space.owner.user().unwrap(),
         Some((1, 0)),
     ));
     assert_eq!(
@@ -2743,7 +2743,9 @@ fn an_owner_who_is_none_when_the_clearing_is_agreed_to_clears_nothing() {
     w.hub.runtime.block_on(async {
         let store = &w.hub.app.store;
         let mut space = store.space_by_name("nightly").await.unwrap().unwrap();
-        space.owner_id = store.user_by_name("bob").await.unwrap().unwrap().id;
+        space.owner = openseat_store::model::Owner::User(
+            store.user_by_name("bob").await.unwrap().unwrap().id,
+        );
         store.update_space(&space).await.unwrap();
     });
     let done = agree(&w.hub, &w.alice.cookie, &id);
@@ -2989,7 +2991,7 @@ fn a_notification_cleared_and_set_again_between_the_check_and_the_clearing_is_no
         Box::pin(async move {
             let space = app.store.space_by_name("again").await.unwrap().unwrap();
             app.deployer
-                .clear_notify(space.id, space.owner_id, None)
+                .clear_notify(space.id, space.owner.user().unwrap(), None)
                 .await
                 .unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3002,7 +3004,13 @@ fn a_notification_cleared_and_set_again_between_the_check_and_the_clearing_is_no
                 .unwrap();
             let shown = app
                 .deployer
-                .set_notify(&space, space.owner_id, 0, &address, NotifyOn::Failure)
+                .set_notify(
+                    &space,
+                    space.owner.user().unwrap(),
+                    0,
+                    &address,
+                    NotifyOn::Failure,
+                )
                 .await
                 .unwrap();
             assert_eq!(shown.revision, 1);

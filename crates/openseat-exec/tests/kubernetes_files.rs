@@ -479,6 +479,24 @@ async fn a_rust_plan_is_refused_on_kubernetes_at_plan() {
             .plan_with_steps(&rust, bundle.path(), space, &[], "b")
             .unwrap_err(),
     );
+    // An uploaded program is refused in the same ways (RS6).
+    let uploaded = EnvironmentPlan::PrebuiltBinary {
+        path: "dist/hello".into(),
+        checked: None,
+    };
+    for e in [
+        backend.plan(&uploaded, bundle.path(), space).unwrap_err(),
+        backend
+            .plan_on_image(&uploaded, bundle.path(), space, &[], "b", &image)
+            .unwrap_err(),
+        backend.refused_on_image(&uploaded, &[]).unwrap_err(),
+        backend
+            .plan_with_steps(&uploaded, bundle.path(), space, &[], "b")
+            .unwrap_err(),
+    ] {
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+        assert!(e.message.contains("an uploaded program"), "{e}");
+    }
     assert!(f.records.rows().is_empty(), "no pod was made");
 }
 

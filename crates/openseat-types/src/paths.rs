@@ -1,7 +1,9 @@
 //! Where things are on the host. One definition, used by the Hub and the
 //! helper, so that the two cannot disagree.
 
-use crate::id::{BuildId, BundleId, ForeignBundleId, InstanceId, OutputId, RunId, SpaceId};
+use crate::id::{
+    BuildId, BundleId, ForeignBundleId, InstanceId, OutputId, RunId, SpaceId, VolumeId,
+};
 use std::path::{Path, PathBuf};
 
 /// The data-directory layout version this release writes and accepts.
@@ -25,10 +27,32 @@ pub const BUILD_PROXY_SOCKET_NAME: &str = "p";
 /// The name of a unit's Hub socket inside its directory.
 pub const HUB_SOCKET_NAME: &str = "s";
 
+/// The name of the directory of volumes inside the data directory, where
+/// `storage.volumes_dir` is not set (GX-67).
+pub const VOLUMES_DIR_NAME: &str = "volumes";
+
 /// The port a build's programs find their proxy on, on the loopback
 /// address of the build unit's own, otherwise empty, network namespace
 /// (systemd backend). Nothing outside the unit can reach it.
 pub const BUILD_RELAY_PORT: u16 = 3128;
+
+/// `path` with `.` left out and `..` resolved in its text alone: no link is
+/// looked at. For comparing the paths of a configuration.
+pub fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            // At the root, `..` stays at the root: `pop` does nothing there.
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
 
 /// The directories of one Hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +64,9 @@ pub struct Layout {
     lock_dir: Option<PathBuf>,
     /// Where `hub.db` is, when it is not in `data_dir` (`server.state_dir`).
     state_dir: Option<PathBuf>,
+    /// Where volumes are, when not in `data_dir/volumes`
+    /// (`storage.volumes_dir`, GX-67).
+    volumes_dir: Option<PathBuf>,
     /// The names of the `systemd` kind's units, accounts and sockets
     /// (C156): the default prefix unless `isolation.namespace` is set.
     prefix: Prefix,
@@ -58,6 +85,7 @@ impl Layout {
             run_dir: run_dir.into(),
             lock_dir: None,
             state_dir: None,
+            volumes_dir: None,
             prefix: Prefix::default(),
         }
     }
@@ -95,6 +123,41 @@ impl Layout {
     pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.state_dir = Some(dir.into());
         self
+    }
+
+    /// The same layout with the volumes in `dir` (`storage.volumes_dir`).
+    /// Nothing else moves.
+    #[must_use]
+    pub fn with_volumes_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.volumes_dir = Some(dir.into());
+        self
+    }
+
+    /// The directory of every volume (GX-67): `volumes` in the data
+    /// directory unless `storage.volumes_dir` is set.
+    pub fn volumes_dir(&self) -> PathBuf {
+        self.volumes_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join(VOLUMES_DIR_NAME))
+    }
+
+    /// The directory of a volume of the `process` kind (GX-26).
+    pub fn process_volume(&self, id: VolumeId) -> PathBuf {
+        self.volumes_dir().join("process").join(id.to_string())
+    }
+
+    /// The directory of a volume of the `systemd` kind, which only the
+    /// helper makes (GX-25).
+    pub fn systemd_volume(&self, id: VolumeId) -> PathBuf {
+        self.volumes_dir().join("systemd").join(id.to_string())
+    }
+
+    /// The directory of a volume of the `podman` entry `backend` (GX-27).
+    pub fn podman_volume(&self, backend: &str, id: VolumeId) -> PathBuf {
+        self.volumes_dir()
+            .join("podman")
+            .join(backend)
+            .join(id.to_string())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -712,6 +775,29 @@ mod tests {
             Path::new("/var/lib/openseat/layout_version")
         );
         assert_eq!(l.data_dir(), Path::new("/var/lib/openseat"));
+    }
+
+    #[test]
+    fn a_volume_lies_in_the_volumes_directory_of_its_kind() {
+        let id = VolumeId::new();
+        for (layout, root) in [
+            (Layout::default(), "/var/lib/openseat/volumes"),
+            (
+                Layout::default().with_volumes_dir("/data/volumes"),
+                "/data/volumes",
+            ),
+        ] {
+            assert_eq!(layout.volumes_dir(), Path::new(root));
+            for (path, below) in [
+                (layout.process_volume(id), "process".to_owned()),
+                (layout.systemd_volume(id), "systemd".to_owned()),
+                (layout.podman_volume("c1", id), "podman/c1".to_owned()),
+            ] {
+                assert_eq!(path, PathBuf::from(format!("{root}/{below}/{id}")));
+            }
+            // Nothing else moves.
+            assert_eq!(layout.data_dir(), Path::new("/var/lib/openseat"));
+        }
     }
 
     #[test]

@@ -268,6 +268,20 @@ pub fn held_by_other(dir: &Path, prefix: &Prefix, id: u32) -> Option<String> {
     None
 }
 
+/// Makes the records' directory when it is missing, and refuses one that
+/// is not root's alone.
+fn trusted_dir(dir: &Path) -> std::io::Result<()> {
+    make_dir(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    use std::os::unix::fs::MetadataExt;
+    if !meta.file_type().is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(std::io::Error::other(
+            "it is not a directory of root that only root can write to",
+        ));
+    }
+    Ok(())
+}
+
 /// Makes sure the account of a unit user exists. The directory is root's
 /// and only root can write to it; it is created when missing. Refuses an
 /// id that another installation's record holds, and writes nothing then.
@@ -277,14 +291,7 @@ pub fn ensure_account(dir: &Path, prefix: &Prefix, id: u32) -> Result<(), String
     }
     let [user, group, user_link, group_link] = names(prefix, id);
     let all = || -> std::io::Result<()> {
-        make_dir(dir)?;
-        let meta = std::fs::symlink_metadata(dir)?;
-        use std::os::unix::fs::MetadataExt;
-        if !meta.file_type().is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-            return Err(std::io::Error::other(
-                "it is not a directory of root that only root can write to",
-            ));
-        }
+        trusted_dir(dir)?;
         if let Some(other) = held_by_other(dir, prefix, id) {
             return Err(std::io::Error::other(format!(
                 "the id is held by another installation's record, `{other}`"
@@ -320,6 +327,84 @@ pub fn remove_account(dir: &Path, prefix: &Prefix, id: u32) {
         if std::fs::read_link(&path).is_ok_and(|to| to == Path::new(&own)) {
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+/// The name of a volume's group: `P-v<gid>` (GX-25).
+fn volume_group_name(prefix: &Prefix, gid: u32) -> String {
+    format!("{}-v{gid}", prefix.name())
+}
+
+/// The record that names `gid`, whoever wrote it: an account's, or a
+/// volume's group. A new volume takes only a group without one.
+pub fn recorded(dir: &Path, gid: u32) -> Option<String> {
+    [format!("{gid}.user"), format!("{gid}.group")]
+        .into_iter()
+        .find(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+/// Makes sure the group record of a volume exists: `P-v<gid>`, and the link
+/// by its number. There is no user of that name or number. Refuses a gid
+/// that another record holds, and writes nothing then.
+pub fn ensure_volume_group(dir: &Path, prefix: &Prefix, gid: u32) -> Result<(), String> {
+    if gid == 0 {
+        return Err("no group is written for id 0".to_owned());
+    }
+    let name = volume_group_name(prefix, gid);
+    let (record, link_name) = (format!("{name}.group"), format!("{gid}.group"));
+    let all = || -> std::io::Result<()> {
+        trusted_dir(dir)?;
+        let own = std::fs::read_link(dir.join(&link_name)).is_ok_and(|to| to == Path::new(&record));
+        let other = if own {
+            Some(format!("{gid}.user"))
+                .filter(|user| std::fs::symlink_metadata(dir.join(user)).is_ok())
+        } else {
+            recorded(dir, gid)
+        };
+        if let Some(other) = other {
+            return Err(std::io::Error::other(format!(
+                "the id is held by another record, `{other}`"
+            )));
+        }
+        let text =
+            format!("{{\"groupName\":\"{name}\",\"gid\":{gid},\"disposition\":\"system\"}}\n");
+        write_file(dir, &record, &text)?;
+        link(dir, &link_name, &record).inspect_err(|_| {
+            let _ = std::fs::remove_file(dir.join(&record));
+        })
+    };
+    all().map_err(|e| {
+        format!(
+            "cannot write the group of volume group {gid} to `{}`: {e}",
+            dir.display()
+        )
+    })
+}
+
+/// The gids of every volume's group record of this prefix.
+pub fn volume_groups(dir: &Path, prefix: &Prefix) -> Vec<u32> {
+    let start = format!("{}-v", prefix.name());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let gid = name.to_str()?.strip_prefix(&start)?;
+            gid.strip_suffix(".group")?.parse().ok()
+        })
+        .collect()
+}
+
+/// Removes a volume's group record, and the link by its number only where
+/// it points at that record. Missing files are not an error.
+pub fn remove_volume_group(dir: &Path, prefix: &Prefix, gid: u32) {
+    let record = format!("{}.group", volume_group_name(prefix, gid));
+    let _ = std::fs::remove_file(dir.join(&record));
+    let link = dir.join(format!("{gid}.group"));
+    if std::fs::read_link(&link).is_ok_and(|to| to == Path::new(&record)) {
+        let _ = std::fs::remove_file(&link);
     }
 }
 

@@ -95,28 +95,58 @@ async fn sync_in(
     Ok(clashes)
 }
 
+/// The ids of the spaces that no account owns, as a JSON list: they are a
+/// newer release's to place, with their versions and environments.
+async fn elsewhere_in(conn: &mut SqliteConnection) -> StoreResult<String> {
+    let owners = fetch_list(sqlx::query("SELECT * FROM spaces"), &mut *conn, |row| {
+        Ok((get::<String>(row, "id")?, super::spaces::owner_from(row)?))
+    })
+    .await?;
+    let ids: Vec<String> = owners
+        .into_iter()
+        .filter(|(_, owner)| owner.user().is_none())
+        .map(|(id, _)| id)
+        .collect();
+    Ok(serde_json::json!(ids).to_string())
+}
+
+/// How many spaces have a deployment and no backend.
+async fn spaces_waiting_in(conn: &mut SqliteConnection, elsewhere: &str) -> StoreResult<u64> {
+    let spaces: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM spaces
+         WHERE backend IS NULL AND id NOT IN (SELECT value FROM json_each(?1))
+           AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
+    )
+    .bind(elsewhere)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_error)?;
+    Ok(u64::try_from(spaces).unwrap_or(0))
+}
+
 /// What waits for a backend after the upgrade: (spaces that have a
 /// deployment and no backend, versions and environments with none).
 async fn waiting_in(conn: &mut SqliteConnection) -> StoreResult<(u64, u64)> {
-    let spaces: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM spaces
-         WHERE backend IS NULL
-           AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(map_error)?;
+    let elsewhere = elsewhere_in(&mut *conn).await?;
+    let spaces = spaces_waiting_in(&mut *conn, &elsewhere).await?;
     let others: i64 = sqlx::query_scalar(
-        "SELECT (SELECT COUNT(*) FROM versions WHERE backend IS NULL)
-              + (SELECT COUNT(*) FROM environments WHERE backend IS NULL)",
+        "SELECT (SELECT COUNT(*) FROM versions
+                 WHERE backend IS NULL AND space_id NOT IN (SELECT value FROM json_each(?1)))
+              + (SELECT COUNT(*) FROM environments
+                 WHERE backend IS NULL
+                   AND (private_space_id IS NULL
+                        OR private_space_id NOT IN (SELECT value FROM json_each(?1)))
+                   AND (NOT EXISTS (SELECT 1 FROM versions
+                                    WHERE versions.environment_id = environments.id)
+                        OR EXISTS (SELECT 1 FROM versions
+                                   WHERE versions.environment_id = environments.id
+                                     AND space_id NOT IN (SELECT value FROM json_each(?1)))))",
     )
+    .bind(&elsewhere)
     .fetch_one(&mut *conn)
     .await
     .map_err(map_error)?;
-    Ok((
-        u64::try_from(spaces).unwrap_or(0),
-        u64::try_from(others).unwrap_or(0),
-    ))
+    Ok((spaces, u64::try_from(others).unwrap_or(0)))
 }
 
 /// Whether any backend is recorded.
@@ -128,39 +158,74 @@ async fn any_backend_in(conn: &mut SqliteConnection) -> StoreResult<bool> {
     Ok(any.is_some())
 }
 
+/// Gives `name` to every environment without a backend, but not to one
+/// that is private to a space no account owns, or that only versions of
+/// such spaces use. Returns how many.
+async fn assign_environments_in(
+    conn: &mut SqliteConnection,
+    name: &str,
+    elsewhere: &str,
+) -> StoreResult<u64> {
+    execute(
+        sqlx::query(
+            "UPDATE environments SET backend = ?1
+             WHERE backend IS NULL
+               AND (private_space_id IS NULL
+                    OR private_space_id NOT IN (SELECT value FROM json_each(?2)))
+               AND (NOT EXISTS (SELECT 1 FROM versions
+                                WHERE versions.environment_id = environments.id)
+                    OR EXISTS (SELECT 1 FROM versions
+                               WHERE versions.environment_id = environments.id
+                                 AND space_id NOT IN (SELECT value FROM json_each(?2))))",
+        )
+        .bind(name.to_owned())
+        .bind(elsewhere.to_owned()),
+        &mut *conn,
+    )
+    .await
+}
+
 /// Gives the rows of before the upgrade to `name`, in the caller's
 /// transaction. Returns how many spaces it assigned.
 async fn assign_in(conn: &mut SqliteConnection, name: &str) -> StoreResult<u64> {
+    let elsewhere = elsewhere_in(&mut *conn).await?;
     let spaces = execute(
         sqlx::query(
-            "UPDATE spaces SET backend = ?
-             WHERE backend IS NULL
+            "UPDATE spaces SET backend = ?1
+             WHERE backend IS NULL AND id NOT IN (SELECT value FROM json_each(?2))
                AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
         )
-        .bind(name.to_owned()),
+        .bind(name.to_owned())
+        .bind(elsewhere.clone()),
         &mut *conn,
     )
     .await?;
-    for statement in [
-        "UPDATE versions SET backend = ? WHERE backend IS NULL",
-        "UPDATE environments SET backend = ? WHERE backend IS NULL",
-    ] {
-        execute(sqlx::query(statement).bind(name.to_owned()), &mut *conn).await?;
-    }
+    execute(
+        sqlx::query(
+            "UPDATE versions SET backend = ?1
+             WHERE backend IS NULL AND space_id NOT IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(name.to_owned())
+        .bind(elsewhere.clone()),
+        &mut *conn,
+    )
+    .await?;
+    assign_environments_in(&mut *conn, name, &elsewhere).await?;
     // The owner's approval takes the backend the space is now on, so
     // that nothing differs after the upgrade.
     execute(
         sqlx::query(
-            "UPDATE space_hub SET approved_backend = ?
+            "UPDATE space_hub SET approved_backend = ?1
              WHERE approved_backend IS NULL
                AND approved_by IS NOT NULL
+               AND space_id NOT IN (SELECT value FROM json_each(?2))
                AND EXISTS (SELECT 1 FROM spaces
                            WHERE spaces.id = space_hub.space_id
                              AND spaces.owner_id = space_hub.approved_by
-                             AND spaces.backend = ?)",
+                             AND spaces.backend = ?1)",
         )
         .bind(name.to_owned())
-        .bind(name.to_owned()),
+        .bind(elsewhere),
         &mut *conn,
     )
     .await?;
@@ -266,12 +331,8 @@ impl BackendRepo for SqliteStore {
         // An environment that has no backend still is given the default
         // at every start, so that what is asked of its backend is never
         // left unanswered (C124(4)), and the event says so (C129(4)).
-        let environments = execute(
-            sqlx::query("UPDATE environments SET backend = ? WHERE backend IS NULL")
-                .bind(start.default.to_owned()),
-            &mut *tx,
-        )
-        .await?;
+        let elsewhere = elsewhere_in(&mut tx).await?;
+        let environments = assign_environments_in(&mut tx, start.default, &elsewhere).await?;
         if environments > 0 {
             environments_assigned_event_in(&mut tx, start.default, environments, start.now).await?;
         }
@@ -376,15 +437,9 @@ impl BackendRepo for SqliteStore {
     }
 
     async fn unassigned(&self) -> StoreResult<u64> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM spaces
-             WHERE backend IS NULL
-               AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)",
-        )
-        .fetch_one(&self.readers)
-        .await
-        .map_err(map_error)?;
-        Ok(u64::try_from(count).unwrap_or(0))
+        let mut tx = self.readers.begin().await.map_err(map_error)?;
+        let elsewhere = elsewhere_in(&mut tx).await?;
+        spaces_waiting_in(&mut tx, &elsewhere).await
     }
 
     async fn assign_unassigned(&self, name: &str, _now: Millis) -> StoreResult<u64> {
@@ -436,6 +491,7 @@ impl BackendRepo for SqliteStore {
 
     async fn record_space_backend(&self, space: SpaceId, name: &str) -> StoreResult<String> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         let written = execute(
             sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend IS NULL")
                 .bind(name.to_owned())
@@ -464,6 +520,7 @@ impl BackendRepo for SqliteStore {
 
     async fn set_space_backend(&self, space: SpaceId, from: &str, to: &str) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         let changed = execute(
             sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend = ?")
                 .bind(to.to_owned())
@@ -490,6 +547,7 @@ impl BackendRepo for SqliteStore {
 
     async fn update_space_moved(&self, space: &Space, from: &str, to: &str) -> StoreResult<Space> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.id.to_string()).await?;
         let changed = execute(
             sqlx::query("UPDATE spaces SET backend = ? WHERE id = ? AND backend = ?")
                 .bind(to.to_owned())

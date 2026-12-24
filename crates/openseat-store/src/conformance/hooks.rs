@@ -47,7 +47,11 @@ pub fn git_hook(space: SpaceId, by: &User, label: &str) -> SpaceHook {
     }
 }
 
-fn source_of(space: SpaceId, integration: &crate::model::Integration, by: &User) -> Source {
+pub(super) fn source_of(
+    space: SpaceId,
+    integration: &crate::model::Integration,
+    by: &User,
+) -> Source {
     Source {
         space_id: space,
         created_at: T0,

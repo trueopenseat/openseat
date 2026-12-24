@@ -1848,7 +1848,7 @@ mod tests {
             command: vec!["make".into()],
             env: Default::default(),
         };
-        let e = crate::env::refuse_steps_for_rust(&plan(), &[step]).unwrap_err();
+        let e = crate::env::refuse_steps_for_programs(&plan(), &[step]).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanScriptError);
     }
 

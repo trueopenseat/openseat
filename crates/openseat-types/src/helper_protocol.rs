@@ -16,14 +16,14 @@
 //! (ownership, links, modes), which is not done here.
 
 use crate::config::Protection;
-use crate::id::{BuildId, InstanceId, RunId, SpaceId};
+use crate::id::{BuildId, InstanceId, RunId, SpaceId, VolumeId};
 use crate::paths::{Layout, Prefix};
 use crate::plan::{
     MAX_BUILD_STEPS, MAX_STEP_ARGUMENTS, MAX_STEP_TEXT, MAX_STEP_VARIABLES, PlanStep,
     step_variable_allowed,
 };
 use crate::settings::Network;
-use crate::spec::{Limits, RunFinished, RunStatus};
+use crate::spec::{Limits, RunFinished, RunStatus, VolumeMount, check_volume_mounts};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -39,8 +39,15 @@ use std::path::{Component, Path, PathBuf};
 /// (stage 5, piece 5.2d2, C91). Version 7 added the procedure `rust_cargo`
 /// with its phases, and instances and runs whose environment has no
 /// interpreter (Rust design, RS-10). Version 8 added the credentials of
-/// private Cargo registries to the fetch step of a Rust build.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// private Cargo registries to the fetch step of a Rust build. Version 9
+/// added the volumes of `start_instance` and `start_run`, and the five
+/// operations on a volume (galaxies, GX-65).
+pub const PROTOCOL_VERSION: u32 = 9;
+
+/// The version that added volumes: the field of a start, and the operations
+/// `volume_create`, `volume_resize`, `volume_measure`, `volume_remove` and
+/// `volume_quota`.
+pub const VOLUMES_PROTOCOL_VERSION: u32 = 9;
 
 /// The version that added `RustStart::registry_credentials`.
 pub const CREDENTIALS_PROTOCOL_VERSION: u32 = 8;
@@ -299,6 +306,10 @@ pub enum Operation {
         /// version 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hub_socket_dir: Option<PathBuf>,
+        /// The volumes the unit sees (version 9). Left out when there are
+        /// none, so that a start without volumes is written as before.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        volumes: Vec<VolumeMount>,
     },
     /// Start the unit of a build. Its limits come from the helper's own
     /// configuration, not from the request.
@@ -407,6 +418,9 @@ pub enum Operation {
         /// As for `start_instance`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hub_socket_dir: Option<PathBuf>,
+        /// As for `start_instance` (version 9).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        volumes: Vec<VolumeMount>,
     },
     /// What is known about a run: its result file, or its unit.
     RunStatus {
@@ -467,6 +481,35 @@ pub enum Operation {
         unit: String,
         deadline_ms: u64,
         grace_ms: u64,
+    },
+    /// Make a volume of the `systemd` kind (version 9; GX-25): its
+    /// directory, and a group of its own that the helper chooses. `hard`
+    /// asks for a project quota of `quota_bytes`; without it the Hub only
+    /// measures. Answered with `Reply::Volume`.
+    VolumeCreate {
+        volume_id: VolumeId,
+        quota_bytes: u64,
+        hard: bool,
+    },
+    /// Set another project quota on a volume (version 9). Answered with
+    /// `Reply::Done`.
+    VolumeResize {
+        volume_id: VolumeId,
+        quota_bytes: u64,
+    },
+    /// Count what a volume holds (version 9). Answered with
+    /// `Reply::VolumeSize`.
+    VolumeMeasure { volume_id: VolumeId },
+    /// Remove a volume with everything in it (version 9). Repeatable.
+    /// Answered with `Reply::Removed`.
+    VolumeRemove { volume_id: VolumeId },
+    /// Set a project quota on the directory of a volume that another kind
+    /// made (version 9; DL-17): one of the `podman` entry `backend` of the
+    /// helper's own configuration. Answered with `Reply::Done`.
+    VolumeQuota {
+        backend: String,
+        volume_id: VolumeId,
+        quota_bytes: u64,
     },
 }
 
@@ -577,6 +620,25 @@ pub enum Reply {
     Empty {
         empty: bool,
     },
+    /// The answer to `volume_create` (version 9): the volume's group, and
+    /// its project id when its quota is a project quota.
+    Volume {
+        gid: u32,
+        project_id: Option<u32>,
+    },
+    /// The answer to `volume_measure` (version 9).
+    VolumeSize {
+        bytes: u64,
+        files: u64,
+        /// How many entries the volume's group can neither read nor write.
+        unshared: u64,
+        /// Some of them, at most 20, as paths inside the volume.
+        unshared_paths: Vec<String>,
+    },
+    /// The answer to `volume_remove` (version 9): whether there was one.
+    Removed {
+        removed: bool,
+    },
 }
 
 /// Why the helper did not do what was asked.
@@ -607,6 +669,21 @@ pub enum HelperErrorCode {
     /// changes on the host (C117, C121(5)). A hand-over or a take that has
     /// renamed the data answers `Failed`, never `Refused` (C121(6)).
     Busy,
+    // The codes below are answered only to a request of version 9, so no
+    // older Hub meets one it cannot read (GX-65).
+    /// Every id of `isolation.volume_gids` is taken, or none is configured.
+    VolumeNoGid,
+    /// A project quota was asked for and the file system of
+    /// `storage.volumes_dir` has none.
+    VolumeQuotaUnavailable,
+    /// There is a volume of this id already.
+    VolumeExists,
+    /// There is no volume of this id that this helper made.
+    VolumeUnknown,
+    /// A volume's mount path is not one a volume may have.
+    VolumeTargetInvalid,
+    /// More volumes than a space may mount.
+    VolumeTooMany,
 }
 
 /// The result of a request.
@@ -960,6 +1037,26 @@ fn check_limits(limits: &Limits, max: &Limits) -> Result<(), String> {
     }
 }
 
+/// The largest quota of a volume, 1 EiB. The kernel counts in bytes and in
+/// blocks and shifts between them: far above this, a limit can wrap to a
+/// small one, or to 0, which is none.
+pub const MAX_VOLUME_QUOTA: u64 = 1 << 60;
+
+/// A volume's quota: at least one byte, because 0 means "no limit" to the
+/// kernel's quotas, and at most [`MAX_VOLUME_QUOTA`].
+fn check_quota(bytes: u64) -> Result<(), String> {
+    if bytes == 0 {
+        return Err("the quota of a volume is at least one byte".to_owned());
+    }
+    if bytes > MAX_VOLUME_QUOTA {
+        return Err(format!(
+            "the quota of a volume is at most {MAX_VOLUME_QUOTA} bytes (1 EiB); choose a \
+             smaller one"
+        ));
+    }
+    Ok(())
+}
+
 impl Operation {
     /// The operation's name, as it is written in a message.
     pub fn name(&self) -> &'static str {
@@ -985,6 +1082,11 @@ impl Operation {
             Operation::TakeSpace { .. } => "take_space",
             Operation::ProbeShared { .. } => "probe_shared",
             Operation::SetDeadline { .. } => "set_deadline",
+            Operation::VolumeCreate { .. } => "volume_create",
+            Operation::VolumeResize { .. } => "volume_resize",
+            Operation::VolumeMeasure { .. } => "volume_measure",
+            Operation::VolumeRemove { .. } => "volume_remove",
+            Operation::VolumeQuota { .. } => "volume_quota",
         }
     }
 
@@ -1024,6 +1126,23 @@ impl Operation {
         }
     }
 
+    /// Whether the request holds what version 9 added: an operation on a
+    /// volume, or a start with volumes. A start without them stays in the
+    /// version it always had.
+    pub fn needs_volumes_version(&self) -> bool {
+        match self {
+            Operation::VolumeCreate { .. }
+            | Operation::VolumeResize { .. }
+            | Operation::VolumeMeasure { .. }
+            | Operation::VolumeRemove { .. }
+            | Operation::VolumeQuota { .. } => true,
+            Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } => {
+                !volumes.is_empty()
+            }
+            _ => false,
+        }
+    }
+
     /// The protocol version a request of this operation names: the
     /// oldest that has it, from version 2 on. An operation added later
     /// keeps its own (C99): a helper of an earlier release still answers
@@ -1033,6 +1152,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_volumes_version() => VOLUMES_PROTOCOL_VERSION,
             op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
             op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
@@ -1047,6 +1167,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_volumes_version() => VOLUMES_PROTOCOL_VERSION,
             op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
             op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
@@ -1088,8 +1209,10 @@ impl Operation {
                 network: _,
                 env_file,
                 hub_socket_dir,
+                volumes,
             } => {
                 check_hub_socket_dir(layout, instance_id, hub_socket_dir.as_deref())?;
+                check_volume_mounts(volumes)?;
                 let bundles = layout.data_dir().join("bundles").join(space_id.to_string());
                 if !is_within(bundle_path, &bundles) || bundle_path == &bundles {
                     return Err("the bundle path is not a bundle of this space".to_owned());
@@ -1250,8 +1373,10 @@ impl Operation {
                 output: _,
                 env_file,
                 hub_socket_dir,
+                volumes,
             } => {
                 check_hub_socket_dir(layout, instance_id, hub_socket_dir.as_deref())?;
+                check_volume_mounts(volumes)?;
                 let bundles = layout.data_dir().join("bundles").join(space_id.to_string());
                 if !is_within(bundle_path, &bundles) || bundle_path == &bundles {
                     return Err("the bundle path is not a bundle of this space".to_owned());
@@ -1334,6 +1459,19 @@ impl Operation {
                 }
                 Ok(())
             }
+            Operation::VolumeCreate { quota_bytes, .. }
+            | Operation::VolumeResize { quota_bytes, .. } => check_quota(*quota_bytes),
+            Operation::VolumeMeasure { .. } | Operation::VolumeRemove { .. } => Ok(()),
+            Operation::VolumeQuota {
+                backend,
+                volume_id: _,
+                quota_bytes,
+            } => {
+                if !crate::config::is_backend_name(backend) {
+                    return Err("the backend's name is not a name a backend can have".to_owned());
+                }
+                check_quota(*quota_bytes)
+            }
         }
     }
 }
@@ -1410,6 +1548,7 @@ mod tests {
                 network: Network::Deny,
                 env_file: self.env_file.clone(),
                 hub_socket_dir: self.hub_socket_dir.clone(),
+                volumes: Vec::new(),
             }
         }
     }
@@ -2024,6 +2163,7 @@ mod tests {
             output: true,
             env_file: "/run/openseat/r/abcdefghijkl/env".into(),
             hub_socket_dir: Some("/run/openseat/h/abcdefghijkl".into()),
+            volumes: Vec::new(),
         }
     }
 
@@ -2683,7 +2823,7 @@ mod tests {
         assert_eq!(names.len(), 16, "one of every operation before version 4");
         assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
         assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
         for (op, version, introduced) in operations {
             let name = op.name();
             assert_eq!(op.version(), version, "{name}");
@@ -2855,5 +2995,211 @@ mod tests {
             .validate(&ctx())
             .is_err()
         );
+    }
+
+    fn with_volumes(mut operation: Operation, mounts: Vec<VolumeMount>) -> Operation {
+        match &mut operation {
+            Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } => {
+                *volumes = mounts;
+            }
+            other => panic!("`{}` has no volumes", other.name()),
+        }
+        operation
+    }
+
+    fn mount(target: &str) -> VolumeMount {
+        VolumeMount {
+            volume_id: VolumeId::new(),
+            target: target.into(),
+            read_only: false,
+        }
+    }
+
+    /// GX-65: a start with volumes names version 9, so that an older
+    /// helper refuses it whole; one without is written as before.
+    #[test]
+    fn a_start_with_volumes_needs_version_9_and_one_without_does_not() {
+        assert_eq!(VOLUMES_PROTOCOL_VERSION, 9);
+        for plain in [Start::new().operation(), start_run(false)] {
+            assert_eq!((plain.version(), plain.introduced_in()), (2, 1));
+            let json = serde_json::to_string(&plain).unwrap();
+            assert!(!json.contains("volumes"), "{json}");
+            assert_eq!(serde_json::from_str::<Operation>(&json).unwrap(), plain);
+            plain.validate(&ctx()).unwrap();
+
+            let start = with_volumes(plain.clone(), vec![mount("/mnt/shared")]);
+            assert_eq!((start.version(), start.introduced_in()), (9, 9));
+            let json = serde_json::to_string(&start).unwrap();
+            assert_eq!(serde_json::from_str::<Operation>(&json).unwrap(), start);
+            start.validate(&ctx()).unwrap();
+
+            // The helper checks the mounts again.
+            for mounts in [
+                vec![mount("/etc")],
+                vec![mount("/mnt/../x")],
+                vec![mount("/mnt/a"), mount("/mnt/a")],
+                (0..9).map(|n| mount(&format!("/mnt/v{n}"))).collect(),
+            ] {
+                let start = with_volumes(plain.clone(), mounts);
+                assert!(start.validate(&ctx()).is_err(), "{start:?}");
+            }
+        }
+        // The version of volumes is above that of a program without an
+        // interpreter, which the same start can be.
+        let mut start = with_volumes(Start::new().operation(), vec![mount("/mnt/shared")]);
+        if let Operation::StartInstance {
+            interpreter_path, ..
+        } = &mut start
+        {
+            *interpreter_path = None;
+        }
+        assert_eq!((start.version(), start.introduced_in()), (9, 9));
+    }
+
+    #[test]
+    fn the_operations_of_a_volume_are_of_version_nine_and_name_no_path() {
+        let id: VolumeId = "0193a5b0-0000-7000-8000-0000000000a1".parse().unwrap();
+        let written = r#""volume_id":"0193a5b0-0000-7000-8000-0000000000a1""#;
+        for (op, name, fields) in [
+            (
+                Operation::VolumeCreate {
+                    volume_id: id,
+                    quota_bytes: 7,
+                    hard: true,
+                },
+                "volume_create",
+                format!(r#"{written},"quota_bytes":7,"hard":true"#),
+            ),
+            (
+                Operation::VolumeResize {
+                    volume_id: id,
+                    quota_bytes: 7,
+                },
+                "volume_resize",
+                format!(r#"{written},"quota_bytes":7"#),
+            ),
+            (
+                Operation::VolumeMeasure { volume_id: id },
+                "volume_measure",
+                written.to_owned(),
+            ),
+            (
+                Operation::VolumeRemove { volume_id: id },
+                "volume_remove",
+                written.to_owned(),
+            ),
+            (
+                Operation::VolumeQuota {
+                    backend: "containers".into(),
+                    volume_id: id,
+                    quota_bytes: 7,
+                },
+                "volume_quota",
+                format!(r#""backend":"containers",{written},"quota_bytes":7"#),
+            ),
+        ] {
+            assert_eq!(op.name(), name);
+            assert_eq!((op.version(), op.introduced_in()), (9, 9), "{name}");
+            assert!(!op.is_move());
+            let text = serde_json::to_string(&op).unwrap();
+            assert_eq!(text, format!(r#"{{"op":"{name}",{fields}}}"#));
+            assert_eq!(serde_json::from_str::<Operation>(&text).unwrap(), op);
+            op.validate(&ctx()).unwrap();
+        }
+        // To the kernel a limit of 0 is no limit.
+        for op in [
+            Operation::VolumeCreate {
+                volume_id: id,
+                quota_bytes: 0,
+                hard: false,
+            },
+            Operation::VolumeResize {
+                volume_id: id,
+                quota_bytes: 0,
+            },
+            Operation::VolumeQuota {
+                backend: "containers".into(),
+                volume_id: id,
+                quota_bytes: 0,
+            },
+            Operation::VolumeQuota {
+                backend: "../systemd".into(),
+                volume_id: id,
+                quota_bytes: 7,
+            },
+        ] {
+            assert!(op.validate(&ctx()).is_err(), "{op:?}");
+        }
+        // Nor is one so large that the kernel's own count wraps.
+        for (quota_bytes, valid) in [
+            (1 << 60, true),
+            ((1 << 60) + 1, false),
+            (1 << 63, false),
+            (u64::MAX, false),
+        ] {
+            for op in [
+                Operation::VolumeCreate {
+                    volume_id: id,
+                    quota_bytes,
+                    hard: true,
+                },
+                Operation::VolumeResize {
+                    volume_id: id,
+                    quota_bytes,
+                },
+                Operation::VolumeQuota {
+                    backend: "containers".into(),
+                    volume_id: id,
+                    quota_bytes,
+                },
+            ] {
+                assert_eq!(op.validate(&ctx()).is_ok(), valid, "{op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_answers_about_a_volume_have_a_fixed_form() {
+        for (reply, text) in [
+            (
+                Reply::Volume {
+                    gid: 300_000,
+                    project_id: None,
+                },
+                r#"{"kind":"volume","gid":300000,"project_id":null}"#,
+            ),
+            (
+                Reply::VolumeSize {
+                    bytes: 5,
+                    files: 2,
+                    unshared: 1,
+                    unshared_paths: vec!["a/b".into()],
+                },
+                r#"{"kind":"volume_size","bytes":5,"files":2,"unshared":1,"unshared_paths":["a/b"]}"#,
+            ),
+            (
+                Reply::Removed { removed: true },
+                r#"{"kind":"removed","removed":true}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&reply).unwrap(), text);
+            assert_eq!(serde_json::from_str::<Reply>(text).unwrap(), reply);
+        }
+        for (code, text) in [
+            (HelperErrorCode::VolumeNoGid, "volume_no_gid"),
+            (
+                HelperErrorCode::VolumeQuotaUnavailable,
+                "volume_quota_unavailable",
+            ),
+            (HelperErrorCode::VolumeExists, "volume_exists"),
+            (HelperErrorCode::VolumeUnknown, "volume_unknown"),
+            (
+                HelperErrorCode::VolumeTargetInvalid,
+                "volume_target_invalid",
+            ),
+            (HelperErrorCode::VolumeTooMany, "volume_too_many"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), text);
+        }
     }
 }

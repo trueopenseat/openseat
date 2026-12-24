@@ -32,7 +32,7 @@ impl ForeignBundleRepo for PgStore {
         let space = bundle.space_id.to_string();
         with_retry!(self, "put_foreign_bundle", |tx| {
             // How many a space holds is a decision over its bundles.
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             if !space_exists(tx, &space).await? {
                 return Err(StoreError::NotFound.into());
             }

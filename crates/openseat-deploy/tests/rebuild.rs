@@ -1874,3 +1874,36 @@ async fn a_space_whose_active_version_is_not_understood_is_skipped() {
     assert_eq!(hub.reload(a.id).await.active_version_id, Some(version.id));
     assert!(!hub.events.kinds("node.version_unavailable").is_empty());
 }
+
+/// A space whose active version has an uploaded program is skipped with the
+/// reason, and no deployment is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_whose_active_version_has_an_uploaded_program_is_skipped() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let version = hub.active_version(a.id).await;
+    openseat_store::testing_roles::write_environment_kind(
+        &hub.store.inner,
+        version.environment_id.unwrap(),
+        "prebuilt_binary",
+    )
+    .await
+    .unwrap();
+    let starts = hub.starts();
+    let started = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]), &|_| true, &|_| true)
+        .await
+        .unwrap();
+    let rebuild = ended(&hub, started.id).await;
+    let row = &rebuild.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Skipped, "{rebuild:?}");
+    let reason = row.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("this release does not run an uploaded program here"),
+        "{row:?}"
+    );
+    assert_eq!(hub.starts(), starts, "nothing was started");
+    assert_eq!(hub.reload(a.id).await.active_version_id, Some(version.id));
+}

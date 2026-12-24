@@ -2410,7 +2410,7 @@ mod naive {
             kind: openseat_store::model::SpaceKind::Service,
             title: None,
             external: None,
-            owner_id: owner.id,
+            owner: openseat_store::model::Owner::User(owner.id),
             visibility: openseat_types::project::Visibility::Private,
             settings: Default::default(),
             active_version_id: None,
@@ -3120,6 +3120,91 @@ async fn an_environment_kind_this_release_does_not_know_is_read_listed_and_kept(
     let store = hub_store(&dir).await;
     conformance::crud::an_environment_kind_this_release_does_not_know_is_read_listed_and_kept(
         &store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_newer_schema_is_read_and_never_corrupt() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_newer_schema_is_read_and_never_corrupt(&store)).await;
+}
+
+#[tokio::test]
+async fn an_owner_of_both_kinds_or_none_is_unknown() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::an_owner_of_both_kinds_or_none_is_unknown(&store)).await;
+}
+
+#[tokio::test]
+async fn the_schema_of_today_reads_as_before() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_schema_of_today_reads_as_before(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_handle_open_before_the_change_reads_after_it() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_handle_open_before_the_change_reads_after_it(&store)).await;
+}
+
+#[tokio::test]
+async fn this_release_writes_no_row_of_a_galaxys_space() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::this_release_writes_no_row_of_a_galaxys_space(&store)).await;
+}
+
+#[tokio::test]
+async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_value_of_a_newer_release_is_refused_and_not_dropped(&store))
+        .await;
+}
+
+#[tokio::test]
+async fn the_clean_up_leaves_a_galaxys_space() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_clean_up_leaves_a_galaxys_space(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn the_upgrade_gives_a_galaxys_space_no_backend() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_upgrade_gives_a_galaxys_space_no_backend(&store)).await;
+}
+
+#[tokio::test]
+async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(
+        conformance::galaxies::a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond(
+            &store,
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_notification_recorded_for_another_owner_is_not_written() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(
+        conformance::galaxies::a_notification_recorded_for_another_owner_is_not_written(&store),
     )
     .await;
 }

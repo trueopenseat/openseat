@@ -17,7 +17,7 @@ use openseat_auth::Clock;
 use openseat_auth::dashboard::challenge_of;
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
-use openseat_store::model::{self, ServerRole};
+use openseat_store::model::{self, Owner, ServerRole};
 use openseat_store::repo::{SpaceRepo, UserRepo};
 use openseat_types::config::HubConfig;
 use openseat_types::id::{SpaceId, SpaceName};
@@ -196,7 +196,7 @@ impl World {
                 kind: model::SpaceKind::Service,
                 title: None,
                 external: None,
-                owner_id: ada.id,
+                owner: Owner::User(ada.id),
                 visibility: Visibility::Private,
                 settings: SpaceSettings::default(),
                 active_version_id: None,

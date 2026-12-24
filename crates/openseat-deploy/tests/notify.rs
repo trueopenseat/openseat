@@ -211,7 +211,7 @@ async fn notify_at(hub: &Hub, space: &Space, url: &str, on: NotifyOn) -> SpaceNo
         secret_ciphertext,
         on,
         set_by: Some(hub.user),
-        owner_id: space.owner_id,
+        owner: space.owner,
         suspended: None,
         failures: 0,
         next_attempt_at: 0,

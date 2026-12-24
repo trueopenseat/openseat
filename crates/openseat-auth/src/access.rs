@@ -6,7 +6,7 @@
 //! answered by `TokenScope::allows`.
 
 use crate::permissions::{Power, RoleSnapshot};
-use openseat_store::model::{AccessRule, ServerRole, Space, SpaceRole};
+use openseat_store::model::{AccessRule, Owner, ServerRole, Space, SpaceRole};
 use openseat_types::id::{GroupId, UserId};
 use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::project::Visibility;
@@ -63,7 +63,7 @@ pub enum Who<'a> {
 /// What decides access to one space.
 #[derive(Clone, Copy, Debug)]
 pub struct SpaceAccess<'a> {
-    pub owner_id: UserId,
+    pub owner: Owner,
     pub visibility: Visibility,
     /// The rules of this space.
     pub rules: &'a [AccessRule],
@@ -72,7 +72,7 @@ pub struct SpaceAccess<'a> {
 impl<'a> SpaceAccess<'a> {
     pub fn of(space: &Space, rules: &'a [AccessRule]) -> Self {
         Self {
-            owner_id: space.owner_id,
+            owner: space.owner,
             visibility: space.visibility,
             rules,
         }
@@ -324,6 +324,7 @@ mod tests {
             space_id: space,
             principal,
             role,
+            galaxy_bound: false,
         }
     }
 
@@ -353,13 +354,13 @@ mod tests {
                         };
                         rules.push(rule(space_id, principal, granted));
                     }
-                    let owner_id = if grant == Grant::IsOwner {
+                    let owner = Owner::User(if grant == Grant::IsOwner {
                         subject.user_id
                     } else {
                         UserId::new()
-                    };
+                    });
                     let space = SpaceAccess {
-                        owner_id,
+                        owner,
                         visibility,
                         rules: &rules,
                     };
@@ -419,13 +420,13 @@ mod tests {
                         };
                         rules.push(rule(space_id, principal, granted));
                     }
-                    let owner_id = if grant == Grant::IsOwner {
+                    let owner = Owner::User(if grant == Grant::IsOwner {
                         subject.user_id
                     } else {
                         UserId::new()
-                    };
+                    });
                     let space = SpaceAccess {
-                        owner_id,
+                        owner,
                         visibility,
                         rules: &rules,
                     };
@@ -470,10 +471,10 @@ mod tests {
             ),
             rule(space_id, Principal::Group(group), SpaceRole::Unknown),
         ];
-        let owner_id = UserId::new();
+        let owner = Owner::User(UserId::new());
         let visibility = Visibility::Private;
         let access = SpaceAccess {
-            owner_id,
+            owner,
             visibility,
             rules: &rules,
         };
@@ -493,7 +494,7 @@ mod tests {
         // One group rule per principal is the store's rule; the function
         // takes the best that it knows.
         let access = SpaceAccess {
-            owner_id,
+            owner,
             visibility,
             rules: &rules,
         };
@@ -514,7 +515,7 @@ mod tests {
         let subject = Subject::seeded(UserId::new(), ServerRole::Publisher, vec![]);
         for visibility in [Visibility::AllUsers, Visibility::Public] {
             let space = SpaceAccess {
-                owner_id: UserId::new(),
+                owner: Owner::User(UserId::new()),
                 visibility,
                 rules: &[],
             };
@@ -539,7 +540,7 @@ mod tests {
             rule(space_id, Principal::Group(group), SpaceRole::Collaborator),
         ];
         let space = SpaceAccess {
-            owner_id: UserId::new(),
+            owner: Owner::User(UserId::new()),
             visibility: Visibility::Private,
             rules: &rules,
         };

@@ -258,6 +258,7 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
                 tries: failure.tries,
             })
             .collect(),
+        uploaded_programs_switched_off: Vec::new(),
         unknown: reads.unknown(),
     }
 }

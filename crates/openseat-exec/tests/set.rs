@@ -108,6 +108,7 @@ fn run_spec(space: SpaceId, version: VersionId) -> RunSpec {
         state: None,
         params_file: None,
         image: None,
+        volumes: Vec::new(),
     }
 }
 

@@ -61,7 +61,7 @@ impl HookRepo for PgStore {
         with_retry!(self, "insert_hook", |tx| {
             // The room is counted under the space's guard, so that two
             // hooks made at once do not both take the last place.
-            tx.guard_row(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             if !space_exists(tx, &space).await? {
                 return Err(StoreError::NotFound.into());
             }

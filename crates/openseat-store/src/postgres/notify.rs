@@ -36,7 +36,7 @@ fn notify_from(row: &PgRow) -> StoreResult<SpaceNotify> {
         secret_ciphertext: get(row, "secret_ciphertext")?,
         on: word(row, "on_what", NotifyOn::parse)?,
         set_by: parsed_opt(row, "set_by")?,
-        owner_id: parsed(row, "owner_id")?,
+        owner: super::recorded_owner(row)?,
         suspended,
         failures: get(row, "failures")?,
         next_attempt_at: get(row, "next_attempt_at")?,
@@ -157,11 +157,16 @@ pub(super) async fn enqueue_made_in(
         }
         dropped.push((space, cause));
     }
-    let owner = notify.owner_id.to_string();
+    // GX0: A2. What no account owns has no owner's cap yet: the space's own
+    // cap and the Hub's hold.
+    let owner = notify.owner.user().map(|user| user.to_string());
     for (limit, cause, scope) in [
-        (caps.owner, NotifyCap::Owner, Some(owner.as_str())),
+        (caps.owner, NotifyCap::Owner, owner.as_deref()),
         (caps.hub, NotifyCap::Hub, None),
     ] {
+        if cause == NotifyCap::Owner && scope.is_none() {
+            continue;
+        }
         loop {
             let waiting = tx
                 .one(
@@ -239,10 +244,11 @@ impl NotifyRepo for PgStore {
         wait: NotifyWait,
     ) -> StoreResult<SpaceNotify> {
         let id = notify.space_id.to_string();
+        let given = notify.owner.stored()?;
         with_retry!(self, "put_notify", |tx| {
             // The revision compared is that of a row that may not exist:
             // two first writes at once would both see none.
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let Some(owner) = tx
                 .optional(
                     sql("SELECT owner_id FROM spaces WHERE id = $1").bind(&id),
@@ -254,13 +260,16 @@ impl NotifyRepo for PgStore {
             };
             // The owner the row is written for is the space's, under the
             // guard: a transfer made meanwhile is a conflict (C30).
-            if owner != notify.owner_id.to_string() {
+            if owner != given {
                 return Err(StoreError::Conflict.into());
             }
-            let current = tx
-                .optional(sql(NOTIFY).bind(&id), notify_from)
-                .await?
-                .map(|row| row.revision);
+            let current = tx.optional(sql(NOTIFY).bind(&id), notify_from).await?;
+            // This release cannot write another kind of owner over the one
+            // the row holds.
+            if let Some(row) = &current {
+                row.owner.refuse_elsewhere()?;
+            }
+            let current = current.map(|row| row.revision);
             if current.unwrap_or(0) != expected {
                 return Err(StoreError::Conflict.into());
             }
@@ -283,7 +292,7 @@ impl NotifyRepo for PgStore {
                     .bind(&notify.secret_ciphertext)
                     .bind(notify.on.as_str())
                     .bind(notify.set_by.map(|u| u.to_string()))
-                    .bind(notify.owner_id.to_string())
+                    .bind(&given)
                     .bind(notify.suspended.map(|s| s.as_str())),
                     notify_from,
                 )
@@ -311,7 +320,7 @@ impl NotifyRepo for PgStore {
                     .bind(&notify.secret_ciphertext)
                     .bind(notify.on.as_str())
                     .bind(notify.set_by.map(|u| u.to_string()))
-                    .bind(notify.owner_id.to_string())
+                    .bind(&given)
                     .bind(notify.suspended.map(|s| s.as_str()))
                     .bind(reset)
                     .bind(&id),
@@ -330,7 +339,7 @@ impl NotifyRepo for PgStore {
     ) -> StoreResult<bool> {
         let id = space.to_string();
         with_retry!(self, "clear_notify", |tx| {
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let current = tx
                 .optional(sql(NOTIFY).bind(&id), notify_from)
                 .await?

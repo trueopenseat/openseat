@@ -237,6 +237,16 @@ impl Hub {
     }
 
     async fn start_with(subject: Subject, metadata: &[u8]) -> Hub {
+        Self::start_as(subject, metadata, |provider| provider).await
+    }
+
+    /// `edit` changes the provider's entry of the configuration, which is
+    /// its end.
+    async fn start_as(
+        subject: Subject,
+        metadata: &[u8],
+        edit: impl FnOnce(String) -> String,
+    ) -> Hub {
         let dir = tempfile::Builder::new()
             .prefix("osh")
             .tempdir_in("/tmp")
@@ -245,7 +255,7 @@ impl Hub {
         let config = HubConfig::parse(&config_text(
             dir.path(),
             "",
-            &provider_entry(&path, subject),
+            &edit(provider_entry(&path, subject)),
         ))
         .unwrap();
         let clock = Arc::new(SetClock(AtomicI64::new(NOW)));
@@ -569,6 +579,34 @@ async fn a_signed_response_signs_in_with_the_mapped_groups() {
     assert_eq!(stored.not_after, Some(SESSION_END));
     let succeeded = hub.events("sign_in.succeeded").await;
     assert_eq!(succeeded[0]["by"], PROVIDER);
+}
+
+/// With the dashboard on, a SAML sign-in ends where one with a password
+/// does (FE-37).
+#[tokio::test]
+async fn a_publisher_who_signs_in_through_saml_lands_on_the_dashboard() {
+    for (role, landing) in [
+        ("publisher", "https://dashboard.example.test/"),
+        ("viewer", "/"),
+    ] {
+        let hub = Hub::start_as(
+            Subject::NameId,
+            &read_fixture("cases/metadata.xml"),
+            |provider| {
+                provider.replace(
+                    "create_accounts",
+                    &format!("default_role = \"{role}\"\ncreate_accounts"),
+                ) + "[dashboard]\nenabled = true\nhost = \"dashboard.example.test\"\n"
+            },
+        )
+        .await;
+        let waiting = hub.waiting().await;
+        let answer = hub
+            .post(&hub_case("hub-mapping"), &waiting, client(1))
+            .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+        assert_eq!(answer.location.as_deref(), Some(landing), "{role}");
+    }
 }
 
 #[tokio::test]
