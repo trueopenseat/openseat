@@ -1,0 +1,1430 @@
+//! Volumes of the `systemd` kind: `<volumes_dir>/systemd/<id>`, one
+//! directory of `root:<gid>`, mode 2770, for each (GX-25).
+//!
+//! The helper keeps no list of them (DL-15). What a volume is, is read
+//! from its directory: the group from its owner, the project id from its
+//! attributes. The directory around them, `systemd`, is root's alone, so
+//! nobody but the helper makes, renames or replaces a volume in it. Its
+//! parent, `<volumes_dir>`, belongs to the Hub's user, who can rename
+//! `systemd` as a whole and put something else in its place. That gains
+//! nothing: what is there must again be a directory of root, no link, that
+//! only root can write to (`open_kind_dir`), and a volume in it one of root
+//! and of the range (`volume_group`). The Hub's user can make neither. All
+//! work goes through the directories opened then, and the step compares
+//! device and inode.
+//!
+//! The helper's own unit may neither set the set-group-ID bit nor a quota.
+//! Both are done by `openseat-helper volume-step`, in a transient unit that
+//! ends at once (DL-16; `unit::volume_step`). The helper makes the empty
+//! directory, tells the step its device and inode, and looks at the result
+//! itself afterwards.
+//!
+//! A quota that the file system enforces is a project quota. The workspace
+//! has no `unsafe`, and no safe wrapper of the two calls exists, so the
+//! host's own programs do it: `chattr` and `lsattr` (e2fsprogs) for the
+//! project id, `setquota` and `repquota` (package `quota`) for the limit.
+//! What was set is read back: a program that ends well and did nothing
+//! makes no volume. Whether the file
+//! system has project quotas at all is read from `mountinfo`.
+
+use crate::deadline::run_limited;
+use crate::files::{self, FileError, VOLUME_MODE};
+use crate::ids;
+use crate::log::{Event, Record};
+use crate::request::{Done, Helper, Policy, Refusal};
+use crate::systemd::Systemd;
+use crate::unit::{self, Handles};
+use crate::users;
+use openseat_types::helper_protocol::{HelperErrorCode, UnitState};
+use openseat_types::id::VolumeId;
+use openseat_types::paths::lexical;
+use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+/// The first argument of the program that does one step of a volume.
+pub const STEP_COMMAND: &str = "volume-step";
+
+/// A volume may hold one file, directory or link for each this many bytes
+/// of its quota: without such a limit a program could use up the inodes of
+/// the file system, which all volumes share.
+pub const QUOTA_BYTES_PER_INODE: u64 = 16 * 1024;
+
+/// The least number of inodes a volume with a quota may hold.
+pub const QUOTA_MIN_INODES: u64 = 1024;
+
+/// How much more than what was asked a limit may be when it is read back,
+/// in KiB: XFS rounds up to its blocks, of 64 KiB at most.
+const QUOTA_ROUNDING_KIB: u64 = 64;
+
+/// The step's exit status when the quota could not be set. Any other
+/// failure is 1.
+pub const STEP_NO_QUOTA: u8 = 3;
+
+/// The name of the directory of this kind's volumes in `volumes_dir`.
+const KIND_DIR: &str = "systemd";
+
+/// How long the helper waits for a unit it stopped to be gone: longer than
+/// `TimeoutStopUSec` of the step's unit.
+const STOP_WAIT: Duration = Duration::from_secs(8);
+
+/// How long one of the host's quota programs may take.
+const PROGRAM_WAIT: Duration = Duration::from_secs(8);
+
+/// How many ids or directories one question to a program names.
+const BATCH: usize = 64;
+
+/// The most paths [`Measured::unshared_paths`] holds.
+const MAX_UNSHARED_PATHS: usize = 20;
+
+/// The longest of these paths, in characters; a longer one is cut.
+const MAX_SHOWN_PATH: usize = 1024;
+
+/// How deep a volume may be to be measured: one open directory a level.
+const MAX_MEASURE_DEPTH: usize = 512;
+
+/// How long, and how much, work on a volume may take, whatever its content
+/// does; others only in tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeLimits {
+    /// The longest one measure or one removal goes on, also while the
+    /// caller waits.
+    pub walk: Duration,
+    /// How long the helper waits for a step: longer than systemd lets it
+    /// run.
+    pub step: Duration,
+    /// How many files with several names a measure keeps in mind, to count
+    /// each once.
+    pub linked: usize,
+}
+
+impl Default for VolumeLimits {
+    fn default() -> Self {
+        Self {
+            walk: Duration::from_secs(300),
+            step: Duration::from_secs(15),
+            linked: 1 << 20,
+        }
+    }
+}
+
+/// A volume the helper made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Made {
+    pub gid: u32,
+    pub project_id: Option<u32>,
+}
+
+/// What a volume holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Measured {
+    /// The disk space of everything beneath the volume's directory, a file
+    /// with several names counted once.
+    pub bytes: u64,
+    /// Everything beneath it that is not a directory.
+    pub files: u64,
+    /// Files and directories the volume's group can neither read nor
+    /// write.
+    pub unshared: u64,
+    pub unshared_paths: Vec<String>,
+}
+
+/// What requests about volumes hold while they work.
+#[derive(Debug, Default)]
+pub(crate) struct Work {
+    /// Held while a volume is made: two never choose the same project id.
+    making: Mutex<()>,
+    /// The volumes something is changing now.
+    busy: Mutex<HashSet<VolumeId>>,
+    /// Held while a volume is measured: one at a time.
+    measuring: Mutex<()>,
+}
+
+/// A volume taken by a request that changes it, until dropped.
+struct Taken<'a>(&'a Work, VolumeId);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.busy).remove(&self.1);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The programs and the file that quotas need, as the host has them;
+/// others only in tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaTools {
+    pub mountinfo: PathBuf,
+    pub chattr: PathBuf,
+    pub lsattr: PathBuf,
+    pub setquota: PathBuf,
+    pub repquota: PathBuf,
+}
+
+impl Default for QuotaTools {
+    fn default() -> Self {
+        Self {
+            mountinfo: "/proc/self/mountinfo".into(),
+            chattr: "/usr/bin/chattr".into(),
+            lsattr: "/usr/bin/lsattr".into(),
+            setquota: "/usr/sbin/setquota".into(),
+            repquota: "/usr/sbin/repquota".into(),
+        }
+    }
+}
+
+/// The device whose `mountinfo` line says that it is `device`, when it has
+/// project quotas and enforces them: XFS or ext4 with the option
+/// `prjquota` (XFS also has `pquota`). Otherwise what is missing.
+fn quota_device(mountinfo: &str, device: u64) -> Result<PathBuf, String> {
+    let number = format!(
+        "{}:{}",
+        rustix::fs::major(device),
+        rustix::fs::minor(device)
+    );
+    for line in mountinfo.lines() {
+        // `id parent major:minor root point options [fields] - type source
+        // options of the file system`
+        let Some((mount, system)) = line.split_once(" - ") else {
+            continue;
+        };
+        if mount.split(' ').nth(2) != Some(number.as_str()) {
+            continue;
+        }
+        let mut fields = system.split(' ');
+        let (Some(kind), Some(source), Some(options)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !matches!(kind, "ext4" | "xfs") {
+            return Err(format!("it is on {kind}; project quotas need XFS or ext4"));
+        }
+        if !options
+            .split(',')
+            .any(|o| matches!(o, "prjquota" | "pquota"))
+        {
+            return Err(format!(
+                "its file system ({kind}) is mounted without project quotas; mount it with \
+                 `prjquota`"
+            ));
+        }
+        if !source.starts_with("/dev/") {
+            return Err(format!("its file system has no device (`{source}`)"));
+        }
+        return Ok(source.into());
+    }
+    Err("its file system is not among the mounts".to_owned())
+}
+
+/// One line of `lsattr -dp`: `<id> <flags> <path>`. The path is the rest
+/// of the line, whatever is in it.
+fn parse_project(line: &str) -> Option<(u32, &str, &str)> {
+    let (id, rest) = line.trim_start().split_once(' ')?;
+    let (flags, path) = rest.trim_start().split_once(' ')?;
+    Some((id.parse().ok()?, flags, path))
+}
+
+/// The name as a volume's, when it is one: only such names are given to a
+/// program. Others in the directory of a `podman` backend are chosen by
+/// whoever can write there.
+fn volume_name(name: &OsStr) -> Option<&str> {
+    let text = name.to_str()?;
+    text.parse::<VolumeId>().is_ok().then_some(text)
+}
+
+/// The hard limits of project `project` in what `repquota -Pnvp -O csv`
+/// printed, in KiB and in inodes; both 0 where it has no line.
+fn parse_limits(output: &str, project: u32) -> Option<(u64, u64)> {
+    let name = format!("#{project}");
+    let mut found = None;
+    for line in output.lines() {
+        // Project, two states, blocks (used, soft, hard, grace), files
+        // (the same).
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields.first() != Some(&name.as_str()) {
+            continue;
+        }
+        if fields.len() != 11 || found.is_some() {
+            return None;
+        }
+        found = Some((fields[5].parse().ok()?, fields[9].parse().ok()?));
+    }
+    Some(found.unwrap_or((0, 0)))
+}
+
+/// The hard limits for a quota of `bytes`: KiB, rounded up, and inodes. A
+/// quota of 0 is no limit at all.
+fn hard_limits(bytes: u64) -> (u64, u64) {
+    if bytes == 0 {
+        return (0, 0);
+    }
+    (
+        bytes.div_ceil(1024),
+        bytes.div_ceil(QUOTA_BYTES_PER_INODE).max(QUOTA_MIN_INODES),
+    )
+}
+
+/// A command that runs in the open directory `dir`: its arguments are
+/// names in it, so nobody can put another directory in their place.
+fn command_in(program: &Path, dir: impl AsFd) -> Command {
+    let mut command = Command::new(program);
+    // Opened by the child, where the descriptor still is until it runs the
+    // program.
+    command
+        .current_dir(format!("/proc/self/fd/{}", dir.as_fd().as_raw_fd()))
+        .env_clear()
+        .env("LC_ALL", "C");
+    command
+}
+
+impl QuotaTools {
+    /// The device of the open directory's file system, when a project
+    /// quota can be set and enforced there.
+    fn device(&self, dir: impl AsFd) -> Result<PathBuf, String> {
+        let stat = files::stat_fd(dir).map_err(|e| e.to_string())?;
+        let mounts = std::fs::read_to_string(&self.mountinfo)
+            .map_err(|e| format!("`{}` cannot be read: {e}", self.mountinfo.display()))?;
+        let device = quota_device(&mounts, stat.st_dev)?;
+        for (program, package) in [
+            (&self.chattr, "e2fsprogs"),
+            (&self.lsattr, "e2fsprogs"),
+            (&self.setquota, "quota"),
+            (&self.repquota, "quota"),
+        ] {
+            if !program.is_file() {
+                return Err(format!(
+                    "there is no `{}`; install the package `{package}`",
+                    program.display()
+                ));
+            }
+        }
+        Ok(device)
+    }
+
+    /// The lines of `lsattr` for `names` in the open directory: exactly one
+    /// for each, and none for anything else. A name that is gone meanwhile
+    /// has none.
+    fn attributes(&self, parent: &OwnedFd, names: &[&str]) -> Result<Vec<(u32, String)>, String> {
+        let mut found = Vec::new();
+        for batch in names.chunks(BATCH) {
+            let mut command = command_in(&self.lsattr, parent);
+            command.args(["-dp", "--"]).args(batch);
+            let (_, output) = run_limited(&mut command, PROGRAM_WAIT)?;
+            let odd = |name: &str| {
+                format!(
+                    "`{}` does not tell the project id of `{name}`",
+                    self.lsattr.display()
+                )
+            };
+            let output = std::str::from_utf8(&output).map_err(|_| odd(batch[0]))?;
+            let lines: Vec<_> = output.lines().map(parse_project).collect();
+            let mut used = 0;
+            for name in batch {
+                let mut of = lines.iter().flatten().filter(|(_, _, path)| path == name);
+                match (of.next(), of.next()) {
+                    (Some((id, flags, _)), None) => {
+                        used += 1;
+                        found.push((*id, (*flags).to_owned()));
+                    }
+                    (None, _) if matches!(files::stat_at(parent, OsStr::new(name)), Ok(None)) => {}
+                    _ => return Err(odd(name)),
+                }
+            }
+            if used != lines.len() {
+                return Err(odd(batch[0]));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The project ids of `names`, directories in `parent`.
+    fn projects(&self, parent: &OwnedFd, names: &[&str]) -> Result<BTreeSet<u32>, String> {
+        let found = self.attributes(parent, names)?;
+        Ok(found.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Runs one program that changes something.
+    fn run(command: &mut Command) -> Result<(), String> {
+        let program = command.get_program().to_string_lossy().into_owned();
+        match run_limited(command, PROGRAM_WAIT)? {
+            (status, _) if status.success() => Ok(()),
+            (status, _) => Err(format!("`{program}` failed: {status}")),
+        }
+    }
+
+    /// Gives the open, empty directory the project `project`, for itself
+    /// and for all that is made in it.
+    fn assign(&self, dir: &OwnedFd, project: u32) -> Result<(), String> {
+        let mut command = command_in(&self.chattr, dir);
+        command.args(["-p", &project.to_string(), "+P", "."]);
+        Self::run(&mut command)?;
+        // Without the flag what is made in it would count for nobody.
+        match self.attributes(dir, &["."])?.as_slice() {
+            [(id, flags)] if *id == project && flags.contains('P') => Ok(()),
+            _ => Err(format!(
+                "`{}` ended well and the directory has not project {project}",
+                self.chattr.display()
+            )),
+        }
+    }
+
+    /// Limits `project` on `device` to `bytes` and to the inodes that go
+    /// with them; 0 takes the limits away.
+    fn limit(&self, device: &Path, project: u32, bytes: u64) -> Result<(), String> {
+        let (blocks, inodes) = hard_limits(bytes);
+        let mut command = Command::new(&self.setquota);
+        command
+            .env_clear()
+            .env("LC_ALL", "C")
+            .args(["-P", &project.to_string(), "0"])
+            .arg(blocks.to_string())
+            .args(["0", &inodes.to_string()])
+            .arg(device);
+        Self::run(&mut command)?;
+        let mut command = Command::new(&self.repquota);
+        command
+            .env_clear()
+            .env("LC_ALL", "C")
+            .args(["-P", "-n", "-v", "-p", "-O", "csv"])
+            .arg(device);
+        let (status, output) = run_limited(&mut command, PROGRAM_WAIT)?;
+        let read = parse_limits(&String::from_utf8_lossy(&output), project)
+            .filter(|_| status.success())
+            .ok_or_else(|| {
+                format!(
+                    "`{}` does not tell the limits of project {project}",
+                    self.repquota.display()
+                )
+            })?;
+        let rounding = if bytes == 0 { 0 } else { QUOTA_ROUNDING_KIB };
+        if read.1 != inodes || read.0 < blocks || read.0 > blocks + rounding {
+            return Err(format!(
+                "`{}` ended well and the limits of project {project} are {} KiB and {} files, \
+                 not {blocks} and {inodes}",
+                self.setquota.display(),
+                read.0,
+                read.1
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What `volume-step` is told, as JSON on its command line. No secret is
+/// in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    /// Work on the directory of a volume.
+    Volume(StepVolume),
+    /// Take the limit of a project away that no volume has any more.
+    Release(StepRelease),
+}
+
+/// The part of a step that works on a volume's directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepVolume {
+    /// The directory of the volumes, `<volumes_dir>/systemd`.
+    pub root: PathBuf,
+    pub volume_id: VolumeId,
+    /// Which directory the helper opened. Another one is refused.
+    pub device: u64,
+    pub inode: u64,
+    /// The volume's group, for a new volume.
+    pub gid: Option<u32>,
+    pub quota: Option<StepQuota>,
+}
+
+/// The step that takes a limit away.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepRelease {
+    /// The directory of the volumes, and which one the helper opened.
+    pub root: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub project_id: u32,
+}
+
+/// The quota a step sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepQuota {
+    pub project_id: u32,
+    pub bytes: u64,
+    /// Whether the directory gets the project id now, or has it.
+    pub assign: bool,
+}
+
+/// Does one step; see [`Step`]. Fails with the status to exit with and
+/// what happened.
+pub fn run_step(json: &str, tools: &QuotaTools) -> Result<(), (u8, String)> {
+    let failed = |e: FileError| (1, e.to_string());
+    let no_quota = |e: String| (STEP_NO_QUOTA, format!("the quota cannot be set: {e}"));
+    let step: Step =
+        serde_json::from_str(json).map_err(|e| (1, format!("the step cannot be read: {e}")))?;
+    let same = |dir: &OwnedFd, device: u64, inode: u64| {
+        let stat = files::stat_fd(dir).map_err(failed)?;
+        if (stat.st_dev, stat.st_ino) != (device, inode) || stat.st_uid != 0 {
+            return Err((
+                1,
+                "the directory of the step is not the one the helper opened".to_owned(),
+            ));
+        }
+        Ok(())
+    };
+    let step = match step {
+        Step::Volume(step) => step,
+        Step::Release(step) => {
+            let root = files::open_root(&step.root).map_err(failed)?;
+            same(&root, step.device, step.inode)?;
+            return tools
+                .device(&root)
+                .and_then(|device| tools.limit(&device, step.project_id, 0))
+                .map_err(no_quota);
+        }
+    };
+    let name = OsString::from(step.volume_id.to_string());
+    let root = files::open_root(&step.root).map_err(failed)?;
+    let dir = files::open_dir(&root, &name).map_err(failed)?;
+    same(&dir, step.device, step.inode)?;
+    if let Some(quota) = step.quota {
+        // The limit before the project id: the directory never has a
+        // project without a limit.
+        tools
+            .device(&dir)
+            .and_then(|device| tools.limit(&device, quota.project_id, quota.bytes))
+            .map_err(no_quota)?;
+        if quota.assign {
+            tools.assign(&dir, quota.project_id).map_err(no_quota)?;
+        }
+    }
+    // Last: the owner and the mode are what makes it a volume, so a step
+    // that ends before this leaves none.
+    if let Some(gid) = step.gid {
+        files::give_volume(&dir, &name, gid).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// The directory `<volumes_dir>`, opened part by part: from the data
+/// directory when it lies inside, else from `/`. No link is followed, so
+/// nobody who can write to one of its parents chooses another directory.
+/// `None` when it is not there and `create` is false.
+fn open_volumes_dir(policy: &Policy, create: bool) -> files::Result<Option<OwnedFd>> {
+    let volumes = policy.layout.volumes_dir();
+    let data = policy.layout.data_dir();
+    let opened = match lexical(&volumes).strip_prefix(lexical(data)) {
+        Ok(inside) => files::open_root(data).and_then(|mut dir| {
+            for part in inside.iter() {
+                dir = if create {
+                    files::ensure_dir(&dir, part, policy.hub, 0o700)?
+                } else {
+                    files::open_dir(&dir, part)?
+                };
+            }
+            Ok(dir)
+        }),
+        Err(_) => files::open_root(Path::new("/")).and_then(|mut dir| {
+            for part in lexical(&volumes).iter().skip(1) {
+                dir = files::open_dir(&dir, part)?;
+            }
+            Ok(dir)
+        }),
+    };
+    match opened {
+        Ok(dir) => Ok(Some(dir)),
+        Err(FileError::NotFound(_)) if !create => Ok(None),
+        Err(FileError::NotFound(why)) => Err(FileError::Failed(format!(
+            "`storage.volumes_dir` is not there ({why}); make the directory, and name it in \
+             `ReadWritePaths=` of openseat-helper.service"
+        ))),
+        Err(FileError::Refused(why)) => Err(FileError::Refused(format!(
+            "`storage.volumes_dir` cannot be used: {why}; name the directory itself, with no \
+             link in its path"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// The directory of this kind's volumes, `<volumes_dir>/systemd`: root's,
+/// and only root can write to it.
+fn open_kind_dir(policy: &Policy, create: bool) -> files::Result<Option<OwnedFd>> {
+    let Some(volumes) = open_volumes_dir(policy, create)? else {
+        return Ok(None);
+    };
+    let name = OsStr::new(KIND_DIR);
+    let root = if create {
+        files::ensure_dir(&volumes, name, Helper::ROOT, 0o700)?
+    } else {
+        match files::open_dir(&volumes, name) {
+            Ok(root) => root,
+            Err(FileError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    };
+    let stat = files::stat_fd(&root)?;
+    if stat.st_uid != 0 || stat.st_mode & 0o022 != 0 {
+        return Err(FileError::Refused(format!(
+            "`{}` is not a directory of root that only root can write to; the helper makes it \
+             itself",
+            policy.layout.volumes_dir().join(KIND_DIR).display()
+        )));
+    }
+    Ok(Some(root))
+}
+
+/// The group of what `stat` shows, when it is a volume this helper made:
+/// a directory of root and of a group of `isolation.volume_gids`, mode
+/// 2770.
+fn volume_group(policy: &Policy, stat: &Stat) -> Option<u32> {
+    (FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        && stat.st_uid == 0
+        && stat.st_mode & 0o7777 == VOLUME_MODE
+        && policy.is_volume_gid(stat.st_gid))
+    .then_some(stat.st_gid)
+}
+
+/// Writes the group record of every volume again, for
+/// `request::restore_accounts`; call with the lock on the accounts held.
+/// Returns what could not be done.
+pub(crate) fn restore_groups(policy: &Policy) -> Vec<String> {
+    let read = || match open_kind_dir(policy, false)? {
+        Some(root) => Ok((true, files::entries(&root)?)),
+        // Not made, or not mounted yet: no record is taken for a left one.
+        None => Ok((false, Vec::new())),
+    };
+    let (has_directory, entries) = match read() {
+        Ok(entries) => entries,
+        Err::<_, FileError>(e) => {
+            return vec![format!("the groups of volumes are not written again: {e}")];
+        }
+    };
+    let held = entries.iter().map(|(_, stat)| stat.st_gid).collect();
+    let mut problems = Vec::new();
+    if has_directory && let Err(e) = drop_stale_groups(policy, &held) {
+        problems.push(format!("the groups of removed volumes stay: {e}"));
+    }
+    // An error here is also reported for the accounts of spaces.
+    let dynamic = ids::dynamic_ids(&policy.dynamic_uid_dir).unwrap_or_default();
+    for (name, stat) in entries {
+        let Some(gid) = volume_group(policy, &stat) else {
+            continue;
+        };
+        let volume = name.to_string_lossy();
+        if dynamic.contains(&gid) {
+            problems.push(format!(
+                "systemd has given id {gid}, the group of volume {volume}, to a dynamic user; \
+                 stop that service, and choose `isolation.volume_gids` outside 61184 to 65519"
+            ));
+        }
+        if let Err(e) = users::ensure_volume_group(&policy.userdb, policy.layout.prefix(), gid) {
+            problems.push(format!("volume {volume}: {e}"));
+        }
+    }
+    problems
+}
+
+/// Removes the group records of this prefix that no volume and no process
+/// holds, as a helper that was killed leaves them: a small range would run
+/// out of groups until the next reboot. `held` are the groups of the
+/// directories. Call with the lock on the accounts held.
+fn drop_stale_groups(policy: &Policy, held: &BTreeSet<u32>) -> Result<(), String> {
+    let prefix = policy.layout.prefix();
+    let left: Vec<u32> = users::volume_groups(&policy.userdb, prefix)
+        .into_iter()
+        .filter(|gid| !held.contains(gid))
+        .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    let processes = policy.processes()?;
+    for gid in left {
+        if processes.holder(gid).is_none() {
+            users::remove_volume_group(&policy.userdb, prefix, gid);
+        }
+    }
+    Ok(())
+}
+
+fn unknown(id: VolumeId, why: &str) -> Refusal {
+    Refusal::new(
+        HelperErrorCode::VolumeUnknown,
+        format!("volume {id} is not one this helper made: {why}"),
+    )
+}
+
+fn no_quota(why: impl std::fmt::Display) -> Refusal {
+    Refusal::new(
+        HelperErrorCode::VolumeQuotaUnavailable,
+        format!("a project quota cannot be set in `storage.volumes_dir`: {why}"),
+    )
+}
+
+/// The volumes of the `systemd` kind of one helper.
+pub struct Volumes<'a> {
+    helper: &'a Helper,
+    /// `<volumes_dir>/systemd`, or nothing where no volume was made yet.
+    root: Option<OwnedFd>,
+}
+
+impl Helper {
+    /// The volumes, to look at or to change those that are there.
+    pub fn volumes(&self) -> Done<Volumes<'_>> {
+        Ok(Volumes {
+            helper: self,
+            root: open_kind_dir(&self.policy, false)?,
+        })
+    }
+}
+
+impl Volumes<'_> {
+    /// Takes the volume for a change. Busy while another request has it.
+    fn take(&self, id: VolumeId) -> Done<Taken<'_>> {
+        let work = &self.helper.volume_work;
+        if !lock(&work.busy).insert(id) {
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
+                format!("another request works on volume {id}; ask again when it is done"),
+            ));
+        }
+        Ok(Taken(work, id))
+    }
+
+    /// Makes a volume with a group of its own, and with a project quota of
+    /// `quota` bytes when it is `hard`. A failure leaves nothing.
+    pub fn create(&self, id: VolumeId, quota: u64, hard: bool) -> Done<Made> {
+        let _taken = self.take(id)?;
+        let _making = lock(&self.helper.volume_work.making);
+        let policy = &self.helper.policy;
+        if policy.volume_gids.is_none() {
+            return Err(Refusal::new(
+                HelperErrorCode::VolumeNoGid,
+                "`isolation.volume_gids` is not set, so there are no groups for volumes; \
+                 choose a range nothing on this host uses, for example [70000, 70999]",
+            ));
+        }
+        let root = open_kind_dir(policy, true)?
+            .ok_or_else(|| Refusal::failed("the directory of volumes was not made"))?;
+        let name = OsString::from(id.to_string());
+        let exists = || {
+            Refusal::new(
+                HelperErrorCode::VolumeExists,
+                format!("there is a volume {id} already"),
+            )
+        };
+        if files::stat_at(&root, &name)?.is_some() {
+            return Err(exists());
+        }
+        let quota = match hard {
+            true => Some(StepQuota {
+                project_id: self.free_project(&root)?,
+                bytes: quota,
+                assign: true,
+            }),
+            false => None,
+        };
+        let gid = self.free_group(&root)?;
+        // Until the step is done the directory is root's alone.
+        let dir = match files::create_dir(&root, &name, Helper::ROOT, 0o700) {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.forget_group(gid);
+                // Another node of a cluster was first.
+                return Err(match e {
+                    FileError::Refused(_) => exists(),
+                    e => e.into(),
+                });
+            }
+        };
+        match self.finish(&root, &dir, id, gid, quota) {
+            Ok(()) => Ok(Made {
+                gid,
+                project_id: quota.map(|q| q.project_id),
+            }),
+            Err(mut refusal) => {
+                if let Err(e) = files::remove_tree(&root, &name) {
+                    refusal
+                        .message
+                        .push_str(&format!("; what was made of it is still there: {e}"));
+                }
+                self.forget_group(gid);
+                if let Some(quota) = quota {
+                    self.release(&root, id, quota.project_id);
+                }
+                Err(refusal)
+            }
+        }
+    }
+
+    /// Makes the empty directory the volume of `gid`, and checks it.
+    fn finish(
+        &self,
+        root: &OwnedFd,
+        dir: &OwnedFd,
+        id: VolumeId,
+        gid: u32,
+        quota: Option<StepQuota>,
+    ) -> Done<()> {
+        self.step_on(dir, id, Some(gid), quota)?;
+        if volume_group(&self.helper.policy, &files::stat_fd(dir)?) != Some(gid) {
+            return Err(Refusal::failed(format!(
+                "the step of volume {id} ended and its directory is not {gid}'s with mode 2770"
+            )));
+        }
+        if let Some(quota) = quota {
+            // Read by the helper itself, whatever the step said.
+            let name = id.to_string();
+            let found = self
+                .helper
+                .policy
+                .quota_tools
+                .projects(root, &[&name])
+                .map_err(no_quota)?;
+            if found != BTreeSet::from([quota.project_id]) {
+                return Err(no_quota(format!(
+                    "the step of volume {id} ended and its directory has not project {}",
+                    quota.project_id
+                )));
+            }
+        }
+        // Two nodes of a cluster can choose the same group at once: each
+        // sees the other's directory now, and neither keeps it.
+        let name = OsString::from(id.to_string());
+        if files::entries(root)?
+            .iter()
+            .any(|(other, stat)| *other != name && stat.st_gid == gid)
+        {
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
+                format!("another volume was given group {gid} at the same moment; ask again"),
+            ));
+        }
+        // `restore-accounts` in another process may have taken the record,
+        // written before the directory was there, for one that was left.
+        let policy = &self.helper.policy;
+        let _accounts = self
+            .helper
+            .lock_accounts(&format!("writing the group of volume group {gid}"))?;
+        users::ensure_volume_group(&policy.userdb, policy.layout.prefix(), gid)
+            .map_err(Refusal::failed)
+    }
+
+    /// Sets another quota on a volume that has a project quota.
+    pub fn resize(&self, id: VolumeId, quota: u64) -> Done<()> {
+        let _taken = self.take(id)?;
+        let (dir, _) = self.open(id)?;
+        let policy = &self.helper.policy;
+        policy.quota_tools.device(&dir).map_err(no_quota)?;
+        let project = policy
+            .quota_tools
+            .projects(&dir, &["."])
+            .map_err(no_quota)?
+            .into_iter()
+            .find(|project| policy.is_volume_project(*project))
+            .ok_or_else(|| {
+                no_quota(format!(
+                    "volume {id} has no project id of `storage.project_ids`, so its quota is \
+                     only measured"
+                ))
+            })?;
+        self.step_on(
+            &dir,
+            id,
+            None,
+            Some(StepQuota {
+                project_id: project,
+                bytes: quota,
+                assign: false,
+            }),
+        )
+    }
+
+    /// Counts what a volume holds. One measure at a time. `stop` is asked
+    /// before each entry, and ends it: the caller has gone. It also ends
+    /// after [`VolumeLimits::walk`].
+    pub fn measure(&self, id: VolumeId, stop: &dyn Fn() -> bool) -> Done<Measured> {
+        let Ok(_measuring) = self.helper.volume_work.measuring.try_lock() else {
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
+                "another volume is being measured; ask again when it is done",
+            ));
+        };
+        let (dir, gid) = self.open(id)?;
+        let limits = self.helper.policy.volume_limits;
+        measure_tree(dir, gid, limits.linked, &until(limits.walk, stop))
+    }
+
+    /// Removes a volume with everything in it, or what a failure left of
+    /// one, its group record and the limit of its project. Says whether
+    /// there was one. Busy while a process holds the volume's group: it
+    /// uses the volume. `stop` and [`VolumeLimits::walk`] end it as they
+    /// end a measure; a later removal goes on from there.
+    pub fn remove(&self, id: VolumeId, stop: &dyn Fn() -> bool) -> Done<bool> {
+        let _taken = self.take(id)?;
+        let Some(root) = &self.root else {
+            return Ok(false);
+        };
+        let name = OsString::from(id.to_string());
+        let Some(stat) = files::stat_at(root, &name)? else {
+            return Ok(false);
+        };
+        let policy = &self.helper.policy;
+        let gid = volume_group(policy, &stat);
+        if let Some(gid) = gid
+            && let Some((pid, place)) = self.helper.processes()?.holder(gid)
+        {
+            let place = match place {
+                ids::Place::Unit(unit) => format!("in `{unit}`"),
+                _ => "in no unit".to_owned(),
+            };
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
+                format!(
+                    "process {pid} ({place}) holds group {gid} of volume {id}; stop what uses \
+                     the volume and ask again"
+                ),
+            ));
+        }
+        let project = self.project_of(root, id, &stat);
+        let until = until(policy.volume_limits.walk, stop);
+        if let Some(removal) = files::remove_tree_until(root, &name, &until)? {
+            self.helper.note_removal(&format!("volume {id}"), &removal);
+        }
+        // Last: while the directory is there its group is the volume's.
+        if let Some(gid) = gid {
+            self.forget_group(gid);
+        }
+        if let Some(project) = project {
+            let _making = lock(&self.helper.volume_work.making);
+            self.release(root, id, project);
+        }
+        Ok(true)
+    }
+
+    /// The project of a volume that is there, when it is one of the range.
+    /// One that cannot be read is logged: its limit stays then, and is set
+    /// anew when the project is given again.
+    fn project_of(&self, root: &OwnedFd, id: VolumeId, stat: &Stat) -> Option<u32> {
+        let policy = &self.helper.policy;
+        policy.project_ids?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+            || policy.quota_tools.device(root).is_err()
+        {
+            return None;
+        }
+        match policy.quota_tools.projects(root, &[&id.to_string()]) {
+            Ok(found) => found
+                .into_iter()
+                .find(|project| policy.is_volume_project(*project)),
+            Err(why) => {
+                self.note_failed(format!("the project of volume {id} is not known: {why}"));
+                None
+            }
+        }
+    }
+
+    /// Takes the limit of `project` away, through a step, unless a volume
+    /// has it. A failure is logged and is not the caller's: the limit is
+    /// set anew before the project is given to another volume. Call while
+    /// no volume is made.
+    fn release(&self, root: &OwnedFd, id: VolumeId, project: u32) {
+        let released = || -> Done<()> {
+            if self.used_projects(root)?.contains(&project) {
+                return Ok(());
+            }
+            let stat = files::stat_fd(root)?;
+            self.step(
+                id,
+                &Step::Release(StepRelease {
+                    root: self.helper.policy.layout.volumes_dir().join(KIND_DIR),
+                    device: stat.st_dev,
+                    inode: stat.st_ino,
+                    project_id: project,
+                }),
+            )
+        };
+        if let Err(refusal) = released() {
+            self.note_failed(format!(
+                "the limit of project {project}, of removed volume {id}, stays: {}",
+                refusal.message
+            ));
+        }
+    }
+
+    fn note_failed(&self, message: String) {
+        self.helper.log.write(&Record::new(Event::Failed, message));
+    }
+
+    /// The volume as an open directory, with the group it belongs to.
+    /// Unknown when this helper did not make it: a link, or a directory
+    /// that is not root's, of a group outside `isolation.volume_gids` or of
+    /// another mode than 2770.
+    pub fn open(&self, id: VolumeId) -> Done<(OwnedFd, u32)> {
+        let Some(root) = &self.root else {
+            return Err(unknown(id, "there is no volume yet"));
+        };
+        let dir = files::open_dir(root, OsStr::new(&id.to_string())).map_err(|e| match e {
+            FileError::NotFound(_) => unknown(id, "it has no directory"),
+            FileError::Refused(why) => unknown(id, &why),
+            e => e.into(),
+        })?;
+        let gid = volume_group(&self.helper.policy, &files::stat_fd(&dir)?).ok_or_else(|| {
+            unknown(
+                id,
+                "its directory is not root's, or not of a group of `isolation.volume_gids`, or \
+                 has not mode 2770",
+            )
+        })?;
+        Ok((dir, gid))
+    }
+
+    /// Sets the quota of a volume of the `podman` entry `backend` (DL-17).
+    /// Only the name is checked in this release: the entry's ids, which the
+    /// directory must belong to, come with volumes on `podman` (GX4), and
+    /// until then nothing is changed there.
+    pub fn quota_of(&self, backend: &str, id: VolumeId, _quota: u64) -> Done<()> {
+        if !self
+            .helper
+            .policy
+            .podman_backends
+            .iter()
+            .any(|b| b == backend)
+        {
+            return Err(unknown(
+                id,
+                &format!("the configuration has no `podman` backend `{backend}`"),
+            ));
+        }
+        Err(no_quota(
+            "this release of the helper sets none on the volumes of a `podman` backend",
+        ))
+    }
+
+    /// The lowest group of `isolation.volume_gids` that nothing uses: no
+    /// volume, no process (as its group or a supplementary one), no
+    /// dynamic user, no record and no account or group of the host. Its
+    /// record is written, which keeps it.
+    fn free_group(&self, root: &OwnedFd) -> Done<u32> {
+        let policy = &self.helper.policy;
+        let mut used: BTreeSet<u32> = files::entries(root)?
+            .iter()
+            .map(|(_, stat)| stat.st_gid)
+            .collect();
+        {
+            let _accounts = self
+                .helper
+                .lock_accounts("removing the groups of removed volumes")?;
+            drop_stale_groups(policy, &used).map_err(Refusal::refused)?;
+        }
+        used.extend(ids::dynamic_ids(&policy.dynamic_uid_dir).map_err(Refusal::failed)?);
+        let processes = self.helper.processes()?;
+        used.extend(processes.ids());
+        used.extend(processes.groups());
+        let (first, last) = policy.volume_gids.unwrap_or((1, 0));
+        let mut candidates = (first..=last).filter(|gid| *gid != 0 && !used.contains(gid));
+        loop {
+            let batch: Vec<u32> = candidates.by_ref().take(BATCH).collect();
+            if batch.is_empty() {
+                return Err(Refusal::new(
+                    HelperErrorCode::VolumeNoGid,
+                    "every group of `isolation.volume_gids` is in use; widen the range or \
+                     remove volumes",
+                ));
+            }
+            let named = ids::named(&policy.getent, &batch).map_err(Refusal::failed)?;
+            for gid in batch.into_iter().filter(|gid| !named.contains(gid)) {
+                // The choice itself is made under the lock every helper of
+                // the host takes; the questions above are not (C130(4)).
+                let _accounts = self
+                    .helper
+                    .lock_accounts(&format!("writing the group of volume group {gid}"))?;
+                if users::recorded(&policy.userdb, gid).is_some() {
+                    continue;
+                }
+                users::ensure_volume_group(&policy.userdb, policy.layout.prefix(), gid)
+                    .map_err(Refusal::failed)?;
+                // As for a space's id: the record first, then systemd's
+                // own list again (J1).
+                let dynamic = ids::dynamic_ids(&policy.dynamic_uid_dir);
+                if dynamic
+                    .as_ref()
+                    .is_ok_and(|dynamic| !dynamic.contains(&gid))
+                {
+                    return Ok(gid);
+                }
+                users::remove_volume_group(&policy.userdb, policy.layout.prefix(), gid);
+                dynamic.map_err(Refusal::failed)?;
+            }
+        }
+    }
+
+    /// Removes the record of a group whose volume is gone, also when the
+    /// lock on the accounts stays held: that is logged.
+    fn forget_group(&self, gid: u32) {
+        let policy = &self.helper.policy;
+        let _accounts = self
+            .helper
+            .lock_accounts(&format!("removing the group of volume group {gid}"))
+            .unwrap_or_else(|refusal| {
+                self.note_failed(refusal.message);
+                None
+            });
+        users::remove_volume_group(&policy.userdb, policy.layout.prefix(), gid);
+    }
+
+    /// The lowest id of `storage.project_ids` that no volume has, of any
+    /// kind. Call while no other volume is made.
+    fn free_project(&self, root: &OwnedFd) -> Done<u32> {
+        let policy = &self.helper.policy;
+        let Some((first, last)) = policy.project_ids else {
+            return Err(no_quota(
+                "`storage.project_ids` is not set; choose a range no project uses, for example \
+                 [500000, 500999]",
+            ));
+        };
+        policy.quota_tools.device(root).map_err(no_quota)?;
+        let used = self.used_projects(root)?;
+        (first..=last)
+            .find(|project| *project != 0 && !used.contains(project))
+            .ok_or_else(|| {
+                no_quota(
+                    "every id of `storage.project_ids` is in use; widen the range or remove \
+                     volumes",
+                )
+            })
+    }
+
+    /// The project ids of every volume of `volumes_dir`: of this kind and
+    /// of `podman/<backend>/<volume>`.
+    fn used_projects(&self, root: &OwnedFd) -> Done<BTreeSet<u32>> {
+        let policy = &self.helper.policy;
+        let names = |dir: &OwnedFd| -> Done<Vec<OsString>> {
+            Ok(files::entries(dir)?
+                .into_iter()
+                .filter(|(_, stat)| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+                .map(|(name, _)| name)
+                .collect())
+        };
+        let projects = |dir: &OwnedFd| -> Done<BTreeSet<u32>> {
+            let names = names(dir)?;
+            let volumes: Vec<&str> = names.iter().filter_map(|name| volume_name(name)).collect();
+            policy.quota_tools.projects(dir, &volumes).map_err(no_quota)
+        };
+        let mut used = projects(root)?;
+        if let Some(volumes) = open_volumes_dir(policy, false)? {
+            match files::open_dir(&volumes, OsStr::new("podman")) {
+                Ok(podman) => {
+                    for backend in names(&podman)? {
+                        used.extend(projects(&files::open_dir(&podman, &backend)?)?);
+                    }
+                }
+                Err(FileError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(used)
+    }
+
+    /// Runs `volume-step` on the open directory of a volume.
+    fn step_on(
+        &self,
+        dir: &OwnedFd,
+        id: VolumeId,
+        gid: Option<u32>,
+        quota: Option<StepQuota>,
+    ) -> Done<()> {
+        let stat = files::stat_fd(dir)?;
+        self.step(
+            id,
+            &Step::Volume(StepVolume {
+                root: self.helper.policy.layout.volumes_dir().join(KIND_DIR),
+                volume_id: id,
+                device: stat.st_dev,
+                inode: stat.st_ino,
+                gid,
+                quota,
+            }),
+        )
+    }
+
+    /// Runs one step in a unit of its own and waits for its end. However
+    /// this ends, the unit is stopped and gone, or was given the time to:
+    /// what the caller undoes next, no step does again.
+    fn step(&self, id: VolumeId, step: &Step) -> Done<()> {
+        let policy = &self.helper.policy;
+        let systemd = &*self.helper.systemd;
+        let json = serde_json::to_string(step)
+            .map_err(|e| Refusal::failed(format!("the step cannot be written: {e}")))?;
+        let unit = unit::volume_step(&policy.host, &policy.layout.volumes_dir(), id, json);
+        // Left by a helper that ended while it waited.
+        if systemd.status(&unit.name)?.is_some() {
+            drop(Ending(systemd, &unit.name));
+        }
+        let null = Helper::null()?;
+        let since = SystemTime::now();
+        // Before the start: systemd may start the unit and the answer be
+        // lost.
+        let ending = Ending(systemd, &unit.name);
+        systemd.start(
+            &unit,
+            Handles {
+                environment: None,
+                log: null.as_fd(),
+                null: null.as_fd(),
+            },
+        )?;
+        let deadline = Instant::now() + policy.volume_limits.step;
+        let status = loop {
+            let record = systemd.status(&unit.name)?;
+            match record.as_ref().map(|r| r.info.state) {
+                Some(UnitState::Exited) => return Ok(()),
+                Some(UnitState::Failed) => break record.and_then(|r| r.info.exit_code),
+                None => break None,
+                Some(_) if Instant::now() >= deadline => {
+                    return Err(Refusal::failed(format!(
+                        "the step of volume {id} did not end within {} s and was stopped",
+                        policy.volume_limits.step.as_secs().max(1)
+                    )));
+                }
+                Some(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        drop(ending);
+        let said = systemd
+            .journal(
+                &unit.name,
+                since.checked_sub(Duration::from_secs(1)).unwrap_or(since),
+            )
+            .into_iter()
+            .rfind(|line| line.starts_with("openseat-helper: "));
+        let why = said.unwrap_or_else(|| format!("`journalctl -u {}` says why", unit.name));
+        Err(if status == Some(i32::from(STEP_NO_QUOTA)) {
+            no_quota(why)
+        } else {
+            Refusal::failed(format!("the step of volume {id} failed: {why}"))
+        })
+    }
+}
+
+/// Stops a step's unit when dropped, waits until it is gone, and makes
+/// systemd forget it.
+struct Ending<'a>(&'a dyn Systemd, &'a str);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        let Self(systemd, unit) = self;
+        let _ = systemd.stop(unit);
+        let deadline = Instant::now() + STOP_WAIT;
+        // `Exited` alone is not the end: the unit stays so (it is
+        // `RemainAfterExit`) until its stop is done.
+        while let Ok(Some(record)) = systemd.status(unit)
+            && record.info.state != UnitState::Failed
+            && !(record.info.state == UnitState::Exited && record.settling)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = systemd.reset_failed(unit);
+    }
+}
+
+/// `stop`, or that `limit` from now is over.
+fn until(limit: Duration, stop: &dyn Fn() -> bool) -> impl Fn() -> bool + '_ {
+    let end = Instant::now() + limit;
+    move || stop() || Instant::now() >= end
+}
+
+/// Counts what is beneath the open directory `top`; see
+/// [`Volumes::measure`]. No link is followed and nothing on another file
+/// system is entered. Nothing is changed, so an entry that is gone or is
+/// swapped while the walk runs is left out.
+/// `max_linked` is [`VolumeLimits::linked`].
+fn measure_tree(
+    top: OwnedFd,
+    gid: u32,
+    max_linked: usize,
+    stop: &dyn Fn() -> bool,
+) -> Done<Measured> {
+    let read = |e: rustix::io::Errno| Refusal::failed(format!("the volume cannot be read: {e}"));
+    let device = files::stat_fd(&top)?.st_dev;
+    let mut measured = Measured::default();
+    // Files with several names, by inode.
+    let mut linked = HashSet::new();
+    // The open directories from the top down, on the heap: the content
+    // chooses how deep they go. Each with its path inside the volume.
+    let mut open = vec![(Dir::new(top).map_err(read)?, PathBuf::new())];
+    while let Some((dir, path)) = open.last_mut() {
+        if stop() {
+            return Err(Refusal::failed(
+                "the measure stopped before its end: it took too long, or the Hub's call ended",
+            ));
+        }
+        let Some(entry) = dir.next() else {
+            open.pop();
+            continue;
+        };
+        let entry = entry.map_err(read)?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name == "." || name == ".." {
+            continue;
+        }
+        let parent = dir.fd().map_err(read)?;
+        let Some(stat) = files::stat_at(parent, name)? else {
+            continue;
+        };
+        if stat.st_dev != device {
+            continue;
+        }
+        let path = path.join(name);
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind != FileType::Directory
+            && stat.st_nlink > 1
+            && linked.len() >= max_linked
+            && !linked.contains(&stat.st_ino)
+        {
+            return Err(Refusal::refused(format!(
+                "the volume has more than {max_linked} files with several names and cannot be \
+                 measured"
+            )));
+        }
+        let first = kind == FileType::Directory || stat.st_nlink < 2 || linked.insert(stat.st_ino);
+        if first {
+            measured.bytes = measured
+                .bytes
+                .saturating_add(u64::try_from(stat.st_blocks).unwrap_or(0) * 512);
+        }
+        if kind != FileType::Directory && first {
+            measured.files += 1;
+        }
+        // The group's bits where the entry is of the group, else those of
+        // everyone else.
+        let bits = if stat.st_gid == gid {
+            stat.st_mode >> 3
+        } else {
+            stat.st_mode
+        };
+        if kind != FileType::Symlink && bits & 0o6 == 0 {
+            measured.unshared += 1;
+            if measured.unshared_paths.len() < MAX_UNSHARED_PATHS {
+                measured.unshared_paths.push(shown(&path));
+            }
+        }
+        if kind != FileType::Directory {
+            continue;
+        }
+        if open.len() >= MAX_MEASURE_DEPTH {
+            return Err(Refusal::refused(format!(
+                "the volume has directories more than {MAX_MEASURE_DEPTH} levels deep and \
+                 cannot be measured"
+            )));
+        }
+        let parent = open
+            .last()
+            .map(|(dir, _)| dir.fd())
+            .transpose()
+            .map_err(read)?;
+        let Some(parent) = parent else { break };
+        let name = path.file_name().unwrap_or_default();
+        files::reach(files::Point::BeforeOpen, name)?;
+        match rustix::fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(child) if files::stat_fd(&child)?.st_dev == device => {
+                open.push((Dir::new(child).map_err(read)?, path));
+            }
+            Ok(_) => {}
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            }
+            Err(e) => return Err(read(e)),
+        }
+    }
+    Ok(measured)
+}
+
+/// A path the content chose, as text: control characters replaced, cut at
+/// [`MAX_SHOWN_PATH`].
+fn shown(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .take(MAX_SHOWN_PATH)
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A directory swapped for a link between the look at it and its
+    /// opening: nothing behind the link is counted.
+    #[test]
+    fn a_directory_swapped_right_before_it_is_opened_is_not_measured() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("file"), b"x").unwrap();
+        let top = dir.path().join("t");
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, inside) = (swapped.clone(), top.join("sub"));
+        files::hook::set(move |_, _| {
+            if !seen.replace(true) {
+                std::fs::remove_dir(&inside).unwrap();
+                symlink(&outside, &inside).unwrap();
+            }
+            Ok(())
+        });
+        let measured = measure_tree(files::open_root(&top).unwrap(), 1, 10, &|| false).unwrap();
+        assert!(swapped.get(), "the hook ran");
+        assert_eq!(measured.files, 0, "the link was followed");
+    }
+
+    #[test]
+    fn what_the_programs_print_is_read_strictly() {
+        assert_eq!(
+            parse_project("500001 ---------P---- a b"),
+            Some((500_001, "---------P----", "a b"))
+        );
+        assert_eq!(
+            parse_project("    0 -------- ."),
+            Some((0, "--------", "."))
+        );
+        for bad in ["", "x - a", "-1 - a", "1 -", "lsattr: failed"] {
+            assert_eq!(parse_project(bad), None, "{bad}");
+        }
+        let head = "Project,BlockStatus,FileStatus,BlockUsed,BlockSoftLimit,BlockHardLimit,\
+                    BlockGrace,FileUsed,FileSoftLimit,FileHardLimit,FileGrace\n";
+        let line = "#7,ok,ok,4,0,977,0,1,0,1024,0\n";
+        assert_eq!(parse_limits(&format!("{head}{line}"), 7), Some((977, 1024)));
+        assert_eq!(parse_limits(&format!("{head}{line}"), 77), Some((0, 0)));
+        assert_eq!(parse_limits(&format!("{line}{line}"), 7), None);
+        assert_eq!(parse_limits("#7,ok,ok,4,0,977,0", 7), None);
+    }
+
+    #[test]
+    fn the_limit_of_inodes_follows_the_size() {
+        assert_eq!(hard_limits(0), (0, 0));
+        assert_eq!(hard_limits(1), (1, QUOTA_MIN_INODES));
+        assert_eq!(hard_limits(16 * 1024 * 1024), (16 * 1024, 1024));
+        assert_eq!(hard_limits(1 << 30), (1 << 20, 65_536));
+        assert_eq!(hard_limits((1 << 30) + 1), ((1 << 20) + 1, 65_537));
+        assert_eq!(hard_limits(1 << 60), (1 << 50, 1 << 46));
+    }
+}

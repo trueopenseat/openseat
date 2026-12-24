@@ -54,6 +54,10 @@ ProtectSystem=strict
 # there, which libnss-systemd makes visible.
 # /run/openseat-netns: where the network namespaces of instances are bound,
 # and the resolver file instances see. Root's, not the Hub's.
+# A `storage.volumes_dir` outside /var/lib/openseat needs a drop-in with
+# `ReadWritePaths=<that directory>`. Nothing else is for volumes here: what
+# this sandbox refuses, a directory's set-group-ID bit and a quota, is done
+# by a short unit of its own, openseat-v-<volume>.service.
 ReadWritePaths=/var/lib/openseat /run/openseat /run/userdb /run/openseat-netns
 ProtectHome=yes
 PrivateTmp=yes

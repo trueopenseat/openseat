@@ -8,7 +8,12 @@
 //! openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] probe-inside ROLE [KEY=VALUE]...
 //! openseat-helper restore-accounts [--config FILE] [--hub-user NAME]
+//! openseat-helper volume-step JSON
 //! ```
+//!
+//! `volume-step` does the one step of a volume that the helper's own unit
+//! may not; the helper starts it itself, in a unit of its own; see
+//! `volumes`.
 //!
 //! `restore-accounts` writes the account of every id the helper's data
 //! holds and exits; `openseat-helper-accounts.service` runs it early in the
@@ -98,7 +103,8 @@ const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--h
      [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- \
      COMMAND [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] probe-inside ROLE \
      [KEY=VALUE]...\n       openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- \
-     COMMAND [ARGUMENT]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME]";
+     COMMAND [ARGUMENT]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME]\n       \
+     openseat-helper volume-step JSON";
 
 struct Options {
     config: PathBuf,
@@ -481,6 +487,26 @@ fn main() -> ExitCode {
             ));
         }
         return ExitCode::from(openseat_helper::probe::run_inside(&arguments));
+    }
+    if args
+        .peek()
+        .is_some_and(|a| a == openseat_helper::volumes::STEP_COMMAND)
+    {
+        args.next();
+        let (Some(json), None) = (args.next(), args.next()) else {
+            eprintln!("openseat-helper: `volume-step` takes one JSON text\n{USAGE}");
+            return ExitCode::from(2);
+        };
+        return match openseat_helper::volumes::run_step(
+            &json.to_string_lossy(),
+            &openseat_helper::volumes::QuotaTools::default(),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((status, why)) => {
+                eprintln!("openseat-helper: {why}");
+                ExitCode::from(status)
+            }
+        };
     }
     if args.peek().is_some_and(|a| a == "restore-accounts") {
         args.next();
