@@ -140,7 +140,7 @@ uid_range = [61184, 65519]
 # Group ids the helper may give to volumes: first and last. No default:
 # without it there are no volumes on systemd. Outside uid_range, every
 # group of the host and every range of /etc/subgid.
-# volume_gids = [300000, 300999]
+# volume_gids = [70000, 70999]
 # Protections that must be present. Shorten only on a development machine.
 require = [
     "fs_isolation",

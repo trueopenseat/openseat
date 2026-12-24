@@ -1214,6 +1214,30 @@ fn a_range_that_includes_root_or_an_account_is_refused_at_start() {
     assert!(err.contains("is root"), "{err}");
 }
 
+/// The helper looks for volumes where the configuration puts them.
+#[test]
+fn the_helpers_layout_has_the_configured_directory_of_volumes() {
+    let volumes_dir = |more: &str| {
+        let text = CONFIG.replace("DATA", "/var/lib/openseat") + more;
+        let config = HubConfig::parse(&text).unwrap();
+        Policy::from_config(
+            &config,
+            Path::new("/run/openseat"),
+            &accounts(),
+            "openseat",
+            host(),
+        )
+        .unwrap()
+        .layout
+        .volumes_dir()
+    };
+    assert_eq!(volumes_dir(""), Path::new("/var/lib/openseat/volumes"));
+    assert_eq!(
+        volumes_dir("[storage]\nvolumes_dir = \"/data/volumes\"\n"),
+        Path::new("/data/volumes")
+    );
+}
+
 /// `CONFIG` with the testing backend as its only backend.
 fn testing_backend_config(data: &str) -> String {
     format!(

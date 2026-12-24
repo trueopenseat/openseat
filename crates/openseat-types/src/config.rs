@@ -4,6 +4,7 @@
 use crate::api::meta::ContentMode;
 use crate::dashboard::DashboardConfig;
 use crate::domain::{CustomDomains, DEFAULT_RESERVED_LABELS};
+use crate::paths::lexical;
 use crate::settings::{Network, Nodes, OperatorLimits, ServerDefaults, check_env_name};
 use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
@@ -3700,14 +3701,15 @@ impl HubConfig {
                 &format!("`{}` must not contain `..`", dir.display()),
             )?;
             // A step with root's rights writes in this directory (GX-25), so
-            // it is never one that holds the Hub's own files.
+            // it is never one that holds the Hub's own files. The other keys
+            // may contain `..`, so all are compared after it is resolved.
             for (other, held) in [
                 ("server.data_dir", Some(&self.server.data_dir)),
                 ("server.keys_dir", Some(&self.server.keys_dir)),
                 ("server.state_dir", self.server.state_dir.as_ref()),
             ] {
                 ensure(
-                    !held.is_some_and(|held| held.starts_with(dir)),
+                    !held.is_some_and(|held| lexical(held).starts_with(dir)),
                     key,
                     &format!(
                         "`{}` is {other} or holds it; choose a directory for volumes alone",
@@ -3716,11 +3718,23 @@ impl HubConfig {
                 )?;
             }
             ensure(
-                !dir.starts_with(&self.server.keys_dir),
+                !dir.starts_with(lexical(&self.server.keys_dir)),
                 key,
                 &format!(
                     "`{}` lies in server.keys_dir; choose a directory for volumes alone",
                     dir.display()
+                ),
+            )?;
+            let data = lexical(&self.server.data_dir);
+            let own = data.join(crate::paths::VOLUMES_DIR_NAME);
+            ensure(
+                !dir.starts_with(&data) || dir.starts_with(&own),
+                key,
+                &format!(
+                    "`{}` lies in server.data_dir among the Hub's own files; inside it only \
+                     `{}` or a directory below that can hold volumes",
+                    dir.display(),
+                    own.display()
                 ),
             )?;
         }
@@ -4111,7 +4125,7 @@ impl HubConfig {
                 low <= high,
                 key,
                 "the first id must not be higher than the last: give the lower one first, for \
-                 example [300000, 300999]",
+                 example [70000, 70999]",
             )?;
             ensure(
                 low >= 1000,
@@ -7806,7 +7820,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(bounds.volume_quota, ByteSize::from_bytes(0));
 
         // Every key set, and written back.
-        let text = with("isolation", "volume_gids = [300000, 300999]")
+        let text = with("isolation", "volume_gids = [70000, 70999]")
             + r#"
 [storage]
 volumes_dir = "/data/volumes"
@@ -7825,7 +7839,7 @@ max_volumes = 100
 volume_quota = "200GiB"
 "#;
         let config = HubConfig::parse(&text).unwrap();
-        assert_eq!(config.isolation.volume_gids, Some([300_000, 300_999]));
+        assert_eq!(config.isolation.volume_gids, Some([70_000, 70_999]));
         assert_eq!(config.volumes_dir(), Path::new("/data/volumes"));
         assert_eq!(config.storage.project_ids, Some([500_000, 500_999]));
         assert_eq!(config.galaxies.reserved_names, ["finance"]);
@@ -7877,6 +7891,18 @@ volume_quota = "200GiB"
                 "volumes_dir = \"/etc/openseat/keys/v\"",
                 "storage.volumes_dir",
                 "server.keys_dir",
+            ),
+            (
+                "storage",
+                "volumes_dir = \"/var/lib/openseat/spaces\"",
+                "storage.volumes_dir",
+                "/var/lib/openseat/volumes",
+            ),
+            (
+                "storage",
+                "volumes_dir = \"/var/lib/openseat/volumes2\"",
+                "storage.volumes_dir",
+                "/var/lib/openseat/volumes",
             ),
             (
                 "storage",
@@ -7944,8 +7970,48 @@ volume_quota = "200GiB"
                 part,
             );
         }
-        for good in ["[61000, 61183]", "[65520, 65533]", "[300000, 300000]"] {
+        for good in [
+            "[61000, 61183]",
+            "[65520, 65533]",
+            "[70000, 70999]",
+            "[300000, 300000]",
+        ] {
             HubConfig::parse(&with("isolation", &format!("volume_gids = {good}"))).unwrap();
+        }
+    }
+
+    /// `volumes_dir` is compared with the Hub's directories after `..` in
+    /// their paths is resolved, and inside the data directory it is only
+    /// `volumes` or a path below it.
+    #[test]
+    fn the_volumes_directory_is_never_among_the_hubs_own_files() {
+        let mut config = HubConfig::parse(MINIMAL).unwrap();
+        config.server.data_dir = "/var/lib/x/../openseat".into();
+        config.server.keys_dir = "/etc/x/../openseat/keys".into();
+        config.server.state_dir = Some("/srv/x/../state".into());
+        let mut check = |dir: &str| {
+            config.storage.volumes_dir = Some(dir.into());
+            config.validate_storage().map_err(|e| e.message)
+        };
+        for bad in [
+            "/var/lib/openseat",
+            "/var/lib/openseat/spaces/v",
+            "/var/lib/openseat/volumes2",
+            "/etc/openseat",
+            "/etc/openseat/keys/v",
+            "/srv/state",
+        ] {
+            let message = check(bad).expect_err(bad);
+            assert!(message.contains(bad), "{message}");
+        }
+        for good in [
+            "/var/lib/openseat/volumes",
+            "/var/lib/openseat/volumes/",
+            "/var/lib/openseat/volumes/a/b",
+            "/var/lib/x/volumes",
+            "/data/volumes",
+        ] {
+            check(good).unwrap_or_else(|e| panic!("{good}: {e}"));
         }
     }
 

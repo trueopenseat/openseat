@@ -36,6 +36,24 @@ pub const VOLUMES_DIR_NAME: &str = "volumes";
 /// (systemd backend). Nothing outside the unit can reach it.
 pub const BUILD_RELAY_PORT: u16 = 3128;
 
+/// `path` with `.` left out and `..` resolved in its text alone: no link is
+/// looked at. For comparing the paths of a configuration.
+pub fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            // At the root, `..` stays at the root: `pop` does nothing there.
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
 /// The directories of one Hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
