@@ -7,8 +7,9 @@
 //   hub        the Hub's origin
 //   dashboard  the dashboard's origin
 //   admin      the session cookie, "name=value", of an administrator who owns
-//              the spaces `service` and `job`
+//              the spaces `service` and `job` and has an API token
 //   reader     the session cookie of a person with no space
+//   other      the name of that person
 //   service    the name of a service space with a version and a deployment
 //   job        the name of a job space with a run
 'use strict';
@@ -19,7 +20,7 @@ const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 const AXE = fs.readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
-const ADMIN_PARTS = ['users', 'groups', 'integrations', 'backends', 'nodes', 'images', 'types', 'events', 'status'];
+const ADMIN_PARTS = ['users', 'groups', 'roles', 'integrations', 'backends', 'nodes', 'images', 'types', 'events', 'status'];
 
 const INSTANCE = '3f2a19c0-1111-4222-8333-444455556666';
 
@@ -167,6 +168,39 @@ run([], async (browser, out, step) => {
         await go(page, '#/spaces/' + input.service + '/integrations');
         await page.getByText('Attach an integration', { exact: true }).click();
         await axe('#/spaces/service/integrations (attach form)');
+        // The person's tokens, and what one of them can do now.
+        await seen('#/tokens');
+        await page.getByText('What it can do now', { exact: true }).first().click();
+        await page.locator('#view details li').first().waitFor();
+        await settle(page);
+        await axe('#/tokens (what it can do now)');
+        // The Roles screens: a role with its form, a locked one, the form of a
+        // server role, and the form of a space role with the Hub's refusal of
+        // the name.
+        await seen('#/admin/roles/space/viewer');
+        await page.getByText('Edit', { exact: true }).click();
+        await axe('#/admin/roles/space/viewer (edit)');
+        await seen('#/admin/roles/server/admin');
+        await go(page, '#/admin/roles');
+        await page.getByText('Create a server role', { exact: true }).click();
+        await axe('#/admin/roles (create a server role)');
+        await go(page, '#/tokens');
+        await go(page, '#/admin/roles');
+        await page.getByText('Create a space role', { exact: true }).click();
+        const form = page.locator('#view details').filter({ has: page.locator('#space-role-name') });
+        await page.locator('#space-role-name').fill('Deployer');
+        await form.getByRole('button', { name: 'Review the change', exact: true }).click();
+        await form.locator('.problem').waitFor();
+        await axe('#/admin/roles (create a space role, refused)');
+        // The pickers: the role of an access rule, and the role of an account.
+        await go(page, '#/spaces/' + input.service + '/access');
+        await page.getByText('Give a user or a group a role', { exact: true }).click();
+        await page.locator('#access-role-viewer').waitFor();
+        await axe('#/spaces/service/access (give a role)');
+        await go(page, '#/admin/users');
+        await page.getByRole('button', { name: 'Change the role of ' + input.other, exact: true }).click();
+        await page.locator('#role-viewer').waitFor();
+        await axe('#/admin/users (change the role)');
         await seen('#/nowhere');
         await seen('#/spaces/not-there');
       });
