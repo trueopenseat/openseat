@@ -7621,7 +7621,7 @@ fn a_volume_covers_nothing_the_hub_or_a_program_uses() {
         openseat_types::paths::Layout::new(data, run).with_volumes_dir(volumes)
     };
     type Change = Box<dyn FnOnce(&mut Policy)>;
-    let away = "/srv/x";
+    let away = "/var/lib/other";
     let cases: [(&str, Change); 6] = [
         (
             "data directory",

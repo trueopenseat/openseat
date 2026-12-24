@@ -989,7 +989,10 @@ mod tests {
 
         // Beside the directories of the Hub and of its programs.
         let beside = |target: &str, own: &str| {
-            check_targets_beside(&mounts(&["/mnt/z", target]), &["/srv".into(), own.into()])
+            check_targets_beside(
+                &mounts(&["/mnt/z", target]),
+                &["/var/lib/other".into(), own.into()],
+            )
         };
         for (target, own) in [
             ("/mnt/data", "/mnt/data"),
