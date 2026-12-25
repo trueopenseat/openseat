@@ -1,4 +1,4 @@
-//! `admin roles`: the roles of the server and of spaces, and the
+//! `admin roles`: the roles of the server, of spaces and of galaxies, and the
 //! permission catalogue they are made from (design `roles.md`, §8).
 
 use super::{Ctx, parse_word};
@@ -17,23 +17,23 @@ pub enum RolesCommand {
     /// List the roles, with how many permissions each holds and who holds
     /// it.
     List {
-        /// Only roles of this kind: server or space.
+        /// Only roles of this kind: server, space or galaxy.
         #[arg(long, value_parser = parse_word::<RoleKind>)]
         kind: Option<RoleKind>,
     },
     /// Show one role: its permissions with their descriptions, its reach
-    /// and every-space role, and who holds it.
+    /// and every-space role or its space role, and who holds it.
     Show {
         name: String,
-        /// server or space. Needed for a name that both kinds have, such
-        /// as `viewer`.
+        /// server, space or galaxy. Needed for a name that several kinds
+        /// have, such as `viewer`.
         #[arg(long, value_parser = parse_word::<RoleKind>)]
         kind: Option<RoleKind>,
     },
     /// Make a role.
     Create {
         name: String,
-        /// server or space.
+        /// server, space or galaxy.
         #[arg(long, value_parser = parse_word::<RoleKind>)]
         kind: RoleKind,
         /// A permission the role holds; may be repeated.
@@ -50,13 +50,18 @@ pub enum RolesCommand {
         /// every space, private ones too. Read permissions only.
         #[arg(long, value_name = "ROLE")]
         every_space: Option<String>,
+        /// A galaxy role's space role: the space role it gives in every
+        /// space of the galaxy.
+        #[arg(long, value_name = "ROLE")]
+        space_role: Option<String>,
         #[arg(long, value_name = "TEXT")]
         description: Option<String>,
     },
     /// Change a role. It shows what changes and who it reaches, then asks.
     Edit {
         name: String,
-        /// server or space. Needed for a name that both kinds have.
+        /// server, space or galaxy. Needed for a name that several kinds
+        /// have.
         #[arg(long, value_parser = parse_word::<RoleKind>)]
         kind: Option<RoleKind>,
         /// A permission to add; may be repeated.
@@ -75,6 +80,12 @@ pub enum RolesCommand {
         /// Take the every-space role away.
         #[arg(long)]
         no_every_space: bool,
+        /// The space role a galaxy role gives in every space of the galaxy.
+        #[arg(long, value_name = "ROLE", conflicts_with = "no_space_role")]
+        space_role: Option<String>,
+        /// Take a galaxy role's space role away.
+        #[arg(long)]
+        no_space_role: bool,
         #[arg(long, value_name = "TEXT")]
         description: Option<String>,
         /// Do not ask to confirm.
@@ -85,7 +96,8 @@ pub enum RolesCommand {
     /// refused.
     Delete {
         name: String,
-        /// server or space. Needed for a name that both kinds have.
+        /// server, space or galaxy. Needed for a name that several kinds
+        /// have.
         #[arg(long, value_parser = parse_word::<RoleKind>)]
         kind: Option<RoleKind>,
         /// A role of the same kind that takes everything that holds this
@@ -240,11 +252,40 @@ fn resolve(client: &Client, name: &str, kind: Option<RoleKind>) -> Result<Role> 
             let role = found.remove(0);
             client.get(&role_path(known_kind(&role)?, &role.name))
         }
-        _ => Err(Failure::usage(format!(
-            "`{}` is a server role and a space role. Say which with `--kind server` or `--kind space`.",
-            output::clean(name)
-        ))),
+        _ => Err(Failure::usage(ambiguous(name, &found))),
     }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn listed(words: &[String], last: &str) -> String {
+    match words {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., end] => format!("{} {last} {end}", first.join(", ")),
+    }
+}
+
+/// What a name says that roles of several kinds have: each of the kinds. A
+/// kind that this program does not know cannot be asked for.
+fn ambiguous(name: &str, found: &[Role]) -> String {
+    let kinds: Vec<String> = found
+        .iter()
+        .map(|r| match r.kind.known() {
+            Some(kind) => format!("a {} role", roles::kind_word(kind)),
+            None => format!("a role of the kind `{}`", output::clean(r.kind.word())),
+        })
+        .collect();
+    let options: Vec<String> = found
+        .iter()
+        .filter_map(|r| r.kind.known())
+        .map(|kind| format!("`--kind {}`", roles::kind_word(kind)))
+        .collect();
+    format!(
+        "`{}` is {}. Say which with {}.",
+        output::clean(name),
+        listed(&kinds, "and"),
+        listed(&options, "or")
+    )
 }
 
 fn print_role(role: &Role, described: &BTreeMap<String, String>) {
@@ -264,6 +305,12 @@ fn print_role(role: &Role, described: &BTreeMap<String, String>) {
         println!(
             "every space: {}",
             output::clean(&opt(role.every_space.as_ref()))
+        );
+    }
+    if role.kind.known() == Some(RoleKind::Galaxy) {
+        println!(
+            "space role:  {}",
+            output::clean(&opt(role.space_role.as_ref()))
         );
     }
     if let Some(held) = &role.holders {
@@ -339,6 +386,7 @@ fn create(
     from: Option<String>,
     reach: Option<String>,
     every_space: Option<String>,
+    space_role: Option<String>,
     description: Option<String>,
 ) -> Result<()> {
     let client = ctx.client()?;
@@ -361,7 +409,7 @@ fn create(
         permissions: set.into_iter().collect(),
         reach,
         every_space,
-        space_role: None,
+        space_role,
     };
     // Before the role is made: a failure here must not follow a made role.
     let described = descriptions(&client)?;
@@ -381,6 +429,8 @@ fn edit(
     reach: Option<String>,
     every_space: Option<String>,
     no_every_space: bool,
+    space_role: Option<String>,
+    no_space_role: bool,
     description: Option<String>,
     yes: bool,
 ) -> Result<()> {
@@ -415,16 +465,19 @@ fn edit(
         now.remove(name);
     }
     let sets_every = every_space.is_some() || no_every_space;
+    let sets_space_role = space_role.is_some() || no_space_role;
     if add.is_empty()
         && remove.is_empty()
         && rename.is_none()
         && reach.is_none()
         && !sets_every
+        && !sets_space_role
         && description.is_none()
     {
         return Err(Failure::usage(
             "nothing to change: say what with `--add`, `--remove`, `--rename`, `--reach`, \
-             `--every-space`, `--no-every-space` or `--description`",
+             `--every-space`, `--no-every-space`, `--space-role`, `--no-space-role` or \
+             `--description`",
         ));
     }
     let mut lines: Vec<String> = Vec::new();
@@ -469,6 +522,13 @@ fn edit(
             output::clean(every_space.as_deref().unwrap_or("-"))
         ));
     }
+    if sets_space_role {
+        say(&format!(
+            "  space role: {} -> {}",
+            output::clean(&opt(role.space_role.as_ref())),
+            output::clean(space_role.as_deref().unwrap_or("-"))
+        ));
+    }
     if let Some(held) = &role.holders {
         say(&format!(
             "It reaches {} in {}.",
@@ -493,7 +553,11 @@ fn edit(
         } else {
             every_space.map(Some)
         },
-        space_role: None,
+        space_role: if no_space_role {
+            Some(None)
+        } else {
+            space_role.map(Some)
+        },
     };
     let edited: Role = client.call(
         Method::Patch,
@@ -596,6 +660,7 @@ pub fn run(ctx: &Ctx, command: RolesCommand) -> Result<()> {
             from,
             reach,
             every_space,
+            space_role,
             description,
         } => create(
             ctx,
@@ -605,6 +670,7 @@ pub fn run(ctx: &Ctx, command: RolesCommand) -> Result<()> {
             from,
             reach,
             every_space,
+            space_role,
             description,
         ),
         RolesCommand::Edit {
@@ -616,6 +682,8 @@ pub fn run(ctx: &Ctx, command: RolesCommand) -> Result<()> {
             reach,
             every_space,
             no_every_space,
+            space_role,
+            no_space_role,
             description,
             yes,
         } => edit(
@@ -628,6 +696,8 @@ pub fn run(ctx: &Ctx, command: RolesCommand) -> Result<()> {
             reach,
             every_space,
             no_every_space,
+            space_role,
+            no_space_role,
             description,
             yes,
         ),

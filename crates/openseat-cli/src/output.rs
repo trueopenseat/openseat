@@ -93,13 +93,19 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
         }
         ErrorCode::AuthThrottled => "Wait before trying again; each failed attempt adds delay.",
         ErrorCode::AuthForbidden => {
-            "Ask the space's owner or an administrator for the role this needs."
+            "Ask the owner of the space or the galaxy, or an administrator, for the role this needs."
         }
         ErrorCode::ConflictRevision => "Someone else changed it meanwhile; run the command again.",
         ErrorCode::UserSelfLockout => {
             "Ask another administrator to make this change; you cannot disable, demote or delete your own account."
         }
-        ErrorCode::ConflictNameTaken => "Choose another name in `[space] name` of openseat.toml.",
+        ErrorCode::ConflictNameTaken => {
+            "Choose another name; a space's is `[space] name` in openseat.toml."
+        }
+        ErrorCode::GalaxyNotFound => "See the galaxies you may open with `openseat galaxy list`.",
+        ErrorCode::GalaxyLastOwner => {
+            "Make another account an owner first, with `openseat galaxy members add` or `role`."
+        }
         ErrorCode::DeployInProgress => {
             "Run `openseat deploy --wait` to queue behind the deployment in progress."
         }
