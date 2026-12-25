@@ -1305,7 +1305,9 @@ async fn a_deployment_that_keeps_another_command_blames_the_space_s_own_settings
     assert!(says.contains("`{env}/bin/hello`"), "{says}");
     assert!(
         says.contains("the space's own settings, which this deployment keeps")
-            && says.contains("change them, or deploy without keeping them"),
+            && says.contains(
+                "change them with `openseat settings set`, or deploy without keeping them"
+            ),
         "{says}"
     );
     assert_eq!(hub.active_version(space).await.id, serving.id);

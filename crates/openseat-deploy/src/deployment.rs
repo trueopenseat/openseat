@@ -1888,8 +1888,8 @@ impl<S: Store + 'static> Deployer<S> {
                         ErrorCode::SettingsInvalid,
                         format!(
                             "{}. This is one of the space's own settings, which this deployment \
-                             keeps, and they do not go with this version: change them, or \
-                             deploy without keeping them",
+                             keeps, and they do not go with this version: change them with \
+                             `openseat settings set`, or deploy without keeping them",
                             e.message
                         ),
                     )
