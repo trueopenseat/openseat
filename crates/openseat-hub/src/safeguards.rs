@@ -961,6 +961,9 @@ pub fn connect_deployer(app: &Arc<App>) {
         .set_may_set_visibility(Arc::new(VisibilityCheck {
             app: Arc::downgrade(app),
         }));
+    app.deployer.set_may_deploy_binary(Arc::new(BinaryCheck {
+        app: Arc::downgrade(app),
+    }));
 }
 
 /// Whether the account that deploys may set the space's visibility, by the
@@ -1038,9 +1041,106 @@ impl openseat_deploy::rebuild::MayRebuild for RebuildCheck {
     }
 }
 
+/// Whether an account may put an uploaded program into service in a space:
+/// it is enabled and its roles give it both permissions there now, directly
+/// or through a group.
+struct BinaryCheck {
+    app: std::sync::Weak<App>,
+}
+
+impl openseat_deploy::MayDeployBinary for BinaryCheck {
+    fn may_deploy_binary(
+        &self,
+        user: openseat_types::id::UserId,
+        space: openseat_types::id::SpaceId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<openseat_deploy::BinaryMay>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            // A Hub that is going away cannot say.
+            let app = self.app.upgrade()?;
+            binary_may(app.auth.user_permissions_now(user, Some(space)).await)
+        })
+    }
+}
+
+/// What the account's permissions now (`Auth::user_permissions_now`) answer.
+/// `None` when they could not be read, which refuses.
+fn binary_may(
+    held: Result<
+        Option<(
+            openseat_types::permissions::PermSet,
+            Option<openseat_types::permissions::PermSet>,
+        )>,
+        Error,
+    >,
+) -> Option<openseat_deploy::BinaryMay> {
+    use openseat_deploy::BinaryMay;
+    use openseat_types::permissions::{Perm, PermSet};
+    // An account that is gone or disabled, or a space that is gone, gives
+    // nothing.
+    let in_space = held
+        .ok()?
+        .and_then(|(_, in_space)| in_space)
+        .unwrap_or(PermSet::EMPTY);
+    Some(if !in_space.contains(Perm::SpaceDeploy) {
+        BinaryMay::NoDeploy
+    } else if !in_space.contains(Perm::SpaceDeployBinary) {
+        BinaryMay::NoDeployBinary
+    } else {
+        BinaryMay::Yes
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RS-38: both permissions of the space, held by the account now; an
+    /// answer that cannot be had is not one that lets it through.
+    #[tokio::test]
+    async fn an_account_brings_a_program_only_by_both_permissions_and_a_failed_read_refuses() {
+        use openseat_deploy::{BinaryMay, MayDeployBinary};
+        use openseat_types::permissions::{Perm, PermSet};
+        let none = PermSet::EMPTY;
+        let deploy = none.with(Perm::SpaceDeploy);
+        let binary = none.with(Perm::SpaceDeployBinary);
+        for (in_space, says) in [
+            (deploy | binary, BinaryMay::Yes),
+            (deploy, BinaryMay::NoDeployBinary),
+            (binary, BinaryMay::NoDeploy),
+            (none, BinaryMay::NoDeploy),
+        ] {
+            // What it holds of the server's says nothing of the space.
+            for server in [none, deploy | binary] {
+                assert_eq!(
+                    binary_may(Ok(Some((server, Some(in_space))))),
+                    Some(says),
+                    "{in_space:?}"
+                );
+            }
+        }
+        // The space is gone; the account is gone or disabled.
+        assert_eq!(
+            binary_may(Ok(Some((deploy | binary, None)))),
+            Some(BinaryMay::NoDeploy)
+        );
+        assert_eq!(binary_may(Ok(None)), Some(BinaryMay::NoDeploy));
+        // The roles or the database cannot be read; the Hub is going away.
+        let unread = Error::new(
+            ErrorCode::StorageDatabaseUnavailable,
+            "the database is closed",
+        );
+        assert_eq!(binary_may(Err(unread)), None);
+        let gone = BinaryCheck {
+            app: std::sync::Weak::new(),
+        };
+        let (user, space) = (
+            openseat_types::id::UserId::new(),
+            openseat_types::id::SpaceId::new(),
+        );
+        assert_eq!(gone.may_deploy_binary(user, space).await, None);
+    }
 
     #[test]
     fn the_line_of_a_backend_found_unprotected_says_what_allow_unprotected_changes() {

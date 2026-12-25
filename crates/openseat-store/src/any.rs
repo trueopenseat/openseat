@@ -39,7 +39,7 @@ use crate::model::{
     NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
     SpaceHook, SpaceNotify,
 };
-use crate::model::{DeletedRole, EndedDeployment};
+use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 #[cfg(feature = "postgres")]
@@ -921,6 +921,8 @@ forward! {
         fn insert_version(version: &Version) -> StoreResult<Version>;
         fn version(id: VersionId) -> StoreResult<Option<Version>>;
         fn version_by_number(space: SpaceId, number: i64) -> StoreResult<Option<Version>>;
+        fn list_serving_uploaded() -> StoreResult<Vec<ServesUploaded>>;
+        fn deployment_of_version(version: VersionId) -> StoreResult<Option<Deployment>>;
         fn list_versions(space: SpaceId) -> StoreResult<Vec<Version>>;
         fn delete_version(id: VersionId, now: Millis) -> StoreResult<()>;
     }

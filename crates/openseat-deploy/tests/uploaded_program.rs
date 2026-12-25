@@ -10,6 +10,7 @@ mod elf_craft;
 use common::*;
 use elf_craft::{Craft, craft};
 use openseat_content::{DefinitionSource, Limits, Registry};
+use openseat_deploy::deployment::DeployFrom;
 use openseat_deploy::rebuild::NO_DEPLOY_HERE;
 use openseat_deploy::{Asked, BinaryMay, DeployConfig, FollowParts, MayDeployBinary};
 use openseat_deploy::{SettingsOutcome, allow_binaries};
@@ -1278,6 +1279,40 @@ async fn a_rollback_that_keeps_another_command_is_refused_at_the_request() {
     // With the settings of the version it goes.
     let change = roll_back_keeping(&hub, space, false).await.unwrap();
     hub.succeeded(&change).await;
+}
+
+/// A deployment that keeps the space's own settings is refused for them, and
+/// not for the project file, which says nothing of the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_keeps_another_command_blames_the_space_s_own_settings() {
+    let (hub, _) = hub().await;
+    let space = built_with_a_command(&hub, "{bundle}/dist/other").await;
+    let serving = hub.active_version(space).await;
+    let own = bundle_with(&hub, space, true, "\n# another\n").await;
+    let deploy = async |keep| {
+        let from = DeployFrom::Bundle(own);
+        let begun = hub
+            .deployer
+            .create_deployment_of(space, from, hub.user, false, keep, by_a_person())
+            .await
+            .unwrap();
+        hub.finish(begun.id).await
+    };
+    let refused = error_of(&hub, &deploy(true).await);
+    assert_eq!(refused.code, ErrorCode::SettingsInvalid, "{refused}");
+    let says = &refused.message;
+    assert!(!says.contains("openseat.toml"), "{says}");
+    assert!(says.contains("`{env}/bin/hello`"), "{says}");
+    assert!(
+        says.contains("the space's own settings, which this deployment keeps")
+            && says.contains(
+                "change them with `openseat settings set`, or deploy without keeping them"
+            ),
+        "{says}"
+    );
+    assert_eq!(hub.active_version(space).await.id, serving.id);
+    // Without them it goes.
+    assert_eq!(deploy(false).await.error_code, None);
 }
 
 /// Says yes, and at the first question stores another command in the space:

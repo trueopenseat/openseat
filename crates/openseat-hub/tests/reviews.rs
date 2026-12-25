@@ -124,7 +124,12 @@ struct World {
 /// A Hub with the dashboard on, alice who owns the space `report`, and a
 /// dashboard token of hers.
 fn world() -> World {
-    let hub = PlainHub::start(ON);
+    world_of(ON)
+}
+
+/// The same, with the configuration `config`.
+fn world_of(config: &str) -> World {
+    let hub = PlainHub::start(config);
     let alice = hub.person("alice", "publisher");
     hub.add_space(
         "report",
@@ -1906,20 +1911,9 @@ fn world_with_mail() -> World {
     world_with_extra(MAIL_ON)
 }
 
-/// The same, with the configuration `config`.
+/// Like `world_of`, with the job `nightly`.
 fn world_with_extra(config: &str) -> World {
-    let hub = PlainHub::start(config);
-    let alice = hub.person("alice", "publisher");
-    hub.add_space(
-        "report",
-        "alice",
-        Visibility::Private,
-        None,
-        "fastapi",
-        T0 + 1,
-    );
-    let token = token_of(&hub, &alice.cookie);
-    let w = World { hub, alice, token };
+    let w = world_of(config);
     add_job(&w);
     w
 }
@@ -3462,7 +3456,11 @@ struct Cast {
 }
 
 fn cast() -> Cast {
-    let w = world();
+    cast_with(ON)
+}
+
+fn cast_with(config: &str) -> Cast {
+    let w = world_of(config);
     let _ = w.hub.person("pub-owner", "publisher");
     let plain = w.hub.person("pub-plain", "publisher").cookie;
     let vwr = w.hub.person("vwr", "viewer").cookie;
@@ -3678,4 +3676,99 @@ fn a_rule_beyond_the_person_is_refused_when_the_access_is_prepared() {
         &access(json!([mine, theirs, rule("mia", "viewer")])),
     );
     assert_eq!(within.status, 201, "{}", within.text());
+}
+
+/// Gives the first kept version of `sales` an uploaded program, as the Hub
+/// stores one that it checked.
+fn first_version_uploaded(c: &Cast) {
+    use openseat_store::conformance::{bundle, environment, version};
+    use openseat_store::model::EnvironmentKind;
+    use openseat_store::repo::{BackendRepo, DeploymentRepo, EnvironmentRepo, SpaceRepo};
+    use openseat_types::plan::VersionPlan;
+    c.w.hub.runtime.block_on(async {
+        let store = &c.w.hub.app.store;
+        let mut space = store.space(c.sales).await.unwrap().unwrap();
+        let bundle = bundle(&space, &"a".repeat(64));
+        store.insert_bundle(&bundle).await.unwrap();
+        let mut row = environment(&"b".repeat(64));
+        row.kind = EnvironmentKind::PrebuiltBinary;
+        row.private_space_id = Some(c.sales);
+        store.insert_environment(&row).await.unwrap();
+        let mut first = version(&bundle);
+        let VersionPlan::Service(plan) = &mut first.plan else {
+            panic!("a service")
+        };
+        plan.launch.command = vec!["{env}/bin/hello".to_owned()];
+        plan.defaults.capacity.slots_per_instance = Some(10);
+        plan.environment = serde_json::from_value(json!({
+            "kind": "prebuilt_binary", "path": "dist/hello", "checked": {
+                "sha256": "0".repeat(64), "size": 1, "arch": "x86_64", "linking": "static",
+            }
+        }))
+        .unwrap();
+        first.environment_id = Some(row.id);
+        for made in [&mut first, &mut version(&bundle)] {
+            made.backend = Some("testing".to_owned());
+            store.insert_version(made).await.unwrap();
+            space.active_version_id = Some(made.id);
+        }
+        store.update_space(&space).await.unwrap();
+        store
+            .record_space_backend(space.id, "testing")
+            .await
+            .unwrap();
+    });
+}
+
+/// Of the changes of a review only a rollback puts a version into service. It
+/// is refused where the route would refuse it: when it is prepared, and
+/// again when it is agreed to, by what the person's roles give then.
+#[test]
+fn a_review_gives_its_persons_right_and_no_more() {
+    let c = cast_with(&format!("{ON}[rust]\nallow_binary = true\n"));
+    let hub = &c.w.hub;
+    first_version_uploaded(&c);
+    let collaborator = openseat_store::model::SpaceRole::Collaborator;
+    let binaries = space_role(
+        hub,
+        "binary-deployer",
+        &["space.open", "space.deploy", "space.deploy_binary"],
+    );
+    let back = json!({ "kind": "rollback", "version": 1 });
+    let refused = |reply: &Reply| {
+        assert_eq!(reply.status, 403, "{}", reply.text());
+        assert!(
+            reply.text().contains("space.deploy_binary"),
+            "{}",
+            reply.text()
+        );
+    };
+    hub.grant_user(c.sales, "pub-plain", collaborator);
+    let reply = c.try_in(&c.plain.1, "sales", &back);
+    refused(&reply);
+    assert_eq!(code_of(&reply), "binary.not_allowed");
+
+    // With the right it is prepared; it is lost before the button.
+    hub.grant_user(c.sales, "pub-plain", binaries);
+    let made = c.try_in(&c.plain.1, "sales", &back);
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    hub.grant_user(c.sales, "pub-plain", collaborator);
+    refused(&agree(hub, &c.plain.0, &id));
+    let changes = || {
+        use openseat_store::repo::DeploymentRepo;
+        hub.runtime
+            .block_on(hub.app.store.list_changes(c.sales, None, 10))
+            .unwrap()
+    };
+    assert!(changes().is_empty(), "{:?}", changes());
+
+    // Who keeps the right rolls back.
+    hub.grant_user(c.sales, "pub-plain", binaries);
+    let made = c.try_in(&c.plain.1, "sales", &back);
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    let done = agree(hub, &c.plain.0, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(changes().len(), 1);
 }

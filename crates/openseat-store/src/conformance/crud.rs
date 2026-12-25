@@ -16,6 +16,7 @@ use openseat_types::id::{
     BundleId, ChangeId, DeploymentId, EnvironmentId, GalaxyId, GroupId, SessionId, SpaceId,
     TokenId, UserId, VersionId,
 };
+use openseat_types::plan::VersionPlan;
 use openseat_types::project::Visibility;
 use openseat_types::units::Duration;
 use openseat_types::{ErrorCode, Fault};
@@ -2190,6 +2191,91 @@ pub async fn changes<S: Store>(store: &S) {
     let mut unfinished = vec![all[2].clone(), all[3].clone(), on_api.clone()];
     unfinished.sort_by_key(|c| c.id);
     assert_eq!(store.list_unfinished_changes().await.unwrap(), unfinished);
+}
+
+/// The spaces that serve an uploaded program are named by the version that
+/// is active, and only for a program that a Hub checked; and the deployment
+/// that made a version is found by the version.
+pub async fn serving_uploaded<S: Store>(store: &S) {
+    let ada = user("ada");
+    let ben = user("ben");
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&ben).await.unwrap();
+    assert_eq!(store.list_serving_uploaded().await.unwrap(), []);
+    let plan = |environment: serde_json::Value| {
+        let mut plan = serde_json::to_value(VersionPlan::placeholder()).unwrap();
+        plan["environment"] = environment;
+        serde_json::from_value::<VersionPlan>(plan).unwrap()
+    };
+    let python = VersionPlan::placeholder();
+    let unchecked = plan(serde_json::json!({"kind": "prebuilt_binary", "path": "a"}));
+    let uploaded = plan(serde_json::json!({"kind": "prebuilt_binary", "path": "a",
+        "checked": {"sha256": "ab", "size": 1, "arch": "x86_64", "linking": "static"}}));
+    // Its text holds the word and its environment is another.
+    let mut named_so = python.clone();
+    let VersionPlan::Service(service) = &mut named_so else {
+        panic!("a service")
+    };
+    service.launch.command = vec!["prebuilt_binary".to_owned()];
+    let mut served = Vec::new();
+    for (name, plans) in [
+        ("b-serves", vec![&python, &uploaded]),
+        ("a-serves", vec![&uploaded]),
+        ("c-served", vec![&uploaded, &python]),
+        ("d-unchecked", vec![&unchecked]),
+        ("e-named-so", vec![&named_so]),
+        ("f-empty", vec![]),
+    ] {
+        let mut space = space(name, &ada);
+        store.insert_space(&space).await.unwrap();
+        let files = bundle(&space, "sha256:aaaa");
+        store.insert_bundle(&files).await.unwrap();
+        for plan in plans {
+            let mut made = version(&files);
+            made.plan = plan.clone();
+            let made = store.insert_version(&made).await.unwrap();
+            space.active_version_id = Some(made.id);
+            if name.ends_with("-serves") && *plan == uploaded {
+                served.push((space.clone(), files.clone(), made));
+            }
+        }
+        store.update_space(&space).await.unwrap();
+    }
+    served.reverse();
+    let wanted: Vec<_> = served
+        .iter()
+        .map(|(space, _, made)| crate::model::ServesUploaded {
+            space_id: space.id,
+            space: space.name.clone(),
+            version_id: made.id,
+            number: made.number,
+            created_at: made.created_at,
+            plan: uploaded.clone(),
+        })
+        .collect();
+    assert_eq!(store.list_serving_uploaded().await.unwrap(), wanted);
+    assert_eq!((wanted[0].number, wanted[1].number), (1, 2));
+
+    // The first deployment that names the version made it, whichever was
+    // stored first.
+    let (_, files, made) = &served[0];
+    assert_eq!(store.deployment_of_version(made.id).await.unwrap(), None);
+    let mut rows = Vec::new();
+    for (by, at) in [(&ben, T0 + 5), (&ada, T0 + 2)] {
+        let mut row = deployment(files, by);
+        row.created_at = at;
+        row.state = DeploymentState::Succeeded;
+        row.version_id = Some(made.id);
+        store.lock_space(&row).await.unwrap();
+        rows.push(row);
+    }
+    let found = store.deployment_of_version(made.id).await.unwrap();
+    assert_eq!(
+        found.map(|row| (row.id, row.user_id)),
+        Some((rows[1].id, ada.id))
+    );
+    let other = served[1].2.id;
+    assert_eq!(store.deployment_of_version(other).await.unwrap(), None);
 }
 
 pub async fn versions<S: Store>(store: &S) {
