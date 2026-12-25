@@ -1130,13 +1130,23 @@ pub async fn two_administrators_cannot_delete_each_other_away<S: Store + Clone +
         let first = {
             let store = store.clone();
             let (id, revision) = (a.id, a.revision);
-            tokio::spawn(async move { store.delete_user_keeping_an_admin(id, revision).await })
+            tokio::spawn(async move {
+                store
+                    .delete_user_keeping_an_admin(id, revision)
+                    .await
+                    .map(|_| ())
+            })
         };
         let second = {
             let store = store.clone();
             if round % 2 == 0 {
                 let (id, revision) = (b.id, b.revision);
-                tokio::spawn(async move { store.delete_user_keeping_an_admin(id, revision).await })
+                tokio::spawn(async move {
+                    store
+                        .delete_user_keeping_an_admin(id, revision)
+                        .await
+                        .map(|_| ())
+                })
             } else {
                 // The other way of taking an administrator away: disabling.
                 let mut b_out = b.clone();

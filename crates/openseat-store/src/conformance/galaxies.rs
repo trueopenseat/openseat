@@ -1,24 +1,31 @@
 //! The schema of galaxies (§11 of the design of galaxies): the upgrade to
 //! it, what the store reads of a galaxy's rows, and that it writes nothing
-//! yet of a space whose owner is no account.
+//! yet of a space whose owner is no account; and the galaxies, their
+//! members and their roles.
 //!
 //! The cases write rows by raw SQL, so they take a [`HubStore`] and need
 //! the feature `testing`.
 
 use super::integrations::{attachment_of, connection, grant_of, integration};
-use super::{T0, alias, bundle, deployment, group, space, user, version};
+use super::{
+    T0, alias, bundle, deployment, domain, galaxy, galaxy_member, group, member_revision, space,
+    token, user, version,
+};
 use crate::HubStore;
 use crate::model::{
-    AccessRule, Approved, External, ForeignBundle, Grant, HookRotation, Integration,
-    NEWER_VALUE_NOT_WRITTEN, NotifyCaps, NotifyWait, Output, Owner, Principal, SecretChange, Space,
-    SpaceHook, SpaceKind, SpaceRole, User, Version, note_unknown_owner,
+    AccessRule, Approved, External, ForeignBundle, Galaxy, GalaxyMember, Grant, HookRotation,
+    Integration, NEWER_VALUE_NOT_WRITTEN, NotifyCaps, NotifyWait, Output, Owner, Principal,
+    RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceRole, User,
+    Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
 use crate::testing_roles;
+use openseat_types::api::galaxies::GalaxyCounts;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, UserId};
+use openseat_types::permissions::{Perm, PermSet, RoleKind};
 use sqlx::error::ErrorKind;
 
 const ELSEWHERE: StoreError = StoreError::SpaceElsewhere;
@@ -911,7 +918,7 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "accounts, groups, roles and sign-ins: nothing that belongs to a space",
+        "accounts, groups, galaxies, roles and sign-ins: nothing that belongs to a space",
         &[
             "insert_user",
             "update_user",
@@ -922,6 +929,11 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "update_role",
             "set_group_server_role",
             "write_group",
+            "insert_galaxy",
+            "update_galaxy",
+            "delete_galaxy",
+            "put_galaxy_member",
+            "delete_galaxy_member",
             "add_group_member",
             "remove_group_member",
             "set_group_members",
@@ -1699,4 +1711,840 @@ pub async fn a_name_of_a_connect_item_is_free_in_another_galaxy(store: &HubStore
             assert_eq!(insert(owners, "").await, Ok(()), "{owners:?}");
         }
     }
+}
+
+/// An account of this name, stored.
+async fn account(store: &HubStore, name: &str) -> Principal {
+    let made = user(name);
+    store.insert_user(&made).await.unwrap();
+    Principal::User(made.id)
+}
+
+/// The galaxy of this name, stored with `owner` as its first owner.
+async fn galaxy_of(store: &HubStore, name: &str, owner: Principal) -> Galaxy {
+    let made = galaxy(name);
+    let first = galaxy_member(&made, owner, "owner");
+    store.insert_galaxy(&made, &first, 9).await.unwrap();
+    made
+}
+
+/// Gives the principal the role in the galaxy.
+async fn give(
+    store: &HubStore,
+    of: &Galaxy,
+    principal: Principal,
+    role: &str,
+) -> StoreResult<GalaxyMember> {
+    let revision = store.role(RoleKind::Galaxy, role).await.unwrap();
+    let revision = revision.map_or(1, |row| row.revision);
+    let member = galaxy_member(of, principal, role);
+    let read = member_revision(store, of.id, principal).await;
+    store.put_galaxy_member(&member, read, revision).await
+}
+
+/// Removes the member as it is now.
+async fn take(store: &HubStore, of: &Galaxy, principal: Principal) -> StoreResult<bool> {
+    let read = member_revision(store, of.id, principal).await;
+    store.delete_galaxy_member(of.id, principal, read, T0).await
+}
+
+/// Who is in the galaxy, with which role.
+async fn who(store: &HubStore, of: &Galaxy) -> Vec<(Principal, String)> {
+    let members = store.galaxy_members(of.id).await.unwrap();
+    let mut who: Vec<_> = members.into_iter().map(|m| (m.principal, m.role)).collect();
+    who.sort_by_key(|(principal, _)| match principal {
+        Principal::User(id) => (0, id.to_string()),
+        Principal::Group(id) => (1, id.to_string()),
+    });
+    who
+}
+
+async fn control(store: &HubStore, of: &Galaxy) -> i64 {
+    store.galaxy(of.id).await.unwrap().unwrap().control_revision
+}
+
+fn user_id(principal: Principal) -> UserId {
+    match principal {
+        Principal::User(id) => id,
+        Principal::Group(_) => panic!("a group"),
+    }
+}
+
+/// A galaxy and its first owner are both stored, or neither is.
+pub async fn a_galaxy_is_made_with_its_first_owner(store: &HubStore) {
+    let gown = account(store, "gown").await;
+    let mut analytics = galaxy("analytics");
+    analytics.title = "Analytics".to_owned();
+    analytics.bounds.max_spaces = 7;
+    analytics.bounds.later = [("max_calls".to_owned(), 3.into())].into();
+    let owner = galaxy_member(&analytics, gown, "owner");
+    store.insert_galaxy(&analytics, &owner, 2).await.unwrap();
+    assert_eq!(
+        store.galaxy(analytics.id).await.unwrap().as_ref(),
+        Some(&analytics)
+    );
+    assert_eq!(
+        store.galaxy_by_name("analytics").await.unwrap().as_ref(),
+        Some(&analytics)
+    );
+    assert_eq!(
+        store.galaxy_members(analytics.id).await.unwrap(),
+        std::slice::from_ref(&owner)
+    );
+    // The insert is safe to repeat, also at the limit.
+    store.insert_galaxy(&analytics, &owner, 1).await.unwrap();
+    let mut other = analytics.clone();
+    other.title = "Another".to_owned();
+    assert_eq!(
+        store.insert_galaxy(&other, &owner, 9).await,
+        Err(StoreError::Conflict)
+    );
+
+    // The name of another, the limit, and an owner that is no account.
+    let twin = galaxy("analytics");
+    let first = galaxy_member(&twin, gown, "owner");
+    assert_eq!(
+        store.insert_galaxy(&twin, &first, 9).await,
+        Err(StoreError::NameTaken)
+    );
+    let finance = galaxy("finance");
+    let first = galaxy_member(&finance, gown, "owner");
+    assert_eq!(
+        store.insert_galaxy(&finance, &first, 1).await,
+        Err(StoreError::TooMany)
+    );
+    let nobody = galaxy_member(&finance, Principal::User(UserId::new()), "owner");
+    assert_eq!(
+        store.insert_galaxy(&finance, &nobody, 9).await,
+        Err(StoreError::NotFound)
+    );
+    // A first member that does not own the galaxy.
+    let team = group("team");
+    store.insert_group(&team).await.unwrap();
+    for wrong in [
+        galaxy_member(&finance, gown, "admin"),
+        galaxy_member(&finance, Principal::Group(team.id), "owner"),
+        galaxy_member(&analytics, gown, "owner"),
+    ] {
+        let answer = store.insert_galaxy(&finance, &wrong, 9).await;
+        assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+    }
+    assert_eq!(store.galaxy(finance.id).await.unwrap(), None);
+    assert_eq!(store.galaxy_members(finance.id).await.unwrap(), []);
+
+    store.insert_galaxy(&finance, &first, 2).await.unwrap();
+    assert_eq!(store.list_galaxies().await.unwrap(), [analytics, finance]);
+}
+
+/// What a galaxy shows is changed at the revision read. A galaxy with a
+/// space or a volume, of whatever state, is not deleted.
+pub async fn a_galaxy_is_changed_and_deleted_at_the_revision_read(store: &HubStore) {
+    let gown = account(store, "gown").await;
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    let mut edit = analytics.clone();
+    edit.title = "Analytics".to_owned();
+    edit.description = "The team".to_owned();
+    edit.settings.later = [("inherit".to_owned(), true.into())].into();
+    edit.bounds.volume_quota = 5;
+    edit.updated_at = T0 + 1;
+    // Neither of the two is written by an edit.
+    edit.name = "finance".parse().unwrap();
+    edit.control_revision = 77;
+    let want = Galaxy {
+        name: analytics.name.clone(),
+        control_revision: 1,
+        revision: 2,
+        ..edit.clone()
+    };
+    assert_eq!(store.update_galaxy(&edit).await.unwrap(), want);
+    assert_eq!(store.galaxy(analytics.id).await.unwrap(), Some(want));
+    assert_eq!(store.update_galaxy(&edit).await, Err(StoreError::Conflict));
+    assert_eq!(
+        store.update_galaxy(&galaxy("nothing")).await,
+        Err(StoreError::NotFound)
+    );
+
+    let none = GalaxyCounts::default();
+    assert_eq!(store.galaxy_counts(analytics.id).await.unwrap(), none);
+    for (name, state) in [("shared", "ready"), ("old", "deleting")] {
+        testing_galaxies::insert_raw_volume(store, analytics.id, name, state, 40)
+            .await
+            .unwrap();
+    }
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let finance = galaxy_of(store, "finance", gown).await;
+    let ingest = space("ingest", &ada);
+    store.insert_space(&ingest).await.unwrap();
+    testing_galaxies::give_to_galaxy(store, ingest.id, finance.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.galaxy_counts(analytics.id).await.unwrap(),
+        GalaxyCounts {
+            volumes: 2,
+            quota_used: 80,
+            ..none
+        }
+    );
+    assert_eq!(
+        store.galaxy_counts(finance.id).await.unwrap(),
+        GalaxyCounts { spaces: 1, ..none }
+    );
+    for (id, revision) in [(analytics.id, 2), (finance.id, 1)] {
+        assert_eq!(
+            store.delete_galaxy(id, revision).await,
+            Err(StoreError::InUse)
+        );
+        assert_eq!(store.galaxy_members(id).await.unwrap().len(), 1);
+    }
+
+    let empty = galaxy_of(store, "empty", gown).await;
+    assert_eq!(
+        store.delete_galaxy(empty.id, 2).await,
+        Err(StoreError::Conflict)
+    );
+    store.delete_galaxy(empty.id, 1).await.unwrap();
+    assert_eq!(store.galaxy(empty.id).await.unwrap(), None);
+    assert_eq!(store.galaxy_members(empty.id).await.unwrap(), []);
+    let roles = store.galaxy_roles_of_user(user_id(gown)).await.unwrap();
+    assert!(roles.iter().all(|(id, _)| *id != empty.id), "{roles:?}");
+    // Gone already: success.
+    store.delete_galaxy(empty.id, 1).await.unwrap();
+}
+
+/// No space's name and no alias begins with a galaxy's name and `--`,
+/// whichever of the two comes first (GX-77).
+pub async fn the_prefix_of_a_galaxys_addresses_is_kept_free(store: &HubStore) {
+    let taken = StoreError::AddressTaken;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let ada_is = Principal::User(ada.id);
+    let first = space("analytics--x", &ada);
+    store.insert_space(&first).await.unwrap();
+    let analytics = galaxy("analytics");
+    let owner = galaxy_member(&analytics, ada_is, "owner");
+    assert_eq!(
+        store.insert_galaxy(&analytics, &owner, 9).await,
+        Err(taken.clone())
+    );
+    assert_eq!(store.galaxy(analytics.id).await.unwrap(), None);
+    store.delete_space(first.id, first.revision).await.unwrap();
+
+    // An alias holds the prefix as a name does; a custom domain is no
+    // label of the Hub's own domain.
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let old = alias(&sales, "analytics--old");
+    store.insert_address(&old, 9).await.unwrap();
+    store
+        .insert_address(&domain(&sales, "analytics--x.example.com"), 9)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.insert_galaxy(&analytics, &owner, 9).await,
+        Err(taken.clone())
+    );
+    store
+        .delete_address(sales.id, "analytics--old", T0)
+        .await
+        .unwrap();
+    // Neither of these begins with `analytics--`.
+    for name in ["analytics-z", "analytics2--x", "my-analytics--x"] {
+        store.insert_space(&space(name, &ada)).await.unwrap();
+    }
+    store.insert_galaxy(&analytics, &owner, 9).await.unwrap();
+
+    let refused = space("analytics--y", &ada);
+    assert_eq!(store.insert_space(&refused).await, Err(taken.clone()));
+    assert_eq!(store.space(refused.id).await.unwrap(), None);
+    for value in ["analytics--y", "analytics--y--z"] {
+        assert_eq!(
+            store.insert_address(&alias(&sales, value), 9).await,
+            Err(taken.clone())
+        );
+        assert_eq!(store.address_by_value(value).await.unwrap(), None);
+    }
+    store
+        .insert_space(&space("analytics-y", &ada))
+        .await
+        .unwrap();
+    for value in ["analytics", "finance--y"] {
+        let added = store.insert_address(&alias(&sales, value), 9).await;
+        assert_eq!(added, Ok(crate::model::AddressAdded::Added), "{value}");
+    }
+    store
+        .insert_address(&domain(&sales, "analytics--y.example.com"), 9)
+        .await
+        .unwrap();
+}
+
+/// The last enabled account that holds `owner` directly is neither demoted
+/// nor removed. A group and a disabled account do not count (GX-15).
+pub async fn the_last_direct_owner_stays(store: &HubStore) {
+    let last = StoreError::LastOwner;
+    let (gown, gadm) = (account(store, "gown").await, account(store, "gadm").await);
+    let team = group("team");
+    store.insert_group(&team).await.unwrap();
+    let team = Principal::Group(team.id);
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    // An owner of another galaxy does not count here.
+    galaxy_of(store, "finance", gadm).await;
+    let stays = async |why: &str| {
+        let before = (
+            who(store, &analytics).await,
+            control(store, &analytics).await,
+        );
+        assert_eq!(
+            give(store, &analytics, gown, "admin").await,
+            Err(last.clone()),
+            "{why}"
+        );
+        assert_eq!(
+            take(store, &analytics, gown).await,
+            Err(last.clone()),
+            "{why}"
+        );
+        let after = (
+            who(store, &analytics).await,
+            control(store, &analytics).await,
+        );
+        assert_eq!(after, before, "{why}");
+    };
+    stays("alone").await;
+    give(store, &analytics, gadm, "admin").await.unwrap();
+    let of_team = give(store, &analytics, team, "owner").await.unwrap();
+    assert!(!of_team.direct_owner);
+    stays("a group is an owner").await;
+
+    let made = give(store, &analytics, gadm, "owner").await.unwrap();
+    assert!(made.direct_owner);
+    let mut disabled = store.user(user_id(gadm)).await.unwrap().unwrap();
+    disabled.disabled = true;
+    let disabled = store.update_user(&disabled).await.unwrap();
+    stays("the other owner is disabled").await;
+    assert_eq!(
+        store.ownerless_galaxies().await.unwrap(),
+        [(
+            store.galaxy_by_name("finance").await.unwrap().unwrap().id,
+            "finance".parse().unwrap()
+        )]
+    );
+    // Who does not count goes at once.
+    assert!(take(store, &analytics, gadm).await.unwrap());
+    give(store, &analytics, gadm, "owner").await.unwrap();
+
+    let enabled = User {
+        disabled: false,
+        ..disabled
+    };
+    store.update_user(&enabled).await.unwrap();
+    assert_eq!(store.ownerless_galaxies().await.unwrap(), []);
+    let demoted = give(store, &analytics, gown, "admin").await.unwrap();
+    assert!(!demoted.direct_owner);
+    assert_eq!(take(store, &analytics, gadm).await, Err(last));
+}
+
+/// The members' rows of an account or a group go with it, and the answer
+/// names the galaxies that lost their last owner.
+pub async fn members_go_with_their_account_or_group(store: &HubStore) {
+    let (gown, gadm) = (account(store, "gown").await, account(store, "gadm").await);
+    let team = group("team");
+    store.insert_group(&team).await.unwrap();
+    store
+        .add_group_member(team.id, user_id(gadm), T0)
+        .await
+        .unwrap();
+    let as_team = Principal::Group(team.id);
+    // By name in the answer, not by the order they were made in.
+    let finance = galaxy_of(store, "finance", gown).await;
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    let shared = galaxy_of(store, "shared", gown).await;
+    let other = galaxy_of(store, "other", gadm).await;
+    give(store, &shared, gadm, "owner").await.unwrap();
+    give(store, &analytics, as_team, "owner").await.unwrap();
+    give(store, &analytics, gadm, "publisher").await.unwrap();
+    let mut roles = [
+        (analytics.id, "owner".to_owned()),
+        (analytics.id, "publisher".to_owned()),
+        (other.id, "owner".to_owned()),
+        (shared.id, "owner".to_owned()),
+    ];
+    roles.sort();
+    assert_eq!(
+        store.galaxy_roles_of_user(user_id(gadm)).await.unwrap(),
+        roles
+    );
+
+    let team_holds = async || store.galaxy_roles_of_group(team.id).await.unwrap();
+    let mut in_two = [
+        (analytics.id, "owner".to_owned()),
+        (finance.id, "member".to_owned()),
+    ];
+    in_two.sort();
+    give(store, &finance, as_team, "member").await.unwrap();
+    assert_eq!(team_holds().await, in_two);
+    take(store, &finance, as_team).await.unwrap();
+    assert_eq!(team_holds().await, [(analytics.id, "owner".to_owned())]);
+
+    // A refused delete changes nothing.
+    assert_eq!(
+        store.delete_user(user_id(gown), 9).await,
+        Err(StoreError::Conflict)
+    );
+    let mut before = Vec::new();
+    for of in [&finance, &analytics, &shared, &other] {
+        before.push(control(store, of).await);
+    }
+    let lost = store.delete_user(user_id(gown), 1).await.unwrap();
+    assert_eq!(
+        lost,
+        [
+            (analytics.id, analytics.name.clone()),
+            (finance.id, finance.name.clone())
+        ]
+    );
+    assert_eq!(store.ownerless_galaxies().await.unwrap(), lost);
+    let rows = async |of| {
+        testing_galaxies::count_raw_members(store, of)
+            .await
+            .unwrap()
+    };
+    assert_eq!((rows(gown).await, rows(gadm).await), (0, 3));
+    assert_eq!(who(store, &finance).await, []);
+    assert_eq!(
+        who(store, &analytics).await,
+        [
+            (gadm, "publisher".to_owned()),
+            (as_team, "owner".to_owned())
+        ]
+    );
+    assert_eq!(who(store, &shared).await, [(gadm, "owner".to_owned())]);
+    let mut moved = Vec::new();
+    for (of, before) in [&finance, &analytics, &shared, &other].iter().zip(&before) {
+        moved.push(control(store, of).await - before);
+    }
+    assert_eq!(moved, [1, 1, 1, 0]);
+
+    // A group is no direct owner, so none is lost with it.
+    let before = control(store, &analytics).await;
+    assert_eq!(store.delete_group(team.id, 1).await.unwrap(), []);
+    assert_eq!(control(store, &analytics).await, before + 1);
+    assert_eq!(rows(as_team).await, 0);
+    assert_eq!(team_holds().await, []);
+    assert_eq!(
+        who(store, &analytics).await,
+        [(gadm, "publisher".to_owned())]
+    );
+    // The delete that keeps an administrator is the same one.
+    let mut lost = store
+        .delete_user_keeping_an_admin(user_id(gadm), 1)
+        .await
+        .unwrap();
+    lost.sort();
+    let mut want = [(other.id, other.name), (shared.id, shared.name)];
+    want.sort();
+    assert_eq!(lost, want);
+    // Gone already: nothing is lost by it.
+    assert_eq!(store.delete_user(user_id(gown), 1).await.unwrap(), []);
+    assert_eq!(store.delete_group(team.id, 1).await.unwrap(), []);
+}
+
+/// Every change of the members of a galaxy, and of a galaxy role where it
+/// is held, moves its control revision by one (GX-62).
+pub async fn a_change_of_control_moves_the_control_revision(store: &HubStore) {
+    let (gown, gadm) = (account(store, "gown").await, account(store, "gadm").await);
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    let finance = galaxy_of(store, "finance", gown).await;
+    assert_eq!(control(store, &analytics).await, 1);
+    let made = give(store, &analytics, gadm, "admin").await.unwrap();
+    // The first revision is the galaxy's control revision.
+    assert_eq!((made.role.as_str(), made.revision), ("admin", 2));
+    assert_eq!(control(store, &analytics).await, 2);
+
+    // Another role: the same row, one further.
+    let mut other = galaxy_member(&analytics, gadm, "publisher");
+    other.updated_at = T0 + 5;
+    let changed = store.put_galaxy_member(&other, 2, 1).await.unwrap();
+    assert_eq!(
+        changed,
+        GalaxyMember {
+            role: "publisher".to_owned(),
+            revision: 3,
+            updated_at: T0 + 5,
+            ..made
+        }
+    );
+    assert_eq!(control(store, &analytics).await, 3);
+    let read = store.galaxy_members(analytics.id).await.unwrap();
+    assert!(read.contains(&changed) && read.len() == 2, "{read:?}");
+    // The role it has already: nothing is written.
+    assert_eq!(
+        give(store, &analytics, gadm, "publisher").await.unwrap(),
+        changed
+    );
+    assert_eq!(control(store, &analytics).await, 3);
+
+    // An edit of a role moves it where the role is held, and only there.
+    give(store, &analytics, gadm, "admin").await.unwrap();
+    let mut admin = store
+        .role(RoleKind::Galaxy, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    admin.permissions = RolePerms::Set(PermSet::of(&[Perm::GalaxyOpen]));
+    admin.space_role = Some("viewer".to_owned());
+    admin.updated_at = T0 + 6;
+    let written = store.update_role(&admin).await.unwrap();
+    assert_eq!(control(store, &analytics).await, 5);
+    assert_eq!(control(store, &finance).await, 1);
+    let read = store
+        .role(RoleKind::Galaxy, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    admin.revision = written.revision;
+    assert_eq!(read, admin);
+    // A space role has no holder in a galaxy.
+    let reader = store
+        .role(RoleKind::Space, "viewer")
+        .await
+        .unwrap()
+        .unwrap();
+    store.update_role(&reader).await.unwrap();
+    assert_eq!(control(store, &analytics).await, 5);
+
+    let remove = async || {
+        // Four is the revision of the member's third role.
+        store
+            .delete_galaxy_member(analytics.id, gadm, 4, T0 + 7)
+            .await
+    };
+    assert_eq!(remove().await, Ok(true));
+    assert_eq!(control(store, &analytics).await, 6);
+    assert_eq!(remove().await, Ok(false));
+    assert_eq!(control(store, &analytics).await, 6);
+    // What an edit of the galaxy compares did not move.
+    let read = store.galaxy(analytics.id).await.unwrap().unwrap();
+    assert_eq!((read.revision, read.updated_at), (1, T0 + 7));
+    assert_eq!(control(store, &finance).await, 1);
+}
+
+/// A member is an account or a group that exists, with a galaxy role that
+/// exists and has not changed since it was read; and a galaxy has a limit.
+pub async fn a_member_is_a_principal_and_a_role_that_exist(store: &HubStore) {
+    let (gown, gmem) = (account(store, "gown").await, account(store, "gmem").await);
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    let refused = async |member: GalaxyMember, revision: i64| {
+        store
+            .put_galaxy_member(&member, 0, revision)
+            .await
+            .unwrap_err()
+    };
+    let new = |principal, role| galaxy_member(&analytics, principal, role);
+    let nobody = [
+        Principal::User(UserId::new()),
+        Principal::Group(openseat_types::id::GroupId::new()),
+        // The id of a user is not the one of a group.
+        Principal::Group(user_id(gmem).to_string().parse().unwrap()),
+    ];
+    for principal in nobody {
+        let why = refused(new(principal, "member"), 1).await;
+        assert_eq!(why, StoreError::NotFound, "{principal:?}");
+    }
+    for role in ["viewer", "nothing"] {
+        assert_eq!(refused(new(gmem, role), 1).await, StoreError::NotFound);
+    }
+    assert_eq!(refused(new(gmem, "member"), 2).await, StoreError::Conflict);
+    let elsewhere = galaxy_member(&galaxy("nothing"), gmem, "member");
+    assert_eq!(refused(elsewhere, 1).await, StoreError::NotFound);
+    let gone = take(store, &galaxy("nothing"), gmem).await;
+    assert_eq!(gone, Ok(false));
+    assert_eq!(control(store, &analytics).await, 1);
+
+    // The store says who is a direct owner, not the caller.
+    let mut claims = new(gmem, "member");
+    claims.direct_owner = true;
+    let stored = store.put_galaxy_member(&claims, 0, 1).await.unwrap();
+    assert!(!stored.direct_owner);
+
+    let full = openseat_types::galaxies::MAX_GALAXY_MEMBERS as usize;
+    for n in 2..full {
+        let member = group(&format!("crowd-{n}"));
+        store.insert_group(&member).await.unwrap();
+        let member = Principal::Group(member.id);
+        testing_galaxies::write_member(store, analytics.id, member, Some("member"))
+            .await
+            .unwrap();
+    }
+    // Rows of nobody take no place.
+    for principal in &nobody[..2] {
+        testing_galaxies::write_member(store, analytics.id, *principal, Some("member"))
+            .await
+            .unwrap();
+    }
+    let gpub = account(store, "gpub").await;
+    let store_members = async || store.galaxy_members(analytics.id).await.unwrap().len();
+    assert_eq!(store_members().await, full);
+    assert_eq!(refused(new(gpub, "member"), 1).await, StoreError::TooMany);
+    // One that is in it already changes its role.
+    give(store, &analytics, gmem, "publisher").await.unwrap();
+    take(store, &analytics, gmem).await.unwrap();
+    give(store, &analytics, gpub, "member").await.unwrap();
+    assert_eq!(store_members().await, full);
+}
+
+/// A galaxy role is made and changed as any other: with permissions of a
+/// galaxy, no reach, and a space role that exists, or none.
+pub async fn a_galaxy_role_has_the_shape_of_the_design(store: &HubStore) {
+    const KEY: &str = super::roles::K2;
+    let role = |perms: &[Perm]| super::roles::custom(RoleKind::Galaxy, KEY, "steward", perms);
+    let good = role(&[Perm::GalaxyOpen]);
+    let gives = |space_role: &str| RoleRow {
+        space_role: Some(space_role.to_owned()),
+        ..good.clone()
+    };
+    for wrong in [
+        role(&[Perm::SpaceOpen]),
+        RoleRow {
+            permissions: RolePerms::All,
+            ..good.clone()
+        },
+        RoleRow {
+            reach: Some("viewer".to_owned()),
+            ..good.clone()
+        },
+        RoleRow {
+            every_space: Some("viewer".to_owned()),
+            ..good.clone()
+        },
+    ] {
+        let answer = store.insert_role(&wrong).await;
+        assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+    }
+    // Neither `*`, a role that is not there, nor one of another kind.
+    for key in ["*", "nothing", "publisher"] {
+        assert_eq!(
+            store.insert_role(&gives(key)).await,
+            Err(StoreError::InUse),
+            "{key}"
+        );
+    }
+    assert_eq!(store.role(RoleKind::Galaxy, KEY).await.unwrap(), None);
+
+    store.insert_role(&gives("viewer")).await.unwrap();
+    let stored = store.role(RoleKind::Galaxy, KEY).await.unwrap().unwrap();
+    assert_eq!(
+        stored,
+        RoleRow {
+            revision: 1,
+            ..gives("viewer")
+        }
+    );
+    // It names the space role, so that shows it and is not deleted.
+    let used = store.role_use(RoleKind::Space, "viewer").await.unwrap();
+    let names = (RoleKind::Galaxy, KEY.to_owned());
+    assert!(used.named_by.contains(&names), "{used:?}");
+    let change = |space_role: Option<&str>| RoleRow {
+        space_role: space_role.map(str::to_owned),
+        ..stored.clone()
+    };
+    assert_eq!(
+        store.update_role(&change(Some("nothing"))).await,
+        Err(StoreError::InUse)
+    );
+    store.update_role(&change(None)).await.unwrap();
+    let read = store.role(RoleKind::Galaxy, KEY).await.unwrap().unwrap();
+    assert_eq!((read.space_role, read.revision), (None, 2));
+    // The role of the owners is locked.
+    let owner = store.role(RoleKind::Galaxy, "owner").await.unwrap();
+    let answer = store.update_role(&owner.unwrap()).await;
+    assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+}
+
+/// A galaxy role that members hold is deleted only with a replacement,
+/// which they then hold. The tokens that name it go with it.
+pub async fn a_galaxy_role_in_use_is_not_deleted(store: &HubStore) {
+    use super::roles::{K2, K4};
+    let (gown, gadm) = (account(store, "gown").await, account(store, "gadm").await);
+    let team = group("team");
+    store.insert_group(&team).await.unwrap();
+    let team = Principal::Group(team.id);
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    let finance = galaxy_of(store, "finance", gown).await;
+    let other = galaxy_of(store, "other", gown).await;
+    for (key, name) in [(K2, "steward"), (K4, "keeper")] {
+        let made = super::roles::custom(RoleKind::Galaxy, key, name, &[Perm::GalaxyOpen]);
+        store.insert_role(&made).await.unwrap();
+    }
+    give(store, &analytics, gadm, K2).await.unwrap();
+    give(store, &analytics, team, K2).await.unwrap();
+    give(store, &finance, gadm, K2).await.unwrap();
+    give(store, &other, gadm, K4).await.unwrap();
+    let used = |members, galaxies| RoleUse {
+        members,
+        galaxies,
+        ..RoleUse::default()
+    };
+    let use_of = async |key| store.role_use(RoleKind::Galaxy, key).await.unwrap();
+    assert_eq!(use_of(K2).await, used(3, 2));
+    assert_eq!(use_of("owner").await, used(3, 3));
+
+    let gadm_row = store.user(user_id(gadm)).await.unwrap().unwrap();
+    let mut names = token(&gadm_row, "names-it");
+    names.scopes = vec![format!("galaxy-role:{K2}")];
+    store.insert_token(&names).await.unwrap();
+    let mut missing = token(&gadm_row, "names-nothing");
+    missing.scopes = vec![format!("galaxy-role:{}", super::roles::crowd_key(1))];
+    assert_eq!(
+        store.insert_token(&missing).await,
+        Err(StoreError::NotFound)
+    );
+    let of_role = store
+        .tokens_of_role(RoleKind::Galaxy, K2, T0, 9)
+        .await
+        .unwrap();
+    assert_eq!(of_role, (vec![names.clone()], 1));
+
+    let delete = async |with| {
+        store
+            .delete_role(RoleKind::Galaxy, K2, 1, with, T0 + 1)
+            .await
+    };
+    assert_eq!(delete(None).await, Err(StoreError::InUse));
+    // A replacement is another role of the kind.
+    for with in [K2, "viewer"] {
+        assert_eq!(delete(Some(with)).await, Err(StoreError::NotFound));
+    }
+    assert_eq!(use_of(K2).await, used(3, 2));
+    let before = [
+        control(store, &analytics).await,
+        control(store, &finance).await,
+        control(store, &other).await,
+    ];
+    let read = store.galaxy_members(analytics.id).await.unwrap();
+    let done = delete(Some("owner")).await.unwrap();
+    assert_eq!(done.revoked, [names]);
+    assert_eq!(store.role(RoleKind::Galaxy, K2).await.unwrap(), None);
+    assert_eq!(use_of(K2).await, used(0, 0));
+    assert_eq!(use_of("owner").await, used(6, 3));
+    let members = store.galaxy_members(analytics.id).await.unwrap();
+    for member in &members {
+        let is_user = matches!(member.principal, Principal::User(_));
+        assert_eq!(member.role, "owner");
+        assert_eq!(member.direct_owner, is_user, "{member:?}");
+        let moved = member.principal != gown;
+        let was = read.iter().find(|m| m.id == member.id).unwrap().revision;
+        let want = if moved { (was + 1, T0 + 1) } else { (1, T0) };
+        assert_eq!((member.revision, member.updated_at), want, "{member:?}");
+    }
+    let after = [
+        control(store, &analytics).await,
+        control(store, &finance).await,
+        control(store, &other).await,
+    ];
+    assert_eq!(after, [before[0] + 1, before[1] + 1, before[2]]);
+    // One that nobody holds is deleted without a replacement.
+    take(store, &other, gadm).await.unwrap();
+    store
+        .delete_role(RoleKind::Galaxy, K4, 1, None, T0)
+        .await
+        .unwrap();
+    assert_eq!(store.role(RoleKind::Galaxy, K4).await.unwrap(), None);
+}
+
+/// A release that knows no members deletes an account and leaves its rows:
+/// they are nobody's, and no owner is counted by them.
+pub async fn the_row_of_an_account_that_is_gone_is_nobody(store: &HubStore) {
+    let gown = account(store, "gown").await;
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    let gone = Principal::User(UserId::new());
+    let no_group = openseat_types::id::GroupId::new();
+    for principal in [gone, Principal::Group(no_group)] {
+        testing_galaxies::write_member(store, analytics.id, principal, Some("owner"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(who(store, &analytics).await, [(gown, "owner".to_owned())]);
+    let used = store.role_use(RoleKind::Galaxy, "owner").await.unwrap();
+    assert_eq!((used.members, used.galaxies), (1, 1));
+    assert_eq!(store.galaxy_roles_of_user(user_id(gone)).await.unwrap(), []);
+    assert_eq!(store.galaxy_roles_of_group(no_group).await.unwrap(), []);
+    assert_eq!(
+        take(store, &analytics, gown).await,
+        Err(StoreError::LastOwner)
+    );
+    let lost = store.delete_user(user_id(gown), 1).await.unwrap();
+    assert_eq!(lost, [(analytics.id, analytics.name.clone())]);
+    assert_eq!(store.ownerless_galaxies().await.unwrap(), lost);
+    // They do not keep the galaxy.
+    store.delete_galaxy(analytics.id, 1).await.unwrap();
+    assert_eq!(store.galaxy(analytics.id).await.unwrap(), None);
+}
+
+/// A member is made, changed and removed at the revision read of it: what
+/// was read before another change writes nothing, and a member that was
+/// removed is not brought back.
+pub async fn a_member_changes_at_the_revision_read(store: &HubStore) {
+    let conflict = StoreError::Conflict;
+    let (gown, gmem) = (account(store, "gown").await, account(store, "gmem").await);
+    let analytics = galaxy_of(store, "analytics", gown).await;
+    let put = async |role: &str, expected: i64| {
+        let member = galaxy_member(&analytics, gmem, role);
+        let written = store.put_galaxy_member(&member, expected, 1).await;
+        written.map(|m| m.revision)
+    };
+    let remove = async |expected: i64| {
+        store
+            .delete_galaxy_member(analytics.id, gmem, expected, T0)
+            .await
+    };
+    let state = async || {
+        (
+            who(store, &analytics).await,
+            control(store, &analytics).await,
+        )
+    };
+    // There is none to change; to remove none is no conflict.
+    assert_eq!(put("member", 1).await, Err(conflict.clone()));
+    assert_eq!(remove(1).await, Ok(false));
+
+    let first = put("member", 0).await.unwrap();
+    let before = state().await;
+    // One is there, also with the role that is asked for.
+    for role in ["publisher", "member"] {
+        assert_eq!(put(role, 0).await, Err(conflict.clone()), "{role}");
+    }
+    let second = put("publisher", first).await.unwrap();
+    assert_eq!(second, first + 1);
+    let now = state().await;
+    assert_ne!(now, before);
+    for role in ["admin", "publisher"] {
+        assert_eq!(put(role, first).await, Err(conflict.clone()), "{role}");
+    }
+    assert_eq!(remove(first).await, Err(conflict.clone()));
+    assert_eq!(remove(0).await, Err(conflict.clone()));
+    assert_eq!(state().await, now);
+
+    // Removed meanwhile: a change does not bring it back.
+    assert_eq!(remove(second).await, Ok(true));
+    assert_eq!(put("admin", second).await, Err(conflict.clone()));
+    assert_eq!(remove(second).await, Ok(false));
+    assert_eq!(who(store, &analytics).await, [(gown, "owner".to_owned())]);
+
+    // Added again: nothing read of the old row fits the new one, however
+    // far the new one goes.
+    let again = put("member", 0).await.unwrap();
+    assert!(again > second, "{again} after {second}");
+    for old in [first, second] {
+        assert_eq!(put("admin", old).await, Err(conflict.clone()));
+        assert_eq!(remove(old).await, Err(conflict.clone()));
+    }
+    // So too for one that was changed often before it was removed.
+    let mut last = again;
+    for role in ["admin", "publisher", "member"] {
+        last = put(role, last).await.unwrap();
+    }
+    assert_eq!(remove(last).await, Ok(true));
+    assert!(put("member", 0).await.unwrap() > last);
 }

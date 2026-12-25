@@ -32,15 +32,15 @@ pub mod types;
 use crate::model::{
     Address, AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
     ContentSessionId, Deployment, DeploymentState, DeviceCode, DeviceCodeId, DeviceCodeState,
-    Environment, EnvironmentKind, EnvironmentState, Group, LOCAL_SOURCE, Owner, ServerRole,
-    Session, SessionAddress, Space, SpaceKind, Token, User, Version,
+    Environment, EnvironmentKind, EnvironmentState, Galaxy, GalaxyMember, Group, LOCAL_SOURCE,
+    Owner, Principal, ServerRole, Session, SessionAddress, Space, SpaceKind, Token, User, Version,
 };
 use crate::repo::Store;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::tokens::TokenForm;
 use openseat_types::id::{
-    AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, GroupId, SessionId, SpaceId,
-    TokenId, UserId, VersionId,
+    AddressId, BundleId, ChangeId, DeploymentId, EnvironmentId, GalaxyId, GalaxyMemberId, GroupId,
+    SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::plan::{Plan, VersionPlan};
 use openseat_types::project::Visibility;
@@ -186,6 +186,31 @@ where
     .await;
     boxed(
         races::a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::two_owners_who_remove_each_other_leave_one,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_galaxy_and_a_space_that_take_one_prefix_do_not_both_win,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::two_writes_of_one_member_do_not_overwrite_each_other,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_member_is_not_given_a_role_that_is_being_deleted,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_member_and_the_delete_of_its_account_leave_no_row,
         &open().await,
     )
     .await;
@@ -1030,6 +1055,42 @@ pub fn group(name: &str) -> Group {
         name: name.to_owned(),
         source: LOCAL_SOURCE.to_owned(),
     }
+}
+
+pub fn galaxy(name: &str) -> Galaxy {
+    Galaxy {
+        id: GalaxyId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        name: name.parse().expect("a valid galaxy name"),
+        title: String::new(),
+        description: String::new(),
+        settings: Default::default(),
+        bounds: Default::default(),
+        control_revision: 1,
+    }
+}
+
+/// The principal as a member of the galaxy with this role, as a new row.
+pub fn galaxy_member(of: &Galaxy, principal: Principal, role: &str) -> GalaxyMember {
+    GalaxyMember {
+        id: GalaxyMemberId::new(),
+        created_at: T0,
+        updated_at: T0,
+        revision: 1,
+        galaxy_id: of.id,
+        principal,
+        role: role.to_owned(),
+        direct_owner: matches!(principal, Principal::User(_)) && role == "owner",
+    }
+}
+
+/// The revision of the principal's row in the galaxy, 0 for none.
+pub async fn member_revision<S: Store>(store: &S, galaxy: GalaxyId, principal: Principal) -> i64 {
+    let members = store.galaxy_members(galaxy).await.unwrap();
+    let found = members.iter().find(|m| m.principal == principal);
+    found.map_or(0, |m| m.revision)
 }
 
 pub fn device_code(device_hash: &str, user_hash: &str) -> DeviceCode {
