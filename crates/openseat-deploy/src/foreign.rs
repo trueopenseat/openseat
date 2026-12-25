@@ -33,6 +33,7 @@ use openseat_types::id::{BuildId, BundleId, DeploymentId, ForeignBundleId, Space
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::{self, ProjectFile, SpaceTable};
 use openseat_types::requirements;
+use openseat_types::shared::files as shared_files;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
@@ -700,16 +701,6 @@ impl<S: Store + 'static> Deployer<S> {
             .into_iter()
             .map(|h| (h.space_id.to_string(), format!("{}.tar.gz", h.id)))
             .collect();
-        // A space this release does not run is not looked at.
-        let elsewhere: HashSet<String> = self
-            .inner
-            .store
-            .list_spaces()
-            .await?
-            .iter()
-            .filter(|space| self.runs_here(space).is_err())
-            .map(|space| space.id.to_string())
-            .collect();
         let Some(root) = self
             .inner
             .layout
@@ -719,6 +710,20 @@ impl<S: Store + 'static> Deployer<S> {
         else {
             return Ok(0);
         };
+        // The directory of a space this release does not run is not looked
+        // at, and that of one that cannot be read waits for a later pass.
+        let mut elsewhere = HashSet::new();
+        let Ok(spaces) = shared_files::names(&root).await else {
+            return Ok(0);
+        };
+        for (name, _) in spaces {
+            if let Some(name) = name.to_str()
+                && let Ok(space) = name.parse()
+                && self.passes_over(space).await
+            {
+                elsewhere.insert(name.to_owned());
+            }
+        }
         tokio::task::spawn_blocking(move || {
             sweep(&root, &named, &elsewhere, SystemTime::now(), unnamed_age)
         })

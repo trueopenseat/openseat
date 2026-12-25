@@ -1801,3 +1801,32 @@ async fn the_mail_of_a_galaxys_space_waits_and_holds_no_other_mail_back() {
         assert_eq!(rows[0].attempts, 0, "{rows:?}");
     }
 }
+
+/// A space whose row cannot be read keeps its own mail waiting, and not
+/// that of the other spaces. Its mail is sent once it can be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mail_of_a_space_that_cannot_be_read_holds_no_other_mail_back() {
+    let mail = with_mail(1000, 2000).await;
+    let hub = &mail.hub;
+    mail.recipients.set(MailRole::Owner, &["alice@example.com"]);
+    let board = script(hub, "board", "").await;
+    let sales = script(hub, "sales", "").await;
+    for space in [&board, &sales] {
+        set_lists(hub, space.id, &lists(&[], &["owner"]))
+            .await
+            .unwrap();
+        run_once(hub, space.id, RunBehaviour::fails(1)).await;
+        hub.clock.advance(Duration::from_secs(1));
+    }
+    hub.unreadable(board.id).await;
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(mail.sender.sent_to(), ["alice@example.com"]);
+    let said = || -> Vec<String> {
+        let facts = mail.facts.lock().unwrap();
+        facts.iter().map(|f| f.space.to_string()).collect()
+    };
+    assert_eq!(said(), ["sales"]);
+    hub.readable(board.id).await;
+    hub.deployer.tick_outbox().await.unwrap();
+    assert_eq!(said(), ["sales", "board"]);
+}

@@ -1170,3 +1170,61 @@ fn a_draining_node_takes_no_run_or_build_and_cancels_its_runs_at_the_deadline() 
     );
     std::fs::remove_file(&hold).unwrap();
 }
+
+/// GX0: a run this node left as it was at its start, since no account owns
+/// its space, is a newer node's: a drain does not wait for it, and its
+/// deadline does not cancel it.
+#[test]
+fn a_draining_node_is_empty_beside_a_run_it_left_for_a_newer_node() {
+    let Some((cluster, _types)) = cluster_of("a_run_left_for_a_newer_node", 2, false, false, "")
+    else {
+        return;
+    };
+    let token = started(&cluster);
+    let (_lines, hold) = job(&cluster, "steady");
+    std::fs::write(&hold, "").unwrap();
+    let reply =
+        cluster
+            .node(0)
+            .api()
+            .request("POST", "/api/v1/spaces/steady/runs", Some(&token), None);
+    assert_eq!(reply.status, 202, "{:?}", reply.json());
+    let (run, name) = eventually("a run to go", Duration::from_secs(120), || {
+        going(&cluster, "steady").into_iter().next()
+    });
+    let index = cluster
+        .nodes()
+        .iter()
+        .position(|node| node.name() == name)
+        .unwrap();
+    // The run goes on without its Hub; no account owns the space when the
+    // node starts again.
+    cluster.node(index).stop_clean();
+    let database = cluster.database();
+    database.sql("ALTER TABLE spaces ALTER COLUMN owner_id DROP NOT NULL");
+    database.sql("UPDATE spaces SET owner_id = NULL WHERE name = 'steady'");
+    cluster.node(index).start();
+    let row = || {
+        database
+            .sql(&format!(
+                "SELECT state, node_id, reason, revision FROM runs WHERE id = '{run}'"
+            ))
+            .remove(0)
+    };
+    assert_eq!(
+        going(&cluster, "steady"),
+        [(run.clone(), name.clone())],
+        "the run names the node's new member"
+    );
+    let before = row();
+
+    let ran = drain_command(&cluster, &name, Some("5s"));
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    eventually("the node to report empty", Duration::from_secs(60), || {
+        listed_node(&cluster, &name).filter(|node| node["empty"] == true)
+    });
+    // Some looks after the deadline.
+    std::thread::sleep(Duration::from_secs(10));
+    assert_eq!(row(), before, "the run was cancelled");
+    std::fs::remove_file(&hold).unwrap();
+}

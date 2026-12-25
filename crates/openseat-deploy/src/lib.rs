@@ -80,7 +80,7 @@ use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
 use openseat_exec::set::Backends;
 use openseat_secrets::{Sealer, secret_binding};
-use openseat_store::model::{Millis, Space, Version};
+use openseat_store::model::{Millis, Owner, Space, Version};
 use openseat_store::repo::Store;
 use openseat_telemetry::Metrics;
 use openseat_types::api::ErrorBody;
@@ -362,6 +362,14 @@ pub fn no_type_yet(space: &Space) -> Error {
             space.name
         ),
     )
+}
+
+/// Whether this release runs a space of this owner: one of a person's
+/// account. Every place that decides it by the owner asks this.
+pub fn owner_runs_here(owner: &Owner) -> bool {
+    // GX0: C3 lets `Owner::Galaxy` through; `Owner::Unknown` stays refused
+    // for good.
+    owner.user().is_some()
 }
 
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -685,9 +693,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// A node of a newer release starts it, runs its jobs and cleans up
     /// after it. Every way to a unit asks this, on a row read for it.
     pub(crate) fn runs_here(&self, space: &Space) -> Result<()> {
-        // GX0: C3 lets a galaxy's space through; `Owner::Unknown` stays
-        // refused for good.
-        if space.owner.user().is_some() {
+        if owner_runs_here(&space.owner) {
             return Ok(());
         }
         Err(Error::new(
@@ -718,6 +724,16 @@ impl<S: Store + 'static> Deployer<S> {
             .space(id)
             .await?
             .is_some_and(|space| self.runs_here(&space).is_err()))
+    }
+
+    /// [`Deployer::left_to_newer`] for a pass over many spaces: one that
+    /// cannot be read is passed over too, until the next pass, and does
+    /// not end this one.
+    pub(crate) async fn passes_over(&self, id: SpaceId) -> bool {
+        self.left_to_newer(id).await.unwrap_or_else(|e| {
+            tracing::warn!(space = %id, "the space cannot be read and is left for a later pass: {}", e.message);
+            true
+        })
     }
 
     /// The space's secrets, opened.
@@ -969,6 +985,12 @@ impl<S: Store + 'static> Deployer<S> {
         // settings with the old number, which the next poll finds stale,
         // and never old settings with the new number, which nothing
         // would move.
+        //
+        // So the number of a space this release does not run is read too,
+        // and its placement row made with a minimum of 0 if it has none:
+        // the owner is looked at in the one read of the space below. A
+        // read of the space before the number would have to be made again
+        // after it.
         let wanted = if self
             .inner
             .numbering

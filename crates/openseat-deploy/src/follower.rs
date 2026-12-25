@@ -727,8 +727,10 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// `openseat source unfollow`: turns following off for good, until the
-    /// source is set again with `--follow`. Returns whether it was on.
+    /// source is set again with `--follow`. Returns whether it was on. A
+    /// space this release does not run is refused: it goes on following.
     pub async fn unfollow(&self, space: SpaceId, actor: UserId) -> Result<bool> {
+        self.space_to_run(space).await?;
         self.stop_following(space, None, FollowStop::Unfollowed, Some(actor))
             .await
     }

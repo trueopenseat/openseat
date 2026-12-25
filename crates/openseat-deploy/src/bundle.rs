@@ -776,7 +776,7 @@ impl<S: DeploymentRepo + SpaceRepo + 'static> Bundles<S> {
     /// after.
     pub async fn discard(&self, space: SpaceId, bundle: BundleId) -> Result<()> {
         if let Some(row) = self.store.space(space).await?
-            && row.owner.user().is_none()
+            && !crate::owner_runs_here(&row.owner)
         {
             return Ok(());
         }

@@ -3233,6 +3233,8 @@ enum Restart {
     StoreUnreadable,
     /// The source's repeated hand-over waits until let go.
     OperationWaits,
+    /// A newer node gave the space to a galaxy.
+    GivenAway,
 }
 
 /// Waits until the rebuild is over and its spaces have their end, with
@@ -3502,10 +3504,25 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
                 // since the time stored with the move (C126(10)).
                 host.clock.advance(Duration::from_secs(3600));
             }
-            Restart::Plain | Restart::StoreUnreadable => {}
+            Restart::Plain | Restart::StoreUnreadable | Restart::GivenAway => {}
         }
         let hub = Hub::on_a_and_b(host, config(), &b);
         hub.deployer.recover().await.unwrap();
+        if matches!(restart, Restart::GivenAway) {
+            let analytics = hub.newer_galaxy("analytics").await;
+            hub.give(space, analytics).await;
+            let rows = async || hub.store.rebuild(rebuild).await.unwrap().unwrap().1;
+            let (row, calls) = (rows().await, data_calls(&hub.fake, space));
+            hub.deployer.resume_rebuild().await.unwrap();
+            for _ in 0..40 {
+                hub.clock.advance(Duration::from_secs(1));
+                hub.breathe().await;
+            }
+            assert_eq!(rows().await, row, "the row of the move");
+            assert_eq!(data_calls(&hub.fake, space), calls, "its data");
+            assert!(hub.deployer.held_moves().is_empty());
+            hub.give_back(space).await;
+        }
         let specs = hub.deployer.wanted_specs().await.unwrap();
         assert_eq!(specs.moving, [space], "{stop:?}");
         hub.dispatcher.adopt(specs.wanted).await.unwrap();
@@ -3519,7 +3536,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
             .unwrap_or_else(|_| panic!("{stop:?}, {restart:?}: the start waits for the move"))
             .unwrap();
         match restart {
-            Restart::Plain => {}
+            Restart::Plain | Restart::GivenAway => {}
             Restart::HelperDownOnce => {
                 hub.until("the repeated hand-over to fail", || async {
                     hand_overs(&hub.fake, space) > before
@@ -3885,6 +3902,47 @@ async fn a_move_skips_a_galaxys_space() {
     for id in others {
         assert_eq!(m.hub.reload(id).await.backend.as_deref(), Some("a"));
     }
+}
+
+/// GX0: the move a stopped Hub left of a space a galaxy owns now is left as
+/// it is, row and data. Once an account owns the space again, the next
+/// start ends the move.
+#[test]
+fn a_start_leaves_the_move_of_a_galaxys_space_as_it_is() {
+    assert!(!stopped_at_with(Stop::HandedOver, Restart::GivenAway));
+}
+
+/// GX0: what a move left of a galaxy's space on a backend nothing here
+/// names stays: a newer node may know what names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_move_left_of_a_galaxys_space_is_not_removed() {
+    let Moving {
+        hub, admin, space, ..
+    } = moving().await;
+    hub.fake.write_space_file(space.id, "notes.txt", "kept");
+    let old = hub.active_version(space.id).await;
+    hub.fake.set_remove_space_error(Some(Error::new(
+        ErrorCode::InstanceLost,
+        "the helper of `a` does not answer",
+    )));
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, to_b(&["sales"]), &|_| true, &|_| true)
+        .await
+        .unwrap();
+    ended(&hub, rebuild.id).await;
+    hub.fake.set_remove_space_error(None);
+    hub.store.delete_version(old.id, hub.now()).await.unwrap();
+    let analytics = hub.newer_galaxy("analytics").await;
+    hub.give(space.id, analytics).await;
+    let before = removals(&hub.fake, space.id);
+    let pass = hub.deployer.remains_pass().await.unwrap();
+    assert_eq!((pass.removed, pass.waiting.len()), (0, 1), "{pass:?}");
+    assert_eq!(removals(&hub.fake, space.id), before);
+    assert_eq!(hub.store.remains_of(space.id).await.unwrap().len(), 1);
+    hub.give_back(space.id).await;
+    let pass = hub.deployer.remains_pass().await.unwrap();
+    assert_eq!(pass.removed, 1, "{pass:?}");
 }
 
 /// GX0: a space given away while its move is built is not stopped where

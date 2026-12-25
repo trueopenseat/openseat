@@ -278,6 +278,11 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(space) => space,
             Err(e) => return self.waits(row, Error::from(e).message).await,
         };
+        // The data of a space this release does not run is not touched: the
+        // names of a newer release's move or version may be unknown here.
+        if let Some(Err(elsewhere)) = space.as_ref().map(|space| self.runs_here(space)) {
+            return self.waits(row, elsewhere.message).await;
+        }
         let deleted = space.is_none();
         let removed = match space {
             None => self.remove_deleted(row, until).await.map(|()| true),

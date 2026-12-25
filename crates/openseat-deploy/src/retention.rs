@@ -462,7 +462,7 @@ impl<S: Store + 'static> Deployer<S> {
             // The private environment of a space this release does not run
             // is left to the newer one.
             if let Some(space) = environment.private_space_id
-                && self.left_to_newer(space).await?
+                && self.passes_over(space).await
             {
                 continue;
             }
@@ -578,9 +578,15 @@ impl<S: Store + 'static> Deployer<S> {
             if self.trees_held_here().await?.holds(&old) {
                 continue;
             }
-            if let Some(environment) = inner.store.environment(old.environment_id).await?
-                && let Some(space) = environment.private_space_id
-                && self.left_to_newer(space).await?
+            let environment = match inner.store.environment(old.environment_id).await {
+                Ok(environment) => environment,
+                Err(e) => {
+                    tracing::warn!(tree = %old.name, "not removed: its environment cannot be read: {e}");
+                    continue;
+                }
+            };
+            if let Some(space) = environment.and_then(|row| row.private_space_id)
+                && self.passes_over(space).await
             {
                 continue;
             }
@@ -1105,10 +1111,11 @@ impl<S: Store + 'static> Deployer<S> {
     /// what is not gone by then is said in the answer, and the start and
     /// the housekeeping try it again (C131(7)). Events are kept.
     ///
-    /// A space that does not exist is not found, as any unknown space.
+    /// A space that does not exist is not found, as any unknown space. One
+    /// this release does not run is refused before anything of it ends.
     pub async fn delete_space(&self, space_id: SpaceId, actor: Option<UserId>) -> Result<Deleted> {
         let inner = &self.inner;
-        let space = self.space(space_id).await?;
+        let space = self.space_to_run(space_id).await?;
         // A move's deployment that holds the space's gate ends by itself;
         // one that does not hold it yet is kept from it by the deletion,
         // which takes the gate. Nothing is cancelled yet (C126(8)).
@@ -1269,6 +1276,12 @@ impl<S: Store + 'static> Deployer<S> {
         // The backends an earlier row of remains of the space names: a move
         // that could not remove what it left there (C126(6)).
         let earlier = inner.store.remains_of(space_id).await?;
+        // Read again, now that the deletion has waited for the gate and
+        // read all it needs: of a space given away meanwhile nothing is
+        // ended, since the runs may be a newer node's.
+        if let Some(now) = inner.store.space(space_id).await? {
+            self.runs_here(&now)?;
+        }
 
         // The last check that can refuse is behind: its runs end, and its
         // deployments are cancelled and waited for, as long as the caller

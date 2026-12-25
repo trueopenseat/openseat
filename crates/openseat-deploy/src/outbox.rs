@@ -562,6 +562,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// The oldest [`BATCH`] rows that are due, without those of a space
     /// this release does not run: these wait as they are for a newer node.
+    /// Those of a space that cannot be read wait for the next look.
     /// More rows are read while they fill the page, so that they never
     /// hold back the mail of the other spaces.
     async fn due_mail_here(&self) -> Result<Vec<OutboxRow>> {
@@ -577,7 +578,7 @@ impl<S: Store + 'static> Deployer<S> {
                 let elsewhere = match left.get(&space) {
                     Some(known) => *known,
                     None => {
-                        let read = self.left_to_newer(space).await?;
+                        let read = self.passes_over(space).await;
                         left.insert(space, read);
                         read
                     }

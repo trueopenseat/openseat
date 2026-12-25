@@ -1410,6 +1410,9 @@ async fn a_galaxys_space_is_not_polled_and_goes_on_following() {
     }
     assert_eq!(f.git.heads_asked(), 0);
     assert_eq!(*f.guard.asked.lock().unwrap(), 0, "the guard was asked");
+    // Nor does a person turn it off here, and the answer says so.
+    let refused = f.hub.deployer.unfollow(f.space.id, f.hub.user).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::NodeSpaceElsewhere);
     assert_eq!(f.source().await, before);
 
     // The same when it is given away during the look, before the guard

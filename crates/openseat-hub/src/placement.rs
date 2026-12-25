@@ -80,7 +80,7 @@ impl Placement for StorePlacement {
             // for any space: this release starts nothing of a space no
             // account owns.
             if let Some(row) = self.store.space(space).await?
-                && row.owner.user().is_none()
+                && !openseat_deploy::owner_runs_here(&row.owner)
             {
                 return Err(StoreError::SpaceElsewhere.into());
             }

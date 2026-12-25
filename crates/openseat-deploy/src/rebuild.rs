@@ -979,6 +979,19 @@ impl<S: Store + 'static> Deployer<S> {
             && let Some(to) = rebuild.to_backend.as_deref()
             && (space.phase.is_some() || self.is_moving(space.space_id))
         {
+            // A move that a stopped Hub left of a space this release does
+            // not run: its row and its data stay as they are, for a node of
+            // the newer release. One this process began still ends.
+            if !self.is_moving(space.space_id)
+                && matches!(self.left_to_newer(space.space_id).await, Ok(true))
+            {
+                tracing::info!(
+                    space = %space.space_name,
+                    "a move of a space that belongs to no account is left as it is for a node \
+                     of the newer release"
+                );
+                return Ok(());
+            }
             // A task of its own tries it again (C114).
             if self.retrying_move(space.space_id) {
                 return Ok(());

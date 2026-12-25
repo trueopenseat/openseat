@@ -377,8 +377,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         let Some(owner) = space.owner.user() else {
-            // Not reached from a rebuild, which skips the space before it
-            // asks this.
+            // GX0: C3 lets a galaxy's space through
+            // ([`crate::owner_runs_here`]) and asks about its publishers
+            // here. Not reached from a rebuild, which skips the space
+            // before it asks this.
             return Ok(Some(Error::new(
                 ErrorCode::NodeSpaceElsewhere,
                 format!(

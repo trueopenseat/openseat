@@ -1729,6 +1729,36 @@ impl Hub {
             .unwrap();
     }
 
+    /// The space belongs to the account of the tests again.
+    pub async fn give_back(&self, space: SpaceId) {
+        openseat_store::testing_galaxies::write_owners(
+            &self.store.inner,
+            space,
+            Some(self.user),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The row of the space cannot be read from now on: a character stands
+    /// before the JSON of its settings, until [`Hub::readable`].
+    pub async fn unreadable(&self, space: SpaceId) {
+        self.on_the_database(&format!(
+            "UPDATE spaces SET settings = '!' || settings WHERE id = '{space}'"
+        ))
+        .await;
+        assert!(self.store.space(space).await.is_err());
+    }
+
+    /// Takes back what [`Hub::unreadable`] did.
+    pub async fn readable(&self, space: SpaceId) {
+        self.on_the_database(&format!(
+            "UPDATE spaces SET settings = substr(settings, 2) WHERE id = '{space}'"
+        ))
+        .await;
+    }
+
     /// The space has an owner this release cannot read from now on.
     pub async fn give_to_an_unknown_owner(&self, space: SpaceId) {
         let store = &self.store.inner;

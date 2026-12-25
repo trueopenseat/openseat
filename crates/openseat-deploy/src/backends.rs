@@ -449,10 +449,15 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     // A waiting run of a space this release does not run
                     // goes on waiting, for a newer node.
-                    if run.state == RunState::Queued
-                        && matches!(self.left_to_newer(run.space_id).await, Ok(true))
-                    {
-                        continue;
+                    if run.state == RunState::Queued {
+                        match self.left_to_newer(run.space_id).await {
+                            Ok(false) => {}
+                            Ok(true) => continue,
+                            Err(e) => {
+                                failed.push(e);
+                                continue;
+                            }
+                        }
                     }
                     let on = match inner.store.run_backend(run.id).await {
                         Ok(Some(on)) => Some(on),
