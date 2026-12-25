@@ -62,6 +62,12 @@
 #                       /usr/lib/openseat/shim, and says so; upgrade.sh
 #                       checks that the new package brings it. Every other
 #                       installation must have it.
+#   OPENSEAT_E2E_READABLE_HELPER=1
+#                       The package is a release from before the helper's
+#                       program had mode 0711 (GX-29), as tests/e2e/upgrade.sh
+#                       may install first. The script then checks for the mode
+#                       it had, 0755, and says so; upgrade.sh checks that the
+#                       new package changes it.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -74,6 +80,7 @@ dist=${1:-$repo/target/dist}
 rehearsal=${OPENSEAT_E2E_REHEARSAL:-0}
 without_pam=${OPENSEAT_E2E_WITHOUT_PAM:-0}
 without_shim=${OPENSEAT_E2E_WITHOUT_SHIM:-0}
+readable_helper=${OPENSEAT_E2E_READABLE_HELPER:-0}
 port=${OPENSEAT_E2E_PORT:-8080}
 
 hub_host=localhost
@@ -218,7 +225,12 @@ sudo apt-get update
 say "the files, their owners and modes (stage 1, section 1)"
 expect_path /usr/bin/openseat-hub root:root 755
 expect_path /usr/bin/openseat root:root 755
-expect_path /usr/lib/openseat/openseat-helper root:root 711
+if [ "$readable_helper" = 1 ]; then
+    say "the helper has its mode of before, 0755: OPENSEAT_E2E_READABLE_HELPER=1 says that $package is from before 0711"
+    expect_path /usr/lib/openseat/openseat-helper root:root 755
+else
+    expect_path /usr/lib/openseat/openseat-helper root:root 711
+fi
 expect_path /usr/lib/openseat/uv root:root 755
 if [ "$without_shim" = 1 ]; then
     say "NOT CHECKED: the shim. OPENSEAT_E2E_WITHOUT_SHIM=1 says that $package is from before it (stage 4)"
