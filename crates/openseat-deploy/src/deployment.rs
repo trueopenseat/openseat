@@ -560,7 +560,7 @@ impl<S: Store + 'static> Deployer<S> {
         sets_visibility: bool,
     ) -> Result<Deployment> {
         let inner = &self.inner;
-        let space = self.space(space_id).await?;
+        let space = self.space_to_run(space_id).await?;
         // A held archive is kept for this deployment from its check until
         // the deployment's row names it, also while it waits for the
         // space's lock.
@@ -1221,7 +1221,7 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         let timeouts = inner.config.timeouts;
         let clock = inner.clock.as_ref();
-        let space = self.space(run.row.space_id).await?;
+        let space = self.space_to_run(run.row.space_id).await?;
         if run.row.bundle_id.is_none() {
             let Some(held) = run.row.foreign_bundle_id else {
                 return Err(internal("the deployment has no bundle"));
@@ -1305,11 +1305,10 @@ impl<S: Store + 'static> Deployer<S> {
                 run.row.trigger == DeploymentTrigger::Rebuild,
                 // The backend admits the user who started the deployment,
                 // the follower for one that following started, and for a
-                // rebuild the space's owner (C29).
+                // rebuild the space's owner (C29). A space no account owns
+                // was refused above.
                 match space.owner.user() {
                     Some(owner) if run.row.trigger == DeploymentTrigger::Rebuild => owner,
-                    // GX0: A4. A rebuild of a space no account owns is
-                    // admitted for the administrator who started it.
                     _ => run.row.user_id,
                 },
                 moving.clone(),
@@ -1352,6 +1351,9 @@ impl<S: Store + 'static> Deployer<S> {
             async { Ok(Arc::clone(&gate).lock_owned().await) },
         )
         .await?;
+        // A space given away while it was built is a newer node's: a move
+        // does not stop it, and nothing of it is prepared or started.
+        self.space_to_run(space.id).await?;
         // A rollback, an upload or a change of the source that came first
         // wins over following, and so does a source owner who may no
         // longer deploy.
@@ -2601,8 +2603,9 @@ impl<S: Store + 'static> Deployer<S> {
         restored: &Restored,
     ) -> Result<Started> {
         let inner = &self.inner;
-        // Read again: a change may have ended while this deployment built.
-        let space = planned.typed(self.space(run.row.space_id).await?);
+        // Read again: a change may have ended while this deployment built,
+        // and the space may have been given away.
+        let space = planned.typed(self.space_to_run(run.row.space_id).await?);
         match &planned.moving {
             // The target took the data, or prepared an empty directory.
             Some(ends) => {
@@ -4656,7 +4659,7 @@ impl<S: Store + 'static> Deployer<S> {
         let mut specs = StartupSpecs::default();
         let moving = self.moving_spaces().await?;
         for space in inner.store.list_spaces().await? {
-            if space.active_version_id.is_none() {
+            if space.active_version_id.is_none() || self.runs_here(&space).is_err() {
                 continue;
             }
             if moving.contains(&space.id) {

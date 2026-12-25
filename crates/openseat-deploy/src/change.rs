@@ -188,6 +188,8 @@ impl<S: Store + 'static> Deployer<S> {
         work: Work,
     ) -> Result<Change> {
         let inner = &self.inner;
+        // Refused before a change is stored.
+        self.space_to_run(space).await?;
         let now = self.now();
         let change = Change {
             id: ChangeId::new(),
@@ -421,7 +423,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     async fn apply(&self, change: &Change, work: Work) -> std::result::Result<(), Failed> {
         let inner = &self.inner;
-        let space = self.space(change.space_id).await?;
+        let space = self.space_to_run(change.space_id).await?;
         let version = self.active_version(&space).await?;
         if space.kind == SpaceKind::Job {
             return self.apply_to_job(change, &space, work).await;
@@ -1873,7 +1875,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// Replaces every instance of the space with a fresh one of the same
     /// spec.
     pub async fn restart(&self, space_id: SpaceId, user: UserId) -> Result<Change> {
-        let space = self.space(space_id).await?;
+        let space = self.space_to_run(space_id).await?;
         if space.kind == SpaceKind::Job {
             return Err(no_instances(&space));
         }

@@ -700,14 +700,35 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
     ),
     ("makes a personal space only", &["insert_space"]),
     (
-        "starts work: A4 refuses it before the store is asked",
+        "the store does not ask who owns the space; the deployer does, and does not call it \
+         for such a space: tested by openseat-deploy's `tests/galaxies.rs`, \
+         `tests/follow.rs` and `tests/foreign.rs`",
         &[
             "insert_run",
             "request_run",
             "take_run",
             "fire_run",
             "fire_schedule",
+            "delete_bundle",
+            "delete_foreign_bundle",
+            "set_schedule_next",
+            "reset_schedule_mark",
+            "try_followed_commit",
         ],
+    ),
+    (
+        "of a space or shared by several: the deployer does not call it for the private \
+         environment of such a space, tested by openseat-deploy's `tests/galaxies.rs`",
+        &["delete_environment"],
+    ),
+    (
+        "the store does not ask who owns the space; the Hub's `Placement` does, right before \
+         it calls this: tested by openseat-hub's `tests/placement_port.rs`",
+        &["claim_place"],
+    ),
+    (
+        "a time that every node works out again from the schedule and its mark, which stays",
+        &["forget_schedule_nexts"],
     ),
     (
         "work under way, which comes to its end whoever owns the space (A4)",
@@ -732,15 +753,12 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "insert_change",
             "update_change",
             "insert_end_event",
-            "delete_bundle",
-            "delete_foreign_bundle",
             "insert_remote_instance",
             "insert_counted_remote_instance",
             "change_remote_instance",
             "take_remote_instance",
             "delete_ended_remote_instances",
             "allocate_container_uid",
-            "claim_place",
             "release_place",
             "shrink_place",
             "restamp_place",
@@ -799,10 +817,6 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
         "a counter or a mark, or a message to be sent",
         &[
             "touch_grant",
-            "set_schedule_next",
-            "forget_schedule_nexts",
-            "reset_schedule_mark",
-            "try_followed_commit",
             "undo_followed_try",
             "note_tried_commit",
             "give_up_tried_commit",
@@ -924,7 +938,6 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "insert_environment",
             "set_environment_state",
             "touch_environment",
-            "delete_environment",
             "claim_environment",
             "finish_environment_claim",
             "release_environment_claim",

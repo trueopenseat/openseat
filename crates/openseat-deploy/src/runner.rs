@@ -39,6 +39,7 @@ use openseat_types::settings::{
 use openseat_types::spec::RunSpec;
 use openseat_types::spec::{OutputTree, RunEnd, RunFinished, RunStatus};
 use serde_json::json;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
@@ -147,6 +148,9 @@ pub(crate) struct Jobs {
     versions: Mutex<HashMap<RunId, Version>>,
     /// Runs a task of this process is watching.
     watched: Mutex<HashSet<RunId>>,
+    /// Runs whose rows name this process and that it left as they are, for
+    /// a node of the newer release ([`Deployer::leaves_run`]).
+    elsewhere: Mutex<HashSet<RunId>>,
     /// The task of each watched run: the member it carries the run for.
     /// The entry of a task that stopped because this process became
     /// another member stays, marked, until that member's runs are taken
@@ -272,6 +276,7 @@ impl Jobs {
             wake: Notify::new(),
             done: Mutex::new(HashMap::new()),
             versions: Mutex::new(HashMap::new()),
+            elsewhere: Mutex::new(HashSet::new()),
             watched: Mutex::new(HashSet::new()),
             carried: Mutex::new(HashMap::new()),
             left: Notify::new(),
@@ -335,6 +340,11 @@ pub struct ResumeReport {
     /// backend, and they are cancelled only once the backend is found
     /// stopped (C136(4)).
     pub unknown: Vec<RunId>,
+    /// Runs of spaces this release does not run, going or waiting:
+    /// neither watched, started nor ended, for a node of the newer
+    /// release. Runs of interrupted deployments whose space cannot be read
+    /// are among them, for the next start.
+    pub left: Vec<RunId>,
 }
 
 /// What the store records of the backend a run found going is on.
@@ -822,6 +832,58 @@ impl<S: Store + 'static> Deployer<S> {
         node == self.node_id() || locked(&self.inner.earlier).iter().any(|was| was == node)
     }
 
+    /// Whether this process left the run as it is, at its start or after a
+    /// rejoin, though the run's row names it: a run of a space this
+    /// release does not run. Nothing here watches or ends it, no limit
+    /// counts it, and a drain does not wait for it.
+    pub fn leaves_run(&self, id: RunId) -> bool {
+        locked(&self.inner.jobs.elsewhere).contains(&id)
+    }
+
+    /// Whether a run found at a start or after a rejoin is left as it is,
+    /// which is then remembered. One whose space cannot be read is taken
+    /// up as ever, but for the run of a deployment nothing here waits for:
+    /// that would be stopped, and is left instead. The run of a deployment
+    /// of this process is never left: only this process can end it.
+    async fn leave_run(&self, run: &Run) -> bool {
+        let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+        let leave = if of_deployment && locked(&self.inner.jobs.versions).contains_key(&run.id) {
+            false
+        } else {
+            match self.left_to_newer(run.space_id).await {
+                Ok(true) => {
+                    tracing::info!(
+                        run = %run.id,
+                        space = %run.space_id,
+                        "a run of a space that belongs to no account is left as it is for a \
+                         node of the newer release"
+                    );
+                    true
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    if of_deployment {
+                        tracing::warn!(
+                            run = %run.id,
+                            space = %run.space_id,
+                            "the run of an interrupted deployment is left as it is, since its \
+                             space cannot be read: {}",
+                            e.message
+                        );
+                    }
+                    of_deployment
+                }
+            }
+        };
+        let mut elsewhere = locked(&self.inner.jobs.elsewhere);
+        if leave {
+            elsewhere.insert(run.id);
+        } else {
+            elsewhere.remove(&run.id);
+        }
+        leave
+    }
+
     /// Makes the run known to this process and returns what becomes
     /// true when it is over.
     pub(crate) fn track(&self, id: RunId) -> watch::Receiver<bool> {
@@ -956,7 +1018,7 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Option<Run>> {
         let given = &request.params;
         let inner = &self.inner;
-        let space = self.space(space_id).await?;
+        let space = self.space_to_run(space_id).await?;
         if space.kind != SpaceKind::Job {
             return Err(not_a_job(&space));
         }
@@ -1020,6 +1082,9 @@ impl<S: Store + 'static> Deployer<S> {
             concurrency: settings.concurrency,
             queue: inner.config.runs.queue,
         };
+        // Asked again on the row as it is now: the store takes a run for
+        // any space, and the space may have been given away meanwhile.
+        self.space_to_run(space_id).await?;
         let answer = match firing {
             None => inner.store.request_run(&run, gate).await?,
             Some(firing) => {
@@ -1624,6 +1689,7 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// At the deadline of a drain: cancels the runs this node is running
     /// and the deployments and builds it drives (stage 5, piece 5.2e1).
+    /// A run it left for a newer node ([`Deployer::leaves_run`]) goes on.
     /// How many runs and deployments it asked to stop.
     pub async fn stop_own_work(&self) -> usize {
         let mut stopped = self.cancel_member_work();
@@ -1631,6 +1697,7 @@ impl<S: Store + 'static> Deployer<S> {
             for run in runs {
                 if run.state == openseat_types::api::runs::RunState::Running
                     && self.of_this_process(&run.node_id)
+                    && !self.leaves_run(run.id)
                 {
                     match self.cancel_run(run.id, None).await {
                         Ok(_) => stopped += 1,
@@ -1674,6 +1741,13 @@ impl<S: Store + 'static> Deployer<S> {
         let me = NodeId(self.node_id());
         for mut run in unfinished {
             if locked(&inner.jobs.watched).contains(&run.id) || !earlier.takes(&run.node_id) {
+                continue;
+            }
+            // A run of a space this release does not run, which a newer
+            // member of this node left: neither watched, started nor
+            // ended here. Its row and its unit stay for the newer release.
+            if self.leave_run(&run).await {
+                report.left.push(run.id);
                 continue;
             }
             // A run is written by the member its row names and by no
@@ -1758,6 +1832,10 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             let was_carried = carried.remove(&run.id);
+            // Left as it is, as at a start ([`Deployer::resume_runs`]).
+            if self.leave_run(&run).await {
+                continue;
+            }
             if run.node_id == me.0 {
                 // The join already moved it to this member (the
                 // succession): the run needs a task of this member.
@@ -1833,6 +1911,11 @@ impl<S: Store + 'static> Deployer<S> {
         let (from, me) = (NodeId(run.node_id.clone()), NodeId(self.node_id()));
         if from == me || run.state != RunState::Running {
             return TakeOver::No;
+        }
+        // A run of a space this release does not run is not taken: it goes
+        // on, and a node of the newer release takes it.
+        if !matches!(self.left_to_newer(run.space_id).await, Ok(false)) {
+            return TakeOver::Unknown;
         }
         match self.move_to_me(run, &from, &me).await {
             Some(Some(row)) => TakeOver::Taken(Box::new(row)),
@@ -2617,10 +2700,12 @@ impl<S: Store + 'static> Deployer<S> {
         let me = NodeId(self.node_id());
         // `limits.concurrent_runs` is a limit of each node (stage 5):
         // it counts the runs this process holds, not those of other
-        // members.
+        // members, nor those it left for a newer node.
+        locked(&inner.jobs.elsewhere).retain(|id| unfinished.iter().any(|run| run.id == *id));
         let mut total = unfinished
             .iter()
             .filter(|run| run.state == RunState::Running && self.of_this_process(&run.node_id))
+            .filter(|run| !self.leaves_run(run.id))
             .count();
         let mut going: HashMap<SpaceId, usize> = HashMap::new();
         // Runs going of each variant; `concurrency` applies to each.
@@ -2637,6 +2722,40 @@ impl<S: Store + 'static> Deployer<S> {
             .filter(|run| run.state == RunState::Queued)
             .filter(|run| run.not_before.is_none_or(|at| at <= now))
             .collect();
+        // The runs of a space this release does not run wait, queued, for
+        // a newer node: nothing below looks at them, moves or ends them.
+        // But for the run of a deployment of this process, whose version no
+        // other node has: it fails, so that the deployment ends and lets
+        // the space go.
+        {
+            // `None` for a space that cannot be read: its runs wait for a
+            // later pass.
+            let mut left: HashMap<SpaceId, Option<bool>> = HashMap::new();
+            for run in &waiting {
+                if let Entry::Vacant(unread) = left.entry(run.space_id) {
+                    unread.insert(self.left_to_newer(run.space_id).await.ok());
+                }
+            }
+            for run in &waiting {
+                if left.get(&run.space_id) != Some(&Some(true))
+                    || !locked(&inner.jobs.versions).contains_key(&run.id)
+                {
+                    continue;
+                }
+                // The space's own words, unless it changed meanwhile.
+                let Err(refused) = self.space_to_run(run.space_id).await else {
+                    continue;
+                };
+                if refused.code != ErrorCode::NodeSpaceElsewhere {
+                    continue;
+                }
+                let ending = Ending::failed(refused.code, refused.message);
+                if let Err(e) = self.record_end(run.id, ending).await {
+                    tracing::warn!(run = %run.id, "the run was not ended: {}", e.message);
+                }
+            }
+            waiting.retain(|run| left.get(&run.space_id) == Some(&Some(false)));
+        }
         // The run of a deployment is taken by the node that builds it:
         // its version is in that process's memory alone until it is
         // made active (stage 5, C102, C124(5)). One that another member
@@ -2920,6 +3039,14 @@ impl<S: Store + 'static> Deployer<S> {
                     full.insert(budget);
                     continue;
                 };
+                // Read again right before the run is taken: the space may
+                // have been given away since the pass began, and the store
+                // would take the run all the same.
+                if self.space_to_run(space).await.is_err() {
+                    waiting.retain(|run| run.space_id != space);
+                    started = true;
+                    continue;
+                }
                 // Only a run that is started spends the pass's test.
                 if let Some(on) = &test_of {
                     tested.insert(on.clone());
@@ -3408,7 +3535,10 @@ impl<S: Store + 'static> Deployer<S> {
                 // that were untried (C150(3), (5)).
                 inner.jobs.tested_now(on, run.space_id, &run.variant);
             }
-            if !render && (test || openseat_exec::error::refused_for_runtime(&error)) {
+            // A run whose space was given away after the run was taken was
+            // not started either, and waits for a newer node.
+            let elsewhere = made_nothing && error.code == ErrorCode::NodeSpaceElsewhere;
+            if !render && (test || elsewhere || openseat_exec::error::refused_for_runtime(&error)) {
                 // From here on this task touches nothing of the run but
                 // what its own start left, and the run is not started
                 // again before that is removed (C150(1)).
@@ -3518,6 +3648,7 @@ impl<S: Store + 'static> Deployer<S> {
             let reason = match error.code {
                 ErrorCode::RunFailed => ErrorCode::RunFailed,
                 code if uploaded => code,
+                ErrorCode::NodeSpaceElsewhere if made_nothing => ErrorCode::NodeSpaceElsewhere,
                 // The version's image has no record (C139(7)): refused
                 // before anything was made, with its own code.
                 ErrorCode::BackendImageMissing if made_nothing => ErrorCode::BackendImageMissing,
@@ -4180,6 +4311,7 @@ impl<S: Store + 'static> Deployer<S> {
         // Asked here too: the run may have been stored by another node, or
         // before the version was as it is now.
         self.check_uploaded(&context.version).await?;
+        self.space_to_run(context.space.id).await?;
         // On its version's backend: a move's render runs on the target
         // before the space's record names it (C57). Any other run of a
         // version built elsewhere than the space is now would find no data
@@ -4942,12 +5074,19 @@ impl<S: Store + 'static> Deployer<S> {
         let stored_early = held_elsewhere && inner.store.insert_version(version).await.is_ok();
         // Subscribed before the run can start, so that its end is seen.
         let mut done = self.track(run.id);
-        if let Err(error) = inner.store.insert_run(&run).await {
+        // Read again right before the run is stored, which the store does
+        // for any space.
+        let queued = match self.space_to_run(space.id).await {
+            Ok(_) => inner.store.insert_run(&run).await.map_err(Error::from),
+            Err(elsewhere) => Err(elsewhere),
+        };
+        if let Err(error) = queued {
             self.run_done(run.id);
             if stored_early {
                 let _ = inner.store.delete_version(version.id, self.now()).await;
             }
-            return Err(error.into());
+            locked(&inner.jobs.versions).remove(&run.id);
+            return Err(error);
         }
         if let Some(deployment) = deployment {
             // Recorded now, so that a render that fails can be found
