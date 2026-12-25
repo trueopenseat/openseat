@@ -871,14 +871,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(mut user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
-        self.require_target_within(
-            actor,
-            user.id,
-            &user.name,
-            Act::Identity,
-            "user.link_identity",
-        )
-        .await?;
+        self.require_link_within(actor, user.id, &user.name, "user.link_identity")
+            .await?;
         if provider == LOCAL_PROVIDER || !self.inner.providers.iter().any(|p| p.id() == provider) {
             let known: Vec<&str> = self.inner.providers.iter().map(|p| p.id()).collect();
             return Err(Error::new(

@@ -14,14 +14,16 @@ use crate::permissions::tests::{row, seeded_rows};
 use crate::permissions::{
     Act, Holdings, RoleSnapshot, held_galaxies, target_beyond, target_within,
 };
+use crate::provider::ExternalIdentity;
 use crate::recipients::StoreRecipients;
 use crate::roles::NewRole;
 use crate::session::Authorized;
-use crate::testing::{Flaky, Hub, config, hub, hub_with};
+use crate::testing::{Flaky, Hub, addr, config, hub, hub_with, hub_with_provider_groups};
 use crate::token::{IssuedToken, NewToken};
 use crate::{AuthConfig, Principal};
 use openseat_store::model::{
-    AccessRule, Owner, Principal as RulePrincipal, RoleRow, ServerRole, Space, SpaceRole, User,
+    AccessRule, IdentityId, Owner, Principal as RulePrincipal, RoleRow, ServerRole, Space,
+    SpaceRole, User,
 };
 use openseat_store::repo::{GalaxyRepo, GroupRepo, SpaceRepo, UserRepo};
 use openseat_store::testing_galaxies::{self, write_member};
@@ -491,7 +493,10 @@ impl World {
 }
 
 async fn world() -> World {
-    let hub = hub().await;
+    world_on(hub().await).await
+}
+
+async fn world_on(hub: Hub) -> World {
     let adm = hub.user("adm", ServerRole::Admin).await;
     let new = NewRole {
         kind: RoleKind::Server,
@@ -1429,4 +1434,241 @@ async fn the_questions_of_the_server_side_read_no_galaxy() {
         .user_holds_server_permission(user.id, Perm::ServerSpacesCreate)
         .await;
     assert!(creates.unwrap());
+}
+
+/// An account's linked identity sets its groups of the provider when it
+/// signs in, and a group may have a role of a wider reach than the actor's.
+/// So the act counts all that the target's reach holds back.
+#[tokio::test]
+async fn a_linked_identity_may_wake_more_than_the_actor_gives() {
+    let map = serde_json::json!({ "eng": "engineers" });
+    let w = world_on(hub_with_provider_groups("viewer", map).await).await;
+    let auth = &w.hub.auth;
+    let adm = w.hub.principal(&w.adm).await;
+    // The first sign-in makes the group, and an administrator gives it a
+    // role that reaches everything.
+    let corp = auth.provider("corp").unwrap().clone();
+    let at_corp = |subject: &str| ExternalIdentity {
+        provider: "corp".to_owned(),
+        subject: subject.to_owned(),
+        display_name: None,
+        username: Some(subject.to_owned()),
+        email: None,
+        email_verified: false,
+        groups: Some(vec!["eng".to_owned()]),
+        auth_time: None,
+    };
+    let signs_in = async |subject: &str| {
+        let who = at_corp(subject);
+        auth.account_of(&corp, &who, addr("203.0.113.5"))
+            .await
+            .unwrap()
+    };
+    signs_in("ada").await;
+    let engineers = w
+        .hub
+        .store
+        .group_by_name("engineers")
+        .await
+        .unwrap()
+        .unwrap();
+    auth.set_group_role(&adm, engineers.id, engineers.revision, Some("publisher"))
+        .await
+        .unwrap();
+
+    let new = NewRole {
+        kind: RoleKind::Server,
+        name: "narrow-manager".to_owned(),
+        description: String::new(),
+        permissions: vec!["server.users.manage".to_owned()],
+        reach: Some("viewer".to_owned()),
+        every_space: None,
+    };
+    let made = auth.create_role(&adm, new).await.unwrap();
+    let narrow = w.hub.user("narrow", ServerRole::parse(&made.key).unwrap());
+    let narrow = narrow.await;
+    let sales = w.hub.space("sales", &w.adm, Visibility::Private).await;
+    let by_rule = w.hub.user("by-rule", ServerRole::Viewer).await;
+    let by_galaxy = w.hub.user("by-galaxy", ServerRole::Viewer).await;
+    let nothing = w.hub.user("nothing", ServerRole::Viewer).await;
+    let is = |user: &User| RulePrincipal::User(user.id);
+    for (user, rule, role) in [
+        (&narrow, SpaceRole::Viewer, "member"),
+        (&w.mgr, SpaceRole::Owner, "owner"),
+    ] {
+        w.hub.grant(&sales, is(user), rule).await;
+        w.member(w.analytics, is(user), Some(role)).await;
+    }
+    w.hub.grant(&sales, is(&by_rule), SpaceRole::Owner).await;
+    w.member(w.analytics, is(&by_galaxy), Some("publisher"))
+        .await;
+    let narrow = w.hub.principal(&narrow).await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let held_now = async |user: &User| {
+        let held = auth.holdings(user.id).await.unwrap();
+        let of = |set: Option<&PermSet>| set.copied().unwrap_or_default();
+        of(held.spaces.get(&sales.id)) | of(held.galaxies.get(&w.analytics))
+    };
+    for (user, waking) in [
+        (&by_rule, Perm::SpaceDelete),
+        (&by_galaxy, Perm::GalaxySpacesCreate),
+    ] {
+        let name = user.name.as_str();
+        assert!(!held_now(user).await.contains(waking), "{name}");
+        let linked = auth
+            .link_identity(&narrow, user.id, "corp", name, false)
+            .await;
+        if linked.is_ok() {
+            assert_eq!(signs_in(name).await.id, user.id);
+            let held = held_now(user).await;
+            panic!("{name}: linked, signed in, and holds {held:?}");
+        }
+        let refused = invalid_answer(ErrorCode::RoleTargetExceeds);
+        let error = refused(linked.map(|_| ()).unwrap_err());
+        assert!(error.message.contains(waking.name()), "{error}");
+        let identities = w.hub.store.list_identities(user.id).await.unwrap();
+        assert!(identities.is_empty(), "{name}");
+        // Who holds as much may, and an administrator; and the sign-in does
+        // wake it.
+        for (actor, subject) in [(&mgr, name), (&adm, "another")] {
+            let subject = format!("{name}-{subject}");
+            auth.link_identity(actor, user.id, "corp", &subject, false)
+                .await
+                .unwrap();
+        }
+        let subject = format!("{name}-{name}");
+        assert_eq!(signs_in(&subject).await.id, user.id);
+        assert!(held_now(user).await.contains(waking), "{name}");
+    }
+    // Nothing is held back from this account.
+    auth.link_identity(&narrow, nothing.id, "corp", "nothing", false)
+        .await
+        .unwrap();
+}
+
+/// AC-45 over the acts on an identity: what the target's reach holds back
+/// counts in each, in a space and in a galaxy, by the account's own rule or
+/// role and by a group's, for a session and for a narrow token.
+#[tokio::test]
+async fn every_act_on_an_identity_counts_what_is_held_back() {
+    const ACTS: [&str; 4] = ["reset", "link", "unlink", "token"];
+    let map = serde_json::json!({});
+    let w = world_on(hub_with_provider_groups("viewer", map).await).await;
+    let auth = &w.hub.auth;
+    let adm = w.hub.principal(&w.adm).await;
+    let new = NewRole {
+        kind: RoleKind::Server,
+        name: "keeper".to_owned(),
+        description: String::new(),
+        permissions: vec!["server.users.manage".to_owned()],
+        reach: Some("*".to_owned()),
+        every_space: None,
+    };
+    let made = auth.create_role(&adm, new).await.unwrap();
+    let role = ServerRole::parse(&made.key).unwrap();
+    let lesser = w.hub.user("lesser", role).await;
+    let equal = w.hub.user("equal", role).await;
+    let sales = w.hub.space("sales", &w.adm, Visibility::Private).await;
+    // What an actor or a target has: a rule of the space, or a role in the
+    // galaxy.
+    let give = async |to: RulePrincipal, in_space: bool, more: bool| {
+        if in_space {
+            let role = if more {
+                SpaceRole::Owner
+            } else {
+                SpaceRole::Viewer
+            };
+            w.hub.grant(&sales, to, role).await;
+        } else {
+            let role = if more { "publisher" } else { "member" };
+            w.member(w.analytics, to, Some(role)).await;
+        }
+    };
+    for in_space in [true, false] {
+        give(RulePrincipal::User(lesser.id), in_space, false).await;
+        give(RulePrincipal::User(equal.id), in_space, true).await;
+    }
+    let session = w.hub.principal(&lesser).await;
+    let equal = w.hub.principal(&equal).await;
+    let words = ["server.users.manage", "read"];
+    let token = Principal {
+        session: None,
+        scopes: Some(
+            words
+                .iter()
+                .map(|s| ScopeEntry::parse_stored(s).unwrap())
+                .collect(),
+        ),
+        ..session.clone()
+    };
+    let act = async |what: &str, actor: &Principal, target: &User| {
+        let row = w.row(target).await;
+        let done = match what {
+            "reset" => {
+                let done = auth.reset_password(actor, row.id, row.revision).await;
+                done.map(|_| ())
+            }
+            "link" => {
+                let subject = format!("{}-{}", actor.user.name, row.name);
+                let done = auth.link_identity(actor, row.id, "corp", &subject, false);
+                done.await.map(|_| ())
+            }
+            "unlink" => auth.unlink_identity(actor, row.id, IdentityId::new()).await,
+            // Only `admin` holds `server.tokens.manage`: for anybody else the
+            // check of `create_token` is asked by itself.
+            _ if actor.role != ServerRole::Admin => {
+                auth.require_target_within_account(
+                    actor,
+                    row.id,
+                    &row.name,
+                    Act::Identity,
+                    "token.create",
+                )
+                .await
+            }
+            _ => {
+                let new = NewToken {
+                    label: "t".to_owned(),
+                    scopes: vec![ScopeEntry::parse_stored("read").unwrap()],
+                    expires_at: None,
+                    user: Some(row.id),
+                };
+                auth.create_token(actor, new).await.map(|_| ())
+            }
+        };
+        done.map_err(|e| e.code)
+    };
+    let mut rows = 0;
+    let mut passed = Vec::new();
+    for in_space in [true, false] {
+        for by_group in [false, true] {
+            let name = format!("in-space-{in_space}-by-group-{by_group}");
+            let target = w.hub.user(&name, ServerRole::Viewer).await;
+            let to = if by_group {
+                let team = w.hub.group(&format!("team-{name}"), &[&target]).await;
+                RulePrincipal::Group(team.id)
+            } else {
+                RulePrincipal::User(target.id)
+            };
+            give(to, in_space, true).await;
+            for what in ACTS {
+                for (with, actor) in [("a session", &session), ("a token", &token)] {
+                    rows += 1;
+                    match act(what, actor, &target).await {
+                        Err(ErrorCode::RoleTargetExceeds) => {}
+                        other => passed.push(format!("{name}, {what} with {with}: {other:?}")),
+                    }
+                }
+            }
+            // Who holds as much may.
+            for actor in [&equal, &adm] {
+                for what in ACTS {
+                    let done = act(what, actor, &target).await;
+                    assert_eq!(done, Ok(()), "{name}, {what} by {}", actor.user.name);
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 2 * 2 * 4 * 2);
+    assert!(passed.is_empty(), "{} rows: {passed:#?}", passed.len());
 }

@@ -15,7 +15,7 @@ use openseat_store::model::{
 use openseat_store::repo::Store;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
 use openseat_types::id::{GalaxyId, GroupId, SpaceId, SpaceName, UserId};
-use openseat_types::permissions::{Perm, PermSet};
+use openseat_types::permissions::{Kind, Perm, PermSet};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -38,7 +38,7 @@ impl Principal {
         let grant = self.grant();
         let covered = grant.covers(None);
         // Every account holds the account permissions, whoever gives.
-        let account = PermSet::kind(openseat_types::permissions::Kind::Account);
+        let account = PermSet::kind(Kind::Account);
         power.server = power.server & (covered | account);
         power.every_space = power.every_space & covered;
         power.admin &= grant.is_all();
@@ -130,18 +130,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// [`Auth::holdings`] of an account that somebody else acts on (AC-45):
     /// a galaxy-bound rule counts as any other. For an account that left the
     /// galaxy it gives nothing now, and all of it again when the account is
-    /// back. Neither does its reach hold back what the actor could wake by
-    /// giving it a server role: `reach` is the actor's, the widest it gives.
-    async fn holdings_as_target(&self, user: UserId, reach: PermSet) -> Result<Holdings> {
+    /// back. Neither does its reach hold back what the act may wake: its
+    /// spaces and galaxies are read with `woken` added to its reach. The
+    /// reach in the answer is the account's own.
+    async fn holdings_as_target(&self, user: UserId, woken: PermSet) -> Result<Holdings> {
         let subject = self.subject_of(user).await?;
-        let mut power = access::power(&subject);
-        power.reach = power.reach | reach;
+        let own = access::power(&subject);
+        let mut power = own;
+        power.reach = power.reach | woken;
         let mut held = self
             .holdings_by(&subject, power, |mut rule| {
                 rule.galaxy_bound = false;
                 rule
             })
             .await?;
+        held.power.reach = own.reach;
         held.unknown_role = !subject.roles.knows_galaxy_roles(&subject.galaxies);
         Ok(held)
     }
@@ -412,7 +415,27 @@ impl<S: Store + Clone + 'static> Auth<S> {
         what: &str,
     ) -> Result<()> {
         let mine = self.holdings_within(actor).await?;
-        self.require_within(actor, mine, target, name, act, what)
+        // The widest reach the actor can give the account by a server role.
+        let woken = mine.power.reach;
+        self.require_within(actor, mine, woken, target, name, act, what)
+            .await
+    }
+
+    /// The same for linking an identity. Each sign-in with it sets the
+    /// account's groups of the provider, and one may have a server role of a
+    /// wider reach than the actor's. Which groups the provider maps and what
+    /// they hold may change after the link is made, so all that the
+    /// account's reach holds back counts, whatever they are now.
+    pub(crate) async fn require_link_within(
+        &self,
+        actor: &Principal,
+        target: UserId,
+        name: &str,
+        what: &str,
+    ) -> Result<()> {
+        let mine = self.holdings_within(actor).await?;
+        let woken = PermSet::kind(Kind::Space);
+        self.require_within(actor, mine, woken, target, name, Act::Identity, what)
             .await
     }
 
@@ -428,14 +451,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
         what: &str,
     ) -> Result<()> {
         let mine = self.holdings_of(&actor.subject()).await?;
-        self.require_within(actor, mine, target, name, act, what)
+        let woken = mine.power.reach;
+        self.require_within(actor, mine, woken, target, name, act, what)
             .await
     }
 
+    /// `woken` is the reach the act can bring to the target's account.
+    #[allow(clippy::too_many_arguments)]
     async fn require_within(
         &self,
         actor: &Principal,
         mine: Holdings,
+        woken: PermSet,
         target: UserId,
         name: &str,
         act: Act,
@@ -446,7 +473,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let theirs = if target == actor.user.id {
             self.holdings(target).await?
         } else {
-            self.holdings_as_target(target, mine.power.reach).await?
+            self.holdings_as_target(target, woken).await?
         };
         if target_within(&mine, &theirs, act) {
             return Ok(());

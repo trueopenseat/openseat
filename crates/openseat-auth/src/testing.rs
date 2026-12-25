@@ -126,12 +126,18 @@ pub async fn hub() -> Hub {
 /// A Hub with one `oidc` provider, `corp`, that creates every account and
 /// gives them the role named `default_role`.
 pub async fn hub_with_provider(default_role: &str) -> Hub {
+    hub_with_provider_groups(default_role, serde_json::json!({})).await
+}
+
+/// [`hub_with_provider`], with this `group_map`.
+pub async fn hub_with_provider_groups(default_role: &str, map: serde_json::Value) -> Hub {
     let config: openseat_types::config::ProviderConfig =
         serde_json::from_value(serde_json::json!({
             "id": "corp", "name": "Example Corp", "type": "oidc",
             "issuer": "https://idp.example.test", "client_id": "hub",
             "client_secret_file": "/nonexistent",
             "create_accounts": "always", "default_role": default_role,
+            "group_map": map,
         }))
         .unwrap();
     let mut auth = self::config();
