@@ -718,6 +718,15 @@ impl<S: Store + 'static> Deployer<S> {
     /// Whether the space is there and this release leaves it to a newer
     /// one: the housekeeping and the senders pass over it.
     pub(crate) async fn left_to_newer(&self, id: SpaceId) -> Result<bool> {
+        Ok(self.stored_left_to_newer(id).await?)
+    }
+
+    /// [`Deployer::left_to_newer`] with the store's own error, which says
+    /// whether asking again can help.
+    pub(crate) async fn stored_left_to_newer(
+        &self,
+        id: SpaceId,
+    ) -> openseat_store::repo::StoreResult<bool> {
         Ok(self
             .inner
             .store

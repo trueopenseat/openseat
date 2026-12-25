@@ -1305,6 +1305,246 @@ async fn events_of(f: &Fixture, kind: &str, wanted: usize) -> Vec<openseat_types
     found
 }
 
+/// `PUT /groups/{name}` with the revision the group has now.
+async fn put_group(f: &Fixture, name: &str, body: serde_json::Value) -> Answer {
+    let path = format!("/api/v1/groups/{name}");
+    let read = get(f, &path, &f.admin).await;
+    assert_eq!(read.outcome(), (200, None), "{:?}", read.json());
+    let revision = read.json()["revision"].as_i64();
+    let answer = call(f, "PUT", &path, &f.admin, revision, body).await;
+    assert_eq!(answer.outcome(), (200, None), "{:?}", answer.json());
+    answer
+}
+
+/// Leaving a group takes its role away here with the write: no wait, no
+/// new sign-in and no new token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_group_takes_its_role_away_at_once() {
+    let f = fixture().await;
+    let (vwr, _) = account(&f, "vwr", "viewer").await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "publishers", "members": ["vwr"], "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    assert_eq!(create_space_status(&f, &vwr, "first").await, (201, None));
+
+    // The body has no `role`: the group keeps its role and the member goes.
+    let left = put_group(
+        &f,
+        "publishers",
+        serde_json::json!({"name": "publishers", "members": []}),
+    )
+    .await;
+    assert_eq!(left.json()["role"], "publisher");
+    assert_eq!(
+        create_space_status(&f, &vwr, "second").await,
+        (403, Some("auth.forbidden".to_owned()))
+    );
+    let user = get(&f, "/api/v1/users/vwr", &f.admin).await.json();
+    assert_eq!(
+        user["roles"],
+        serde_json::json!([{"name": "viewer", "via": "direct"}])
+    );
+}
+
+/// Section 10 of the design: the events of a group's role, of an account
+/// and of a space's access carry the key of a role and its name. A custom
+/// role's key is a UUID, which says nothing to a reader of the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_events_name_a_role_beside_its_key() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (_, alice) = account(&f, "alice", "viewer").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let ops = custom_role(
+        &f,
+        serde_json::json!({
+            "kind": "server", "name": "ops", "permissions": ["server.status.read"]
+        }),
+    )
+    .await;
+    let reader = log_reader(&f).await;
+
+    // A group is given a role, another one, and none.
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "support"}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    for role in [
+        serde_json::json!("ops"),
+        serde_json::json!("publisher"),
+        serde_json::Value::Null,
+    ] {
+        put_group(
+            &f,
+            "support",
+            serde_json::json!({"name": "support", "members": [], "role": role}),
+        )
+        .await;
+    }
+    let none = serde_json::json!({"key": null, "name": null});
+    let custom = serde_json::json!({"key": ops["key"], "name": "ops"});
+    let publisher = serde_json::json!({"key": "publisher", "name": "publisher"});
+    let details: Vec<_> = events_of(&f, "group.role_changed", 3)
+        .await
+        .into_iter()
+        .rev()
+        .map(|e| e.detail)
+        .collect();
+    assert_eq!(
+        details,
+        [
+            serde_json::json!({"group": "support", "role_old": none, "role_new": custom}),
+            serde_json::json!({"group": "support", "role_old": custom, "role_new": publisher}),
+            serde_json::json!({"group": "support", "role_old": publisher, "role_new": none}),
+        ]
+    );
+
+    // An account is given a role.
+    let read = get(&f, "/api/v1/users/alice", &f.admin).await.json();
+    let given = call(
+        &f,
+        "PATCH",
+        "/api/v1/users/alice",
+        &f.admin,
+        read["revision"].as_i64(),
+        serde_json::json!({"role": "ops"}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let updated = events_of(&f, "user.updated", 1).await;
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_eq!(
+        updated[0].detail,
+        serde_json::json!({
+            "user": "alice", "role": ops["key"], "role_name": "ops",
+            "disabled": false, "email_changed": false
+        })
+    );
+    // A role that comes with the Hub: its key is its name.
+    let given = call(
+        &f,
+        "PATCH",
+        "/api/v1/users/alice",
+        &f.admin,
+        given.json()["revision"].as_i64(),
+        serde_json::json!({"role": "publisher"}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let updated = events_of(&f, "user.updated", 2).await;
+    assert_eq!(updated.len(), 2, "{updated:?}");
+    assert_eq!(updated[0].detail["role"], "publisher");
+    assert_eq!(updated[0].detail["role_name"], "publisher");
+
+    // A space is shared, with an account and with a group.
+    let group = f
+        .app
+        .store
+        .group_by_name("support")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "alice", "role": "log-reader"},
+            {"principal_kind": "group", "principal": "support", "role": "log-reader"}
+        ]}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let changed = events_of(&f, "access.changed", 1).await;
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0].space_id, Some(sales.id));
+    assert_eq!(
+        changed[0].detail,
+        serde_json::json!({"visibility": "private", "rules": [
+            {"user_id": alice.to_string(), "role": reader["key"], "role_name": "log-reader"},
+            {"group_id": group.to_string(), "role": reader["key"], "role_name": "log-reader"}
+        ]})
+    );
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        given.json()["revision"].as_i64(),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "alice", "role": "viewer"}
+        ]}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let changed = events_of(&f, "access.changed", 2).await;
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert_eq!(
+        changed[0].detail["rules"],
+        serde_json::json!([
+            {"user_id": alice.to_string(), "role": "viewer", "role_name": "viewer"}
+        ])
+    );
+}
+
+/// `role.deleted` names the role that is gone and the one that took its
+/// place, and says what moved and which tokens were revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_event_of_a_deleted_role_names_it_and_its_replacement() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    account(&f, "alice", "viewer").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let reader = log_reader(&f).await;
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "alice", "role": "log-reader"}
+        ]}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let (_, token) = entry_token(&f, &owner, &["space-role:log-reader:sales"]).await;
+    let path = "/api/v1/roles/space/log-reader";
+    let held = send(&f, "DELETE", path, &f.admin, Body::empty()).await;
+    assert_eq!(held.outcome(), (409, Some("role.in_use")));
+    let path = "/api/v1/roles/space/log-reader?replace_with=viewer";
+    let gone = send(&f, "DELETE", path, &f.admin, Body::empty()).await;
+    assert_eq!(gone.outcome(), (200, None), "{:?}", gone.json());
+
+    let events = events_of(&f, "role.deleted", 1).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0].detail,
+        serde_json::json!({
+            "kind": "space", "key": reader["key"], "name": "log-reader",
+            "replacement": "viewer",
+            "moved": {"users": 0, "groups": 0, "rules": 1},
+            "tokens": {"count": 1, "ids": [token]}
+        })
+    );
+}
+
 /// The ids the owner's `GET /tokens` lists.
 async fn listed_tokens(f: &Fixture, token: &str) -> Vec<String> {
     let listed = get(f, "/api/v1/tokens", token).await;
