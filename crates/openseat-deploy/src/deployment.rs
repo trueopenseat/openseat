@@ -1863,7 +1863,7 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
         // A setting of the project file that breaks a rule is a fault of
-        // the project file.
+        // the project file; a kept one is a fault of the space's own.
         let decided = match &plan {
             VersionPlan::Service(plan) => {
                 effective_settings(&project.settings(), plan, &inner.config)
@@ -1883,10 +1883,22 @@ impl<S: Store + 'static> Deployer<S> {
         });
         let settings = decided.map_err(|mut e| {
             if e.code == ErrorCode::SettingsInvalid {
-                e = Error::new(
-                    ErrorCode::PlanInvalidProjectFile,
-                    format!("{}: {}", project::FILE_NAME, e.message),
-                );
+                e = if kept {
+                    Error::new(
+                        ErrorCode::SettingsInvalid,
+                        format!(
+                            "{}. This is one of the space's own settings, which this deployment \
+                             keeps, and they do not go with this version: change them, or \
+                             deploy without keeping them",
+                            e.message
+                        ),
+                    )
+                } else {
+                    Error::new(
+                        ErrorCode::PlanInvalidProjectFile,
+                        format!("{}: {}", project::FILE_NAME, e.message),
+                    )
+                };
             }
             e
         })?;

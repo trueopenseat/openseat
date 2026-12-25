@@ -627,7 +627,9 @@ A setting has a value that breaks a rule. Examples: `min_instances` is
 greater than `max_instances`; a timeout is zero; `identity = "start"` on a
 public space, on a script or document, or with `min_instances` or
 `spare_slots` above 0; a variable name has a character that is not allowed. The message names the setting. Correct it in `openseat.toml` or
-in the `openseat settings set` command. See
+in the `openseat settings set` command. A deployment that keeps the space's
+settings fails with this code when those settings do not go with the new
+version: change them, or deploy without `--keep-settings`. See
 [project-file.md](./project-file.md).
 
 ### `settings.reserved_name`
