@@ -159,6 +159,12 @@ async fn token(
         .space(context.space)
         .await?
         .ok_or_else(|| not_attached(name))?;
+    // A unit that runs from before its space was given to a galaxy gets no
+    // token: who controls the space is not known here. No grant counts, and
+    // none is deleted.
+    if space.owner.user().is_none() {
+        return Err(crate::api::changed_elsewhere(&space).into());
+    }
     // C50: no external token while a backend of the Hub is unprotected,
     // whichever way the integration is attached (viewer, service, owner,
     // and the owner's in a variant's run), decided now.
@@ -436,11 +442,6 @@ async fn viewer_token(
         )),
         url: Some(url.clone()),
     };
-    // GX0: A5. Who controls a space that no account owns is not known here,
-    // so no grant counts, and none is deleted.
-    if space.owner.user().is_none() {
-        return Err(crate::api::owned_elsewhere(space).into());
-    }
     let grant = app
         .store
         .grant(user, space.id, integration.id)
@@ -470,8 +471,7 @@ async fn owner_token(
         return Err(not_attached(&integration.name));
     }
     let Some(owner_id) = space.owner.user() else {
-        // GX0: A5. Nobody's account stands behind the space.
-        return Err(not_attached(&integration.name));
+        return Err(crate::api::changed_elsewhere(space).into());
     };
     let not_approved = |why: &str| {
         refuse(
@@ -613,21 +613,20 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
         .space(context.space)
         .await?
         .ok_or_else(|| refuse(ErrorCode::RequestNotFound, "the space is gone"))?;
+    // A unit from before the space was given to a galaxy: this release
+    // neither shows it its space nor starts a run for it.
+    let Some(owner) = space.owner.user() else {
+        return Err(crate::api::changed_elsewhere(&space).into());
+    };
     let api = Refusal::from;
     Ok(match what {
-        Own::Space => {
-            let Some(owner) = space.owner.user() else {
-                // GX0: A5. This release runs no unit of such a space.
-                return Err(crate::api::owned_elsewhere(&space).into());
-            };
-            json_answer(
-                StatusCode::OK,
-                // The space's own socket is not an administrator's.
-                &crate::api::spaces::space_out(app, space, owner, false, false)
-                    .await
-                    .map_err(api)?,
-            )
-        }
+        Own::Space => json_answer(
+            StatusCode::OK,
+            // The space's own socket is not an administrator's.
+            &crate::api::spaces::space_out(app, space, owner, false, false)
+                .await
+                .map_err(api)?,
+        ),
         Own::Instances => json_answer(
             StatusCode::OK,
             &crate::api::instances::instances_of(app, space.id),
@@ -641,7 +640,7 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
         Own::Run => {
             let run = app
                 .deployer
-                .request_run_by(space.id, space.owner.user(), RunTrigger::SelfAccess)
+                .request_run_by(space.id, Some(owner), RunTrigger::SelfAccess)
                 .await?;
             json_answer(
                 StatusCode::CREATED,

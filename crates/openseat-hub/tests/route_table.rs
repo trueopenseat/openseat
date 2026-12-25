@@ -1211,3 +1211,125 @@ async fn set_access_needs_access_manage_in_the_scope() {
     let answer = put(&token, "all_users").await;
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.error);
 }
+
+/// No change of a space that no account owns is taken: every route that is
+/// no `GET` and names a space answers `503` to an administrator, after the
+/// check of the permission, so that who may not open the space learns
+/// nothing of it (galaxies, DL-4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_change_of_a_galaxys_space_is_taken() {
+    use openseat_hub::api::route_table::table;
+    use openseat_store::repo::SpaceRepo;
+    use openseat_store::testing_galaxies as newer;
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let store = &fixture.app.store;
+    let stranger = account(fixture, "pub-plain", "publisher").await;
+    let space = store.space_by_name("sales").await.unwrap().unwrap();
+    newer::add_newer_schema(store).await.unwrap();
+    let galaxy = openseat_types::id::GalaxyId::new();
+    newer::insert_galaxy(store, galaxy, "analytics")
+        .await
+        .unwrap();
+    for galaxy in [Some(galaxy), None] {
+        newer::write_owners(store, space.id, None, galaxy)
+            .await
+            .unwrap();
+        fixture.app.auth.cache().invalidate_all();
+        let before = store.space(space.id).await.unwrap().unwrap();
+        let mut asked = 0;
+        for row in table() {
+            let route = &row.route;
+            let named = ["/spaces/{name}", "/deployments/{id}", "/runs/{id}"]
+                .iter()
+                .any(|part| route.path.contains(part));
+            if !named || route.method == Method::Get {
+                continue;
+            }
+            asked += 1;
+            let mut path = concrete(route.path, &n.ids);
+            if route.path.ends_with("/foreign-bundles") {
+                path.push_str("?format=zip");
+            }
+            let revision = before.revision.to_string();
+            let mut headers = vec![("content-type", "application/json")];
+            if route.if_match {
+                headers.push(("if-match", &revision));
+            }
+            let call = async |token: &str| {
+                let method = route.method.as_str();
+                send(
+                    fixture,
+                    method,
+                    &path,
+                    Some(token),
+                    &headers,
+                    body_for(route),
+                )
+                .await
+            };
+            let answer = call(&fixture.admin).await;
+            assert_eq!(
+                (answer.status, answer.error.as_deref()),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("node.space_elsewhere")
+                ),
+                "{} {}: {}",
+                route.method,
+                route.path,
+                String::from_utf8_lossy(&answer.body)
+            );
+            let answer = call(&stranger).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::NOT_FOUND,
+                "{} {} by who may not open the space: {:?}",
+                route.method,
+                route.path,
+                answer.error
+            );
+        }
+        assert!(asked >= 30, "only {asked} routes were asked");
+        assert_eq!(store.space(space.id).await.unwrap().unwrap(), before);
+        // Who may open the space and not change it is refused as ever.
+        let answer = malformed(fixture, "DELETE", "/api/v1/spaces/sales", &n.viewer).await;
+        assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
+        // It is read.
+        let shown = get(fixture, &fixture.admin, "/api/v1/spaces/sales").await;
+        assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.error);
+    }
+}
+
+/// DL-12: a rule bound to a galaxy gives nothing in this release, and the
+/// access of the space says so: it is no entry of `rules`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_access_list_shows_a_bound_rule_apart() {
+    use openseat_store::model::Principal;
+    use openseat_store::repo::{SpaceRepo, UserRepo};
+    use openseat_store::testing_galaxies as newer;
+    let n = narrow().await;
+    let fixture = &n.fixture;
+    let store = &fixture.app.store;
+    let space = store.space_by_name("sales").await.unwrap().unwrap();
+    let vera = store.user_by_name("vera").await.unwrap().unwrap();
+    let path = "/api/v1/spaces/sales/access";
+    let principals = |shown: &serde_json::Value, list: &str| -> Vec<String> {
+        let items = shown[list].as_array().cloned().unwrap_or_default();
+        items
+            .iter()
+            .map(|rule| rule["principal"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let shown = get(fixture, &fixture.admin, path).await.json();
+    assert_eq!(principals(&shown, "rules"), ["colin", "vera"]);
+    assert!(principals(&shown, "galaxy_bound").is_empty());
+    newer::add_newer_schema(store).await.unwrap();
+    newer::bind_rule(store, space.id, Principal::User(vera.id))
+        .await
+        .unwrap();
+    let shown = get(fixture, &fixture.admin, path).await.json();
+    assert_eq!(principals(&shown, "rules"), ["colin"], "{shown}");
+    assert_eq!(principals(&shown, "galaxy_bound"), ["vera"], "{shown}");
+    assert_eq!(shown["galaxy_bound"][0]["role"], "viewer", "{shown}");
+}

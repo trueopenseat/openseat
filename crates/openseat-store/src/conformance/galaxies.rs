@@ -9,9 +9,9 @@ use super::integrations::{attachment_of, connection, grant_of, integration};
 use super::{T0, alias, bundle, deployment, group, space, user, version};
 use crate::HubStore;
 use crate::model::{
-    AccessRule, Approved, ForeignBundle, Grant, Integration, NEWER_VALUE_NOT_WRITTEN, NotifyWait,
-    Output, Owner, Principal, SecretChange, Space, SpaceKind, SpaceRole, User, Version,
-    note_unknown_owner,
+    AccessRule, Approved, ForeignBundle, Grant, HookRotation, Integration, NEWER_VALUE_NOT_WRITTEN,
+    NotifyCaps, NotifyWait, Output, Owner, Principal, SecretChange, Space, SpaceHook, SpaceKind,
+    SpaceRole, User, Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
@@ -39,6 +39,8 @@ struct Full {
     version: Version,
     output: Output,
     integration: Integration,
+    /// Its push hook.
+    hook: SpaceHook,
 }
 
 /// `ada` owns the space `name`, a job with one version and one output that
@@ -91,6 +93,8 @@ async fn full(store: &HubStore, owner: &User, name: &str) -> Full {
     let mut source = super::hooks::source_of(made.id, &service, owner);
     source.follow = false;
     store.put_source(&source).await.unwrap();
+    let hook = super::hooks::git_hook(made.id, owner, "push");
+    store.insert_hook(&hook, 10).await.unwrap();
     store
         .insert_address(&alias(&made, &format!("{name}-alias")), 10)
         .await
@@ -101,6 +105,7 @@ async fn full(store: &HubStore, owner: &User, name: &str) -> Full {
         version,
         output,
         integration: service,
+        hook,
     }
 }
 
@@ -131,6 +136,7 @@ async fn everything(store: &HubStore, of: &Full) -> String {
                 store.mail_settings(id).await.unwrap(),
                 store.hooks_of_space(id).await.unwrap(),
                 store.list_foreign_bundles().await.unwrap(),
+                store.list_bundles(id).await.unwrap(),
                 store.space_schedules(id).await.unwrap(),
                 store.list_versions(id).await.unwrap(),
                 store.list_deployments(id, None, 10).await.unwrap(),
@@ -260,7 +266,7 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
         store.publish_output_as(of.output.id, &NodeId("node-1".to_owned()), T0 + 4)
     );
     let files = bundle(&of.space, &format!("sha256:2-{}", of.space.name));
-    store.insert_bundle(&files).await.unwrap();
+    write!("insert_bundle", store.insert_bundle(&files));
     write!("insert_version", store.insert_version(&version(&files)));
     write!("lock_space", store.lock_space(&deployment(&files, ada)));
     write!(
@@ -294,6 +300,7 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
     let mut source = super::hooks::source_of(id, &of.integration, ada);
     source.follow = false;
     write!("put_source", store.put_source(&source));
+    write!("request_poll", store.request_poll(id, T0 + 5));
     write!("delete_source", store.delete_source(id));
     write!(
         "insert_hook",
@@ -302,6 +309,18 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
             10
         )
     );
+    // These name the hook alone: the store reads whose it is.
+    let rotation = HookRotation {
+        created_by: ada.id,
+        secret_hash: None,
+        secret_key_id: Some("k2".to_owned()),
+        secret_ciphertext: Some(vec![4, 5, 6]),
+        expires_at: None,
+    };
+    let hook = of.hook.id;
+    write!("rotate_hook", store.rotate_hook(hook, &rotation));
+    write!("count_hook_call", store.count_hook_call(hook, T0, 5));
+    write!("delete_hook", store.delete_hook(hook));
     write!(
         "set_schedule_paused",
         store.set_schedule_paused(id, "", true, T0 + 5)
@@ -313,6 +332,10 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
     let mut notify = super::notify::notify_of(&of.space, ada);
     notify.owner = Owner::User(ada.id);
     write!("put_notify", store.put_notify(&notify, 1, NotifyWait::Keep));
+    write!(
+        "enqueue_notify_test",
+        store.enqueue_notify_test(id, &super::notify::facts(NotifyCaps::STANDARD), T0 + 5)
+    );
     write!("clear_notify", store.clear_notify(id, None));
     // Its end. A deletion refused leaves the next one something to refuse;
     // on a personal space the later ones find it gone.
@@ -676,6 +699,61 @@ pub async fn this_release_writes_no_row_of_a_galaxys_space(store: &HubStore) {
     every_write_method_is_decided_on(&called);
 }
 
+/// The deletion of an account, a group or an integration is about the whole
+/// Hub and stays allowed: it takes what names the one deleted from every
+/// space, a galaxy's too. The space loses the source that a deleted account
+/// set; what the account made for others stays.
+pub async fn hub_wide_deletes_reach_a_galaxys_space(store: &HubStore) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let team = group("team");
+    store.insert_group(&team).await.unwrap();
+    let ingest = full(store, &ada, "ingest").await;
+    let id = ingest.space.id;
+    for principal in [Principal::User(bob.id), Principal::Group(team.id)] {
+        let given = rule(&ingest.space, principal, SpaceRole::Viewer);
+        store.put_access_rule(&given).await.unwrap();
+    }
+    let mut source = super::hooks::source_of(id, &ingest.integration, &bob);
+    source.follow = false;
+    store.put_source(&source).await.unwrap();
+    let runs = super::hooks::run_hook(id, &bob, "nightly", "hash-of-bob");
+    store.insert_hook(&runs, 10).await.unwrap();
+    testing_galaxies::add_newer_schema(store).await.unwrap();
+    let analytics = GalaxyId::new();
+    testing_galaxies::insert_galaxy(store, analytics, "analytics")
+        .await
+        .unwrap();
+    testing_galaxies::give_to_galaxy(store, id, analytics)
+        .await
+        .unwrap();
+    assert!(store.source(id).await.unwrap().is_some());
+
+    store.delete_user(bob.id, bob.revision).await.unwrap();
+    assert_eq!(store.source(id).await.unwrap(), None);
+    let hooks = store.hooks_of_space(id).await.unwrap();
+    assert_eq!(
+        hooks.iter().map(|h| h.id).collect::<Vec<_>>(),
+        [ingest.hook.id]
+    );
+    assert_eq!(store.attachments(id).await.unwrap().len(), 1);
+
+    store.delete_group(team.id, team.revision).await.unwrap();
+    let left = store.list_access_rules(id).await.unwrap();
+    let left: Vec<Principal> = left.iter().map(|r| r.principal).collect();
+    assert_eq!(left, [Principal::User(ada.id)]);
+
+    store
+        .delete_integration(ingest.integration.id)
+        .await
+        .unwrap();
+    assert_eq!(store.attachments(id).await.unwrap(), []);
+    let read = store.space(id).await.unwrap().unwrap();
+    assert_eq!(read.owner, Owner::Galaxy(analytics));
+}
+
 /// The writes that `every_write` does not call, each group with why. A new
 /// write method belongs in one of the two.
 const NOT_REFUSED: &[(&str, &[&str])] = &[
@@ -779,16 +857,14 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "asked for by a person: A5 refuses it before the store is asked",
-        &[
-            "insert_bundle",
-            "rotate_hook",
-            "delete_hook",
-            "request_poll",
-            "stop_following",
-            "enqueue_notify_test",
-            "insert_rebuild",
-        ],
+        "asked for by a person, and the API refuses it; the follower calls it too, and the \
+         deployer asks first who owns the space",
+        &["stop_following"],
+    ),
+    (
+        "asked for by a person for many spaces: the deployer marks such a space as skipped, and \
+         the rebuild of the others goes on",
+        &["insert_rebuild"],
     ),
     (
         "only removes access",
@@ -821,7 +897,6 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "note_tried_commit",
             "give_up_tried_commit",
             "claim_early_poll",
-            "count_hook_call",
             "record_hook_outcome",
             "tell_hook_expiring",
             "enqueue_deployment_notify",

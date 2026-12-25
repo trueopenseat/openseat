@@ -2,7 +2,7 @@
 //! about the caller and the place the request is about.
 
 use super::{Dash, Need, READ_AS_ADMIN, Row, row_for};
-use crate::api::{ApiError, ApiResult, Caller, Ctx, forbidden, not_found};
+use crate::api::{ApiError, ApiResult, Caller, Ctx, changed_elsewhere, forbidden, not_found};
 use crate::state::App;
 use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
@@ -14,7 +14,7 @@ use openseat_store::repo::{AccessRepo, SpaceRepo};
 use openseat_types::api::Route;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
 use openseat_types::id::{SpaceId, SpaceName};
-use openseat_types::permissions::{Perm, PermSet, RoleKind, ScopeGrant, seeded};
+use openseat_types::permissions::{Class, Perm, PermSet, RoleKind, ScopeGrant, seeded};
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,9 +397,21 @@ pub(crate) fn effective_subject(app: &App, p: &Principal) -> access::Subject {
     }
 }
 
+/// Whether a request that passed this need may change the space.
+fn changes(need: Need) -> bool {
+    match need {
+        Need::Space(p) | Need::Server(p) => p.class() == Class::Change,
+        // The owner's own acts.
+        Need::OwnerPerson { .. } | Need::OwnerOrServer { .. } => true,
+        Need::Open | Need::Account(_) | Need::DashboardOnly => false,
+    }
+}
+
 /// The checks of a space, in the order of the checks they replace: a space
 /// the caller may not open does not exist for them, then the fresh sign-in
-/// of DB-25 (3), then the need (`full`) or its first step.
+/// of DB-25 (3), then the need (`full`) or its first step. Last, a change of
+/// a space that no account owns is refused: a node of a newer release makes
+/// it (galaxies, DL-4).
 async fn check_space(
     app: &App,
     p: &Principal,
@@ -443,6 +455,9 @@ async fn check_space(
         first_step(need, &facts, at)
     };
     decided.map_err(|r| r.error(&name, what))?;
+    if space.owner.user().is_none() && changes(need) {
+        return Err(changed_elsewhere(&space).into());
+    }
     Ok(Granted {
         space,
         rules: stored,

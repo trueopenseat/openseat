@@ -330,6 +330,8 @@ pub(super) async fn notify_in(
 
 impl DeploymentRepo for SqliteStore {
     async fn insert_bundle(&self, bundle: &Bundle) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &bundle.space_id.to_string()).await?;
         let changed = execute(
             sqlx::query(
                 "INSERT INTO bundles (id, created_at, space_id, content_hash, size, file_count)
@@ -342,9 +344,10 @@ impl DeploymentRepo for SqliteStore {
             .bind(&bundle.content_hash)
             .bind(bundle.size)
             .bind(bundle.file_count),
-            &self.writer,
+            &mut *tx,
         )
         .await?;
+        tx.commit().await.map_err(map_error)?;
         if changed == 0 {
             return repeated_insert(self.bundle_on(&self.writer, bundle.id).await?, bundle);
         }

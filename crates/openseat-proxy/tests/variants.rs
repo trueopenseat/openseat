@@ -602,3 +602,36 @@ async fn no_spelling_of_the_reserved_path_reaches_an_instance() {
     assert_eq!(status(&raw), "200", "{}", String::from_utf8_lossy(&raw));
     assert_eq!(upstream.seen().len(), 1);
 }
+
+/// A space that no account owns is served by a node of a newer release:
+/// neither its output nor a variant's is served here, whatever is on the
+/// disk, and only who may open the space is told so.
+#[tokio::test]
+async fn no_output_of_a_space_owned_elsewhere_is_served() {
+    let site = site().await;
+    let paths = [
+        "/",
+        "/site_libs/app.js",
+        "/.openseat/variants/apac/",
+        "/.openseat/variants/apac",
+    ];
+    for path in paths {
+        assert_ne!(site.get(path).await.status, 503, "{path}");
+    }
+    site.hub
+        .resolver
+        .change("report", |route| route.elsewhere = true);
+    for path in paths {
+        let reply = site.get(path).await;
+        assert_eq!(reply.status, 503, "{path}: {}", reply.text());
+        assert_eq!(reply.header("location"), None, "{path}");
+        assert!(
+            reply.text().contains("node.space_elsewhere"),
+            "{path}: {}",
+            reply.text()
+        );
+    }
+    let stranger = get(REPORT, "/").send(site.hub.addr).await;
+    assert_eq!(stranger.status, 401, "{}", stranger.text());
+    assert!(!stranger.text().contains("node.space_elsewhere"));
+}

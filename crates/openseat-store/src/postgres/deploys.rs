@@ -326,7 +326,9 @@ async fn end_row(
 
 impl DeploymentRepo for PgStore {
     async fn insert_bundle(&self, bundle: &Bundle) -> StoreResult<()> {
+        let space = bundle.space_id.to_string();
         with_retry!(self, "insert_bundle", |tx| {
+            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
             let changed = tx
                 .execute(
                     sql(

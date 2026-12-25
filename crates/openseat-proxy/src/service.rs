@@ -852,6 +852,20 @@ impl ProxyService {
             }
         }
 
+        // A space that no account owns is served by a node of a newer
+        // release (galaxies, DL-4): its files and its instances. No node
+        // is known to send the browser to.
+        if route.elsewhere {
+            return self
+                .fail_code(
+                    rq,
+                    Page::Error,
+                    ErrorCode::NodeSpaceElsewhere,
+                    "This space belongs to a galaxy, or to an owner this node cannot read. A node of a newer release serves it. Try again in a moment, or when every node of the Hub runs that release.",
+                )
+                .into();
+        }
+
         // 8. A script or a document has no instance: its published
         // output is served as files. Access was checked just above, also
         // for a request that is answered with `304`. A variant's path is

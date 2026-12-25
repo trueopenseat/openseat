@@ -724,7 +724,7 @@ use openseat_types::api::hooks::{NotifyBody, NotifyEvent};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::ErrorCode;
 
-fn facts(caps: NotifyCaps) -> NotifyFacts {
+pub(super) fn facts(caps: NotifyCaps) -> NotifyFacts {
     NotifyFacts {
         hub: "hub.example.com".to_owned(),
         space_name: "report".to_owned(),

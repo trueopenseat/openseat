@@ -642,6 +642,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "Only an owner of the space may change who has access to it.",
             ));
         }
+        // DL-4: this release would write the rules without what binds them
+        // to a galaxy. The store refuses a space no account owns; a bound
+        // rule on another is refused here alone.
+        if space.owner.user().is_none() {
+            return Err(db(StoreError::SpaceElsewhere));
+        }
+        if current.iter().any(|rule| rule.galaxy_bound) {
+            return Err(Error::new(
+                ErrorCode::NodeSpaceElsewhere,
+                format!(
+                    "A rule of the space `{}` is bound to a galaxy, and this release of the Hub \
+                     does not change the access of such a space. Change it when every node runs \
+                     a newer release.",
+                    space.name
+                ),
+            ));
+        }
         if let Some(revision) = revision {
             at_revision(space.revision, revision)?;
         }

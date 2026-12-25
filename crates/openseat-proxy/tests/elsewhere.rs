@@ -356,3 +356,22 @@ async fn a_draining_node_asks_about_the_space_and_moves_none_kept_on_one_node() 
     let other = get(HOST, "/").browser().send(hub.addr).await;
     assert_eq!(other.status, 307, "{}", other.text());
 }
+
+/// A space that no account owns goes to no node: a node that drains sends
+/// no browser away from it, and no slot is asked for.
+#[tokio::test]
+async fn a_space_owned_elsewhere_gets_the_error_page_and_no_redirect() {
+    let (hub, _upstream) = served_hub(Some(("aaaa000000000001", "bbbb000000000002"))).await;
+    hub.resolver.change("sales", |route| route.elsewhere = true);
+    let reply = get(HOST, "/report").browser().send(hub.addr).await;
+    assert_eq!(reply.status, 503, "{}", reply.text());
+    assert_eq!(reply.header("location"), None);
+    assert!(reply.set_cookie(COOKIE).is_none());
+    assert_eq!(reply.header("x-openseat-held-by"), None);
+    assert!(
+        reply.text().contains("belongs to a galaxy"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(hub.slots.requests.lock().unwrap().len(), 0);
+}
