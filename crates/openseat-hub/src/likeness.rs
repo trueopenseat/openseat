@@ -95,6 +95,13 @@ pub fn fingerprints(
     if config.auth.groups_may_hold_admin {
         put("auth.groups_may_hold_admin", json(&true));
     }
+    // Whether a publisher may bring a finished program, and how large (RS6):
+    // one node that takes it beside one that does not would answer the same
+    // upload differently. Only when the table is changed, so that an upgraded
+    // node with the defaults is like the older ones (D6).
+    if !config.rust.is_default() {
+        put("rust.binary", json(&config.rust));
+    }
     // Whether a space is limited to one node is decided alike on every
     // node (C157): the installation's default, and the operator's content
     // type definitions as a whole (C158(1)).
@@ -346,6 +353,7 @@ fn part<T: Serialize>(name: &str, value: &T, without: &[&str]) -> (String, serde
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openseat_types::units::ByteSize;
 
     /// Any two maps of items for [`differences`]: it compares the strings,
     /// whatever made them.
@@ -588,6 +596,41 @@ mod tests {
             mount_kind_text(crate::mounts::Kind::OtherNetwork),
             "other-network"
         );
+    }
+
+    /// RS6, D6: at its default `[rust]` makes no item, so an upgraded node
+    /// is like the older ones; changed, it is an enforced one, also against
+    /// a member that has no such item.
+    #[test]
+    fn a_switch_at_its_default_is_no_item_of_the_likeness() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let plain = fingerprints(&config(), &keys, None, "p");
+        assert!(!plain.keys().any(|item| item.contains("rust")), "{plain:?}");
+        let with = |change: fn(&mut openseat_types::config::RustConfig)| {
+            let mut other = config();
+            change(&mut other.rust);
+            fingerprints(&other, &keys, None, "p")
+        };
+        let on = with(|rust| rust.allow_binary = true);
+        let smaller = with(|rust| rust.binary_max_size = ByteSize::from_mib(2));
+        let both = with(|rust| {
+            rust.allow_binary = true;
+            rust.binary_max_size = ByteSize::from_mib(2);
+        });
+        // Each differs from each other one, in this item alone.
+        let all = [&plain, &on, &smaller, &both];
+        for (i, own) in all.iter().enumerate() {
+            for (j, cluster) in all.iter().enumerate() {
+                let found = differences(own, cluster);
+                let one = Difference {
+                    item: "rust.binary".into(),
+                    enforced: true,
+                };
+                let want = if i == j { vec![] } else { vec![one] };
+                assert_eq!(found, want, "{i} beside {j}");
+            }
+        }
     }
 
     /// [C136(4)] The three items of §6 that are only shown and were not

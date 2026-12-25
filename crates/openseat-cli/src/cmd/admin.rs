@@ -1,11 +1,11 @@
 //! `admin users`, `admin groups`, `admin tokens`, `admin status`,
-//! `admin backends`, `admin rebuild` and `admin rebuilds`, and `tokens`
+//! `admin binaries`, `admin backends`, `admin rebuild` and `admin rebuilds`, and `tokens`
 //! for a user's own tokens.
 
 use super::Ctx;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
-use openseat_types::api::admin::{self, AdminStatus};
+use openseat_types::api::admin::{self, AdminStatus, UploadedProgram};
 use openseat_types::api::backends::{self, BackendInfo, BackendState, SetBackendState};
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
 use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
@@ -19,6 +19,7 @@ use openseat_types::api::tokens::{
     token_path,
 };
 use openseat_types::api::users::{self, CreateUser, UpdateUser, User, UserListQuery, user_path};
+use openseat_types::api::versions::Program;
 use openseat_types::api::{Method, Page, PageQuery, Timestamp};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{RebuildId, SpaceName, TokenId};
@@ -114,6 +115,9 @@ enum AdminCommand {
     /// configured reference resolves to now, and each older id stored
     /// versions still need, with how many versions and spaces are on it.
     Images,
+    /// The spaces that serve a program their publisher uploaded, of those
+    /// you may open, whatever `rust.allow_binary` says now.
+    Binaries,
     /// The nodes of the cluster: each start of a node's Hub that is not
     /// ended, and those that ended within a day. An installation with one
     /// node lists that node.
@@ -1020,9 +1024,88 @@ fn status(ctx: &Ctx) -> Result<()> {
                 output::clean(&held.message),
             );
         }
+        // They go on, so it is a note (RS-29).
+        if unread("uploaded_programs_switched_off") {
+            println!(
+                "programs: UNKNOWN (which spaces serve an uploaded program while \
+                 `rust.allow_binary` is off was not read)"
+            );
+        }
+        if !s.uploaded_programs_switched_off.is_empty() {
+            let names: Vec<_> = s
+                .uploaded_programs_switched_off
+                .iter()
+                .map(SpaceName::as_str)
+                .collect();
+            println!(
+                "programs: note: `rust.allow_binary` is off, and these spaces, of those you may \
+                 open, serve an uploaded program: {}. They go on, and may be restarted and configured. They cannot be \
+                 deployed with such a program, rolled back to one, rebuilt or moved until it is on",
+                names.join(", ")
+            );
+        }
         for warning in &s.warnings {
             println!("warning:  {}", output::clean(warning));
         }
+    });
+    Ok(())
+}
+
+/// `admin binaries` (RS6): the spaces that serve an uploaded program.
+fn binaries(ctx: &Ctx) -> Result<()> {
+    let client = ctx.client()?;
+    let page: Page<UploadedProgram> = client
+        .list_all(|after| {
+            let query = PageQuery {
+                limit: Some(200),
+                after,
+            };
+            format!("{}{}", admin::BINARIES.path, query.to_query())
+        })
+        .map_err(|e| super::integrations::older_hub_for(&client, e, "uploaded programs"))?;
+    ctx.out.emit(&page, || {
+        if page.items.is_empty() {
+            println!("No space serves an uploaded program, of those you may open.");
+            return;
+        }
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(|serves| {
+                let (arch, linking, glibc) = match &serves.program {
+                    Program::Uploaded {
+                        arch,
+                        linking,
+                        glibc,
+                        ..
+                    } => (Some(arch), Some(linking), glibc.as_ref()),
+                    Program::Built { .. } | Program::Unknown => (None, None, None),
+                };
+                vec![
+                    serves.space.to_string(),
+                    serves.version.to_string(),
+                    super::space::program_text(&serves.program),
+                    opt(arch),
+                    opt(linking),
+                    opt(glibc),
+                    opt(serves.deployed_by.as_ref()),
+                    serves.deployed_at.to_string(),
+                ]
+            })
+            .collect();
+        table(
+            &[
+                "SPACE",
+                "VERSION",
+                "PROGRAM",
+                "ARCH",
+                "LINKING",
+                "GLIBC",
+                "DEPLOYED BY",
+                "DEPLOYED",
+            ],
+            &rows,
+        );
     });
     Ok(())
 }
@@ -1740,6 +1823,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
             no_wait,
         ),
         AdminCommand::Images => images(ctx),
+        AdminCommand::Binaries => binaries(ctx),
         AdminCommand::Nodes { command: None } => nodes(ctx),
         AdminCommand::Nodes {
             command: Some(NodesCommand::Confirm { yes }),

@@ -514,6 +514,11 @@ pub fn table() -> &'static [Row] {
             Dash::Read
         ),
         row!(
+            t_admin::BINARIES,
+            Need::Server(Perm::ServerStatusRead),
+            Dash::Read
+        ),
+        row!(
             types::backends::LIST,
             Need::Server(Perm::ServerStatusRead),
             Dash::Read

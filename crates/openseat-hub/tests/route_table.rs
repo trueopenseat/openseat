@@ -519,6 +519,7 @@ const SERVER_ROUTES: &[Route] = &[
     backends::SET_STATE,
     images::LIST,
     admin::STATUS,
+    admin::BINARIES,
     content_types::CHECK,
     content_types::RELOAD,
 ];

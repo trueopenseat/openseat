@@ -197,7 +197,18 @@ async fn connect(
     user: UserId,
     session: &str,
 ) -> model::Connection {
-    let (url, flow) = integrations.start(&f.o2, session, now()).unwrap();
+    connect_to(f, integrations, &f.o2, user, session).await
+}
+
+/// [`connect`] to another integration than the fixture's.
+async fn connect_to(
+    f: &Fixture,
+    integrations: &Integrations<openseat_store::HubStore>,
+    to: &model::Integration,
+    user: UserId,
+    session: &str,
+) -> model::Connection {
+    let (url, flow) = integrations.start(to, session, now()).unwrap();
     let back = f.si.authorize(&url);
     let query = back.split_once('?').unwrap().1;
     let pairs: std::collections::BTreeMap<String, String> = query
@@ -207,7 +218,7 @@ async fn connect(
         .collect();
     let (reference, _) = integrations
         .callback(
-            &f.o2,
+            to,
             Some(&flow),
             session,
             user,
@@ -218,7 +229,7 @@ async fn connect(
         .await
         .unwrap();
     integrations
-        .confirm(&reference, user, session, &f.o2, now())
+        .confirm(&reference, user, session, to, now())
         .await
         .unwrap()
 }
@@ -1860,8 +1871,6 @@ async fn as_admin(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> (u16, serde_json::Value) {
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
     let client: IpAddr = [127, 0, 0, 1].into();
     let token = f
         .app
@@ -1879,6 +1888,20 @@ async fn as_admin(
         .await
         .unwrap()
         .token;
+    by_token(f, &token, method, path, body).await
+}
+
+/// A request of the API with this token.
+async fn by_token(
+    f: &Fixture,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let client: IpAddr = [127, 0, 0, 1].into();
     let mut request = axum::http::Request::builder()
         .method(method)
         .uri(path)
@@ -2459,4 +2482,59 @@ async fn no_consent_and_no_token_for_a_galaxys_space() {
         assert_eq!(left, Some(stored));
     }
     assert_eq!(store.grants_of_user(f.admin).await.unwrap().len(), 1);
+}
+
+/// A deployment from the space's Git source brings an uploaded program only
+/// with a token that covers it, as a deployment of a bundle does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deployment_from_source_brings_a_program_only_by_the_right_of_its_token() {
+    use serde_json::json;
+    let f = fixture_in("mode = \"subdomain\"\ndomain = \"apps.test\"\n[rust]\nallow_binary = true")
+        .await;
+    let (gh, _) = github(&f).await;
+    connect_to(&f, &f.app.integrations, &gh, f.admin, "s1").await;
+    let commit = standin::sha("program");
+    let project = "schema_version = 1\n[space]\nname = \"sales\"\ntype = \"rust\"\n\
+                   [runtime]\nbinary = \"dist/hello\"\n";
+    f.si.with(|s| {
+        let files = [
+            ("openseat.toml", project.as_bytes()),
+            ("dist/hello", b"#!/bin/sh\n"),
+        ];
+        s.branches
+            .insert(("acme/app".into(), "main".into()), commit.clone());
+        s.archives
+            .insert(commit.clone(), standin::tarball("top", &files));
+    });
+    let space = json!({"name": "sales", "type": "rust"});
+    let (status, said) = as_admin(&f, "POST", "/api/v1/spaces", Some(space)).await;
+    assert_eq!(status, 201, "{said}");
+    let source = json!({"integration": "gh", "repository": "acme/app", "ref": "main",
+        "path": "."});
+    let path = "/api/v1/spaces/sales/source";
+    let (status, said) = as_admin(&f, "PUT", path, Some(source)).await;
+    assert_eq!(status, 200, "{said}");
+    // As it is stored.
+    let source = json!({"integration": "gh", "repository": "acme/app", "ref": "main",
+        "path": said["path"]});
+
+    let deploy = async |entries: &[&str]| {
+        let body = json!({"label": "entries", "scopes": entries});
+        let (status, said) = as_admin(&f, "POST", "/api/v1/tokens", Some(body)).await;
+        assert_eq!(status, 201, "{said}");
+        let token = said["value"].as_str().unwrap().to_owned();
+        let body = json!({"from_source": source});
+        let path = "/api/v1/spaces/sales/deployments";
+        by_token(&f, &token, "POST", path, Some(body)).await
+    };
+    let (status, said) = deploy(&["space.deploy:sales"]).await;
+    assert_eq!(status, 403, "{said}");
+    assert_eq!(said["code"], "binary.not_allowed", "{said}");
+    let message = said["message"].as_str().unwrap();
+    assert!(
+        message.contains("the token of this request does not cover `space.deploy_binary`"),
+        "{message}"
+    );
+    let (status, said) = deploy(&["space.deploy:sales", "space.deploy_binary:sales"]).await;
+    assert_eq!(status, 202, "{said}");
 }

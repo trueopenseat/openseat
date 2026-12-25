@@ -691,3 +691,71 @@ pub async fn insert_grant(store: &HubStore, grant: &Grant) -> StoreResult<()> {
     }
     .map_err(failed)
 }
+
+/// How many rows name the principal as a member, whether or not it exists:
+/// no read of the store shows the row of one that is gone.
+pub async fn count_raw_members(store: &HubStore, principal: Principal) -> StoreResult<i64> {
+    let (kind, id) = crate::testing_roles::columns(principal);
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM galaxy_members WHERE principal_kind = ? AND principal_id = ?",
+        )
+        .bind(kind)
+        .bind(id)
+        .fetch_one(s.writer_pool())
+        .await
+        .map_err(failed),
+        HubStore::Postgres(s) => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM galaxy_members WHERE principal_kind = $1 AND principal_id = $2",
+        )
+        .bind(kind)
+        .bind(id)
+        .fetch_one(s.pool_for_tests())
+        .await
+        .map_err(failed),
+        HubStore::Following(_) => Err(PINNED),
+    }
+}
+
+/// Stores a volume of the galaxy as raw SQL.
+pub async fn insert_raw_volume(
+    store: &HubStore,
+    galaxy: GalaxyId,
+    name: &str,
+    state: &str,
+    quota: i64,
+) -> StoreResult<()> {
+    let row = openseat_types::id::VolumeId::new().to_string();
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query(
+            "INSERT INTO galaxy_volumes (id, created_at, updated_at, revision, galaxy_id, name,
+                kind, quota_bytes, method, shared_writers, state)
+             VALUES (?, 0, 0, 1, ?, ?, 'process', ?, 'measured', 0, ?)",
+        )
+        .bind(row)
+        .bind(galaxy.to_string())
+        .bind(name)
+        .bind(quota)
+        .bind(state)
+        .execute(s.writer_pool())
+        .await
+        .map(|_| ()),
+        HubStore::Postgres(s) => writing(
+            s.pool_for_tests(),
+            sqlx::query(
+                "INSERT INTO galaxy_volumes (id, created_at, updated_at, revision, galaxy_id,
+                    name, kind, quota_bytes, method, shared_writers, state)
+                 VALUES ($1, 0, 0, 1, $2, $3, 'process', $4, 'measured', false, $5)",
+            )
+            .bind(row)
+            .bind(galaxy.to_string())
+            .bind(name)
+            .bind(quota)
+            .bind(state),
+        )
+        .await
+        .map(|_| ()),
+        HubStore::Following(_) => return Err(PINNED),
+    }
+    .map_err(failed)
+}

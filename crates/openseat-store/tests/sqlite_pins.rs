@@ -239,8 +239,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/deploys.rs",
-        36,
-        "d0aae18581c4c99ed70e787719497c70e52e63d56b11c8717d781f88d8f8b1a7",
+        39,
+        "3e94b28d8f1097216736d8718b22880b6124409b97886e84211852af42ca1887",
     ),
     (
         "src/sqlite/environments.rs",
@@ -259,8 +259,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/galaxies.rs",
-        2,
-        "c7104556a938c6ae09f2c959b5bd731215f2d67d61092fe996a6ec4f050013c6",
+        28,
+        "88214d0bcc94fcd1dabebee728d5570cd92727a3a707097258d8f61a60d2bcea",
     ),
     (
         "src/sqlite/hooks.rs",
@@ -349,8 +349,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/roles.rs",
-        37,
-        "72dcb910be3ccf905784bf11bba4d78c279e45a8735875de04a8e8e04ab32c0d",
+        40,
+        "5ceb0686cc7969164d2d7ff93b0b862cbf3bb41d285e0b0152d75453e6a172e5",
     ),
     (
         "src/sqlite/runs.rs",

@@ -6,6 +6,9 @@
 //! feature `test-hooks`; without a server a test says so and passes.
 #![cfg(feature = "test-hooks")]
 
+#[path = "common/types_dir.rs"]
+mod types_dir;
+
 use openseat_hub::membership::{Facts, Membership, RuntimeLock};
 use openseat_store::HubStore;
 use openseat_store::repo::MemberRepo;
@@ -206,6 +209,18 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
             .contains("`cluster.balancer_cookie`")
     );
 
+    // Whether a publisher may bring a finished program (RS6, D6): a node
+    // with the switch on is refused by a cluster without it.
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &config(dir.path(), "keys", "[rust]\nallow_binary = true\n"),
+        dir.path(),
+        "binaries",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(refusal_of(&member).await.contains("`rust.binary`"));
+
     // Whether a space is limited to one node is decided alike (C157):
     // the installation's default is refused when it differs ...
     let member = join(
@@ -224,8 +239,10 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
     // ... and so are the operator's content type definitions as a whole
     // (C158(1)): one that sets `nodes` by an expression is no less
     // different than one that sets it by a text.
-    let types = dir.path().join("types");
-    std::fs::create_dir(&types).unwrap();
+    // Definitions are read only from a directory that no other user can
+    // change, on its whole path.
+    let holder = types_dir::new();
+    let types = holder.path();
     std::fs::write(
         types.join("alone.star"),
         "def plan(ctx):\n    return service_plan(defaults = capacity(nodes = pick()))\n",
@@ -286,8 +303,10 @@ async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
         eprintln!("OPENSEAT_TEST_POSTGRES names no server: the likeness test did not run");
         return;
     }
-    let types = dir.path().join("types");
-    std::fs::create_dir(&types).unwrap();
+    // Definitions are read only from a directory that no other user can
+    // change, on its whole path.
+    let holder = types_dir::new();
+    let types = holder.path();
     std::fs::write(
         types.join("alone.star"),
         "def plan(ctx):\n    return None\n",

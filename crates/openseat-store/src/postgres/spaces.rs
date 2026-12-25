@@ -385,6 +385,7 @@ impl SpaceRepo for PgStore {
                 }
                 return Ok(End::Rollback(repeated_insert(Some(stored), &given)));
             }
+            super::galaxies::refuse_reserved(tx, space.name.as_str()).await?;
             let external = match &space.external {
                 None => None,
                 Some(external) => {
@@ -642,7 +643,7 @@ impl SpaceRepo for PgStore {
     }
 }
 
-fn principal_columns(principal: Principal) -> (&'static str, String) {
+pub(super) fn principal_columns(principal: Principal) -> (&'static str, String) {
     match principal {
         Principal::User(id) => ("user", id.to_string()),
         Principal::Group(id) => ("group", id.to_string()),

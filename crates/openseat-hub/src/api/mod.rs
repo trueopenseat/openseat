@@ -322,17 +322,22 @@ impl Caller {
 }
 
 /// What the deployer is told of a request that puts a version of the space
-/// into service: what its credential may do there.
-///
-/// The Hub does not answer yet whether an account may bring an uploaded
-/// program, so no credential brings one here: the deployer refuses it.
+/// into service: what its credential may do there, and where it came from.
+/// Every [`openseat_deploy::Asked`] of the Hub is made here. What the
+/// account may do is asked besides, by the checks of
+/// `crate::safeguards::connect_deployer`.
 pub fn asked(caller: &Caller, space: &openseat_types::id::SpaceName) -> openseat_deploy::Asked {
     openseat_deploy::Asked {
         // What the project file's visibility gives, only a credential that
         // may give it (AC-18).
         sets_visibility: caller.p.may_set_who_opens(space),
-        deploys_binary: false,
-        client: None,
+        // An uploaded program, only a credential that covers it (RS-38).
+        deploys_binary: caller
+            .p
+            .grant()
+            .covers(Some(space))
+            .contains(openseat_types::permissions::Perm::SpaceDeployBinary),
+        client: Some(caller.ctx.client),
     }
 }
 
@@ -826,6 +831,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_hub::MY_GRANTS, attachments::my_grants)
         .mount(&t_hub::WITHDRAW_GRANT, attachments::withdraw_grant)
         .mount(&t_admin::STATUS, admin::status)
+        .mount(&t_admin::BINARIES, admin::binaries)
         .mount(&types::backends::LIST, backends::list)
         .mount(&types::backends::SET_STATE, backends::set_state)
         .mount(&types::rebuilds::CREATE, rebuilds::create)

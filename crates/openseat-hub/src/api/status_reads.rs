@@ -411,21 +411,17 @@ impl Reads {
         });
         let mut handle = handle;
         let began = std::time::Instant::now();
-        // `Some(failed)` once the task has ended.
-        let mut ended_with: Option<bool> = None;
+        // Whether the task has ended.
+        let mut ended = false;
         loop {
             if handle.is_finished() {
-                ended_with = Some((&mut handle).await.is_err());
+                ended = true;
                 break;
             }
             let waiting = staging.waiting();
             if waiting.is_empty() {
                 // All answered: the task is about to end.
-                if let Ok(done) =
-                    tokio::time::timeout(Duration::from_millis(200), &mut handle).await
-                {
-                    ended_with = Some(done.is_err());
-                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), &mut handle).await;
                 break;
             }
             let live = waiting.iter().any(|(_, beat)| beat.elapsed() < self.limit);
@@ -434,14 +430,10 @@ impl Reads {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // Whatever the task did not answer is unknown (as failed when the
-        // task did).
+        // Whatever the task did not answer is unknown: failed when the task
+        // has ended without it.
         for (part, _) in staging.waiting() {
-            let why = if ended_with == Some(true) {
-                Why::Failed
-            } else {
-                Why::Slow
-            };
+            let why = if ended { Why::Failed } else { Why::Slow };
             self.lose(role, why, &[part]);
         }
         self.cut(role, &state);

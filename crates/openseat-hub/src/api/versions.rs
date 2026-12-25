@@ -5,9 +5,11 @@ use super::{ApiResult, Caller, Json, Query, accepted, not_found, ok, page};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
+use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
-use openseat_types::api::versions::{ActivateVersion, Version};
+use openseat_types::api::versions::{ActivateVersion, Program, Version};
 use openseat_types::api::{PageQuery, Timestamp};
+use openseat_types::plan::{EnvironmentPlan, VersionPlan};
 use std::sync::Arc;
 
 pub async fn list(
@@ -96,23 +98,63 @@ pub async fn versions_of(
             .await?
             .map(crate::api::sources::deployed_source_out);
         items.push(Version {
+            program: program_of(&v),
             id: v.id,
             number: u32::try_from(v.number).unwrap_or(u32::MAX),
             bundle_id: v.bundle_id,
             active: Some(v.id) == active,
-            interpreter_version: v.interpreter_version,
+            interpreter_version: interpreter_of(&v).map(str::to_owned),
             source,
             trigger: app.store.version_trigger(v.id).await?,
             created_at: Timestamp::from_millis(v.created_at),
             image: image_ref(app, v.backend.as_deref(), v.image_id.as_deref()).await?,
             backend: v.backend,
             not_understood: v.not_understood.map(str::to_owned),
-            // Read from the version's plan by the piece that runs uploaded
-            // programs.
-            program: None,
         });
     }
     Ok(items)
+}
+
+/// The interpreter or toolchain of the version. An uploaded program has
+/// neither, and an empty text is stored for it.
+fn interpreter_of(version: &model::Version) -> Option<&str> {
+    version
+        .interpreter_version
+        .as_deref()
+        .filter(|text| !text.is_empty())
+}
+
+/// Where the program of the version came from, by its plan: `None` for a
+/// version with an interpreter or no environment. So it is for an uploaded
+/// program that no Hub checked, which a changed database may hold: nothing
+/// is known of it, and it is never started.
+pub fn program_of(version: &model::Version) -> Option<Program> {
+    match version.plan.environment()? {
+        EnvironmentPlan::RustCargo { .. } => Some(Program::Built {
+            toolchain: interpreter_of(version).map(str::to_owned),
+        }),
+        EnvironmentPlan::PrebuiltBinary { .. } => uploaded_of(&version.plan),
+        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => None,
+    }
+}
+
+/// What the Hub found of the uploaded program of the plan, if it brings one
+/// that was checked.
+pub fn uploaded_of(plan: &VersionPlan) -> Option<Program> {
+    let EnvironmentPlan::PrebuiltBinary {
+        checked: Some(found),
+        ..
+    } = plan.environment()?
+    else {
+        return None;
+    };
+    Some(Program::Uploaded {
+        sha256: found.sha256.clone(),
+        size: found.size,
+        arch: found.arch.clone(),
+        linking: found.linking.clone(),
+        glibc: found.glibc.clone(),
+    })
 }
 
 /// The image a version runs on (stage 4.3): its id, and the name its row

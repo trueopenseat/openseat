@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 /// [`AdminStatus`].
 pub const STATUS: Route = Route::new(Method::Get, "/api/v1/admin/status");
 
+/// `GET /admin/binaries`. `admin`, scope `admin`. Query
+/// [`super::PageQuery`]; answers `200` with a page of [`UploadedProgram`], by
+/// the name of the space: the spaces that the caller may open and whose
+/// active version is a program its publisher uploaded.
+pub const BINARIES: Route = Route::new(Method::Get, "/api/v1/admin/binaries");
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
     /// The node's name (`node.name`): `local` on SQLite; on PostgreSQL the
@@ -109,13 +115,14 @@ pub struct AdminStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments_held: Vec<HeldEnvironment>,
     /// The spaces that serve an uploaded program while the operator's
-    /// switch `rust.allow_binary` is off (RS-29). They go on running.
+    /// switch `rust.allow_binary` is off (RS-29), of those that the caller
+    /// may open. They go on running.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uploaded_programs_switched_off: Vec<SpaceName>,
     /// The parts of this answer that could not be read: the gate of
     /// `hub.lock` was shut, or the read did not answer in time (C89, C105). Each
     /// is named by its place in the answer (`database`, `versions.uv`,
-    /// `backends`, `warnings`; `backends` also covers the entries the
+    /// `backends`, `warnings`, `uploaded_programs_switched_off`; `backends` also covers the entries the
     /// database records and the configuration no longer has, which are
     /// left out); what such a part shows is not
     /// known, and a warning says why.
@@ -273,6 +280,7 @@ mod tests {
         assert_eq!(said["uploaded_programs_switched_off"], json!(["sales"]));
         assert_eq!(serde_json::from_value::<AdminStatus>(said).unwrap(), off);
         assert_eq!(STATUS.path, "/api/v1/admin/status");
+        assert_eq!(BINARIES.path, "/api/v1/admin/binaries");
     }
 
     #[test]

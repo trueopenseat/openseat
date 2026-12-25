@@ -22,13 +22,13 @@ use crate::testing::{Flaky, Hub, addr, config, hub, hub_with, hub_with_provider_
 use crate::token::{IssuedToken, NewToken};
 use crate::{AuthConfig, Principal};
 use openseat_store::model::{
-    AccessRule, IdentityId, Owner, Principal as RulePrincipal, RoleRow, ServerRole, Space,
-    SpaceRole, User,
+    AccessRule, GalaxyMember, IdentityId, Owner, Principal as RulePrincipal, RoleRow, ServerRole,
+    Space, SpaceRole, User,
 };
-use openseat_store::repo::{GalaxyRepo, GroupRepo, SpaceRepo, UserRepo};
-use openseat_store::testing_galaxies::{self, write_member};
+use openseat_store::repo::{GalaxyRepo, GroupRepo, RoleRepo, SpaceRepo, UserRepo};
+use openseat_store::testing_galaxies;
 use openseat_types::api::tokens::ScopeEntry;
-use openseat_types::id::{GalaxyId, GroupId, SpaceId, UserId};
+use openseat_types::id::{GalaxyId, GalaxyMemberId, GroupId, SpaceId, UserId};
 use openseat_types::mail::MailRole;
 use openseat_types::permissions::{Kind, Perm, PermSet, RoleKind};
 use openseat_types::ports::{AccessDecision, Credential, Recipients, Viewer, Visitor};
@@ -43,6 +43,7 @@ const MIDDLE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5b02";
 const DOOR: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5b03";
 const WRITER: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5b05";
 const LOST: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5b04";
+const LATE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5b06";
 
 fn galaxy_row(key: &str, name: &str, perms: &[Perm], space_role: Option<&str>) -> RoleRow {
     RoleRow {
@@ -454,10 +455,46 @@ fn invalid_answer(code: ErrorCode) -> impl Fn(Error) -> Error {
 }
 
 impl World {
+    /// Gives the principal this role in the galaxy, or ends its membership,
+    /// with the revisions as they are stored now.
     async fn member(&self, galaxy: GalaxyId, principal: RulePrincipal, role: Option<&str>) {
-        write_member(&self.hub.store, galaxy, principal, role)
+        let store = &self.hub.store;
+        let members = store.galaxy_members(galaxy).await.unwrap();
+        let before = members.iter().find(|m| m.principal == principal);
+        let expected = before.map_or(0, |m| m.revision);
+        let now = self.hub.now();
+        let Some(role) = role else {
+            if before.is_some() {
+                let ended = store
+                    .delete_galaxy_member(galaxy, principal, expected, now)
+                    .await;
+                assert!(ended.unwrap());
+            }
+            return;
+        };
+        let stored = store.role(RoleKind::Galaxy, role).await.unwrap().unwrap();
+        let member = GalaxyMember {
+            id: GalaxyMemberId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            galaxy_id: galaxy,
+            principal,
+            role: role.to_owned(),
+            direct_owner: role == "owner" && matches!(principal, RulePrincipal::User(_)),
+        };
+        store
+            .put_galaxy_member(&member, expected, stored.revision)
             .await
             .unwrap();
+    }
+
+    /// Makes a galaxy role in the store as another node does: this one has
+    /// not read the roles since.
+    async fn role_of_another_node(&self) -> &'static str {
+        let row = galaxy_row(LATE, "late", &[Perm::GalaxyOpen], None);
+        self.hub.store.insert_role(&row).await.unwrap();
+        LATE
     }
 
     async fn row(&self, user: &User) -> User {
@@ -1018,7 +1055,8 @@ async fn a_member_group_is_changed_by_who_holds_its_role() {
     w.member(w.analytics, group, None).await;
     w.member(w.finance, group, Some("member")).await;
     assert_eq!(add(&mgr, &one).await, not_held);
-    w.member(w.finance, group, Some("gone")).await;
+    let late = w.role_of_another_node().await;
+    w.member(w.finance, group, Some(late)).await;
     assert_eq!(add(&mgr, &one).await, Err(ErrorCode::RoleNotFound));
     assert!(w.members(team.id).await.is_empty());
 }
@@ -1292,7 +1330,8 @@ async fn a_target_with_an_unknown_galaxy_role_is_for_an_administrator() {
     let auth = &w.hub.auth;
     let team = w.hub.group("team", &[&w.plain]).await;
     let by_team = RulePrincipal::Group(team.id);
-    w.member(w.finance, by_team, Some("gone")).await;
+    let late = w.role_of_another_node().await;
+    w.member(w.finance, by_team, Some(late)).await;
     assert!(w.holds(&w.plain, w.finance).await.is_empty());
     let mgr = w.hub.principal(&w.mgr).await;
     let adm = w.hub.principal(&w.adm).await;
@@ -1325,7 +1364,7 @@ async fn a_target_with_an_unknown_galaxy_role_is_for_an_administrator() {
     assert_eq!(other(&adm, w.plain.id, Act::Identity).await, Ok(()));
     // One's own account is within itself.
     let own = RulePrincipal::User(w.mgr.id);
-    w.member(w.finance, own, Some("gone")).await;
+    w.member(w.finance, own, Some(late)).await;
     let mgr = w.hub.principal(&w.mgr).await;
     assert_eq!(other(&mgr, w.mgr.id, Act::Identity).await, Ok(()));
 
@@ -1345,7 +1384,8 @@ async fn an_administrator_changes_a_group_with_an_unknown_galaxy_role() {
     let auth = &w.hub.auth;
     let team = w.hub.group("team", &[&w.gmem]).await;
     let by_team = RulePrincipal::Group(team.id);
-    w.member(w.finance, by_team, Some("gone")).await;
+    let late = w.role_of_another_node().await;
+    w.member(w.finance, by_team, Some(late)).await;
     let mgr = w.hub.principal(&w.mgr).await;
     let adm = w.hub.principal(&w.adm).await;
     let row = w.hub.store.group(team.id).await.unwrap().unwrap();

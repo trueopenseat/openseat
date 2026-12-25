@@ -21,7 +21,7 @@ use openseat_types::id::{
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::permissions::{Kind as PermKind, Perm, PermSet, RoleKind};
-use openseat_types::plan::VersionPlan;
+use openseat_types::plan::{EnvironmentPlan, VersionPlan};
 pub use openseat_types::podman::StoredUid;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
@@ -374,8 +374,13 @@ pub struct RoleUse {
     pub rules: u64,
     /// The distinct spaces of those rules.
     pub spaces: u64,
-    /// The roles whose `reach` or `every_space` is this key, by kind and
-    /// key.
+    /// Members of galaxies, users and groups, whose role is the key (a
+    /// galaxy role).
+    pub members: u64,
+    /// The distinct galaxies of those members.
+    pub galaxies: u64,
+    /// The roles whose `reach`, `every_space` or `space_role` is this key,
+    /// by kind and key.
     pub named_by: Vec<(RoleKind, String)>,
 }
 
@@ -383,11 +388,12 @@ pub struct RoleUse {
 /// both stores, and for an insert and an update.
 pub(crate) fn refuse_role_shape(role: &RoleRow) -> Result<(), crate::repo::StoreError> {
     use crate::repo::StoreError::Invalid;
-    // GX1: B3 writes them. Until then only the migration makes one.
-    if role.kind == RoleKind::Galaxy {
-        return Err(Invalid("a galaxy role is not written yet"));
+    if role.kind == RoleKind::Galaxy && (role.reach.is_some() || role.every_space.is_some()) {
+        return Err(Invalid(
+            "a galaxy role has no reach and no every-space role",
+        ));
     }
-    if role.space_role.is_some() {
+    if role.kind != RoleKind::Galaxy && role.space_role.is_some() {
         return Err(Invalid("only a galaxy role has a space role"));
     }
     if role.kind == RoleKind::Space && (role.reach.is_some() || role.every_space.is_some()) {
@@ -1416,6 +1422,38 @@ pub enum Principal {
     Group(GroupId),
 }
 
+impl Principal {
+    /// Whether the principal with this galaxy role is an owner of the galaxy
+    /// itself: a user who holds `owner` (GX-15). A group is never one.
+    pub(crate) fn owns_directly(&self, role: &str) -> bool {
+        matches!(self, Principal::User(_)) && role == GALAXY_OWNER
+    }
+}
+
+/// The key of the galaxy role that owns a galaxy.
+const GALAXY_OWNER: &str = "owner";
+
+/// Refuses a galaxy whose first member is not its direct owner, and one
+/// whose control revision is below 1: the owner's row begins at it, and a
+/// member's revision 0 stands for "there is none".
+pub(crate) fn refuse_first_owner(
+    galaxy: &Galaxy,
+    owner: &GalaxyMember,
+) -> Result<(), crate::repo::StoreError> {
+    if galaxy.control_revision < 1 {
+        return Err(crate::repo::StoreError::Invalid(
+            "the control revision of a galaxy begins at 1",
+        ));
+    }
+    if owner.galaxy_id == galaxy.id && owner.principal.owns_directly(&owner.role) {
+        Ok(())
+    } else {
+        Err(crate::repo::StoreError::Invalid(
+            "the first member of a galaxy is a user who owns it",
+        ))
+    }
+}
+
 /// The role of one principal in one space. A space has at most one rule for
 /// a principal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1518,6 +1556,30 @@ pub struct Change {
     /// was not recorded (DB-31 (4)). Kept with the row, so it is read after
     /// a restart and from another member.
     pub note: Option<String>,
+}
+
+/// A space whose active version is a program that its publisher uploaded and
+/// a Hub checked, with what is said of that version.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServesUploaded {
+    pub space_id: SpaceId,
+    pub space: SpaceName,
+    pub version_id: VersionId,
+    pub number: i64,
+    /// When the version was made.
+    pub created_at: Millis,
+    pub plan: VersionPlan,
+}
+
+/// Whether the plan brings an uploaded program that a Hub checked.
+pub(crate) fn brings_checked_upload(plan: &VersionPlan) -> bool {
+    matches!(
+        plan.environment(),
+        Some(EnvironmentPlan::PrebuiltBinary {
+            checked: Some(_),
+            ..
+        })
+    )
 }
 
 /// A version: a bundle with its stored plan, environment and settings.

@@ -628,7 +628,10 @@ A setting has a value that breaks a rule. Examples: `min_instances` is
 greater than `max_instances`; a timeout is zero; `identity = "start"` on a
 public space, on a script or document, or with `min_instances` or
 `spare_slots` above 0; a variable name has a character that is not allowed. The message names the setting. Correct it in `openseat.toml` or
-in the `openseat settings set` command. See
+in the `openseat settings set` command. A deployment that keeps the space's
+settings fails with this code when those settings do not go with the new
+version: change them with `openseat settings set`, or deploy without
+`--keep-settings`. A Connect-compatible client always keeps them. See
 [project-file.md](./project-file.md).
 
 ### `settings.reserved_name`
@@ -797,7 +800,8 @@ content-types check <file> --project <dir>`.
 HTTP none. Fault: hub.
 
 The content type's definition failed or returned something that is not a
-valid plan. The publisher cannot correct this. Report it with the message.
+valid plan. The publisher cannot correct this. Report it to the server's
+operator, with the message.
 
 ### `plan.tool_unavailable`
 
