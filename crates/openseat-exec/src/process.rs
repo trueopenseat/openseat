@@ -557,7 +557,10 @@ impl Backend for ProcessBackend {
         VolumeSupport {
             volumes: true,
             hard_quota: false,
-            reason: Some(volumes::NO_HARD_QUOTA.to_owned()),
+            reason: Some(format!(
+                "{}, and it does not enforce a mount that is read-only",
+                volumes::NO_HARD_QUOTA
+            )),
         }
     }
 

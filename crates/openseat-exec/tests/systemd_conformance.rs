@@ -68,8 +68,8 @@ async fn the_systemd_backend_passes_the_conformance_suite() {
     runs::outlives_the_backend_object(|| host.backend(), &harness, None).await;
 
     // Volumes, by the real helper: units of two spaces, so of two users,
-    // share one by its group (GX-65).
-    volumes::run_all(&first, &harness).await;
+    // share one by its group (GX-65), and a read-only mount is one.
+    volumes::run_all(&first, &harness, true).await;
 
     // Before a probe nothing is declared.
     assert_eq!(first.capabilities().missing(&Protection::ALL).len(), 6);

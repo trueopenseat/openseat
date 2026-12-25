@@ -1377,6 +1377,11 @@ impl Backends {
     /// crate::Backend::create_volume)). A volume is on the backend that it
     /// was made on, which the caller has recorded. Refused on a stopped
     /// backend.
+    ///
+    /// The gate is held only to check the state: a helper can take minutes,
+    /// and no stop waits for it, nor the starts behind that stop. A volume
+    /// that was asked for before a stop is still made. It is empty and
+    /// nothing runs with it, and the caller is told what was made.
     pub async fn create_volume(
         &self,
         name: &str,
@@ -1387,8 +1392,10 @@ impl Backends {
     ) -> Result<MadeVolume> {
         let named = self.named(name)?;
         self.may_begin("the creation of a volume", &named.name)?;
-        let _starting = self.starting(named).await;
-        self.check_starting(named).await?;
+        {
+            let _starting = self.starting(named).await;
+            self.check_starting(named).await?;
+        }
         named.backend.create_volume(id, quota, hard, group).await
     }
 

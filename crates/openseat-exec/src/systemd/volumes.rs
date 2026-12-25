@@ -89,7 +89,7 @@ pub(super) fn volume_error(error: HelperError) -> Error {
         HelperErrorCode::VolumeTooMany => ErrorCode::VolumeTooMany,
         HelperErrorCode::Busy => return crate::error::busy("the volume", error.to_string()),
         HelperErrorCode::VolumeUnknown => {
-            return crate::error::not_found("the volume", error.to_string());
+            return crate::error::unknown_volume(error.to_string());
         }
         HelperErrorCode::VolumeExists => {
             return crate::error::refused("the volume", error.to_string());
@@ -621,7 +621,7 @@ mod tests {
                 ErrorCode::VolumePathInvalid,
             ),
             (HelperErrorCode::VolumeTooMany, ErrorCode::VolumeTooMany),
-            (HelperErrorCode::VolumeUnknown, ErrorCode::InstanceLost),
+            (HelperErrorCode::VolumeUnknown, ErrorCode::VolumeNotFound),
             (HelperErrorCode::VolumeExists, ErrorCode::InstanceLost),
             (HelperErrorCode::Failed, ErrorCode::InstanceLost),
         ] {
@@ -637,6 +637,10 @@ mod tests {
                 let e: Error = answer.expect_err(name);
                 assert_eq!(e.code, expected, "{name} {code:?}: {e}");
                 assert!(e.message.contains("the helper's words"), "{name}: {e}");
+                if code == HelperErrorCode::VolumeUnknown && !is_start(name) {
+                    let marked = Some(Marked::NotFound("the volume".into()));
+                    assert_eq!(Marked::of(&e), marked, "{name}");
+                }
                 // `failed` can come from a start that went part of the way.
                 assert_eq!(
                     refused_before_start(&e),

@@ -301,9 +301,14 @@ if [ -n "$inner" ]; then
   # The uid ranges of the tests: the default one, or the first window of the
   # same size above it that the installed configuration's `isolation.uid_range`
   # does not touch. The two tests' helpers must never give one id to two units.
-  inst_first=; inst_last=
+  installed_range() { # key: the first and the last id of the installed setting
+    sed -n 's/^[[:space:]]*'"$1"'[[:space:]]*=[[:space:]]*\[[[:space:]]*\([0-9]*\)[[:space:]]*,[[:space:]]*\([0-9]*\).*/\1 \2/p' /etc/openseat/hub.toml | head -1
+  }
+  inst_first=; inst_last=; volumes_first=; volumes_last=
   if [ -r /etc/openseat/hub.toml ]; then
-    range=$(sed -n 's/^[[:space:]]*uid_range[[:space:]]*=[[:space:]]*\[[[:space:]]*\([0-9]*\)[[:space:]]*,[[:space:]]*\([0-9]*\).*/\1 \2/p' /etc/openseat/hub.toml | head -1)
+    range=$(installed_range volume_gids)
+    if [ -n "$range" ]; then read -r volumes_first volumes_last <<<"$range"; fi
+    range=$(installed_range uid_range)
     if [ -n "$range" ]; then read -r inst_first inst_last <<<"$range"; else inst_first=61184; inst_last=65519; fi
   fi
   # Both ranges, 4336 ids in all, are the default ones (61184-65519) unless
@@ -319,6 +324,9 @@ if [ -n "$inner" ]; then
   t_volumes="99000, 99099"; h_volumes="99100, 99199"
   if [ -n "$inst_first" ] && [ "$inst_first" -le 99199 ] && [ "$inst_last" -ge 99000 ]; then
     die "the installed isolation.uid_range contains some of the ids 99000 to 99199, which the tests give to volumes; run them on a host with another range"
+  fi
+  if [ -n "$volumes_first" ] && [ "$volumes_first" -le 99199 ] && [ "$volumes_last" -ge 99000 ]; then
+    die "the installed isolation.volume_gids contains some of the ids 99000 to 99199, which the tests give to volumes; run them on a host with another range"
   fi
   record_before=$(default_prefix_record)
   say "test user id ranges $t_first-$t_last and $h_first-$h_last${inst_first:+ (outside the installed $inst_first-$inst_last)}"

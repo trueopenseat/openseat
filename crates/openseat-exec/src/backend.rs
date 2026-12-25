@@ -1726,7 +1726,8 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Sets another quota. `hard` is what the volume was made with: there
-    /// is nothing to set for a quota that is only measured.
+    /// is nothing to set for a quota that is only measured, so the answer is
+    /// then success, without a look at whether the volume is there.
     fn resize_volume(
         &self,
         id: VolumeId,
@@ -1745,7 +1746,9 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Removes the volume with everything in it, and says whether there was
     /// one. It follows no link. Answered busy
-    /// ([`crate::error::Error::Busy`]) while something uses the volume.
+    /// ([`crate::error::Error::Busy`]) while something uses the volume; but
+    /// the `process` kind does not look for that. The store does, before it
+    /// lets a volume be removed, on every kind.
     fn remove_volume(&self, id: VolumeId) -> impl Future<Output = Result<bool>> + Send {
         let _ = id;
         async { Err(no_volumes(&self.capabilities().kind)) }

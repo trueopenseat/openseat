@@ -509,6 +509,12 @@ impl FakeBackend {
         self.lock().volumes.busy.insert(call, times);
     }
 
+    /// Lets no creation of a volume go on, once it is recorded, while set:
+    /// a helper that has not answered yet.
+    pub fn hold_volume_creations(&self, hold: bool) {
+        self.lock().volumes.held = hold;
+    }
+
     /// The quota of a volume that is there, and whether it is a hard one.
     pub fn volume(&self, id: VolumeId) -> Option<(u64, bool)> {
         let inner = self.lock();
@@ -2499,13 +2505,16 @@ impl Backend for FakeBackend {
         hard: bool,
         group: Option<u32>,
     ) -> Result<MadeVolume> {
-        let mut inner = self.lock();
-        inner.calls.push(Call::CreateVolume {
+        self.lock().calls.push(Call::CreateVolume {
             volume,
             quota,
             hard,
             group,
         });
+        while self.lock().volumes.held {
+            tokio::task::yield_now().await;
+        }
+        let mut inner = self.lock();
         inner.volumes.create(volume, quota, hard, group)
     }
 
@@ -2516,7 +2525,7 @@ impl Backend for FakeBackend {
             quota,
             hard,
         });
-        inner.volumes.resize(volume, quota)
+        inner.volumes.resize(volume, quota, hard)
     }
 
     async fn measure_volume(&self, volume: VolumeId) -> Result<VolumeUse> {

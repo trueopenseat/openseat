@@ -2967,7 +2967,12 @@ async fn the_fake_backend_has_volumes_in_memory() {
     }];
     let e = Backend::start(&fake, spec.clone()).await.unwrap_err();
     assert!(e.message.contains(&id.to_string()), "{e}");
+    assert_eq!(e.code, ErrorCode::VolumeNotFound);
     assert!(openseat_exec::error::refused_before_start(&e));
+    // As every kind: only a hard quota is set on the volume itself.
+    fake.resize_volume(id, 1, false).await.unwrap();
+    let e = fake.resize_volume(id, 1, true).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeNotFound);
     fake.create_volume(id, 100, false, None).await.unwrap();
     assert!(fake.create_volume(id, 100, false, None).await.is_err());
     let instance = Backend::start(&fake, spec.clone()).await.unwrap();
@@ -3015,4 +3020,34 @@ async fn the_records_have_the_group_of_a_volume() {
     assert_eq!(records.volume_group(id).await.unwrap(), None);
     records.set_volume_group(id, Some(70001));
     assert_eq!(records.volume_group(id).await.unwrap(), Some(70001));
+}
+
+/// Making a volume can take minutes on a slow helper: a stop of the backend
+/// does not wait for it, nor do the starts that would queue behind the stop.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_volume_that_is_being_made() {
+    let two = Two::new();
+    let set = Arc::new(two.set());
+    let id = VolumeId::new();
+    two.b.hold_volume_creations(true);
+    let making = tokio::spawn({
+        let set = Arc::clone(&set);
+        async move { set.create_volume("b", id, 1, false, None).await }
+    });
+    while two.b.calls().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let stop = set.change_state("b", async {
+        two.records.set_state("b", BackendState::Stopped);
+        Ok(())
+    });
+    tokio::time::timeout(Duration::from_secs(5), stop)
+        .await
+        .expect("the stop waits for the volume")
+        .unwrap();
+    assert!(!making.is_finished());
+    // It was asked for before the stop, and its caller learns of it.
+    two.b.hold_volume_creations(false);
+    making.await.unwrap().unwrap();
+    assert!(two.b.volume(id).is_some());
 }

@@ -496,6 +496,15 @@ pub fn not_found(what: impl Into<String>, message: impl Into<String>) -> CodedEr
     Error::NotFound(what.into()).coded(message.into())
 }
 
+/// The error of a call on a volume that the backend does not have, with
+/// the kind's own words: `volume.not_found`, marked as [`not_found`] is.
+pub fn unknown_volume(message: impl Into<String>) -> CodedError {
+    let message = message.into();
+    let mut error = CodedError::new(ErrorCode::VolumeNotFound, message.clone());
+    error.internal = not_found("the volume", message).internal;
+    error
+}
+
 /// The error of an operation the kind does not implement.
 pub fn unsupported(operation: &str) -> CodedError {
     Error::Unsupported.coded(format!(

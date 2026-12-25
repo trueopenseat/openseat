@@ -23,6 +23,8 @@ pub(super) struct Volumes {
     pub(super) errors: BTreeMap<&'static str, Error>,
     /// How many more calls answer busy, by name.
     pub(super) busy: BTreeMap<&'static str, u32>,
+    /// Creations wait while this is set.
+    pub(super) held: bool,
 }
 
 impl Default for Volumes {
@@ -37,12 +39,13 @@ impl Default for Volumes {
             count: 0,
             errors: BTreeMap::new(),
             busy: BTreeMap::new(),
+            held: false,
         }
     }
 }
 
 fn unknown(id: VolumeId) -> Error {
-    crate::error::not_found("the volume", format!("there is no volume {id} here"))
+    crate::error::unknown_volume(format!("there is no volume {id} here"))
 }
 
 fn busy(why: &str) -> Error {
@@ -90,9 +93,15 @@ impl Volumes {
         })
     }
 
-    pub(super) fn resize(&mut self, id: VolumeId, quota: u64) -> Result<()> {
+    /// As the kinds do: without a hard quota nothing is set, and a volume
+    /// that is not there is not noticed.
+    pub(super) fn resize(&mut self, id: VolumeId, quota: u64, hard: bool) -> Result<()> {
         self.may("resize_volume")?;
-        self.made.get_mut(&id).ok_or_else(|| unknown(id))?.quota = quota;
+        match self.made.get_mut(&id) {
+            Some(volume) => volume.quota = quota,
+            None if hard => return Err(unknown(id)),
+            None => {}
+        }
         Ok(())
     }
 

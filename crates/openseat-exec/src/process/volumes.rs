@@ -31,7 +31,7 @@ pub(super) fn only_measured(hard: bool) -> Result<()> {
 }
 
 fn unknown(id: VolumeId) -> Error {
-    crate::error::not_found("the volume", format!("there is no volume {id} here"))
+    crate::error::unknown_volume(format!("there is no volume {id} here"))
 }
 
 pub(super) async fn create(layout: &Layout, id: VolumeId, hard: bool) -> Result<MadeVolume> {
@@ -65,6 +65,9 @@ pub(super) async fn measure(layout: &Layout, id: VolumeId) -> Result<VolumeUse> 
         })
 }
 
+/// Whether something uses the volume is the store's to check. A tree deeper
+/// than [`crate::runs::MAX_DEPTH`] is not removed: the error says so, and
+/// what is left stays for the person who runs these tests.
 pub(super) async fn remove(layout: &Layout, id: VolumeId) -> Result<bool> {
     let dir = layout.process_volume(id);
     files::long(move || {
@@ -85,9 +88,12 @@ fn is_there(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Counts as the helper does: everything below the top by its blocks, a
-/// file with several names once, no link followed and no other file system
-/// entered. Every file is of one user here, so none is unshared.
+/// Counts what the helper counts: everything below the top by its blocks, a
+/// file with several names once, no link and no other file system entered.
+/// Unlike the helper it goes by path: a directory that is swapped for a
+/// link meanwhile can make it count what is outside. It only reads, and the
+/// kind is for testing. Every file is of one user here, so none is
+/// unshared.
 fn measure_tree(top: &Path) -> io::Result<VolumeUse> {
     let meta = std::fs::symlink_metadata(top)?;
     if !meta.is_dir() {
