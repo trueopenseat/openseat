@@ -5,7 +5,7 @@
 
 use openseat_exec::backend::{
     Backend, BoxFuture, EnvKind, EnvironmentSpec, Established, InstanceRef, Interpreter, LogSink,
-    Protection, ReplaceCheck, RunRef,
+    Protection, ReplaceCheck, RunRef, VolumeSupport, VolumeUse,
 };
 use openseat_exec::conformance::{ready_check, test_spec};
 use openseat_exec::env::ResolveRequest;
@@ -13,7 +13,7 @@ use openseat_exec::error::Error as BackendError;
 use openseat_exec::fake::{Call, FakeBackend, RunBehaviour};
 use openseat_exec::set::{BackendState, Backends, Budget, MemoryRecords, Named, Records};
 use openseat_types::error::{Error, ErrorCode};
-use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId, VolumeId};
 use openseat_types::plan::EnvironmentPlan;
 use openseat_types::spec::{InstanceSpec, RunEnd, RunSpec, RunStatus};
 use std::collections::BTreeMap;
@@ -942,6 +942,18 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
             assert!(!set.arms_new_instances(route.named));
             Answer::Nothing
         }
+        // A volume is on the backend the caller has recorded for it.
+        "volume_support" => answer(set.volume_support(route.named).await),
+        "create_volume" => answer(
+            set.create_volume(route.named, VolumeId::new(), 1, false, None)
+                .await,
+        ),
+        "resize_volume" => answer(
+            set.resize_volume(route.named, VolumeId::new(), 1, false)
+                .await,
+        ),
+        "measure_volume" => answer(set.measure_volume(route.named, VolumeId::new()).await),
+        "remove_volume" => answer(set.remove_volume(route.named, VolumeId::new()).await),
         other => panic!(
             "the operation `{other}` of the backend interface is not driven through `Backends`: \
              route it in `set.rs` and add it here"
@@ -1085,10 +1097,12 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
             "remove_space" | "remove" | "heal" | "platform_changed" => {
                 assert_eq!(got, Answer::Nothing, "{op}")
             }
-            // A move names its backend, not a record.
+            // A move names its backend, not a record; so does the caller of
+            // an operation on a volume.
             "hand_over_space" | "take_space" | "refused_on_image" | "space_data_size"
             | "room_for_move" | "move_refusal" | "runtime_refusal" | "retry_runtime"
-            | "runtime_test" => assert_eq!(
+            | "runtime_test" | "volume_support" | "create_volume" | "resize_volume"
+            | "measure_volume" | "remove_volume" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"
@@ -2887,4 +2901,118 @@ async fn a_held_key_is_not_healed_while_the_hub_may_not_work() {
     may.store(true, Ordering::SeqCst);
     drop(set.hold_environment("a", &key).await.unwrap());
     assert!(set.held_environments().is_empty());
+}
+
+/// The calls on a volume go to the backend that is named, and to no other.
+/// A stopped backend makes no volume; it still measures and removes.
+#[tokio::test]
+async fn volumes_are_the_named_backends_and_a_stopped_one_makes_none() {
+    let two = Two::new();
+    let set = two.set();
+    let id = VolumeId::new();
+    assert!(set.volume_support("b").await.unwrap().volumes);
+    let made = set.create_volume("b", id, 100, true, Some(7)).await;
+    assert_eq!(made.unwrap().group_id, Some(7));
+    set.resize_volume("b", id, 200, true).await.unwrap();
+    assert_eq!(two.b.volume(id), Some((200, true)));
+    two.records.set_state("b", BackendState::Stopped);
+    let e = set
+        .create_volume("b", VolumeId::new(), 100, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendStopped, "{e}");
+    let used = VolumeUse {
+        bytes: 5,
+        files: 1,
+        ..VolumeUse::default()
+    };
+    two.b.set_volume_use(id, used.clone());
+    assert_eq!(set.measure_volume("b", id).await.unwrap(), used);
+    assert!(set.remove_volume("b", id).await.unwrap());
+    assert!(!set.remove_volume("b", id).await.unwrap());
+    assert_eq!(
+        two.b.calls(),
+        [
+            Call::CreateVolume {
+                volume: id,
+                quota: 100,
+                hard: true,
+                group: Some(7)
+            },
+            Call::ResizeVolume {
+                volume: id,
+                quota: 200,
+                hard: true
+            },
+            Call::MeasureVolume { volume: id },
+            Call::RemoveVolume { volume: id },
+            Call::RemoveVolume { volume: id },
+        ]
+    );
+    assert!(two.a.calls().is_empty(), "{:?}", two.a.calls());
+    let e = set.measure_volume("gone", id).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendMissing, "{e}");
+}
+
+/// The fake answers as the kinds do: what D5 and D6 test over it.
+#[tokio::test]
+async fn the_fake_backend_has_volumes_in_memory() {
+    let fake = FakeBackend::new();
+    let id = VolumeId::new();
+    let mut spec = test_spec(vec!["x".into()], BTreeMap::new());
+    spec.volumes = vec![openseat_types::spec::VolumeMount {
+        volume_id: id,
+        target: "/mnt/shared".into(),
+        read_only: false,
+    }];
+    let e = Backend::start(&fake, spec.clone()).await.unwrap_err();
+    assert!(e.message.contains(&id.to_string()), "{e}");
+    assert!(openseat_exec::error::refused_before_start(&e));
+    fake.create_volume(id, 100, false, None).await.unwrap();
+    assert!(fake.create_volume(id, 100, false, None).await.is_err());
+    let instance = Backend::start(&fake, spec.clone()).await.unwrap();
+    let busy = |e: &Error| BackendError::of(e).is_some_and(|e| e.retryable());
+    assert!(
+        busy(&fake.remove_volume(id).await.unwrap_err()),
+        "an instance uses it"
+    );
+    Backend::stop(&fake, &instance, Duration::ZERO)
+        .await
+        .unwrap();
+    fake.busy_volume("remove_volume", 1);
+    assert!(busy(&fake.remove_volume(id).await.unwrap_err()));
+    assert!(fake.remove_volume(id).await.unwrap());
+    let refused = Error::new(ErrorCode::StorageNoSpace, "full");
+    fake.set_volume_error("create_volume", Some(refused.clone()));
+    assert_eq!(
+        fake.create_volume(id, 1, false, None).await.unwrap_err(),
+        refused
+    );
+    fake.set_volume_error("create_volume", None);
+
+    fake.set_volume_support(VolumeSupport {
+        volumes: true,
+        hard_quota: false,
+        reason: Some("no quotas here".into()),
+    });
+    let e = fake.create_volume(id, 1, true, None).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeQuotaUnavailable);
+    fake.set_volume_support(VolumeSupport::none("an old helper"));
+    let e = fake.create_volume(id, 1, false, None).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeUnsupported);
+    let e = Backend::start(&fake, spec).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeUnsupported);
+}
+
+/// The group that `podman` needs at each start comes from the records.
+#[tokio::test]
+async fn the_records_have_the_group_of_a_volume() {
+    let records = MemoryRecords::new();
+    let id = VolumeId::new();
+    let e = records.volume_group(id).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeNotFound);
+    records.set_volume_group(id, None);
+    assert_eq!(records.volume_group(id).await.unwrap(), None);
+    records.set_volume_group(id, Some(70001));
+    assert_eq!(records.volume_group(id).await.unwrap(), Some(70001));
 }

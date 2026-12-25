@@ -5,7 +5,7 @@
 #![cfg(feature = "host-pod")]
 
 use openseat_exec::backend::{Backend, Status};
-use openseat_exec::conformance::{lifecycle, wait_ready};
+use openseat_exec::conformance::{lifecycle, volumes, wait_ready};
 use openseat_types::id::SpaceId;
 use std::time::Duration;
 
@@ -54,4 +54,11 @@ async fn a_started_instance_is_running_after_its_probe() {
     wait_ready(&backend, &i, Duration::from_secs(20)).await;
     assert_eq!(backend.status(&i).await.unwrap(), Status::Running);
     backend.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_pod_kind_refuses_a_spec_with_volumes() {
+    let f = fixture!();
+    volumes::a_kind_without_volumes_refuses_the_spec(&f.backend(), &f.harness).await;
+    assert!(f.cluster.pods().is_empty(), "no pod was asked for");
 }

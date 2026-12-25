@@ -10,6 +10,7 @@ use crate::runs::OutputLimits;
 use crate::set::{KindBackend, Records};
 use crate::systemd::SystemdBackend;
 use crate::systemd::helper_client::HelperClient;
+use crate::systemd::volumes::VolumeSettings;
 use openseat_types::config::{BackendConfig, BackendKind, HubConfig};
 use openseat_types::paths::{Layout, Prefix};
 use std::collections::BTreeMap;
@@ -350,12 +351,18 @@ pub fn make(
                 }),
             )
         }
-        BackendKind::Systemd => Arc::new(SystemdBackend::with_slots(
-            layout.clone(),
-            HelperClient::for_prefix(layout.prefix()),
-            builds,
-            slots.clone(),
-        )),
+        BackendKind::Systemd => Arc::new(
+            SystemdBackend::with_slots(
+                layout.clone(),
+                HelperClient::for_prefix(layout.prefix()),
+                builds,
+                slots.clone(),
+            )
+            .with_volume_settings(VolumeSettings {
+                volume_gids: config.isolation.volume_gids.is_some(),
+                project_ids: config.storage.project_ids.is_some(),
+            }),
+        ),
         // The kind's settings, its images and the Hub's limits of a
         // bundle; the host as installed (piece 4.3-F).
         BackendKind::Podman => Arc::new(crate::podman::PodmanBackend::installed(

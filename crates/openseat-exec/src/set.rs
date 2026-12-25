@@ -31,14 +31,14 @@
 use crate::backend::{
     BoxFuture, BoxStream, Capabilities, Capacity, Check, DynBackend, EnvironmentRef,
     EnvironmentSpec, Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef,
-    ListedInstance, LogSink, ProbeResult, Protection, ReplaceCheck, RunRef, Status, Work,
-    unknown_instance,
+    ListedInstance, LogSink, MadeVolume, ProbeResult, Protection, ReplaceCheck, RunRef, Status,
+    VolumeSupport, VolumeUse, Work, unknown_instance,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::Error as BackendError;
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId, VolumeId};
 use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -132,6 +132,18 @@ pub trait Records: Send + Sync + 'static {
         Box::pin(async {
             Err(crate::error::unsupported_here(
                 "these records do not say which images are needed",
+            ))
+        })
+    }
+
+    /// The group stored with a volume, which `podman` needs at each start
+    /// (GX-27); `None` for a volume without one. Unsupported unless the
+    /// records keep volumes.
+    fn volume_group(&self, id: VolumeId) -> BoxFuture<'_, Result<Option<u32>>> {
+        let _ = id;
+        Box::pin(async {
+            Err(crate::error::unsupported_here(
+                "these records keep no volumes",
             ))
         })
     }
@@ -1355,6 +1367,59 @@ impl Backends {
         named.backend.prepare_space(space).await
     }
 
+    /// What the backend `name` can do for volumes, asked of it now. It is
+    /// a question only, and answered by a stopped backend too.
+    pub async fn volume_support(&self, name: &str) -> Result<VolumeSupport> {
+        Ok(self.named(name)?.backend.volume_support().await)
+    }
+
+    /// Makes a volume on the backend `name` ([`Backend::create_volume`](
+    /// crate::Backend::create_volume)). A volume is on the backend that it
+    /// was made on, which the caller has recorded. Refused on a stopped
+    /// backend.
+    pub async fn create_volume(
+        &self,
+        name: &str,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> Result<MadeVolume> {
+        let named = self.named(name)?;
+        self.may_begin("the creation of a volume", &named.name)?;
+        let _starting = self.starting(named).await;
+        self.check_starting(named).await?;
+        named.backend.create_volume(id, quota, hard, group).await
+    }
+
+    /// Sets a volume's quota on the backend `name`.
+    pub async fn resize_volume(
+        &self,
+        name: &str,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+    ) -> Result<()> {
+        let named = self.named(name)?;
+        self.may_begin("the change of a volume's quota", &named.name)?;
+        named.backend.resize_volume(id, quota, hard).await
+    }
+
+    /// Measures a volume of the backend `name`.
+    pub async fn measure_volume(&self, name: &str, id: VolumeId) -> Result<VolumeUse> {
+        let named = self.named(name)?;
+        self.may_begin("the measure of a volume", &named.name)?;
+        named.backend.measure_volume(id).await
+    }
+
+    /// Removes a volume of the backend `name`, and says whether there was
+    /// one. Works on a stopped backend, as the removal of a space does.
+    pub async fn remove_volume(&self, name: &str, id: VolumeId) -> Result<bool> {
+        let named = self.named(name)?;
+        self.may_begin("the removal of a volume", &named.name)?;
+        named.backend.remove_volume(id).await
+    }
+
     /// Whether the space's data directory on its recorded backend is empty.
     pub async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
         let named = self.of_space(space).await?;
@@ -2152,6 +2217,8 @@ struct MemoryInner {
     /// The spaces whose move is under way, once a test said them; `None`:
     /// not known.
     moving: Option<std::collections::HashSet<SpaceId>>,
+    /// The volumes that exist, each with its group.
+    volumes: HashMap<VolumeId, Option<u32>>,
 }
 
 impl MemoryRecords {
@@ -2180,6 +2247,11 @@ impl MemoryRecords {
         } else {
             moving.remove(&space);
         }
+    }
+
+    /// Records a volume with its group, if it has one.
+    pub fn set_volume_group(&self, id: VolumeId, group: Option<u32>) {
+        self.lock().volumes.insert(id, group);
     }
 
     /// Records that a space exists, with no backend yet.
@@ -2228,6 +2300,18 @@ impl MemoryRecords {
 }
 
 impl Records for MemoryRecords {
+    fn volume_group(&self, id: VolumeId) -> BoxFuture<'_, Result<Option<u32>>> {
+        let found = self.lock().volumes.get(&id).copied();
+        Box::pin(async move {
+            found.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::VolumeNotFound,
+                    format!("there is no volume {id}"),
+                )
+            })
+        })
+    }
+
     fn space(&self, space: SpaceId) -> BoxFuture<'_, Result<Option<String>>> {
         let found = self.lock().spaces.get(&space).cloned();
         Box::pin(async move { Ok(found) })

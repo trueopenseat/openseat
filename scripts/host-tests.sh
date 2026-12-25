@@ -314,6 +314,12 @@ if [ -n "$inner" ]; then
     if [ "$base" = 61184 ]; then base=100000; else base=$((base + 10000)); fi
   done
   t_first=$base; t_last=$((base + 2815)); h_first=$((base + 2816)); h_last=$((base + 4335))
+  # The groups of volumes, a hundred for each of the two: between the two
+  # places above, so never one of the tests' users.
+  t_volumes="99000, 99099"; h_volumes="99100, 99199"
+  if [ -n "$inst_first" ] && [ "$inst_first" -le 99199 ] && [ "$inst_last" -ge 99000 ]; then
+    die "the installed isolation.uid_range contains some of the ids 99000 to 99199, which the tests give to volumes; run them on a host with another range"
+  fi
   record_before=$(default_prefix_record)
   say "test user id ranges $t_first-$t_last and $h_first-$h_last${inst_first:+ (outside the installed $inst_first-$inst_last)}"
 
@@ -438,10 +444,10 @@ if [ -n "$inner" ]; then
     local l
     for l in /run/userdb/*; do
       if [ -L "$l" ]; then
-        case "$(readlink "$l")" in openseat-ns-t-u*|openseat-ns-hostile-u*) rm -f "$l" ;; esac
+        case "$(readlink "$l")" in openseat-ns-t-[uv]*|openseat-ns-hostile-[uv]*) rm -f "$l" ;; esac
       fi
     done
-    rm -f /run/userdb/openseat-ns-t-u* /run/userdb/openseat-ns-hostile-u*
+    rm -f /run/userdb/openseat-ns-t-[uv]* /run/userdb/openseat-ns-hostile-[uv]*
     stop_pam
   }
   stop_all
@@ -461,7 +467,7 @@ if [ -n "$inner" ]; then
   done
   install -d -o $hubuser -g $hubuser -m 0700 "$state/keys" "$state/home"
 
-  config() { # file data-dir uv first-id last-id namespace
+  config() { # file data-dir uv first-id last-id namespace volume-gids
     cat > "$1" <<TOML
 # Written by scripts/host-tests.sh for one test run. Not for an installation.
 [server]
@@ -477,6 +483,7 @@ domain = "apps.test"
 
 [isolation]
 uid_range = [$4, $5]
+volume_gids = [$7]
 namespace = "$6"
 
 [limits]
@@ -522,8 +529,8 @@ TOML
     chown root:$hubuser "$1"; chmod 0640 "$1"
   }
   # Two helpers must never give the same user id to two units.
-  config "$state/hub.toml" "$state/data" "$state/bin/uv" "$t_first" "$t_last" t
-  config "$state/hostile-build.toml" "$state/hostile-data" "$state/bin/hostile-build-step" "$h_first" "$h_last" hostile
+  config "$state/hub.toml" "$state/data" "$state/bin/uv" "$t_first" "$t_last" t "$t_volumes"
+  config "$state/hostile-build.toml" "$state/hostile-data" "$state/bin/hostile-build-step" "$h_first" "$h_last" hostile "$h_volumes"
 
   # What an earlier run left in the runtime directories.
   for dir in /run/openseat-ns-t /run/openseat-ns-hostile /run/openseat-ns-t-helper /run/openseat-ns-hostile-helper \

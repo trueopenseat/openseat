@@ -15,6 +15,7 @@
 //! reads it back, and no client can read or forge it.
 
 use openseat_types::error::{Error as CodedError, ErrorCode};
+use openseat_types::spec::VolumeMount;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -216,6 +217,23 @@ pub fn mark_not_started(mut error: CodedError) -> CodedError {
     })
     .ok();
     error
+}
+
+/// Refuses a spec that names volumes, for a kind that mounts none: the
+/// first thing its starts do, so that nothing was made and nothing runs
+/// without a volume it was to have.
+pub fn refuse_volumes(volumes: &[VolumeMount], kind: &str) -> Result<(), CodedError> {
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    Err(mark_not_started(CodedError::new(
+        ErrorCode::VolumeUnsupported,
+        format!(
+            "a backend of the kind `{kind}` has no volumes in this release, and the space mounts \
+             {}: unmount them, or move the space to a backend that has volumes",
+            volumes.len()
+        ),
+    )))
 }
 
 /// Whether `error` is a refusal made before anything was started: one of

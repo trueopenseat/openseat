@@ -2,7 +2,7 @@
 
 use openseat_exec::backend::{Backend, Protection, Status};
 use openseat_exec::conformance::protections::{self, Outcome};
-use openseat_exec::conformance::{Harness, http_get, lifecycle, wait_ready};
+use openseat_exec::conformance::{Harness, http_get, lifecycle, volumes, wait_ready};
 use openseat_exec::env::BuildSettings;
 use openseat_exec::process::{ProcessBackend, ProcessOptions, TESTING_ONLY_WARNING};
 use openseat_types::paths::Layout;
@@ -539,4 +539,12 @@ async fn no_end_is_recorded_for_a_run_whose_process_outlived_its_kill() {
     assert!(dir.join("result.json").exists());
     assert_eq!(fixture.backend().run_status(&run).await.unwrap(), timed_out);
     backend.remove_run(&run).await.unwrap();
+}
+
+/// GX-26: the kind for tests has volumes, each a directory of the Hub's
+/// user, and its programs find one by the variable (DL-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_process_backend_passes_the_volume_cases() {
+    let fixture = Fixture::new();
+    volumes::run_all(&fixture.backend(), &fixture.harness).await;
 }
