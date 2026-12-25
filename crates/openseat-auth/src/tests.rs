@@ -5844,6 +5844,177 @@ async fn new_entries_wait_for_the_whole_cluster() {
     s.made_by(&s.owner, &["space.open:sales"]).await.unwrap();
 }
 
+// ------------------------------- the permission for uploaded programs ----
+
+/// Whether the refusal is for the permission itself, and not for roles or
+/// token entries as such, which an even older node cannot read.
+fn waits_for_uploads(e: &openseat_types::Error) -> bool {
+    assert_eq!(e.code, ErrorCode::RoleClusterMixed, "{e}");
+    e.message
+        .contains("cannot read the permission `space.deploy_binary`")
+}
+
+const BINARY_DEPLOYER: &[&str] = &["space.open", "space.deploy", "space.deploy_binary"];
+
+/// D1: an older node drops the name of a permission it does not know from
+/// the role it reads, so a role holds the new one only when every node
+/// knows it.
+#[tokio::test]
+async fn a_role_with_the_new_permission_waits_for_the_whole_cluster() {
+    use openseat_types::permissions::RoleKind::Space;
+    use openseat_types::release::PREBUILT_KINDS_SERIAL;
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    auth.create_role(&admin, new_role(Space, "binary-deployer", BINARY_DEPLOYER))
+        .await
+        .unwrap();
+    auth.create_role(&admin, new_role(Space, "deployer", DEPLOYER))
+        .await
+        .unwrap();
+    let node = s.hub.member_of_release(PREBUILT_KINDS_SERIAL - 1).await;
+
+    let made = new_role(Space, "late", BINARY_DEPLOYER);
+    let e = auth.create_role(&admin, made.clone()).await.unwrap_err();
+    assert!(waits_for_uploads(&e), "{e}");
+    assert!(e.message.contains("node `old-node`"), "{e}");
+    let checked = auth.check_role_create(&admin, &made).await.unwrap_err();
+    assert_eq!(checked, e);
+    let e = auth
+        .update_role(&admin, Space, "deployer", 1, permissions(BINARY_DEPLOYER))
+        .await
+        .unwrap_err();
+    assert!(waits_for_uploads(&e), "{e}");
+    // A role that holds it and keeps it.
+    let describe = crate::RoleChange {
+        description: Some("Uploads programs".to_owned()),
+        ..crate::RoleChange::default()
+    };
+    let e = auth
+        .update_role(&admin, Space, "binary-deployer", 1, describe)
+        .await
+        .unwrap_err();
+    assert!(waits_for_uploads(&e), "{e}");
+
+    // To take it from a role, and to make one without it, waits for nothing
+    // more than roles do. While both came in one release, the node is too
+    // old for any role.
+    let removed = auth
+        .update_role(&admin, Space, "binary-deployer", 1, permissions(DEPLOYER))
+        .await;
+    let without = auth
+        .create_role(&admin, new_role(Space, "plain", DEPLOYER))
+        .await;
+    for (what, result) in [("removed", removed), ("without", without)] {
+        if let Err(e) = result {
+            assert!(!waits_for_uploads(&e), "{what}: {e}");
+        }
+    }
+
+    // The member ended.
+    assert!(s.hub.store.leave_member(&node, false).await.unwrap());
+    auth.create_role(&admin, made).await.unwrap();
+    auth.update_role(&admin, Space, "deployer", 1, permissions(BINARY_DEPLOYER))
+        .await
+        .unwrap();
+}
+
+/// D1: an older node refuses a whole token whose entry it cannot read.
+#[tokio::test]
+async fn a_token_entry_for_the_new_permission_waits_too() {
+    use openseat_types::release::PREBUILT_KINDS_SERIAL;
+    let s = scoped().await;
+    let node = s.hub.member_of_release(PREBUILT_KINDS_SERIAL - 1).await;
+    for entry in ["space.deploy_binary:sales", "space.deploy_binary"] {
+        // Beside other entries too, wherever it stands.
+        for asked in [&[entry][..], &["read", "space.open:sales", entry][..]] {
+            let e = s.made_by(&s.owner, asked).await.unwrap_err();
+            assert!(waits_for_uploads(&e), "{asked:?}: {e}");
+            assert_eq!(e.code.http_status(), Some(409));
+            // The names of nodes are for who may read the Hub's status.
+            assert!(!e.message.contains("old-node"), "{e}");
+        }
+    }
+    let e = s
+        .made_by(&s.adm, &["space.deploy_binary:sales"])
+        .await
+        .unwrap_err();
+    assert!(waits_for_uploads(&e), "{e}");
+    assert!(e.message.contains("node `old-node`"), "{e}");
+    assert_eq!(s.tokens().await, 0);
+    // The words give the permission too, and every release reads them.
+    s.made_by(&s.owner, &["deploy:sales"]).await.unwrap();
+    assert!(s.hub.store.leave_member(&node, false).await.unwrap());
+    s.made_by(&s.owner, &["space.deploy_binary:sales"])
+        .await
+        .unwrap();
+}
+
+/// AC-18 for the new permission: it is given by who holds it, and a role
+/// that manages accounts or access does not give it.
+#[tokio::test]
+async fn only_who_holds_the_new_permission_gives_it() {
+    use openseat_types::permissions::RoleKind::Space;
+    let s = scoped().await;
+    let auth = &s.hub.auth;
+    let admin = s.hub.principal(&s.adm).await;
+    let mut keys = Vec::new();
+    for (name, holds) in [
+        ("binary-deployer", BINARY_DEPLOYER),
+        ("deployer", &["space.open", "space.deploy"][..]),
+        // All that a rule for a deployer needs, and not the new one.
+        (
+            "access-keeper",
+            &[
+                "space.open",
+                "space.deploy",
+                "space.access.read",
+                "space.access.manage",
+            ][..],
+        ),
+    ] {
+        let role = auth
+            .create_role(&admin, new_role(Space, name, holds))
+            .await
+            .unwrap();
+        keys.push(SpaceRole::parse(&role.key).unwrap());
+    }
+    let [uploads, deploys, keeper] = keys[..] else {
+        panic!("three roles")
+    };
+    let mine = (RulePrincipal::User(s.mgr.id), keeper);
+    s.hub.grant(&s.sales, mine.0, mine.1).await;
+    let gives = async |user: &User, role: SpaceRole| {
+        let actor = s.hub.principal(user).await;
+        let space = s.hub.store.space(s.sales.id).await.unwrap().unwrap();
+        auth.set_access(
+            &actor,
+            space.id,
+            space.revision,
+            Visibility::Private,
+            &[mine, (RulePrincipal::User(s.plain.id), role)],
+        )
+        .await
+    };
+    let e = gives(&s.mgr, uploads).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RoleNotHeld, "{e}");
+    assert!(e.message.contains("space.deploy_binary"), "{e}");
+    gives(&s.mgr, deploys).await.unwrap();
+    gives(&s.owner, uploads).await.unwrap();
+
+    // A token: for the manager no, for who was given the role yes.
+    let entry = ["space.deploy_binary:sales"];
+    let e = s.made_by(&s.mgr, &entry).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::TokenScopeNotHeld, "{e}");
+    assert!(e.message.contains("`space.deploy_binary`"), "{e}");
+    s.made_by(&s.plain, &entry).await.unwrap();
+    let e = s
+        .made_by(&s.plain, &["space.deploy_binary:other"])
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::TokenScopeNotHeld, "{e}");
+}
+
 // ------------------------------------------ checks that write nothing ----
 
 fn new_role(kind: openseat_types::permissions::RoleKind, name: &str, p: &[&str]) -> crate::NewRole {

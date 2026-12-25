@@ -444,7 +444,7 @@ The Hub holds at most 64 roles of each kind (server and space), the three of the
 
 HTTP 409. Fault: operator.
 
-A node of the cluster runs a release that cannot read roles made here, or an entry of a token's scope that is a permission or a role. A token with the words alone (`read`, `deploy`, `run`, `admin`) can be made meanwhile. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
+A node of the cluster runs a release that cannot read roles made here, or an entry of a token's scope that is a permission or a role, or a role or an entry that names the permission `space.deploy_binary`, which came later. A token with the words alone (`read`, `deploy`, `run`, `admin`) can be made meanwhile. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
 
 ### `role.invalid`
 
