@@ -946,6 +946,17 @@ where
         )
         .await;
         boxed(
+            members::an_orderly_stop_with_something_running_ends_a_drain,
+            &open().await,
+        )
+        .await;
+        boxed(
+            members::an_orderly_stop_ends_a_drain_that_was_carried,
+            &open().await,
+        )
+        .await;
+        boxed(members::a_dropped_drain_does_not_come_back, &open().await).await;
+        boxed(
             placement::the_minimum_is_spread_one_place_per_node,
             &open().await,
         )

@@ -894,6 +894,147 @@ pub async fn a_drain_is_dropped_when_no_other_member_is_active<S: Store>(store: 
     assert_eq!(row.drain_deadline, None);
 }
 
+/// Two nodes for the tests of a drain that ended: `alpha`, which is active,
+/// and `beta`. `revive` makes the member it is given active again, on a
+/// database where a join ends every other member (SQLite); elsewhere it does
+/// nothing.
+struct Pair<'a, S, F> {
+    store: &'a S,
+    revive: F,
+    alpha: Member,
+}
+
+impl<S: Store, F: AsyncFn(&NodeId)> Pair<'_, S, F> {
+    async fn of(store: &S, revive: F) -> Pair<'_, S, F> {
+        let alpha = joined(store, "alpha").await;
+        store.activate_member(&alpha.id).await.unwrap();
+        confirmed(store).await;
+        Pair {
+            store,
+            revive,
+            alpha,
+        }
+    }
+
+    /// `beta` starts beside `alpha`, after `earlier` if one is given.
+    async fn beta(&self, earlier: Option<&NodeId>) -> (Member, MemberActivated) {
+        let after = JoinRule {
+            succeeds: earlier.cloned(),
+            ..rule()
+        };
+        let new = new_member("beta");
+        let Joined::Member(beta) = self.store.join_member(&new, &after).await.unwrap() else {
+            panic!("the join of `beta` was refused");
+        };
+        (self.revive)(&self.alpha.id).await;
+        let seen = self.store.witness_member(&beta.id, &self.alpha.id).await;
+        assert!(seen.unwrap());
+        let activated = self.store.activate_member(&beta.id).await.unwrap();
+        (*beta, activated)
+    }
+
+    async fn drained(&self) -> Member {
+        let (beta, activated) = self.beta(None).await;
+        assert_eq!(activated, MemberActivated::Yes);
+        let drained = self.store.drain_member(&beta.id, Some(T0 + 9)).await;
+        assert!(drained.unwrap());
+        beta
+    }
+
+    /// The member goes silent and is declared gone.
+    async fn gone(&self, id: &NodeId) {
+        let Beaten::Is(_, beat_at) = self.store.beat(id, None).await.unwrap() else {
+            panic!("the member beats");
+        };
+        // A name for each `alpha`: a lease outlives its holder.
+        let name = format!("of-{}", self.alpha.id.as_str());
+        let held = lease(self.store, &name, &self.alpha.id).await;
+        assert!(self.store.declare_gone(id, beat_at, &held).await.unwrap());
+    }
+
+    /// No row of `beta` is left with a drain, and it starts as `active`
+    /// after `earlier`, also once that member has gone silent.
+    async fn is_drained_no_more(&self, earlier: &NodeId) {
+        let (next, activated) = self.beta(Some(earlier)).await;
+        assert_eq!(activated, MemberActivated::Yes);
+        for (row, _) in self.store.members_named("beta").await.unwrap() {
+            assert_eq!((row.drained_at, row.drain_deadline), (None, None));
+        }
+        self.gone(&next.id).await;
+        let (_, activated) = self.beta(None).await;
+        assert_eq!(activated, MemberActivated::Yes);
+    }
+}
+
+/// An orderly stop ends a drain, also with something still running: the
+/// succession of that member does not bring it back, nor does a later join.
+pub async fn an_orderly_stop_with_something_running_ends_a_drain<S: Store>(store: &S) {
+    an_orderly_stop_with_something_running_ends_a_drain_with(store, async |_| {}).await;
+}
+
+/// As [`an_orderly_stop_with_something_running_ends_a_drain`], with
+/// `revive` of [`Pair`].
+pub async fn an_orderly_stop_with_something_running_ends_a_drain_with<S: Store>(
+    store: &S,
+    revive: impl AsyncFn(&NodeId),
+) {
+    let pair = Pair::of(store, revive).await;
+    let beta = pair.drained().await;
+    assert!(store.leave_member(&beta.id, true).await.unwrap());
+    pair.is_drained_no_more(&beta.id).await;
+}
+
+/// An orderly stop ends a drain that earlier rows of the node hold too.
+pub async fn an_orderly_stop_ends_a_drain_that_was_carried<S: Store>(store: &S) {
+    an_orderly_stop_ends_a_drain_that_was_carried_with(store, async |_| {}).await;
+}
+
+/// As [`an_orderly_stop_ends_a_drain_that_was_carried`], with `revive` of
+/// [`Pair`].
+pub async fn an_orderly_stop_ends_a_drain_that_was_carried_with<S: Store>(
+    store: &S,
+    revive: impl AsyncFn(&NodeId),
+) {
+    let pair = Pair::of(store, revive).await;
+    let beta = pair.drained().await;
+    pair.gone(&beta.id).await;
+    let (again, activated) = pair.beta(None).await;
+    assert_eq!(activated, MemberActivated::Draining(Some(T0 + 9)));
+    assert!(store.leave_member(&again.id, true).await.unwrap());
+    pair.is_drained_no_more(&again.id).await;
+}
+
+/// A drain that was dropped, since no other member was active, does not
+/// come back at a later start beside an active member.
+pub async fn a_dropped_drain_does_not_come_back<S: Store>(store: &S) {
+    a_dropped_drain_does_not_come_back_with(store, async |_| {}).await;
+}
+
+/// As [`a_dropped_drain_does_not_come_back`], with `revive` of [`Pair`].
+pub async fn a_dropped_drain_does_not_come_back_with<S: Store>(
+    store: &S,
+    revive: impl AsyncFn(&NodeId),
+) {
+    let mut pair = Pair::of(store, revive).await;
+    let beta = pair.drained().await;
+    pair.gone(&beta.id).await;
+    assert!(store.leave_member(&pair.alpha.id, false).await.unwrap());
+    let alone = joined(store, "beta").await;
+    assert_eq!(
+        store.activate_member(&alone.id).await.unwrap(),
+        MemberActivated::DrainDropped
+    );
+    pair.alpha = joined(store, "alpha").await;
+    (pair.revive)(&alone.id).await;
+    let seen = store.witness_member(&pair.alpha.id, &alone.id).await;
+    assert!(seen.unwrap());
+    assert_eq!(
+        store.activate_member(&pair.alpha.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    pair.is_drained_no_more(&alone.id).await;
+}
+
 /// The succession, by `join_member` with `succeeds`.
 pub async fn the_succession<S: Store>(store: &S) {
     let earlier = joined(store, "alpha").await;
