@@ -2217,7 +2217,13 @@ while True:
                 os.kill(pid, signal.SIGCONT)
             except ProcessLookupError:
                 watched.pop(pid, None)
+            except PermissionError:
+                # systemd's program takes the space's user for a moment while
+                # it sets the unit up, and is root's again: only root can let
+                # it go on.
+                print("held", flush=True)
 "#;
+    const STARTS: usize = 30;
     let world = World::new(58400, None, Vec::new());
     let (peer, space, mut operation) = world.instance("", Network::Deny);
     if let Operation::StartInstance { command, .. } = &mut operation {
@@ -2229,10 +2235,23 @@ while True:
     }
     world.done(operation);
     world.wait_for_log(&peer, "watching");
-    for _ in 0..30 {
+    let (mut ran, mut held) = (0, 0);
+    while ran < STARTS {
         let (instance, operation) = world.instance_in(space, "echo ran\n", Network::Deny);
-        world.done(operation);
-        world.wait_for_log(&instance, "ran");
+        match world.call(operation) {
+            Outcome::Ok { .. } => {
+                world.wait_for_log(&instance, "ran");
+                ran += 1;
+            }
+            // The peer can hold up a start of its own space, by stopping
+            // the unit's process at the moment told above. That lets it into
+            // nothing: the start fails, and is not counted.
+            Outcome::Error { message, .. } if message.contains("still being set up") => {
+                held += 1;
+                assert!(held <= 5, "{held} starts were held up, and {ran} not");
+            }
+            Outcome::Error { code, message } => panic!("not started ({code:?}): {message}"),
+        }
         let _ = world.call(Operation::Stop {
             unit: world.instance_unit(&instance),
             grace_ms: 0,
