@@ -101,18 +101,27 @@ pub async fn the_six_seeded_roles_read_as_the_seeded_sets<S: Store>(store: &S) {
     assert_eq!(store.access_revision().await.unwrap(), 2);
     // Nothing holds a role yet. The seeded server roles name the seeded
     // space roles: `viewer` gives `viewer` its reach, and `admin` gives
-    // `owner` in every space.
+    // `owner` in every space. So do the galaxy roles, by the space role
+    // they give.
     assert_eq!(
         store.role_use(RoleKind::Space, "viewer").await.unwrap(),
         RoleUse {
-            named_by: vec![(RoleKind::Server, "viewer".to_owned())],
+            named_by: vec![
+                (RoleKind::Galaxy, "member".to_owned()),
+                (RoleKind::Galaxy, "publisher".to_owned()),
+                (RoleKind::Server, "viewer".to_owned()),
+            ],
             ..RoleUse::default()
         }
     );
     assert_eq!(
         store.role_use(RoleKind::Space, "owner").await.unwrap(),
         RoleUse {
-            named_by: vec![(RoleKind::Server, "admin".to_owned())],
+            named_by: vec![
+                (RoleKind::Galaxy, "admin".to_owned()),
+                (RoleKind::Galaxy, "owner".to_owned()),
+                (RoleKind::Server, "admin".to_owned()),
+            ],
             ..RoleUse::default()
         }
     );

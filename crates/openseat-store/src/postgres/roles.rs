@@ -109,6 +109,7 @@ impl RoleRepo for PgStore {
                     .fetch_list(
                         sql(
                             "SELECT kind, key FROM roles WHERE reach = $1 OR every_space = $1
+                               OR space_role = $1
                              ORDER BY kind, key",
                         )
                         .bind(key),

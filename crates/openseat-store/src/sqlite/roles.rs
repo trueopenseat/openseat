@@ -103,7 +103,8 @@ impl RoleRepo for SqliteStore {
                 .await?;
                 used.named_by = fetch_list(
                     sqlx::query(
-                        "SELECT kind, key FROM roles WHERE reach = ?1 OR every_space = ?1
+                        "SELECT kind, key FROM roles
+                         WHERE reach = ?1 OR every_space = ?1 OR space_role = ?1
                          ORDER BY kind, key",
                     )
                     .bind(key),
