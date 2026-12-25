@@ -4,7 +4,7 @@
 
 use openseat_exec::backend::{Backend, HubSocketPlace, Location, Storage};
 use openseat_exec::conformance::protections::{self, Outcome};
-use openseat_exec::conformance::{Harness, http_get, lifecycle, runs, wait_ready};
+use openseat_exec::conformance::{Harness, http_get, lifecycle, runs, volumes, wait_ready};
 use openseat_exec::env::BuildSettings;
 use openseat_exec::fake_remote::{FakeRemoteBackend, KIND};
 use openseat_exec::kinds::check_declarations;
@@ -129,4 +129,10 @@ async fn a_request_goes_through_the_relay_and_back() {
         .stop(&instance, Duration::from_secs(5))
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fake_remote_kind_refuses_a_spec_with_volumes() {
+    let fixture = Fixture::new();
+    volumes::a_kind_without_volumes_refuses_the_spec(&fixture.backend(), &fixture.harness).await;
 }

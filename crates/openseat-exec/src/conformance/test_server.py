@@ -8,6 +8,9 @@ Standard library only. Usage: test_server.py <socket> [flags]
   --ignore-term     ignore SIGTERM, so that only SIGKILL ends it
   --litter          leave a private directory with a file beside the socket
 
+GET /write?path=<path> writes a line into that file; with &mode=<octal> the
+file then gets that mode.
+
 GET /relink?target=<path> replaces the socket's name with a symbolic link
 to <path>, as hostile content may; the server goes on listening.
 
@@ -90,6 +93,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif url.path == "/write":
                 with open(query["path"], "w") as f:
                     f.write("written by an instance")
+                if "mode" in query:
+                    os.chmod(query["path"], int(query["mode"], 8))
                 self.answer(200, "written")
             elif url.path == "/unix":
                 with socket.socket(socket.AF_UNIX) as s:

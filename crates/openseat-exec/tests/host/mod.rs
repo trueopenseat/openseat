@@ -23,6 +23,7 @@
 use openseat_exec::env::BuildSettings;
 use openseat_exec::systemd::SystemdBackend;
 use openseat_exec::systemd::helper_client::HelperClient;
+use openseat_exec::systemd::volumes::VolumeSettings;
 use openseat_types::config::HubConfig;
 use openseat_types::paths::{Layout, Prefix};
 use std::os::unix::fs::MetadataExt;
@@ -171,6 +172,10 @@ impl Host {
             HelperClient::for_prefix(self.layout.prefix()),
             self.build_settings(),
         )
+        .with_volume_settings(VolumeSettings {
+            volume_gids: self.config.isolation.volume_gids.is_some(),
+            project_ids: self.config.storage.project_ids.is_some(),
+        })
     }
 
     /// An empty, finished environment directory: enough for a program

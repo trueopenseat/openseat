@@ -8,13 +8,13 @@ use openseat_exec::set::KindBackend;
 use openseat_exec::{
     BoxFuture, BoxStream, Capabilities, Check, DynBackend, EnvironmentRef, EnvironmentSpec,
     Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink,
-    LogStream, ProbeResult, RunRef, Status,
+    LogStream, MadeVolume, ProbeResult, RunRef, Status, VolumeSupport, VolumeUse,
 };
 use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::ProbeCheck;
 use openseat_types::id::BuildId;
-use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::id::{InstanceId, SpaceId, VersionId, VolumeId};
 use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use std::path::Path;
@@ -409,6 +409,32 @@ impl DynBackend for SocketBackend {
 
     fn arms_new_instances(&self) -> bool {
         self.inner.arms_new_instances()
+    }
+
+    fn volume_support(&self) -> BoxFuture<'_, VolumeSupport> {
+        self.inner.volume_support()
+    }
+
+    fn create_volume(
+        &self,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> BoxFuture<'_, Result<MadeVolume>> {
+        self.inner.create_volume(id, quota, hard, group)
+    }
+
+    fn resize_volume(&self, id: VolumeId, quota: u64, hard: bool) -> BoxFuture<'_, Result<()>> {
+        self.inner.resize_volume(id, quota, hard)
+    }
+
+    fn measure_volume(&self, id: VolumeId) -> BoxFuture<'_, Result<VolumeUse>> {
+        self.inner.measure_volume(id)
+    }
+
+    fn remove_volume(&self, id: VolumeId) -> BoxFuture<'_, Result<bool>> {
+        self.inner.remove_volume(id)
     }
 }
 

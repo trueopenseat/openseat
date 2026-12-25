@@ -15,6 +15,7 @@
 //! reads it back, and no client can read or forge it.
 
 use openseat_types::error::{Error as CodedError, ErrorCode};
+use openseat_types::spec::VolumeMount;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -216,6 +217,23 @@ pub fn mark_not_started(mut error: CodedError) -> CodedError {
     })
     .ok();
     error
+}
+
+/// Refuses a spec that names volumes, for a kind that mounts none: the
+/// first thing its starts do, so that nothing was made and nothing runs
+/// without a volume it was to have.
+pub fn refuse_volumes(volumes: &[VolumeMount], kind: &str) -> Result<(), CodedError> {
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    Err(mark_not_started(CodedError::new(
+        ErrorCode::VolumeUnsupported,
+        format!(
+            "a backend of the kind `{kind}` has no volumes in this release, and the space mounts \
+             {}: unmount them, or move the space to a backend that has volumes",
+            volumes.len()
+        ),
+    )))
 }
 
 /// Whether `error` is a refusal made before anything was started: one of
@@ -476,6 +494,15 @@ pub fn refused(what: impl Into<String>, message: impl Into<String>) -> CodedErro
 /// changed nothing (`what` names what was looked for).
 pub fn not_found(what: impl Into<String>, message: impl Into<String>) -> CodedError {
     Error::NotFound(what.into()).coded(message.into())
+}
+
+/// The error of a call on a volume that the backend does not have, with
+/// the kind's own words: `volume.not_found`, marked as [`not_found`] is.
+pub fn unknown_volume(message: impl Into<String>) -> CodedError {
+    let message = message.into();
+    let mut error = CodedError::new(ErrorCode::VolumeNotFound, message.clone());
+    error.internal = not_found("the volume", message).internal;
+    error
 }
 
 /// The error of an operation the kind does not implement.

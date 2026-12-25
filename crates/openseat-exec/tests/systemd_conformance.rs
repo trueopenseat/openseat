@@ -8,6 +8,8 @@
 //! *   the cases of runs: a result with its exit code, the time limit,
 //!     a stop, the output handed over or refused, and a run that ends
 //!     while no backend object is there;
+//! *   the cases of volumes: two spaces share one by its group, and one is
+//!     removed whole, with nothing of the volume beside it;
 //! *   the helper's probe runs and no protection it declares present is
 //!     violated by the suite's own attempt;
 //! *   the suite's attempts on the filesystem view, the users, the socket
@@ -29,7 +31,7 @@ mod host;
 use host::{Host, host_tests_can_run, missing_controllers, should_run};
 use openseat_exec::backend::{Backend, Protection};
 use openseat_exec::conformance::protections::{self, Outcome};
-use openseat_exec::conformance::{Harness, lifecycle, runs};
+use openseat_exec::conformance::{Harness, lifecycle, runs, volumes};
 use openseat_exec::systemd::protocol::ProbeOutcome;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -64,6 +66,10 @@ async fn the_systemd_backend_passes_the_conformance_suite() {
     );
     runs::run_all(&first, &harness, &[runs::Hostile::SetId]).await;
     runs::outlives_the_backend_object(|| host.backend(), &harness, None).await;
+
+    // Volumes, by the real helper: units of two spaces, so of two users,
+    // share one by its group (GX-65), and a read-only mount is one.
+    volumes::run_all(&first, &harness, true).await;
 
     // Before a probe nothing is declared.
     assert_eq!(first.capabilities().missing(&Protection::ALL).len(), 6);

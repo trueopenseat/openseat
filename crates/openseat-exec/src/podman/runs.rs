@@ -1141,6 +1141,7 @@ impl PodmanBackend {
     }
 
     pub(super) async fn start_run_kind(&self, spec: RunSpec) -> Result<RunRef> {
+        crate::error::refuse_volumes(&spec.volumes, "podman")?;
         let live = self.live()?;
         let _working = self.work_on(spec.space_id, "a run of the space").await?;
         let run = RunRef {

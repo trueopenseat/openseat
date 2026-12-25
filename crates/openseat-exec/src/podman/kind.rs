@@ -3660,6 +3660,7 @@ impl Backend for PodmanBackend {
     }
 
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        crate::error::refuse_volumes(&spec.volumes, "podman")?;
         let live = self.live()?;
         let name = container_name(&spec.instance_id);
         {

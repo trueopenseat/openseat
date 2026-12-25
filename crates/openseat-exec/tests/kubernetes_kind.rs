@@ -7,7 +7,7 @@
 #![cfg(feature = "host-pod")]
 
 use openseat_exec::backend::{Backend, ExitReason, HubSocketPlace, Status};
-use openseat_exec::conformance::{lifecycle, wait_ready};
+use openseat_exec::conformance::{lifecycle, volumes, wait_ready};
 use openseat_exec::error::Error as BackendError;
 use openseat_exec::host_pod::Faults;
 use openseat_exec::kubernetes::KubernetesBackend;
@@ -750,4 +750,12 @@ async fn a_list_fails_on_a_row_it_cannot_read_and_a_row_before_its_pod_is_starti
         }
     );
     late.stop(&iref, Duration::ZERO).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kubernetes_kind_refuses_a_spec_with_volumes() {
+    let f = fixture!();
+    volumes::a_kind_without_volumes_refuses_the_spec(&f.kind_with(|_| {}), &f.harness).await;
+    assert!(f.cluster.pods().is_empty(), "no pod was asked for");
+    assert!(f.records.rows().is_empty(), "nor recorded");
 }

@@ -89,6 +89,8 @@ impl Backend for FakeRemoteBackend {
         self.inner.prepare(spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        // The kind it wraps would mount them.
+        crate::error::refuse_volumes(&spec.volumes, KIND)?;
         self.inner.start(spec).await
     }
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
@@ -122,6 +124,7 @@ impl Backend for FakeRemoteBackend {
         self.inner.remove_space(space).await
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        crate::error::refuse_volumes(&spec.volumes, KIND)?;
         self.inner.start_run(spec).await
     }
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
