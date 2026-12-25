@@ -517,7 +517,7 @@ async fn a_role_written_is_recorded_when_the_roles_cannot_be_loaded() {
     assert_eq!(hub.events.count("role.updated"), updated + 1);
 
     store.arm("list_roles", 1);
-    auth.delete_role(&admin, RoleKind::Server, "ops", None)
+    auth.delete_role(&admin, RoleKind::Server, "ops", None, None)
         .await
         .unwrap_err();
     assert_eq!(store.fired("list_roles"), 3);

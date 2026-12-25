@@ -120,7 +120,7 @@ async function settingsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
     const others = Object.keys(set)
       .filter((k) => !known.includes(k) && !k.startsWith(ENV_PREFIX))
       .sort();
-    const change = mayChange(space);
+    const change = can(space, "space.settings.edit");
     mount(
       holder,
       h(
@@ -176,7 +176,7 @@ async function settingsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
         " and the project file. ",
         answer.self_access === true ? "The space may read its own state over its Hub socket." : "",
       ),
-      change ? null : h("p", null, "Only a collaborator or the owner changes the settings."),
+      change ? null : h("p", null, notLet("change the settings")),
     );
   } catch (e) {
     if (!stale(mine)) {
@@ -282,7 +282,7 @@ async function secretsTab(mine: number, body: HTMLElement, space: SpaceRow, name
       return;
     }
     const rows = itemsOf(answer);
-    const change = mayChange(space);
+    const change = can(space, "space.secrets.edit");
     mount(
       holder,
       h(
@@ -306,7 +306,7 @@ async function secretsTab(mine: number, body: HTMLElement, space: SpaceRow, name
                 : "",
             ]),
           ),
-      change ? secretForm(name, at, message) : h("p", null, "Only a collaborator or the owner changes the secrets."),
+      change ? secretForm(name, at, message) : h("p", null, notLet("change the secrets")),
     );
   } catch (e) {
     if (!stale(mine)) {

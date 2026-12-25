@@ -43,7 +43,8 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
   mount(body, h("h2", null, "Git source"), holder, message);
-  const form = mayChange(space) ? sourceForm(name, at, message) : null;
+  const change = can(space, "space.deploy");
+  const form = change ? sourceForm(name, at, message) : null;
   try {
     const data = await call<SourceData>(path);
     if (stale(mine)) {
@@ -90,7 +91,7 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
             : "Nothing yet",
         ),
       ),
-      mayChange(space)
+      change
         ? h(
             "div",
             { class: "actions" },

@@ -432,7 +432,7 @@ The six roles that come with the Hub (`viewer`, `publisher` and `admin` for the 
 
 HTTP 409. Fault: caller.
 
-The role is held by an account, a group or a rule, is named as the reach or the every-space role of another role, or is the `default_role` of a sign-in provider. The message says which. Move the holders first, or delete the role with `--replace-with <role>` to move them in one step.
+The role is held by an account, a group or a rule, is named as the reach or the every-space role of another role, or is the `default_role` of a sign-in provider. The message says which. Move the holders first, or delete the role with `--replace-with <role>` to move them in one step. A role that another role names is refused with `--replace-with` too: change or delete the roles that name it first.
 
 ### `role.too_many`
 
@@ -444,7 +444,7 @@ The Hub holds at most 64 roles of each kind, the six that come with it included.
 
 HTTP 409. Fault: operator.
 
-A node of the cluster runs a release that cannot read roles made here. Finish the rolling upgrade, so that every node runs the new release, and try again.
+A node of the cluster runs a release that cannot read roles made here. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
 
 ### `role.invalid`
 
@@ -474,7 +474,7 @@ A role that holds `server.spaces.create` must reach `owner` or `*`, because whoe
 
 HTTP 403. Fault: caller.
 
-You cannot give a role that holds a permission you do not hold yourself, where it applies. The message names the permissions that you lack. Ask an administrator, or someone who holds them.
+You cannot give a role that holds a permission you do not hold yourself, where it applies. The message names the permissions that you lack. Ask an administrator, or someone who holds them. The role `admin` is given only by an administrator who is signed in, or by a token of an administrator with the scope `admin`: no other scopes add up to it.
 
 ### `role.target_exceeds`
 

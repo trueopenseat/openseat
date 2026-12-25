@@ -17,8 +17,12 @@ dashboard's token, and no review can be made for it.
 | Change (`kind`) | The words say | Strength |
 | --- | --- | --- |
 | `settings` of the first strength | "The setting *key* changes from *old* to *new*" | Confirm |
-| `user_create`, `user_role`, `user_disable`, `user_enable`, `user_reset_password` | "The account *name* is created with the role *role*" (and that the Hub shows its one-time password once), "changes from *old* to *new*", "is disabled: it cannot sign in, and its sessions end", "is enabled", "is replaced by a one-time password ... its sessions end and its API tokens are revoked" | Strong |
+| `user_create`, `user_role`, `user_disable`, `user_enable`, `user_reset_password` | "The account *name* is created with the role *role*" (any server role, by its name; and that the Hub shows its one-time password once), "changes from *old* to *new*", "is disabled: it cannot sign in, and its sessions end", "is enabled", "is replaced by a one-time password ... its sessions end and its API tokens are revoked" | Strong |
 | `group_create`, `group_members`, `group_delete` | "The group *name* is created with the members ...", "gains *x*", "loses *y*", "is deleted, with its memberships and the access rules of spaces that name it" | Strong |
+| `role_create` | "The space role *name* is created." (or "The server role"), its description, "It holds *permission*: *what it lets one do*" for each, and for a server role its reach and the role it gives in every space, or that it gives none | Strong |
+| `role_update` | "The space role *name* changes.", then only what differs: the name and the description as old and new, "It gains *permission*: ...", "It loses *permission*: ...", the reach and the every-space role as old and new. Then whom it reaches: "It reaches *a* accounts, *g* groups, *r* access rules in *s* spaces.", and "*t* tokens follow it: *label* of *account*, ...". For the space role `viewer` also how many spaces are open to all users or to everyone, which give it, and the server roles that name the space role as their reach or as what they give in every space | Strong |
+| `role_delete` | "The space role *name* is deleted.", the role that takes its place and how many accounts, groups and rules move to it, then what they gain and lose by it ("They gain *permission*: ...", "They lose *permission*: ...", the reach and the every-space role as old and new, and for `admin` that they become administrators), or that nothing holds it, and "These *t* tokens are revoked: ..." | Strong |
+| `group_role` | "The group *name* gets the server role *role*", "changes from *old* to *new*" or "loses the server role *old*", and "Its *m* members hold it at once". For `admin`: "Every member becomes an administrator." | Strong |
 | `integration_create`, `integration_update`, `integration_delete` | "The integration *name* is registered (template, kind, scopes; its client secret is sealed and never shown)", "changes: display name from *old* to *new*, scopes ..., the client secret is replaced", "is deleted, with its *n* connection(s), the attachments of spaces to it and the Git sources of spaces through it" | Strong |
 | `backend_state` | "The backend *name* changes from *old* to *new*" and what it holds: whether it is the default, and that its instances and runs are stopped | Strong |
 | `node_drain` | "The node *name* is drained: it leaves the balancer, its instances end as others take their place, and no new work starts there", how many other nodes are active, the deadline or that there is none, and that there is no way back | Strong |
@@ -54,6 +58,39 @@ has, are in the project file only: no route of the API changes them, so no
 review does. A test lists every refused route of the dashboard's
 token and every key of the settings, and fails for one that has neither words
 and a strength nor a refusal.
+
+### Who may prepare which change
+
+The Hub asks the person for the permission that the change's own route needs,
+when the review is prepared and again when it is agreed to. A review with
+several changes needs the permission of each. A person who lacks one gets
+`auth.forbidden`, which names the permission; in a space they cannot open, the
+answer is that there is no such space.
+
+| Changes | Permission |
+| --- | --- |
+| `settings` | `space.settings.edit` |
+| `secret_set`, `secret_delete` | `space.secrets.edit` |
+| `schedule_set`, `schedule_clear` | `space.schedule.edit` |
+| `rollback`, `source_set`, `source_clear`, `source_unfollow` | `space.deploy` |
+| `access` | `space.access.manage` |
+| `address_add`, `address_remove`, `address_primary` | `space.addresses.manage` |
+| `mail_set`, `notify_clear` | `space.notifications.manage` |
+| `delete_space` | `space.delete` |
+| `self_access`, `owner_approve` | `space.access.manage` to prepare it; the owner in person agrees |
+| `integration_attach`, `integration_detach` | `space.deploy` to prepare it; the owner in person agrees where the route asks for the owner |
+| `user_create`, `user_role`, `user_disable`, `user_enable`, `user_reset_password` | `server.users.manage` |
+| `group_create`, `group_members`, `group_delete`, `group_role` | `server.groups.manage` |
+| `role_create`, `role_update`, `role_delete` | `server.roles.manage` (the role `admin` only) |
+| `integration_create`, `integration_update`, `integration_delete` | `server.integrations.manage` |
+| `backend_state` | `server.backends.manage` |
+| `node_drain` | `server.nodes.manage` |
+
+The changes that need a server permission also need a sign-in by proof within
+the last 15 minutes (`auth.fresh_signin_required`). What a person may give to
+others is asked too: a role, an account, a group or an access rule that holds
+more than the person is refused when the review is prepared (`role.not_held`,
+`role.target_exceeds`), not after the password.
 
 A review has the strength of its strongest change. The answer to the
 dashboard says it (`strength`: `confirm` or `strong`). There is no setting
@@ -152,11 +189,10 @@ Hub's key, and the row's changes are emptied once the review ends.
   person by their session, so it asks again at the agreement: unless the
   administrator gives a fresh proof (the password, or the provider asked
   again, which a strong review asks for anyway), the review is judged by their
-  plain account, as if they were no administrator. The changes that are the
-  owner's alone (access, the space's own state, addresses, the owner's
-  approval, deletion, mail settings and the notification) need the account to
-  be an owner of the space; the others, a collaborator. Otherwise the review
-  makes nothing and says `auth.fresh_signin_required` (403).
+  plain account, as if they were no administrator: that account must hold, in
+  the space, the permission of every change of the review (the table above).
+  Otherwise the review makes nothing and says `auth.fresh_signin_required`
+  (403).
 - The deletion of a space is the only change of its review.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.
@@ -171,9 +207,9 @@ Hub's key, and the row's changes are emptied once the review ends.
 
 The kinds `integration_create`, `integration_update`, `integration_delete` and
 `backend_state` (dashboard piece D4b) are of the same sort as those for
-accounts and groups: the only change of their review, no space, an
-administrator with a fresh sign-in, strong, with the typed name of the
-integration or backend. The Hub refuses at preparation what the route refuses
+accounts and groups: the only change of their review, no space, a person with
+the permission of the change and a fresh sign-in, strong, with the typed name
+of the integration or backend. The Hub refuses at preparation what the route refuses
 (`integrations::checked_new` and `check_update`, and the backend check
 `check_backend_state`, are the route's own), and what changes nothing (the
 same display name, the same scopes, the state the backend has). The client
@@ -187,17 +223,19 @@ stop is incomplete; a stop of a backend that is stopped already may be reviewed
 again (as the route allows), and the caches of its spaces are forgotten also
 when a step failed. The backend's revision and state are checked under its own
 lock. A delete of an integration names the spaces that have it attached or a
-Git source through it, and is refused when that set has changed.
+Git source through it, and is refused when that set has changed. It names only
+the spaces that the person can open, and says how many others there are.
 
-### Reviews of accounts and groups
+### Reviews of accounts, groups and roles
 
-The kinds above for users and groups (dashboard piece D4a) are the only
+The kinds above for users, groups and roles (dashboard piece D4a) are the only
 change of their review, and the review **names no space**: `POST /reviews`
 carries no `space`, and the review reads back with `object` (`{kind, name}`)
-in place of `space`. They are prepared by an administrator whose session
-signed in afresh within 15 minutes (else `auth.fresh_signin_required`, as for
-the administrator's reads); a person who is not an administrator gets
-`auth.forbidden`. The Hub refuses when the review is prepared what the route
+in place of `space`; `kind` is `user`, `group` or `role`. They are prepared by
+a person who holds the permission of the change and whose session signed in
+afresh within 15 minutes (else `auth.fresh_signin_required`, as for the reads
+of an administrator); a person without the permission gets `auth.forbidden`.
+The Hub refuses when the review is prepared what the route
 refuses: a name that is not valid or is taken (`conflict.name_taken`), a
 group named by a provider's `group_map`, a member who is no user, the
 demotion or disabling of the last administrator who can sign in, the disabling
@@ -207,7 +245,7 @@ provider (its members are the provider's), and what changes nothing (a role
 the user has, enabling an enabled user, adding a member who is one, taking
 off one who is not). It also refuses a review that adds and removes one user.
 Every one is strong: the page asks for the password (or the provider again)
-and the **name of the account or group**, typed. The review's row keeps the
+and the **name of the account, group or role**, typed. The review's row keeps the
 object's name in `space_name`, the nil id in `space_id`, and the revision of
 the object in `space_revision`; the changes hold the object's id and
 revision, and each member of a group with its id. The words give each
@@ -217,12 +255,45 @@ a name has another id, so it refuses the review. At the agreement the Hub refuse
 or group that is not the one noted (another id, another revision, a name
 taken since, members changed since) and makes nothing. The change is made by
 the same calls as the route (`openseat-auth`'s `create_user`, `update_user`,
-`reset_password`, `create_group`, `update_group`, `delete_group`), as the
-person. A new account's or a reset's one-time password is made when the
-review is agreed to and shown **once**, on the Hub's page (`Cache-Control:
+`reset_password`, `create_group`, `update_group`, `delete_group`,
+`set_group_role`, `create_role`, `update_role`, `delete_role`), as the person.
+A new account's or a reset's one-time password is made when the review is agreed to and shown **once**, on the Hub's page (`Cache-Control:
 no-store`), with the link back to the dashboard; it is not stored, not in the
 redirect, not in the review's outcome and not in the log. Changing an email
 and deleting an account have no words: they remain with the command line.
+
+**Roles.** The change in the review is the body of the role's own route:
+
+- `{"kind": "role_create", "role": {"kind", "name", "description",
+  "permissions", "reach", "every_space"}}`
+- `{"kind": "role_update", "role_kind": "space", "name": ..., "revision": ...,
+  "update": {...}}`. A field that is absent from `update` is kept, and
+  `"every_space": null` clears it. `revision` is the one the person saw: with
+  an old one the preparation answers `conflict.revision`. An update that
+  changes nothing is refused (`request.invalid`).
+- `{"kind": "role_delete", "role_kind": "space", "name": ...,
+  "replace_with": ...}`. A role that something holds is refused without
+  `replace_with` (`role.in_use`). A space role that a server role names as its
+  reach or as what it gives in every space is refused with `replace_with` too:
+  change or delete the server roles that name it first.
+- `{"kind": "group_role", "name": ..., "role": ...}`. `null`, or no `role`,
+  takes the role away. A group of a sign-in provider may get a role too.
+
+What the route refuses is refused when the review is prepared, with the same
+code. The name typed for a change of a role is the name the role has when the
+review is prepared, also where the change renames it; for `group_role` it is
+the name of the group. A role is noted by its key, as an account is by its id.
+At the agreement the Hub refuses the review (`review.object_changed`) and makes
+nothing when a role is another one than was noted (it was changed, or deleted
+and made again under its name), when the name of a new role is taken, and, for a
+delete, when the accounts, groups and rules that hold the role, the server
+roles that name it or the tokens that follow it are no longer the ones the page
+counted. The same holds for the role that `user_create`, `user_role` and
+`group_role` give, for the role that takes the place of a deleted one, and for
+the space roles that a server role names: each is noted by its key and its
+revision. A `group_role` is refused too when the members of the group are other
+people than when it was prepared. The page
+lists at most 100 tokens and says how many more there are.
 
 ## The steps
 

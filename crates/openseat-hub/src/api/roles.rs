@@ -68,7 +68,7 @@ fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUs
 }
 
 /// Refuses a `space_role`, which only a galaxy role has. GX1: B6 takes it.
-fn refuse_space_role(given: bool) -> ApiResult<()> {
+pub(super) fn refuse_space_role(given: bool) -> ApiResult<()> {
     if given {
         return Err(Error::new(
             ErrorCode::RoleInvalid,
@@ -224,7 +224,7 @@ pub async fn delete(
     let kind = kind_of(&kind)?;
     let mut moved = app
         .auth
-        .delete_role(&caller.p, kind, &name, query.replace_with.as_deref())
+        .delete_role(&caller.p, kind, &name, None, query.replace_with.as_deref())
         .await?;
     // Whose tokens they were is for who manages tokens; the count is for
     // whoever deletes.

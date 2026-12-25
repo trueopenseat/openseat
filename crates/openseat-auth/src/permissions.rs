@@ -237,6 +237,16 @@ impl RoleSnapshot {
         self.space.values().find(|entry| entry.name == name)
     }
 
+    /// How many roles of the kind there are, the seeded ones included.
+    pub(crate) fn count(&self, kind: RoleKind) -> usize {
+        match kind {
+            RoleKind::Server => self.server.len(),
+            RoleKind::Space => self.space.len(),
+            // GX1: B5 loads them; until then none is stored.
+            RoleKind::Galaxy => 0,
+        }
+    }
+
     /// Whether a group's `admin` role counts (`auth.groups_may_hold_admin`).
     pub fn admin_by_group(&self) -> bool {
         self.admin_by_group
@@ -359,7 +369,7 @@ impl RoleSnapshot {
     }
 }
 
-fn is_admin(entry: &ServerRoleEntry) -> bool {
+pub(crate) fn is_admin(entry: &ServerRoleEntry) -> bool {
     entry.seeded && entry.key == "admin"
 }
 
@@ -465,8 +475,13 @@ pub fn may_give_space(actor_here: PermSet, role: PermSet) -> Result<(), Missing>
 /// Whether the target holds nothing the actor does not: its server
 /// permissions, reach and every-space set each lie within the actor's, and
 /// for an act on its identity, so does its set in every space of either.
+/// An administrator is within an administrator only: a credential whose
+/// entries add up to every permission still does not hold `admin` (AC-18).
 pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
     let (a, t) = (&actor.power, &target.power);
+    if t.admin && !a.admin {
+        return false;
+    }
     let server = a.server.is_superset(t.server)
         && a.reach.is_superset(t.reach)
         && a.every_space.is_superset(t.every_space);
@@ -958,6 +973,17 @@ pub(crate) mod tests {
         let admin_actor = holds(admin, owner);
         assert!(target_within(&admin_actor, &above, Act::Identity));
         assert!(target_within(&admin_actor, &actor, Act::Identity));
+        // Everything but the word `admin` is not an administrator (AC-18).
+        let mixed = holds(
+            Power {
+                admin: false,
+                ..admin
+            },
+            owner,
+        );
+        assert!(!target_within(&mixed, &admin_actor, Act::Other));
+        assert!(target_within(&mixed, &mixed, Act::Identity));
+        assert!(target_within(&admin_actor, &mixed, Act::Identity));
     }
 
     #[test]

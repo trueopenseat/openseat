@@ -152,6 +152,7 @@ fn object_word(kind: openseat_types::api::reviews::ObjectKind) -> &'static str {
         openseat_types::api::reviews::ObjectKind::Integration => "integration",
         openseat_types::api::reviews::ObjectKind::Backend => "backend",
         openseat_types::api::reviews::ObjectKind::Node => "node",
+        openseat_types::api::reviews::ObjectKind::Role => "role",
     }
 }
 
@@ -409,6 +410,14 @@ pub async fn decide(
     let proof = match strong_proof(&app, &ctx, &p, &id, &form, transport).await {
         Ok(proof) => proof,
         Err(response) => return response,
+    };
+    // The proof takes its time (a password, the host's PAM): what the person
+    // holds is read again after it, by the same session.
+    let Some(p) = signed_in(&app, &ctx, &headers)
+        .await
+        .filter(|now| now.session == Some(session))
+    else {
+        return to_sign_in(&id);
     };
     let used = match app.store.use_review(&id, session, app.now()).await {
         Ok(used) => used,

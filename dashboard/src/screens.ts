@@ -14,6 +14,8 @@ interface SpaceRow {
   type: string;
   kind?: string;
   my_role?: string | null;
+  // What the signed-in person may do in the space; read by `can`.
+  my_permissions?: string[];
   active_version: number | null;
   created_at: string;
   updated_at: string;
@@ -96,15 +98,16 @@ function setTitle(...parts: string[]): void {
 function titleOf(parts: string[]): string[] {
   const [first, name, tab] = parts;
   if (first === "admin") {
-    const known = ADMIN_PARTS.find(([key]) => key === (name ?? "users"));
-    return [known === undefined ? "Users" : known[1], "Administration"];
+    // A part the person may not read has no name: `adminScreen` then sets the
+    // title of "Not found".
+    return [adminPart(name)?.[2] ?? "", "Administration"];
   }
   if (first === "spaces" && name !== undefined) {
     const label = TABS.find(([key]) => key === (tab ?? "status"));
     // A part the space does not show is the status (see `spaceScreen`).
     return [label === undefined ? "Status" : label[1], name];
   }
-  return ["Spaces"];
+  return [first === "tokens" ? "Tokens" : "Spaces"];
 }
 
 // The code of a refusal: a link to its entry in the documentation when it has
@@ -127,11 +130,7 @@ function deployLine(): Kid[] {
 }
 
 function deployLineFor(space: SpaceRow): Kid[] {
-  return mayRun(space) ? deployLine() : [];
-}
-
-function mayPublish(): boolean {
-  return signedInRole === "publisher" || signedInRole === "admin";
+  return can(space, "space.deploy") ? deployLine() : [];
 }
 
 function failureParts(e: unknown): Kid[] {
@@ -270,7 +269,7 @@ async function listScreen(mine: number): Promise<void> {
     const shown = rows.filter((r) => fitsFilter(r, filter));
     let body: HTMLElement;
     if (rows.length === 0 && query === "" && filter !== "mine") {
-      body = mayPublish()
+      body = may("server.spaces.create")
         ? emptyState("You have no spaces.", ...deployLine())
         : emptyState("You have no spaces.", "Ask the owner of a space to give you access.");
     } else if (shown.length === 0) {
@@ -330,7 +329,7 @@ async function listScreen(mine: number): Promise<void> {
       void load();
     },
   });
-  const publish = mayPublish()
+  const publish = may("server.spaces.create")
     ? h(
         "details",
         { class: "deploy" },
@@ -428,65 +427,45 @@ function isDocument(space: SpaceRow): boolean {
   return space.kind === "job" && DOCUMENT_TYPES.includes(space.type);
 }
 
-// The tabs a space shows (DB-36): those of its kind, for what its caller may
-// read. A service has no runs, schedule or parameters. A job has its runs and
-// its variants (with Parameters), which every viewer reads; its schedule is
-// read by collaborators and owners only, so a viewer is not shown a tab that
-// can only lead to a refusal; so is the notification of a space, whatever its
-// kind (a service has its deployments).
-// Every screen of a space and who the Hub answers it to (the route table and
-// the seeded permissions). A screen is listed here or it is not drawn: a new
-// screen must be decided.
-//   all    - anyone who may open the space (SpaceOpen, SpaceRunsRead)
-//   job    - anyone, for a job
-//   maker  - a collaborator or the owner (SpaceLogsRead, SpaceDeploymentsRead,
-//            SpaceSettingsRead)
-//   jobmaker - a maker, for a job
-//   owner  - the owner (SpaceAccessRead)
-type Reader = "all" | "job" | "maker" | "jobmaker" | "owner";
-const READERS: { [key: string]: Reader } = {
-  status: "all",
-  versions: "maker",
-  settings: "maker",
-  secrets: "maker",
-  access: "owner",
-  integrations: "maker",
-  deployments: "maker",
-  logs: "maker",
-  runs: "job",
-  schedule: "jobmaker",
-  params: "job",
-  addresses: "owner",
-  source: "maker",
-  mail: "maker",
-  notify: "maker",
+// The tabs a space shows (DB-36): those of its kind, for what the person may
+// read. A service has no runs, schedule or parameters.
+// Every screen of a space, with the permission the Hub asks for the reads it
+// is made of (the route table), and whether only a job has it. A screen is
+// listed here or it is not drawn: a new screen must be decided.
+const READERS: { [key: string]: { perm: SpacePermission; job?: true } } = {
+  status: { perm: "space.open" },
+  versions: { perm: "space.deployments.read" },
+  settings: { perm: "space.settings.read" },
+  secrets: { perm: "space.settings.read" },
+  access: { perm: "space.access.read" },
+  integrations: { perm: "space.settings.read" },
+  deployments: { perm: "space.deployments.read" },
+  logs: { perm: "space.logs.read" },
+  runs: { perm: "space.runs.read", job: true },
+  schedule: { perm: "space.settings.read", job: true },
+  params: { perm: "space.open", job: true },
+  addresses: { perm: "space.access.read" },
+  source: { perm: "space.settings.read" },
+  mail: { perm: "space.settings.read" },
+  notify: { perm: "space.settings.read" },
 };
 
 function tabsOf(space: SpaceRow): [string, string][] {
-  const job = space.kind === "job";
-  const maker = mayRun(space);
   return TABS.filter(([key]) => {
-    switch (READERS[key]) {
-      case "all":
-        return true;
-      case "job":
-        return job;
-      case "maker":
-        return maker;
-      case "jobmaker":
-        return job && maker;
-      case "owner":
-        return isOwner(space);
-      default:
-        return false;
-    }
+    const reader = READERS[key];
+    return reader !== undefined && (!reader.job || space.kind === "job") && can(space, reader.perm);
   });
 }
 
-// The caller's role in a space. The space's own answer does not carry it; the
-// list does (absent for a space opened only through its visibility), and it
-// can be asked for one space by its id. A role that cannot be learned is none,
-// so no action button is shown.
+// What a part says in place of the buttons the person has no permission for.
+function notLet(what: string): string {
+  return "Your role in this space does not let you " + what + ".";
+}
+
+// The caller's role in a space, for the line "Your role" of the status and for
+// nothing else: buttons and tabs ask `can`. The space's own answer does not
+// carry it; the list does (absent when no seeded role fits), and it can be
+// asked for one space by its id. A role that cannot be learned is none.
 async function roleIn(space: SpaceRow): Promise<string | null> {
   if (space.id === undefined) {
     return null;
@@ -739,7 +718,8 @@ async function latestLines(mine: number, holder: HTMLElement, name: string): Pro
 }
 
 async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
-  const maker = mayRun(space);
+  // More than a space gives through its visibility: opening it and its runs.
+  const more = space.my_permissions?.some((perm) => perm !== "space.open" && perm !== "space.runs.read");
   const running = card(
     "Running now",
     null,
@@ -761,18 +741,17 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       null,
       ...fact("Visible to", words(space.visibility)),
       ...fact("Owner", bdi(space.owner)),
-      ...fact("Your role", space.my_role ? words(space.my_role) : "None"),
+      ...fact("Your role", space.my_role ? words(space.my_role) : more ? "By permissions" : "None"),
     ),
   );
-  if (!maker) {
-    // The Hub shows the instances and the log to a collaborator or the owner
-    // only: the page asks for neither.
+  if (!can(space, "space.logs.read")) {
+    // The Hub would refuse the instances and the log: the page asks for neither.
     mount(
       body,
       h(
         "div",
         { class: "g" },
-        card("Instances", null, h("p", { class: "quiet" }, "Only a collaborator or the owner of the space sees its instances.")),
+        card("Instances", null, h("p", { class: "quiet" }, notLet("see its instances"))),
         h("div", null, running, access),
       ),
     );
@@ -889,7 +868,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
     const rows = itemsOf(answer);
     const message = h("p", { "aria-live": "polite" });
     const keep = h("input", { type: "checkbox", id: "rollback-keep" });
-    const change = mayChange(space);
+    const change = can(space, "space.deploy");
     mount(
       body,
       h("h2", null, "Versions"),
@@ -949,6 +928,8 @@ async function deploymentsTab(mine: number, body: HTMLElement, space: SpaceRow, 
       return;
     }
     const rows = itemsOf(answer);
+    // The screen of one deployment is its log.
+    const logs = can(space, "space.logs.read");
     mount(
       body,
       h("h2", null, "Deployments"),
@@ -963,7 +944,7 @@ async function deploymentsTab(mine: number, body: HTMLElement, space: SpaceRow, 
               d.version === null ? "" : String(d.version),
               bdi(d.user),
               when(d.finished_at),
-              link(route("spaces", name, "deployments", d.id), "Open"),
+              logs ? link(route("spaces", name, "deployments", d.id), "Open") : "",
             ]),
           ),
     );
@@ -1309,8 +1290,8 @@ async function show(): Promise<void> {
   }
   const parts = routeParts();
   // An address the dashboard has no screen for is no screen. The first part
-  // is empty (the list), `spaces` or `admin`.
-  if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin"].includes(parts[0]))) {
+  // is empty (the list), `spaces`, `admin` or `tokens`.
+  if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin", "tokens"].includes(parts[0]))) {
     notFound();
     focusHeading();
     return;
@@ -1318,7 +1299,9 @@ async function show(): Promise<void> {
   const [first, name, tab, id] = parts;
   setTitle(...titleOf(parts));
   if (first === "admin") {
-    await adminScreen(mine, name ?? "users");
+    await adminScreen(mine, parts.slice(1));
+  } else if (first === "tokens") {
+    await tokensScreen(mine);
   } else if (first === "spaces" && name !== undefined) {
     await spaceScreen(mine, name, tab ?? "status", id ?? null);
   } else {

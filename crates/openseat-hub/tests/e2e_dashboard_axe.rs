@@ -139,6 +139,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
             "dashboard": format!("http://dash.localhost:{}", hub.port),
             "admin": admin.cookie,
             "reader": reader.cookie,
+            "other": "bob",
             "service": "report",
             "job": "weekly",
         }),
@@ -147,7 +148,15 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
     assert_eq!(seen["ok"], true, "{seen:#}");
     // The screens that were checked: 2 schemes x 2 widths of each address.
     let addresses = seen["addresses"].as_array().unwrap();
-    assert!(addresses.len() >= 30, "{seen}");
+    assert!(addresses.len() >= 34, "{seen}");
+    for new in [
+        "#/tokens",
+        "#/admin/roles",
+        "#/admin/roles/space/viewer",
+        "#/admin/roles/server/admin",
+    ] {
+        assert!(addresses.contains(&json!(new)), "{new}: {seen}");
+    }
     assert_eq!(seen["screens"].as_u64().unwrap() % 4, 0, "{seen}");
     let findings: Vec<&serde_json::Value> = seen["findings"]
         .as_array()

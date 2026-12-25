@@ -2204,3 +2204,93 @@ fn my_permissions_follow_the_fresh_sign_in_on_the_dashboard() {
     assert_eq!(of_read.1, of_fresh.1);
     assert!(of_stale.1 < 4, "{of_stale:?}");
 }
+
+/// Whom a role reaches is a read of the accounts: shown to who may read them,
+/// after a fresh sign-in, and left out without a refusal otherwise.
+#[test]
+fn the_dashboard_reads_the_holders_of_a_role_only_after_a_fresh_sign_in() {
+    use openseat_store::model::SpaceRole;
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::RoleKind;
+    use openseat_types::project::Visibility;
+    let hub = PlainHub::start(ON);
+    let _ = hub.person("pub-owner", "publisher");
+    let _ = hub.person("vwr", "viewer");
+    let make = |body: serde_json::Value| {
+        let made = hub.api(
+            "POST",
+            "/api/v1/roles",
+            Some(&hub.admin),
+            Some(&body.to_string()),
+        );
+        assert_eq!(made.status, 201, "{}", made.text());
+    };
+    make(json!({ "kind": "space", "name": "deployer",
+        "permissions": ["space.open", "space.deployments.read", "space.settings.read",
+            "space.deploy"] }));
+    make(json!({ "kind": "server", "name": "account-reader",
+        "permissions": ["server.users.read"] }));
+    let key = hub
+        .runtime
+        .block_on(hub.app.store.role_by_name(RoleKind::Space, "deployer"))
+        .unwrap()
+        .unwrap()
+        .key;
+    let sales = hub.add_space(
+        "sales",
+        "pub-owner",
+        Visibility::Private,
+        None,
+        "static",
+        plain_hub::T0 + 1,
+    );
+    hub.grant_user(sales, "vwr", SpaceRole::parse(&key).unwrap());
+    let token = hub.api(
+        "POST",
+        "/api/v1/tokens",
+        Some(&hub.admin),
+        Some(r#"{"label":"ci","scopes":["space-role:deployer:sales"]}"#),
+    );
+    assert_eq!(token.status, 201, "{}", token.text());
+    let _ = hub.person("reader", "account-reader");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let read = |name: &str, age_minutes: i64| {
+        let cookie = session_cookie(&hub, name, Some(now - age_minutes * 60_000));
+        let token = token_of(&hub, &cookie);
+        let list = call(&hub, "GET", "/api/v1/roles", &token);
+        assert_eq!(list.status, 200, "{name}: {}", list.text());
+        let one = call(&hub, "GET", "/api/v1/roles/space/deployer", &token);
+        assert_eq!(one.status, 200, "{name}: {}", one.text());
+        let listed = list.json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "deployer")
+            .unwrap()
+            .clone();
+        (listed, one.json())
+    };
+    let (listed, one) = read("admin", 0);
+    assert_eq!(listed["holders"]["rules"], 1, "{listed}");
+    assert_eq!(one["holders"]["rules"], 1, "{one}");
+    assert_eq!(one["followers"].as_array().map(Vec::len), Some(1), "{one}");
+    // An older sign-in, and a role that reads no account: the same roles,
+    // without whom they reach.
+    for (name, age) in [("admin", 16), ("pub-owner", 0), ("reader", 16)] {
+        let (listed, one) = read(name, age);
+        for role in [&listed, &one] {
+            assert!(role.get("holders").is_none(), "{name}: {role}");
+            assert!(role.get("followers").is_none(), "{name}: {role}");
+        }
+    }
+    // Who reads the accounts and manages no token sees the first and not
+    // the second.
+    let (listed, one) = read("reader", 0);
+    assert_eq!(listed["holders"]["rules"], 1, "{listed}");
+    assert_eq!(one["holders"]["rules"], 1, "{one}");
+    assert!(one.get("followers").is_none(), "{one}");
+}

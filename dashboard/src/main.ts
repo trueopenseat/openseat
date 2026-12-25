@@ -3,7 +3,7 @@
 
 interface Me {
   name: string;
-  role?: string;
+  permissions?: string[];
 }
 
 function hubFromPage(): string | null {
@@ -38,26 +38,12 @@ function sideLink(href: string, iconName: IconName, text: string): HTMLElement {
   return h("a", { href, class: "n", "aria-label": text }, icon(iconName), h("span", null, text));
 }
 
-// The links of the sidebar, in the order they are drawn.
-const SIDE_ADMIN: [string, IconName, string][] = [
-  ["users", "user", "Users"],
-  ["groups", "group", "Groups"],
-  ["integrations", "plug", "Integrations"],
-  ["backends", "server", "Backends"],
-  ["nodes", "layers", "Nodes"],
-  ["images", "gear", "Images"],
-  ["types", "file", "Content types"],
-  ["events", "list", "Event log"],
-  ["status", "pulse", "Server status"],
-];
-
 // Marks the link of the screen that is shown (`aria-current`).
 function markSide(): void {
   // Only a screen that exists marks its entry: "Not found" marks none.
   const parts = routeParts() ?? ["?"];
   const first = parts[0] ?? "";
-  const known = first === "" || first === "spaces" || first === "admin";
-  const place = !known ? "" : first === "admin" ? route("admin", parts[1] ?? "users") : route();
+  const place = first === "admin" ? route("admin", adminPart(parts[1])?.[0] ?? "") : route(first === "spaces" ? "" : first);
   const links = document.querySelectorAll("#top a.n");
   links.forEach((el) => {
     if (el instanceof HTMLElement) {
@@ -67,7 +53,8 @@ function markSide(): void {
   });
 }
 
-function frame(user: string, admin: boolean): void {
+function frame(user: string): void {
+  const admin = ADMIN_PARTS.filter(([, , , perm]) => may(perm));
   const top = document.getElementById("top");
   if (top === null) {
     return;
@@ -90,9 +77,10 @@ function frame(user: string, admin: boolean): void {
       "nav",
       { "aria-label": "The dashboard" },
       sideLink(route(), "grid", "Spaces"),
-      // The administration is for an administrator: no link for anyone else.
-      admin ? h("p", { class: "label" }, "Administration") : null,
-      ...(admin ? SIDE_ADMIN.map(([key, name, text]) => sideLink(route("admin", key), name, text)) : []),
+      sideLink(route("tokens"), "link", "Tokens"),
+      // The parts of the administration the person may read: no link to another.
+      admin[0] ? h("p", { class: "label" }, "Administration") : null,
+      ...admin.map(([key, name, text]) => sideLink(route("admin", key), name, text)),
     ),
     h(
       "div",
@@ -183,10 +171,9 @@ async function start(): Promise<void> {
     }
     return;
   }
-  administrator = me.role === "admin";
-  signedInRole = me.role ?? "";
+  mine = new Set(me.permissions);
   signedInName = me.name;
-  frame(me.name, administrator);
+  frame(me.name);
   // Back from the Hub's page of a review: the screen it left, and how it ended.
   const review = takeReview();
   whenTheRouteChanges(() => {
