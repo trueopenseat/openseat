@@ -13,12 +13,13 @@ use openseat_store::conformance::members::joined;
 use openseat_store::model::PlaceClaim;
 use openseat_store::repo::{MemberRepo, PlacementRepo, SpaceRepo, UserRepo};
 use openseat_store::sqlite::SqliteStore;
-use openseat_types::error::Result;
+use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, NodeId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{
     ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, Restamped, RunningPlaces,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,6 +30,8 @@ struct StorePlaces {
     node: NodeId,
     /// The calls held, and how many of each have arrived.
     held: Mutex<BTreeMap<&'static str, usize>>,
+    /// The answer of the next stamp is lost, once the store has made it.
+    lose_a_stamp: AtomicBool,
 }
 
 impl StorePlaces {
@@ -122,10 +125,14 @@ impl Placement for StorePlaces {
     ) -> PortFuture<'a, Result<Restamped>> {
         Box::pin(async move {
             self.pass("restamp").await;
-            Ok(self
+            let answer = self
                 .store
                 .restamp_place(&self.node, space, version, from, to, max)
-                .await?)
+                .await?;
+            if self.lose_a_stamp.swap(false, Ordering::SeqCst) {
+                return Err(Error::new(ErrorCode::StorageDatabaseUnavailable, "lost"));
+            }
+            Ok(answer)
         })
     }
 
@@ -185,6 +192,7 @@ impl World {
             store,
             node,
             held: Mutex::default(),
+            lose_a_stamp: AtomicBool::new(false),
         });
         let h = Hub::new();
         h.d.place_with(places.clone(), Arc::new(|_, _| {}));
@@ -330,4 +338,19 @@ async fn a_place_is_not_stamped_anew_while_its_instance_is_asked_about() {
     w.places.let_go("shrink");
     w.stays_while_the_minimum_needs_it().await;
     assert_eq!(own, [(0, 1)], "stamped anew under an open question");
+}
+
+/// The place is stamped with the new number and the answer is lost: the
+/// instance has a place all the same, which the node finds by asking again.
+#[tokio::test]
+async fn an_instance_whose_place_was_stamped_without_an_answer_waits_too() {
+    let w = World::new().await;
+    w.raise().await;
+    w.places.lose_a_stamp.store(true, Ordering::SeqCst);
+    w.poll();
+    w.quiet().await;
+    assert!(!w.places.lose_a_stamp.load(Ordering::SeqCst));
+    assert_eq!(w.own().await, [(1, 1)]);
+    w.drain().await;
+    w.stays_while_the_minimum_needs_it().await;
 }

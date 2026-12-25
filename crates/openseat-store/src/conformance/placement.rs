@@ -583,6 +583,15 @@ pub async fn the_minimum<S: Store>(store: &S) {
             missing: 1,
         }]
     );
+    // Its instance is what the space has until the member stamps it anew
+    // or replaces it: it stays, by the minimum the row has now.
+    assert!(
+        !store
+            .shrink_place(&alpha.id, site, one, 0, 1, None)
+            .await
+            .unwrap()
+    );
+    store.declare_place(site, 1, 0).await.unwrap();
     assert!(
         store
             .shrink_place(&alpha.id, site, one, 0, 1, None)
@@ -1335,6 +1344,105 @@ async fn an_earlier_number_waits<S: Store>(store: &S, others: bool) {
             .await
             .unwrap()
     );
+}
+
+/// A space whose minimum is its maximum, on a member that drains: another
+/// member adds the replacement beside the instance that goes, one and no
+/// more, and only for the minimum. A new number meanwhile stops neither.
+pub async fn a_full_space_is_replaced_in_a_drain<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    a_full_space_is_replaced_by(store, &alpha, &beta).await;
+}
+
+/// [`a_full_space_is_replaced_in_a_drain`], of two members that are active.
+pub async fn a_full_space_is_replaced_by<S: Store>(store: &S, alpha: &Member, beta: &Member) {
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let (demand, minimum) = (ClaimReason::Demand, ClaimReason::Minimum);
+    let full = (1, 1);
+    let claimed =
+        async |member: &Member, reason| claim(store, member, site, one, 0, full, reason).await;
+    assert_eq!(claimed(alpha, minimum).await, Claimed::Yes);
+    assert_eq!(claimed(beta, minimum).await, Claimed::Full);
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let shrink = async |wanted| {
+        store
+            .shrink_place(&alpha.id, site, one, wanted, 1, None)
+            .await
+            .unwrap()
+    };
+    assert!(!shrink(0).await);
+    assert_eq!(claimed(beta, demand).await, Claimed::Full);
+    assert_eq!(claimed(beta, minimum).await, Claimed::Yes, "a replacement");
+    for reason in [minimum, demand, ClaimReason::Candidate] {
+        assert_eq!(claimed(beta, reason).await, Claimed::Full, "{reason:?}");
+    }
+    // A change that restarts nothing, before the first is gone: each place
+    // moves to the new number, whichever member is the first to stamp its.
+    for (from, order) in [(0, [alpha, beta]), (1, [beta, alpha])] {
+        assert_eq!(store.raise_wanted(site, 1).await.unwrap(), from + 1);
+        for member in order {
+            assert_eq!(
+                store
+                    .restamp_place(&member.id, site, one, from, from + 1, 1)
+                    .await
+                    .unwrap(),
+                Restamped::Moved { left: 0 },
+                "from {from}"
+            );
+        }
+    }
+    assert!(shrink(2).await);
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &beta.id, one, 2, 1)]
+    );
+}
+
+/// A place was stamped anew and the answer was lost: the draining member
+/// asks under the earlier number, and its instance stays.
+pub async fn a_draining_member_s_place_is_found_at_the_new_number<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let _beta = further(store, "beta", &alpha).await;
+    a_place_is_found_at_the_new_number(store, &alpha).await;
+}
+
+/// [`a_draining_member_s_place_is_found_at_the_new_number`], of a member
+/// that is active and may drain.
+pub async fn a_place_is_found_at_the_new_number<S: Store>(store: &S, alpha: &Member) {
+    let site = a_space(store, "found").await;
+    let one = VersionId::new();
+    assert_eq!(
+        claim(store, alpha, site, one, 0, (4, 1), ClaimReason::Minimum).await,
+        Claimed::Yes
+    );
+    assert_eq!(store.raise_wanted(site, 1).await.unwrap(), 1);
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    // Asked twice, as a member does that got no answer: the second finds
+    // nothing left to move, and says that all of it is moved.
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .restamp_place(&alpha.id, site, one, 0, 1, 4)
+                .await
+                .unwrap(),
+            Restamped::Moved { left: 0 }
+        );
+    }
+    let shrink = async |version| {
+        store
+            .shrink_place(&alpha.id, site, version, 0, 1, None)
+            .await
+            .unwrap()
+    };
+    assert!(!shrink(one).await, "the place is at the new number");
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 1, 1)]
+    );
+    // An entry of another version is of other instances.
+    assert!(shrink(VersionId::new()).await);
 }
 
 /// What a member publishes: the spaces it has a spec of, whether it can

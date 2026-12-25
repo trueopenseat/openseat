@@ -382,6 +382,11 @@ it:
     without losing anything; its one-node spaces are then free for
     another node to take.
 
+A space that already has its `max_instances`, as one with a minimum equal
+to its maximum has, is replaced all the same: the other nodes start up to
+its minimum beside the instances of the draining node, so for a while more
+than the maximum run, and never more than twice the maximum.
+
 With `--deadline`, what is left at the deadline is stopped: the
 instances, with their WebSockets, and the runs of this node; the stops are
 asked again at every look until nothing is left. Without a deadline the
@@ -837,7 +842,9 @@ instances there are. On SQLite the Hub is alone and decides by itself.
 *   **The maximum.** At most `max_instances` of the space's current
     version run among the members. While a change replaces the version,
     the new version's first instance may bring the total up to twice the
-    maximum, and never further: see **A change** below.
+    maximum, and never further: see **A change** below. So may a
+    [drain](#draining-a-node), up to the minimum beside the instances of
+    the draining node.
 *   **The minimum.** A node does not keep a minimum of its own: the
     minimum is the cluster's. Every few seconds each node looks for the
     spaces that have fewer instances than their minimum, waits half a

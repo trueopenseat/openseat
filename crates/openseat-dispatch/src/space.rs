@@ -380,6 +380,8 @@ pub(crate) struct SpaceCore {
     /// The versions and numbers whose places are stamped anew once the
     /// question about `shrinking` is answered, for the same reason.
     pub restamp_after: BTreeSet<(openseat_types::id::VersionId, i64)>,
+    /// When places whose stamping anew got no answer are stamped again.
+    pub restamp_again: Option<u64>,
     /// The places given up and not yet given back to the store, by version
     /// and number: the comparison counts them as running (C131(2)).
     pub backs_owed: BTreeMap<
@@ -446,6 +448,7 @@ impl SpaceCore {
             shrunk_gone: false,
             restamping: 0,
             restamp_after: BTreeSet::new(),
+            restamp_again: None,
             backs_owed: BTreeMap::new(),
             shrink_again: 0,
             declared: None,
