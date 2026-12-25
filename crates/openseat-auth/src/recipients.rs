@@ -6,9 +6,9 @@
 //! rules name with that role, directly or through a group, by
 //! [`access::named_permissions`]: a galaxy-bound rule names a member of the
 //! galaxy only. Being an `admin`, or a space visible to all users or public,
-//! makes nobody a recipient. Only enabled accounts with a valid address that have not switched mail off are named, and, when the
-//! operator asks for it (`email.verified_addresses_only`), only at a
-//! verified address.
+//! makes nobody a recipient. Only enabled accounts with a valid address that
+//! have not switched mail off are named, and, when the operator asks for it
+//! (`email.verified_addresses_only`), only at a verified address.
 //!
 //! The mail about a commit that following gave up on goes to the person
 //! who set up following, while they may still deploy to the space: as an

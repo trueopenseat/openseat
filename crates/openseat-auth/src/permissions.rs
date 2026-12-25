@@ -384,6 +384,16 @@ impl RoleSnapshot {
             .filter_map(|key| self.galaxy.get(key))
     }
 
+    /// Whether the snapshot has every galaxy role of `galaxies`. One made on
+    /// another node a moment ago is not in it, nor is one whose space role
+    /// is in no row: nobody can say what it gives.
+    pub(crate) fn knows_galaxy_roles(&self, galaxies: &HeldGalaxies) -> bool {
+        galaxies
+            .values()
+            .flatten()
+            .all(|key| self.galaxy.contains_key(key))
+    }
+
     /// Step 4a of the galaxies design: the galaxy permissions an account
     /// with this power holds in the galaxy. What its roles there change
     /// counts only where its reach covers the whole space role, and
@@ -583,10 +593,14 @@ pub struct Holdings {
     pub power: Power,
     pub spaces: BTreeMap<openseat_types::id::SpaceId, PermSet>,
     /// By galaxy, for each galaxy it has a role in: its galaxy permissions,
-    /// and what the galaxy gives it in its spaces, also when it has none.
+    /// and what the galaxy gives it in its spaces. The second also while the
+    /// galaxy has no space.
     pub galaxies: BTreeMap<GalaxyId, PermSet>,
     /// The galaxy permissions it has in every galaxy, without a role there.
     pub every_galaxy: PermSet,
+    /// Set for an account that somebody else acts on: it has a galaxy role
+    /// that the snapshot does not have, so it may hold more than is here.
+    pub unknown_role: bool,
 }
 
 impl Holdings {
@@ -620,6 +634,7 @@ impl Holdings {
             spaces,
             galaxies,
             every_galaxy: power.every_galaxy(),
+            unknown_role: false,
         }
     }
 
@@ -698,7 +713,8 @@ pub fn may_give_galaxy(here: PermSet, role: &GalaxyRoleEntry) -> Result<(), Miss
 /// Whether the target holds nothing the actor does not: its server
 /// permissions, reach and every-space set each lie within the actor's, and
 /// for an act on its identity, so does its set in every space of either and
-/// in every galaxy.
+/// in every galaxy. An act on the identity of an account with a role nobody
+/// can read is an administrator's.
 /// An administrator is within an administrator only: a credential whose
 /// entries add up to every permission still does not hold `admin` (AC-18).
 pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
@@ -725,6 +741,7 @@ pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
                     mine.is_superset(theirs)
                 })
                 && target.beyond_in_galaxies(actor).is_empty()
+                && (a.admin || !target.unknown_role)
         }
     }
 }
@@ -732,7 +749,7 @@ pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
 /// The permissions the target holds and the actor does not, for a refusal by
 /// [`target_within`] to name. The space or the galaxy of one is not said: the
 /// actor may not see it. Empty where the target only holds `admin` and the
-/// actor every permission without it.
+/// actor every permission without it, or a role that nobody can read.
 pub fn target_beyond(actor: &Holdings, target: &Holdings, act: Act) -> Missing {
     let (a, t) = (&actor.power, &target.power);
     let mut beyond = t.server.difference(a.server)

@@ -364,6 +364,22 @@ impl Principal {
         )
     }
 
+    /// The user as the checks of an object see it: a dashboard token whose
+    /// person has no fresh sign-in has no more than the access the account
+    /// itself has, without `admin`, its every-space roles and most of its
+    /// server permissions (DB-25 (3)).
+    pub fn effective_subject(&self, now: Millis) -> Subject {
+        let subject = self.subject();
+        if self.is_dashboard()
+            && access::beyond_limited(&subject)
+            && !self.has_fresh_dashboard_sign_in(now)
+        {
+            access::limited(&subject)
+        } else {
+            subject
+        }
+    }
+
     /// The person behind the dashboard's token, for a check when a review is
     /// prepared: the same account with the same roles and no scope, as the
     /// session that agrees to the review has none. The token's scope says
@@ -384,10 +400,14 @@ impl Principal {
     }
 
     /// Whether the request may use `perm` in the galaxy: the account holds
-    /// it there, and the credential's scope covers it (galaxies, GX-55).
-    pub fn holds_in_galaxy(&self, galaxy: GalaxyId, perm: Perm) -> bool {
-        (access::galaxy_permissions(&self.subject(), galaxy) & self.grant().covers_galaxies())
-            .contains(perm)
+    /// it there, and the credential's scope covers it (galaxies, GX-55). What
+    /// a dashboard token would hold only after a fresh sign-in counts as not
+    /// held ([`Principal::effective_subject`]); whoever has to ask for that
+    /// sign-in compares with [`Principal::subject`].
+    pub fn holds_in_galaxy(&self, galaxy: GalaxyId, perm: Perm, now: Millis) -> bool {
+        (access::galaxy_permissions(&self.effective_subject(now), galaxy)
+            & self.grant().covers_galaxies())
+        .contains(perm)
     }
 
     /// The legacy question, over the words of the scope alone: whether they
@@ -451,20 +471,33 @@ pub(crate) async fn galaxies_of<S: Store>(store: &S, user: UserId) -> Result<Arc
 }
 
 /// The account as the rules see it, with its groups and its galaxy roles as
-/// the store has them now. The one way to read a subject from the store, so
-/// that none is made without its galaxies.
+/// the store has them now. The way to read a subject from the store, so that
+/// none is asked about a space or a galaxy without its galaxy roles.
 pub(crate) async fn subject_of<S: Store>(
     store: &S,
     user: &User,
     roles: Arc<RoleSnapshot>,
 ) -> Result<Subject> {
-    let groups = store.list_groups_of_user(user.id).await.map_err(db)?;
     let galaxies = galaxies_of(store, user.id).await?;
+    Ok(Subject {
+        galaxies,
+        ..server_side_of(store, user, roles).await?
+    })
+}
+
+/// The account with its groups and without its galaxy roles, which are not
+/// read: only for what its server roles give (`admin`, a server permission).
+async fn server_side_of<S: Store>(
+    store: &S,
+    user: &User,
+    roles: Arc<RoleSnapshot>,
+) -> Result<Subject> {
+    let groups = store.list_groups_of_user(user.id).await.map_err(db)?;
     Ok(Subject::new(
         user.id,
         user.role,
         groups.into_iter().map(|g| g.id).collect(),
-        galaxies,
+        Arc::default(),
         roles,
     ))
 }
@@ -600,8 +633,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .ok_or_else(permissions::roles_unavailable)
     }
 
-    /// Whether the account holds `admin`, directly or through a group. The groups are read
-    /// only when the snapshot lets a group give `admin`.
+    /// Whether the account holds `admin`, directly or through a group.
+    /// The groups are read only when the snapshot lets a group give `admin`.
     pub async fn user_holds_admin(&self, user: &User) -> Result<bool> {
         if user.disabled {
             return Ok(false);
@@ -613,7 +646,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if !roles.admin_by_group() {
             return Ok(false);
         }
-        let subject = subject_of(&self.inner.store, user, roles).await?;
+        let subject = server_side_of(&self.inner.store, user, roles).await?;
         Ok(access::holds_admin(&subject))
     }
 
@@ -628,7 +661,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if user.role == ServerRole::Admin {
             return Ok(true);
         }
-        let subject = subject_of(&self.inner.store, user, self.roles()?).await?;
+        let subject = server_side_of(&self.inner.store, user, self.roles()?).await?;
         let held = access::server_permissions(&subject) & PermSet::kind(Kind::Server);
         Ok(!held
             .difference(PermSet::of(&[Perm::ServerSpacesCreate]))
@@ -651,7 +684,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(false);
         }
         let roles = self.roles()?;
-        let subject = subject_of(&self.inner.store, &user, roles).await?;
+        let subject = server_side_of(&self.inner.store, &user, roles).await?;
         Ok(access::server_permissions(&subject).contains(perm))
     }
 

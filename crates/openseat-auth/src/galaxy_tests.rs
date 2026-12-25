@@ -2,13 +2,13 @@
 //! galaxy and in its spaces, through every part that reads an account, and
 //! in what one account may do to another.
 
-use crate::Principal;
 use crate::access::{
     self, SpaceAccess, Subject, Who, galaxy_permissions, galaxy_space_power, limited, my_role,
     named_permissions, space_permissions, visible_spaces,
 };
 use crate::admin::UserChange;
 use crate::cache::AccessCache;
+use crate::dashboard_tests::token_for;
 use crate::follow::StoreFollowGuard;
 use crate::permissions::tests::{row, seeded_rows};
 use crate::permissions::{
@@ -17,8 +17,9 @@ use crate::permissions::{
 use crate::recipients::StoreRecipients;
 use crate::roles::NewRole;
 use crate::session::Authorized;
-use crate::testing::{Flaky, Hub, hub};
+use crate::testing::{Flaky, Hub, config, hub, hub_with};
 use crate::token::{IssuedToken, NewToken};
+use crate::{AuthConfig, Principal};
 use openseat_store::model::{
     AccessRule, Owner, Principal as RulePrincipal, RoleRow, ServerRole, Space, SpaceRole, User,
 };
@@ -623,7 +624,7 @@ async fn a_galaxy_role_counts_wherever_an_account_is_read() {
         let bearer = auth.authenticate_bearer(&made.value, None).await.unwrap();
         assert_eq!(bearer.galaxies, session.galaxies, "{name}");
         assert_eq!(
-            bearer.holds_in_galaxy(w.analytics, Perm::GalaxyOpen),
+            bearer.holds_in_galaxy(w.analytics, Perm::GalaxyOpen, w.hub.now()),
             member,
             "{name}"
         );
@@ -789,7 +790,7 @@ async fn a_credential_uses_in_a_galaxy_what_its_scope_covers() {
     let used = |p: &Principal, galaxy| {
         Perm::ALL
             .into_iter()
-            .filter(|perm| p.holds_in_galaxy(galaxy, *perm))
+            .filter(|perm| p.holds_in_galaxy(galaxy, *perm, w.hub.now()))
             .fold(PermSet::EMPTY, PermSet::with)
     };
     let reads = PermSet::of(&[Perm::GalaxyOpen, Perm::GalaxyEventsRead]);
@@ -837,7 +838,10 @@ async fn an_account_manager_does_not_take_over_a_member_of_a_galaxy() {
         let answer = auth.reset_password(&mgr, row.id, row.revision).await;
         let error = refused(answer.map(|_| ()).unwrap_err());
         assert!(error.message.contains(named), "{error}");
-        assert!(error.message.contains("every space and galaxy"), "{error}");
+        assert!(
+            error.message.contains("in every space or galaxy where"),
+            "{error}"
+        );
         // The galaxy is not named: the manager may not see it.
         assert!(!error.message.contains("analytics"), "{error}");
         let linked = auth
@@ -1117,7 +1121,13 @@ async fn a_refused_admin_is_named_beside_what_is_missing() {
         .auth
         .create_user(&mgr, "new", None, ServerRole::Admin)
         .await;
-    invalid_answer(ErrorCode::RoleNotHeld)(answer.map(|_| ()).unwrap_err());
+    let error = invalid_answer(ErrorCode::RoleNotHeld)(answer.map(|_| ()).unwrap_err());
+    assert!(
+        error
+            .message
+            .contains("space.settings.read and the role `admin`, which you do not hold here"),
+        "{error}"
+    );
     let details = w.hub.events.details("role.denied");
     let missing = details.last().unwrap()["missing"].as_str().unwrap();
     let mut listed: Vec<&str> = missing.split(", ").collect();
@@ -1187,4 +1197,236 @@ async fn the_holdings_of_a_member() {
     assert!(access::holds_admin(
         &w.hub.principal(&w.adm).await.subject()
     ));
+}
+
+/// AC-45: the actor who signs in as an account can give it a server role of
+/// the actor's own reach, so what the account's reach holds back in a galaxy
+/// counts.
+#[tokio::test]
+async fn what_a_targets_reach_holds_back_in_a_galaxy_counts() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    // Its role gives it no more than `member` does while it is a `viewer`.
+    let held_back = w.hub.user("held-back", ServerRole::Viewer).await;
+    let direct = RulePrincipal::User(held_back.id);
+    w.member(w.analytics, direct, Some("publisher")).await;
+    let open = PermSet::of(&[Perm::GalaxyOpen]);
+    assert_eq!(w.holds(&held_back, w.analytics).await, open);
+    let mgr_there = RulePrincipal::User(w.mgr.id);
+    w.member(w.analytics, mgr_there, Some("member")).await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let reset = async |actor: &Principal| {
+        let row = w.row(&held_back).await;
+        let answer = auth.reset_password(actor, row.id, row.revision).await;
+        answer.map(|_| ())
+    };
+    let refused = invalid_answer(ErrorCode::RoleTargetExceeds);
+    let error = refused(reset(&mgr).await.unwrap_err());
+    assert!(
+        error.message.contains("here: galaxy.spaces.create."),
+        "{error}"
+    );
+    // The space role of the galaxy too, also in a galaxy without a space.
+    w.member(w.analytics, direct, None).await;
+    w.member(w.finance, direct, Some("owner")).await;
+    w.member(w.finance, mgr_there, Some("member")).await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let error = refused(reset(&mgr).await.unwrap_err());
+    assert!(error.message.contains("space.delete"), "{error}");
+    assert!(error.message.contains("galaxy.delete"), "{error}");
+    // Another act counts the server side alone.
+    auth.require_target_within(&mgr, held_back.id, "held-back", Act::Other, "test")
+        .await
+        .unwrap();
+
+    // Who holds as much in the galaxy may, and an administrator.
+    let adm = w.hub.principal(&w.adm).await;
+    reset(&adm).await.unwrap();
+    w.member(w.finance, mgr_there, Some("owner")).await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    reset(&mgr).await.unwrap();
+}
+
+/// Who cannot give a wider reach than the account's own does not wake what
+/// the account's reach holds back.
+#[tokio::test]
+async fn what_the_actor_cannot_wake_does_not_count() {
+    let w = world().await;
+    let adm = w.hub.principal(&w.adm).await;
+    let new = NewRole {
+        kind: RoleKind::Server,
+        name: "narrow-manager".to_owned(),
+        description: String::new(),
+        permissions: vec!["server.users.manage".to_owned()],
+        reach: Some("viewer".to_owned()),
+        every_space: None,
+    };
+    let made = w.hub.auth.create_role(&adm, new).await.unwrap();
+    let role = ServerRole::parse(&made.key).unwrap();
+    let narrow = w.hub.user("narrow", role).await;
+    let target = w.hub.user("held-back", ServerRole::Viewer).await;
+    for (user, role) in [(&narrow, "member"), (&target, "publisher")] {
+        w.member(w.analytics, RulePrincipal::User(user.id), Some(role))
+            .await;
+    }
+    let narrow = w.hub.principal(&narrow).await;
+    let row = w.row(&target).await;
+    w.hub
+        .auth
+        .reset_password(&narrow, row.id, row.revision)
+        .await
+        .unwrap();
+}
+
+/// A galaxy role that the snapshot does not have (one made on another node
+/// a moment ago) gives nothing, and nobody can say what it will give: only
+/// an administrator acts on the identity of an account that has one.
+#[tokio::test]
+async fn a_target_with_an_unknown_galaxy_role_is_for_an_administrator() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let team = w.hub.group("team", &[&w.plain]).await;
+    let by_team = RulePrincipal::Group(team.id);
+    w.member(w.finance, by_team, Some("gone")).await;
+    assert!(w.holds(&w.plain, w.finance).await.is_empty());
+    let mgr = w.hub.principal(&w.mgr).await;
+    let adm = w.hub.principal(&w.adm).await;
+    let narrow_adm = Principal {
+        scopes: Some(vec![
+            ScopeEntry::parse_stored("server-role:admin").unwrap(),
+            ScopeEntry::parse_stored("deploy").unwrap(),
+        ]),
+        ..adm.clone()
+    };
+    for actor in [&mgr, &narrow_adm] {
+        let row = w.row(&w.plain).await;
+        let answer = auth.reset_password(actor, row.id, row.revision).await;
+        let refused = invalid_answer(ErrorCode::RoleTargetExceeds);
+        let error = refused(answer.map(|_| ()).unwrap_err());
+        assert!(
+            error.message.contains("a role that is not known"),
+            "{error}"
+        );
+        assert!(!error.message.contains("galaxy"), "{error}");
+    }
+    let details = w.hub.events.details("role.denied");
+    assert_eq!(details[0]["missing"], "an unknown role");
+    let other = async |actor: &Principal, id, act| {
+        auth.require_target_within(actor, id, "name", act, "test")
+            .await
+            .map_err(|e| e.code)
+    };
+    assert_eq!(other(&mgr, w.plain.id, Act::Other).await, Ok(()));
+    assert_eq!(other(&adm, w.plain.id, Act::Identity).await, Ok(()));
+    // One's own account is within itself.
+    let own = RulePrincipal::User(w.mgr.id);
+    w.member(w.finance, own, Some("gone")).await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    assert_eq!(other(&mgr, w.mgr.id, Act::Identity).await, Ok(()));
+
+    // A role whose space role is in no row is as unknown.
+    let analytics = w.analytics;
+    for (key, known) in [(DOOR, true), (LOST, false), ("gone", false)] {
+        let held = held_galaxies(vec![(analytics, key.to_owned())]);
+        assert_eq!(roles().knows_galaxy_roles(&held), known, "{key}");
+    }
+}
+
+/// An administrator takes the members out of a group whose galaxy role the
+/// node does not know, and deletes the group. Nobody else does.
+#[tokio::test]
+async fn an_administrator_changes_a_group_with_an_unknown_galaxy_role() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let team = w.hub.group("team", &[&w.gmem]).await;
+    let by_team = RulePrincipal::Group(team.id);
+    w.member(w.finance, by_team, Some("gone")).await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let adm = w.hub.principal(&w.adm).await;
+    let row = w.hub.store.group(team.id).await.unwrap().unwrap();
+    let answer = auth
+        .update_group(&mgr, row.id, row.revision, "team", &[])
+        .await;
+    invalid_answer(ErrorCode::RoleNotFound)(answer.map(|_| ()).unwrap_err());
+    let deleted = auth.delete_group(&mgr, row.id, row.revision).await;
+    invalid_answer(ErrorCode::RoleNotFound)(deleted.unwrap_err());
+    assert_eq!(w.members(team.id).await, [w.gmem.id]);
+
+    auth.update_group(&adm, row.id, row.revision, "team", &[])
+        .await
+        .unwrap();
+    assert!(w.members(team.id).await.is_empty());
+    let row = w.hub.store.group(team.id).await.unwrap().unwrap();
+    auth.delete_group(&adm, row.id, row.revision).await.unwrap();
+}
+
+/// The dashboard's token carries the galaxy roles of its account, for a
+/// request and for a followed stream that asks again.
+#[tokio::test]
+async fn the_dashboard_reads_the_galaxy_roles() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    for (user, member) in [(&w.gadm, true), (&w.plain, false)] {
+        let (_, issued) = token_for(&w.hub, &user.name).await;
+        let request = auth.authenticate_bearer(&issued.value, None).await;
+        let again = auth
+            .authenticate_dashboard_again(&issued.value, None, None)
+            .await;
+        for p in [request.unwrap(), again.unwrap()] {
+            assert!(p.is_dashboard());
+            let now = w.hub.now();
+            for perm in [Perm::GalaxyOpen, Perm::GalaxyEventsRead] {
+                assert_eq!(p.holds_in_galaxy(w.analytics, perm, now), member);
+            }
+            // Its scope covers the reads.
+            assert!(!p.holds_in_galaxy(w.analytics, Perm::GalaxyMembersManage, now));
+            let subject = p.effective_subject(now);
+            let ingest = [(&w.ingest, [].as_slice())];
+            let listed = visible_spaces(Who::User(&subject), ingest);
+            assert_eq!(listed.len(), usize::from(member), "{}", user.name);
+        }
+    }
+}
+
+/// What an administrator holds in every galaxy waits for the fresh sign-in
+/// on the dashboard, and what a galaxy role gives does not (DB-25 (3)).
+#[tokio::test]
+async fn the_dashboard_holds_every_galaxy_after_a_fresh_sign_in_only() {
+    let w = world().await;
+    w.member(w.finance, RulePrincipal::User(w.adm.id), Some("member"))
+        .await;
+    let (_, issued) = token_for(&w.hub, "adm").await;
+    let signed_in = w.hub.auth.authenticate_bearer(&issued.value, None).await;
+    let signed_in = signed_in.unwrap();
+    let fresh = w.hub.now();
+    let later = fresh + crate::dashboard::FRESH_SIGN_IN + 1;
+    for (now, in_all) in [(fresh, true), (later, false)] {
+        let holds = |galaxy| signed_in.holds_in_galaxy(galaxy, Perm::GalaxyOpen, now);
+        assert_eq!(holds(w.analytics), in_all);
+        assert!(holds(w.finance));
+    }
+    // Another credential does not wait.
+    let session = w.hub.principal(&w.adm).await;
+    assert!(session.holds_in_galaxy(w.analytics, Perm::GalaxyOpen, later));
+}
+
+/// What asks only for the server side reads no galaxy: it answers on a
+/// database that has none of their tables.
+#[tokio::test]
+async fn the_questions_of_the_server_side_read_no_galaxy() {
+    let hub = hub_with(AuthConfig {
+        groups_may_hold_admin: true,
+        ..config()
+    })
+    .await;
+    let user = hub.user("pub", ServerRole::Publisher).await;
+    testing_galaxies::undo(&hub.store).await.unwrap();
+    let auth = &hub.auth;
+    assert!(hub.store.galaxy_roles_of_user(user.id).await.is_err());
+    assert!(!auth.user_holds_admin(&user).await.unwrap());
+    assert!(!auth.user_may_ask_admin(&user).await.unwrap());
+    let creates = auth
+        .user_holds_server_permission(user.id, Perm::ServerSpacesCreate)
+        .await;
+    assert!(creates.unwrap());
 }

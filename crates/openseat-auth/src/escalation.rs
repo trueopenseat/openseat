@@ -93,6 +93,16 @@ impl Principal {
     }
 }
 
+/// What is missing for the event, and what follows it in the message: the
+/// role `admin` is named beside the permissions in both.
+fn missing_with_admin(missing: Missing, admin: bool) -> (String, &'static str) {
+    if admin {
+        (format!("{missing}, admin"), " and the role `admin`")
+    } else {
+        (missing.to_string(), "")
+    }
+}
+
 impl<S: Store + Clone + 'static> Auth<S> {
     /// What the actor holds within its scope, everywhere it holds anything.
     async fn holdings_within(&self, actor: &Principal) -> Result<Holdings> {
@@ -126,11 +136,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let subject = self.subject_of(user).await?;
         let mut power = access::power(&subject);
         power.reach = power.reach | reach;
-        self.holdings_by(&subject, power, |mut rule| {
-            rule.galaxy_bound = false;
-            rule
-        })
-        .await
+        let mut held = self
+            .holdings_by(&subject, power, |mut rule| {
+                rule.galaxy_bound = false;
+                rule
+            })
+            .await?;
+        held.unknown_role = !subject.roles.knows_galaxy_roles(&subject.galaxies);
+        Ok(held)
     }
 
     async fn subject_of(&self, user: UserId) -> Result<Subject> {
@@ -242,11 +255,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let power = actor.giving_power();
         let admin = is_admin(entry) && !power.admin;
         may_give_server(&power, entry).map_err(|missing| {
-            let listed = if admin {
-                format!("{missing}, admin")
-            } else {
-                missing.to_string()
-            };
+            let (listed, and_role) = missing_with_admin(missing, admin);
             self.denied(
                 actor,
                 act,
@@ -254,7 +263,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 listed,
                 ErrorCode::RoleNotHeld,
                 format!(
-                    "You cannot give `{}`: it holds {missing}, which you do not hold here. Ask \
+                    "You cannot give `{}`: it holds {missing}{and_role}, which you do not hold here. Ask \
                      an administrator.",
                     entry.name
                 ),
@@ -354,6 +363,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// `role` holds and gives there, within its scope (GX-15, DL-8). For the
     /// role that is given and for the one that is taken. The refusal does
     /// not name the galaxy: `target` is what the actor asked to change.
+    ///
+    /// Of a role the snapshot does not have nobody can say what it holds, so
+    /// only an administrator passes, who holds what any role can. It is no
+    /// check that the role exists: a role that is given is looked up before.
     pub(crate) fn require_give_galaxy(
         &self,
         actor: &Principal,
@@ -362,13 +375,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         act: &str,
         target: &str,
     ) -> Result<()> {
-        let entry = actor.roles.galaxy(role).ok_or_else(|| {
-            Error::new(
+        let Some(entry) = actor.roles.galaxy(role) else {
+            if actor.giving_power().admin {
+                return Ok(());
+            }
+            return Err(Error::new(
                 ErrorCode::RoleNotFound,
                 "The galaxy role is not known here. Try again in a few seconds; if this stays, \
                  ask an administrator to look at the roles.",
-            )
-        })?;
+            ));
+        };
         may_give_galaxy(actor.giving_in_galaxy(galaxy), entry).map_err(|missing| {
             self.denied(
                 actor,
@@ -436,34 +452,36 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(());
         }
         let missing = target_beyond(&mine, &theirs, act);
-        // `target_within` refuses for a permission, for `admin`, or for both.
+        // `target_within` refuses for a permission, for `admin`, for both, or
+        // for a role nobody can read.
         let admin = theirs.power.admin && !mine.power.admin;
-        // The actor may hold a permission of a space in other spaces, and
-        // one of a galaxy in other galaxies.
-        let galaxies = PermSet::kind(openseat_types::permissions::Kind::Galaxy);
-        let places = if (missing.0 & galaxies).is_empty() {
-            "every space"
-        } else {
-            "every space and galaxy"
-        };
+        // The actor may hold a permission in other spaces or galaxies. One
+        // text for all: which of the two it is would tell of a galaxy the
+        // actor may not see.
         let where_held = match act {
             Act::Identity => {
-                format!(" You do not hold that, or not in {places} where `{name}` does.")
+                format!(
+                    " You do not hold that, or not in every space or galaxy where `{name}` \
+                     does."
+                )
             }
             Act::Other => String::new(),
         };
-        let (listed, message) = if missing.0.is_empty() {
+        let (listed, message) = if missing.0.is_empty() && !admin {
+            let message = format!(
+                "`{name}` has a role that is not known here yet, so nobody can say what the \
+                 account holds. Try again in a few seconds; if this stays, an administrator can \
+                 do this."
+            );
+            ("an unknown role".to_owned(), message)
+        } else if missing.0.is_empty() {
             let message = format!(
                 "`{name}` holds more than you do here: the role `admin`. Only an administrator's \
                  sign-in, or a token of an administrator with the scope `admin`, can do this."
             );
             ("admin".to_owned(), message)
         } else {
-            let (listed, role) = if admin {
-                (format!("{missing}, admin"), " and the role `admin`")
-            } else {
-                (missing.to_string(), "")
-            };
+            let (listed, role) = missing_with_admin(missing, admin);
             let message = format!(
                 "`{name}` holds more than you do here: {missing}{role}.{where_held} Only someone \
                  who holds as much, such as an administrator, can do this."
