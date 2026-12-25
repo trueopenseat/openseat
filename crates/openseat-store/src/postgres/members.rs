@@ -277,13 +277,22 @@ const ANOTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
 /// Copies the drain of the newest row of the node's name that was drained,
 /// unless that row ended `left`, onto the new member `$1` (`$2` its name): at the
 /// join, so that the chain of a node's drain is not broken by a row that
-/// crashed while joining, or by a row that was cleaned (piece 5.2e1).
+/// crashed while joining, or by a row that was cleaned (piece 5.2e1). A row
+/// that ends `left` has no drain ([`CLEAR_DRAIN`]), but for one that an
+/// earlier build wrote.
 const COPY_DRAIN: &str = "UPDATE nodes SET drained_at = s.drained_at,
         drain_deadline = s.drain_deadline
     FROM (SELECT drained_at, drain_deadline, state FROM nodes
           WHERE name = $2 AND id <> $1 AND drained_at IS NOT NULL
           ORDER BY id DESC LIMIT 1) s
     WHERE nodes.id = $1 AND s.state <> 'left'";
+
+/// Clears the drain on every row of the name of the member `$1`, in the
+/// transaction that ends the drain: an orderly stop, or an activation that
+/// drops it. A row that kept it would bring it back at a later join
+/// ([`COPY_DRAIN`]), and would never be removed ([`DELETE_ENDED`]).
+const CLEAR_DRAIN: &str = "UPDATE nodes SET drained_at = NULL, drain_deadline = NULL
+    WHERE name = (SELECT name FROM nodes WHERE id = $1) AND drained_at IS NOT NULL";
 
 /// What the member `$1` carries of a drain.
 const OWN_DRAIN: &str = "SELECT drained_at, drain_deadline FROM nodes WHERE id = $1";
@@ -820,6 +829,9 @@ async fn activate_in(tx: &mut Tx<'_>, id: &str) -> TxResult<End<MemberActivated>
         if tx.execute(sql(statement).bind(id)).await? != 1 {
             return Ok(End::Rollback(MemberActivated::Ended));
         }
+        if !others {
+            tx.execute(sql(CLEAR_DRAIN).bind(id)).await?;
+        }
         return Ok(End::Commit(answer));
     }
     if tx.execute(sql(ACTIVATE).bind(id)).await? != 1 {
@@ -1094,6 +1106,8 @@ impl MemberRepo for PgStore {
             if !end_on(tx.conn(), id.as_str(), Ending::Always, end_as).await? {
                 return Ok(End::Rollback(false));
             }
+            // An orderly stop ends the node's drain, whatever runs on.
+            tx.execute(sql(CLEAR_DRAIN).bind(id.as_str())).await?;
             if !running {
                 // A member that stopped everything leaves no entry
                 // behind (5.2c1).

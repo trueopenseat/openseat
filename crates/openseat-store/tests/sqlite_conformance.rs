@@ -181,6 +181,43 @@ async fn a_cleaning_names_the_deployments_it_failed() {
     .await;
 }
 
+/// Makes the member active again by hand, through a connection of the
+/// test's own: a join here ends every other member.
+async fn revive(path: &std::path::Path, id: &openseat_store::model::NodeId) {
+    let pool = one_connection(path).await.unwrap();
+    sqlx::query(
+        "UPDATE nodes SET state = 'active', ended_at = NULL, ended_why = NULL, \
+             last_beat_at = NULL, cleaned_at = NULL WHERE id = ?",
+    )
+    .bind(id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+/// On SQLite too a drain that ended is on no row of the node any more.
+#[tokio::test]
+async fn a_drain_that_ended_does_not_come_back() {
+    use conformance::members as shared;
+    let dir = TempDir::new().unwrap();
+    let paths = ["a", "b", "c"].map(|name| dir.path().join(name));
+    let opened = async |path: &std::path::Path| SqliteStore::open(path, NOW).await.unwrap();
+    let [a, b, c] = &paths;
+    let store = opened(a).await;
+    shared::an_orderly_stop_with_something_running_ends_a_drain_with(&store, async |id| {
+        revive(a, id).await;
+    })
+    .await;
+    let store = opened(b).await;
+    shared::an_orderly_stop_ends_a_drain_that_was_carried_with(&store, async |id| {
+        revive(b, id).await;
+    })
+    .await;
+    let store = opened(c).await;
+    shared::a_dropped_drain_does_not_come_back_with(&store, async |id| revive(c, id).await).await;
+}
+
 /// [6.3-A, C34] On SQLite too a cleaning leaves the member's pods to the
 /// cleaner, as [`a_cleaning_names_the_deployments_it_failed`] makes the
 /// cleaner not ended again by hand.

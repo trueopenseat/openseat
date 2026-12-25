@@ -144,6 +144,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A drain that ended does not come back. A drained node that was stopped
+  in an orderly way while a run or an instance went on is `active` at its
+  next start, and a drain that was dropped (`node.drain_dropped`) stays
+  dropped at later starts.
+
 - `GET /api/v1/admin/backends` (`openseat admin backends`) no longer hangs
   when the data directory's NFS mount or the database does not answer: it
   has the same bounds as `admin status` (nothing of the volume is read

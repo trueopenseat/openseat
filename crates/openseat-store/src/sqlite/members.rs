@@ -173,7 +173,8 @@ const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = ?2, d
 
 /// Copies the drain of the newest row of the node's name that was drained
 /// and did not end `left` onto the new member `?1` (`?2` its name), as the
-/// PostgreSQL store does at the join.
+/// PostgreSQL store does at the join. A row that ends `left` has no drain
+/// ([`CLEAR_DRAIN`]), but for one that an earlier build wrote.
 const COPY_DRAIN: &str = "UPDATE nodes SET
         drained_at = (SELECT s.drained_at FROM
                         (SELECT drained_at, state FROM nodes
@@ -186,6 +187,13 @@ const COPY_DRAIN: &str = "UPDATE nodes SET
                           ORDER BY id DESC LIMIT 1) s
                       WHERE s.state <> 'left')
     WHERE id = ?1";
+
+/// Clears the drain on every row of the name of the member `?1`, in the
+/// transaction that ends the drain: an orderly stop, or an activation that
+/// drops it. A row that kept it would bring it back at a later join
+/// ([`COPY_DRAIN`]), and would never be removed ([`DELETE_ENDED`]).
+const CLEAR_DRAIN: &str = "UPDATE nodes SET drained_at = NULL, drain_deadline = NULL
+    WHERE name = (SELECT name FROM nodes WHERE id = ?1) AND drained_at IS NOT NULL";
 
 /// What the member `?1` carries of a drain.
 const OWN_DRAIN: &str = "SELECT drained_at, drain_deadline FROM nodes WHERE id = ?1";
@@ -918,6 +926,9 @@ impl MemberRepo for SqliteStore {
                 (ACTIVATE_DROPPING, MemberActivated::DrainDropped)
             };
             let changed = execute(q(statement).bind(id.as_str().to_owned()), &mut *tx).await?;
+            if changed == 1 && !others {
+                execute(q(CLEAR_DRAIN).bind(id.as_str().to_owned()), &mut *tx).await?;
+            }
             tx.commit().await.map_err(map_error)?;
             return Ok(if changed == 1 {
                 answer
@@ -1093,6 +1104,8 @@ impl MemberRepo for SqliteStore {
         if !end_on(&mut tx, id.as_str(), None, end_as, now).await? {
             return Ok(false);
         }
+        // An orderly stop ends the node's drain, whatever runs on.
+        execute(q(CLEAR_DRAIN).bind(id.as_str().to_owned()), &mut *tx).await?;
         if !running {
             // A member that stopped everything leaves no entry behind
             // (5.2c1).

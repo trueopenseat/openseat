@@ -400,15 +400,17 @@ node that was declared gone while it drained, and rejoins, is `draining`
 from the write that activates it, with the deadline it had, and the row is
 never `active` in between. The database carries it: at the join, the new
 row copies when the node was drained (`drained_at`) and its deadline from
-the newest row of the node's name that was drained, unless that row ended
-`left`. The copy survives a row that crashed while it joined, and the
+the newest row of the node's name that was drained. The copy survives a row that crashed while it joined, and the
 cleaning of a gone row keeps the last drained row of a name until a newer
 row carries it. So a host that reuses the name of a drained node comes
-back draining, until the node left in an orderly way, which makes the next
-start a new, `active` member. The drain is not carried when no other member
+back draining, until the node is stopped in an orderly way. That stop ends
+the drain, also when instances or runs go on without the Hub: it clears the
+drain on every row of the name, and the next start is a new, `active`
+member. The drain is not carried when no other member
 is active when the node activates (it would leave the cluster with no
 member that works): the node then comes back `active`, the Hub logs a
-warning and records the event `node.drain_dropped`.
+warning and records the event `node.drain_dropped`. That drain is over too,
+and does not come back at a later start.
 
 The check that a node is not the last active one counts members by their
 state, not by the freshness of their heartbeat: a member that has gone

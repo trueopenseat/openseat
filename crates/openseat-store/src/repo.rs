@@ -1770,7 +1770,8 @@ pub trait MemberRepo: Send + Sync {
     /// `left` as `stopped`, cleaned; false, and nothing changed, while an
     /// unfinished run or deployment names the member. With `running`:
     /// `left` as `stopped_running`, not cleaned. False for a member that
-    /// is ended already.
+    /// is ended already. With either, a drain of the node is over: no row
+    /// of its name keeps it.
     fn leave_member(
         &self,
         id: &NodeId,
