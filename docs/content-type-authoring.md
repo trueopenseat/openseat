@@ -229,6 +229,8 @@ it uses:
 | `health = http_get(...)`, `warmup = http_get(...)` in `service_plan` | Provided; see below. |
 | `routing(base_path_header = ...)` | Provided; see below. |
 | `prebuilt_binary(path = ...)` | An environment that is one finished program of the bundle. The Hub checks the file and copies it to `{env}/bin/<name>`, where `<name>` is the last part of `path`. The first word of the command must be that copy, or the deployment ends with `plan.script_error`. It runs on a `systemd` or `process` backend, where the operator and the account's role allow it: see [`binary.not_allowed`](troubleshooting.md#binarynot_allowed). |
+| `rust_cargo(bin = ..., lockfile = "Cargo.lock", package = None, features = "", default_features = True, profile = "release", rust = None, vendor = None)` | An environment that is one Rust program, built by Cargo from the `Cargo.lock` at the top of the bundle and placed at `{env}/bin/<bin>`. `features` is one text of names separated by commas. `rust` is a version, a constraint such as `>=1.85`, `stable`, `beta` or `nightly-YYYY-MM-DD`; `None` is the newest release listed. `vendor` is a directory of the bundle with the vendored sources. It is built on a `systemd` or `process` backend only. |
+| `ctx.platform.rust` | Provided. The versions of the toolchains under [`[[interpreters.rust]]`](./configuration.md#interpretersrust), as a list of texts. |
 | `ctx.settings_given` | Provided. The names of the settings that the project's `[runtime]` sets, sorted, also where the value is the default. |
 
 ### `health`: a check while the instance serves

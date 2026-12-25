@@ -603,10 +603,25 @@ may be changed. Deploying, rolling back, rebuilding and moving it are refused.
 After an upgrade of the host's system such a space needs a rebuild, so it may
 stay down until the switch is on again or its source is deployed.
 `openseat-hub check` names these spaces while the switch is off, and so does
-`GET /api/v1/admin/status`, in `uploaded_programs_switched_off`.
-`GET /api/v1/admin/binaries` lists every space that serves an uploaded program,
-whatever the switch says. Both routes need `server.status.read` and name only
+`openseat admin status` (`GET /api/v1/admin/status`, in
+`uploaded_programs_switched_off`). `openseat admin binaries`
+(`GET /api/v1/admin/binaries`) lists every space that serves an uploaded
+program, whatever the switch says. Both need `server.status.read` and name only
 the spaces that the caller may open.
+
+**Whom to allow.** The Hub cannot know what an uploaded program contains or
+does, and cannot tie it to any source. A program built from source is no safer
+to run, but its source is in the bundle and the build can be repeated. The
+sandbox protects the Hub, the host and other spaces in the same way in both
+cases. It does not protect a space's own secrets and data from its own program.
+Turn the switch on only if you trust the build process of everyone who may then
+upload as you trust their source. That is, at once, every owner of a space in
+that space and every administrator, also by the tokens they made before with
+the word `deploy`, `deploy:<space>` or `admin`; others need a role with
+`space.deploy_binary`. [upgrade.md](./upgrade.md#uploaded-programs-rs6) says how
+to narrow this first, and
+[security-review.md](./security-review.md#uploaded-programs-rs6) what is
+checked.
 
 In a cluster every node must have the same `[rust]` table, unless it is the
 default on all of them: see

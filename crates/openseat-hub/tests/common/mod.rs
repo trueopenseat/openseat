@@ -849,8 +849,12 @@ pub fn delete_spaces_at(port: u16, host: &str, token: &str) {
 /// helper's data directory is shared by the tests of a run, so the spaces
 /// of this one are deleted, and with them their units and their users.
 /// The Hub is started again for it if the test had stopped it. Never
-/// fails the test.
+/// fails the test. On `process` all of a test is in its own directory, and
+/// there is no host configuration that names units.
 pub fn delete_spaces(hub: &mut Hub) {
+    if test_backend() == TestBackend::Process {
+        return;
+    }
     let Some(token) = hub.stored_token("admin") else {
         eprintln!("NOTE: no administrator signed in on the profile `admin`; spaces are left");
         return;
@@ -1386,6 +1390,38 @@ impl Hub {
             child: None,
             host_data: None,
         }
+    }
+
+    /// Writes the operator's switch for uploaded programs, `[rust]
+    /// allow_binary`, at the end of the configuration, in place of the one
+    /// this wrote before. For the next start.
+    pub fn allow_uploads(&self, on: bool) {
+        const TABLE: &str = "\n[rust]\nallow_binary = ";
+        let config = std::fs::read_to_string(self.config_path()).unwrap();
+        let config = config.split(TABLE).next().unwrap();
+        std::fs::write(self.config_path(), format!("{config}{TABLE}{on}\n")).unwrap();
+    }
+
+    /// Makes an account with a server role, as the holder of the token
+    /// `admin`, and signs it in with the CLI as the profile of its name.
+    pub fn add_account(&self, admin: &str, name: &str, role: &str) {
+        let body = serde_json::json!({ "name": name, "role": role }).to_string();
+        let made = self.api("POST", "/api/v1/users", Some(admin), Some(&body));
+        assert_eq!(made.status, 201, "{}", made.text());
+        let otp = made.json()["one_time_password"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self.login(name, name, &otp, Some(ADMIN_PASSWORD), false)
+            .ok();
+    }
+
+    /// Makes a token that holds these entries alone, with `token`.
+    pub fn entry_token(&self, token: &str, entries: &[&str]) -> String {
+        let body = serde_json::json!({ "label": "entries", "scopes": entries }).to_string();
+        let made = self.api("POST", "/api/v1/tokens", Some(token), Some(&body));
+        assert_eq!(made.status, 201, "{}", made.text());
+        made.json()["value"].as_str().unwrap().to_owned()
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -1964,6 +2000,88 @@ pub fn typed_project(
     )
     .unwrap();
     dir
+}
+
+// ---------------------------------------------------- finished programs
+
+/// The path of a finished program in the bundles of the tests.
+pub const FINISHED: &str = "dist/hello";
+
+/// A finished program for a test that needs no answer of it: `true` of the
+/// machine, an ELF file that ends at once. `tail` comes after what the
+/// loader reads, so that two of them are two files.
+pub fn finished_program(tail: &str) -> Vec<u8> {
+    let mut program = std::fs::read("/usr/bin/true").expect("the machine has /usr/bin/true");
+    assert!(program.starts_with(b"\x7fELF"), "`true` is no ELF program");
+    program.extend_from_slice(tail.as_bytes());
+    program
+}
+
+/// Builds the fixture `rust-std` in `into` as its publisher would, on a
+/// machine of their own: with the toolchain of the tests and no part of
+/// the Hub. `hello` is what the program answers at `/`.
+pub fn built_by_its_publisher(
+    toolchain: &toolchain::TestToolchain,
+    into: &Path,
+    hello: &str,
+    is_static: bool,
+) -> Vec<u8> {
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/rust-std"),
+        into,
+    );
+    let main = into.join("src/main.rs");
+    let text = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(&main, text.replace("\"hello\"", &format!("{hello:?}"))).unwrap();
+    let bin = toolchain.cargo.parent().unwrap().display();
+    let mut build = Command::new(&toolchain.cargo);
+    build
+        .args(["build", "--frozen", "--offline", "--release"])
+        .current_dir(into)
+        .env_clear()
+        .env("PATH", format!("{bin}:/usr/bin:/bin"))
+        .env("HOME", into)
+        .env("CARGO_HOME", into.join("cargo-home"))
+        .env("RUSTC", &toolchain.rustc);
+    if is_static {
+        build.env("RUSTFLAGS", "-C target-feature=+crt-static");
+    }
+    let output = build.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::read(into.join("target/release/rust-std")).unwrap()
+}
+
+/// The project `space` with the finished program at [`FINISHED`] and no
+/// source, in a directory of its own.
+pub fn finished_project(hub: &Hub, space: &str, content_type: &str, program: &[u8]) -> PathBuf {
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    std::fs::write(dir.join(FINISHED), program).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        finished_project_file(space, content_type),
+    )
+    .unwrap();
+    dir
+}
+
+/// The project file of a space that brings the program [`FINISHED`].
+pub fn finished_project_file(space: &str, content_type: &str) -> String {
+    format!(
+        "schema_version = 1\n\n[space]\nname = \"{space}\"\ntype = \"{content_type}\"\n\n\
+         [runtime]\nbinary = \"{FINISHED}\"\n"
+    )
+}
+
+/// The SHA-256 of `bytes`, as the Hub writes it.
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Opens the Shiny application's WebSocket as a browser with these

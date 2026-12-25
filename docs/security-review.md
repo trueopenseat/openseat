@@ -1426,3 +1426,75 @@ left (`a_provider_that_drops_the_only_administrator_by_a_group_leaves_the_direct
     roles, within five seconds, and then reads those tokens again.
 *   **A narrow read** shows what its permissions name and no more; a shown
     token names only spaces the asking credential may open.
+
+## Uploaded programs (RS6)
+
+What was read: who may put a finished program into service, what the Hub
+checks of its file, and what is recorded. It was read by its author and by a
+separate automated review, and not yet by a person; the specification's request
+for a second reader is not met here.
+
+**What this is not.** The Hub cannot know what an uploaded program contains or
+does, and cannot tie it to any source. A program built from source is no safer
+to run, but its source is in the bundle and the build can be repeated. The
+sandbox protects the Hub, the host and other spaces in the same way in both
+cases. It does not protect the space's own secrets and data from its own
+program. The switch is no promise that the Hub runs no uploaded program: it is
+about the setting `[runtime] binary` of `rust` and `script-rust`, and about an
+operator's content type whose plan brings a program with `prebuilt_binary`. A
+compiled file of the bundle can also be started, in the same sandbox, by a
+script of another type, by a `rust` or `script-rust` program that the Hub built
+from source, and by the command of an operator's type that does not use
+`prebuilt_binary`. No check of this section sees that file, and no event names
+it.
+
+*   **One gate** is asked before anything of the program is read:
+    `may_put_in_service`. It asks the operator's switch
+    `rust.allow_binary`, then the credential of the request, then the account,
+    whose roles must give it `space.deploy` and `space.deploy_binary` in the
+    space at that moment. An answer that cannot be had refuses. The refusal is
+    `binary.not_allowed` and says which of them it is.
+*   **Who is asked** depends on the act:
+
+    | Act | The account | The credential |
+    | --- | --- | --- |
+    | A deployment by request | Who asks, at the request and again when the plan is made | The one of the request |
+    | A rollback | Who asks, at the request and again when it is carried out | The one of the request |
+    | A rebuild, a move to another backend | Who started it, not the owner: at the start, at the turn of the space and in the plan | The one that started it, asked at the start only, because it is not kept |
+    | Following a branch | Who set the source, at every push | None: there is no request |
+
+*   **What goes on.** A restart, a new instance and a change of settings or
+    secrets do not put a program into service and are not asked about. So a
+    space goes on when the switch is turned off or its owner loses the
+    permission. `openseat admin binaries` lists these spaces.
+*   **What is checked.** The Hub reads the headers of the file, with bounds,
+    and never runs it: a whole ELF program of 64 bits for the architecture of
+    the server, the loader of glibc or none, the glibc version it needs, and
+    that each library it names is there. What the loader would read from
+    another place than the one the headers name is refused. The test
+    `a_real_program_is_shown_with_all_its_loader_loads_or_refused` starts such
+    files under the machine's own kernel and loader.
+*   **What runs is what was checked.** The SHA-256 is stored with the version.
+    The file is hashed again while it is copied into the environment, and the
+    copy, which only the Hub can change, is checked once more. The first word
+    of the command must be that copy, `{env}/bin/<name>`. A version whose plan
+    has no result of the check is not started.
+*   **What is not checked.** Only the program's own file is. Libraries or
+    other files that it loads from its bundle, for example through
+    `LD_PRELOAD` in `[launch] env`, are not. Nor is another program that it
+    starts, from its bundle or downloaded while it runs. So the recorded
+    SHA-256 names the program that was started, not everything that runs. All
+    of it runs with the same rights as the program, so it gives its publisher
+    nothing more.
+*   **What is recorded.** `binary.deployed` and `binary.activated` (a rollback)
+    name the version, the SHA-256, the size, the architecture, the linking, the
+    glibc version, the account and the address of the request. Following and a
+    rebuild have no address. `binary.refused` has the code, at most once a
+    minute for each account.
+*   **In a cluster** no uploaded program is deployed or rolled back to, and no
+    role or token entry with `space.deploy_binary` is made, while a node is
+    alive whose release does not know them. The table `[rust]` must be alike on
+    every node, unless it is the default.
+
+Not run here: the tests of an uploaded program on the `systemd` backend
+(`tests/e2e_systemd_rust.rs`) need a host with systemd and the helper.

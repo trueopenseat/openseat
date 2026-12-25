@@ -1593,6 +1593,7 @@ part|e2e_hub_socket::g4_g5_a_viewers_token_and_when_it_stops|C46|the test speaks
 part|e2e_hub_socket::g6_g7_service_and_owner_tokens_and_the_spaces_own_state|C46|the test speaks on a Hub socket as the space's user
 part|e2e_hub_socket::a_run_of_an_unapproved_version_keeps_the_owners_token_from_every_run|C46|the test speaks on a Hub socket as the space's user
 part|e2e_hub_socket::an_instance_started_for_a_user_presents_its_viewers_identity_token|C46|the test speaks on a Hub socket as the space's user
+whole|e2e_rebuild::a_rebuild_skips_a_program_its_starter_may_not_deploy|RS-32|the uploaded program: this kind runs none until its own piece
 LIST
 }
 
