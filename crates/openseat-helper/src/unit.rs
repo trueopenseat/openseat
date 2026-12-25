@@ -100,6 +100,58 @@ pub struct Checked<'a> {
     pub inode: u64,
 }
 
+/// The `SyslogIdentifier` of every unit whose first program installs the
+/// filter of `project_filter`. A unit of a helper before that has none: it
+/// goes on without the filter after an upgrade, as the same user as the
+/// space's new units.
+pub const PROJECT_FILTER_MARK: &str = "openseat-project-filter";
+
+/// A volume a unit sees (GX-25). All of it was read or checked by the
+/// caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitVolume<'a> {
+    /// The volume's directory on the host, as the helper opened it.
+    pub dir: Checked<'a>,
+    /// Where the unit sees it.
+    pub target: &'a Path,
+    pub read_only: bool,
+    /// The volume's group, which the unit gets beside its own.
+    pub gid: u32,
+}
+
+impl UnitVolume<'_> {
+    /// The directory the unit must find at the target.
+    fn checked(&self) -> Checked<'_> {
+        Checked {
+            path: self.target,
+            ..self.dir
+        }
+    }
+}
+
+/// Adds the volumes of an instance or a run to its binds. Returns the
+/// property with their groups; a unit without volumes has none.
+fn mount_volumes(
+    volumes: &[UnitVolume<'_>],
+    read_only: &mut Vec<Bind>,
+    writable: &mut Vec<Bind>,
+) -> Option<Property> {
+    for volume in volumes {
+        let binds = if volume.read_only {
+            &mut *read_only
+        } else {
+            &mut *writable
+        };
+        binds.push(Bind {
+            source: path_text(volume.dir.path),
+            destination: path_text(volume.target),
+            optional: false,
+        });
+    }
+    let groups = volumes.iter().map(|volume| volume.gid.to_string());
+    (!volumes.is_empty()).then(|| prop("SupplementaryGroups", Value::List(groups.collect())))
+}
+
 /// The command line of a unit's first program: the helper itself, told
 /// which directories the unit must find mounted, and then what to do.
 fn checked_program(host: &Host, checked: &[Checked<'_>], rest: Vec<String>) -> Vec<String> {
@@ -351,6 +403,8 @@ pub const PROPERTIES: &[Since] = &[
     old("StandardErrorFileDescriptor"),
     old("StandardInputFileDescriptor"),
     old("StandardOutputFileDescriptor"),
+    old("SupplementaryGroups"),
+    old("SyslogIdentifier"),
     old("SystemCallArchitectures"),
     old("SystemCallErrorNumber"),
     old("SystemCallFilter"),
@@ -1070,9 +1124,16 @@ fn sandbox(
             "SystemCallFilter",
             Value::Filter {
                 allow: true,
-                names: vec!["@system-service".to_owned()],
+                // `seccomp`, which that set does not have, for the filter
+                // the unit's first program adds (`project_filter`). It
+                // gives a program nothing: a filter only ever takes calls
+                // away, and `prctl`, which the set has, does the same.
+                names: vec!["@system-service".to_owned(), "seccomp".to_owned()],
             },
         ),
+        // Says that the first program adds that filter. No line of the
+        // unit goes to the journal, so nothing else reads this.
+        prop("SyslogIdentifier", s(PROJECT_FILTER_MARK)),
         // Without the kernel's keyrings (`@system-service` has them): the
         // keyring of a user id is the kernel's, shared by every process of
         // the id, and outlives a space's units, so content must not reach
@@ -1152,6 +1213,7 @@ pub struct InstanceParams<'a> {
     pub command: &'a [String],
     pub limits: &'a Limits,
     pub network: Network,
+    pub volumes: &'a [UnitVolume<'a>],
 }
 
 /// The unit of an instance.
@@ -1165,10 +1227,12 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     if let Some(hub) = &p.hub_socket {
         extra.push(hub.path);
     }
-    let writable = vec![Bind::same(p.data.path), Bind::same(p.run_dir.path)];
+    let mut writable = vec![Bind::same(p.data.path), Bind::same(p.run_dir.path)];
 
     let name = host.prefix.instance_unit(p.instance_id);
     let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
+    let mut read_only = read_only_binds(&extra, resolv_conf.as_deref());
+    let groups = mount_volumes(p.volumes, &mut read_only, &mut writable);
 
     let mut launch = vec!["launch".to_owned(), "--".to_owned()];
     launch.extend(p.command.iter().cloned());
@@ -1176,6 +1240,7 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     // can write to.
     let mut checked = vec![p.bundle, p.environment, p.data, p.run_dir];
     checked.extend(p.hub_socket);
+    checked.extend(p.volumes.iter().map(UnitVolume::checked));
     let argv = checked_program(host, &checked, launch);
 
     let mut properties = vec![
@@ -1204,10 +1269,11 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     ];
     properties.extend(sandbox(
         p.user,
-        read_only_binds(&extra, resolv_conf.as_deref()),
+        read_only,
         writable,
         tmp_size(p.limits.memory.as_bytes()),
     ));
+    properties.extend(groups);
     properties.extend(limits(
         p.limits.cpu,
         p.limits.memory.as_bytes(),
@@ -1242,6 +1308,7 @@ pub struct RunParams<'a> {
     pub network: Network,
     pub loopback: bool,
     pub timeout: std::time::Duration,
+    pub volumes: &'a [UnitVolume<'a>],
 }
 
 /// The stop time of a run's unit, in microseconds
@@ -1309,9 +1376,12 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
         checked.push(dir);
     }
     checked.extend(p.hub_socket);
+    checked.extend(p.volumes.iter().map(UnitVolume::checked));
 
     let name = host.prefix.run_unit(p.instance_id);
     let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
+    let mut read_only = read_only_binds(&extra, resolv_conf.as_deref());
+    let groups = mount_volumes(p.volumes, &mut read_only, &mut writable);
     let mut launch = vec!["launch".to_owned(), "--".to_owned()];
     launch.extend(p.command.iter().cloned());
     let argv = checked_program(host, &checked, launch);
@@ -1358,7 +1428,7 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     properties.extend(
         sandbox(
             p.user,
-            read_only_binds(&extra, resolv_conf.as_deref()),
+            read_only,
             writable,
             tmp_size(p.limits.memory.as_bytes()),
         )
@@ -1367,6 +1437,7 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     );
     properties.push(prop("RemainAfterExit", Value::Bool(false)));
     properties.push(prop("TimeoutStopUSec", Value::U64(RUN_STOP_TIME_USEC)));
+    properties.extend(groups);
     properties.extend(limits(
         p.limits.cpu,
         p.limits.memory.as_bytes(),
@@ -2388,6 +2459,15 @@ mod tests {
         }
 
         fn unit(&self, network: Network, interpreter: &str) -> Unit {
+            self.unit_with(network, interpreter, &[])
+        }
+
+        fn unit_with(
+            &self,
+            network: Network,
+            interpreter: &str,
+            volumes: &[UnitVolume<'_>],
+        ) -> Unit {
             instance(
                 &host(),
                 &InstanceParams {
@@ -2406,6 +2486,7 @@ mod tests {
                     limits: &self.limits,
                     network,
                     hub_socket: None,
+                    volumes,
                 },
             )
         }
@@ -2468,6 +2549,7 @@ mod tests {
                 "LockPersonality",
                 "KeyringMode",
                 "SystemCallFilter",
+                "SyslogIdentifier",
                 "SystemCallFilter",
                 "SystemCallArchitectures",
                 "SystemCallErrorNumber",
@@ -2533,7 +2615,7 @@ mod tests {
             [
                 &Value::Filter {
                     allow: true,
-                    names: vec!["@system-service".into()]
+                    names: vec!["@system-service".into(), "seccomp".into()]
                 },
                 &Value::Filter {
                     allow: false,
@@ -2569,8 +2651,19 @@ mod tests {
             probe_unit(ProbeProfile::Instance(Network::Deny), None),
             probe_unit(ProbeProfile::Build, None),
         ];
+        // What the first program needs for its own filter (GX-29).
+        let allow = Value::Filter {
+            allow: true,
+            names: vec!["@system-service".into(), "seccomp".into()],
+        };
         for unit in units {
-            assert!(filters(&unit).contains(&&deny), "{}", unit.name);
+            assert_eq!(filters(&unit), [&allow, &deny], "{}", unit.name);
+            assert_eq!(
+                unit.get("SyslogIdentifier"),
+                Some(&Value::Str("openseat-project-filter".into())),
+                "{}",
+                unit.name
+            );
             assert_eq!(unit.get("SystemCallErrorNumber"), Some(&Value::I32(1)));
         }
     }
@@ -2724,6 +2817,10 @@ mod tests {
     /// The unit of a run of the fixture's instance id, with or without a
     /// network and a loopback interface.
     fn run_unit_of(network: Network, loopback: bool) -> Unit {
+        run_unit_with(network, loopback, &[])
+    }
+
+    fn run_unit_with(network: Network, loopback: bool, volumes: &[UnitVolume<'_>]) -> Unit {
         let fixture = Fixture::new();
         run(
             &host(),
@@ -2748,8 +2845,142 @@ mod tests {
                 network,
                 loopback,
                 timeout: std::time::Duration::from_secs(60),
+                volumes,
             },
         )
+    }
+
+    /// Two volumes of a unit: one to write to, one to read.
+    fn two_volumes() -> [UnitVolume<'static>; 2] {
+        [
+            UnitVolume {
+                dir: dir("/var/lib/openseat/volumes/systemd/one", 2049, 21),
+                target: Path::new("/mnt/shared"),
+                read_only: false,
+                gid: 70001,
+            },
+            UnitVolume {
+                dir: dir("/var/lib/openseat/volumes/systemd/two", 2050, 22),
+                target: Path::new("/mnt/lookup/tables"),
+                read_only: true,
+                gid: 70002,
+            },
+        ]
+    }
+
+    /// G-1: a unit without volumes is the one of before there were any.
+    /// Its properties are pinned by
+    /// `an_instance_unit_has_exactly_these_properties`; here, its binds,
+    /// its checked directories and that no group is added.
+    #[test]
+    fn a_unit_without_volumes_is_the_one_of_before() {
+        let instance = Fixture::new().unit(Network::Deny, "/usr/bin/python3.12");
+        let run = run_unit_of(Network::Deny, false);
+        for unit in [&instance, &run] {
+            assert!(!unit.names().contains(&"SupplementaryGroups"));
+            assert!(!format!("{unit:?}").contains("/mnt"), "{unit:?}");
+        }
+        let (bundle, env, data) = (
+            "2049:11:/var/lib/openseat/bundles/s/b",
+            "2049:12:/var/lib/openseat/envs/k",
+            "2049:13:/var/lib/openseat/spaces/s/data",
+        );
+        assert_eq!(
+            argv_of(&instance)[1..8],
+            [
+                "mounted",
+                bundle,
+                env,
+                data,
+                "25:14:/run/openseat/i/abcdefghijkl",
+                "--",
+                "launch"
+            ]
+        );
+        assert_eq!(
+            argv_of(&run)[1..7],
+            ["mounted", bundle, env, data, "--", "launch"]
+        );
+        let data = "/var/lib/openseat/spaces/s/data";
+        assert_eq!(
+            binds(&instance, "BindPaths"),
+            [data, "/run/openseat/i/abcdefghijkl"]
+        );
+        assert_eq!(
+            binds(&run, "BindPaths"),
+            [data, "/run/openseat/r/abcdefghijkl/result"]
+        );
+        let shown = binds(&instance, "BindReadOnlyPaths");
+        assert_eq!(shown.len(), 1 + SYSTEM_PATHS.len() + 2, "{shown:?}");
+    }
+
+    fn argv_of(unit: &Unit) -> Vec<String> {
+        match unit.get("ExecStartEx") {
+            Some(Value::Exec(commands)) => commands[0].argv.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// GX-25: a volume adds its bind, its group and its line in the list of
+    /// checked directories, and changes nothing else of a unit.
+    #[test]
+    fn a_unit_with_volumes() {
+        let volumes = two_volumes();
+        let interpreter = "/usr/bin/python3.12";
+        for (with, without) in [
+            (
+                Fixture::new().unit_with(Network::Deny, interpreter, &volumes),
+                Fixture::new().unit(Network::Deny, interpreter),
+            ),
+            (
+                run_unit_with(Network::Deny, false, &volumes),
+                run_unit_of(Network::Deny, false),
+            ),
+        ] {
+            let last = |name: &str| match with.get(name) {
+                Some(Value::Binds(binds)) => binds.last().cloned().unwrap(),
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(
+                last("BindPaths"),
+                Bind {
+                    source: "/var/lib/openseat/volumes/systemd/one".into(),
+                    destination: "/mnt/shared".into(),
+                    optional: false,
+                }
+            );
+            assert_eq!(
+                last("BindReadOnlyPaths"),
+                Bind {
+                    source: "/var/lib/openseat/volumes/systemd/two".into(),
+                    destination: "/mnt/lookup/tables".into(),
+                    optional: false,
+                }
+            );
+            assert_eq!(
+                with.get("SupplementaryGroups"),
+                Some(&Value::List(vec!["70001".into(), "70002".into()]))
+            );
+            assert_eq!(with.get("UMask"), Some(&Value::U32(0o007)));
+            // Without what was added, it is the unit without volumes.
+            let mut rest = with.clone();
+            rest.properties.retain(|p| p.name != "SupplementaryGroups");
+            for property in &mut rest.properties {
+                match &mut property.value {
+                    Value::Binds(binds) => {
+                        binds.pop();
+                    }
+                    Value::Exec(commands) if property.name == "ExecStartEx" => {
+                        let argv = &mut commands[0].argv;
+                        let end = argv.iter().position(|a| a == "--").unwrap();
+                        let added: Vec<String> = argv.drain(end - 2..end).collect();
+                        assert_eq!(added, ["2049:21:/mnt/shared", "2050:22:/mnt/lookup/tables"]);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(rest, without);
+        }
     }
 
     fn families_of(unit: &Unit) -> Vec<String> {
@@ -3720,6 +3951,7 @@ mod tests {
         for unit in [
             fixture.unit(Network::Allow, "/usr/bin/python3.12"),
             fixture.unit(Network::Deny, "/usr/bin/python3.12"),
+            fixture.unit_with(Network::Deny, "/usr/bin/python3.12", &two_volumes()),
             build,
             with_token,
             network(&host(), "openseat-i-abcdefghijkl.service").unwrap(),
@@ -3764,6 +3996,7 @@ mod tests {
             ("StandardOutputFileDescriptor", "h"),
             ("StandardErrorFileDescriptor", "h"),
             ("AppArmorProfile", "(bs)"),
+            ("SupplementaryGroups", "as"),
         ] {
             assert_eq!(
                 seen.get(name).map(String::as_str),
@@ -3779,6 +4012,7 @@ mod tests {
         let mut units = vec![
             fixture.unit(Network::Allow, "/usr/bin/python3.12"),
             fixture.unit(Network::Deny, "/opt/python/3.13.1/bin/python3"),
+            fixture.unit_with(Network::Deny, "/usr/bin/python3.12", &two_volumes()),
             network(&host(), "openseat-i-abcdefghijkl.service").unwrap(),
             network_removal(&host(), "openseat-i-abcdefghijkl.service").unwrap(),
             probe_unit(ProbeProfile::Instance(Network::Allow), Some(24)),

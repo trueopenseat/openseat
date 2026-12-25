@@ -120,8 +120,8 @@ struct Watcher {
 /// taking back has returned.
 const TAKE_BACK_WAIT: Duration = Duration::from_secs(5);
 
-/// How often the taking back of an earlier member's runs asks a store
-/// that does not answer.
+/// How often the taking up of runs, at a start or for an earlier member,
+/// asks a store that does not answer.
 const TAKE_BACK_TRIES: u32 = 6;
 
 tokio::task_local! {
@@ -841,16 +841,29 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Whether a run found at a start or after a rejoin is left as it is,
-    /// which is then remembered. One whose space cannot be read is taken
-    /// up as ever, but for the run of a deployment nothing here waits for:
-    /// that would be stopped, and is left instead. The run of a deployment
-    /// of this process is never left: only this process can end it.
-    async fn leave_run(&self, run: &Run) -> bool {
+    /// which is then remembered. One whose space's row cannot be decoded is
+    /// taken up as ever, but for the run of a deployment nothing here waits
+    /// for: that would be stopped, and is left instead. The run of a
+    /// deployment of this process is never left: only this process can end
+    /// it.
+    ///
+    /// A store that does not answer is asked `tries` times in all, and its
+    /// error is then the answer: a run left for that would be watched by
+    /// nothing until the next start.
+    async fn leave_run(&self, run: &Run, tries: u32) -> Result<bool> {
         let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
         let leave = if of_deployment && locked(&self.inner.jobs.versions).contains_key(&run.id) {
             false
         } else {
-            match self.left_to_newer(run.space_id).await {
+            let mut read = self.stored_left_to_newer(run.space_id).await;
+            for _ in 1..tries {
+                if !matches!(&read, Err(e) if !e.is_lasting()) {
+                    break;
+                }
+                tokio::time::sleep(crate::util::end_reread_wait()).await;
+                read = self.stored_left_to_newer(run.space_id).await;
+            }
+            match read {
                 Ok(true) => {
                     tracing::info!(
                         run = %run.id,
@@ -861,17 +874,26 @@ impl<S: Store + 'static> Deployer<S> {
                     true
                 }
                 Ok(false) => false,
-                Err(e) => {
+                Err(e) if e.is_corrupt() => {
                     if of_deployment {
                         tracing::warn!(
                             run = %run.id,
                             space = %run.space_id,
                             "the run of an interrupted deployment is left as it is, since its \
-                             space cannot be read: {}",
-                            e.message
+                             space cannot be read: {e}"
                         );
                     }
                     of_deployment
+                }
+                Err(e) => {
+                    let e = Error::from(e);
+                    return Err(Error::new(
+                        e.code,
+                        format!(
+                            "the space of run `{}` cannot be read: {}",
+                            run.id, e.message
+                        ),
+                    ));
                 }
             }
         };
@@ -881,7 +903,7 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             elsewhere.remove(&run.id);
         }
-        leave
+        Ok(leave)
     }
 
     /// Makes the run known to this process and returns what becomes
@@ -1746,7 +1768,9 @@ impl<S: Store + 'static> Deployer<S> {
             // A run of a space this release does not run, which a newer
             // member of this node left: neither watched, started nor
             // ended here. Its row and its unit stay for the newer release.
-            if self.leave_run(&run).await {
+            // While the store does not answer the start fails, as it does
+            // when it cannot read the list of runs.
+            if self.leave_run(&run, TAKE_BACK_TRIES).await? {
                 report.left.push(run.id);
                 continue;
             }
@@ -1827,14 +1851,29 @@ impl<S: Store + 'static> Deployer<S> {
             return report;
         };
         let mut resumed = ResumeReport::default();
+        let mut tries = TAKE_BACK_TRIES;
         for run in rows {
             if run.state != RunState::Running {
                 continue;
             }
             let was_carried = carried.remove(&run.id);
             // Left as it is, as at a start ([`Deployer::resume_runs`]).
-            if self.leave_run(&run).await {
-                continue;
+            match self.leave_run(&run, tries).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                // The store did not say, and is asked once for each run
+                // after this one. The run of a deployment nothing here
+                // waits for would be stopped: it stays as it is. At a
+                // start `resume_runs` comes next and looks at it again; a
+                // process that rejoins has no such run, since its own
+                // start ended them. Every other run is taken back.
+                Err(e) => {
+                    tracing::warn!("{}", e.message);
+                    tries = 1;
+                    if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback) {
+                        continue;
+                    }
+                }
             }
             if run.node_id == me.0 {
                 // The join already moved it to this member (the

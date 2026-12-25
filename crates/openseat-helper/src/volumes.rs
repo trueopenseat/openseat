@@ -28,7 +28,7 @@
 //! system has project quotas at all is read from `mountinfo`.
 
 use crate::deadline::run_limited;
-use crate::files::{self, FileError, VOLUME_MODE};
+use crate::files::{self, FileError, Owner, VOLUME_MODE};
 use crate::ids;
 use crate::log::{Event, Record};
 use crate::request::{Done, Helper, Policy, Refusal};
@@ -38,9 +38,10 @@ use crate::users;
 use openseat_types::helper_protocol::{HelperErrorCode, UnitState};
 use openseat_types::id::VolumeId;
 use openseat_types::paths::lexical;
+use openseat_types::spec::{VolumeMount, VolumeMountsError};
 use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -139,20 +140,71 @@ pub struct Measured {
 /// What requests about volumes hold while they work.
 #[derive(Debug, Default)]
 pub(crate) struct Work {
-    /// Held while a volume is made: two never choose the same project id.
+    /// Held while a volume is made, and while a removed one's group and
+    /// project are given back: two never choose the same project id, and no
+    /// removal takes away what a volume made meanwhile was given.
     making: Mutex<()>,
-    /// The volumes something is changing now.
-    busy: Mutex<HashSet<VolumeId>>,
+    /// The volumes a request works on now.
+    busy: Mutex<HashMap<VolumeId, Use>>,
     /// Held while a volume is measured: one at a time.
     measuring: Mutex<()>,
 }
 
-/// A volume taken by a request that changes it, until dropped.
+/// What requests do with a volume now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    /// One makes, changes or removes it, and no other request has it.
+    Change,
+    /// So many start units that mount it. Two spaces that share a volume
+    /// do not wait for each other.
+    Starts(u32),
+}
+
+/// A volume taken by a request, until dropped.
 struct Taken<'a>(&'a Work, VolumeId);
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        lock(&self.0.busy).remove(&self.1);
+        let mut busy = lock(&self.0.busy);
+        match busy.get_mut(&self.1) {
+            Some(Use::Starts(count)) if *count > 1 => *count -= 1,
+            _ => {
+                busy.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// A volume of a unit that is being started: open, and taken until the
+/// unit's process has the volume's group, which then keeps it
+/// ([`Volumes::remove`] looks for such processes). Without this, a removal
+/// and a new volume could give the group to other files in between.
+pub(crate) struct StartVolume<'a> {
+    source: PathBuf,
+    dir: OwnedFd,
+    gid: u32,
+    mount: &'a VolumeMount,
+    _taken: Taken<'a>,
+}
+
+impl StartVolume<'_> {
+    pub(crate) fn as_unit(&self) -> Done<unit::UnitVolume<'_>> {
+        Ok(unit::UnitVolume {
+            dir: crate::mounted::checked(&self.source, &self.dir)?,
+            target: &self.mount.target,
+            read_only: self.mount.read_only,
+            gid: self.gid,
+        })
+    }
+}
+
+impl From<VolumeMountsError> for Refusal {
+    fn from(error: VolumeMountsError) -> Self {
+        let code = match error {
+            VolumeMountsError::TooMany(_) => HelperErrorCode::VolumeTooMany,
+            VolumeMountsError::Target(_) => HelperErrorCode::VolumeTargetInvalid,
+        };
+        Self::new(code, error.to_string())
     }
 }
 
@@ -183,48 +235,48 @@ impl Default for QuotaTools {
     }
 }
 
-/// The device whose `mountinfo` line says that it is `device`, when it has
-/// project quotas and enforces them: XFS or ext4 with the option
-/// `prjquota` (XFS also has `pquota`). Otherwise what is missing.
-fn quota_device(mountinfo: &str, device: u64) -> Result<PathBuf, String> {
+/// The kind, the source and the options of the file system on `device`, by
+/// its `mountinfo` line.
+fn file_system(mountinfo: &str, device: u64) -> Option<(&str, &str, &str)> {
     let number = format!(
         "{}:{}",
         rustix::fs::major(device),
         rustix::fs::minor(device)
     );
-    for line in mountinfo.lines() {
+    mountinfo.lines().find_map(|line| {
         // `id parent major:minor root point options [fields] - type source
         // options of the file system`
-        let Some((mount, system)) = line.split_once(" - ") else {
-            continue;
-        };
+        let (mount, system) = line.split_once(" - ")?;
         if mount.split(' ').nth(2) != Some(number.as_str()) {
-            continue;
+            return None;
         }
         let mut fields = system.split(' ');
-        let (Some(kind), Some(source), Some(options)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if !matches!(kind, "ext4" | "xfs") {
-            return Err(format!("it is on {kind}; project quotas need XFS or ext4"));
-        }
-        if !options
-            .split(',')
-            .any(|o| matches!(o, "prjquota" | "pquota"))
-        {
-            return Err(format!(
-                "its file system ({kind}) is mounted without project quotas; mount it with \
-                 `prjquota`"
-            ));
-        }
-        if !source.starts_with("/dev/") {
-            return Err(format!("its file system has no device (`{source}`)"));
-        }
-        return Ok(source.into());
+        Some((fields.next()?, fields.next()?, fields.next()?))
+    })
+}
+
+/// The device whose `mountinfo` line says that it is `device`, when it has
+/// project quotas and enforces them: XFS or ext4 with the option
+/// `prjquota` (XFS also has `pquota`). Otherwise what is missing.
+fn quota_device(mountinfo: &str, device: u64) -> Result<PathBuf, String> {
+    let (kind, source, options) = file_system(mountinfo, device)
+        .ok_or_else(|| "its file system is not among the mounts".to_owned())?;
+    if !matches!(kind, "ext4" | "xfs") {
+        return Err(format!("it is on {kind}; project quotas need XFS or ext4"));
     }
-    Err("its file system is not among the mounts".to_owned())
+    if !options
+        .split(',')
+        .any(|o| matches!(o, "prjquota" | "pquota"))
+    {
+        return Err(format!(
+            "its file system ({kind}) is mounted without project quotas; mount it with \
+             `prjquota`"
+        ));
+    }
+    if !source.starts_with("/dev/") {
+        return Err(format!("its file system has no device (`{source}`)"));
+    }
+    Ok(source.into())
 }
 
 /// One line of `lsattr -dp`: `<id> <flags> <path>`. The path is the rest
@@ -310,6 +362,25 @@ impl QuotaTools {
             }
         }
         Ok(device)
+    }
+
+    /// Whether the open directory was given a hard quota: it has a project,
+    /// of whatever range. The mount options do not count: a file system
+    /// mounted without `prjquota` for now enforces the quota again later,
+    /// with the projects its files have then. XFS and ext4 always have the
+    /// device number of their mount, so one that is not among the mounts is
+    /// of another kind (btrfs).
+    fn is_hard(&self, dir: &OwnedFd) -> Result<bool, String> {
+        let stat = files::stat_fd(dir).map_err(|e| e.to_string())?;
+        let mounts = std::fs::read_to_string(&self.mountinfo)
+            .map_err(|e| format!("`{}` cannot be read: {e}", self.mountinfo.display()))?;
+        if !file_system(&mounts, stat.st_dev)
+            .is_some_and(|(kind, ..)| matches!(kind, "ext4" | "xfs"))
+        {
+            return Ok(false);
+        }
+        let projects = self.projects(dir, &["."])?;
+        Ok(projects.into_iter().any(|project| project != 0))
     }
 
     /// The lines of `lsattr` for `names` in the open directory: exactly one
@@ -688,18 +759,175 @@ impl Helper {
             root: open_kind_dir(&self.policy, false)?,
         })
     }
+
+    /// Opens the volumes of a start and takes each until the result is
+    /// dropped. Their groups get their records, which this node may not
+    /// have: another node of a cluster can have made the volume. `user` is
+    /// the space's.
+    pub(crate) fn volumes_of_start<'a>(
+        &'a self,
+        user: Owner,
+        mounts: &'a [VolumeMount],
+    ) -> Done<Vec<StartVolume<'a>>> {
+        if mounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let volumes = self.volumes()?;
+        let root = self.policy.layout.volumes_dir().join(KIND_DIR);
+        let mut opened = Vec::new();
+        let mut hard = false;
+        for mount in mounts {
+            let id = mount.volume_id;
+            let taken = volumes.take_for_start(id)?;
+            let (dir, gid) = volumes.open(id)?;
+            hard |= self.policy.quota_tools.is_hard(&dir).map_err(|why| {
+                Refusal::failed(format!(
+                    "whether volume {id} has a hard quota cannot be read, so nothing starts \
+                     with it: {why}"
+                ))
+            })?;
+            let _accounts = self.lock_accounts(&format!("writing the group of volume {id}"))?;
+            users::ensure_volume_group(&self.policy.userdb, self.policy.layout.prefix(), gid)
+                .map_err(Refusal::refused)?;
+            opened.push(StartVolume {
+                source: root.join(id.to_string()),
+                dir,
+                gid,
+                mount,
+                _taken: taken,
+            });
+        }
+        if hard {
+            self.refuse_a_way_out_of_a_quota(user)?;
+        }
+        Ok(opened)
+    }
+
+    /// Refuses the start of a unit with a hard quota while a program of the
+    /// space could get at its files without the filter of `project_filter`
+    /// (GX-29): through a unit that is starting, or as one of a helper from
+    /// before the filter.
+    fn refuse_a_way_out_of_a_quota(&self, user: Owner) -> Done<()> {
+        crate::project_filter::readable_by_others(&self.policy.host.launcher)
+            .map_err(Refusal::refused)?;
+        // An exited unit counts: what its program started may still run.
+        // A failed one does until its control group is seen to be empty:
+        // systemd gives up on a process it cannot end.
+        let mut left = None;
+        for record in self.systemd.every_unit()? {
+            if record.uid == Some(user.uid)
+                && !record.keeps_projects
+                && !(record.info.state == UnitState::Failed
+                    && self.has_no_process(&record.info.unit)?)
+            {
+                left = Some(record);
+                break;
+            }
+        }
+        match left {
+            None => Ok(()),
+            Some(record) => Err(Refusal::refused(format!(
+                "the unit `{}` of this space was started by an earlier version of the helper, \
+                 and its programs could leave the hard quota of the volume; restart the \
+                 space's instances and let its runs end, then ask again",
+                record.info.unit
+            ))),
+        }
+    }
+
+    /// Whether the kernel says that the control group of `unit` holds no
+    /// process, in itself or beneath. Not when that cannot be told.
+    fn has_no_process(&self, unit: &str) -> Done<bool> {
+        let Some(group) = self.systemd.control_group(unit)? else {
+            // systemd has forgotten the unit, so its group is gone.
+            return Ok(true);
+        };
+        let root = &self.policy.cgroup_dir;
+        // Only the unified hierarchy has this file at its top.
+        if group.is_empty() || !root.join("cgroup.controllers").exists() {
+            return Ok(false);
+        }
+        let events = root
+            .join(group.trim_start_matches('/'))
+            .join("cgroup.events");
+        Ok(match std::fs::read_to_string(events) {
+            Ok(text) => text.lines().any(|line| line == "populated 0"),
+            // systemd removes the group of a unit that has ended.
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+    }
+
+    /// Ends a unit with volumes whose start failed, and waits until it is
+    /// gone: systemd may still be about to run it.
+    pub(crate) fn end_failed_start(&self, unit: &str) {
+        drop(Ending(&*self.systemd, unit));
+    }
+
+    /// Stops the units of steps that a helper before this one left: it was
+    /// ended while it waited for them, and what they do now nobody checks.
+    /// For the start of the helper, before anything is served. Returns how
+    /// many there were.
+    pub fn sweep_volume_steps(&self) -> usize {
+        let units = match self.systemd.every_unit() {
+            Ok(units) => units,
+            Err(e) => {
+                self.log.write(&Record::new(
+                    Event::Failed,
+                    format!("left steps of volumes are not looked for: {e}"),
+                ));
+                return 0;
+            }
+        };
+        let start = self.policy.layout.prefix().kind_start('v');
+        let mut stopped = 0;
+        for unit in units.into_iter().map(|record| record.info.unit) {
+            let is_step = unit
+                .strip_prefix(start.as_str())
+                .and_then(|rest| rest.strip_suffix(".service"))
+                .is_some_and(|id| id.parse::<VolumeId>().is_ok());
+            if !is_step {
+                continue;
+            }
+            drop(Ending(&*self.systemd, &unit));
+            stopped += 1;
+            self.log.write(&Record {
+                subject: Some(unit),
+                ..Record::new(
+                    Event::Done,
+                    "stopped a step of a volume left by an earlier helper",
+                )
+            });
+        }
+        stopped
+    }
 }
 
-impl Volumes<'_> {
+impl<'a> Volumes<'a> {
     /// Takes the volume for a change. Busy while another request has it.
-    fn take(&self, id: VolumeId) -> Done<Taken<'_>> {
+    fn take(&self, id: VolumeId) -> Done<Taken<'a>> {
+        self.take_as(id, Use::Change)
+    }
+
+    /// Takes the volume for the start of a unit. Busy while a request
+    /// changes it.
+    fn take_for_start(&self, id: VolumeId) -> Done<Taken<'a>> {
+        self.take_as(id, Use::Starts(1))
+    }
+
+    fn take_as(&self, id: VolumeId, wanted: Use) -> Done<Taken<'a>> {
         let work = &self.helper.volume_work;
-        if !lock(&work.busy).insert(id) {
-            return Err(Refusal::new(
-                HelperErrorCode::Busy,
-                format!("another request works on volume {id}; ask again when it is done"),
-            ));
-        }
+        let mut busy = lock(&work.busy);
+        let now = match (busy.get(&id), wanted) {
+            (None, wanted) => wanted,
+            (Some(Use::Starts(count)), Use::Starts(_)) => Use::Starts(count + 1),
+            _ => {
+                return Err(Refusal::new(
+                    HelperErrorCode::Busy,
+                    format!("another request works on volume {id}; ask again when it is done"),
+                ));
+            }
+        };
+        busy.insert(id, now);
         Ok(Taken(work, id))
     }
 
@@ -736,12 +964,12 @@ impl Volumes<'_> {
             }),
             false => None,
         };
-        let gid = self.free_group(&root)?;
+        let gid = self.free_group(&root, self.root.is_some())?;
         // Until the step is done the directory is root's alone.
         let dir = match files::create_dir(&root, &name, Helper::ROOT, 0o700) {
             Ok(dir) => dir,
             Err(e) => {
-                self.forget_group(gid);
+                self.forget_group(&root, gid);
                 // Another node of a cluster was first.
                 return Err(match e {
                     FileError::Refused(_) => exists(),
@@ -760,7 +988,7 @@ impl Volumes<'_> {
                         .message
                         .push_str(&format!("; what was made of it is still there: {e}"));
                 }
-                self.forget_group(gid);
+                self.forget_group(&root, gid);
                 if let Some(quota) = quota {
                     self.release(&root, id, quota.project_id);
                 }
@@ -903,12 +1131,14 @@ impl Volumes<'_> {
         if let Some(removal) = files::remove_tree_until(root, &name, &until)? {
             self.helper.note_removal(&format!("volume {id}"), &removal);
         }
-        // Last: while the directory is there its group is the volume's.
+        // Last: while the directory is there its group is the volume's. And
+        // while no volume is made: one made since the directory went may
+        // have been given the group, and its record is not this removal's.
+        let _making = lock(&self.helper.volume_work.making);
         if let Some(gid) = gid {
-            self.forget_group(gid);
+            self.forget_group(root, gid);
         }
         if let Some(project) = project {
-            let _making = lock(&self.helper.volume_work.making);
             self.release(root, id, project);
         }
         Ok(true)
@@ -1016,14 +1246,17 @@ impl Volumes<'_> {
     /// The lowest group of `isolation.volume_gids` that nothing uses: no
     /// volume, no process (as its group or a supplementary one), no
     /// dynamic user, no record and no account or group of the host. Its
-    /// record is written, which keeps it.
-    fn free_group(&self, root: &OwnedFd) -> Done<u32> {
+    /// record is written, which keeps it. `was_there`: whether the directory
+    /// of volumes was there before this request. One it made itself says
+    /// nothing about the volumes there are: the file system that holds them
+    /// may not be mounted, so no record is taken for a left one.
+    fn free_group(&self, root: &OwnedFd, was_there: bool) -> Done<u32> {
         let policy = &self.helper.policy;
         let mut used: BTreeSet<u32> = files::entries(root)?
             .iter()
             .map(|(_, stat)| stat.st_gid)
             .collect();
-        {
+        if was_there {
             let _accounts = self
                 .helper
                 .lock_accounts("removing the groups of removed volumes")?;
@@ -1071,10 +1304,26 @@ impl Volumes<'_> {
         }
     }
 
-    /// Removes the record of a group whose volume is gone, also when the
-    /// lock on the accounts stays held: that is logged.
-    fn forget_group(&self, gid: u32) {
+    /// Removes the record of a group whose volume is gone, unless a volume
+    /// has it (one of another node, or one made since). Also when the lock
+    /// on the accounts stays held: that is logged. Call while no volume is
+    /// made.
+    fn forget_group(&self, root: &OwnedFd, gid: u32) {
         let policy = &self.helper.policy;
+        match files::entries(root) {
+            Ok(entries) => {
+                if entries
+                    .iter()
+                    .any(|(_, stat)| volume_group(policy, stat) == Some(gid))
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                self.note_failed(format!("the record of volume group {gid} stays: {e}"));
+                return;
+            }
+        }
         let _accounts = self
             .helper
             .lock_accounts(&format!("removing the group of volume group {gid}"))

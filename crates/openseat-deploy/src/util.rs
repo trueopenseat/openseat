@@ -28,7 +28,7 @@ pub(crate) const AFTER_UNAVAILABLE: std::time::Duration = std::time::Duration::f
 static END_REREAD_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The wait between the rereads of the row of an end that lost a
-/// conflict (C134(1)).
+/// conflict (C134(1)), and of the space of a run found at a start.
 pub(crate) fn end_reread_wait() -> std::time::Duration {
     match END_REREAD_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => AFTER_UNAVAILABLE,

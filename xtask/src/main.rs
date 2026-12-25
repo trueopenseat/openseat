@@ -131,6 +131,9 @@ const RESTRICTED: &[(&str, &[&str])] = &[
     // PAM (S3C-11): links the host's libpam; only the root program
     // `openseat-pam` calls it.
     ("nonstick", &["openseat-pam"]),
+    // The filter of the units' first program (GX-29): only the helper
+    // installs one.
+    ("seccompiler", &["openseat-helper"]),
 ];
 
 /// Workspace crates whose normal and build dependencies may be only the

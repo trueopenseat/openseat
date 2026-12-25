@@ -868,6 +868,27 @@ rotate-keys` seals the new tables' secrets again, and a database copy and a
 backup carry them. Not reversible by the Hub itself: restore the backup
 taken before the upgrade to go back.
 
+### Units that are going, and volumes with a hard quota (galaxies GX3)
+
+Every program of an instance, a run or a build is now refused the calls
+that change the project of a file: with them it could leave the hard quota
+of a volume. The first program of a unit installs this refusal, so a unit
+that an earlier helper started goes on without it. While such a unit of a
+space is there, the helper starts nothing of that space with a volume that
+has a hard quota; the error names the unit and says to restart the space's
+instances. Restart them after the upgrade, before you give the space such a
+volume. A run ends by itself. Volumes whose quota is only measured, and
+spaces without volumes, are not held back. A unit of another space that an
+earlier helper started can still charge its own files to a volume, so
+restart the instances of every space of the node before the first volume
+with a hard quota is used.
+
+The program `/usr/lib/openseat/openseat-helper` now has mode 0711: everybody
+may run it and only root may read it. The package sets this. If you install
+the program by other means, set the same mode: the helper starts no unit
+with a volume of a hard quota while others than root may read its program,
+and the error says so.
+
 ## A rolling upgrade across one release (stage 5, piece 5.2e2)
 
 A cluster is upgraded one node at a time, and across one release only:

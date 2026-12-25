@@ -438,6 +438,14 @@ async fn a_name_that_cannot_be_read_after_the_write_does_not_lose_the_change() {
         .unwrap();
     assert_eq!(store.fired("role"), 1);
     assert_eq!(hub.events.count("group.role_changed"), 2);
+    assert_eq!(
+        hub.events.details("group.role_changed")[1],
+        serde_json::json!({
+            "group": "team",
+            "role_old": { "key": "publisher", "name": null },
+            "role_new": { "key": "viewer", "name": "viewer" },
+        })
+    );
     // With the members, in one write.
     store.arm("role", 1);
     auth.update_group_with_role(
