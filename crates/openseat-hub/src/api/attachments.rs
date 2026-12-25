@@ -1,7 +1,7 @@
 //! Attaching integrations to spaces, the owner's approval and viewers'
 //! grants (stage 2b, milestone 2b.3).
 
-use super::{ApiResult, Caller, Json, no_content, ok, owned_elsewhere, owner_name, user_name};
+use super::{ApiResult, Caller, Json, changed_elsewhere, no_content, ok, owner_out, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -46,7 +46,7 @@ pub async fn grant_out(app: &App, g: &model::Grant) -> ApiResult<Grant> {
     Ok(Grant {
         id: g.id.to_string(),
         space: space.map(|s| s.name.to_string()).unwrap_or_default(),
-        owner: owner_name(app, g.owner).await,
+        owner: owner_out(app, g.owner).await?.0,
         integration: integration.map(|i| i.name).unwrap_or_default(),
         account,
         account_id: g.account_id.clone(),
@@ -202,8 +202,7 @@ pub async fn attach_noting(
                 )));
             }
             let Some(owner) = space.owner.user() else {
-                // GX0: A5. Nobody's account stands behind the space.
-                return Err(owned_elsewhere(&space).into());
+                return Err(changed_elsewhere(&space).into());
             };
             let connected = app
                 .store

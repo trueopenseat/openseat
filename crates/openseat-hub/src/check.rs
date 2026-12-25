@@ -128,6 +128,25 @@ impl DbRead {
             .collect())
     }
 
+    /// The names of the accounts that start with this text.
+    async fn accounts_named(&self, prefix: &str) -> Result<Vec<String>, String> {
+        use openseat_store::repo::UserRepo;
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_accounts_named(path, prefix)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let users = self.store()?.list_users().await;
+        let mut names: Vec<String> = users
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|user| user.name)
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
     /// The kind of the address of a space with this value, if there is
     /// one.
     async fn address_kind(&self, value: &str) -> Result<Option<String>, String> {
@@ -660,6 +679,24 @@ async fn check_group_roles(out: &mut String, config: &HubConfig, db: &DbRead, pr
     for group in groups {
         *problems += 1;
         let _ = writeln!(out, "roles: PROBLEM: {}", group_admin_line(&group));
+    }
+}
+
+/// The `accounts:` lines: an account with a name that the API shows as the
+/// owner of a galaxy's space. No new account gets one; an older release let
+/// it be made. It is no problem to fix before the start.
+async fn check_account_names(out: &mut String, db: &DbRead) {
+    let prefix = openseat_types::galaxies::OWNER_PREFIX;
+    let Ok(names) = db.accounts_named(prefix).await else {
+        return;
+    };
+    for name in names {
+        let _ = writeln!(
+            out,
+            "accounts: WARNING: the account `{}` is named like a galaxy that owns a space. Make \
+             an account with another name for the person, and delete this one.",
+            name.escape_debug()
+        );
     }
 }
 
@@ -2726,6 +2763,7 @@ async fn report_and_identity(
 
     check_sign_in(&mut out, config, &db, &mut problems).await;
     check_group_roles(&mut out, config, &db, &mut problems).await;
+    check_account_names(&mut out, &db).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;
     check_notifications(&mut out, config);

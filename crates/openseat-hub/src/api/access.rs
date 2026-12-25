@@ -35,6 +35,7 @@ pub(super) async fn access_out(
     rules: Vec<model::AccessRule>,
 ) -> ApiResult<Access> {
     let mut listed = Vec::with_capacity(rules.len());
+    let mut galaxy_bound = Vec::new();
     for rule in rules {
         let (principal_kind, principal) = match rule.principal {
             Principal::User(id) => (
@@ -48,16 +49,25 @@ pub(super) async fn access_out(
         };
         // A rule whose user or group went away meanwhile grants nothing.
         if let Some(principal) = principal {
-            listed.push(AccessRule {
+            // A rule bound to a galaxy gives nothing in this release, so it
+            // is shown apart from those that do.
+            let list = if rule.galaxy_bound {
+                &mut galaxy_bound
+            } else {
+                &mut listed
+            };
+            list.push(AccessRule {
                 principal_kind,
                 principal,
                 role: space_name(app, rule.role)?,
             });
         }
     }
-    listed.sort_by(|a, b| {
-        (a.principal_kind as u8, &a.principal).cmp(&(b.principal_kind as u8, &b.principal))
-    });
+    for list in [&mut listed, &mut galaxy_bound] {
+        list.sort_by(|a, b| {
+            (a.principal_kind as u8, &a.principal).cmp(&(b.principal_kind as u8, &b.principal))
+        });
+    }
     // The server roles whose every-space role reaches this space.
     let every_space_roles = app
         .auth
@@ -69,8 +79,7 @@ pub(super) async fn access_out(
     Ok(Access {
         visibility: space.visibility,
         rules: listed,
-        // GX2: C4 lists the rules bound to a galaxy.
-        galaxy_bound: Vec::new(),
+        galaxy_bound,
         every_space_roles,
         revision: space.revision,
     })

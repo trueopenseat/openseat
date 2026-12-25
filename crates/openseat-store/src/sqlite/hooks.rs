@@ -48,6 +48,20 @@ fn params_text(params: &Option<Map<String, Json>>) -> Option<String> {
 
 const HOOK: &str = "SELECT * FROM space_hooks WHERE id = ?";
 
+/// `refuse_elsewhere` for a write that names a hook alone: it reads whose
+/// space the hook is of. A hook that is not there is the write's to answer.
+async fn refuse_hook_elsewhere(conn: &mut sqlx::SqliteConnection, id: HookId) -> StoreResult<()> {
+    let space: Option<String> = sqlx::query_scalar("SELECT space_id FROM space_hooks WHERE id = ?")
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    match space {
+        Some(space) => super::spaces::refuse_elsewhere(conn, &space).await,
+        None => Ok(()),
+    }
+}
+
 impl HookRepo for SqliteStore {
     async fn insert_hook(&self, hook: &SpaceHook, max_run_hooks: u32) -> StoreResult<HookMade> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -169,6 +183,7 @@ impl HookRepo for SqliteStore {
         rotation: &HookRotation,
     ) -> StoreResult<Option<SpaceHook>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        refuse_hook_elsewhere(&mut tx, id).await?;
         // A run hook's secret is a hash and a push hook's is sealed: the
         // rotation's own shape must be the hook's kind.
         let changed = execute(
@@ -199,6 +214,7 @@ impl HookRepo for SqliteStore {
 
     async fn delete_hook(&self, id: HookId) -> StoreResult<Option<SpaceHook>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        refuse_hook_elsewhere(&mut tx, id).await?;
         let stored = fetch_opt(sqlx::query(HOOK).bind(id.to_string()), &mut *tx, hook_from).await?;
         if stored.is_some() {
             execute(
@@ -217,6 +233,8 @@ impl HookRepo for SqliteStore {
         hour: Millis,
         limit: u32,
     ) -> StoreResult<HookCounted> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        refuse_hook_elsewhere(&mut tx, id).await?;
         let counted: Option<i64> = sqlx::query_scalar(
             "UPDATE space_hooks SET
                 window_count = CASE WHEN window_hour < ?1 THEN 1 ELSE window_count + 1 END,
@@ -227,15 +245,16 @@ impl HookRepo for SqliteStore {
         .bind(hour)
         .bind(id.to_string())
         .bind(i64::from(limit))
-        .fetch_optional(&self.writer)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_error)?;
         if let Some(count) = counted {
+            tx.commit().await.map_err(map_error)?;
             return Ok(HookCounted::Counted { count });
         }
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM space_hooks WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.writer)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_error)?;
         Ok(if exists.is_some() {
@@ -292,6 +311,7 @@ impl HookRepo for SqliteStore {
     }
 
     async fn request_poll(&self, space: SpaceId, now: Millis) -> StoreResult<PollMarked> {
+        self.refuse_elsewhere(space).await?;
         // Neither column is part of the source's revision (C23): this
         // statement never writes it.
         let changed = execute(

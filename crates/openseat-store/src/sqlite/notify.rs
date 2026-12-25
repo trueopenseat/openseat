@@ -402,6 +402,7 @@ impl NotifyRepo for SqliteStore {
         now: Millis,
     ) -> StoreResult<NotifyEnqueued> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
         let enqueued = enqueue_made_in(
             &mut tx,
             space,

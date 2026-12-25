@@ -6834,6 +6834,29 @@ mod of_a_galaxy {
                 assert!(error.message.contains("starts with `galaxy:`"), "{error:?}");
             }
         }
+        // A name that only looks like one of these holds a character
+        // that no name may hold, so it is refused too: another case, a space before
+        // it, a letter of another script, a colon of full width.
+        for name in [
+            "Galaxy:x",
+            "GALAXY:x",
+            " galaxy:x",
+            "\u{a0}galaxy:x",
+            "\u{200b}galaxy:x",
+            "g\u{430}laxy:x",
+            "galaxy\u{ff1a}x",
+            "galaxy\u{a789}x",
+        ] {
+            let refused = [
+                hub.auth.create_user(&adm, name, None, role).await.err(),
+                hub.auth.check_new_user(&adm, name, role).await.err(),
+                hub.auth.insert_user(name, None, role).await.err(),
+            ];
+            for error in refused {
+                let error = error.unwrap_or_else(|| panic!("{name:?} is accepted"));
+                assert_eq!(error.code, ErrorCode::RequestInvalid, "{name:?}");
+            }
+        }
         for name in ["galaxy", "galaxy-x"] {
             hub.auth.check_new_user(&adm, name, role).await.unwrap();
             let made = hub.auth.create_user(&adm, name, None, role).await.unwrap();

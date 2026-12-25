@@ -919,6 +919,7 @@ pub fn route(name: &str) -> SpaceRoute {
         allowed_origins: Vec::new(),
         pass_authorization: false,
         connect_identity: false,
+        elsewhere: false,
     }
 }
 
