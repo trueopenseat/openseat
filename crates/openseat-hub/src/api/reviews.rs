@@ -1935,6 +1935,7 @@ pub async fn create(
                         space.id,
                         caller.user_id(),
                         *version,
+                        *keep_settings,
                         &super::asked(&caller, &space.name),
                     )
                     .await?;

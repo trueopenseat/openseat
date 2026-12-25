@@ -600,7 +600,11 @@ impl<S: Store + 'static> Deployer<S> {
                             // as one. Following and a rebuild are refused in
                             // the plan, where their failure is recorded.
                             if trigger == DeploymentTrigger::Request
-                                && uploaded::names_one(&project)
+                                && uploaded::names_one(
+                                    &inner.registry,
+                                    &space.content_type,
+                                    &project,
+                                )
                             {
                                 self.may_put_in_service(&space, user, &asked).await?;
                             }
@@ -1341,7 +1345,12 @@ impl<S: Store + 'static> Deployer<S> {
             },
             self.restore(&space, &planned, &bundle_dir, &run.log),
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            if uploaded::is_uploaded(&planned.plan) {
+                self.file_refused(space.id, (run.row.user_id, &run.asked), e);
+            }
+        })?;
 
         self.enter(run, DeploymentState::Starting).await?;
         // From here to the end nothing else changes what the space runs.
@@ -1603,7 +1612,7 @@ impl<S: Store + 'static> Deployer<S> {
         check_project(space, &project)?;
         // Before the type looks at the bundle: whoever may not put a
         // program into service learns nothing about the file.
-        let named = uploaded::names_one(&project);
+        let named = uploaded::names_one(&inner.registry, &space.content_type, &project);
         if named {
             self.may_put_in_service(space, by, &credential).await?;
         }

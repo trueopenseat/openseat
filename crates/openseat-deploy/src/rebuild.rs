@@ -1279,6 +1279,8 @@ impl<S: Store + 'static> Deployer<S> {
                     &space,
                     rebuild.include_owner_integrations,
                     by,
+                    // The credential is asked once, when the rebuild starts:
+                    // it is not kept. The account is asked at each turn.
                     &Asked::by_the_hub(),
                 )
                 .await?
@@ -1364,6 +1366,7 @@ impl<S: Store + 'static> Deployer<S> {
                     source,
                     DeploymentTrigger::Rebuild,
                     true,
+                    // As above: the plan asks the account alone.
                     Asked::by_the_hub(),
                 )
                 .await;

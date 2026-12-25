@@ -17,7 +17,7 @@ use openseat_dispatch::InstanceState;
 use openseat_store::model::{
     Change, ChangeState, Deployment, DeploymentState, EnvironmentKind, Integration, NodeId, Source,
 };
-use openseat_store::repo::{DeploymentRepo, IntegrationRepo, MemberRepo, RunRepo};
+use openseat_store::repo::{DeploymentRepo, IntegrationRepo, MemberRepo, RunRepo, SpaceRepo};
 use openseat_store::testing_postgres::StoreAt;
 use openseat_types::api::integrations::{IntegrationKind, Template};
 use openseat_types::api::rebuilds::{
@@ -70,6 +70,28 @@ def plan(ctx):
     DefinitionSource::new(format!("{name}.star"), text)
 }
 
+/// The operator's job type `name`.
+fn operators_job(name: &str, environment: &str, command: &str) -> DefinitionSource {
+    let text = format!(
+        r#"
+content_type(
+    name = "{name}", api_version = 1, definition_version = "1.0.0",
+    kind = "job", settings = {{}},
+)
+
+def detect(bundle):
+    return None
+
+def plan(ctx):
+    return job_plan(
+        environment = {environment},
+        run = run(command = ["{command}"]),
+    )
+"#
+    );
+    DefinitionSource::new(format!("{name}.star"), text)
+}
+
 fn types() -> Registry {
     let program = "prebuilt_binary(path = \"dist/hello\")";
     let built = "rust_cargo(lockfile = \"Cargo.lock\", bin = \"rust-std\", profile = \"release\")";
@@ -89,6 +111,17 @@ fn types() -> Registry {
                 include_str!("../../openseat-content/builtin/script-python.star"),
             ),
             operators("mine", program, "{env}/bin/hello"),
+            // It has a setting of its own that is named `binary`.
+            DefinitionSource::new(
+                "own-setting.star",
+                operators("own-setting", built, "{env}/bin/rust-std")
+                    .text
+                    .replace(
+                        "settings = {}",
+                        "settings = {\"binary\": setting(type = \"string\", default = \"none\")}",
+                    ),
+            ),
+            operators_job("job-other", program, "{env}/bin/other"),
             operators("mine-built", built, "{env}/bin/rust-std"),
             operators("other-file", program, "{bundle}/dist/other"),
             operators("other-name", program, "{env}/bin/other"),
@@ -931,7 +964,7 @@ async fn an_older_member_refuses_the_kind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plan_that_starts_another_file_than_its_program_is_refused() {
     let (hub, _) = hub().await;
-    for content_type in ["other-file", "other-name"] {
+    for content_type in ["other-file", "other-name", "job-other"] {
         let space = new_space(&hub, content_type, content_type).await;
         let own = bundle(&hub, (space, content_type, content_type), false, &elf("")).await;
         let ended = deploy_as(&hub, space, own, hub.user).await;
@@ -979,11 +1012,18 @@ async fn a_link_or_a_file_changed_after_its_check_is_refused() {
         } else {
             std::fs::write(file, elf("another program")).unwrap();
         }
+        // More than a minute after the last refusal: this one is recorded.
+        hub.clock.advance(Duration::from_secs(61));
+        let refusals = hub.events.kinds("binary.refused").len();
         hub.backend.hold_prepare(false);
         let ended = hub.finish(begun.id).await;
         let refused = error_of(&hub, &ended);
         assert_eq!(refused.code, ErrorCode::RequestInvalid, "{what}: {refused}");
         assert!(refused.message.contains("changed"), "{what}: {refused}");
+        assert_eq!(hub.events.kinds("binary.refused").len(), refusals + 1);
+        let event = hub.events.last("binary.refused").unwrap();
+        assert_eq!(event.reason, Some(ErrorCode::RequestInvalid));
+        assert_eq!(event.actor_id, Some(hub.user));
     }
     assert!(hub.store.list_versions(space).await.unwrap().is_empty());
     assert!(hub.events.kinds("binary.deployed").is_empty());
@@ -1082,7 +1122,11 @@ async fn a_change_of_a_version_that_no_hub_checked_starts_nothing() {
     assert!(hub.store.secret(space, "KEY").await.unwrap().is_none());
     let secret = hub.deployer.set_secret(space, hub.user, "KEY", "v", true);
     let message = failed(secret.await.unwrap()).await;
-    assert!(message.contains("keep the old values"), "{message}");
+    assert!(
+        message.contains("is stored, but the space could not be given it")
+            && message.contains("new ones may start, with the old values"),
+        "{message}"
+    );
     assert!(hub.store.secret(space, "KEY").await.unwrap().is_some());
     assert_eq!(hub.starts(), starts, "nothing was started");
 }
@@ -1107,4 +1151,232 @@ async fn a_job_whose_environment_alone_says_it_was_uploaded_is_not_run() {
     assert_eq!(refused.unwrap_err().code, ErrorCode::PlanToolUnavailable);
     let runs = hub.store.list_runs(space, None, 10).await.unwrap();
     assert!(runs.is_empty(), "{runs:?}");
+}
+
+/// `[launch] command` of a project file.
+fn launch(command: &[&str]) -> String {
+    format!("\n[launch]\ncommand = {}\n", serde_json::json!(command))
+}
+
+/// Uploads a program with this text at the end of its project file.
+async fn bundle_with(hub: &Hub, space: SpaceId, binary: bool, more: &str) -> BundleId {
+    let project = project_of("sales", "rust", binary) + more;
+    let program = elf(more);
+    let main = format!("{MAIN_RS}\n// {}\n", sha256(&program));
+    let files: Vec<(&str, &[u8])> = vec![
+        ("openseat.toml", project.as_bytes()),
+        ("Cargo.toml", CARGO_TOML.as_bytes()),
+        ("Cargo.lock", CARGO_LOCK.as_bytes()),
+        ("src/main.rs", main.as_bytes()),
+        ("dist/hello", &program),
+        ("dist/other", &program),
+    ];
+    hub.deployer
+        .bundles()
+        .store_archive(space, &packed(&files), hub.now())
+        .await
+        .unwrap()
+        .bundle
+        .id
+}
+
+/// The commands that replace the plan's and start something else.
+const OTHERS: [&[&str]; 4] = [
+    &["{bundle}/dist/other"],
+    &["{bundle}/dist/hello"],
+    &["{env}/bin/../bin/hello"],
+    &["/usr/bin/env", "{env}/bin/hello"],
+];
+
+/// The space's own command replaces the plan's: it too must start the file
+/// that was checked, and may only add arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_command_of_the_project_starts_the_program_or_is_refused() {
+    let (hub, _) = hub().await;
+    let space = new_space(&hub, "sales", "rust").await;
+    for other in OTHERS {
+        let own = bundle_with(&hub, space, true, &launch(other)).await;
+        let ended = deploy_as(&hub, space, own, hub.user).await;
+        let refused = error_of(&hub, &ended);
+        let code = ErrorCode::PlanInvalidProjectFile;
+        assert_eq!(refused.code, code, "{other:?}: {refused}");
+        assert!(refused.message.contains("`{env}/bin/hello`"), "{refused}");
+    }
+    assert_eq!(hub.backend.prepares_begun(), 0, "nothing was copied");
+    assert_eq!(hub.starts(), 0);
+    let more = launch(&["{env}/bin/hello", "--listen", "{socket}"]);
+    let own = bundle_with(&hub, space, true, &more).await;
+    assert_eq!(deploy_as(&hub, space, own, hub.user).await.error_code, None);
+    let ready = hub.instances(space, InstanceState::Ready);
+    let spec = hub.spec_of(&ready[0]);
+    let program = spec.env_path.join("bin/hello");
+    assert_eq!(spec.command[0], program.to_str().unwrap());
+    assert_eq!(spec.command[1], "--listen");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_change_may_not_start_another_file() {
+    let (hub, _) = hub().await;
+    let space = two_versions(&hub, true).await;
+    let before = hub.reload(space).await;
+    let starts = hub.starts();
+    let with = |command: &[&str]| {
+        let mut settings = before.settings.clone();
+        settings.launch.command = Some(command.iter().map(|c| (*c).to_owned()).collect());
+        hub.deployer
+            .change_settings(space, hub.user, settings, None, false)
+    };
+    for other in OTHERS {
+        let refused = with(other).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SettingsInvalid, "{other:?}");
+        assert!(refused.message.contains("`{env}/bin/hello`"), "{refused}");
+    }
+    let after = hub.reload(space).await;
+    assert_eq!(
+        (&after.settings, after.revision),
+        (&before.settings, before.revision)
+    );
+    let changes = hub.store.list_changes(space, None, 10).await.unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(hub.starts(), starts);
+    // More arguments are fine.
+    let outcome = with(&["{env}/bin/hello", "--verbose"]).await.unwrap();
+    let SettingsOutcome::Change(change) = outcome else {
+        panic!("another command replaces the instances")
+    };
+    hub.succeeded(&change).await;
+}
+
+/// The space `sales` whose version 1 brings a program and whose version 2,
+/// a built one, serves with a command of the space's own.
+async fn built_with_a_command(hub: &Hub, command: &str) -> SpaceId {
+    let space = new_space(hub, "sales", "rust").await;
+    for (binary, more) in [(true, String::new()), (false, launch(&[command]))] {
+        let own = bundle_with(hub, space, binary, &more).await;
+        let ended = deploy_as(hub, space, own, hub.user).await;
+        assert_eq!(ended.error_code, None);
+    }
+    space
+}
+
+async fn roll_back_keeping(hub: &Hub, space: SpaceId, keep: bool) -> Result<Change> {
+    hub.deployer
+        .activate_version(space, hub.user, 1, keep, by_a_person())
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_that_keeps_another_command_is_refused_at_the_request() {
+    let (hub, _) = hub().await;
+    let space = built_with_a_command(&hub, "{bundle}/dist/other").await;
+    let starts = hub.starts();
+    let refused = roll_back_keeping(&hub, space, true).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::SettingsInvalid, "{refused}");
+    let changes = hub.store.list_changes(space, None, 10).await.unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(hub.starts(), starts);
+    // With the settings of the version it goes.
+    let change = roll_back_keeping(&hub, space, false).await.unwrap();
+    hub.succeeded(&change).await;
+}
+
+/// Says yes, and at the first question stores another command in the space:
+/// after the request read the space, and before the change is applied.
+struct ChangesTheCommand {
+    store: Arc<TestStore>,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl MayDeployBinary for ChangesTheCommand {
+    fn may_deploy_binary(
+        &self,
+        _user: UserId,
+        space: SpaceId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<BinaryMay>> + Send + '_>> {
+        Box::pin(async move {
+            let mut stored = self.store.space(space).await.unwrap().unwrap();
+            // Asked for the rollback, and not for the first deployment.
+            if stored.active_version_id.is_some()
+                && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                stored.settings.launch.command = Some(vec!["{bundle}/dist/other".into()]);
+                self.store.update_space(&stored).await.unwrap();
+            }
+            Some(BinaryMay::Yes)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_that_keeps_a_command_set_meanwhile_is_refused_when_applied() {
+    let hub = Hub::with_types(with_switch(true), types()).await;
+    hub.deployer
+        .set_may_deploy_binary(Arc::new(ChangesTheCommand {
+            store: hub.store.clone(),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }));
+    let space = built_with_a_command(&hub, "{env}/bin/hello").await;
+    let serving = hub.active_version(space).await;
+    let starts = hub.starts();
+    let change = roll_back_keeping(&hub, space, true).await.unwrap();
+    let ended = hub.finish_change(&change).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::SettingsInvalid));
+    assert_eq!(hub.active_version(space).await.id, serving.id);
+    assert_eq!(hub.starts(), starts);
+}
+
+/// `binary` is a word anybody may use for a setting: only the built-in Rust
+/// types take it for a program (the design lead's decision M1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setting_named_binary_of_another_type_is_no_program() {
+    let hub = Hub::with_types(with_switch(false), types()).await;
+    let asks = Asks::new();
+    hub.deployer.set_may_deploy_binary(asks.clone());
+    let space = new_space(&hub, "tool", "own-setting").await;
+    let own = bundle(&hub, (space, "tool", "own-setting"), true, &elf("")).await;
+    assert_eq!(deploy_as(&hub, space, own, hub.user).await.error_code, None);
+    // A space without a type goes by the project file: `rust` asks at the
+    // request, the operator's type does not.
+    let untyped = new_space(&hub, "sales", "").await;
+    let rust = bundle(&hub, (untyped, "sales", "rust"), true, &elf("")).await;
+    let refused = hub
+        .deployer
+        .create_deployment(untyped, rust, hub.user, false)
+        .await
+        .unwrap_err();
+    assert_not_allowed(&refused, "rust.allow_binary");
+    let events = hub.events.kinds("binary.").len();
+    let own = bundle(&hub, (untyped, "sales", "own-setting"), true, &elf("")).await;
+    let ended = deploy_as(&hub, untyped, own, hub.user).await;
+    assert_eq!(ended.error_code, None);
+    assert_eq!(hub.events.kinds("binary.").len(), events);
+    // The Python type has no such setting, and says so.
+    let space = new_space(&hub, "nightly", "script-python").await;
+    let own = bundle(&hub, (space, "nightly", "script-python"), true, &elf("")).await;
+    let ended = deploy_as(&hub, space, own, hub.user).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::PlanInvalidProjectFile));
+    assert!(asks.asked().is_empty());
+    assert_eq!(hub.events.kinds("binary."), ["binary.refused"], "of `rust`");
+}
+
+/// A minute has one event for an account, also when the second refusal has
+/// another reason. The Hub's own log has the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_codes_within_a_minute_give_one_event() {
+    let (hub, asks) = hub().await;
+    let space = new_space(&hub, "sales", "rust").await;
+    let script = bundle(&hub, (space, "sales", "rust"), true, b"#!/bin/sh\n").await;
+    asks.say(Some(BinaryMay::NoDeployBinary));
+    let refused = hub
+        .deployer
+        .create_deployment(space, script, hub.user, false)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BinaryNotAllowed);
+    asks.say(Some(BinaryMay::Yes));
+    let ended = deploy_as(&hub, space, script, hub.user).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::BinaryNotElf));
+    assert_eq!(hub.events.kinds("binary."), ["binary.refused"]);
+    let event = hub.events.last("binary.refused").unwrap();
+    assert_eq!(event.reason, Some(ErrorCode::BinaryNotAllowed));
 }

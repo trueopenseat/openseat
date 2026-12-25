@@ -523,11 +523,13 @@ impl<S: Store + 'static> Deployer<S> {
                         .await?;
                     let wanted = self.wanted_spec(space.id).await.map_err(|mut e| {
                         // Whoever revokes a leaked secret must know that the
-                        // old one is still in use.
+                        // old one may still be used: the dispatcher keeps
+                        // the spec it has, and a restart may start it again.
                         e.message = format!(
-                            "{}. The change of the secrets is stored, but no new instance can \
-                             start: the instances that run keep the old values until the space \
-                             is deployed again or stopped",
+                            "{}. The change of the secrets is stored, but the space could not \
+                             be given it: instances may go on, and new ones may start, with the \
+                             old values until a deployment succeeds. A restart alone may not be \
+                             enough",
                             e.message
                         );
                         e
@@ -1496,12 +1498,15 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// Errors: `request.not_found` for a number the space does not keep,
     /// `backend.mismatch`, `version.not_understood`, `backend.not_allowed`,
-    /// `binary.not_allowed`.
+    /// `binary.not_allowed`; `settings.invalid` for a version with an
+    /// uploaded program when the settings it would run with, the space's own
+    /// with `keep_settings`, do not go with it.
     pub async fn rollback_target(
         &self,
         space_id: SpaceId,
         user: UserId,
         number: u32,
+        keep_settings: bool,
         asked: &Asked,
     ) -> Result<Version> {
         let space = self.space(space_id).await?;
@@ -1523,6 +1528,17 @@ impl<S: Store + 'static> Deployer<S> {
         // A version of another backend is never activated, and the space's
         // backend must admit the user (C29, C31).
         self.check_rollback(&space, &version, user, asked).await?;
+        // Asked again when the rollback is applied, where its spec is made.
+        if crate::uploaded::is_uploaded(&version.plan)
+            && let Some(plan) = version.plan.service()
+        {
+            let settings = if keep_settings {
+                &space.settings
+            } else {
+                &version.settings
+            };
+            crate::spec_builder::effective_settings(settings, plan, &self.inner.config)?;
+        }
         Ok(version)
     }
 
@@ -1537,7 +1553,9 @@ impl<S: Store + 'static> Deployer<S> {
         keep_settings: bool,
         asked: Asked,
     ) -> Result<Change> {
-        let version = self.rollback_target(space_id, user, number, &asked).await?;
+        let version = self
+            .rollback_target(space_id, user, number, keep_settings, &asked)
+            .await?;
         self.begin_change(
             space_id,
             user,
@@ -1598,6 +1616,7 @@ impl<S: Store + 'static> Deployer<S> {
                 space_id,
                 user,
                 u32::try_from(shown.number).unwrap_or(0),
+                keep_settings,
                 &asked,
             )
             .await?;

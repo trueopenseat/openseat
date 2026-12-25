@@ -9,12 +9,13 @@
 //! with the switch off.
 
 use crate::{Deployer, locked};
+use openseat_content::{Origin, Registry};
 use openseat_store::model::{EnvironmentKind, Space, Version};
 use openseat_store::repo::Store;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
 use openseat_types::id::{SpaceId, UserId};
-use openseat_types::plan::{CheckedBinary, EnvironmentPlan, VersionPlan};
+use openseat_types::plan::{CheckedBinary, EnvironmentPlan, Plan, VersionPlan};
 use openseat_types::project::ProjectFile;
 use serde_json::json;
 use std::collections::HashMap;
@@ -131,9 +132,21 @@ pub(crate) fn is_uploaded(plan: &VersionPlan) -> bool {
 }
 
 /// Whether the project file names a finished program: it sets
-/// `[runtime] binary`.
-pub(crate) fn names_one(project: &ProjectFile) -> bool {
+/// `[runtime] binary`, and the type is one of the Hub's own that take it for
+/// a program. `space_type` is the space's, or empty: then the project file's
+/// counts. For any other type the word is a setting like another, or none,
+/// and what its plan brings decides ([`is_uploaded`]).
+pub(crate) fn names_one(registry: &Registry, space_type: &str, project: &ProjectFile) -> bool {
+    let content_type = if space_type.is_empty() {
+        &project.space.content_type
+    } else {
+        space_type
+    };
     project.runtime.contains_key("binary")
+        && matches!(content_type, "rust" | "script-rust")
+        && registry
+            .get(content_type)
+            .is_some_and(|known| known.origin == Origin::Builtin)
 }
 
 /// Whether the plan's command starts the program it brings: the copy at
@@ -145,6 +158,30 @@ fn starts_its_program(plan: &VersionPlan, path: &str) -> bool {
         VersionPlan::Job(job) => &job.run.command,
     };
     command.first() == Some(&copy_of(path))
+}
+
+/// Refuses, with `settings.invalid`, a space's own launch `command` that
+/// starts another file than the program its version brings: it replaces the
+/// plan's. It may add arguments. Part of
+/// [`effective_settings`](crate::spec_builder::effective_settings), through
+/// which the settings of every spec go.
+pub(crate) fn command_starts_its_program(plan: &Plan, command: &[String]) -> Result<()> {
+    let EnvironmentPlan::PrebuiltBinary { path, .. } = &plan.environment else {
+        return Ok(());
+    };
+    let copy = copy_of(path);
+    if command.first() == Some(&copy) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::SettingsInvalid,
+        format!(
+            "`[launch] command` must begin with `{}`: the version brings the program `{}`, and \
+             the Hub checked that file alone. Arguments may follow it",
+            copy.escape_default(),
+            path.escape_default()
+        ),
+    ))
 }
 
 /// Where the copy of the program `path` is, as a command names it.
@@ -259,11 +296,7 @@ impl<S: Store + 'static> Deployer<S> {
             .backends
             .check_binary(backend, bundle_dir, path, max)
             .await
-            .inspect_err(|refused| {
-                if refused.code.as_str().starts_with("binary.") {
-                    self.binary_refused(space, user, asked, refused.code);
-                }
-            })?;
+            .inspect_err(|refused| self.file_refused(space, (user, asked), refused))?;
         let glibc = match &found.glibc {
             Some(version) => format!(", needs glibc {version}"),
             None => String::new(),
@@ -281,13 +314,27 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(())
     }
 
+    /// Records the refusal of a program's file, when it is one: by its check
+    /// or, in the restore phase, by its copy, for a file that changed in
+    /// between. A fault of the host says nothing about the program.
+    pub(crate) fn file_refused(&self, space: SpaceId, (user, asked): (UserId, &Asked), e: &Error) {
+        if e.code == ErrorCode::RequestInvalid || e.code.as_str().starts_with("binary.") {
+            self.binary_refused(space, user, asked, e.code);
+        }
+    }
+
     /// `binary.refused` with the code, at most once a minute for an account.
+    /// The Hub's own log has those left out.
     fn binary_refused(&self, space: SpaceId, user: UserId, asked: &Asked, code: ErrorCode) {
         if !self
             .inner
             .binary_refusals
             .record(user, self.inner.clock.now())
         {
+            tracing::warn!(
+                account = %user, space = %space, code = code.as_str(),
+                "an uploaded program was refused again within a minute; no event is written"
+            );
             return;
         }
         self.inner.events.record(
@@ -392,6 +439,35 @@ mod tests {
             if let Err(refused) = answer {
                 assert_eq!(refused.code, ErrorCode::PlanToolUnavailable);
             }
+        }
+    }
+
+    /// A run starts the program too: the same rules hold for a job's plan.
+    #[test]
+    fn a_job_starts_its_program_or_nothing() {
+        let job = |command: &str, checked: bool| {
+            let mut environment = json!({ "kind": "prebuilt_binary", "path": "dist/hello" });
+            if checked {
+                environment["checked"] = json!({
+                    "sha256": "0".repeat(64), "size": 1, "arch": "x86_64", "linking": "static",
+                });
+            }
+            let plan = json!({
+                "kind": "job", "plan_version": 1, "environment": environment,
+                "run": { "command": [command, "--once"] },
+            });
+            VersionPlan::Job(serde_json::from_value(plan).unwrap())
+        };
+        let uploaded = Some(EnvironmentKind::PrebuiltBinary);
+        let own = "{env}/bin/hello";
+        assert!(must_start_its_program("script-rust", &job(own, true)).is_ok());
+        assert!(may_start(&job(own, true), uploaded).is_ok());
+        assert!(may_start(&job(own, false), uploaded).is_err());
+        assert!(may_start(&job(own, true), None).is_err());
+        for other in ["{bundle}/dist/hello", "{env}/bin/other"] {
+            let refused = must_start_its_program("mine", &job(other, true)).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::PlanScriptError, "{other}");
+            assert!(may_start(&job(other, true), uploaded).is_err(), "{other}");
         }
     }
 
