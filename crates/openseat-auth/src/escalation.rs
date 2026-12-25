@@ -120,10 +120,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// [`Auth::holdings`] of an account that somebody else acts on (AC-45):
     /// a galaxy-bound rule counts as any other. For an account that left the
     /// galaxy it gives nothing now, and all of it again when the account is
-    /// back.
-    async fn holdings_as_target(&self, user: UserId) -> Result<Holdings> {
+    /// back. Neither does its reach hold back what the actor could wake by
+    /// giving it a server role: `reach` is the actor's, the widest it gives.
+    async fn holdings_as_target(&self, user: UserId, reach: PermSet) -> Result<Holdings> {
         let subject = self.subject_of(user).await?;
-        self.holdings_by(&subject, |mut rule| {
+        let mut power = access::power(&subject);
+        power.reach = power.reach | reach;
+        self.holdings_by(&subject, power, |mut rule| {
             rule.galaxy_bound = false;
             rule
         })
@@ -139,13 +142,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     pub(crate) async fn holdings_of(&self, subject: &Subject) -> Result<Holdings> {
-        self.holdings_by(subject, |rule| rule).await
+        self.holdings_by(subject, access::power(subject), |rule| rule)
+            .await
     }
 
-    /// The holdings by the rules as `read` gives them.
+    /// The holdings with this power, by the rules as `read` gives them.
     async fn holdings_by(
         &self,
         subject: &Subject,
+        power: Power,
         read: impl Fn(AccessRule) -> AccessRule,
     ) -> Result<Holdings> {
         let store = &self.inner.store;
@@ -161,12 +166,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .cloned()
                 .map(&read)
                 .collect();
-            let held = access::space_permissions(subject, &SpaceAccess::of(&space, &mine));
+            let held =
+                access::space_permissions_with(&power, subject, &SpaceAccess::of(&space, &mine));
             if !held.is_empty() {
                 spaces.insert(space.id, held);
             }
         }
-        Ok(Holdings::of(subject, spaces))
+        Ok(Holdings::with_power(power, subject, spaces))
     }
 
     /// Records the refusal (one event a minute for each actor) and answers
@@ -424,7 +430,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let theirs = if target == actor.user.id {
             self.holdings(target).await?
         } else {
-            self.holdings_as_target(target).await?
+            self.holdings_as_target(target, mine.power.reach).await?
         };
         if target_within(&mine, &theirs, act) {
             return Ok(());

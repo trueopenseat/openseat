@@ -595,13 +595,22 @@ impl Holdings {
         subject: &Subject,
         spaces: BTreeMap<openseat_types::id::SpaceId, PermSet>,
     ) -> Holdings {
-        let power = access::power(subject);
+        Holdings::with_power(access::power(subject), subject, spaces)
+    }
+
+    /// The same as it is when the account's server roles give it `power`,
+    /// which `spaces` are read by too.
+    pub(crate) fn with_power(
+        power: Power,
+        subject: &Subject,
+        spaces: BTreeMap<openseat_types::id::SpaceId, PermSet>,
+    ) -> Holdings {
         let galaxies = subject
             .galaxies
             .keys()
             .map(|galaxy| {
-                let held = access::galaxy_permissions(subject, *galaxy)
-                    | access::galaxy_space_power(subject, *galaxy);
+                let held = access::galaxy_permissions_with(&power, subject, *galaxy)
+                    | access::galaxy_space_power_with(&power, subject, *galaxy);
                 (*galaxy, held)
             })
             .filter(|(_, held)| !held.is_empty())

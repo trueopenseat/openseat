@@ -103,7 +103,17 @@ pub fn power(subject: &Subject) -> Power {
 /// The permissions the subject holds in the space (section 3, steps 5 and
 /// 6, with what a visitor holds).
 pub fn space_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet {
-    power(subject).in_space(
+    space_permissions_with(&power(subject), subject, space)
+}
+
+/// [`space_permissions`] as they are when the subject's server roles give it
+/// `power`.
+pub(crate) fn space_permissions_with(
+    power: &Power,
+    subject: &Subject,
+    space: &SpaceAccess<'_>,
+) -> PermSet {
+    power.in_space(
         subject
             .roles
             .granted(subject.user_id, &subject.groups, &subject.galaxies, space),
@@ -114,16 +124,33 @@ pub fn space_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet 
 /// The galaxy permissions the subject holds in the galaxy (section 3 of the
 /// galaxies design, step 4a).
 pub fn galaxy_permissions(subject: &Subject, galaxy: GalaxyId) -> PermSet {
-    subject
-        .roles
-        .galaxy_set(&power(subject), &subject.galaxies, galaxy)
+    galaxy_permissions_with(&power(subject), subject, galaxy)
+}
+
+/// [`galaxy_permissions`] as they are when the subject's server roles give
+/// it `power`.
+pub(crate) fn galaxy_permissions_with(
+    power: &Power,
+    subject: &Subject,
+    galaxy: GalaxyId,
+) -> PermSet {
+    subject.roles.galaxy_set(power, &subject.galaxies, galaxy)
 }
 
 /// What the galaxy itself gives the subject in its spaces (DL-8): the space
 /// roles of its galaxy roles within its reach, and its every-space roles.
 /// The same whether the galaxy has a space or not.
 pub fn galaxy_space_power(subject: &Subject, galaxy: GalaxyId) -> PermSet {
-    let power = power(subject);
+    galaxy_space_power_with(&power(subject), subject, galaxy)
+}
+
+/// [`galaxy_space_power`] as it is when the subject's server roles give it
+/// `power`.
+pub(crate) fn galaxy_space_power_with(
+    power: &Power,
+    subject: &Subject,
+    galaxy: GalaxyId,
+) -> PermSet {
     (subject.roles.galaxy_space_set(&subject.galaxies, galaxy) & power.reach) | power.every_space
 }
 
