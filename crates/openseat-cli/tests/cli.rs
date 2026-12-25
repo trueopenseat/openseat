@@ -5450,8 +5450,8 @@ fn galaxy_mock() -> Mock {
             return json(
                 200,
                 &serde_json::json!([
-                    {"kind": "user", "name": "gown", "role": "owner"},
-                    {"kind": "group", "name": "team", "role": "member"},
+                    {"kind": "user", "name": "gown", "role": "owner", "revision": 7},
+                    {"kind": "group", "name": "team", "role": "member", "revision": 5},
                 ]),
             );
         }
@@ -5460,7 +5460,9 @@ fn galaxy_mock() -> Mock {
             return match r.method.as_str() {
                 "PUT" => {
                     let body: PutMember = r.json();
-                    let made = serde_json::json!({"kind": kind, "name": name, "role": body.role});
+                    let made = serde_json::json!({
+                        "kind": kind, "name": name, "role": body.role, "revision": 9,
+                    });
                     json(200, &made)
                 }
                 "DELETE" if name == "gown" => error(
@@ -5539,8 +5541,25 @@ fn the_galaxies_are_listed_page_by_page() {
         ["analytics", "Analytics", "2", "1"]
     );
     assert_eq!(words_of(&ran.stdout, "finance")[1], "Finance");
+    let queries: Vec<_> = mock
+        .calls("GET", "/api/v1/galaxies")
+        .into_iter()
+        .map(|r| r.query)
+        .collect();
+    assert_eq!(queries, ["limit=200", "limit=200&after=analytics"]);
     let page: Page<Galaxy> = galaxy(&mock, &["list", "--json"], "").expect(0).parse();
     assert_eq!(page.items.len(), 2);
+
+    // No galaxy one may open.
+    let none = Mock::start(|r| {
+        r.is("GET", "/api/v1/galaxies")
+            .then(|| json(200, &serde_json::json!({"items": [], "next": null})))
+            .flatten()
+    });
+    let ran = galaxy(&none, &["list"], "").expect(0);
+    assert_eq!(ran.stdout, "NAME  TITLE  SPACES  VOLUMES\n");
+    let page: serde_json::Value = galaxy(&none, &["list", "--json"], "").expect(0).parse();
+    assert_eq!(page, serde_json::json!({"items": [], "next": null}));
 }
 
 #[test]
@@ -5613,8 +5632,10 @@ fn a_galaxy_is_deleted_only_after_a_yes() {
     assert_eq!(answer, serde_json::json!({"deleted": "galaxy analytics"}));
     let sent = mock.calls("DELETE", PATH);
     assert_eq!(sent.len(), 2);
-    // At the revision that was read before the question.
-    assert_eq!(sent[1].header("if-match"), Some("3"));
+    // At the revision that was read before the question, asked or not.
+    for request in &sent {
+        assert_eq!(request.header("if-match"), Some("3"));
+    }
     // A galaxy that is not there needs no answer.
     let ran = galaxy(&mock, &["delete", "nosuch"], "").expect(1);
     assert!(!ran.stderr.contains("[y/N]"), "{ran:#?}");
@@ -5638,6 +5659,10 @@ fn a_change_of_a_galaxy_meanwhile_is_tried_once_more_but_not_for_a_deletion() {
     });
     galaxy(&mock, &["edit", "analytics", "--title", "Numbers"], "").expect(0);
     assert_eq!(mock.calls("PATCH", "/api/v1/galaxies/analytics").len(), 2);
+    // Once more, and not again: the third revision is refused too.
+    let ran = galaxy(&mock, &["edit", "analytics", "--title", "Numbers"], "").expect(1);
+    assert!(ran.stderr.contains("conflict.revision"), "{ran:#?}");
+    assert_eq!(mock.calls("PATCH", "/api/v1/galaxies/analytics").len(), 4);
     // Who said yes said it to the galaxy as it was.
     let ran = galaxy(&mock, &["delete", "analytics", "-y"], "").expect(1);
     assert!(ran.stderr.contains("conflict.revision"), "{ran:#?}");
@@ -5671,6 +5696,8 @@ fn a_member_is_added_once_and_then_given_roles() {
     );
     let sent = mock.calls("PUT", &format!("{PATH}/user/team"));
     assert_eq!(sent[0].json::<PutMember>().role, "publisher");
+    // `0`: there is none, so a member made meanwhile is not changed.
+    assert_eq!(sent[0].header("if-match"), Some("0"));
 
     // Adding a member again must not change its role in passing.
     let ran = members(&["add", "analytics", "--group", "team", "--role", "admin"]).expect(2);
@@ -5709,6 +5736,14 @@ fn a_member_is_added_once_and_then_given_roles() {
     assert_eq!(ran.parse::<GalaxyMember>().role, "admin");
     let sent = mock.calls("PUT", &format!("{PATH}/group/team"));
     assert_eq!(sent[0].json::<PutMember>().role, "admin");
+    assert_eq!(sent[0].header("if-match"), Some("5"));
+
+    // A name is one part of the path, whatever is in it.
+    members(&["add", "analytics", "--user", "a@b/c", "--role", "member"]).expect(0);
+    assert_eq!(
+        mock.calls("PUT", &format!("{PATH}/user/a%40b%2Fc")).len(),
+        1
+    );
 }
 
 #[test]
@@ -5729,8 +5764,11 @@ fn a_member_is_removed() {
         "{ran:#?}"
     );
     assert_eq!(mock.calls("DELETE", &format!("{PATH}/group/team")).len(), 1);
+    let sent = mock.calls("DELETE", &format!("{PATH}/group/team"));
+    assert_eq!(sent[0].header("if-match"), Some("5"));
     let answer: serde_json::Value = remove(&["--group", "team", "--json"]).expect(0).parse();
-    assert_eq!(answer["removed"]["name"], "team");
+    let was = serde_json::json!({"kind": "group", "name": "team", "role": "member", "revision": 5});
+    assert_eq!(answer, serde_json::json!({"removed": was}));
     // The user of that name is no member.
     let ran = remove(&["--user", "team"]).expect(2);
     assert!(ran.stderr.contains("is not a member"), "{ran:#?}");
@@ -5738,10 +5776,74 @@ fn a_member_is_removed() {
         mock.calls("DELETE", &format!("{PATH}/user/team"))
             .is_empty()
     );
+    let ran = galaxy(&mock, &["members", "list", "nosuch"], "").expect(1);
+    assert!(ran.stderr.contains("galaxy.not_found"), "{ran:#?}");
+    assert!(!ran.stderr.contains("has no galaxies"), "{ran:#?}");
     // What the Hub refuses is shown with what to do.
     let ran = remove(&["--user", "gown"]).expect(1);
     assert!(ran.stderr.contains("galaxy.last_owner"), "{ran:#?}");
     assert!(ran.stderr.contains("openseat galaxy members"), "{ran:#?}");
+}
+
+#[test]
+fn a_change_of_a_member_meanwhile_is_refused_and_not_tried_again() {
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/galaxies/analytics/members") {
+            let team = serde_json::json!(
+                {"kind": "group", "name": "team", "role": "member", "revision": 5}
+            );
+            return json(200, &[team]);
+        }
+        (r.method == "PUT" || r.method == "DELETE")
+            .then(|| error(ErrorCode::ConflictRevision, "It was changed meanwhile."))
+            .flatten()
+    });
+    let acts: [&[&str]; 3] = [
+        &["add", "analytics", "--user", "gmem", "--role", "member"],
+        &["role", "analytics", "--group", "team", "--role", "admin"],
+        &["remove", "analytics", "--group", "team"],
+    ];
+    for (done, args) in acts.into_iter().enumerate() {
+        let ran = galaxy(&mock, &[&["members"], args].concat(), "").expect(1);
+        assert!(ran.stderr.contains("conflict.revision"), "{ran:#?}");
+        assert!(ran.stderr.contains("run the command again"), "{ran:#?}");
+        assert!(ran.stdout.is_empty(), "{ran:#?}");
+        // One look and one request each.
+        assert_eq!(mock.requests().len(), (done + 1) * 3, "{args:?}");
+    }
+}
+
+/// `robot` is a kind of member that this `openseat` does not know: it is
+/// listed with its word, and is neither the user nor the group of its name.
+#[test]
+fn a_member_of_a_later_kind_does_not_stop_the_list() {
+    let mock = Mock::start(|r| {
+        let robot = |kind: &str, role: &str| serde_json::json!({"kind": kind, "name": "r2", "role": role, "revision": 1});
+        if r.is("GET", "/api/v1/galaxies/analytics/members") {
+            return json(200, &[robot("robot", "member"), robot("group", "admin")]);
+        }
+        (r.method == "PUT")
+            .then(|| json(200, &robot("user", "member")))
+            .flatten()
+    });
+    let list = ["members", "list", "analytics"];
+    let ran = galaxy(&mock, &list, "").expect(0);
+    assert_eq!(words_of(&ran.stdout, "robot"), ["robot", "r2", "member"]);
+    assert_eq!(words_of(&ran.stdout, "group"), ["group", "r2", "admin"]);
+    let all: serde_json::Value = galaxy(&mock, &[&list[..], &["--json"]].concat(), "")
+        .expect(0)
+        .parse();
+    assert_eq!(all[0]["kind"], "robot");
+    let add = [
+        "members",
+        "add",
+        "analytics",
+        "--user",
+        "r2",
+        "--role",
+        "member",
+    ];
+    galaxy(&mock, &add, "").expect(0);
 }
 
 #[test]
@@ -5816,6 +5918,8 @@ fn a_hub_older_than_galaxies_says_so() {
     let ran = galaxy(&mock, &["list", "--json"], "").expect(1);
     let shown: serde_json::Value = serde_json::from_str(&ran.stderr).unwrap();
     assert_eq!(shown["error"]["code"], "request.not_found");
+    // Who has to act is the operator, as the message says.
+    assert_eq!(shown["error"]["fault"], "operator");
 
     // A Hub that has galaxies answers the same code for an account that is
     // not there; its own words are shown.
@@ -5845,7 +5949,7 @@ fn a_galaxys_texts_cannot_steer_the_terminal() {
         let mut one = a_galaxy("analytics", text, 3);
         one["description"] = text.into();
         one["my_galaxy_permissions"] = serde_json::json!([text]);
-        let member = serde_json::json!({"kind": "user", "name": text, "role": text});
+        let member = serde_json::json!({"kind": "user", "name": text, "role": text, "revision": 1});
         if r.is("GET", "/api/v1/galaxies") {
             return json(200, &serde_json::json!({"items": [one], "next": null}));
         }
@@ -5879,6 +5983,57 @@ fn a_galaxys_texts_cannot_steer_the_terminal() {
         assert_eq!(ran.stdout.matches(shown).count(), times, "{ran:#?}");
         assert!(!ran.all().contains(['\u{1b}', '\u{202e}']), "{ran:#?}");
     }
+
+    // In a refusal too.
+    let mock = Mock::start(move |r| {
+        let known = serde_json::json!(
+            {"kind": "user", "name": "gmem", "role": text, "revision": 1}
+        );
+        r.is("GET", "/api/v1/galaxies/analytics/members")
+            .then(|| json(200, &[known]))
+            .flatten()
+    });
+    let ran = galaxy(&mock, &add, "").expect(2);
+    assert!(ran.stderr.contains(&format!("as `{shown}`.")), "{ran:#?}");
+}
+
+#[test]
+fn a_galaxy_one_may_do_nothing_in_shows_a_dash() {
+    let mock = Mock::start(|r| {
+        let mut one = a_galaxy("analytics", "Analytics", 3);
+        one["my_galaxy_permissions"] = serde_json::json!([]);
+        if r.is("GET", "/api/v1/galaxies/analytics") {
+            return json(200, &one);
+        }
+        r.is("GET", "/api/v1/galaxies/analytics/members")
+            .then(|| json(200, &serde_json::json!([])))
+            .flatten()
+    });
+    let ran = galaxy(&mock, &["show", "analytics"], "").expect(0);
+    assert!(ran.stdout.contains("\nyou may:     -\n"), "{ran:#?}");
+}
+
+#[test]
+fn a_refusal_for_want_of_a_permission_names_the_token_too() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/galaxies")
+            .then(|| {
+                error(
+                    ErrorCode::AuthForbidden,
+                    "This needs `server.galaxies.create`.",
+                )
+            })
+            .flatten()
+    });
+    let ran = galaxy(&mock, &["create", "analytics"], "").expect(3);
+    assert!(
+        ran.stderr.contains("or use a token whose scope covers it"),
+        "{ran:#?}"
+    );
+    let help = galaxy(&mock, &["create", "--help"], "").expect(0).stdout;
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("`openseat login --admin`"), "{help}");
+    assert!(help.contains("`server.galaxies.create`"), "{help}");
 }
 
 /// A Hub with the seeded galaxy roles beside a space and a server role.
@@ -5894,6 +6049,8 @@ fn galaxy_roles_mock() -> Mock {
         a_role("galaxy", "auditor", &["galaxy.open"], 1),
         a_role("galaxy", "owner", &["*"], 1),
         a_role("orbit", "owner", &["*"], 1),
+        a_role("orbit", "pilot", &[], 1),
+        a_role("comet", "pilot", &[], 1),
     ];
     Mock::start(move |r| {
         if r.is("GET", "/api/v1/permissions") {
@@ -5997,6 +6154,12 @@ fn a_name_that_several_kinds_have_names_each_of_them() {
             "owner",
             "`owner` is a space role, a galaxy role and a role of the kind `orbit`. Say which with \
              `--kind space` or `--kind galaxy`.",
+        ),
+        // Nothing to offer.
+        (
+            "pilot",
+            "`pilot` is a role of the kind `orbit` and a role of the kind `comet`, which this \
+             `openseat` does not know. Use the release of the Hub.",
         ),
     ] {
         let ran = run(

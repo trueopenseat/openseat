@@ -665,25 +665,32 @@ administrator made (`openseat admin roles list --kind galaxy`).
 
 | Command | Meaning |
 | --- | --- |
-| `galaxy create <GALAXY> [--title <TEXT>] [--description <TEXT>] [--owner <USER>]` | Make a galaxy. Needs `server.galaxies.create`, which `admin` holds. The name has 3 to 40 lower-case letters, digits and single hyphens, starts with a letter, and never changes. `--owner` names the account that owns it first; without it you do. Who makes a galaxy for another account is not a member of it. |
+| `galaxy create <GALAXY> [--title <TEXT>] [--description <TEXT>] [--owner <USER>]` | Make a galaxy. Needs `server.galaxies.create`, which `admin` holds, and a token that covers it: one from `openseat login --admin`, or one whose scope has the entry `server.galaxies.create`. The token of an ordinary `openseat login` does not. The name has 3 to 40 lower-case letters, digits and single hyphens, starts with a letter, and never changes. `--owner` names the account that owns it first; without it you do. Who makes a galaxy for another account is not a member of it. |
 | `galaxy list` | List the galaxies you may open, with how many spaces and volumes each has. |
 | `galaxy show <GALAXY>` | Show one galaxy: its title and description, how much it has and may have at most, your permissions in it, and its members. With `--json`: `{"galaxy": ..., "members": [...]}`. |
 | `galaxy edit <GALAXY> [--title <TEXT>] [--description <TEXT>]` | Change the title or the description; one of them at least. An empty description clears it. |
-| `galaxy delete <GALAXY> [-y]` | Delete a galaxy that has no spaces and no volumes (`galaxy.not_empty` otherwise). Its list of members goes with it. It asks first unless `-y`; without an answer nothing is deleted. A galaxy that was changed since it was read is refused with `conflict.revision`. |
+| `galaxy delete <GALAXY> [-y]` | Delete a galaxy that has no spaces and no volumes (`galaxy.not_empty` otherwise). Its list of members goes with it. It asks first unless `-y`; without a yes nothing is deleted, and the exit code is 2. A galaxy that was changed since it was read is refused with `conflict.revision`. |
 | `galaxy members list <GALAXY>` | List the members, with their kind and their galaxy role. |
 | `galaxy members add <GALAXY> (--user <NAME> \| --group <NAME>) --role <ROLE>` | Make an account or a group a member. One that is a member already is refused with exit code 2, and keeps its role. |
-| `galaxy members role <GALAXY> (--user <NAME> \| --group <NAME>) --role <ROLE>` | Give a member another galaxy role. |
-| `galaxy members remove <GALAXY> (--user <NAME> \| --group <NAME>)` | Remove a member. |
+| `galaxy members role <GALAXY> (--user <NAME> \| --group <NAME>) --role <ROLE>` | Give a member another galaxy role. Who is not a member is refused with exit code 2. |
+| `galaxy members remove <GALAXY> (--user <NAME> \| --group <NAME>)` | Remove a member. Who is not a member is refused with exit code 2. With `--json`: `{"removed": {"kind": ..., "name": ..., "role": ..., "revision": ...}}`, the member as it was. |
 
 ```bash
 openseat galaxy create analytics --title "Analytics" --owner alice
 openseat galaxy members add analytics --group analytics-team --role publisher
 ```
 
-You can give, change or take away only a galaxy role that holds nothing you
-do not hold in the galaxy (`role.not_held`), so only an owner or a Hub
+To give, change or take away a galaxy role you must hold, in that galaxy,
+every galaxy permission of the role and every permission of its space role
+(`role.not_held` otherwise). For the space role count what your galaxy
+roles there give you in the galaxy's spaces, and what you hold in every
+space; a role in one space does not count. So only an owner or a Hub
 administrator makes owners. The last account that is an owner itself, not
 through a group, keeps the role (`galaxy.last_owner`).
+
+A change of a member that meets another change of the same member is refused
+with `conflict.revision`, and nothing is changed. The command does not try
+again by itself: look at the members, and run it again if you still want it.
 
 A Hub older than galaxies answers every one of these commands with
 `request.not_found`; the command then says that this Hub has no galaxies.
@@ -761,9 +768,9 @@ as one a newer release made. It cannot be set (`role.not_found`).
 | `admin groups delete <NAME>` | Delete a group. |
 | `admin roles list [--kind server\|space\|galaxy]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups, rules and tokens (`-` for who does not hold `server.users.read`). |
 | `admin roles show <NAME> [--kind server\|space\|galaxy]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles) or its space role (galaxy roles), its holders (for who holds `server.users.read`), and the tokens that name it (listed for who holds `server.tokens.manage`). A name that several kinds have, such as `viewer`, needs `--kind`; without it the command names the kinds and ends with exit code 2, having read the list of roles only. |
-| `admin roles create <NAME> --kind server\|space\|galaxy [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--space-role <ROLE>] [--description <TEXT>]` | Make a role. `--reach` and `--every-space` are for a server role. `--space-role` is for a galaxy role: the space role that its holders have in every space of the galaxy. `--from` starts from the permissions of a role of the same kind, but not of `admin` or `owner`, which hold every permission. |
-| `admin roles edit <NAME> [--kind ...] [--add <PERMISSION>]... [--remove <PERMISSION>]... [--rename <NAME>] [--reach <ROLE>] [--every-space <ROLE> \| --no-every-space] [--space-role <ROLE> \| --no-space-role] [--description <TEXT>] [-y]` | Change a role. It shows each permission added or removed, who the role reaches and the tokens that follow it, then asks `Change the role? [y/N]`. The change is sent with the revision that was read, so a role changed by someone else meanwhile is refused with `conflict.revision`. |
-| `admin roles delete <NAME> [--kind ...] [--replace-with <ROLE>] [-y]` | Delete a role. It lists the holders and the tokens that name the role, which the delete revokes, and asks first. A role that is held is refused unless `--replace-with` names a role of the same kind that takes them. A role that another role names as its reach or its every-space role is refused either way. |
+| `admin roles create <NAME> --kind server\|space\|galaxy [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--space-role <ROLE>] [--description <TEXT>]` | Make a role. `--reach` and `--every-space` are for a server role. `--space-role` is for a galaxy role: the space role that its holders have in every space of the galaxy. A galaxy role that gives more than `galaxy.open`, or has a space role, is made only by a holder of the server role `admin`; `server.roles.manage` alone is not enough. `--from` starts from the permissions of a role of the same kind, but not of `admin` or `owner`, which hold every permission. |
+| `admin roles edit <NAME> [--kind ...] [--add <PERMISSION>]... [--remove <PERMISSION>]... [--rename <NAME>] [--reach <ROLE>] [--every-space <ROLE> \| --no-every-space] [--space-role <ROLE> \| --no-space-role] [--description <TEXT>] [-y]` | Change a role. It shows each permission added or removed, who the role reaches and the tokens that follow it, then asks `Change the role? [y/N]`. The change is sent with the revision that was read, so a role changed by someone else meanwhile is refused with `conflict.revision`. Widening a galaxy role, a wider space role included, needs the server role `admin`; to narrow one, `server.roles.manage` is enough. |
+| `admin roles delete <NAME> [--kind ...] [--replace-with <ROLE>] [-y]` | Delete a role. It lists the holders and the tokens that name the role, which the delete revokes, and asks first. A role that is held is refused unless `--replace-with` names a role of the same kind that takes them. A role that another role names as its reach, its every-space role or, for a galaxy role, its space role is refused either way. |
 | `admin roles permissions` | The permissions a role may hold, server permissions first, with their class and description. |
 | `admin tokens list [--user <NAME>]` | List tokens: your own, or another user's. |
 | `admin tokens show <ID>` | As `tokens show`, for any user's token. |

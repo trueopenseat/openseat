@@ -8,7 +8,7 @@ use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, table, word};
 use openseat_types::api::galaxies::{CreateGalaxy, Galaxy, GalaxyMember, PutMember, UpdateGalaxy};
 use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, fill};
-use openseat_types::error::ErrorCode;
+use openseat_types::error::{ErrorCode, Fault};
 use openseat_types::galaxies::GalaxyName;
 
 const GALAXIES: &str = "/api/v1/galaxies";
@@ -24,7 +24,9 @@ pub struct GalaxyArgs {
 
 #[derive(clap::Subcommand)]
 enum GalaxyCommand {
-    /// Make a galaxy, with its first owner.
+    /// Make a galaxy, with its first owner. Needs a token from
+    /// `openseat login --admin`, or one whose scope has the entry
+    /// `server.galaxies.create`; an ordinary sign-in gives neither.
     Create {
         /// 3 to 40 lower-case letters, digits and single hyphens. It never
         /// changes.
@@ -154,9 +156,14 @@ fn print_galaxy(galaxy: &Galaxy) {
         human_size(has.quota_used),
         human_size(bounds.volume_quota)
     );
+    let may = galaxy.my_galaxy_permissions.join(", ");
     println!(
         "you may:     {}",
-        output::clean(&galaxy.my_galaxy_permissions.join(", "))
+        if may.is_empty() {
+            "-".to_owned()
+        } else {
+            output::clean(&may)
+        }
     );
 }
 
@@ -174,7 +181,7 @@ fn find_member(
     let members = members_of(client, galaxy)?;
     Ok(members
         .into_iter()
-        .find(|m| m.kind == kind && m.name == name))
+        .find(|m| m.kind.known() == Some(kind) && m.name == name))
 }
 
 fn not_a_member(galaxy: &GalaxyName, kind: PrincipalKind, name: &str, next: &str) -> Failure {
@@ -185,6 +192,9 @@ fn not_a_member(galaxy: &GalaxyName, kind: PrincipalKind, name: &str, next: &str
     ))
 }
 
+/// Gives the role to who has `revision` as a member, `0` for who is none.
+/// The Hub refuses it with `conflict.revision` when that is no longer so, and
+/// the command ends: whoever asked decided on what was there before.
 fn put_member(
     ctx: &Ctx,
     client: &Client,
@@ -192,17 +202,18 @@ fn put_member(
     kind: PrincipalKind,
     name: &str,
     role: String,
+    revision: i64,
 ) -> Result<()> {
     let member: GalaxyMember = client.call(
         Method::Put,
         &path(MEMBER, &[galaxy.as_str(), &word(&kind), name])?,
         &PutMember { role },
-        None,
+        Some(revision),
     )?;
     ctx.out.emit(&member, || {
         println!(
             "The {} `{}` is now `{}` in the galaxy `{galaxy}`.",
-            word(&member.kind),
+            output::clean(&word(&member.kind)),
             output::clean(&member.name),
             output::clean(&member.role)
         );
@@ -223,7 +234,7 @@ fn members(ctx: &Ctx, client: &Client, command: MembersCommand) -> Result<()> {
             role,
         } => {
             let (kind, name) = principal.principal();
-            // The same request makes a member and changes one.
+            // The Hub refuses it too; here the refusal says what to do.
             if let Some(member) = find_member(client, &galaxy, kind, &name)? {
                 return Err(Failure::usage(format!(
                     "the {} `{}` is already a member of `{galaxy}`, as `{}`. To change its role, \
@@ -233,7 +244,7 @@ fn members(ctx: &Ctx, client: &Client, command: MembersCommand) -> Result<()> {
                     output::clean(&member.role)
                 )));
             }
-            put_member(ctx, client, &galaxy, kind, &name, role)
+            put_member(ctx, client, &galaxy, kind, &name, role, 0)
         }
         MembersCommand::Role {
             galaxy,
@@ -241,11 +252,11 @@ fn members(ctx: &Ctx, client: &Client, command: MembersCommand) -> Result<()> {
             role,
         } => {
             let (kind, name) = principal.principal();
-            if find_member(client, &galaxy, kind, &name)?.is_none() {
+            let Some(member) = find_member(client, &galaxy, kind, &name)? else {
                 let next = "To add it, use `openseat galaxy members add`";
                 return Err(not_a_member(&galaxy, kind, &name, next));
-            }
-            put_member(ctx, client, &galaxy, kind, &name, role)
+            };
+            put_member(ctx, client, &galaxy, kind, &name, role, member.revision)
         }
         MembersCommand::Remove { galaxy, principal } => {
             let (kind, name) = principal.principal();
@@ -257,7 +268,7 @@ fn members(ctx: &Ctx, client: &Client, command: MembersCommand) -> Result<()> {
                 Method::Delete,
                 &path(MEMBER, &[galaxy.as_str(), &word(&kind), &name])?,
                 Payload::Empty,
-                None,
+                Some(member.revision),
                 Auth::Token,
             )?;
             ctx.out.emit(&serde_json::json!({ "removed": member }), || {
@@ -377,6 +388,7 @@ fn explain(client: &Client, failure: Failure) -> Failure {
             body.message = "this Hub has no galaxies: its release is older than they are, so its \
                             operator has to upgrade it"
                 .into();
+            body.fault = Fault::Operator;
             Failure::Api(body)
         }
         _ => failure,

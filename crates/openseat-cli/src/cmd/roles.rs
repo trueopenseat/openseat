@@ -280,10 +280,14 @@ fn ambiguous(name: &str, found: &[Role]) -> String {
         .filter_map(|r| r.kind.known())
         .map(|kind| format!("`--kind {}`", roles::kind_word(kind)))
         .collect();
+    let (name, kinds) = (output::clean(name), listed(&kinds, "and"));
+    if options.is_empty() {
+        return format!(
+            "`{name}` is {kinds}, which this `openseat` does not know. Use the release of the Hub."
+        );
+    }
     format!(
-        "`{}` is {}. Say which with {}.",
-        output::clean(name),
-        listed(&kinds, "and"),
+        "`{name}` is {kinds}. Say which with {}.",
         listed(&options, "or")
     )
 }

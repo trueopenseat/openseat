@@ -93,7 +93,7 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
         }
         ErrorCode::AuthThrottled => "Wait before trying again; each failed attempt adds delay.",
         ErrorCode::AuthForbidden => {
-            "Ask the owner of the space or the galaxy, or an administrator, for the role this needs."
+            "Ask the owner of the space or the galaxy, or an administrator, for the role this needs, or use a token whose scope covers it."
         }
         ErrorCode::ConflictRevision => "Someone else changed it meanwhile; run the command again.",
         ErrorCode::UserSelfLockout => {
