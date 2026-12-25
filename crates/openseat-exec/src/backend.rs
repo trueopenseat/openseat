@@ -5,7 +5,7 @@ use crate::env::{EnvBuilder, ResolveRequest, Resolved};
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::ProbeCheck;
-use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VolumeId};
 use openseat_types::plan::{EnvironmentPlan, Readiness};
 use openseat_types::spec::{InstanceMetadata, InstanceSpec, RunFinished, RunSpec, RunStatus};
 use serde::{Deserialize, Serialize};
@@ -1311,6 +1311,53 @@ pub enum DeadlineSet {
     NotGoing,
 }
 
+/// What a backend can do for the volumes of a galaxy (GX-65).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeSupport {
+    /// Whether it makes volumes and mounts them.
+    pub volumes: bool,
+    /// Whether it can set a quota that the file system enforces (GX-29).
+    /// The creation of a volume with one can still answer
+    /// `volume.quota_unavailable`: only then is a quota really set.
+    pub hard_quota: bool,
+    /// Why not: why there are no volumes, or else why no hard quota.
+    pub reason: Option<String>,
+}
+
+impl VolumeSupport {
+    /// No volumes, and why.
+    pub fn none(reason: impl Into<String>) -> Self {
+        Self {
+            volumes: false,
+            hard_quota: false,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// A volume that a backend made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MadeVolume {
+    /// The group the volume belongs to, for a kind that shares it by one.
+    pub group_id: Option<u32>,
+    /// The project of its hard quota.
+    pub project_id: Option<u32>,
+}
+
+/// What a volume holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeUse {
+    /// The disk space of everything in it, a file with several names
+    /// counted once.
+    pub bytes: u64,
+    /// Everything in it that is not a directory.
+    pub files: u64,
+    /// The entries that the volume's group can neither read nor write.
+    pub unshared: u64,
+    /// Some of them, at most 20, as paths inside the volume.
+    pub unshared_paths: Vec<String>,
+}
+
 /// The execution backend of the core specification, section 8.
 ///
 /// Every method that names an instance the backend does not know fails with
@@ -1653,6 +1700,68 @@ pub trait Backend: Send + Sync + 'static {
     fn arms_new_instances(&self) -> bool {
         true
     }
+
+    /// Whether the backend has volumes, asked anew each time: the
+    /// `systemd` kind asks its helper. A kind that has none implements none
+    /// of the five calls on volumes, and refuses a spec with volumes before
+    /// it makes anything for it ([`crate::error::refuse_volumes`]).
+    fn volume_support(&self) -> impl Future<Output = VolumeSupport> + Send {
+        async { VolumeSupport::none(no_volumes_of(&self.capabilities().kind)) }
+    }
+
+    /// Makes the volume, empty. `hard`: with a quota that the file system
+    /// enforces, or not at all (`volume.quota_unavailable`). `group` is the
+    /// id the Hub chose, on `podman`; `None` on `systemd`, where the helper
+    /// chooses it. A failure leaves nothing, but for one whose answer did
+    /// not arrive: remove the volume then.
+    fn create_volume(
+        &self,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> impl Future<Output = Result<MadeVolume>> + Send {
+        let _ = (id, quota, hard, group);
+        async { Err(no_volumes(&self.capabilities().kind)) }
+    }
+
+    /// Sets another quota. `hard` is what the volume was made with: there
+    /// is nothing to set for a quota that is only measured, so the answer is
+    /// then success, without a look at whether the volume is there.
+    fn resize_volume(
+        &self,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (id, quota, hard);
+        async { Err(no_volumes(&self.capabilities().kind)) }
+    }
+
+    /// Counts what the volume holds. It follows no link.
+    fn measure_volume(&self, id: VolumeId) -> impl Future<Output = Result<VolumeUse>> + Send {
+        let _ = id;
+        async { Err(no_volumes(&self.capabilities().kind)) }
+    }
+
+    /// Removes the volume with everything in it, and says whether there was
+    /// one. It follows no link. Answered busy
+    /// ([`crate::error::Error::Busy`]) while something uses the volume; but
+    /// the `process` kind does not look for that. The store does, before it
+    /// lets a volume be removed, on every kind.
+    fn remove_volume(&self, id: VolumeId) -> impl Future<Output = Result<bool>> + Send {
+        let _ = id;
+        async { Err(no_volumes(&self.capabilities().kind)) }
+    }
+}
+
+/// Why a kind has no volumes, for [`VolumeSupport::reason`].
+fn no_volumes_of(kind: &str) -> String {
+    format!("a backend of the kind `{kind}` has no volumes in this release")
+}
+
+fn no_volumes(kind: &str) -> Error {
+    Error::new(ErrorCode::VolumeUnsupported, no_volumes_of(kind))
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -1736,6 +1845,17 @@ pub trait DynBackend: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<DeadlineSet>>;
     fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration);
     fn arms_new_instances(&self) -> bool;
+    fn volume_support(&self) -> BoxFuture<'_, VolumeSupport>;
+    fn create_volume(
+        &self,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> BoxFuture<'_, Result<MadeVolume>>;
+    fn resize_volume(&self, id: VolumeId, quota: u64, hard: bool) -> BoxFuture<'_, Result<()>>;
+    fn measure_volume(&self, id: VolumeId) -> BoxFuture<'_, Result<VolumeUse>>;
+    fn remove_volume(&self, id: VolumeId) -> BoxFuture<'_, Result<bool>>;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -1900,6 +2020,27 @@ impl<T: Backend> DynBackend for T {
     }
     fn arms_new_instances(&self) -> bool {
         Backend::arms_new_instances(self)
+    }
+    fn volume_support(&self) -> BoxFuture<'_, VolumeSupport> {
+        Box::pin(Backend::volume_support(self))
+    }
+    fn create_volume(
+        &self,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> BoxFuture<'_, Result<MadeVolume>> {
+        Box::pin(Backend::create_volume(self, id, quota, hard, group))
+    }
+    fn resize_volume(&self, id: VolumeId, quota: u64, hard: bool) -> BoxFuture<'_, Result<()>> {
+        Box::pin(Backend::resize_volume(self, id, quota, hard))
+    }
+    fn measure_volume(&self, id: VolumeId) -> BoxFuture<'_, Result<VolumeUse>> {
+        Box::pin(Backend::measure_volume(self, id))
+    }
+    fn remove_volume(&self, id: VolumeId) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(Backend::remove_volume(self, id))
     }
 }
 

@@ -2,9 +2,11 @@
 
 use openseat_exec::backend::{Backend, Protection, Status};
 use openseat_exec::conformance::protections::{self, Outcome};
-use openseat_exec::conformance::{Harness, http_get, lifecycle, wait_ready};
+use openseat_exec::conformance::{Harness, http_get, lifecycle, volumes, wait_ready};
 use openseat_exec::env::BuildSettings;
 use openseat_exec::process::{ProcessBackend, ProcessOptions, TESTING_ONLY_WARNING};
+use openseat_types::error::ErrorCode;
+use openseat_types::id::VolumeId;
 use openseat_types::paths::Layout;
 use std::time::Duration;
 
@@ -539,4 +541,76 @@ async fn no_end_is_recorded_for_a_run_whose_process_outlived_its_kill() {
     assert!(dir.join("result.json").exists());
     assert_eq!(fixture.backend().run_status(&run).await.unwrap(), timed_out);
     backend.remove_run(&run).await.unwrap();
+}
+
+/// GX-26: the kind for tests has volumes, each a directory of the Hub's
+/// user, and its programs find one by the variable (DL-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_process_backend_passes_the_volume_cases() {
+    let fixture = Fixture::new();
+    volumes::run_all(&fixture.backend(), &fixture.harness, false).await;
+}
+
+/// GX-26: this kind only measures. It says so, refuses a hard quota and
+/// leaves nothing of it. A volume's directory is the Hub's user's alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_process_volume_is_private_and_has_no_hard_quota() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let backend = fixture.backend();
+    let reason = backend.volume_support().await.reason.expect("a reason");
+    assert!(reason.contains("read-only"), "{reason}");
+    let id = VolumeId::new();
+    let dir = fixture.layout.process_volume(id);
+    let e = backend.create_volume(id, 1 << 20, true, None).await;
+    assert_eq!(e.unwrap_err().code, ErrorCode::VolumeQuotaUnavailable);
+    assert!(!dir.exists());
+    backend
+        .create_volume(id, 1 << 20, false, None)
+        .await
+        .unwrap();
+    let e = backend.resize_volume(id, 1 << 21, true).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeQuotaUnavailable);
+    for dir in [dir.as_path(), dir.parent().unwrap()] {
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700, "{}", dir.display());
+    }
+}
+
+/// DL-23: only the variable that names a mount's target is changed, and
+/// only one of a volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_variable_of_a_mount_names_the_directory() {
+    let fixture = Fixture::new();
+    let backend = fixture.backend();
+    let id = VolumeId::new();
+    backend
+        .create_volume(id, 1 << 20, false, None)
+        .await
+        .unwrap();
+    let mut spec = fixture.harness.spec(&[]);
+    spec.volumes = vec![openseat_types::spec::VolumeMount {
+        volume_id: id,
+        target: "/mnt/shared".into(),
+        read_only: false,
+    }];
+    for (name, value) in [
+        ("OPENSEAT_VOLUME_SHARED", "/mnt/shared"),
+        ("OPENSEAT_VOLUME_OTHER", "/mnt/shared/inside"),
+        ("MY_PLACE", "/mnt/shared"),
+    ] {
+        spec.env.insert(name.to_owned(), value.to_owned());
+    }
+    let instance = backend.start(spec).await.unwrap();
+    wait_ready(&backend, &instance, Duration::from_secs(20)).await;
+    let (_, body) = http_get(&backend, &instance, "/env").await.unwrap();
+    let env: std::collections::BTreeMap<String, String> = serde_json::from_str(&body).unwrap();
+    let dir = fixture.layout.process_volume(id).display().to_string();
+    assert_eq!(env["OPENSEAT_VOLUME_SHARED"], dir);
+    assert_eq!(env["OPENSEAT_VOLUME_OTHER"], "/mnt/shared/inside");
+    assert_eq!(env["MY_PLACE"], "/mnt/shared");
+    backend
+        .stop(&instance, Duration::from_secs(5))
+        .await
+        .unwrap();
 }

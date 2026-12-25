@@ -826,6 +826,7 @@ impl Backend for HostPodBackend {
         self.inner.prepare(spec, log).await
     }
     async fn start(&self, mut spec: InstanceSpec) -> Result<InstanceRef> {
+        crate::error::refuse_volumes(&spec.volumes, "host-pod")?;
         let mut plan = self.pod_plan(&spec);
         self.relays.give(&mut spec, &mut plan);
         let id = spec.instance_id.clone();
@@ -858,6 +859,7 @@ impl Backend for HostPodBackend {
         self.inner.remove_space(space).await
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        crate::error::refuse_volumes(&spec.volumes, "host-pod")?;
         self.inner.start_run(spec).await
     }
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {

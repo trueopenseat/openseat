@@ -15,7 +15,8 @@
 use crate::backend::{
     Backend, BoxStream, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
     Established, ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode,
-    Location, LogSink, Output, ProbeResult, RunRef, Status, Storage, io_error, unknown_instance,
+    Location, LogSink, MadeVolume, Output, ProbeResult, RunRef, Status, Storage, VolumeSupport,
+    VolumeUse, io_error, unknown_instance,
 };
 use crate::connect::{self, Owner};
 use crate::env::{BuildSettings, EnvBuilder, LocalRunner};
@@ -24,7 +25,7 @@ use crate::probe;
 use crate::proc::{Liveness, liveness, read_stat, signal_group};
 use crate::runs::{self, OutputLimits};
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::id::{InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::{Layout, SOCKET_NAME};
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
@@ -37,6 +38,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod volumes;
 
 /// The first line of everything that shows this backend's state.
 pub const TESTING_ONLY_WARNING: &str = "TESTING ONLY: content is not isolated";
@@ -387,7 +390,7 @@ impl Backend for ProcessBackend {
         self.builder.prepare(spec, log, &LocalRunner).await
     }
 
-    async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+    async fn start(&self, mut spec: InstanceSpec) -> Result<InstanceRef> {
         let instance = InstanceRef::new(spec.instance_id.clone());
         let Some((program, args)) = spec.command.split_first() else {
             return Err(Error::new(
@@ -396,6 +399,7 @@ impl Backend for ProcessBackend {
                  must give one",
             ));
         };
+        volumes::give(&self.layout, &spec.volumes, &mut spec.env).await?;
         // The Hub binds the unit's Hub socket before it asks for the unit;
         // a directory without it is refused, as the systemd backend's
         // helper refuses it.
@@ -513,7 +517,7 @@ impl Backend for ProcessBackend {
         }
     }
 
-    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+    async fn start_run(&self, mut spec: RunSpec) -> Result<RunRef> {
         let run = RunRef {
             run_id: spec.run_id,
             instance_id: spec.instance_id.clone(),
@@ -521,6 +525,7 @@ impl Backend for ProcessBackend {
         let Some((program, args)) = spec.command.split_first() else {
             return Err(Error::new(ErrorCode::RunFailed, "the run command is empty"));
         };
+        volumes::give(&self.layout, &spec.volumes, &mut spec.env).await?;
         let dir = self.layout.run_run_dir(&spec.instance_id);
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)
@@ -546,6 +551,39 @@ impl Backend for ProcessBackend {
             let _ = runs::remove_scratch(&self.layout, spec.run_id);
         }
         started.map(|()| run)
+    }
+
+    async fn volume_support(&self) -> VolumeSupport {
+        VolumeSupport {
+            volumes: true,
+            hard_quota: false,
+            reason: Some(format!(
+                "{}, and it does not enforce a mount that is read-only",
+                volumes::NO_HARD_QUOTA
+            )),
+        }
+    }
+
+    async fn create_volume(
+        &self,
+        id: VolumeId,
+        _quota: u64,
+        hard: bool,
+        _group: Option<u32>,
+    ) -> Result<MadeVolume> {
+        volumes::create(&self.layout, id, hard).await
+    }
+
+    async fn resize_volume(&self, _id: VolumeId, _quota: u64, hard: bool) -> Result<()> {
+        volumes::only_measured(hard)
+    }
+
+    async fn measure_volume(&self, id: VolumeId) -> Result<VolumeUse> {
+        volumes::measure(&self.layout, id).await
+    }
+
+    async fn remove_volume(&self, id: VolumeId) -> Result<bool> {
+        volumes::remove(&self.layout, id).await
     }
 
     async fn hub_socket_dir(

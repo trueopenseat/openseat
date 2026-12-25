@@ -14,12 +14,13 @@
 pub mod helper_client;
 pub mod protocol;
 pub mod runtime_dir;
+pub mod volumes;
 
 use crate::backend::{
     Backend, BoxStream, Capabilities, Capacity, Check, EnvKind, EnvironmentRef, EnvironmentSpec,
     Established, ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode,
-    Location, LogSink, Output, ProbeResult, Protection, ProtectionReport, RunRef, Status, Storage,
-    io_error, unknown_instance,
+    Location, LogSink, MadeVolume, Output, ProbeResult, Protection, ProtectionReport, RunRef,
+    Status, Storage, VolumeSupport, VolumeUse, io_error, unknown_instance,
 };
 use crate::connect;
 use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
@@ -28,7 +29,7 @@ use crate::probe;
 use crate::runs;
 use helper_client::{HelperClient, HelperError};
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::id::{InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::{Layout, SOCKET_NAME};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use protocol::{
@@ -180,6 +181,8 @@ pub struct SystemdBackend {
     /// run on it has no moving deadline: until the helper has answered,
     /// the backend does not say that it stops a run at one.
     can_arm: std::sync::atomic::AtomicBool,
+    /// What the kind knows of its volumes beside the helper's answers.
+    volumes: volumes::Volumes,
 }
 
 impl SystemdBackend {
@@ -218,6 +221,7 @@ impl SystemdBackend {
                 .ok()
                 .and_then(|text| name_service_warning(&text)),
             can_arm: std::sync::atomic::AtomicBool::new(false),
+            volumes: volumes::Volumes::default(),
         }
     }
 
@@ -540,6 +544,11 @@ impl Backend for SystemdBackend {
         if spec.interpreter_path.as_os_str().is_empty() {
             require_rust_helper(&self.client).await?;
         }
+        let with_volumes = !spec.volumes.is_empty();
+        if with_volumes {
+            let able = self.require_volumes().await;
+            able.map_err(crate::error::mark_not_started)?;
+        }
         // The unit runs as the owner of the space's data directory, which
         // only the helper can make. Asking again for one that exists
         // changes nothing.
@@ -565,9 +574,12 @@ impl Backend for SystemdBackend {
             env_file: run_dir.join(ENV_FILE_NAME),
             volumes: spec.volumes,
         };
-        if let Err(e) = self.client.start(operation).await {
-            let _ = runtime_dir::remove(&self.layout, &instance.instance_id);
-            return Err(e.into());
+        if let Err(e) = self.start_unit(operation, with_volumes).await {
+            let tidy = runtime_dir::remove(&self.layout, &instance.instance_id).is_ok();
+            return Err(match with_volumes {
+                true => volumes::start_error(e, tidy),
+                false => e.into(),
+            });
         }
         Ok(instance)
     }
@@ -818,6 +830,11 @@ impl Backend for SystemdBackend {
         if spec.env_path.is_some() && interpreter_path.is_none() {
             require_rust_helper(&self.client).await?;
         }
+        let with_volumes = !spec.volumes.is_empty();
+        if with_volumes {
+            let able = self.require_volumes().await;
+            able.map_err(crate::error::mark_not_started)?;
+        }
         // The run is the space's user, the owner of the space's data
         // directory, which only the helper can make.
         Backend::prepare_space(self, spec.space_id).await?;
@@ -853,13 +870,43 @@ impl Backend for SystemdBackend {
             env_file: run_dir.join(ENV_FILE_NAME),
             volumes: spec.volumes,
         };
-        if let Err(e) = self.client.start(operation).await {
+        if let Err(e) = self.start_unit(operation, with_volumes).await {
             // The helper may have given directories to the space's user
             // before it failed; only it can remove those.
-            let _ = Backend::remove_run(self, &run).await;
-            return Err(e.into());
+            let tidy = Backend::remove_run(self, &run).await.is_ok();
+            return Err(match with_volumes {
+                true => volumes::start_error(e, tidy),
+                false => e.into(),
+            });
         }
         Ok(run)
+    }
+
+    async fn volume_support(&self) -> VolumeSupport {
+        self.volumes_here().await
+    }
+
+    /// The helper chooses the group; `_group` is another kind's.
+    async fn create_volume(
+        &self,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+        _group: Option<u32>,
+    ) -> Result<MadeVolume> {
+        self.make_volume(id, quota, hard).await
+    }
+
+    async fn resize_volume(&self, id: VolumeId, quota: u64, hard: bool) -> Result<()> {
+        self.set_volume_quota(id, quota, hard).await
+    }
+
+    async fn measure_volume(&self, id: VolumeId) -> Result<VolumeUse> {
+        self.volume_use(id).await
+    }
+
+    async fn remove_volume(&self, id: VolumeId) -> Result<bool> {
+        self.take_volume_away(id).await
     }
 
     async fn hub_socket_dir(
@@ -1619,6 +1666,21 @@ impl SystemdBackend {
                 }
             }
         }
+    }
+
+    /// Starts a unit. One with volumes is asked for again while the helper
+    /// is busy: a measure or a removal of one of them can be under way.
+    async fn start_unit(
+        &self,
+        operation: Operation,
+        with_volumes: bool,
+    ) -> std::result::Result<(), HelperError> {
+        if !with_volumes {
+            return self.client.start(operation).await;
+        }
+        self.volumes
+            .when_free(|| self.client.start(operation.clone()))
+            .await
     }
 
     /// The unit's Hub socket directory, if the Hub made one for it.

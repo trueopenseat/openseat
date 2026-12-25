@@ -8,6 +8,7 @@
 pub mod lifecycle;
 pub mod protections;
 pub mod runs;
+pub mod volumes;
 
 use crate::backend::{Backend, Check, InstanceRef, ProbeResult};
 use openseat_types::id::{BundleId, InstanceId, SpaceId, VersionId};

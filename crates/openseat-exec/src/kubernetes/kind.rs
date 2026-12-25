@@ -885,6 +885,7 @@ impl Backend for KubernetesBackend {
         self.tasks().prepare_env(spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        crate::error::refuse_volumes(&spec.volumes, "kubernetes")?;
         if let Some(refused) = self.not_established() {
             return Err(refused);
         }
@@ -922,6 +923,7 @@ impl Backend for KubernetesBackend {
         self.tasks().remove_space(space).await
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        crate::error::refuse_volumes(&spec.volumes, "kubernetes")?;
         // A run runs content, as an instance does, and is refused while
         // the protections are not established.
         if let Some(refused) = self.not_established() {
