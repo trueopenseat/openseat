@@ -47,8 +47,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   (`role_name`) beside its key (`role`), which is a UUID for a role an
   administrator made.
 - A refusal with `role.target_exceeds` names the permissions that the other
-  account holds beyond yours, and so does its event `role.denied`. It does
-  not name the space. The refusal of a custom domain under
+  account holds beyond yours, and the role `admin` where it holds that; the
+  event `role.denied` has the same list. Neither names the space. The refusal of a custom domain under
   `content.custom_domains = "admin"` names `server.domains.attach`.
 
 ### The dashboard, piece FE-P1b

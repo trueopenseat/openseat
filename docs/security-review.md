@@ -1360,7 +1360,10 @@ specification's request for a second reader is not met here.
     password, link or unlink an identity, make a token) count every space;
     the other acts count the server permissions, the reach and the
     every-space role. The refusal names the permissions, and not the space
-    where the account holds them.
+    where the account holds them. So a role with `server.groups.manage` and
+    without `server.users.read` or `server.groups.read` learns, from a
+    refused change of a group, which server permissions a named account holds
+    beyond its own. The design allows it.
 *   A group's role is checked as the actor's own gift, for the old role
     and the new. A change of a group's members is checked for each member
     added or removed, for the group's role and for each rule that names the

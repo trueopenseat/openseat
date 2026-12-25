@@ -200,7 +200,7 @@ impl Policy<'_> {
             }
             CustomDomains::Admin if !caller_is_admin => {
                 return not_allowed(
-                    "On this server only who holds the permission `server.domains.attach` may \
+                    "On this server only someone who holds the permission `server.domains.attach` may \
                      attach a custom domain (`content.custom_domains` is \"admin\")."
                         .to_owned(),
                 );

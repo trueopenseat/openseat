@@ -1433,6 +1433,21 @@ async fn the_events_name_a_role_beside_its_key() {
             "disabled": false, "email_changed": false
         })
     );
+    // A role that comes with the Hub: its key is its name.
+    let given = call(
+        &f,
+        "PATCH",
+        "/api/v1/users/alice",
+        &f.admin,
+        given.json()["revision"].as_i64(),
+        serde_json::json!({"role": "publisher"}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let updated = events_of(&f, "user.updated", 2).await;
+    assert_eq!(updated.len(), 2, "{updated:?}");
+    assert_eq!(updated[0].detail["role"], "publisher");
+    assert_eq!(updated[0].detail["role_name"], "publisher");
 
     // A space is shared, with an account and with a group.
     let group = f
@@ -1465,6 +1480,26 @@ async fn the_events_name_a_role_beside_its_key() {
             {"user_id": alice.to_string(), "role": reader["key"], "role_name": "log-reader"},
             {"group_id": group.to_string(), "role": reader["key"], "role_name": "log-reader"}
         ]})
+    );
+    let given = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        given.json()["revision"].as_i64(),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "alice", "role": "viewer"}
+        ]}),
+    )
+    .await;
+    assert_eq!(given.outcome(), (200, None), "{:?}", given.json());
+    let changed = events_of(&f, "access.changed", 2).await;
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert_eq!(
+        changed[0].detail["rules"],
+        serde_json::json!([
+            {"user_id": alice.to_string(), "role": "viewer", "role_name": "viewer"}
+        ])
     );
 }
 

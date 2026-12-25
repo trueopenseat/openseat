@@ -132,13 +132,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// Records the refusal (one event a minute for each actor) and answers
-    /// it.
+    /// it. `missing` is what the actor lacks: permissions, or `admin`.
     pub(crate) fn denied(
         &self,
         actor: &Principal,
         act: &str,
         target: &str,
-        missing: Option<Missing>,
+        missing: impl std::fmt::Display,
         code: ErrorCode,
         message: String,
     ) -> Error {
@@ -153,7 +153,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.record(self.event_by("role.denied", actor).detail(json!({
                 "act": act,
                 "target": target,
-                "missing": missing.map(|m| m.to_string()).unwrap_or_default(),
+                "missing": missing.to_string(),
             })));
         }
         Error::new(code, message)
@@ -201,7 +201,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 actor,
                 act,
                 target,
-                Some(missing),
+                missing,
                 ErrorCode::RoleNotHeld,
                 format!(
                     "You cannot give `{}`: it holds {missing}, which you do not hold here. Ask \
@@ -215,7 +215,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 actor,
                 act,
                 target,
-                None,
+                "admin",
                 ErrorCode::RoleNotHeld,
                 format!(
                     "You cannot give `{}` with this token: only an administrator's sign-in, or a \
@@ -257,7 +257,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     actor,
                     act,
                     target,
-                    Some(Missing(missing)),
+                    Missing(missing),
                     ErrorCode::RoleNotHeld,
                     format!(
                         "You cannot give `{}`: it widens what the rules of spaces give by \
@@ -287,7 +287,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 actor,
                 act,
                 target,
-                Some(missing),
+                missing,
                 ErrorCode::RoleNotHeld,
                 format!(
                     "You cannot give `{}`: it holds {missing}, which you do not hold here. Ask \
@@ -345,22 +345,38 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(());
         }
         let missing = target_beyond(&mine, &theirs, act);
-        let message = if missing.0.is_empty() {
-            format!(
+        // `target_within` refuses for a permission, for `admin`, or for both.
+        let admin = theirs.power.admin && !mine.power.admin;
+        // The actor may hold a permission of a space in other spaces.
+        let where_held = match act {
+            Act::Identity => {
+                format!(" You do not hold that, or not in every space where `{name}` does.")
+            }
+            Act::Other => String::new(),
+        };
+        let (listed, message) = if missing.0.is_empty() {
+            let message = format!(
                 "`{name}` holds more than you do here: the role `admin`. Only an administrator's \
                  sign-in, or a token of an administrator with the scope `admin`, can do this."
-            )
+            );
+            ("admin".to_owned(), message)
         } else {
-            format!(
-                "`{name}` holds more than you do here: {missing}. Only someone who holds as much, \
-                 such as an administrator, can do this."
-            )
+            let (listed, role) = if admin {
+                (format!("{missing}, admin"), " and the role `admin`")
+            } else {
+                (missing.to_string(), "")
+            };
+            let message = format!(
+                "`{name}` holds more than you do here: {missing}{role}.{where_held} Only someone \
+                 who holds as much, such as an administrator, can do this."
+            );
+            (listed, message)
         };
         Err(self.denied(
             actor,
             what,
             name,
-            (!missing.0.is_empty()).then_some(missing),
+            listed,
             ErrorCode::RoleTargetExceeds,
             message,
         ))

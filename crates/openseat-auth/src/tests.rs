@@ -6429,6 +6429,10 @@ async fn no_entries_but_the_word_admin_add_up_to_giving_admin() {
             .map(|_| ())
             .unwrap_err(),
     );
+    assert_eq!(
+        s.hub.events.details("role.denied").last().unwrap(),
+        &serde_json::json!({ "act": "user.create", "target": "new", "missing": "admin" })
+    );
     refused(
         auth.update_user(&mixed, s.vwr.id, s.vwr.revision, promote.clone())
             .await
@@ -6593,12 +6597,23 @@ async fn a_mix_of_entries_acts_on_no_administrator() {
         disabled: Some(disabled),
         ..UserChange::default()
     };
-    // The account, by each act on its identity.
-    exceeds(
-        "a password reset",
-        auth.reset_password(&mixed, adm2.id, adm2.revision)
-            .await
-            .map(|_| ()),
+    // The account, by each act on its identity. The credential covers every
+    // permission, so the refusal and its event name the role `admin`.
+    let refused = auth
+        .reset_password(&mixed, adm2.id, adm2.revision)
+        .await
+        .map(|_| ());
+    assert_eq!(
+        refused.as_ref().unwrap_err().message,
+        "`adm2` holds more than you do here: the role `admin`. Only an administrator's sign-in, \
+         or a token of an administrator with the scope `admin`, can do this."
+    );
+    exceeds("a password reset", refused);
+    assert_eq!(
+        hub.events.details("role.denied"),
+        [serde_json::json!({
+            "act": "user.reset_password", "target": "adm2", "missing": "admin"
+        })]
     );
     exceeds(
         "an identity link",

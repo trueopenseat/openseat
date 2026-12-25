@@ -480,7 +480,7 @@ You cannot give a role that holds a permission you do not hold yourself, where i
 
 HTTP 403. Fault: caller.
 
-The account, or a member of the group, holds permissions that you do not hold, or that your token does not cover. The message names them, and not the space where the account has them. Only someone who holds as much can do this, and an administrator does. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions, the reach and the every-space role. Where the message names the role `admin`, sign in as an administrator or use an administrator's token with the scope `admin`.
+The account, or a member of the group, holds permissions that you do not hold, or not in every space where the account does, or that your token does not cover. The message names them, and not the space. It names the role `admin` where the account holds that and you do not. Only someone who holds as much can do this, and an administrator does. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions, the reach and the every-space role. For the role `admin`, sign in as an administrator or use an administrator's token with the scope `admin`.
 
 ## Token scopes
 
@@ -600,7 +600,7 @@ HTTP 403. Fault: caller.
 
 This server does not let you attach this custom domain. Either custom
 domains are off (`content.custom_domains = "off"`, the default); or only
-who holds the permission `server.domains.attach` may attach them
+someone who holds the permission `server.domains.attach` may attach them
 (`"admin"`), as an administrator does; or the server has a list of
 suffixes and the name is not under one of them, or its first label is a
 reserved one such as `www`. Ask the operator, or choose a name under a

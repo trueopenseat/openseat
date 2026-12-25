@@ -1143,6 +1143,25 @@ async fn a_refusal_names_what_is_missing_and_so_does_its_event() {
             "missing": "space.logs.read, space.open"
         })]
     );
+    // The manager may hold them in another space.
+    assert!(
+        message.contains("not in every space where `pub-plain` does"),
+        "{message}"
+    );
+
+    // An administrator: permissions, and the role itself.
+    // There are two, so that it is not the last one that is refused.
+    account(&f, "admin2", "admin").await;
+    let mgr = manager_token(&f, "mgr-four").await;
+    let refused = disable(&f, &mgr, "admin2", true).await;
+    assert_eq!(refused.outcome(), (403, Some("role.target_exceeds")));
+    let message = refused.json()["message"].as_str().unwrap().to_owned();
+    assert!(message.contains(" and the role `admin`. "), "{message}");
+    let denied = denials_of(&f, "mgr-four").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    let missing = denied[0]["missing"].as_str().unwrap();
+    assert!(missing.contains("server.roles.manage, "), "{missing}");
+    assert!(missing.ends_with(", admin"), "{missing}");
 }
 
 /// The accounts and spaces of the two tests of a narrowed token: `sales` of
