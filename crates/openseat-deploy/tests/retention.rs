@@ -150,7 +150,13 @@ async fn the_active_version_is_never_removed() {
     // Back to the oldest, then keep fewer versions than lie before it.
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     assert_eq!(

@@ -581,13 +581,27 @@ and looks for the C linker (`cc`) that a Rust build links with.
 ## `[rust]`
 
 Whether a publisher may bring a finished program instead of source. The table
-is optional. It is read and checked in this release; not used yet: no uploaded
-program is run, whatever the switch says.
+is optional. Such a program runs on a `systemd` or `process` backend only. With
+the switch on, the account that deploys it still needs the permission
+`space.deploy_binary` in the space, and so does its token.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `allow_binary` | boolean | `false` | Whether a publisher may bring a finished program. With `false` nobody may, whatever their role. It is not about programs the Hub builds from source. |
 | `binary_max_size` | size | `"256MiB"` | The largest program that is accepted. When the table is changed from the defaults, it must be from `"1MiB"` to `limits.bundle_size`. |
+
+The switch is about the setting `[runtime] binary` of a project of the built-in
+types `rust` and `script-rust`, and about an operator's content type whose plan
+brings such a program. A setting of another type that happens to be named
+`binary` is not meant. The switch does not search bundles:
+it says nothing about a program that a script of a bundle starts, or that a
+Python or R package contains.
+
+Turning the switch off stops nothing that runs. A space that serves an uploaded
+program goes on. It may be restarted and scaled, and its settings and secrets
+may be changed. Deploying, rolling back, rebuilding and moving it are refused.
+After an upgrade of the host's system such a space needs a rebuild, so it may
+stay down until the switch is on again or its source is deployed.
 
 ## `[tools]`
 

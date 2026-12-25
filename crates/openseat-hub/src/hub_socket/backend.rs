@@ -474,6 +474,15 @@ impl Environments for SocketBackend {
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
     }
 
+    fn check_binary(
+        &self,
+        bundle_dir: &Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        self.inner.check_binary(bundle_dir, path, max)
+    }
+
     fn platform_changed(&self, key: &str) -> Option<bool> {
         self.inner.platform_changed(key)
     }
@@ -575,10 +584,8 @@ mod tests {
         assert_eq!(refused.code, ErrorCode::RequestInvalid);
         assert_eq!(fake.asked(), ["images", "plan_on_image"]);
 
-        // The known exceptions: what the wrapper does not forward yet. P6 of
-        // the plan for uploaded programs forwards `check_binary` and empties
-        // this list; until then each uploaded program is refused here.
-        let not_forwarded = ["check_binary"];
+        // The check of an uploaded program (RS6): the wrapped backend's
+        // answer, and not the default's, which refuses each.
         let bundle = tempfile::tempdir().unwrap();
         std::fs::write(bundle.path().join("app"), "\u{7f}ELF").unwrap();
         fake.set_environments(Arc::new(openseat_exec::env::EnvBuilder::new(
@@ -589,11 +596,7 @@ mod tests {
         let checked = check(&fake).unwrap_err();
         assert_eq!(checked.code, ErrorCode::BinaryTooLarge);
         let wrapped = check(&backend).unwrap_err();
-        assert_eq!(
-            wrapped.code != checked.code,
-            not_forwarded.contains(&"check_binary"),
-            "`check_binary` is forwarded now: take it off the list. {wrapped}"
-        );
+        assert_eq!(wrapped.code, checked.code, "{wrapped}");
     }
 
     /// [C22] A unit of a remote kind has no socket here: the wrapper binds

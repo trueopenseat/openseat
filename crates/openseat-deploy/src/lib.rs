@@ -22,6 +22,7 @@
 //!   cleaning after every ended member (stage 5).
 //! * [`rebuild`]: rebuilding spaces against the present platform (stage 4).
 //! * [`moving`]: moving spaces to another backend, as a rebuild (stage 4).
+//! * [`uploaded`]: who may put an uploaded program into service (RS6).
 //!
 //! At start the Hub calls [`Deployer::recover`], then
 //! [`Deployer::wanted_specs`] and hands the result to the dispatcher's
@@ -50,6 +51,7 @@ pub mod retention;
 pub mod runner;
 pub mod scheduler;
 pub mod spec_builder;
+pub mod uploaded;
 mod util;
 mod variants;
 
@@ -72,6 +74,7 @@ pub use retention::Deleted;
 pub use retention::RetentionReport;
 pub use runner::{JobStatus, ResumeReport, RunRequest, SweepReport, TakeOver, Values};
 pub use scheduler::TickReport;
+pub use uploaded::{Asked, BinaryMay, MayDeployBinary, allow_binaries};
 #[doc(hidden)]
 pub use util::set_end_reread_wait;
 pub use variants::variant_values_hold;
@@ -228,6 +231,10 @@ pub(crate) struct Inner<S> {
     /// started it may still rebuild.
     pub(crate) may_rebuild: std::sync::OnceLock<Arc<dyn rebuild::MayRebuild>>,
     pub(crate) may_set_visibility: std::sync::OnceLock<Arc<dyn MaySetVisibility>>,
+    /// Asked before an uploaded program goes into service.
+    pub(crate) may_deploy_binary: std::sync::OnceLock<Arc<dyn MayDeployBinary>>,
+    /// When a refusal of an uploaded program was last recorded.
+    pub(crate) binary_refusals: uploaded::Refusals,
     /// Set once the task that polls followed sources was started.
     pub(crate) follow_started: std::sync::atomic::AtomicBool,
     pub(crate) follow_state: Mutex<follower::FollowState>,
@@ -538,6 +545,8 @@ impl<S: Store + 'static> Deployer<S> {
                 unprotected_check: std::sync::OnceLock::new(),
                 may_rebuild: std::sync::OnceLock::new(),
                 may_set_visibility: std::sync::OnceLock::new(),
+                may_deploy_binary: std::sync::OnceLock::new(),
+                binary_refusals: uploaded::Refusals::default(),
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
                 follow_look: tokio::sync::Mutex::new(()),
@@ -923,7 +932,7 @@ impl<S: Store + 'static> Deployer<S> {
         if !environment.kind.is_known() {
             return Err(backends::environment_not_understood(&environment.key));
         }
-        backends::refuse_uploaded(&version.plan, Some(environment.kind))?;
+        uploaded::may_start(&version.plan, Some(environment.kind))?;
         // The minimum is read before the tree: a proof between the two
         // reads then leaves a spec that has the old minimum and the new
         // tree, which the next poll finds stale and gives again. The other
@@ -1177,9 +1186,9 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(Some("environment"));
         };
         // A kind a newer release wrote cannot be started here, nor can an
-        // uploaded program.
+        // uploaded program that no Hub checked.
         if !environment.kind.is_known()
-            || backends::refuse_uploaded(&version.plan, Some(environment.kind)).is_err()
+            || uploaded::may_start(&version.plan, Some(environment.kind)).is_err()
         {
             return Ok(Some("environment_kind"));
         }

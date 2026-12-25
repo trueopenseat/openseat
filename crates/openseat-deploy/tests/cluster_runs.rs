@@ -837,7 +837,13 @@ async fn a_rollback_run_is_taken_by_the_holder_only_and_its_asker_follows_the_ro
         .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "back")]));
     let change = one
         .deployer
-        .activate_version(space.id, one.user, 1, true)
+        .activate_version(
+            space.id,
+            one.user,
+            1,
+            true,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     // Nobody but the holder may take it, and the holder is not running.
@@ -960,7 +966,13 @@ async fn an_asker_that_may_not_start_follows_the_row_of_a_run_another_member_too
         .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "back")]));
     let change = one
         .deployer
-        .activate_version(space.id, one.user, 1, true)
+        .activate_version(
+            space.id,
+            one.user,
+            1,
+            true,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     // The asker's own passes do nothing from here on: it may not start work
@@ -1059,7 +1071,13 @@ async fn a_run_that_waits_for_a_draining_node_fails_with_node_draining() {
         .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "back")]));
     let change = one
         .deployer
-        .activate_version(space.id, one.user, 1, true)
+        .activate_version(
+            space.id,
+            one.user,
+            1,
+            true,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     one.until("the rollback's run to be queued", || async {

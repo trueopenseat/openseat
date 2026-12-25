@@ -351,8 +351,8 @@ poll_interval = "5m"
 # person, for this long.
 follow_max_idle = "90d"
 
-# Whether a publisher may bring a finished program instead of source. Read
-# and checked in this release; not used yet: no uploaded program is run.
+# Whether a publisher may bring a finished program instead of source. The
+# publisher's role needs `space.deploy_binary` as well.
 #   [rust]
 #   allow_binary = false             # nobody may, whatever their role
 #   binary_max_size = "256MiB"       # the largest program that is accepted

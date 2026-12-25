@@ -230,7 +230,13 @@ async fn nothing_starts(hub: &Hub, ingest: &Space, board: &Space) {
     assert_elsewhere(
         "a rollback",
         next.deployer
-            .activate_version(ingest.id, hub.user, 1, false)
+            .activate_version(
+                ingest.id,
+                hub.user,
+                1,
+                false,
+                openseat_deploy::Asked::by_the_hub(),
+            )
             .await,
     );
     let version = hub.active_version(ingest.id).await;
@@ -269,7 +275,7 @@ async fn nothing_starts(hub: &Hub, ingest: &Space, board: &Space) {
         let all = request.all;
         let rebuild = next
             .deployer
-            .start_rebuild(admin, request, &|_| true, &|_| true)
+            .start_rebuild(admin, request, &|_| true, &|_| true, &|_| true)
             .await
             .expect("a rebuild is not refused as a whole");
         next.until("the rebuild to end", || async {

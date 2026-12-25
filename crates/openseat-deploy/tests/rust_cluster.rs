@@ -215,7 +215,13 @@ async fn a_rollback_to_a_rust_version_is_refused_while_an_older_member_is_live()
     join_member_of_serial(&hub.store.inner, "old-1", "old", false, older_serial()).await;
     let error = hub
         .deployer
-        .activate_version(space, hub.user, 1, false)
+        .activate_version(
+            space,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .expect_err("refused");
     assert_eq!(error.code, ErrorCode::PlanClusterMixed, "{}", error.message);
@@ -227,7 +233,13 @@ async fn a_rollback_to_a_rust_version_is_refused_while_an_older_member_is_live()
         .unwrap();
     let change = hub
         .deployer
-        .activate_version(space, hub.user, 1, false)
+        .activate_version(
+            space,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.finish_change(&change).await;

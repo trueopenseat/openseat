@@ -154,7 +154,7 @@ impl World {
                 hub.user,
                 false,
                 false,
-                true,
+                openseat_deploy::Asked::by_the_hub(),
             )
             .await
             .unwrap()
@@ -339,7 +339,7 @@ async fn activate_with_pylock(hub: &Hub, space: &Space, pylock: &str) -> Space {
             hub.user,
             false,
             false,
-            true,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();

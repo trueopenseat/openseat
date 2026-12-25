@@ -3068,6 +3068,7 @@ async fn a_rollback_serves_the_output_the_version_had() {
             hub.user,
             u32::try_from(first.number).unwrap(),
             false,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();
@@ -3113,6 +3114,7 @@ async fn a_rollback_to_a_version_without_output_renders_it_first() {
             hub.user,
             u32::try_from(first.number).unwrap(),
             false,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();
@@ -3140,6 +3142,7 @@ async fn a_rollback_to_a_version_without_output_renders_it_first() {
             hub.user,
             u32::try_from(first.number).unwrap(),
             false,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();

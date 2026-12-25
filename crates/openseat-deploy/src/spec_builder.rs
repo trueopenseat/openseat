@@ -165,7 +165,8 @@ fn provided_env(inputs: &SpecInputs, address: &SpaceAddress) -> Env {
 
 /// The settings of a space with every value decided, checked against the
 /// rules and the operator's limits, and with a launch command that names
-/// only known placeholders.
+/// only known placeholders and starts the program the version brings, if it
+/// brings one.
 pub fn effective_settings(
     settings: &SpaceSettings,
     plan: &Plan,
@@ -195,6 +196,7 @@ pub fn effective_settings(
                 )
             })?;
         }
+        crate::uploaded::command_starts_its_program(plan, command)?;
     }
     Ok(effective)
 }
@@ -708,6 +710,7 @@ mod tests {
             domains_per_space: 3,
             domains_upstream: false,
             publishers: Default::default(),
+            rust: Default::default(),
         }
     }
 

@@ -215,6 +215,14 @@ impl Environments for Scripted {
     fn platform_changed(&self, key: &str) -> Option<bool> {
         Environments::platform_changed(&self.fake, key)
     }
+    fn check_binary(
+        &self,
+        bundle_dir: &std::path::Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        Environments::check_binary(&self.fake, bundle_dir, path, max)
+    }
     fn plan_with_steps(
         &self,
         plan: &openseat_types::plan::EnvironmentPlan,

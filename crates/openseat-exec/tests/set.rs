@@ -869,7 +869,7 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "platform_changed" => answer(set.platform_changed(route.key).await),
         "plan" => answer(set.plan(route.space, &uv_plan(), Path::new("/b")).await),
         "check_binary" => answer(
-            set.check_binary(route.space, Path::new("/b"), "dist/app", 1)
+            set.check_binary(route.named, Path::new("/b"), "dist/app", 1)
                 .await,
         ),
         "plan_with_steps" => answer(
@@ -961,10 +961,10 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
     }
 }
 
-/// The set hands the check to the backend of the space: here only `b` can
-/// check a program, `a` refuses each.
+/// The set hands the check to the backend named, whichever one a space is
+/// on: here only `b` can check a program, `a` refuses each.
 #[tokio::test]
-async fn an_uploaded_program_is_checked_by_the_spaces_backend() {
+async fn an_uploaded_program_is_checked_by_the_backend_named() {
     let two = Two::new();
     let set = two.set();
     let bundle = tempfile::tempdir().unwrap();
@@ -979,8 +979,7 @@ async fn an_uploaded_program_is_checked_by_the_spaces_backend() {
         ("a", ErrorCode::PlanToolUnavailable),
         ("b", ErrorCode::BinaryTooLarge),
     ] {
-        let (space, _) = two.space_on(backend);
-        let refused = set.check_binary(space, bundle.path(), "app", 1).await;
+        let refused = set.check_binary(backend, bundle.path(), "app", 1).await;
         assert_eq!(refused.unwrap_err().code, code, "{backend}");
     }
 }
@@ -1098,11 +1097,12 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
                 assert_eq!(got, Answer::Nothing, "{op}")
             }
             // A move names its backend, not a record; so does the caller of
-            // an operation on a volume.
-            "hand_over_space" | "take_space" | "refused_on_image" | "space_data_size"
-            | "room_for_move" | "move_refusal" | "runtime_refusal" | "retry_runtime"
-            | "runtime_test" | "volume_support" | "create_volume" | "resize_volume"
-            | "measure_volume" | "remove_volume" => assert_eq!(
+            // an operation on a volume, and the plan that has an uploaded
+            // program checked.
+            "hand_over_space" | "take_space" | "refused_on_image" | "check_binary"
+            | "space_data_size" | "room_for_move" | "move_refusal" | "runtime_refusal"
+            | "retry_runtime" | "runtime_test" | "volume_support" | "create_volume"
+            | "resize_volume" | "measure_volume" | "remove_volume" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"

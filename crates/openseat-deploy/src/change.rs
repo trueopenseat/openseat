@@ -12,7 +12,7 @@
 //! forced change is written first and replaces the instances at once.
 
 use crate::config::PrimaryAddress;
-use crate::{Deployer, KnownChange, locked};
+use crate::{Asked, Deployer, KnownChange, locked};
 use openseat_dispatch::{ChangeHandle, Gate};
 use openseat_secrets::secret_binding;
 use openseat_store::model::{
@@ -100,6 +100,8 @@ enum Work {
     Rollback {
         version: Box<Version>,
         keep_settings: bool,
+        /// The request: its credential, and where it came from.
+        asked: Asked,
     },
     Restart,
     /// Makes the address with this value the primary one.
@@ -519,7 +521,20 @@ impl<S: Store + 'static> Deployer<S> {
                     // whatever becomes of the instances.
                     self.store_secrets(space.id, &changes, batch, expect)
                         .await?;
-                    let Some(spec) = self.wanted_spec(space.id).await? else {
+                    let wanted = self.wanted_spec(space.id).await.map_err(|mut e| {
+                        // Whoever revokes a leaked secret must know that the
+                        // old one may still be used: the dispatcher keeps
+                        // the spec it has, and a restart may start it again.
+                        e.message = format!(
+                            "{}. The change of the secrets is stored, but the space could not \
+                             be given it: instances may go on, and new ones may start, with the \
+                             old values until a deployment succeeds. A restart alone may not be \
+                             enough",
+                            e.message
+                        );
+                        e
+                    })?;
+                    let Some(spec) = wanted else {
                         return Ok(());
                     };
                     let handle = inner.dispatcher.set_spec(space.id, spec, Gate::Force);
@@ -588,10 +603,13 @@ impl<S: Store + 'static> Deployer<S> {
             Work::Rollback {
                 version: target,
                 keep_settings,
+                asked,
             } => {
                 // Asked again under the space's gate: a move may have
-                // ended since the request (C31).
-                self.check_rollback(&space, &target, change.user_id).await?;
+                // ended since the request (C31), and the account may have
+                // lost the right to put an uploaded program into service.
+                self.check_rollback(&space, &target, change.user_id, &asked)
+                    .await?;
                 let settings = if keep_settings {
                     space.settings.clone()
                 } else {
@@ -639,6 +657,7 @@ impl<S: Store + 'static> Deployer<S> {
                     None,
                     json!({ "version": target.number, "change": change.id.to_string() }),
                 );
+                self.binary_in_service("binary.activated", &target, change.user_id, &asked);
                 Ok(())
             }
         }
@@ -682,8 +701,10 @@ impl<S: Store + 'static> Deployer<S> {
             Work::Rollback {
                 version: target,
                 keep_settings,
+                asked,
             } => {
-                self.check_rollback(space, &target, change.user_id).await?;
+                self.check_rollback(space, &target, change.user_id, &asked)
+                    .await?;
                 let Some(job) = target.plan.job().cloned() else {
                     return Err(no_instances(space).into());
                 };
@@ -788,6 +809,7 @@ impl<S: Store + 'static> Deployer<S> {
                         "output": output.map(|o| o.to_string()),
                     }),
                 );
+                self.binary_in_service("binary.activated", &target, change.user_id, &asked);
                 Ok(())
             }
         }
@@ -1475,12 +1497,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// [`Deployer::activate_version`], made without making the change.
     ///
     /// Errors: `request.not_found` for a number the space does not keep,
-    /// `backend.mismatch`, `version.not_understood`, `backend.not_allowed`.
+    /// `backend.mismatch`, `version.not_understood`, `backend.not_allowed`,
+    /// `binary.not_allowed`; `settings.invalid` for a version with an
+    /// uploaded program when the settings it would run with, the space's own
+    /// with `keep_settings`, do not go with it.
     pub async fn rollback_target(
         &self,
         space_id: SpaceId,
         user: UserId,
         number: u32,
+        keep_settings: bool,
+        asked: &Asked,
     ) -> Result<Version> {
         let space = self.space(space_id).await?;
         let version = self
@@ -1500,7 +1527,18 @@ impl<S: Store + 'static> Deployer<S> {
             })?;
         // A version of another backend is never activated, and the space's
         // backend must admit the user (C29, C31).
-        self.check_rollback(&space, &version, user).await?;
+        self.check_rollback(&space, &version, user, asked).await?;
+        // Asked again when the rollback is applied, where its spec is made.
+        if crate::uploaded::is_uploaded(&version.plan)
+            && let Some(plan) = version.plan.service()
+        {
+            let settings = if keep_settings {
+                &space.settings
+            } else {
+                &version.settings
+            };
+            crate::spec_builder::effective_settings(settings, plan, &self.inner.config)?;
+        }
         Ok(version)
     }
 
@@ -1513,8 +1551,11 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         number: u32,
         keep_settings: bool,
+        asked: Asked,
     ) -> Result<Change> {
-        let version = self.rollback_target(space_id, user, number).await?;
+        let version = self
+            .rollback_target(space_id, user, number, keep_settings, &asked)
+            .await?;
         self.begin_change(
             space_id,
             user,
@@ -1522,6 +1563,7 @@ impl<S: Store + 'static> Deployer<S> {
             Work::Rollback {
                 version: Box::new(version),
                 keep_settings,
+                asked,
             },
         )
         .await
@@ -1533,6 +1575,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// as shown, or when another change of the space is not over, so that a
     /// rollback never runs on versions other than those it was shown on. The
     /// check and the beginning are made under the space's gate.
+    #[allow(clippy::too_many_arguments)]
     pub async fn activate_version_shown(
         &self,
         space_id: SpaceId,
@@ -1541,6 +1584,7 @@ impl<S: Store + 'static> Deployer<S> {
         serving: Option<VersionId>,
         keep_settings: bool,
         shown_revision: Option<i64>,
+        asked: Asked,
     ) -> Result<Change> {
         let changed = || {
             Error::new(
@@ -1568,7 +1612,13 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(changed());
         }
         let target = self
-            .rollback_target(space_id, user, u32::try_from(shown.number).unwrap_or(0))
+            .rollback_target(
+                space_id,
+                user,
+                u32::try_from(shown.number).unwrap_or(0),
+                keep_settings,
+                &asked,
+            )
             .await?;
         if target.id != version {
             return Err(changed());
@@ -1580,6 +1630,7 @@ impl<S: Store + 'static> Deployer<S> {
             Work::Rollback {
                 version: Box::new(target),
                 keep_settings,
+                asked,
             },
         )
         .await
