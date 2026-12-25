@@ -28,6 +28,19 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   gives every heading GitHub's id, rewrites relative links and turns alerts
   into callouts, and fails on a document nobody placed or a broken link.
 
+### Roles in the dashboard
+
+- Administrators make, change and delete roles in the dashboard. Each
+  change is a review that says what the role gains or loses and whom it
+  reaches: accounts, groups, access rules, spaces and tokens.
+- The dashboard gives accounts, groups and access rules any role of the
+  Hub. A role that holds more than you do is shown and cannot be chosen.
+- Parts and buttons follow your permissions. A role that may only edit
+  secrets sees that button, and no other.
+- An account that manages users, groups, integrations, backends or nodes
+  through a custom role may do so in the dashboard, after a fresh sign-in.
+- **Tokens** lists your API tokens and what each can do now.
+
 ### The dashboard, piece FE-P1b
 - The dashboard has a new layout (theme 0.3.0): a sidebar with Spaces and, for
   an administrator, the parts of the administration (a bar at the top below

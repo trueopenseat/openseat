@@ -137,8 +137,9 @@ the table is refused, and a test fails until a new route has a row.
 | --- | --- |
 | Answers every read the person's role allows | `GET` of spaces, runs, deployments, logs, events, versions, schedules, the person's own tokens (labels, never values), integrations, and so on. Secrets' names, never their values. |
 | Answers an administrator's reads only after a fresh sign-in | Users, groups, identities, the server-wide event log, server status, backends, nodes, images, rebuilds. The session must have signed in by proof (the password, or a provider asked to sign the person in again) within fifteen minutes. Otherwise `403 auth.fresh_signin_required`. |
+| Shows whom a role reaches only after a fresh sign-in | `GET /roles` and `GET /roles/{kind}/{name}` answer everyone. The counts of who holds a role are there for a person with `server.users.read`, and the tokens that follow it for one with `server.tokens.manage`, both only within fifteen minutes of a sign-in by proof. Without it the same routes answer without them and refuse nothing. |
 | Performs | Starting a run (`POST /spaces/{name}/runs`), cancelling a run, cancelling a deployment, pausing and resuming a schedule. Each takes the one scope it needs and no other. |
-| Refuses everything else | `403 auth.review_required`, before anything is read or changed: every write to a setting, a secret, access, an address, a source, an integration, a user, a group, a backend or the mail settings; uploads; deploying; `POST /tokens`; the password. |
+| Refuses everything else | `403 auth.review_required`, before anything is read or changed: every write to a setting, a secret, access, an address, a source, an integration, a user, a group, a role, a backend or the mail settings; uploads; deploying; `POST /tokens`; the password. |
 
 The fresh sign-in is asked for what an account holds beyond its own. Through
 the dashboard, a permission that comes only from an every-space role, or any
@@ -149,8 +150,12 @@ group is asked in the same way, and without a fresh sign-in the dashboard
 shows it what its own grants give: the spaces its rules and its ownership
 reach, and the public ones.
 
-The reviews of changes (piece D3a3) and the pages of the dashboard (D3b) come
-later and extend the table.
+A change goes through a review ([reviews.md](reviews.md)). Preparing one asks
+the person for the permission of the change itself, not for one role: an account
+that holds `space.secrets.edit` in a space prepares a change of its secrets and
+no other, and an account that holds `server.users.manage` prepares changes of
+accounts and of nothing else. The changes that need a server permission also
+need the fresh sign-in.
 
 ## Settings and limits
 

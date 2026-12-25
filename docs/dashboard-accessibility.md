@@ -14,7 +14,12 @@ the screens of the dashboard in Chromium, with the tags `wcag2a`, `wcag2aa`,
 *   the list of spaces, with spaces and with none;
 *   every part a space shows, for a service and for a job;
 *   one run, one deployment, and the log of one instance;
-*   the nine parts of Administration;
+*   the ten parts of Administration, and the forms of Integrations;
+*   the Roles screens: the page of a role, open for editing, the page of a
+    locked role, the form of a new server role, and the form of a new space role
+    with the Hub's refusal under its button;
+*   the choice of a role, for an access rule and for an account;
+*   the person's tokens, with what one of them can do now;
 *   the page for an address that is no screen, and the refusal of a space that
     is not there, with its code and link.
 

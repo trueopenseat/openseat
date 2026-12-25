@@ -271,12 +271,14 @@ input[aria-invalid="true"] { border-color: var(--os-state-bad-fg); }
 .field input:not([type="checkbox"]):not([type="radio"]) { display: block; width: min(100%, 34rem); box-sizing: border-box; }
 .inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .inline input:not([type="checkbox"]):not([type="radio"]) { flex: 1 1 14rem; min-width: 0; }
-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+fieldset { border: 0; margin: 10px 0 0; padding: 0; min-width: 0; }
 legend { font-weight: 560; padding: 0; margin-bottom: 4px; }
 .choice { display: flex; gap: 6px; align-items: flex-start; padding: 6px 0; font-weight: 400; }
 .choice > input { margin-top: 3px; flex: none; }
 .choice > span { display: block; }
 .choice .nm { font-weight: 560; }
+.choice > :disabled + span { color: var(--os-app-mute); }
+.why { margin: 0 28px; }
 .picks { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .pick { display: inline-flex; align-items: center; min-height: 24px; }
 .panel details { margin: 10px 0; }
