@@ -1266,6 +1266,77 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
     );
 }
 
+/// A drain that comes between a raise of the space's number and the moment
+/// the member stamps its place anew: the entry of the earlier number waits
+/// for the replacement as a current one does. By the row's minimum, since
+/// the member may know that of the earlier number only.
+pub async fn a_draining_member_s_entry_of_an_earlier_number_waits<S: Store>(store: &S) {
+    an_earlier_number_waits(store, false).await;
+}
+
+/// [`a_draining_member_s_entry_of_an_earlier_number_waits`], where another
+/// member is needed for a drain, and replaces the instance.
+pub async fn a_draining_member_s_entry_of_an_earlier_number_waits_for_another<S: Store>(store: &S) {
+    an_earlier_number_waits(store, true).await;
+}
+
+async fn an_earlier_number_waits<S: Store>(store: &S, others: bool) {
+    let alpha = first(store, "alpha").await;
+    let beta = if others {
+        Some(further(store, "beta", &alpha).await)
+    } else {
+        None
+    };
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let minimum = ClaimReason::Minimum;
+    for _ in 0..2 {
+        assert_eq!(
+            claim(store, &alpha, site, one, 0, (3, 2), minimum).await,
+            Claimed::Yes
+        );
+    }
+    assert_eq!(store.raise_wanted(site, 2).await.unwrap(), 1);
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    let before = revision(store, site).await;
+    let shrink = async || {
+        store
+            .shrink_place(&alpha.id, site, one, 0, 2, None)
+            .await
+            .unwrap()
+    };
+    assert!(!shrink().await, "nothing has replaced the instance");
+    assert_eq!(revision(store, site).await, before);
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 0, 2)]
+    );
+    if let Some(beta) = beta {
+        assert_eq!(
+            claim(store, &beta, site, one, 1, (3, 2), minimum).await,
+            Claimed::Yes
+        );
+        assert!(!shrink().await, "one of two is there");
+        assert_eq!(
+            claim(store, &beta, site, one, 1, (3, 2), minimum).await,
+            Claimed::Yes
+        );
+    } else {
+        // The space needs none any more, which this member does not know.
+        store.declare_place(site, 1, 0).await.unwrap();
+    }
+    assert!(shrink().await);
+    // A user's own instance is no part of a minimum: it goes at once.
+    store.declare_place(site, 1, 3).await.unwrap();
+    assert!(!shrink().await);
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 0, None)
+            .await
+            .unwrap()
+    );
+}
+
 /// What a member publishes: the spaces it has a spec of, whether it can
 /// start instances, and the versions it cannot start (C166).
 fn publishing(spaces: &[SpaceId], can_start: bool, unavailable: &[VersionId]) -> String {

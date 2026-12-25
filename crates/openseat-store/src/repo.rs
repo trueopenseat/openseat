@@ -1858,7 +1858,11 @@ pub trait PlacementRepo: Send + Sync {
     /// Subtracts one from the node's entry before the node stops an idle
     /// instance. `false`, and nothing subtracted, when the entry is
     /// current, the node is not `draining`, and the current entries of
-    /// the members that are not `draining` would fall below `min`. A
+    /// the members that are not `draining` would fall below `min`. Also
+    /// `false` when the node is `draining` and those entries are fewer
+    /// than `min`, or than the row's minimum when the entry is of an
+    /// earlier number and `min` is not 0: the others replace the instance
+    /// first, but for the holder of a space kept on one member. A
     /// call whose number is the row's writes the row's minimum. `true`
     /// when the node has no such entry. With `user`, the count of that
     /// user's own instance goes down by one with the entry, as a release
