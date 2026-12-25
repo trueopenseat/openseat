@@ -284,7 +284,8 @@ fn a_database_two_releases_ahead_is_refused_and_check_says_so_first() {
 // Beside a release with galaxies.
 
 /// The serial of this release, which does not run a galaxy's space, and of
-/// the release that made the schema of galaxies.
+/// the release that made the schema of galaxies. The first must become the
+/// number 1 when the release with galaxies raises `release::SERIAL`.
 const WITHOUT_GALAXIES: u32 = openseat_types::release::SERIAL;
 const WITH_GALAXIES: u32 = WITHOUT_GALAXIES + 1;
 
@@ -449,6 +450,8 @@ fn two_nodes_one_release_apart_leave_a_galaxys_space_to_the_newer() {
     // The minimum of `ingest` is 1, and nobody makes it up: some looks of
     // the poll for spaces below their minimum pass.
     std::thread::sleep(Duration::from_secs(12));
+    let started = draining::instances_by_node(&cluster, "ingest");
+    assert!(started.is_empty(), "{started:?}");
     left_alone("after some polls");
     // An account's space is deployed on the newer schema.
     content::deploy_on(&cluster, "sales", 1, 2, "");
@@ -640,15 +643,16 @@ fn an_older_node_drains_and_is_upgraded_beside_a_run_it_left_for_the_newer() {
     std::thread::sleep(Duration::from_secs(10));
     assert_eq!(row(), before, "after the drain's deadline");
 
-    // It is upgraded: the newer release joins as this node, whatever is
-    // kept of the drain, and has the run as its own.
+    // It is upgraded: its orderly stop ended the drain, though the run went
+    // on. The newer release joins as this node, is active, and has the run
+    // as its own.
     cluster.node(0).stop_clean();
     cluster
         .node(0)
         .set_env("OPENSEAT_TEST_SERIAL", &WITH_GALAXIES.to_string());
     cluster.node(0).start();
-    eventually("the upgraded node to work", Duration::from_secs(90), || {
-        ["active", "draining"].contains(&live_state(&cluster, "n0").as_str())
+    eventually("the upgraded node active", Duration::from_secs(90), || {
+        live_state(&cluster, "n0") == "active"
     });
     assert_eq!(serials(), [new, new]);
     // Some looks of the janitor and of the runs' own watch pass.
@@ -661,17 +665,5 @@ fn an_older_node_drains_and_is_upgraded_beside_a_run_it_left_for_the_newer() {
     eventually("the run's own end", Duration::from_secs(10), || {
         std::fs::read_to_string(&lines).unwrap() == "+\n-\n"
     });
-    // The newer release records that end; its next start is an active
-    // member.
-    cluster.database().sql(&format!(
-        "UPDATE runs SET state = 'succeeded', exit_code = 0, updated_at = started_at, \
-         finished_at = started_at WHERE id = '{run}'"
-    ));
-    cluster.node(0).stop_clean();
-    cluster.node(0).start();
-    eventually("the upgraded node active", Duration::from_secs(90), || {
-        live_state(&cluster, "n0") == "active"
-    });
-    assert_eq!(serials(), [new, new]);
     no_node_calls_anything_corrupt(&cluster);
 }
