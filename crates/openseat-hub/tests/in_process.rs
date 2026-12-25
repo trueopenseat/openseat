@@ -26,6 +26,17 @@ struct Fixture {
     admin: String,
 }
 
+/// The tests of this program are one process. A Hub's connections would
+/// stay until it ends, and a database server has only so many.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let closed = tokio::time::timeout(Duration::from_secs(5), self.app.store.close());
+        tokio::task::block_in_place(|| {
+            let _ = tokio::runtime::Handle::current().block_on(closed);
+        });
+    }
+}
+
 fn config(dir: &std::path::Path, extra: &str) -> HubConfig {
     // `extra` is lines of `[server]`, optionally followed by an
     // `[isolation]` table. With that table the configuration names no

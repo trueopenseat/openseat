@@ -34,6 +34,17 @@ pub struct PlainHub {
     _stop: tokio::sync::watch::Sender<bool>,
 }
 
+/// The tests of a program are one process. A Hub's connections would stay
+/// until it ends, and a database server has only so many.
+impl Drop for PlainHub {
+    fn drop(&mut self) {
+        let store = &self.app.store;
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(5), store.close()).await;
+        });
+    }
+}
+
 /// A user of the test: the token of the API and the cookie of a page.
 pub struct Person {
     pub name: String,
