@@ -433,7 +433,10 @@ fn duration(function: &str, name: &str, value: &str) -> Result<Duration, String>
 
 /// A Rust environment is built by the Hub alone, and an uploaded program is
 /// not built.
-fn no_steps_for_programs(environment: &EnvironmentPlan, steps: usize) -> Result<(), String> {
+pub(crate) fn no_steps_for_programs(
+    environment: &EnvironmentPlan,
+    steps: usize,
+) -> Result<(), String> {
     let why = match environment {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => return Ok(()),
         EnvironmentPlan::RustCargo { .. } => {
