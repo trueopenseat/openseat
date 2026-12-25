@@ -168,7 +168,7 @@ pub mod reference {
     use crate::access::{SpaceAccess, Subject};
     use openseat_store::model::{AccessRule, Principal, ServerRole};
     use openseat_types::id::{GroupId, UserId};
-    use openseat_types::permissions::{Perm, PermSet, RoleKind, SeededRole, seeded};
+    use openseat_types::permissions::{Class, Kind, Perm, PermSet, RoleKind, SeededRole, seeded};
     use openseat_types::project::Visibility;
 
     /// The seeded role with this stored word. A role with none has an empty
@@ -242,6 +242,61 @@ pub mod reference {
     ) -> PermSet {
         let reach = server(role).map_or(PermSet::EMPTY, SeededRole::reach_set);
         rules_set(user, groups, rules) & reach
+    }
+
+    /// An account beside a galaxy, by the words of the seeded roles: its
+    /// server role, its galaxy roles there (its own and its groups'), and
+    /// the roles of the rules of a space of the galaxy that name it.
+    pub struct InGalaxy<'a> {
+        pub server: ServerRole,
+        pub roles: &'a [&'a str],
+        /// The key of the role, and whether the rule is bound to the galaxy.
+        pub rules: &'a [(&'a str, bool)],
+        pub visibility: Visibility,
+    }
+
+    fn galaxy_role(key: &str) -> &'static SeededRole {
+        seeded(RoleKind::Galaxy, key).expect("a seeded galaxy role")
+    }
+
+    /// Step 4a of the galaxies design, asked of one permission at a time.
+    pub fn holds_in_the_galaxy(case: &InGalaxy<'_>, perm: Perm) -> bool {
+        if perm.kind() != Kind::Galaxy {
+            return false;
+        }
+        if case.server == ServerRole::Admin {
+            return true;
+        }
+        let reach = server(case.server).map_or(PermSet::EMPTY, SeededRole::reach_set);
+        let reaches = |key: &str| space_set(key).difference(reach).is_empty();
+        case.roles.iter().map(|key| galaxy_role(key)).any(|role| {
+            let changes = perm.class() == Class::Change;
+            let covered = role.space_role.is_none_or(reaches);
+            let creates = perm == Perm::GalaxySpacesCreate;
+            role.perms.contains(perm)
+                && (!changes || covered)
+                && (!creates || reaches("collaborator"))
+        })
+    }
+
+    /// Steps 5 and 6 for a space of the galaxy, one permission at a time.
+    pub fn holds_in_a_space_of_the_galaxy(case: &InGalaxy<'_>, perm: Perm) -> bool {
+        let role = server(case.server);
+        let reach = role.map_or(PermSet::EMPTY, SeededRole::reach_set);
+        let every = role.map_or(PermSet::EMPTY, SeededRole::every_space_set);
+        let by_galaxy = case
+            .roles
+            .iter()
+            .filter_map(|key| galaxy_role(key).space_role)
+            .any(|key| space_set(key).contains(perm));
+        let by_rule = case
+            .rules
+            .iter()
+            .filter(|(_, bound)| !bound || !case.roles.is_empty())
+            .any(|(key, _)| space_set(key).contains(perm));
+        let open = case.visibility != Visibility::Private && space_set("viewer").contains(perm);
+        let visitor = case.visibility == Visibility::Public && perm == Perm::SpaceOpen;
+        ((by_galaxy || by_rule || open) && reach.contains(perm)) || every.contains(perm) || visitor
     }
 }
 
@@ -410,6 +465,7 @@ mod tests {
             session_started_at: None,
             dashboard: None,
             source_addr: None,
+            galaxies: std::sync::Arc::default(),
             roles: crate::permissions::RoleSnapshot::seeded(),
         }
     }
@@ -431,11 +487,11 @@ mod tests {
             let l = &case.label;
             assert_eq!(power.server, reference::server_permissions(s.role), "{l}");
             assert_eq!(
-                power.in_space(roles.granted(s.user_id, &s.groups, &a), &a),
+                power.in_space(roles.granted(s.user_id, &s.groups, &s.galaxies, &a), &a),
                 reference::space_permissions(s, &a),
                 "{l}"
             );
-            let named = roles.granted_by_name(s.user_id, &s.groups, &a) & power.reach;
+            let named = roles.granted_by_name(s.user_id, &s.groups, &s.galaxies, &a) & power.reach;
             assert_eq!(
                 named,
                 reference::named_permissions(s.user_id, s.role, &s.groups, a.rules),
@@ -467,7 +523,13 @@ mod tests {
         assert_eq!(*loaded, *RoleSnapshot::seeded());
         for case in grid::cases() {
             let c = &case.subject;
-            let s = access::Subject::new(c.user_id, c.role, c.groups.clone(), loaded.clone());
+            let s = access::Subject::new(
+                c.user_id,
+                c.role,
+                c.groups.clone(),
+                c.galaxies.clone(),
+                loaded.clone(),
+            );
             let a = case.space.access();
             let l = &case.label;
             assert_eq!(
@@ -482,6 +544,144 @@ mod tests {
             );
             assert_eq!(access::my_role(&s, &a), kept::space_role(&s, &a), "{l}");
         }
+    }
+
+    /// Galaxy roles change nothing in a personal space (G-1): the grid again,
+    /// by accounts that own two galaxies.
+    #[test]
+    fn a_galaxy_role_changes_nothing_in_a_personal_space() {
+        use openseat_types::id::GalaxyId;
+        for case in grid::cases() {
+            let a = case.space.access();
+            let mut s = case.subject.clone();
+            s.galaxies = crate::permissions::held_galaxies(vec![
+                (GalaxyId::new(), "owner".to_owned()),
+                (GalaxyId::new(), "owner".to_owned()),
+            ]);
+            let l = &case.label;
+            assert_eq!(
+                access::space_permissions(&s, &a),
+                reference::space_permissions(&s, &a),
+                "{l}"
+            );
+            assert_eq!(
+                access::server_permissions(&s),
+                reference::server_permissions(s.role),
+                "{l}"
+            );
+            assert_eq!(access::my_role(&s, &a), kept::space_role(&s, &a), "{l}");
+            assert_eq!(
+                access::named_permissions(&s, &a),
+                reference::named_permissions(s.user_id, s.role, &s.groups, a.rules),
+                "{l}"
+            );
+        }
+    }
+
+    /// The evaluation in a galaxy and in its spaces against the reference:
+    /// 4 server roles, 5 own galaxy roles, 5 of a group, 7 rules and 3
+    /// visibilities.
+    #[test]
+    fn the_evaluation_in_a_galaxy_is_the_reference_for_every_case() {
+        use openseat_store::model::{Owner, Principal};
+        use openseat_types::id::{GalaxyId, SpaceId};
+        use openseat_types::project::Visibility;
+        let held = [
+            None,
+            Some("owner"),
+            Some("admin"),
+            Some("publisher"),
+            Some("member"),
+        ];
+        let rules = [
+            None,
+            Some(("viewer", false)),
+            Some(("collaborator", false)),
+            Some(("owner", false)),
+            Some(("viewer", true)),
+            Some(("collaborator", true)),
+            Some(("owner", true)),
+        ];
+        let galaxy = GalaxyId::new();
+        let mut cases = 0;
+        for server in [
+            ServerRole::Admin,
+            ServerRole::Publisher,
+            ServerRole::Viewer,
+            ServerRole::Unknown,
+        ] {
+            for own in held {
+                for of_group in held {
+                    for (nth, given) in rules.iter().enumerate() {
+                        for visibility in [
+                            Visibility::Private,
+                            Visibility::AllUsers,
+                            Visibility::Public,
+                        ] {
+                            cases += 1;
+                            let roles: Vec<&str> = own.into_iter().chain(of_group).collect();
+                            let mut s =
+                                Subject::seeded(UserId::new(), server, vec![GroupId::new()]);
+                            s.galaxies = crate::permissions::held_galaxies(
+                                roles
+                                    .iter()
+                                    .map(|key| (galaxy, (*key).to_owned()))
+                                    .chain([(GalaxyId::new(), "owner".to_owned())])
+                                    .collect(),
+                            );
+                            // The rule names the account, or its group.
+                            let principal = if nth % 2 == 0 {
+                                Principal::User(s.user_id)
+                            } else {
+                                Principal::Group(s.groups[0])
+                            };
+                            let rule = |principal, role: &str, galaxy_bound| AccessRule {
+                                created_at: 0,
+                                space_id: SpaceId::new(),
+                                principal,
+                                role: SpaceRole::parse(role).unwrap(),
+                                galaxy_bound,
+                            };
+                            let mut stored = vec![
+                                rule(Principal::User(UserId::new()), "owner", true),
+                                rule(Principal::Group(GroupId::new()), "owner", false),
+                            ];
+                            stored.extend(given.map(|(role, bound)| rule(principal, role, bound)));
+                            let a = SpaceAccess {
+                                owner: Owner::Galaxy(galaxy),
+                                visibility,
+                                rules: &stored,
+                            };
+                            let named: Vec<(&str, bool)> = given.iter().copied().collect();
+                            let case = reference::InGalaxy {
+                                server,
+                                roles: &roles,
+                                rules: &named,
+                                visibility,
+                            };
+                            let in_galaxy = access::galaxy_permissions(&s, galaxy);
+                            let in_space = access::space_permissions(&s, &a);
+                            for perm in Perm::ALL {
+                                let l = format!(
+                                    "{server:?} {roles:?} {given:?} {visibility:?} {perm:?}"
+                                );
+                                assert_eq!(
+                                    in_galaxy.contains(perm),
+                                    reference::holds_in_the_galaxy(&case, perm),
+                                    "in the galaxy: {l}"
+                                );
+                                assert_eq!(
+                                    in_space.contains(perm),
+                                    reference::holds_in_a_space_of_the_galaxy(&case, perm),
+                                    "in its space: {l}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4 * 5 * 5 * 7 * 3);
     }
 
     #[test]
@@ -508,6 +708,15 @@ mod tests {
         .contains(Perm::SpaceOpen)
     }
 
+    /// A private space of another account with these rules.
+    fn personal(rules: &[AccessRule]) -> SpaceAccess<'_> {
+        SpaceAccess {
+            owner: openseat_store::model::Owner::User(UserId::new()),
+            visibility: openseat_types::project::Visibility::Private,
+            rules,
+        }
+    }
+
     /// The highest seeded space role whose set the account is named for.
     fn named_highest(
         user: UserId,
@@ -516,7 +725,7 @@ mod tests {
         rules: &[AccessRule],
     ) -> Option<SpaceRole> {
         let s = Subject::seeded(user, role, groups.to_vec());
-        let named: PermSet = access::named_permissions(&s, rules);
+        let named: PermSet = access::named_permissions(&s, &personal(rules));
         let seeded = crate::permissions::RoleSnapshot::seeded();
         [
             (SpaceRole::Owner, "owner"),
@@ -965,7 +1174,7 @@ mod tests {
                 RoleKind::Space => {
                     assert_eq!(SpaceRole::parse(role.key).unwrap().as_str(), role.key);
                 }
-                // The oracle compares personal spaces only.
+                // A galaxy role is stored by its key as it stands.
                 RoleKind::Galaxy => {}
             }
         }

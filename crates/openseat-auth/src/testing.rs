@@ -18,7 +18,7 @@ use openseat_store::testing_faults::Faulty;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::Addressing;
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{AddressId, GroupId, SessionId, SpaceId, TokenId, UserId};
+use openseat_types::id::{AddressId, GalaxyId, GroupId, SessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{AuthCode, ContentSessionValue, Place, ReturnPath, Signer, StateValue};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
@@ -126,12 +126,18 @@ pub async fn hub() -> Hub {
 /// A Hub with one `oidc` provider, `corp`, that creates every account and
 /// gives them the role named `default_role`.
 pub async fn hub_with_provider(default_role: &str) -> Hub {
+    hub_with_provider_groups(default_role, serde_json::json!({})).await
+}
+
+/// [`hub_with_provider`], with this `group_map`.
+pub async fn hub_with_provider_groups(default_role: &str, map: serde_json::Value) -> Hub {
     let config: openseat_types::config::ProviderConfig =
         serde_json::from_value(serde_json::json!({
             "id": "corp", "name": "Example Corp", "type": "oidc",
             "issuer": "https://idp.example.test", "client_id": "hub",
             "client_secret_file": "/nonexistent",
             "create_accounts": "always", "default_role": default_role,
+            "group_map": map,
         }))
         .unwrap();
     let mut auth = self::config();
@@ -514,6 +520,10 @@ impl AccessSource for Flaky {
     async fn groups_of_user(&self, id: UserId) -> StoreResult<Vec<Group>> {
         self.check()?;
         self.inner.groups_of_user(id).await
+    }
+    async fn galaxy_roles_of_user(&self, id: UserId) -> StoreResult<Vec<(GalaxyId, String)>> {
+        self.check()?;
+        self.inner.galaxy_roles_of_user(id).await
     }
     async fn space(&self, id: SpaceId) -> StoreResult<Option<Space>> {
         self.check()?;

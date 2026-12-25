@@ -238,6 +238,7 @@ mod tests {
             role: user.role,
             user,
             groups: Vec::new(),
+            galaxies: std::sync::Arc::default(),
             scopes: None,
             session: None,
             token: None,

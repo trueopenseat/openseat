@@ -13,7 +13,7 @@
 //! the `admin` role. An account with the server role `viewer` is never
 //! more than a viewer.
 
-use crate::access::{self, SpaceAccess, Subject};
+use crate::access::{self, SpaceAccess};
 use crate::db;
 use crate::permissions::{RoleSnapshot, RoleView};
 use openseat_store::model::Millis;
@@ -58,20 +58,13 @@ impl<S: Store> StoreFollowGuard<S> {
         let Some(user) = user.filter(|u| !u.disabled) else {
             return Ok(Some(FollowStop::OwnerLostAccess));
         };
-        let groups = store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
         // Roles that cannot be used are no verdict on the owner: the error
         // is tried again, and the source is not given up.
         let roles = match &self.roles {
             Some(view) => view.snapshot()?,
             None => RoleSnapshot::seeded(),
         };
-        let subject = Subject::new(user.id, user.role, groups, roles);
+        let subject = crate::subject_of(store.as_ref(), &user, roles).await?;
         let rules = store.list_access_rules(space.id).await.map_err(db)?;
         let held = access::space_permissions(&subject, &SpaceAccess::of(&space, &rules));
         if !held.contains(Perm::SpaceDeploy) {

@@ -283,6 +283,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             role: found.user.role,
             user: found.user,
             groups: found.groups,
+            galaxies: found.galaxies,
             scopes: Some(vec![TokenScope::Read.into(), TokenScope::RUN.into()]),
             session: None,
             token: Some(found.token),
@@ -368,6 +369,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             session_id: binding.session_id,
             user: found.user,
             groups: found.groups,
+            galaxies: found.galaxies,
         })
     }
 
@@ -469,4 +471,5 @@ struct Found {
     session_id: SessionId,
     user: User,
     groups: Vec<openseat_store::model::Group>,
+    galaxies: std::sync::Arc<crate::permissions::HeldGalaxies>,
 }

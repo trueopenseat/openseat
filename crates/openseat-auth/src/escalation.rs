@@ -5,8 +5,8 @@
 use crate::access::{self, SpaceAccess, Subject};
 use crate::admin::{at_revision, not_found};
 use crate::permissions::{
-    Act, Holdings, Missing, Power, is_admin, may_give_server, may_give_space, target_beyond,
-    target_within,
+    Act, Holdings, Missing, Power, is_admin, may_give_galaxy, may_give_server, may_give_space,
+    target_beyond, target_within,
 };
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
@@ -14,8 +14,8 @@ use openseat_store::model::{
 };
 use openseat_store::repo::Store;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
-use openseat_types::id::{GroupId, SpaceId, SpaceName, UserId};
-use openseat_types::permissions::{Perm, PermSet};
+use openseat_types::id::{GalaxyId, GroupId, SpaceId, SpaceName, UserId};
+use openseat_types::permissions::{Kind, Perm, PermSet};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -38,7 +38,7 @@ impl Principal {
         let grant = self.grant();
         let covered = grant.covers(None);
         // Every account holds the account permissions, whoever gives.
-        let account = PermSet::kind(openseat_types::permissions::Kind::Account);
+        let account = PermSet::kind(Kind::Account);
         power.server = power.server & (covered | account);
         power.every_space = power.every_space & covered;
         power.admin &= grant.is_all();
@@ -61,20 +61,45 @@ impl Principal {
     /// What of `held`, the account's permissions in the space, lies within
     /// the scope.
     pub(crate) fn giving_in(&self, space: &SpaceName, held: PermSet) -> PermSet {
-        let mut covered = self.grant().covers(Some(space));
+        self.giving_at(Some(space), held)
+    }
+
+    /// What the actor holds in the galaxy within its scope, and may give
+    /// there (GX-15, DL-8): its galaxy permissions, and what the galaxy
+    /// itself gives it in its spaces, where the scope covers every space.
+    pub(crate) fn giving_in_galaxy(&self, galaxy: GalaxyId) -> PermSet {
+        let subject = self.subject();
+        (access::galaxy_permissions(&subject, galaxy) & self.grant().covers_galaxies())
+            | self.giving_at(None, access::galaxy_space_power(&subject, galaxy))
+    }
+
+    /// What of `held`, permissions of the kind `space`, the scope covers in
+    /// the space, or in every space.
+    fn giving_at(&self, space: Option<&SpaceName>, held: PermSet) -> PermSet {
+        let mut covered = self.grant().covers(space);
         // `deploy` does not cover `space.runs.start` and still gives the
         // role `collaborator`, which holds it, as it always did.
         let deploys = self.scopes.iter().flatten().any(|entry| {
             matches!(
                 entry,
                 ScopeEntry::Word(TokenScope::Deploy { space: only })
-                    if only.as_ref().is_none_or(|only| only == space)
+                    if only.as_ref().is_none_or(|only| Some(only) == space)
             )
         });
         if deploys {
             covered = covered.with(Perm::SpaceRunsStart);
         }
         held & covered
+    }
+}
+
+/// What is missing for the event, and what follows it in the message: the
+/// role `admin` is named beside the permissions in both.
+fn missing_with_admin(missing: Missing, admin: bool) -> (String, &'static str) {
+    if admin {
+        (format!("{missing}, admin"), " and the role `admin`")
+    } else {
+        (missing.to_string(), "")
     }
 }
 
@@ -88,26 +113,40 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 *held = actor.giving_in(&space.name, *held);
             }
         }
+        for (galaxy, held) in &mut mine.galaxies {
+            *held = actor.giving_in_galaxy(*galaxy);
+        }
+        mine.every_galaxy = mine.every_galaxy & actor.grant().covers_galaxies();
         Ok(mine)
     }
 
     /// What the account holds: its power, and its permissions in each space
-    /// where it holds any.
+    /// and each galaxy where it holds any.
     pub async fn holdings(&self, user: UserId) -> Result<Holdings> {
         let subject = self.subject_of(user).await?;
         self.holdings_of(&subject).await
     }
 
     /// [`Auth::holdings`] of an account that somebody else acts on (AC-45):
-    /// a galaxy-bound rule counts as any other. It gives nothing here, but
-    /// a node of a newer release may count it.
-    async fn holdings_as_target(&self, user: UserId) -> Result<Holdings> {
+    /// a galaxy-bound rule counts as any other. For an account that left the
+    /// galaxy it gives nothing now, and all of it again when the account is
+    /// back. Neither does its reach hold back what the act may wake: its
+    /// spaces and galaxies are read with `woken` added to its reach. The
+    /// reach in the answer is the account's own.
+    async fn holdings_as_target(&self, user: UserId, woken: PermSet) -> Result<Holdings> {
         let subject = self.subject_of(user).await?;
-        self.holdings_by(&subject, |mut rule| {
-            rule.galaxy_bound = false;
-            rule
-        })
-        .await
+        let own = access::power(&subject);
+        let mut power = own;
+        power.reach = power.reach | woken;
+        let mut held = self
+            .holdings_by(&subject, power, |mut rule| {
+                rule.galaxy_bound = false;
+                rule
+            })
+            .await?;
+        held.power.reach = own.reach;
+        held.unknown_role = !subject.roles.knows_galaxy_roles(&subject.galaxies);
+        Ok(held)
     }
 
     async fn subject_of(&self, user: UserId) -> Result<Subject> {
@@ -115,24 +154,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
-        let groups = store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        Ok(Subject::new(user.id, user.role, groups, self.roles()?))
+        crate::subject_of(store, &user, self.roles()?).await
     }
 
     pub(crate) async fn holdings_of(&self, subject: &Subject) -> Result<Holdings> {
-        self.holdings_by(subject, |rule| rule).await
+        self.holdings_by(subject, access::power(subject), |rule| rule)
+            .await
     }
 
-    /// The holdings by the rules as `read` gives them.
+    /// The holdings with this power, by the rules as `read` gives them.
     async fn holdings_by(
         &self,
         subject: &Subject,
+        power: Power,
         read: impl Fn(AccessRule) -> AccessRule,
     ) -> Result<Holdings> {
         let store = &self.inner.store;
@@ -148,15 +182,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .cloned()
                 .map(&read)
                 .collect();
-            let held = access::space_permissions(subject, &SpaceAccess::of(&space, &mine));
+            let held =
+                access::space_permissions_with(&power, subject, &SpaceAccess::of(&space, &mine));
             if !held.is_empty() {
                 spaces.insert(space.id, held);
             }
         }
-        Ok(Holdings {
-            power: access::power(subject),
-            spaces,
-        })
+        Ok(Holdings::with_power(power, subject, spaces))
     }
 
     /// Records the refusal (one event a minute for each actor) and answers
@@ -224,21 +256,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 )
             })?;
         let power = actor.giving_power();
+        let admin = is_admin(entry) && !power.admin;
         may_give_server(&power, entry).map_err(|missing| {
+            let (listed, and_role) = missing_with_admin(missing, admin);
             self.denied(
                 actor,
                 act,
                 target,
-                missing,
+                listed,
                 ErrorCode::RoleNotHeld,
                 format!(
-                    "You cannot give `{}`: it holds {missing}, which you do not hold here. Ask \
+                    "You cannot give `{}`: it holds {missing}{and_role}, which you do not hold here. Ask \
                      an administrator.",
                     entry.name
                 ),
             )
         })?;
-        if is_admin(entry) && !power.admin {
+        if admin {
             return Err(self.denied(
                 actor,
                 act,
@@ -328,6 +362,48 @@ impl<S: Store + Clone + 'static> Auth<S> {
         })
     }
 
+    /// The actor holds in the galaxy what the galaxy role with the key
+    /// `role` holds and gives there, within its scope (GX-15, DL-8). For the
+    /// role that is given and for the one that is taken. The refusal does
+    /// not name the galaxy: `target` is what the actor asked to change.
+    ///
+    /// Of a role the snapshot does not have nobody can say what it holds, so
+    /// only an administrator passes, who holds what any role can. It is no
+    /// check that the role exists: a role that is given is looked up before.
+    pub(crate) fn require_give_galaxy(
+        &self,
+        actor: &Principal,
+        galaxy: GalaxyId,
+        role: &str,
+        act: &str,
+        target: &str,
+    ) -> Result<()> {
+        let Some(entry) = actor.roles.galaxy(role) else {
+            if actor.giving_power().admin {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::RoleNotFound,
+                "The galaxy role is not known here. Try again in a few seconds; if this stays, \
+                 ask an administrator to look at the roles.",
+            ));
+        };
+        may_give_galaxy(actor.giving_in_galaxy(galaxy), entry).map_err(|missing| {
+            self.denied(
+                actor,
+                act,
+                target,
+                missing,
+                ErrorCode::RoleNotHeld,
+                format!(
+                    "You cannot give or take the galaxy role `{}`: it holds {missing}, which you \
+                     do not hold in that galaxy. Ask an owner of the galaxy or an administrator.",
+                    entry.name
+                ),
+            )
+        })
+    }
+
     /// The target holds nothing the actor does not within its scope (AC-18,
     /// AC-45).
     pub(crate) async fn require_target_within(
@@ -339,7 +415,27 @@ impl<S: Store + Clone + 'static> Auth<S> {
         what: &str,
     ) -> Result<()> {
         let mine = self.holdings_within(actor).await?;
-        self.require_within(actor, mine, target, name, act, what)
+        // The widest reach the actor can give the account by a server role.
+        let woken = mine.power.reach;
+        self.require_within(actor, mine, woken, target, name, act, what)
+            .await
+    }
+
+    /// The same for linking an identity. Each sign-in with it sets the
+    /// account's groups of the provider, and one may have a server role of a
+    /// wider reach than the actor's. Which groups the provider maps and what
+    /// they hold may change after the link is made, so all that the
+    /// account's reach holds back counts, whatever they are now.
+    pub(crate) async fn require_link_within(
+        &self,
+        actor: &Principal,
+        target: UserId,
+        name: &str,
+        what: &str,
+    ) -> Result<()> {
+        let mine = self.holdings_within(actor).await?;
+        let woken = PermSet::kind(Kind::Space);
+        self.require_within(actor, mine, woken, target, name, Act::Identity, what)
             .await
     }
 
@@ -355,14 +451,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
         what: &str,
     ) -> Result<()> {
         let mine = self.holdings_of(&actor.subject()).await?;
-        self.require_within(actor, mine, target, name, act, what)
+        let woken = mine.power.reach;
+        self.require_within(actor, mine, woken, target, name, act, what)
             .await
     }
 
+    /// `woken` is the reach the act can bring to the target's account.
+    #[allow(clippy::too_many_arguments)]
     async fn require_within(
         &self,
         actor: &Principal,
         mine: Holdings,
+        woken: PermSet,
         target: UserId,
         name: &str,
         act: Act,
@@ -373,33 +473,42 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let theirs = if target == actor.user.id {
             self.holdings(target).await?
         } else {
-            self.holdings_as_target(target).await?
+            self.holdings_as_target(target, woken).await?
         };
         if target_within(&mine, &theirs, act) {
             return Ok(());
         }
         let missing = target_beyond(&mine, &theirs, act);
-        // `target_within` refuses for a permission, for `admin`, or for both.
+        // `target_within` refuses for a permission, for `admin`, for both, or
+        // for a role nobody can read.
         let admin = theirs.power.admin && !mine.power.admin;
-        // The actor may hold a permission of a space in other spaces.
+        // The actor may hold a permission in other spaces or galaxies. One
+        // text for all: which of the two it is would tell of a galaxy the
+        // actor may not see.
         let where_held = match act {
             Act::Identity => {
-                format!(" You do not hold that, or not in every space where `{name}` does.")
+                format!(
+                    " You do not hold that, or not in every space or galaxy where `{name}` \
+                     does."
+                )
             }
             Act::Other => String::new(),
         };
-        let (listed, message) = if missing.0.is_empty() {
+        let (listed, message) = if missing.0.is_empty() && !admin {
+            let message = format!(
+                "`{name}` has a role that is not known here yet, so nobody can say what the \
+                 account holds. Try again in a few seconds; if this stays, an administrator can \
+                 do this."
+            );
+            ("an unknown role".to_owned(), message)
+        } else if missing.0.is_empty() {
             let message = format!(
                 "`{name}` holds more than you do here: the role `admin`. Only an administrator's \
                  sign-in, or a token of an administrator with the scope `admin`, can do this."
             );
             ("admin".to_owned(), message)
         } else {
-            let (listed, role) = if admin {
-                (format!("{missing}, admin"), " and the role `admin`")
-            } else {
-                (missing.to_string(), "")
-            };
+            let (listed, role) = missing_with_admin(missing, admin);
             let message = format!(
                 "`{name}` holds more than you do here: {missing}{role}.{where_held} Only someone \
                  who holds as much, such as an administrator, can do this."
@@ -430,6 +539,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             actor.user.id,
             actor.role,
             groups,
+            std::sync::Arc::clone(&actor.galaxies),
             std::sync::Arc::clone(&actor.roles),
         ))
         .admin
@@ -445,11 +555,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
     }
 
-    /// A change of a group's members (AC-18, AC-50, DB-37): each member
-    /// added or removed holds nothing the actor does not, the actor may give
-    /// the group's role and the set of each rule that names the group in
-    /// its space, and an administrator does not leave `admin` by leaving a
-    /// group that gives it.
+    /// A change of a group's members (AC-18, AC-50, DB-37): each member added
+    /// or removed holds nothing the actor does not, the actor may give the
+    /// group's role, the set of each rule that names the group in its space
+    /// and the group's role in each of its galaxies, and an administrator does
+    /// not leave `admin` by leaving a group that gives it.
     pub(crate) async fn check_member_change(
         &self,
         actor: &Principal,
@@ -530,7 +640,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// The actor may give what the group gives its members: its server
-    /// role, and the role of each rule that names it, in that space.
+    /// role, the role of each rule that names it, in that space, and its role
+    /// in each galaxy it is a member of (DL-10).
     async fn require_group_grants(
         &self,
         actor: &Principal,
@@ -548,9 +659,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if let Some(role) = held.as_deref().and_then(ServerRole::parse) {
             self.require_give_server(actor, role, what, &group.name)?;
         }
+        for (galaxy, role) in store.galaxy_roles_of_group(group.id).await.map_err(db)? {
+            self.require_give_galaxy(actor, galaxy, &role, what, &group.name)?;
+        }
         // The rules that name the group, in their spaces. A galaxy-bound
-        // one is checked too: it gives nothing here, but a node of a newer
-        // release counts it.
+        // one is checked also where the group has no role in the galaxy: it
+        // counts for each member of the group who has one.
         let mine = self.holdings_within(actor).await?;
         for space in store.list_spaces().await.map_err(db)? {
             for rule in store.list_access_rules(space.id).await.map_err(db)? {
@@ -567,10 +681,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
-    /// A delete of a group: the checks of removing every member, and those
-    /// of the group's role and rules, which go also where it has no member
-    /// (AC-18). Deleting a group takes what it gives away, as leaving it
-    /// does: an administrator who holds `admin` only through it keeps it.
+    /// A delete of a group: the checks of removing every member, and those of
+    /// the group's role, rules and galaxies, which go also where it has no
+    /// member (AC-18). Deleting a group takes what it gives away, as leaving
+    /// it does: an administrator who holds `admin` only through it keeps it.
     pub(crate) async fn require_group_delete(
         &self,
         actor: &Principal,
