@@ -873,3 +873,32 @@ async fn a_steady_proven_load_does_not_starve_a_failing_space_and_proven_ones_go
     sorted_expected.sort();
     assert_eq!(sorted_called, sorted_expected, "{called:?}");
 }
+
+/// GX0: the notifications of a space that no account owns wait for a node
+/// of the newer release; those of the other spaces are sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_notifications_of_a_galaxys_space_wait() {
+    let n = with_notifications(NotifyCaps::STANDARD).await;
+    let hub = &n.hub;
+    let mut spaces = Vec::new();
+    for name in ["board", "sales"] {
+        let space = script(hub, name).await;
+        let url = format!("https://hooks.example.com/{name}");
+        notify_at(hub, &space, &url, NotifyOn::Failure).await;
+        end_run(hub, space.id, failing()).await;
+        spaces.push(space);
+    }
+    let analytics = hub.newer_galaxy("analytics").await;
+    hub.give(spaces[0].id, analytics).await;
+    let before = hub.store.notify_rows(spaces[0].id).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let report = hub.deployer.tick_notifier().await.unwrap();
+    assert_eq!((report.sent, report.delivered), (1, 1), "{report:?}");
+    let called: Vec<String> = n.poster.calls().into_iter().map(|c| c.url).collect();
+    assert_eq!(called, ["https://hooks.example.com/sales"]);
+    assert_eq!(
+        hub.store.notify_rows(spaces[0].id).await.unwrap(),
+        before,
+        "neither sent nor given up"
+    );
+}

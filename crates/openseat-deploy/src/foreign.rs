@@ -33,6 +33,7 @@ use openseat_types::id::{BuildId, BundleId, DeploymentId, ForeignBundleId, Space
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::{self, ProjectFile, SpaceTable};
 use openseat_types::requirements;
+use openseat_types::shared::files as shared_files;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
@@ -648,13 +649,24 @@ impl<S: Store + 'static> Deployer<S> {
         self.drop_held_holding(held).await;
     }
 
-    /// [`Deployer::drop_held`], with `holding` held by the caller.
-    async fn drop_held_holding(&self, held: &ForeignBundle) {
+    /// [`Deployer::drop_held`], with `holding` held by the caller. Returns
+    /// whether the archive is gone.
+    /// One of a space this release does not run is left to the newer one.
+    async fn drop_held_holding(&self, held: &ForeignBundle) -> bool {
+        match self.left_to_newer(held.space_id).await {
+            Ok(false) => {}
+            Ok(true) => return false,
+            Err(e) => {
+                tracing::warn!(space = %held.space_id, "a held archive was not deleted: {e}");
+                return false;
+            }
+        }
         if let Err(e) = self.inner.store.delete_foreign_bundle(held.id).await {
             tracing::warn!(space = %held.space_id, "a held archive was not deleted: {e}");
-            return;
+            return false;
         }
         let _ = remove_file(self.inner.layout.held(held.space_id, held.id));
+        true
     }
 
     /// Deletes the held archives whose time is over, except those a
@@ -665,8 +677,10 @@ impl<S: Store + 'static> Deployer<S> {
         let needed = self.needed_held().await?;
         let mut gone = 0;
         for held in self.inner.store.list_foreign_bundles().await? {
-            if held.expires_at <= now && !needed.contains(&held.id) {
-                self.drop_held_holding(&held).await;
+            if held.expires_at <= now
+                && !needed.contains(&held.id)
+                && self.drop_held_holding(&held).await
+            {
                 gone += 1;
             }
         }
@@ -696,9 +710,25 @@ impl<S: Store + 'static> Deployer<S> {
         else {
             return Ok(0);
         };
-        tokio::task::spawn_blocking(move || sweep(&root, &named, SystemTime::now(), unnamed_age))
-            .await
-            .map_err(|e| internal(format!("the sweep of held archives failed: {e}")))
+        // The directory of a space this release does not run is not looked
+        // at, and that of one that cannot be read waits for a later pass.
+        let mut elsewhere = HashSet::new();
+        let Ok(spaces) = shared_files::names(&root).await else {
+            return Ok(0);
+        };
+        for (name, _) in spaces {
+            if let Some(name) = name.to_str()
+                && let Ok(space) = name.parse()
+                && self.passes_over(space).await
+            {
+                elsewhere.insert(name.to_owned());
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            sweep(&root, &named, &elsewhere, SystemTime::now(), unnamed_age)
+        })
+        .await
+        .map_err(|e| internal(format!("the sweep of held archives failed: {e}")))
     }
 
     /// The `convert` phase: the held archive becomes a bundle of the
@@ -1006,6 +1036,7 @@ impl<S: Store + 'static> Deployer<S> {
 fn sweep(
     root: &Path,
     named: &HashSet<(String, String)>,
+    elsewhere: &HashSet<String>,
     now: SystemTime,
     unnamed_age: Duration,
 ) -> u64 {
@@ -1021,6 +1052,9 @@ fn sweep(
     let mut removed = 0;
     for space in spaces.flatten() {
         let space_name = space.file_name().to_string_lossy().into_owned();
+        if elsewhere.contains(&space_name) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(space.path()) else {
             continue;
         };

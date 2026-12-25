@@ -480,6 +480,11 @@ impl<S: Store + 'static> Deployer<S> {
         let store = &self.inner.store;
         let space = due.space_id;
         let mut report = NotifyReport::default();
+        // The rows of a space this release does not run wait for a newer
+        // node, which knows whose notification it is.
+        if self.left_to_newer(space).await? {
+            return Ok(report);
+        }
         let mut failures = due.failures;
         for _ in 0..ROWS_PER_VISIT {
             // The notification is read before each row: a changed address
