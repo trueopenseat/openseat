@@ -559,7 +559,7 @@ be equal:
     `build_uids` of a `podman` backend);
 *   the table `[rust]`, when it is not the default: a node that takes
     uploaded programs, or takes them up to another size, is not like one
-    without the table;
+    without the table. To change it, see [below](#changing-the-table-rust);
 *   the kind of the shared file system and, for NFS, its major version.
 
 A joining node runs the checks of its own data directory first (see
@@ -587,6 +587,22 @@ no node should be ahead of the others.
 `cluster.balancer_cookie` is compared too, and must be equal on every node:
 a node that names another cookie than the others would send a browser to a
 node the balancer does not read it for.
+
+### Changing the table `[rust]`
+
+The nodes cannot take a changed `[rust]` one after the other: a node with
+the new table is refused with `node.mismatch` while a member with the other
+value is `active`. So the cluster is down for the change:
+
+1.  Write the same `[rust]` into the configuration of every node.
+2.  Stop the Hub on every node. A Hub that is stopped by its signal leaves
+    by itself. A node that went down without one stays `active` until
+    another node declares it [gone](#the-janitor), so wait for that before
+    you stop the last Hub. `openseat admin nodes` shows it.
+3.  Start one node and wait until it is `active`: its values are then the
+    cluster's. Start the others.
+
+A node that keeps the older table is refused from then on.
 
 ## The data directory of a member
 
