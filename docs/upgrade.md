@@ -969,24 +969,26 @@ notification changes its meaning: each stays an account's. On SQLite the
 table `spaces` is written again, so keep free disk space of about the size
 of that table for the upgrade.
 
-**Galaxies.** In a later release a galaxy, a group of accounts, can own a
-space. This release does not run such a space and leaves all of it to a
-node of the newer release. A build from before this release cannot do that,
-so it must never run beside a newer one. If any node of an installation has
-such a build, stop all nodes, take a backup, upgrade every node, and start
-them. Do not upgrade such an installation one node at a time.
+**Galaxies.** In a later build a galaxy, a group of accounts, can own a
+space. This release, of serial 2, has the tables and does not run such a
+space yet. A node of serial 1 does not run one either. Both leave all of it
+to a node of the later build. The first builds of serial 1 cannot do that:
+they do not know that a space can have an owner other than an account. Such
+a build must never run beside a build in which a galaxy can own a space. If
+any node of an installation has one, stop all nodes, take a backup, upgrade
+every node, and start them. Do not upgrade such an installation one node at
+a time.
 
-While nodes of this release and of the newer one run together:
+While a node that does not run the spaces of galaxies, as a node of serial
+1, runs beside a node of the later build:
 
-*   A node of this release answers a galaxy's space with `503`
+*   It answers a galaxy's space with `503`
     [`node.space_elsewhere`](./troubleshooting.md#nodespace_elsewhere). A
-    node of the newer release serves the space.
-*   When a space is given to a galaxy, a node of this release stops its
-    instances of the space and closes their WebSockets, within a few
-    seconds.
-*   A run of the space that a node of this release finds at its start is
-    left as it is. A drain does not wait for it, and the deadline does not
-    stop it.
+    node of the later build serves the space.
+*   When a space is given to a galaxy, it stops its instances of the space
+    and closes their WebSockets, within a few seconds.
+*   A run of the space that it finds at its start is left as it is. A drain
+    does not wait for it, and the deadline does not stop it.
 
 To upgrade:
 
