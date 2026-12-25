@@ -708,6 +708,7 @@ mod tests {
             domains_per_space: 3,
             domains_upstream: false,
             publishers: Default::default(),
+            rust: Default::default(),
         }
     }
 

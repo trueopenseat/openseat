@@ -309,7 +309,7 @@ impl Following {
                     git_ref: "main".into(),
                     commit: commit.into(),
                 }),
-                true,
+                openseat_deploy::Asked::by_the_hub(),
             )
             .await
             .unwrap()
@@ -567,7 +567,13 @@ async fn a_rollback_stops_following_and_the_next_push_does_not_undo_it() {
     assert!(
         f.hub
             .deployer
-            .activate_version(f.space.id, f.hub.user, 9, false)
+            .activate_version(
+                f.space.id,
+                f.hub.user,
+                9,
+                false,
+                openseat_deploy::Asked::by_the_hub()
+            )
             .await
             .is_err()
     );
@@ -576,7 +582,13 @@ async fn a_rollback_stops_following_and_the_next_push_does_not_undo_it() {
     let change = f
         .hub
         .deployer
-        .activate_version(f.space.id, f.hub.user, 1, false)
+        .activate_version(
+            f.space.id,
+            f.hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     f.hub.succeeded(&change).await;
@@ -645,7 +657,7 @@ async fn a_deployment_of_a_foreign_bundle_stops_following_and_says_so_first() {
             f.hub.user,
             false,
             false,
-            true,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();
@@ -682,7 +694,13 @@ async fn a_rollback_during_a_followed_deployment_wins() {
     let change = f
         .hub
         .deployer
-        .activate_version(f.space.id, f.hub.user, 1, false)
+        .activate_version(
+            f.space.id,
+            f.hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     f.hub.succeeded(&change).await;
@@ -1235,6 +1253,7 @@ async fn a_rebuild_keeps_following_and_a_push_during_it_is_deployed_once_after_i
                 spaces: vec!["sales".parse().unwrap()],
                 ..RebuildRequest::default()
             },
+            &|_| true,
             &|_| true,
             &|_| true,
         )

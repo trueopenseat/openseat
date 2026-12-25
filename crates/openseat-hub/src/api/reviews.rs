@@ -1931,7 +1931,12 @@ pub async fn create(
                 // nothing.
                 let target = app
                     .deployer
-                    .rollback_target(space.id, caller.user_id(), *version)
+                    .rollback_target(
+                        space.id,
+                        caller.user_id(),
+                        *version,
+                        &super::asked(&caller, &space.name),
+                    )
                     .await?;
                 if space.active_version_id == Some(target.id) {
                     return Err(bad(format!(

@@ -819,20 +819,23 @@ does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
 "This release does not run an uploaded program here" means that the version
-brings a finished program instead of source. No backend runs one in this
-release, and `rust.allow_binary` does not change that. A deployment, a
-rollback, a restart, a run and a rebuild of such a version are refused; what
-the space already runs goes on. The project sets `[runtime] binary`, or the
-version came from a newer node or from a restored database. Remove the setting
-and deploy the source, finish the upgrade of every node, or activate another
-version.
+brings a finished program instead of source, and one of these:
+
+*   The space is on a `podman` or `kubernetes` backend. Those run no uploaded
+    program. Deploy the source, or move the space to a `systemd` or `process`
+    backend.
+*   A stored version does not say what the Hub found in its program, or its
+    parts do not agree. It came from a restored or a changed database. A
+    rollback, a restart, a run and a rebuild of such a version are refused;
+    what the space already runs goes on. Deploy the bundle again, or activate
+    another version.
 
 ### `plan.cluster_mixed`
 
 HTTP 409. Fault: operator.
 
 A node of the cluster runs a release that cannot build or start this
-content. Finish the rolling upgrade, so that every node runs the new
+content: Rust, or a program you bring. Finish the rolling upgrade, so that every node runs the new
 release, and deploy again.
 
 ### `plan.mode_unsupported`
@@ -853,10 +856,8 @@ source: the setting `[runtime] binary` of `openseat.toml`. The Hub reads the
 headers of the file when the deployment is planned. It does not run the file
 to check it.
 
-This release does not run an uploaded program yet. It refuses every such
-version with [`plan.tool_unavailable`](#plantool_unavailable), also when
-`rust.allow_binary` is `true`, and gives none of the codes below. They are
-listed for the release that uses them, and the texts say what they mean there.
+Such a program runs on a `systemd` or `process` backend. On another one the
+deployment ends with [`plan.tool_unavailable`](#plantool_unavailable).
 
 ### `binary.not_allowed`
 
@@ -877,6 +878,9 @@ of these is the reason:
 The same check is made for a rollback, for a rebuild and for a push to a
 followed branch. For a rebuild it asks about the person who started it, and
 for a followed branch about the person who set the source.
+
+A space that already serves an uploaded program goes on when one of these is
+taken away: it may be restarted, and its settings and secrets may be changed.
 
 ### `binary.too_large`
 

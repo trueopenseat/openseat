@@ -344,9 +344,10 @@ A Rust web program, built by Cargo from `Cargo.lock`.
     `plan.invalid_project_file`, also where it says what the default is. The
     path has at most 512 bytes and ends in a name of 1 to 64 letters, digits,
     `_`, `-` or `.`, which does not start with `-` or `.` and does not end
-    with `.`. This release reads the setting and does not run such a program
-    yet: the deployment ends with
-    [`plan.tool_unavailable`](./troubleshooting.md#plantool_unavailable).
+    with `.`. The Hub checks the file and does not build it. The operator must
+    allow such programs, and your role too: see
+    [`binary.not_allowed`](./troubleshooting.md#binarynot_allowed). They run
+    on a `systemd` or `process` backend only.
 *   **Readiness:** `GET /` every 500 milliseconds until the answer is 200,
     204, 301, 302, 303, 307, 308, 401, 403 or 404. With `health`, that path
     must answer 200, and is checked every 10 seconds while the instance

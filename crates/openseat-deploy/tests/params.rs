@@ -269,7 +269,7 @@ async fn publish(hub: &Hub, space: &Space) -> openseat_store::model::Deployment 
             hub.user,
             false,
             false,
-            true,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();
@@ -842,7 +842,7 @@ async fn a_foreign_bundles_other_refusals_of_parameters_pass_unchanged() {
             hub.user,
             false,
             false,
-            true,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();

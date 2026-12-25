@@ -839,7 +839,13 @@ async fn a_rollback_that_keeps_settings_keeps_a_key_stored_during_the_rollout() 
     hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, true)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            true,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     let change = during_rollout(&hub, &space, &change, |s| {
@@ -1052,7 +1058,13 @@ async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
     // Back to version 1, with the settings it was activated with.
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     assert_eq!(change.kind, ChangeKind::Rollback);
@@ -1074,7 +1086,13 @@ async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
     // Forward to version 2, keeping the settings in effect now.
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 2, true)
+        .activate_version(
+            space.id,
+            hub.user,
+            2,
+            true,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -1091,7 +1109,13 @@ async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
     hub.fake.push_behaviour(Behaviour::ExitsAtStart { code: 1 });
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     let ended = hub.finish_change(&change).await;
@@ -1104,7 +1128,13 @@ async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
 
     let error = hub
         .deployer
-        .activate_version(space.id, hub.user, 7, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            7,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::RequestNotFound);
@@ -1127,7 +1157,15 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
     // Another version serves than the one the review gave.
     let error = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, v1.id, Some(v1.id), false, None)
+        .activate_version_shown(
+            space.id,
+            hub.user,
+            v1.id,
+            Some(v1.id),
+            false,
+            None,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
@@ -1141,6 +1179,7 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
             Some(v2.id),
             false,
             None,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap_err();
@@ -1162,7 +1201,15 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
     hub.store.insert_change(&pending).await.unwrap();
     let error = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false, None)
+        .activate_version_shown(
+            space.id,
+            hub.user,
+            v1.id,
+            Some(v2.id),
+            false,
+            None,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
@@ -1177,7 +1224,15 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
     // As shown: version 1 comes back, with its settings.
     let change = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false, None)
+        .activate_version_shown(
+            space.id,
+            hub.user,
+            v1.id,
+            Some(v2.id),
+            false,
+            None,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     assert_eq!(change.kind, ChangeKind::Rollback);
@@ -1221,6 +1276,7 @@ async fn a_rollback_as_shown_follows_the_revision_only_when_settings_come_back()
             Some(v2.id),
             false,
             Some(shown.revision),
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap_err();
@@ -1232,7 +1288,15 @@ async fn a_rollback_as_shown_follows_the_revision_only_when_settings_come_back()
     assert_eq!(before.capacity.max_instances, Some(9));
     let change = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), true, None)
+        .activate_version_shown(
+            space.id,
+            hub.user,
+            v1.id,
+            Some(v2.id),
+            true,
+            None,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -1269,7 +1333,13 @@ async fn a_rollback_to_a_version_deleted_meanwhile_answers_not_found() {
     .await;
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     let ended = hub.finish_change(&change).await;

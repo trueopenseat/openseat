@@ -633,7 +633,13 @@ async fn a_deployment_or_rollback_that_changes_the_schedule_says_so() {
     // A rollback to the version with the schedule brings it back.
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;

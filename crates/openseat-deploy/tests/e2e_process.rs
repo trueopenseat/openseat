@@ -279,6 +279,7 @@ async fn scenario(real: Arc<Real>) {
                 },
                 &|_| true,
                 &|_| true,
+                &|_| true,
             )
             .await
             .unwrap();

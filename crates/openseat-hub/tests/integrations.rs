@@ -1719,7 +1719,7 @@ async fn deploy_page(
             user,
             false,
             keep,
-            true,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();

@@ -1021,6 +1021,7 @@ async fn the_render_of_a_deployment_or_a_rollback_mails_nobody() {
             hub.user,
             u32::try_from(first.number).unwrap(),
             false,
+            openseat_deploy::Asked::by_the_hub(),
         )
         .await
         .unwrap();
