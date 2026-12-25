@@ -23,10 +23,10 @@ use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, ProbeOutcome,
     Procedure, Reply, Request, UnitInfo, UnitState,
 };
-use openseat_types::id::{BuildId, BundleId, InstanceId, RunId, SpaceId};
+use openseat_types::id::{BuildId, BundleId, InstanceId, RunId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
-use openseat_types::spec::{Limits, OutputTree, RunEnd, RunStatus};
+use openseat_types::spec::{Limits, OutputTree, RunEnd, RunStatus, VolumeMount};
 use openseat_types::units::ByteSize;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -108,6 +108,8 @@ struct World {
     unit_files: std::cell::RefCell<Vec<PathBuf>>,
     /// Spaces the test asked the helper to prepare.
     spaces: std::cell::RefCell<Vec<SpaceId>>,
+    /// Volumes the test asked the helper to make.
+    volumes: std::cell::RefCell<Vec<VolumeId>>,
     /// Accounts the helper wrote for the test (the ids of the spaces and
     /// builds it prepared) and those the test wrote itself: the only
     /// accounts the world removes (C130(6)).
@@ -201,6 +203,7 @@ impl World {
             "[server]\nhub_host = \"hub.example.com\"\ndata_dir = \"{}\"\nkeys_dir = \"{}\"\n\
              [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\
              [isolation]\nuid_range = [{first_id}, {}]\nnamespace = \"{namespace}\"\n\
+             volume_gids = [{}, {}]\n\
              [limits]\ncpu = 4\nmemory = \"4GiB\"\npids = 512\n\
              output_size = \"4MiB\"\noutput_files = 200\n\
              [builds]\ncpu = 2\nmemory = \"1GiB\"\ntimeout = \"2m\"\n\
@@ -209,6 +212,10 @@ impl World {
             data.display(),
             dir.path().join("keys").display(),
             config_last,
+            // Groups no other world has, beside the ids of the tests and
+            // the subordinate ids a system usually gives its users.
+            name_id + 400_000,
+            name_id + 400_009,
             python.display(),
             uv_path.display(),
         );
@@ -223,7 +230,7 @@ impl World {
             &accounts,
             "openseat",
             Host {
-                launcher: PathBuf::from(env!("CARGO_BIN_EXE_openseat-helper")),
+                launcher: launcher(),
                 addresses: host::addresses().unwrap(),
                 build_env,
                 netns_dir: prefix.netns_dir(),
@@ -249,6 +256,7 @@ impl World {
             host_units: std::cell::RefCell::default(),
             unit_files: std::cell::RefCell::default(),
             spaces: std::cell::RefCell::default(),
+            volumes: std::cell::RefCell::default(),
             accounts: std::cell::RefCell::default(),
         }
     }
@@ -358,8 +366,18 @@ impl World {
     /// Makes what the Hub makes before it asks for an instance, and
     /// returns the request. The instance runs `script` with `/bin/sh`.
     fn instance(&self, script: &str, network: Network) -> (InstanceId, SpaceId, Operation) {
-        let instance = InstanceId::new();
         let space = SpaceId::new();
+        let (instance, operation) = self.instance_in(space, script, network);
+        (instance, space, operation)
+    }
+
+    fn instance_in(
+        &self,
+        space: SpaceId,
+        script: &str,
+        network: Network,
+    ) -> (InstanceId, Operation) {
+        let instance = InstanceId::new();
         let bundle = self
             .data
             .join("bundles")
@@ -400,7 +418,33 @@ impl World {
             hub_socket_dir: None,
             volumes: Vec::new(),
         };
-        (instance, space, operation)
+        (instance, operation)
+    }
+
+    /// Makes a volume with a file `marker` its group may read. Its
+    /// directory and its group.
+    fn volume(&self, marker: &str) -> (VolumeId, PathBuf, u32) {
+        let id = VolumeId::new();
+        self.volumes.borrow_mut().push(id);
+        let Reply::Volume { gid, .. } = self.done(Operation::VolumeCreate {
+            volume_id: id,
+            // Only measured; the least a volume may have is one byte.
+            quota_bytes: 1 << 20,
+            hard: false,
+        }) else {
+            panic!("a volume was made")
+        };
+        let dir = self.data.join("volumes/systemd").join(id.to_string());
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+            (0, gid, 0o2770)
+        );
+        let file = dir.join("marker");
+        std::fs::write(&file, format!("{marker}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().gid(), gid);
+        (id, dir, gid)
     }
 
     fn instance_log(&self, instance: &InstanceId) -> String {
@@ -462,6 +506,9 @@ impl Drop for World {
         for space in spaces {
             let _ = self.call(Operation::RemoveSpace { space_id: space });
         }
+        for volume in self.volumes.borrow().iter() {
+            let _ = self.call(Operation::VolumeRemove { volume_id: *volume });
+        }
         // Only the accounts written for this test: another helper on the
         // host may have accounts of its own (C130(6)).
         let userdb = &self.helper.policy().userdb;
@@ -477,6 +524,23 @@ impl Drop for World {
         let _ = std::fs::remove_dir_all(&self.helper.policy().host.netns_dir);
         let _ = &self.dir;
     }
+}
+
+/// The helper's program with the mode the package gives it, beside the one
+/// that was built.
+fn launcher() -> PathBuf {
+    static MADE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let built = Path::new(env!("CARGO_BIN_EXE_openseat-helper"));
+        let path = built.with_file_name("openseat-helper-packaged");
+        let new = built.with_file_name(format!("openseat-helper-packaged.{}", std::process::id()));
+        std::fs::copy(built, &new).unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o711)).unwrap();
+        // Another run of the tests may be executing the old one.
+        std::fs::rename(&new, &path).unwrap();
+        path
+    })
+    .clone()
 }
 
 fn systemctl(args: &[&str]) -> String {
@@ -1882,6 +1946,391 @@ fn a_directory_swapped_for_a_link_while_an_instance_starts_never_shows_another_d
         stopped > 0,
         "systemd never mounted the link's directory; the race did not happen here:\n{log}"
     );
+}
+
+/// The start of an instance with `mounts`.
+fn mounting(mut operation: Operation, mounts: Vec<VolumeMount>) -> Operation {
+    let Operation::StartInstance { volumes, .. } = &mut operation else {
+        panic!("`{}` is no start of an instance", operation.name())
+    };
+    *volumes = mounts;
+    operation
+}
+
+/// The directory of volumes, whose name the Hub's user can change, is
+/// swapped for a link to a directory with another volume of the same id:
+/// no unit sees it. A unit runs in the volume the helper opened, or not at
+/// all.
+#[test]
+fn a_volume_bind_swapped_before_the_start_is_refused() {
+    if !should_run() {
+        return;
+    }
+    const STARTS: usize = 40;
+    let world = World::new(58800, None, Vec::new());
+    let (volume, dir, gid) = world.volume("own-volume");
+    let other = victim(&world, "victim-volumes", "VICTIM-TOP");
+    let planted = other.join(volume.to_string());
+    std::fs::create_dir(&planted).unwrap();
+    std::fs::write(planted.join("marker"), "VICTIM-VOLUME\n").unwrap();
+    std::os::unix::fs::chown(&planted, Some(0), Some(gid)).unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (instance, _, operation) =
+        world.instance("cat /mnt/shared/marker\necho shown\n", Network::Deny);
+    let operation = mounting(
+        operation,
+        vec![VolumeMount {
+            volume_id: volume,
+            target: "/mnt/shared".into(),
+            read_only: false,
+        }],
+    );
+    let unit = world.instance_unit(&instance);
+    let mut swapping = swapper(&[(dir.parent().unwrap(), &other)]);
+    let (mut started, mut refused) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while started < STARTS && Instant::now() < deadline {
+        match world.call(operation.clone()) {
+            Outcome::Ok { .. } => started += 1,
+            // The helper met the link, or the moment between two renames.
+            Outcome::Error { .. } => refused += 1,
+        }
+        let ended = Instant::now() + Duration::from_secs(20);
+        while world
+            .status(&unit)
+            .is_some_and(|info| matches!(info.state, UnitState::Activating | UnitState::Active))
+        {
+            assert!(Instant::now() < ended, "the instance did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = world.call(Operation::Stop {
+            unit: unit.clone(),
+            grace_ms: 0,
+        });
+        let _ = systemctl(&["reset-failed", &unit]);
+    }
+    swapping.kill().unwrap();
+    swapping.wait().unwrap();
+    // As it was, whatever moment the swapping ended at, so that the world
+    // can remove the volume.
+    let top = dir.parent().unwrap();
+    let real = PathBuf::from(format!("{}.real", top.display()));
+    if real.exists() {
+        let _ = std::fs::remove_file(top);
+        std::fs::rename(&real, top).unwrap();
+    }
+    assert_eq!(started, STARTS, "too few starts ({refused} refused)");
+
+    let log = world.instance_log(&instance);
+    let count = |needle: &str| log.lines().filter(|line| line.contains(needle)).count();
+    let own = count("own-volume");
+    let stopped = count("is not the directory the helper checked");
+    assert_eq!(
+        count("VICTIM-"),
+        0,
+        "an instance saw another volume:\n{log}"
+    );
+    assert_eq!(count("shown"), own, "{log}");
+    assert!(own > 0, "no instance ran with its volume:\n{log}");
+    assert!(
+        stopped > 0,
+        "systemd never mounted the link's directory; the race did not happen here:\n{log}"
+    );
+}
+
+/// GX-25: a volume mounted read-only is so for the unit, whatever the
+/// unit tries; the same volume mounted to be written in another unit is
+/// shared, by the group alone.
+#[test]
+fn a_read_only_volume_is_read_only() {
+    if !should_run() {
+        return;
+    }
+    const TRY: &str = r#"
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+def tried(name, act):
+    try:
+        act()
+        print(name, "done", flush=True)
+    except OSError as e:
+        print(name, e.errno, flush=True)
+def call(function, *arguments):
+    if function(*arguments) != 0:
+        raise OSError(ctypes.get_errno(), "refused")
+print("groups", sorted(os.getgroups()))
+print("read", open("/mnt/shared/marker").read().strip())
+tried("write", lambda: open("/mnt/shared/new", "w").close())
+tried("change", lambda: open("/mnt/shared/marker", "a").close())
+MS_REMOUNT, MS_BIND = 32, 4096
+tried("remount", lambda: call(libc.mount, None, b"/mnt/shared", None, MS_REMOUNT | MS_BIND, None))
+tried("unmount", lambda: call(libc.umount2, b"/mnt/shared", 2))
+tried("write", lambda: open("/mnt/shared/new", "w").close())
+print("ended", flush=True)
+"#;
+    let world = World::new(58600, None, Vec::new());
+    let (volume, dir, gid) = world.volume("own-volume");
+    let run = |read_only: bool| {
+        let (instance, _, operation) = world.instance("", Network::Deny);
+        let mut operation = mounting(
+            operation,
+            vec![VolumeMount {
+                volume_id: volume,
+                target: "/mnt/shared".into(),
+                read_only,
+            }],
+        );
+        if let Operation::StartInstance { command, .. } = &mut operation {
+            *command = vec![
+                world.python.to_str().unwrap().to_owned(),
+                "-c".to_owned(),
+                TRY.to_owned(),
+            ];
+        }
+        world.done(operation);
+        world.wait_for_log(&instance, "ended")
+    };
+    const EPERM: i32 = 1;
+    const EROFS: i32 = 30;
+    let log = run(true);
+    assert!(log.contains("read own-volume"), "{log}");
+    assert!(log.contains(&gid.to_string()), "{log}");
+    assert_eq!(log.matches(&format!("write {EROFS}\n")).count(), 2, "{log}");
+    assert!(log.contains(&format!("remount {EPERM}\n")), "{log}");
+    assert!(log.contains(&format!("unmount {EPERM}\n")), "{log}");
+    assert!(!dir.join("new").exists());
+
+    let log = run(false);
+    assert_eq!(log.matches("write done\n").count(), 2, "{log}");
+    let new = std::fs::metadata(dir.join("new")).unwrap();
+    // The volume's group, by the directory's set-group-ID bit, and the
+    // unit's file mode mask.
+    assert_eq!((new.gid(), new.mode() & 0o777), (gid, 0o660));
+}
+
+/// GX-29: a program of the space stops each new process of its user and
+/// tries to open its memory, as one would that wants to put its own code
+/// into a unit that is starting. No first program of a unit lets it in. It
+/// may get into an application: that one has its filter already.
+#[test]
+fn a_starting_unit_cannot_be_taken_over_by_a_program_of_its_space() {
+    if !should_run() {
+        return;
+    }
+    const PEER: &str = r#"
+import errno, os, signal, time
+def newest():
+    # The id of a new process, the only way to learn it here: `/proc` shows
+    # nothing but processes.
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+    return pid
+def stopped(pid):
+    # Whether it is seen to have stopped; None where `/proc` hides it.
+    for _ in range(100):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] in "Tt":
+                    return True
+        except OSError:
+            return None
+        time.sleep(0.0002)
+    return False
+def shown(pid, name, fd):
+    # The command of the process, and whether the open file is the memory of
+    # that program. The process may just be going from one program to the
+    # next: its command is empty for a moment then, and the file stays with
+    # the memory it was opened on. So the process is asked once it has
+    # stopped, and what the file shows must be what the process has now.
+    command = b""
+    if not stopped(pid):
+        return command, False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            command = f.read()
+        if name == "mem":
+            # The field `arg_start`: where the command is in its memory.
+            with open(f"/proc/{pid}/stat") as f:
+                start = int(f.read().rsplit(")", 1)[1].split()[45])
+            now, held = command, os.pread(fd, len(command), start)
+        else:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                now = f.read()
+            held = os.pread(fd, len(now), 0)
+    except OSError:
+        return command, False
+    return command, now != b"" and held == now
+def look(pid):
+    # Whether the process is an application, which is no longer looked at.
+    if stopped(pid) is False:
+        return False
+    for name, flags in (("mem", os.O_RDWR), ("environ", os.O_RDONLY)):
+        try:
+            fd = os.open(f"/proc/{pid}/{name}", flags)
+        except OSError as e:
+            if e.errno not in (errno.EACCES, errno.ENOENT):
+                print(name, "ODD", e.errno, flush=True)
+                continue
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            print(name, "refused", flush=True)
+            continue
+        try:
+            command, its_own = shown(pid, name, fd)
+        finally:
+            os.close(fd)
+        # The application is the shell; anything else is the way there.
+        if its_own and command.startswith(b"/bin/sh\0"):
+            print("application", flush=True)
+            return True
+        print(name, "TAKEN", command, flush=True)
+    return False
+last = newest()
+print("watching", flush=True)
+# Each new process, and until when it is tried: it is root's at first.
+watched = {}
+while True:
+    now = newest()
+    until = time.monotonic() + 5
+    # Its own children, `last` and `now`, are gone.
+    watched.update((pid, until) for pid in range(last + 1, now))
+    last = now
+    for pid, until in list(watched.items()):
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except PermissionError:
+            if time.monotonic() > until:
+                del watched[pid]
+            continue
+        except ProcessLookupError:
+            del watched[pid]
+            continue
+        try:
+            if look(pid):
+                del watched[pid]
+        finally:
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                watched.pop(pid, None)
+            except PermissionError:
+                # systemd's program takes the space's user for a moment while
+                # it sets the unit up, and is root's again: only root can let
+                # it go on.
+                print("held", flush=True)
+"#;
+    const STARTS: usize = 30;
+    let world = World::new(58400, None, Vec::new());
+    let (peer, space, mut operation) = world.instance("", Network::Deny);
+    if let Operation::StartInstance { command, .. } = &mut operation {
+        *command = vec![
+            world.python.to_str().unwrap().to_owned(),
+            "-c".to_owned(),
+            PEER.to_owned(),
+        ];
+    }
+    world.done(operation);
+    world.wait_for_log(&peer, "watching");
+    let (mut ran, mut held) = (0, 0);
+    while ran < STARTS {
+        let (instance, operation) = world.instance_in(space, "echo ran\n", Network::Deny);
+        match world.call(operation) {
+            Outcome::Ok { .. } => {
+                world.wait_for_log(&instance, "ran");
+                ran += 1;
+            }
+            // The peer can hold up a start of its own space, by stopping
+            // the unit's process at the moment told above. That lets it into
+            // nothing: the start fails, and is not counted.
+            Outcome::Error { message, .. } if message.contains("still being set up") => {
+                held += 1;
+                assert!(held <= 5, "{held} starts were held up, and {ran} not");
+            }
+            Outcome::Error { code, message } => panic!("not started ({code:?}): {message}"),
+        }
+        let _ = world.call(Operation::Stop {
+            unit: world.instance_unit(&instance),
+            grace_ms: 0,
+        });
+    }
+    let log = world.instance_log(&peer);
+    assert!(!log.contains("TAKEN"), "{log}");
+    assert!(!log.contains("ODD"), "{log}");
+    assert!(!log.contains("Traceback"), "{log}");
+    // Without this, the peer never met a process that was starting: each
+    // was there, and stopped, when its memory was refused.
+    assert!(log.contains("mem refused"), "{log}");
+}
+
+/// GX-29: an application owns the files it makes in a volume, and still
+/// cannot give them another project or take the inherit flag from a
+/// directory: it would leave the volume's hard quota, or charge another
+/// volume. The owner of a file gets EPERM for this from no file system, so
+/// the answer is the unit's filter.
+#[test]
+fn an_application_cannot_change_the_project_of_its_files() {
+    if !should_run() {
+        return;
+    }
+    const TRY: &str = r#"
+import ctypes, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+FSGETXATTR, FSSETXATTR, SETFLAGS = 0x801c581f, 0x401c5820, 0x40086602
+def tried(name, fd, request, area):
+    ctypes.set_errno(0)
+    result = libc.ioctl(fd, ctypes.c_ulong(request), area)
+    print(name, 0 if result == 0 else ctypes.get_errno(), flush=True)
+def attempts():
+    os.makedirs("/mnt/shared/dir", exist_ok=True)
+    open("/mnt/shared/file", "w").close()
+    for path in ("/mnt/shared/file", "/mnt/shared/dir"):
+        fd = os.open(path, os.O_RDONLY)
+        # xflags without the inherit flag, extsize, nextents, projid, cowextsize
+        area = ctypes.create_string_buffer(struct.pack("5I8x", 0, 0, 0, 12345, 0), 28)
+        tried("project", fd, FSSETXATTR, area)
+        tried("flags", fd, SETFLAGS, ctypes.byref(ctypes.c_long(0)))
+        ctypes.set_errno(0)
+        libc.syscall(ctypes.c_long(469), fd, b"", None, ctypes.c_size_t(0), 0)
+        print("setattr", ctypes.get_errno(), flush=True)
+attempts()
+# What the application starts is refused the same.
+if os.fork() == 0:
+    attempts()
+    os._exit(0)
+os.wait()
+print("ended", flush=True)
+"#;
+    const EPERM: i32 = 1;
+    let world = World::new(58500, None, Vec::new());
+    let (volume, dir, _) = world.volume("own-volume");
+    let (instance, _, operation) = world.instance("", Network::Deny);
+    let mut operation = mounting(
+        operation,
+        vec![VolumeMount {
+            volume_id: volume,
+            target: "/mnt/shared".into(),
+            read_only: false,
+        }],
+    );
+    if let Operation::StartInstance { command, .. } = &mut operation {
+        *command = vec![
+            world.python.to_str().unwrap().to_owned(),
+            "-c".to_owned(),
+            TRY.to_owned(),
+        ];
+    }
+    world.done(operation);
+    let log = world.wait_for_log(&instance, "ended");
+    for call in ["project", "flags", "setattr"] {
+        let refused = log.matches(&format!("{call} {EPERM}\n")).count();
+        assert_eq!(refused, 4, "{call}: {log}");
+    }
+    assert!(dir.join("file").exists());
 }
 
 #[test]

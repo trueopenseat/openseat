@@ -1212,7 +1212,7 @@ impl Operation {
                 volumes,
             } => {
                 check_hub_socket_dir(layout, instance_id, hub_socket_dir.as_deref())?;
-                check_volume_mounts(volumes)?;
+                check_volume_mounts(volumes).map_err(|e| e.to_string())?;
                 let bundles = layout.data_dir().join("bundles").join(space_id.to_string());
                 if !is_within(bundle_path, &bundles) || bundle_path == &bundles {
                     return Err("the bundle path is not a bundle of this space".to_owned());
@@ -1376,7 +1376,7 @@ impl Operation {
                 volumes,
             } => {
                 check_hub_socket_dir(layout, instance_id, hub_socket_dir.as_deref())?;
-                check_volume_mounts(volumes)?;
+                check_volume_mounts(volumes).map_err(|e| e.to_string())?;
                 let bundles = layout.data_dir().join("bundles").join(space_id.to_string());
                 if !is_within(bundle_path, &bundles) || bundle_path == &bundles {
                     return Err("the bundle path is not a bundle of this space".to_owned());

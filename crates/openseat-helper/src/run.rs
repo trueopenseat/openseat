@@ -901,7 +901,7 @@ impl Helper {
             output,
             env_file: _,
             hub_socket_dir,
-            volumes: _,
+            volumes,
         } = operation
         else {
             unreachable!("called for `start_run` only");
@@ -913,6 +913,7 @@ impl Helper {
         let layout = &policy.layout;
         let data = self.data_root()?;
         let name = self.policy.layout.prefix().run_unit(instance_id);
+        let _alone = self.starting_unit(&name)?;
         if self.systemd.status(&name)?.is_some() {
             return Err(Refusal::refused(format!(
                 "the unit `{name}` exists already; a run is started once"
@@ -958,6 +959,12 @@ impl Helper {
         })?;
         let user = self.user_of(&space, "the space's data directory")?;
         self.account(user)?;
+        // Taken until this returns: the unit's process exists by then.
+        let volumes = self.volumes_of_start(user, volumes)?;
+        let unit_volumes = volumes
+            .iter()
+            .map(|volume| volume.as_unit())
+            .collect::<Done<Vec<_>>>()?;
 
         // The runtime directory, the environment file in it, and the
         // result directory, which is root's.
@@ -1086,6 +1093,7 @@ impl Helper {
                 network: *network,
                 loopback: *loopback,
                 timeout: Duration::from_millis(*timeout_ms),
+                volumes: &unit_volumes,
             },
         );
         let started = Self::null().and_then(|null| {
@@ -1099,6 +1107,9 @@ impl Helper {
             )?)
         });
         if started.is_err() {
+            if !volumes.is_empty() {
+                self.end_failed_start(&name);
+            }
             let _ = self.systemd.stop(&name);
             let _ = self.systemd.reset_failed(&name);
             if with_network {
@@ -1541,6 +1552,7 @@ mod tests {
                 oom_killed: false,
             },
             uid: None,
+            keeps_projects: true,
             settling: false,
             result: result.to_owned(),
             stop_post: None,

@@ -224,8 +224,10 @@ put() { # put <mode> <source> <path in the package>
 put 0755 "$bin/openseat-hub" usr/bin/openseat-hub
 put 0755 "$bin/openseat" usr/bin/openseat
 # The helper stays under /usr/lib/openseat: its unit and every instance
-# unit name it there.
-put 0755 "$bin/openseat-helper" usr/lib/openseat/openseat-helper
+# unit name it there. Not readable by others: the kernel then lets no other
+# process of a space's user into one that runs it, before it has installed
+# its filter (GX-29).
+put 0711 "$bin/openseat-helper" usr/lib/openseat/openseat-helper
 put 0755 "$work/uv/uv" usr/lib/openseat/uv
 # The program that checks host-account passwords; its unit names it here.
 put 0755 "$bin/openseat-pam" usr/lib/openseat/openseat-pam

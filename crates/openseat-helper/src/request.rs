@@ -47,7 +47,7 @@ use openseat_types::helper_protocol::{
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, Prefix, SOCKET_NAME};
-use openseat_types::spec::Limits;
+use openseat_types::spec::{Limits, check_targets_beside, check_volume_mounts};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
@@ -110,6 +110,9 @@ pub struct Policy {
     /// tests. A move is refused while any process runs as the space's
     /// user (C117), and an id is not chosen while a process holds it.
     pub proc_dir: PathBuf,
+    /// Where the control groups are mounted: `/sys/fs/cgroup`, except in
+    /// tests.
+    pub cgroup_dir: PathBuf,
     /// Where systemd records the ids of its dynamic users:
     /// [`ids::DYNAMIC_UID_DIR`], except in tests.
     pub dynamic_uid_dir: PathBuf,
@@ -256,6 +259,7 @@ impl Policy {
             userdb: users::default_dir(),
             keys_dir: config.server.keys_dir.clone(),
             proc_dir: PathBuf::from("/proc"),
+            cgroup_dir: PathBuf::from("/sys/fs/cgroup"),
             dynamic_uid_dir: PathBuf::from(ids::DYNAMIC_UID_DIR),
             getent: PathBuf::from(ids::GETENT),
             busy_report_after: BUSY_REPORT_AFTER,
@@ -287,6 +291,29 @@ impl Policy {
             && self
                 .project_ids
                 .is_some_and(|(first, last)| (first..=last).contains(&project))
+    }
+
+    /// The directories no volume may be mounted at, in or around: the Hub's
+    /// own, and those of the programs a unit is shown.
+    fn own_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![
+            self.layout.data_dir().to_path_buf(),
+            self.layout.run_dir().to_path_buf(),
+            self.layout.volumes_dir(),
+            self.host.launcher.clone(),
+        ];
+        dirs.extend(
+            self.interpreters
+                .iter()
+                .map(|path| unit::interpreter_root(path).unwrap_or_else(|| path.clone())),
+        );
+        dirs.extend(self.tools.iter().map(|path| {
+            openseat_types::config::tool_root(path)
+                // As `unit::run` shows them.
+                .filter(|root| root.components().count() > 2)
+                .unwrap_or_else(|| path.clone())
+        }));
+        dirs
     }
 
     pub(crate) fn validation(&self) -> ValidationContext {
@@ -404,6 +431,8 @@ pub struct Helper {
     /// A second request for the same run is refused meanwhile, so the
     /// long walks of a run's own directories need no other lock.
     pub(crate) busy_runs: Mutex<HashSet<openseat_types::id::RunId>>,
+    /// The units of instances and runs a request is starting now.
+    starting_units: Mutex<HashSet<String>>,
     /// The spaces a move or a start is working on. The operations of a
     /// move are serialised per space by it, and a unit of a space is not
     /// started while its data moves; see [`Helper::moving`] and
@@ -448,6 +477,18 @@ struct SpaceUse {
     since: Option<std::time::SystemTime>,
     /// Starts of the space's units under way.
     starting: u32,
+}
+
+/// A unit a request is starting, until dropped.
+pub(crate) struct UnitTaken<'a>(&'a Mutex<HashSet<String>>, String);
+
+impl Drop for UnitTaken<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
 }
 
 /// A space taken by an operation of a move, or by a start of one of its
@@ -533,14 +574,6 @@ fn subject(prefix: &Prefix, operation: &Operation) -> Option<String> {
     })
 }
 
-/// What this release answers to a start with volumes (GX-65).
-fn no_volumes_yet(operation: &Operation) -> Refusal {
-    Refusal::invalid(format!(
-        "`{}`: this release of the helper starts no unit with volumes yet",
-        operation.name()
-    ))
-}
-
 /// Whether the operation names a Hub socket directory (version 2).
 fn names_hub_socket(operation: &Operation) -> bool {
     matches!(
@@ -576,6 +609,7 @@ impl Helper {
             poll: Duration::from_millis(100),
             held: Mutex::new(HashMap::new()),
             busy_runs: Mutex::new(HashSet::new()),
+            starting_units: Mutex::new(HashSet::new()),
             spaces: Mutex::new(HashMap::new()),
             move_hook: Mutex::new(None),
             settling_since: Mutex::new(HashMap::new()),
@@ -738,17 +772,17 @@ impl Helper {
         caller: Caller,
         stop: &dyn Fn() -> bool,
     ) -> Done<Reply> {
+        if let Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } =
+            operation
+        {
+            // First, for their own codes; `validate` has only `invalid`.
+            check_volume_mounts(volumes)?;
+            check_targets_beside(volumes, &self.policy.own_dirs())?;
+        }
         operation
             .validate(&self.policy.validation())
             .map_err(Refusal::invalid)?;
         match operation {
-            // Before the starts: a unit whose volumes were left out would
-            // write into its own `/mnt` as if they were there.
-            Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. }
-                if !volumes.is_empty() =>
-            {
-                Err(no_volumes_yet(operation))
-            }
             Operation::StartInstance { .. } => self.start_instance(operation),
             Operation::StartBuild { .. } => self.start_build(operation),
             Operation::StartResolve { .. } => self.start_resolve(operation),
@@ -1094,7 +1128,7 @@ impl Helper {
             network,
             env_file: _,
             hub_socket_dir,
-            volumes: _,
+            volumes,
         } = operation
         else {
             unreachable!("called for `start_instance` only");
@@ -1102,6 +1136,8 @@ impl Helper {
         // Held until the unit is started: a move of the space waits for
         // it, and sees the unit.
         let _starting = self.starting(*space_id)?;
+        let name = self.policy.layout.prefix().instance_unit(instance_id);
+        let _alone = self.starting_unit(&name)?;
         let policy = &self.policy;
         let layout = &policy.layout;
         let data = self.data_root()?;
@@ -1145,6 +1181,8 @@ impl Helper {
         })?;
         let user = self.user_of(&space, "the space's data directory")?;
         self.account(user)?;
+        // Taken until this returns: the unit's process exists by then.
+        let volumes = self.volumes_of_start(user, volumes)?;
 
         // The runtime directory and the environment file in it.
         let run_root = files::open_root(&policy.run_dir)?;
@@ -1169,14 +1207,17 @@ impl Helper {
         // An instance with network access gets a network namespace of its
         // own first. One that is still known to systemd keeps the network
         // it has: it must be stopped before it is started again.
-        let name = self.policy.layout.prefix().instance_unit(instance_id);
         let with_network = *network == openseat_types::settings::Network::Allow;
+        if (with_network || !volumes.is_empty()) && self.systemd.status(&name)?.is_some() {
+            return Err(Refusal::refused(format!(
+                "the unit `{name}` exists already; stop it first"
+            )));
+        }
+        let unit_volumes = volumes
+            .iter()
+            .map(|volume| volume.as_unit())
+            .collect::<Done<Vec<_>>>()?;
         if with_network {
-            if self.systemd.status(&name)?.is_some() {
-                return Err(Refusal::refused(format!(
-                    "the unit `{name}` exists already; stop it first"
-                )));
-            }
             self.network_up(&name)?;
         }
         let unit = unit::instance(
@@ -1200,6 +1241,7 @@ impl Helper {
                 command,
                 limits,
                 network: *network,
+                volumes: &unit_volumes,
             },
         );
         let started = Self::null().and_then(|null| {
@@ -1212,6 +1254,9 @@ impl Helper {
                 },
             )?)
         });
+        if started.is_err() && !volumes.is_empty() {
+            self.end_failed_start(&name);
+        }
         if started.is_err() && with_network {
             // The unit did not start: what systemd may still hold of it
             // goes, and its network with it.
@@ -2402,6 +2447,23 @@ impl Helper {
             space,
             moving: true,
         })
+    }
+
+    /// Takes the unit `name` for its start. Two starts of one unit would
+    /// both find that it is not there, and the one systemd then refuses
+    /// would end the other's unit and network as its own failed start.
+    pub(crate) fn starting_unit(&self, name: &str) -> Done<UnitTaken<'_>> {
+        let mut units = self
+            .starting_units
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !units.insert(name.to_owned()) {
+            return Err(Refusal::new(
+                HelperErrorCode::Busy,
+                format!("another request is starting the unit `{name}`"),
+            ));
+        }
+        Ok(UnitTaken(&self.starting_units, name.to_owned()))
     }
 
     /// Takes the space for the start of one of its units: refused while
