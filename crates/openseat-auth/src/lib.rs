@@ -45,6 +45,8 @@ compile_error!(
 #[cfg(test)]
 mod dashboard_tests;
 #[cfg(test)]
+mod galaxy_tests;
+#[cfg(test)]
 mod revision_tests;
 #[cfg(test)]
 mod testing;
@@ -54,7 +56,7 @@ mod tests;
 use crate::access::Subject;
 use crate::cache::{AccessCache, Decider, StoreSource, TokenLookup};
 use crate::local::{HashParams, Hasher};
-use crate::permissions::{RoleSnapshot, RoleWatch};
+use crate::permissions::{HeldGalaxies, RoleSnapshot, RoleWatch};
 use crate::provider::{External, ProviderSetup};
 use openseat_secrets::Sealer;
 use openseat_store::model::{Group, Millis, ServerRole, User};
@@ -66,7 +68,7 @@ use openseat_types::api::tokens::{
 };
 use openseat_types::config::LocalSignIn;
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{SessionId, SpaceName, TokenId, UserId};
+use openseat_types::id::{GalaxyId, SessionId, SpaceName, TokenId, UserId};
 use openseat_types::permissions::{Perm, ScopeGrant};
 use openseat_types::ports::{AccessDecider, Signer};
 use openseat_types::{Error, ErrorCode, Result};
@@ -225,6 +227,8 @@ pub struct Principal {
     pub role: ServerRole,
     /// The groups the user is a member of.
     pub groups: Vec<Group>,
+    /// The galaxy roles of the user, its own and its groups'.
+    pub galaxies: Arc<HeldGalaxies>,
     /// The scopes of the token. `None` for a sign-in session, which may do
     /// whatever its user may.
     pub scopes: Option<Vec<ScopeEntry>>,
@@ -355,8 +359,25 @@ impl Principal {
             self.user.id,
             self.role,
             self.groups.iter().map(|g| g.id).collect(),
+            Arc::clone(&self.galaxies),
             Arc::clone(&self.roles),
         )
+    }
+
+    /// The user as the checks of an object see it: a dashboard token whose
+    /// person has no fresh sign-in has no more than the access the account
+    /// itself has, without `admin`, its every-space roles and most of its
+    /// server permissions (DB-25 (3)).
+    pub fn effective_subject(&self, now: Millis) -> Subject {
+        let subject = self.subject();
+        if self.is_dashboard()
+            && access::beyond_limited(&subject)
+            && !self.has_fresh_dashboard_sign_in(now)
+        {
+            access::limited(&subject)
+        } else {
+            subject
+        }
     }
 
     /// The person behind the dashboard's token, for a check when a review is
@@ -376,6 +397,17 @@ impl Principal {
     /// snapshot. The one way to ask.
     pub fn grant(&self) -> ScopeGrant {
         ScopeGrant::of_entries(self.scopes.as_deref(), self.roles.as_ref())
+    }
+
+    /// Whether the request may use `perm` in the galaxy: the account holds
+    /// it there, and the credential's scope covers it (galaxies, GX-55). What
+    /// a dashboard token would hold only after a fresh sign-in counts as not
+    /// held ([`Principal::effective_subject`]); whoever has to ask for that
+    /// sign-in compares with [`Principal::subject`].
+    pub fn holds_in_galaxy(&self, galaxy: GalaxyId, perm: Perm, now: Millis) -> bool {
+        (access::galaxy_permissions(&self.effective_subject(now), galaxy)
+            & self.grant().covers_galaxies())
+        .contains(perm)
     }
 
     /// The legacy question, over the words of the scope alone: whether they
@@ -430,6 +462,44 @@ impl Principal {
             ))
         }
     }
+}
+
+/// The galaxy roles of an account, its own and its groups'.
+pub(crate) async fn galaxies_of<S: Store>(store: &S, user: UserId) -> Result<Arc<HeldGalaxies>> {
+    let roles = store.galaxy_roles_of_user(user).await.map_err(db)?;
+    Ok(permissions::held_galaxies(roles))
+}
+
+/// The account as the rules see it, with its groups and its galaxy roles as
+/// the store has them now. The way to read a subject from the store, so that
+/// none is asked about a space or a galaxy without its galaxy roles.
+pub(crate) async fn subject_of<S: Store>(
+    store: &S,
+    user: &User,
+    roles: Arc<RoleSnapshot>,
+) -> Result<Subject> {
+    let galaxies = galaxies_of(store, user.id).await?;
+    Ok(Subject {
+        galaxies,
+        ..server_side_of(store, user, roles).await?
+    })
+}
+
+/// The account with its groups and without its galaxy roles, which are not
+/// read: only for what its server roles give (`admin`, a server permission).
+async fn server_side_of<S: Store>(
+    store: &S,
+    user: &User,
+    roles: Arc<RoleSnapshot>,
+) -> Result<Subject> {
+    let groups = store.list_groups_of_user(user.id).await.map_err(db)?;
+    Ok(Subject::new(
+        user.id,
+        user.role,
+        groups.into_iter().map(|g| g.id).collect(),
+        Arc::default(),
+        roles,
+    ))
 }
 
 pub(crate) struct Inner<S> {
@@ -563,8 +633,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .ok_or_else(permissions::roles_unavailable)
     }
 
-    /// Whether the account holds `admin`, directly or through a group. The groups are read
-    /// only when the snapshot lets a group give `admin`.
+    /// Whether the account holds `admin`, directly or through a group.
+    /// The groups are read only when the snapshot lets a group give `admin`.
     pub async fn user_holds_admin(&self, user: &User) -> Result<bool> {
         if user.disabled {
             return Ok(false);
@@ -576,18 +646,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if !roles.admin_by_group() {
             return Ok(false);
         }
-        let groups = self
-            .inner
-            .store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        Ok(access::holds_admin(&Subject::new(
-            user.id, user.role, groups, roles,
-        )))
+        let subject = server_side_of(&self.inner.store, user, roles).await?;
+        Ok(access::holds_admin(&subject))
     }
 
     /// Whether a token of this account may have the scope `admin` (AC-33):
@@ -601,16 +661,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if user.role == ServerRole::Admin {
             return Ok(true);
         }
-        let groups = self
-            .inner
-            .store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        let subject = server_side_of(&self.inner.store, user, self.roles()?).await?;
         let held = access::server_permissions(&subject) & PermSet::kind(Kind::Server);
         Ok(!held
             .difference(PermSet::of(&[Perm::ServerSpacesCreate]))
@@ -633,16 +684,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(false);
         }
         let roles = self.roles()?;
-        let groups = self
-            .inner
-            .store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        let subject = Subject::new(user.id, user.role, groups, roles);
+        let subject = server_side_of(&self.inner.store, &user, roles).await?;
         Ok(access::server_permissions(&subject).contains(perm))
     }
 
@@ -669,14 +711,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
             return Ok(None);
         };
-        let groups = store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        let subject = subject_of(&self.inner.store, &user, self.roles()?).await?;
         let server = access::server_permissions(&subject);
         let in_space = match space {
             None => None,
@@ -709,14 +744,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
             return Ok(None);
         };
-        let groups = store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        let subject = subject_of(&self.inner.store, &user, self.roles()?).await?;
         let reaches_all = access::power(&subject)
             .every_space
             .contains(openseat_types::permissions::Perm::SpaceOpen);
@@ -764,15 +792,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if !permissions::visibility_moves_open(space.visibility, to) {
             return Ok(Some(true));
         }
-        let groups = store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
         let roles = self.roles()?;
-        let subject = Subject::new(user.id, user.role, groups, Arc::clone(&roles));
+        let subject = subject_of(store, &user, Arc::clone(&roles)).await?;
         let rules = store.list_access_rules(space.id).await.map_err(db)?;
         let here = access::space_permissions(&subject, &access::SpaceAccess::of(&space, &rules));
         let viewer = roles.set_of_rule_role(openseat_store::model::SpaceRole::Viewer);
@@ -892,11 +913,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .list_groups_of_user(user.id)
             .await
             .map_err(db)?;
+        let galaxies = galaxies_of(&self.inner.store, user.id).await?;
         let roles = self.roles()?;
         Ok(Principal {
             role: user.role,
             user,
             groups,
+            galaxies,
             scopes: None,
             session: Some(session.id),
             token: None,
@@ -973,6 +996,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 role: found.user.role,
                 user: found.user,
                 groups: found.groups,
+                galaxies: found.galaxies,
                 scopes: Some(found.scopes),
                 session: None,
                 token: Some(found.token.id),

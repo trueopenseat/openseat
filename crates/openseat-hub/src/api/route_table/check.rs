@@ -386,15 +386,7 @@ fn fresh_sign_in_needed() -> ApiError {
 /// administrator with no fresh sign-in has no more than the access the
 /// administrator's own account has (DB-25 (3)).
 pub(crate) fn effective_subject(app: &App, p: &Principal) -> access::Subject {
-    let subject = p.subject();
-    if p.is_dashboard()
-        && access::beyond_limited(&subject)
-        && !p.has_fresh_dashboard_sign_in(app.now())
-    {
-        access::limited(&subject)
-    } else {
-        subject
-    }
+    p.effective_subject(app.now())
 }
 
 /// Whether a request that passed this need may change the space.
@@ -804,6 +796,7 @@ mod tests {
             user,
             role,
             groups: Vec::new(),
+            galaxies: std::sync::Arc::default(),
             scopes: None,
             session: None,
             token: None,

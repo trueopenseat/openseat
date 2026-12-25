@@ -31,7 +31,10 @@ async fn code(hub: &Hub, session: &str, secret: &str) -> String {
 }
 
 /// A token for a new session of `name`, with the secret that made it.
-async fn token_for(hub: &Hub, name: &str) -> (String, crate::dashboard::IssuedDashboard) {
+pub(crate) async fn token_for(
+    hub: &Hub,
+    name: &str,
+) -> (String, crate::dashboard::IssuedDashboard) {
     let session = hub.sign_in(name).await;
     let secret = secret(1);
     let code = code(hub, &session.value, &secret).await;

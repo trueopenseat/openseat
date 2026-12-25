@@ -5801,10 +5801,10 @@ async fn a_shown_token_says_what_it_gives_after_its_owner_changed() {
     assert_eq!(open, (Vec::new(), 0));
 }
 
-/// GX1: until accounts hold permissions in galaxies, a shown token does not
-/// list them, as not held or otherwise.
+/// A shown token lists the permissions of galaxies that its words give. The
+/// account is in no galaxy, so it holds none of them.
 #[tokio::test]
-async fn a_shown_word_lists_no_permission_of_galaxies_yet() {
+async fn a_shown_word_of_who_is_in_no_galaxy_holds_nothing_of_one() {
     let s = scoped().await;
     let admin = s.hub.principal(&s.adm).await;
     for word in ["read", "deploy"] {
@@ -5816,9 +5816,9 @@ async fn a_shown_word_lists_no_permission_of_galaxies_yet() {
             "{word}"
         );
         assert!(!entry.held.is_empty(), "{word}");
-        for name in entry.permissions.iter().chain(&entry.held) {
-            assert!(!name.starts_with("galaxy."), "{word}: {name}");
-        }
+        let of_galaxies = |names: &[String]| names.iter().any(|n| n.starts_with("galaxy."));
+        assert!(of_galaxies(&entry.permissions), "{word}");
+        assert!(!of_galaxies(&entry.held), "{word}");
     }
 }
 
@@ -6945,7 +6945,7 @@ async fn a_noted_role_is_not_the_one_made_again_under_its_name() {
 // ------------------------------------------------- spaces of galaxies ----
 
 /// A private space that a galaxy owns, with an unbound or a galaxy-bound
-/// rule. No row is stored: this release writes none.
+/// rule. No row is stored, and the accounts are in no galaxy.
 mod of_a_galaxy {
     use crate::access::{
         SpaceAccess, Subject, my_role, named_permissions, space_permissions, visible_spaces,
@@ -7011,7 +7011,7 @@ mod of_a_galaxy {
     }
 
     #[tokio::test]
-    async fn a_bound_rule_gives_nothing_in_this_release() {
+    async fn a_bound_rule_gives_nothing_to_who_is_in_no_galaxy() {
         let hub = hub().await;
         let pub_owner = hub.user("pub-owner", ServerRole::Publisher).await;
         let mut space: Space = hub.space("ingest", &pub_owner, Visibility::Private).await;
@@ -7034,7 +7034,7 @@ mod of_a_galaxy {
                 let case = format!("{principal:?}, bound: {bound}");
                 assert_eq!(space_permissions(subject, &access), held, "{case}");
                 assert_eq!(my_role(subject, &access), role, "{case}");
-                assert_eq!(named_permissions(subject, &rules), held, "{case}");
+                assert_eq!(named_permissions(subject, &access), held, "{case}");
                 let seen = visible_spaces(
                     crate::access::Who::User(subject),
                     [(&space, rules.as_slice())],

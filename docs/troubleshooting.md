@@ -474,13 +474,13 @@ A role that holds `server.spaces.create` must reach `owner` or `*`, because whoe
 
 HTTP 403. Fault: caller.
 
-You cannot give a role that holds a permission you do not hold yourself, where it applies. The message names the permissions that you lack. Ask an administrator, or someone who holds them. The role `admin` is given only by an administrator who is signed in, or by a token of an administrator with the scope `admin`: no other scopes add up to it.
+You cannot give a role that holds a permission you do not hold yourself, where it applies. The message names the permissions that you lack, and the role `admin` where it is that role. Ask an administrator, or someone who holds them. The role `admin` is given only by an administrator who is signed in, or by a token of an administrator with the scope `admin`: no other scopes add up to it.
 
 ### `role.target_exceeds`
 
 HTTP 403. Fault: caller.
 
-The account, or a member of the group, holds permissions that you do not hold, or not in every space where the account does, or that your token does not cover. The message names them, and not the space. It names the role `admin` where the account holds that and you do not. Only someone who holds as much can do this, and an administrator does. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions, the reach and the every-space role. For the role `admin`, sign in as an administrator or use an administrator's token with the scope `admin`.
+The account, or a member of the group, holds permissions that you do not hold, or not in every space or galaxy where the account does, or that your token does not cover. The message names them, and not the space or the galaxy. It names the role `admin` where the account holds that and you do not. Only someone who holds as much can do this, and an administrator does. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces and galaxies included, and also what the reach of the person's server role holds back now, as far as your own reach goes: whoever signs in as the person could raise that role. Linking an identity counts all that the reach holds back, because the groups of the sign-in provider may bring a wider one. Other acts count the server permissions, the reach and the every-space role. For the role `admin`, sign in as an administrator or use an administrator's token with the scope `admin`. A message that says the account has a role that is not known here yet means that the role was made a moment ago on another node: try again in a few seconds, or ask an administrator.
 
 ## Token scopes
 

@@ -1145,7 +1145,7 @@ async fn a_refusal_names_what_is_missing_and_so_does_its_event() {
     );
     // The manager may hold them in another space.
     assert!(
-        message.contains("not in every space where `pub-plain` does"),
+        message.contains("not in every space or galaxy where `pub-plain` does"),
         "{message}"
     );
 

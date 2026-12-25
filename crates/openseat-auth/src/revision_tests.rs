@@ -6,6 +6,7 @@
 use crate::Principal;
 use crate::access::{self, SpaceAccess, Who, visible_spaces};
 use crate::admin::UserChange;
+use crate::permissions::Act;
 use crate::recipients::StoreRecipients;
 use crate::roles::{NewRole, RoleChange};
 use crate::testing::{Hub, hub};
@@ -655,9 +656,9 @@ async fn to_a_galaxy(hub: &Hub, space: &Space, principal: RulePrincipal) {
         .unwrap();
 }
 
-/// AC-45: a rule bound to a galaxy counts for the account that is acted on.
-/// It gives nothing here, and a node of a newer release may count it, so
-/// nobody signs in as the account by a node of this release.
+/// AC-45: a rule bound to a galaxy counts for the account that is acted on,
+/// also while the account is not a member. It gives nothing then, and all of
+/// it again when the account is back in the galaxy.
 #[tokio::test]
 async fn an_account_with_a_bound_rule_is_no_ones_to_take_over() {
     let cast = cast().await;
@@ -845,8 +846,8 @@ async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
     set(&cast.admin, &plain, plain.revision).await.unwrap();
 }
 
-/// GX-59: a stored rule that is bound to a galaxy gives nothing in this
-/// release, however it is asked: the permissions now, the list of spaces,
+/// GX-16: a stored rule that is bound to a galaxy gives nothing to an account
+/// that is not a member, however it is asked: the permissions now, the list of spaces,
 /// whether a user may open the space, and the mail lists. The same rule gave
 /// all of it before it was bound.
 #[tokio::test]
@@ -906,4 +907,53 @@ async fn a_stored_rule_gives_nothing_once_it_is_bound() {
         .unwrap();
     let nothing = (vec![(true, 0, Some(false)); 2], vec![0, 0]);
     assert_eq!(given().await, nothing);
+}
+
+/// AC-45: the actor who signs in as an account can give it a server role of
+/// the actor's own reach, so a rule that the account's reach holds back
+/// counts, as does a space it owns. It does not for an actor who cannot give
+/// a wider reach than the account has.
+#[tokio::test]
+async fn what_a_targets_reach_holds_back_in_a_space_counts() {
+    let cast = cast().await;
+    let hub = &cast.hub;
+    let maker = hub.user("maker", ServerRole::Publisher).await;
+    let of_rule = hub.user("of-rule", ServerRole::Viewer).await;
+    let of_space = hub.user("of-space", ServerRole::Viewer).await;
+    let sales = hub.space("sales", &maker, Visibility::Private).await;
+    let costs = hub.space("costs", &of_space, Visibility::Private).await;
+    let by = |user: &User| openseat_store::model::Principal::User(user.id);
+    let new = NewRole {
+        reach: Some("*".to_owned()),
+        ..server_role("far-manager", &["server.users.manage"])
+    };
+    let made = hub.auth.create_role(&cast.admin, new).await.unwrap();
+    let far = ServerRole::parse(&made.key).unwrap();
+    let manager = hub.principal(&hub.user("far", far).await).await;
+    // Both managers open both spaces, by their rules, and no more.
+    for space in [&sales, &costs] {
+        for user in [&manager.user, &cast.manager.user] {
+            hub.grant(space, by(user), SpaceRole::Viewer).await;
+        }
+    }
+    hub.grant(&sales, by(&of_rule), SpaceRole::Owner).await;
+    for target in [&of_rule, &of_space] {
+        let row = hub.store.user(target.id).await.unwrap().unwrap();
+        // The manager of `cast` has the reach `viewer`.
+        let narrow =
+            hub.auth
+                .require_target_within(&cast.manager, row.id, &row.name, Act::Identity, "test");
+        narrow.await.unwrap();
+        let answer = hub
+            .auth
+            .reset_password(&manager, row.id, row.revision)
+            .await;
+        let error = answer.map(|_| ()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RoleTargetExceeds, "{error}");
+        assert!(error.message.contains("space.delete"), "{error}");
+        hub.auth
+            .reset_password(&cast.admin, row.id, row.revision)
+            .await
+            .unwrap();
+    }
 }

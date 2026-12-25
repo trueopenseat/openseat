@@ -9,7 +9,7 @@
 
 use crate::access::{self, SpaceAccess, Subject};
 use crate::local::is_change_token;
-use crate::permissions::{RoleSnapshot, RoleWatch};
+use crate::permissions::{HeldGalaxies, RoleSnapshot, RoleWatch, held_galaxies};
 use crate::session::{TOUCH_INTERVAL, session_expiry};
 use crate::{Auth, Clock};
 use openseat_store::model::{
@@ -19,7 +19,7 @@ use openseat_store::repo::{Store, StoreResult};
 use openseat_types::Result;
 use openseat_types::api::auth::TOKEN_PREFIX;
 use openseat_types::api::tokens::{ScopeEntry, TokenForm, is_connect_token_shape};
-use openseat_types::id::{ContentSessionId, SessionId, SpaceId, TokenId, UserId};
+use openseat_types::id::{ContentSessionId, GalaxyId, SessionId, SpaceId, TokenId, UserId};
 use openseat_types::permissions::{Perm, RoleKind, ScopeGrant};
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
@@ -53,6 +53,11 @@ pub trait AccessSource: Send + Sync + 'static {
     -> impl Future<Output = StoreResult<()>> + Send;
     fn user(&self, id: UserId) -> impl Future<Output = StoreResult<Option<User>>> + Send;
     fn groups_of_user(&self, id: UserId) -> impl Future<Output = StoreResult<Vec<Group>>> + Send;
+    /// The galaxy roles of the account, its own and its groups', as keys.
+    fn galaxy_roles_of_user(
+        &self,
+        id: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, String)>>> + Send;
     fn space(&self, id: SpaceId) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     fn access_rules(
         &self,
@@ -85,6 +90,9 @@ impl<S: Store + 'static> AccessSource for StoreSource<S> {
     }
     async fn groups_of_user(&self, id: UserId) -> StoreResult<Vec<Group>> {
         self.0.list_groups_of_user(id).await
+    }
+    async fn galaxy_roles_of_user(&self, id: UserId) -> StoreResult<Vec<(GalaxyId, String)>> {
+        self.0.galaxy_roles_of_user(id).await
     }
     async fn space(&self, id: SpaceId) -> StoreResult<Option<Space>> {
         self.0.space(id).await
@@ -202,6 +210,7 @@ struct TokenEntry {
 struct UserEntry {
     user: User,
     groups: Vec<Group>,
+    galaxies: Arc<HeldGalaxies>,
 }
 
 #[derive(Clone)]
@@ -217,6 +226,7 @@ pub struct FoundToken {
     pub scopes: Vec<ScopeEntry>,
     pub user: User,
     pub groups: Vec<Group>,
+    pub galaxies: Arc<HeldGalaxies>,
 }
 
 /// What [`AccessCache::token_lookup`] found.
@@ -492,7 +502,12 @@ impl<D: AccessSource> AccessCache<D> {
             return Ok(None);
         };
         let groups = self.source.groups_of_user(id).await?;
-        Ok(Some(UserEntry { user, groups }))
+        let galaxies = held_galaxies(self.source.galaxy_roles_of_user(id).await?);
+        Ok(Some(UserEntry {
+            user,
+            groups,
+            galaxies,
+        }))
     }
 
     async fn fetch_space(&self, id: SpaceId) -> StoreResult<Option<SpaceEntry>> {
@@ -644,6 +659,7 @@ impl<D: AccessSource> AccessCache<D> {
             scopes: entry.scopes,
             user: user.user,
             groups: user.groups,
+            galaxies: user.galaxies,
         }))
     }
 
@@ -666,6 +682,7 @@ impl<D: AccessSource> AccessCache<D> {
                 let entry = UserEntry {
                     user: found.user,
                     groups: found.groups,
+                    galaxies: found.galaxies,
                 };
                 Some(Self::viewer(entry, Credential::Token { id }, ends_at))
             }
@@ -750,6 +767,7 @@ impl<D: AccessSource> AccessCache<D> {
             user.user.id,
             user.user.role,
             user.groups.iter().map(|g| g.id).collect(),
+            user.galaxies,
             roles,
         );
         let space = SpaceAccess::of(&entry.space, &entry.rules);
@@ -796,6 +814,7 @@ impl<D: AccessSource> AccessCache<D> {
             user.user.id,
             user.user.role,
             user.groups.iter().map(|g| g.id).collect(),
+            user.galaxies,
             roles,
         );
         let space = SpaceAccess::of(&entry.space, &entry.rules);
@@ -812,9 +831,9 @@ impl<D: AccessSource> AccessCache<D> {
         });
     }
 
-    /// Forgets an account, its groups, its content sessions and its tokens.
-    /// Call it after the account, its password, its sessions or its group
-    /// memberships changed.
+    /// Forgets an account, its groups, its galaxy roles, its content sessions
+    /// and its tokens. Call it after the account, its password, its sessions,
+    /// its group memberships or its role in a galaxy changed.
     pub fn invalidate_user(&self, user: UserId) {
         self.users.remove(&user);
         self.sessions.retain(|entry| entry.user_id != user);
@@ -849,8 +868,9 @@ impl<D: AccessSource> AccessCache<D> {
         self.sessions.retain(|entry| entry.session_id != session);
     }
 
-    /// Forgets the accounts and their groups. Call it after a group
-    /// changed: its members' access may have.
+    /// Forgets the accounts, their groups and their galaxy roles. Call it
+    /// after a group, or its role in a galaxy, changed: its members' access
+    /// may have.
     pub fn invalidate_groups(&self) {
         self.users.clear();
     }
