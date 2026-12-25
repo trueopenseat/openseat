@@ -347,6 +347,53 @@ async fn the_facts_of_the_safeguards_are_read_alike() {
     );
 }
 
+/// `check` reads from the file which spaces serve an uploaded program: by the
+/// version that is active, and only a program that a Hub checked.
+#[tokio::test]
+async fn the_spaces_that_serve_an_uploaded_program_are_read_for_check() {
+    use openseat_store::repo::{DeploymentRepo, SpaceRepo, UserRepo};
+    use openseat_types::plan::VersionPlan;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let read = async || SqliteStore::read_spaces_with_uploaded_program(&path).await;
+    assert_eq!(read().await.unwrap(), Vec::<String>::new(), "no file");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let owner = conformance::user("owner");
+    store.insert_user(&owner).await.unwrap();
+    let plan = |environment: &str| {
+        let mut plan = serde_json::to_value(VersionPlan::placeholder()).unwrap();
+        plan["environment"] = serde_json::from_str(environment).unwrap();
+        serde_json::from_value::<VersionPlan>(plan).unwrap()
+    };
+    let python = VersionPlan::placeholder();
+    let unchecked = plan(r#"{"kind": "prebuilt_binary", "path": "a"}"#);
+    let uploaded = plan(
+        r#"{"kind": "prebuilt_binary", "path": "a", "checked":
+            {"sha256": "ab", "size": 1, "arch": "x86_64", "linking": "static"}}"#,
+    );
+    for (name, versions) in [
+        ("b-serves", vec![&python, &uploaded]),
+        ("a-serves", vec![&uploaded]),
+        ("c-served", vec![&uploaded, &python]),
+        ("d-unchecked", vec![&unchecked]),
+        ("e-empty", vec![]),
+    ] {
+        let mut space = conformance::space(name, &owner);
+        store.insert_space(&space).await.unwrap();
+        let bundle = conformance::bundle(&space, &"a".repeat(64));
+        store.insert_bundle(&bundle).await.unwrap();
+        for plan in versions {
+            let mut version = conformance::version(&bundle);
+            version.plan = plan.clone();
+            store.insert_version(&version).await.unwrap();
+            space.active_version_id = Some(version.id);
+        }
+        store.update_space(&space).await.unwrap();
+    }
+    assert_eq!(read().await.unwrap(), ["a-serves", "b-serves"]);
+    store.close().await;
+}
+
 /// `check` reads an address from the file and makes no file: no `-wal` and
 /// no `-shm` appear beside a database that has none.
 #[tokio::test]

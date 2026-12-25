@@ -183,6 +183,22 @@ impl DbRead {
         Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
+    /// The names of the spaces that serve an uploaded program.
+    async fn serve_uploaded(&self) -> Result<Vec<String>, String> {
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_spaces_with_uploaded_program(path)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        use openseat_store::repo::DeploymentRepo;
+        let found = self.store()?.list_serving_uploaded().await;
+        Ok(found
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|serves| serves.space.to_string())
+            .collect())
+    }
+
     async fn safeguard_facts(&self) -> Result<openseat_store::sqlite::SafeguardFacts, String> {
         if let DbRead::Sqlite(path) = self {
             return openseat_store::sqlite::SqliteStore::read_safeguard_facts(path)
@@ -706,6 +722,41 @@ async fn check_account_names(out: &mut String, db: &DbRead) {
             name.escape_debug()
         );
     }
+}
+
+/// The `uploaded programs:` line: the spaces that serve one while the
+/// operator's switch is off (RS-29). They go on, so it is a note and no
+/// problem to fix.
+async fn check_uploaded_programs(out: &mut String, config: &HubConfig, db: &DbRead) {
+    if config.rust.allow_binary {
+        return;
+    }
+    let names = match db.serve_uploaded().await {
+        Ok(names) => names,
+        Err(e) => {
+            let _ = writeln!(
+                out,
+                "uploaded programs: {} cannot be read ({e}): the spaces that serve one are not \
+                 known",
+                db.name()
+            );
+            return;
+        }
+    };
+    if names.is_empty() {
+        return;
+    }
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| format!("`{}`", name.escape_debug()))
+        .collect();
+    let _ = writeln!(
+        out,
+        "uploaded programs: note: `rust.allow_binary` is false, and these spaces serve one: {}. \
+         They go on, and may be restarted and configured. They cannot be deployed with such a \
+         program, rolled back to one, rebuilt or moved until it is true",
+        names.join(", ")
+    );
 }
 
 /// The line for a group that holds `admin` while `auth.groups_may_hold_admin`
@@ -2772,6 +2823,7 @@ async fn report_and_identity(
     check_sign_in(&mut out, config, &db, &mut problems).await;
     check_group_roles(&mut out, config, &db, &mut problems).await;
     check_account_names(&mut out, &db).await;
+    check_uploaded_programs(&mut out, config, &db).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;
     check_notifications(&mut out, config);

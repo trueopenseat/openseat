@@ -246,6 +246,7 @@ where
     boxed(crud::bundles_and_deployments, &open().await).await;
     boxed(crud::changes, &open().await).await;
     boxed(crud::versions, &open().await).await;
+    boxed(crud::serving_uploaded, &open().await).await;
     boxed(crud::typeless_spaces_and_external_names, &open().await).await;
     boxed(crud::foreign_bundles, &open().await).await;
     boxed(crud::secrets_changed_together, &open().await).await;

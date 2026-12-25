@@ -439,6 +439,7 @@ cases! {
     crud_bundles_and_deployments => conformance::crud::bundles_and_deployments,
     crud_changes => conformance::crud::changes,
     crud_versions => conformance::crud::versions,
+    crud_serving_uploaded => conformance::crud::serving_uploaded,
     crud_typeless_spaces_and_external_names =>
         conformance::crud::typeless_spaces_and_external_names,
     crud_foreign_bundles => conformance::crud::foreign_bundles,

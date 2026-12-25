@@ -6,7 +6,7 @@ use super::{
 };
 use crate::model::{
     Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
-    NotifyFacts, Version,
+    NotifyFacts, ServesUploaded, Version, brings_checked_upload,
 };
 use crate::notify_body::{deployment_ended, text, wants_deployment};
 use crate::repo::{DeploymentRepo, StoreError, StoreResult};
@@ -25,6 +25,13 @@ const DEPLOYMENT_OVER: &str = "state IN ('succeeded', 'failed', 'cancelled')";
 
 /// The same for `changes` and [`ChangeState::is_terminal`].
 const CHANGE_OVER: &str = "state IN ('succeeded', 'failed')";
+
+/// The spaces with their active version, by name, where the text of its plan
+/// has the word of an uploaded program: the plan itself is read to be sure.
+const SERVING_UPLOADED: &str = "SELECT spaces.id AS space_id, spaces.name AS space,
+        versions.id AS version_id, versions.number, versions.created_at, versions.plan
+    FROM spaces JOIN versions ON versions.id = spaces.active_version_id
+    WHERE versions.plan LIKE '%prebuilt_binary%' ORDER BY spaces.name";
 
 fn fault_text(fault: Fault) -> &'static str {
     match fault {
@@ -138,7 +145,64 @@ fn version_from(row: &SqliteRow) -> StoreResult<Version> {
     })
 }
 
+/// The space and its active version, when that brings an uploaded program
+/// that a Hub checked. A plan that this release cannot read brings none.
+fn serves_uploaded_from(row: &SqliteRow) -> StoreResult<Option<ServesUploaded>> {
+    let text: String = get(row, "plan")?;
+    let Some(plan) = serde_json::from_str(&text)
+        .ok()
+        .filter(brings_checked_upload)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ServesUploaded {
+        space_id: parsed(row, "space_id")?,
+        space: parsed(row, "space")?,
+        version_id: parsed(row, "version_id")?,
+        number: get(row, "number")?,
+        created_at: get(row, "created_at")?,
+        plan,
+    }))
+}
+
 impl SqliteStore {
+    /// The names of the spaces of the database at `path` whose active
+    /// version is a program that its publisher uploaded and a Hub checked, by
+    /// name. Read as [`Self::read_safeguard_facts`] reads; none for a
+    /// database that does not exist or has no tables yet.
+    pub async fn read_spaces_with_uploaded_program(
+        path: &std::path::Path,
+    ) -> StoreResult<Vec<String>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(super::map_error)?;
+        let read = async {
+            let has_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'versions'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(super::map_error)?;
+            if has_table == 0 {
+                return Ok(Vec::new());
+            }
+            fetch_list(sqlx::query(SERVING_UPLOADED), &pool, serves_uploaded_from).await
+        }
+        .await;
+        super::close_pool(&pool).await;
+        Ok(read?
+            .into_iter()
+            .flatten()
+            .map(|serves| serves.space.to_string())
+            .collect())
+    }
+
     async fn bundle_on(
         &self,
         pool: &sqlx::SqlitePool,
@@ -761,6 +825,28 @@ impl DeploymentRepo for SqliteStore {
                 .bind(number),
             &self.readers,
             version_from,
+        )
+        .await
+    }
+
+    async fn list_serving_uploaded(&self) -> StoreResult<Vec<ServesUploaded>> {
+        let rows = fetch_list(
+            sqlx::query(SERVING_UPLOADED),
+            &self.readers,
+            serves_uploaded_from,
+        )
+        .await?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    async fn deployment_of_version(&self, version: VersionId) -> StoreResult<Option<Deployment>> {
+        fetch_opt(
+            sqlx::query(
+                "SELECT * FROM deployments WHERE version_id = ? ORDER BY created_at LIMIT 1",
+            )
+            .bind(version.to_string()),
+            &self.readers,
+            deployment_from,
         )
         .await
     }
