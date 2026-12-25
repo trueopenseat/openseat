@@ -80,7 +80,7 @@ use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
 use openseat_exec::set::Backends;
 use openseat_secrets::{Sealer, secret_binding};
-use openseat_store::model::{Millis, Space, Version};
+use openseat_store::model::{Millis, Owner, Space, Version};
 use openseat_store::repo::Store;
 use openseat_telemetry::Metrics;
 use openseat_types::api::ErrorBody;
@@ -212,6 +212,9 @@ pub(crate) struct Inner<S> {
     /// Held by a look at the notification outbox, so that two looks of one
     /// process never send two rows of a space at once.
     pub(crate) notifier_look: tokio::sync::Mutex<()>,
+    /// Environments recorded on no backend the clean-up has said so of:
+    /// once for each while this process runs.
+    pub(crate) unplaced_said: Mutex<std::collections::HashSet<openseat_types::id::EnvironmentId>>,
     /// Set when following is on.
     pub(crate) follow: std::sync::OnceLock<Arc<follower::FollowParts>>,
     /// Asked before a first deployment makes its space `public` (C50):
@@ -359,6 +362,14 @@ pub fn no_type_yet(space: &Space) -> Error {
             space.name
         ),
     )
+}
+
+/// Whether this release runs a space of this owner: one of a person's
+/// account. Every place that decides it by the owner asks this.
+pub fn owner_runs_here(owner: &Owner) -> bool {
+    // GX0: C3 lets `Owner::Galaxy` through; `Owner::Unknown` stays refused
+    // for good.
+    owner.user().is_some()
 }
 
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -521,6 +532,7 @@ impl<S: Store + 'static> Deployer<S> {
                 notify: std::sync::OnceLock::new(),
                 notifier_started: std::sync::atomic::AtomicBool::new(false),
                 notifier_look: tokio::sync::Mutex::new(()),
+                unplaced_said: Mutex::new(std::collections::HashSet::new()),
                 follow: std::sync::OnceLock::new(),
                 public_check: std::sync::RwLock::new(None),
                 unprotected_check: std::sync::OnceLock::new(),
@@ -677,6 +689,53 @@ impl<S: Store + 'static> Deployer<S> {
         })
     }
 
+    /// Refuses a space this release cannot run: one that no account owns.
+    /// A node of a newer release starts it, runs its jobs and cleans up
+    /// after it. Every way to a unit asks this, on a row read for it.
+    pub(crate) fn runs_here(&self, space: &Space) -> Result<()> {
+        if owner_runs_here(&space.owner) {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::NodeSpaceElsewhere,
+            format!(
+                "space `{}` belongs to no account, and this release runs only spaces of \
+                 accounts. Upgrade this node, or use a node of the newer release",
+                space.name
+            ),
+        ))
+    }
+
+    /// The space as it is stored now, refused as [`Deployer::runs_here`]
+    /// refuses it: asked right before a write the store itself does not
+    /// refuse for such a space.
+    pub(crate) async fn space_to_run(&self, id: SpaceId) -> Result<Space> {
+        let space = self.space(id).await?;
+        self.runs_here(&space)?;
+        Ok(space)
+    }
+
+    /// Whether the space is there and this release leaves it to a newer
+    /// one: the housekeeping and the senders pass over it.
+    pub(crate) async fn left_to_newer(&self, id: SpaceId) -> Result<bool> {
+        Ok(self
+            .inner
+            .store
+            .space(id)
+            .await?
+            .is_some_and(|space| self.runs_here(&space).is_err()))
+    }
+
+    /// [`Deployer::left_to_newer`] for a pass over many spaces: one that
+    /// cannot be read is passed over too, until the next pass, and does
+    /// not end this one.
+    pub(crate) async fn passes_over(&self, id: SpaceId) -> bool {
+        self.left_to_newer(id).await.unwrap_or_else(|e| {
+            tracing::warn!(space = %id, "the space cannot be read and is left for a later pass: {}", e.message);
+            true
+        })
+    }
+
     /// The space's secrets, opened.
     pub(crate) async fn open_secrets(&self, space: SpaceId) -> Result<BTreeMap<String, String>> {
         let mut opened = BTreeMap::new();
@@ -827,6 +886,7 @@ impl<S: Store + 'static> Deployer<S> {
         number: Number,
     ) -> Result<WantedSpec> {
         let inner = &self.inner;
+        self.runs_here(space)?;
         let gone = || {
             Error::new(
                 ErrorCode::SettingsNewSpecNotReady,
@@ -917,13 +977,20 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// What the database says the space should run: its active version
     /// with its stored settings and secrets. `None` for a space that was
-    /// never deployed.
+    /// never deployed, and for one this release does not run
+    /// ([`Deployer::runs_here`]).
     pub async fn wanted_spec(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
         // The number is read before the settings (C126(1), C144(2)): a
         // write of another node between the two reads then leaves new
         // settings with the old number, which the next poll finds stale,
         // and never old settings with the new number, which nothing
         // would move.
+        //
+        // So the number of a space this release does not run is read too,
+        // and its placement row made with a minimum of 0 if it has none:
+        // the owner is looked at in the one read of the space below. A
+        // read of the space before the number would have to be made again
+        // after it.
         let wanted = if self
             .inner
             .numbering
@@ -934,6 +1001,9 @@ impl<S: Store + 'static> Deployer<S> {
             Number::Ask
         };
         let space = self.space(space).await?;
+        if self.runs_here(&space).is_err() {
+            return Ok(None);
+        }
         let Some(version_id) = space.active_version_id else {
             return Ok(None);
         };
@@ -989,6 +1059,14 @@ impl<S: Store + 'static> Deployer<S> {
                 return;
             }
         };
+        // A space this release does not run: what this node still has of
+        // it is stopped, and its version is not one the node lacks
+        // something for.
+        if self.runs_here(&space_row).is_err() {
+            locked(&self.inner.unavailable).retain(|_, of| *of != space);
+            self.let_go_of(space).await;
+            return;
+        }
         let Some(version_id) = space_row.active_version_id else {
             locked(&self.inner.unavailable).retain(|_, of| *of != space);
             return;
@@ -1195,6 +1273,14 @@ impl<S: Store + 'static> Deployer<S> {
     /// way, or a giving in flight (C149(4)): the next poll asks again.
     pub async fn respec(&self, space: SpaceId) {
         let _ = self.give_spec(space).await;
+    }
+
+    /// Stops what this node has of a space it does not run, when it has
+    /// anything of it.
+    pub(crate) async fn let_go_of(&self, space: SpaceId) {
+        if self.inner.dispatcher.status(space).is_some() {
+            self.inner.dispatcher.remove_space(space).await;
+        }
     }
 
     /// Makes the dispatcher want what the database says, after something

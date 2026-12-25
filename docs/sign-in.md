@@ -343,7 +343,8 @@ What the Hub does about the weak points of this grant:
 *   The label is shown without invisible characters and characters that
     change the direction of text, and is cut to 50 characters.
 *   The `admin` scope (`openseat login --admin`) can be approved only by an
-    account with the `admin` role, and only after proving presence again:
+    account that holds a server permission other than
+    `server.spaces.create`, and only after proving presence again:
     by typing the local password, or by a new sign-in at the provider that
     the provider says happened within the last 5 minutes. A provider of
     type `oauth2` cannot say when a sign-in happened, so the `admin` scope
@@ -951,7 +952,8 @@ From the CLI, `openseat login` uses the device flow, whose page offers the
 form. `openseat login --password --provider <id>` exchanges the host
 password for a token directly; the password is read from the terminal, or
 from standard input with `--password-stdin`, never from the command line.
-`--admin` there is granted to an account with the `admin` role, since the
+`--admin` there is granted to an account that holds a server permission
+other than `server.spaces.create`, since the
 password was just typed. An account whose only way to sign in is a host
 account grants the `admin` scope of a device request by typing its host
 password again on the device page.

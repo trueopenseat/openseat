@@ -119,9 +119,9 @@ pub(crate) fn waiting_message(name: &str, waiting: &[(Remain, String)]) -> Strin
     )
 }
 
-/// What an owner who is not an administrator is told (C131(7)): which
-/// kinds of things are still being removed, without the Hub's paths and
-/// without a command only an administrator can run.
+/// What an owner who does not hold `server.status.read` is told (C131(7)):
+/// which kinds of things are still being removed, without the Hub's paths
+/// and without a command that needs that permission.
 pub(crate) fn owner_message(name: &str, waiting: &[(Remain, String)]) -> String {
     let mut things: Vec<String> = Vec::new();
     for (row, _) in waiting {
@@ -278,6 +278,11 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(space) => space,
             Err(e) => return self.waits(row, Error::from(e).message).await,
         };
+        // The data of a space this release does not run is not touched: the
+        // names of a newer release's move or version may be unknown here.
+        if let Some(Err(elsewhere)) = space.as_ref().map(|space| self.runs_here(space)) {
+            return self.waits(row, elsewhere.message).await;
+        }
         let deleted = space.is_none();
         let removed = match space {
             None => self.remove_deleted(row, until).await.map(|()| true),

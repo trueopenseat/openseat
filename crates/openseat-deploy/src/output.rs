@@ -449,6 +449,11 @@ impl<S: Store + 'static> Deployer<S> {
         now: Millis,
     ) -> Result<u64> {
         let inner = &self.inner;
+        // The records of a space this release does not run stay, and so do
+        // the files they name.
+        if self.left_to_newer(space).await? {
+            return Ok(0);
+        }
         let mut renderings: BTreeMap<String, Vec<Output>> = BTreeMap::new();
         let listed = inner.store.list_outputs(space).await?;
         let named: HashSet<OutputId> = listed.iter().map(|output| output.id).collect();
@@ -501,6 +506,9 @@ impl<S: Store + 'static> Deployer<S> {
         named: &HashSet<OutputId>,
     ) -> Result<u64> {
         let inner = &self.inner;
+        if self.left_to_newer(space).await? {
+            return Ok(0);
+        }
         let Ok(entries) = shared_files::names(&inner.layout.outputs(space)).await else {
             return Ok(0);
         };

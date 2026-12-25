@@ -221,7 +221,7 @@ apac  0 6 * * 1 (Asia/Singapore)  version 14, run 0193…  https://sales-report.
 | `[SPACE]` | The space. Default: the one of `openseat.toml` in the current directory. |
 | `--values` | Also print each variant's complete values, given and defaulted. |
 
-Needs the `viewer` role. A variant's values are visible to whoever may
+Needs `space.open`, which every space role holds. A variant's values are visible to whoever may
 read the space's settings.
 
 ### `openseat params`
@@ -240,7 +240,7 @@ year     integer  2026
 | --- | --- |
 | `[SPACE]` | The space. Default: the one of `openseat.toml` in the current directory. |
 
-Needs the `collaborator` role.
+Needs `space.settings.read`, which the seeded role `collaborator` holds.
 
 ### `openseat runs`
 
@@ -249,9 +249,9 @@ List the runs of a space, newest first, or act on one run.
 | Command | Meaning |
 | --- | --- |
 | `openseat runs [SPACE]` | List runs, with the variant of each. `-n`, `--limit <N>` sets how many. |
-| `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values (not shown to a viewer of the space), exit code, reason, times, and the firing time of a run its schedule started. |
+| `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values (shown to who holds `space.outputs.read`), exit code, reason, times, and the firing time of a run its schedule started. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
-| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. The run of a deployment or a rollback needs the `deploy` scope. |
+| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. It needs `space.runs.start`; the run of a deployment or a rollback needs `space.deploy`. |
 | `openseat runs outputs [SPACE]` | The outputs a document space keeps, of the default and of each variant, and which one each serves. `--variant <NAME>`: one variant's only. |
 
 ### `openseat schedule`
@@ -283,8 +283,8 @@ schedules.
 
 ### `openseat mail`
 
-Show or set whom the runs of a script or a document are mailed to. Only
-the space's owner may set them. See [mail.md](./mail.md).
+Show or set whom the runs of a script or a document are mailed to. Setting
+them needs `space.notifications.manage`, which the space's owner holds. See [mail.md](./mail.md).
 
 ```bash
 openseat mail sales-report --on-success viewers,finance@example.com --on-failure owner
@@ -304,8 +304,8 @@ keeps what it was.
 ### `openseat notify`
 
 Show, set, rotate the secret of, test or clear the notification of a space:
-a call to an address of the owner's when a run or a deployment ends. Only the
-space's owner may change it. See [notifications.md](./notifications.md).
+a call to an address of the owner's when a run or a deployment ends. Changing
+it needs `space.notifications.manage`, which the space's owner holds. See [notifications.md](./notifications.md).
 
 ```bash
 openseat notify -s nightly-load --url https://alerts.example.com/hooks/abc --on failure
@@ -456,10 +456,11 @@ space that cannot start as it is.
 openseat access grant --user bob --role viewer
 ```
 
-A role made by a newer Hub is shown as `unknown`. This command line cannot
-set it, and does not send it back. `access grant` and `access revoke` are
-refused on a space that holds a rule with such a role, unless the command
-replaces or removes that rule.
+A role is shown by the name it has now. `unknown` stands for a role that the
+Hub does not have, such as one a newer release made. It cannot be set: the
+Hub refuses `access grant` and `access revoke` with `role.not_found` on a
+space that holds a rule with such a role, unless the command replaces or
+removes that rule.
 
 `public` is refused with `isolation.protection_missing` on a Hub that uses
 the `process` backend.
@@ -467,9 +468,9 @@ the `process` backend.
 ### `openseat addresses`
 
 The addresses of a space: the one made from its name, its aliases, and its
-custom domains. The changes need the `owner` role; under
-`content.custom_domains = "admin"`, attaching a domain needs the `admin`
-role. See [addresses.md](./addresses.md) and
+custom domains. The changes need `space.addresses.manage`, which the owner
+holds; under `content.custom_domains = "admin"`, attaching a domain needs
+`server.domains.attach` too. See [addresses.md](./addresses.md) and
 [custom-domains.md](./custom-domains.md).
 
 | Command | Meaning |
@@ -536,7 +537,7 @@ the operator's directory that were not loaded, with the reason.
 
 ### `openseat content-types check <FILE>`
 
-Check a definition before installing it. Needs the `admin` role. The server
+Check a definition before installing it. Needs `server.content_types.manage`. The server
 evaluates the file's text in a separate process and installs nothing.
 
 | Option | Meaning |
@@ -551,7 +552,7 @@ the definition uses. See
 ### `openseat content-types reload`
 
 Read the operator's directory of content types again, without restarting
-the Hub. Needs the `admin` role. Prints one line per file: `loaded`,
+the Hub. Needs `server.content_types.manage`. Prints one line per file: `loaded`,
 `unchanged`, `skipped` with the reason, or `removed`. A skipped file leaves
 the definition loaded from it before in use. Ends with status 1 when a file
 was skipped. Running spaces are not touched.
@@ -677,7 +678,7 @@ A space's Git source ([deploy-from-git.md](./deploy-from-git.md)).
 | --- | --- |
 | `source show [-s <SPACE>]` | Show it. |
 | `source set [-s <SPACE>] --integration <NAME> --repository <REPO> --ref <REF> [--path <DIR>] [--follow]` | Set it. Needs a sign-in with `openseat login` within the last 15 minutes and your connection to the integration. With `--follow`, the space deploys each new commit of the ref with your account; without it, following is off. |
-| `source unfollow [-s <SPACE>]` | Turn following off. Any collaborator may. |
+| `source unfollow [-s <SPACE>]` | Turn following off. Needs `space.deploy`, which a collaborator holds. |
 | `source clear [-s <SPACE>]` | Remove it. |
 
 `source show` also says whether the space follows the source, why
@@ -701,11 +702,14 @@ the Hub does not know Git sources; upgrade the Hub.
 
 ### `openseat admin`
 
-Administration. Needs a token from `openseat login --admin`, and for each
-command the permission it names: the admin role holds them all.
+Administration. Each command needs a server permission, which the role
+`admin` holds and a server role that an administrator made may hold; a
+refusal names the one that is missing. Use a token from `openseat login
+--admin`, or one whose scope has the entry for that permission. `roles list`,
+`roles show` and `roles permissions` need no server permission.
 
-A role made by a newer Hub is shown as `unknown`. This command line cannot
-set it, and does not send it back.
+`unknown` in place of a role stands for one that the Hub does not have, such
+as one a newer release made. It cannot be set (`role.not_found`).
 
 | Command | Meaning |
 | --- | --- |
@@ -724,9 +728,9 @@ set it, and does not send it back.
 | `admin groups remove <NAME> <USER>...` | Remove users from a group. |
 | `admin groups role <NAME> <ROLE>`, `admin groups role <NAME> --none` | Give a group a server role by name, or take its role away. `admin` counts only while `auth.groups_may_hold_admin` is on. |
 | `admin groups delete <NAME>` | Delete a group. |
-| `admin roles list [--kind server\|space]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups and rules. |
-| `admin roles show <NAME> [--kind server\|space]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles), its holders, and the tokens that name it (listed for who holds `server.tokens.manage`). A name that both kinds have, such as `viewer`, needs `--kind`; without it the command refuses with exit code 2 and sends nothing. |
-| `admin roles create <NAME> --kind server\|space [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--description <TEXT>]` | Make a role. `--from` starts from the permissions of a role of the same kind. |
+| `admin roles list [--kind server\|space]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups, rules and tokens (`-` for who does not hold `server.users.read`). |
+| `admin roles show <NAME> [--kind server\|space]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles), its holders (for who holds `server.users.read`), and the tokens that name it (listed for who holds `server.tokens.manage`). A name that both kinds have, such as `viewer`, needs `--kind`; without it the command ends with exit code 2, having read the list of roles only. |
+| `admin roles create <NAME> --kind server\|space [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--description <TEXT>]` | Make a role. `--from` starts from the permissions of a role of the same kind, but not of `admin` or `owner`, which hold every permission. |
 | `admin roles edit <NAME> [--kind ...] [--add <PERMISSION>]... [--remove <PERMISSION>]... [--rename <NAME>] [--reach <ROLE>] [--every-space <ROLE> \| --no-every-space] [--description <TEXT>] [-y]` | Change a role. It shows each permission added or removed, who the role reaches and the tokens that follow it, then asks `Change the role? [y/N]`. The change is sent with the revision that was read, so a role changed by someone else meanwhile is refused with `conflict.revision`. |
 | `admin roles delete <NAME> [--kind ...] [--replace-with <ROLE>] [-y]` | Delete a role. It lists the holders and the tokens that name the role, which the delete revokes, and asks first. A role that is held is refused unless `--replace-with` names a role of the same kind that takes them. A role that another role names as its reach or its every-space role is refused either way. |
 | `admin roles permissions` | The permissions a role may hold, server permissions first, with their class and description. |
@@ -747,7 +751,7 @@ set it, and does not send it back.
 | `admin images` | The images of the backends that run content in images (`podman`): for each configured image, the id its reference resolves to now and its state, and each older id while a stored version or an environment refers to it. Columns: `IMAGE WHICH ID STATE PLATFORM SPACES VERSIONS ENVIRONMENTS`. `SPACES` counts the spaces whose active version runs on the id; `VERSIONS` the retained versions on it, apart from the active ones; `ENVIRONMENTS` the environments built on it. An id under a name no longer configured is listed as `older, not configured`. It never starts a container: an image not self-tested yet shows `not examined`. See [podman.md](./podman.md#living-with-images). |
 | `admin rebuild <SPACE>... \| --all \| --image <NAME> [--include-owner-integrations] [--to-backend <BACKEND> [--allow-weaker]] [--no-wait]` | Rebuild spaces against the platform the server has now, such as after an upgrade of its host or of an image, or move them to another backend. Below. |
 | `admin nodes` | The nodes of the installation: each start of a node's Hub (a *member*) that is not ended, and those that ended within a day. Columns: `NODE STATE ID PID HEARTBEAT STORAGE RELEASE PLATFORM STARTED`. `*` after a name marks the node that answered. `STATE` is `joining`, `active`, `draining` (`draining (empty)` when it has no instance, run or build), `gone` or `left`, with why an ended one ended (`silent`, `succeeded`, `stopped`, `stopped_running`). `HEARTBEAT` is the age of the last heartbeat by the database's clock, `-` on SQLite. `STORAGE` is `answers` or `stuck`: whether the node's data directory answers, `-` on SQLite; a `warning:` line follows the table for each warning a node has about its data directory. An installation with one node lists that node. See [cluster.md](./cluster.md). |
-| `admin nodes drain <node> [--deadline 30s] [--yes]` | Starts the drain of an active node: it answers `404` on `/.openseat-hub/ready`, starts nothing, gives up its leases and stops its idle instances once the others have replaced them; at the deadline, what is left is stopped. One way; administrators only; not on SQLite. See [Draining a node](./cluster.md#draining-a-node). |
+| `admin nodes drain <node> [--deadline 30s] [--yes]` | Starts the drain of an active node: it answers `404` on `/.openseat-hub/ready`, starts nothing, gives up its leases and stops its idle instances once the others have replaced them; at the deadline, what is left is stopped. One way; needs `server.nodes.manage`; not on SQLite. See [Draining a node](./cluster.md#draining-a-node). |
 | `admin rebuilds <ID> [--cancel]` | Show a rebuild, or cancel it after the deployment under way. |
 
 ```bash

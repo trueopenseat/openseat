@@ -2225,3 +2225,31 @@ async fn an_instance_whose_first_deadline_is_armed_is_ready() {
     h.run(secs(10)).await;
     assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
 }
+
+/// GX0: a space the dispatcher was given no spec of, or whose spec was
+/// taken back, asks for no place and starts nothing, whoever asks: a
+/// visitor, or the poll for the spaces below their minimum.
+#[tokio::test]
+async fn a_space_without_a_spec_asks_for_no_place() {
+    let places = Places::default();
+    let h = Hub::new();
+    h.join(&places, None);
+    let (never, taken_back) = (service(4), service(4));
+    deployed(&h, &taken_back, "h1").await;
+    h.d.remove_space(taken_back.space).await;
+    h.run(secs(3)).await;
+    let (asked, starts) = (claims(&places).len(), h.starts());
+    assert_eq!((asked, starts), (1, 1));
+    for app in [&never, &taken_back] {
+        let Acquired::AtCapacity(refusal) = asking(&h, app).await.unwrap() else {
+            panic!("a space without a spec serves nobody");
+        };
+        assert_eq!(refusal.code, ErrorCode::SpaceNotDeployed);
+        for _ in 0..3 {
+            let _ = h.d.below_minimum(app.space, 0, 1);
+            h.run(secs(20)).await;
+        }
+        assert!(h.d.status(app.space).is_none());
+    }
+    assert_eq!((claims(&places).len(), h.starts()), (asked, starts));
+}

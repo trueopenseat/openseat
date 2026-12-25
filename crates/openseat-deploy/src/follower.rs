@@ -280,6 +280,12 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<()> {
         let store = &self.inner.store;
         let space = source.space_id;
+        // A space this release does not run goes on following: its source
+        // is left as it is, and the guard, whose answer could stop it, is
+        // not asked.
+        if self.left_to_newer(space).await? {
+            return Ok(());
+        }
         {
             let mut state = locked(&self.inner.follow_state);
             if state.working.contains(&space) {
@@ -359,6 +365,7 @@ impl<S: Store + 'static> Deployer<S> {
 
         // The commit of the active version, if it came from this source.
         let active = match store.space(space).await? {
+            Some(row) if self.runs_here(&row).is_err() => return Ok(()),
             Some(row) => match row.active_version_id {
                 Some(version) => store.version_source(version).await?.filter(|fetched| {
                     fetched.repository == source.repository && fetched.git_ref == source.git_ref
@@ -455,7 +462,9 @@ impl<S: Store + 'static> Deployer<S> {
         let not_made = |e: &Error| {
             matches!(
                 e.code,
-                ErrorCode::DeployInProgress | ErrorCode::SourceChanged
+                ErrorCode::DeployInProgress
+                    | ErrorCode::SourceChanged
+                    | ErrorCode::NodeSpaceElsewhere
             )
         };
         let wanted = followed(tried);
@@ -558,6 +567,9 @@ impl<S: Store + 'static> Deployer<S> {
         by_follow: bool,
     ) -> Result<()> {
         let store = &self.inner.store;
+        if self.left_to_newer(space).await? {
+            return Ok(());
+        }
         let Some(source) = store.source(space).await? else {
             return Ok(());
         };
@@ -632,6 +644,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// a person disabled or removed during the fetch and the build does
     /// not change what the space runs.
     pub(crate) async fn followed_may_not_go_on(&self, row: &Deployment) -> Result<Option<Error>> {
+        // Before the guard, whose answer could stop following.
+        if let Err(elsewhere) = self.space_to_run(row.space_id).await {
+            return Ok(Some(elsewhere));
+        }
         let cancelled = |why: String| Some(Error::new(ErrorCode::DeployCancelled, why));
         let Some(fetched) = &row.source else {
             return Ok(cancelled("the deployment has no source".to_owned()));
@@ -675,7 +691,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Turns following off with `reason`, if it is on, and records
     /// `source.follow_stopped`. With `revision`, only while the source is
-    /// at it. Returns whether it was turned off now.
+    /// at it. Returns whether it was turned off now. This release never
+    /// turns it off for a space it does not run.
     pub(crate) async fn stop_following(
         &self,
         space: SpaceId,
@@ -683,6 +700,9 @@ impl<S: Store + 'static> Deployer<S> {
         reason: FollowStop,
         actor: Option<UserId>,
     ) -> Result<bool> {
+        if self.left_to_newer(space).await? {
+            return Ok(false);
+        }
         let Some(stopped) = self
             .inner
             .store
@@ -707,8 +727,10 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// `openseat source unfollow`: turns following off for good, until the
-    /// source is set again with `--follow`. Returns whether it was on.
+    /// source is set again with `--follow`. Returns whether it was on. A
+    /// space this release does not run is refused: it goes on following.
     pub async fn unfollow(&self, space: SpaceId, actor: UserId) -> Result<bool> {
+        self.space_to_run(space).await?;
         self.stop_following(space, None, FollowStop::Unfollowed, Some(actor))
             .await
     }

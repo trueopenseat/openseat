@@ -132,7 +132,7 @@ the password is changed.
 HTTP 403. Fault: caller.
 
 You are signed in, and your role or the token's scopes do not allow this.
-Examples: a viewer deploys; a token with the scope `read` changes a space; an
+The message names the permission that is missing where one is. Examples: a viewer deploys; a token with the scope `read` changes a space; an
 `openseat admin` command runs without a token from `openseat login --admin`.
 Ask an owner of
 the space for a role with `openseat access grant`, or an administrator for
@@ -414,7 +414,7 @@ code as its reason.
 
 HTTP 400. Fault: caller.
 
-The request names a role that this Hub does not know. A server role is `viewer`, `publisher` or `admin`; a space role is `viewer`, `collaborator` or `owner`. A command line of an older release shows a role made by a newer Hub as `unknown`, and cannot write it back: change that role with the newer release.
+The request names a role that this Hub does not have. `openseat admin roles list` lists the roles by name and kind: the six that come with the Hub and those an administrator made. Check the spelling, and that the role is of the right kind: an account and a group hold a server role, a rule of a space names a space role. A role may have been renamed or deleted. The name `unknown` stands for a stored role that this Hub does not have, made by a newer release; it cannot be written back. Give a role of the list in its place.
 
 ### `role.locked`
 
@@ -438,13 +438,13 @@ The role is held by an account, a group or a rule, is named as the reach or the 
 
 HTTP 409. Fault: caller.
 
-The Hub holds at most 64 roles of each kind, the six that come with it included. Delete a role that nobody holds, then try again.
+The Hub holds at most 64 roles of each kind (server and space), the three of the kind that come with it included. Delete a role that nobody holds, then try again.
 
 ### `role.cluster_mixed`
 
 HTTP 409. Fault: operator.
 
-A node of the cluster runs a release that cannot read roles made here. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
+A node of the cluster runs a release that cannot read roles made here, or an entry of a token's scope that is a permission or a role. A token with the words alone (`read`, `deploy`, `run`, `admin`) can be made meanwhile. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
 
 ### `role.invalid`
 
@@ -480,7 +480,7 @@ You cannot give a role that holds a permission you do not hold yourself, where i
 
 HTTP 403. Fault: caller.
 
-The account or group holds more than you do, so only an administrator can do this. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions only. Ask an administrator.
+The account or group holds more than you do, so only an administrator can do this. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions, the reach and the every-space role. Ask an administrator.
 
 ## Token scopes
 
@@ -537,8 +537,8 @@ HTTP 501. Fault: hub.
 
 The route exists in this API but its handler belongs to a later part of
 the stage and is not built in this release (`GET /api/v1/admin/images`
-until the image list is built). Only an administrator gets this answer;
-anyone else gets `auth.forbidden` first. Nothing is wrong with the
+until the image list is built). Only who holds the permission of the route
+gets this answer; anyone else gets `auth.forbidden` first. Nothing is wrong with the
 request or the Hub: upgrade when the route is needed.
 
 ### `conflict.revision`
@@ -2720,7 +2720,8 @@ HTTP 409. Fault: caller.
 
 The project file names a backend that is not the space's, or a rollback
 was asked for to a version made on another backend. A space stays on
-the backend of its first deployment; only an administrator moves it.
+the backend of its first deployment; only a rebuild moves it, which needs
+`server.rebuilds.manage` (`openseat admin rebuild --to-backend`).
 Change `[backend] name` to the space's backend, or remove it. `openseat
 status <space>` shows the space's backend.
 

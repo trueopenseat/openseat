@@ -11,7 +11,7 @@
 use crate::util::{internal, io_error, remove_tree};
 use flate2::read::GzDecoder;
 use openseat_store::model::{Bundle, Millis};
-use openseat_store::repo::{DeploymentRepo, StoreError};
+use openseat_store::repo::{DeploymentRepo, SpaceRepo, StoreError};
 use openseat_types::error::{BundleRejection, Error, ErrorCode, Result};
 use openseat_types::id::{BundleId, SpaceId};
 use openseat_types::paths::Layout;
@@ -736,7 +736,7 @@ pub struct Bundles<S> {
     recent: Mutex<HashMap<BundleId, Millis>>,
 }
 
-impl<S: DeploymentRepo + 'static> Bundles<S> {
+impl<S: DeploymentRepo + SpaceRepo + 'static> Bundles<S> {
     pub fn new(store: Arc<S>, layout: Layout, limits: BundleLimits) -> Self {
         Self {
             store,
@@ -771,8 +771,15 @@ impl<S: DeploymentRepo + 'static> Bundles<S> {
     }
 
     /// Removes a bundle that nothing uses: its record, then its files. A
-    /// bundle a version or deployment refers to is left as it is.
+    /// bundle a version or deployment refers to is left as it is, and so
+    /// is one of a space no account owns, which a newer release cleans up
+    /// after.
     pub async fn discard(&self, space: SpaceId, bundle: BundleId) -> Result<()> {
+        if let Some(row) = self.store.space(space).await?
+            && !crate::owner_runs_here(&row.owner)
+        {
+            return Ok(());
+        }
         match self.store.delete_bundle(bundle).await {
             Ok(()) => {}
             Err(StoreError::InUse) => return Ok(()),

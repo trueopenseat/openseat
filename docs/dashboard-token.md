@@ -63,7 +63,7 @@ exchange has. Calls the Hub refuses together start one trip, not one each.
 
 | | |
 | --- | --- |
-| Form | `dashboard`; the value begins with `osd_`. It is not in the list of a person's tokens, and no scope the person's role has comes with it. |
+| Form | `dashboard`; the value begins with `osd_`. It is not in the list of a person's tokens, `openseat tokens show` answers for it as for a token that does not exist, and no scope the person's role has comes with it. It has no entries: what it may do is the dashboard column below, for each request. |
 | Bound to | The sign-in session the code was issued for. |
 | Lives | Ten minutes, and never past the end of its session. |
 | Renewal | `POST /api/v1/auth/dashboard-token/renew` with the current token as the bearer token gives a successor, which replaces it. Renewing is not activity of the session: a tab left open does not keep a session alive past its idle limit. The dashboard renews a token once: it remembers which token it sent, and after any failure (a refusal, an answer lost on the way, an answer that is not a token) it forgets the token and goes back through the Hub, once, rather than send the same token again (a second renewal of one token is taken for a theft). Calls that come during a renewal wait for it. |
@@ -138,6 +138,7 @@ the table is refused, and a test fails until a new route has a row.
 | Answers every read the person's role allows | `GET` of spaces, runs, deployments, logs, events, versions, schedules, the person's own tokens (labels, never values), integrations, and so on. Secrets' names, never their values. |
 | Answers an administrator's reads only after a fresh sign-in | Users, groups, identities, the server-wide event log, server status, backends, nodes, images, rebuilds. The session must have signed in by proof (the password, or a provider asked to sign the person in again) within fifteen minutes. Otherwise `403 auth.fresh_signin_required`. |
 | Shows whom a role reaches only after a fresh sign-in | `GET /roles` and `GET /roles/{kind}/{name}` answer everyone. The counts of who holds a role are there for a person with `server.users.read`, and the tokens that follow it for one with `server.tokens.manage`, both only within fifteen minutes of a sign-in by proof. Without it the same routes answer without them and refuse nothing. |
+| Names the node of a pod only after a fresh sign-in | `GET /spaces/{name}/instances` answers whoever may read the logs. The node is there for a person with `server.status.read`, within the same fifteen minutes, and left out otherwise. |
 | Performs | Starting a run (`POST /spaces/{name}/runs`), cancelling a run, cancelling a deployment, pausing and resuming a schedule. Each takes the one scope it needs and no other. |
 | Refuses everything else | `403 auth.review_required`, before anything is read or changed: every write to a setting, a secret, access, an address, a source, an integration, a user, a group, a role, a backend or the mail settings; uploads; deploying; `POST /tokens`; the password. |
 
