@@ -51,7 +51,8 @@ pub use backend::{
     Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, DeadlineSet, DynBackend, EnvKind,
     EnvironmentHold, EnvironmentRef, EnvironmentSpec, Environments, Established, ExitReason,
     FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef, Interpreter, LastEstablished,
-    ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult, Protection,
-    ProtectionReport, ReplaceCheck, RunRef, Status, Storage, Stream, Work, boxed,
+    ListedInstance, ListenMode, Location, LogSink, MadeVolume, Output, ProbeResult, Protection,
+    ProtectionReport, ReplaceCheck, RunRef, Status, Storage, Stream, VolumeSupport, VolumeUse,
+    Work, boxed,
 };
 pub use logs::{LogLine, LogStream};

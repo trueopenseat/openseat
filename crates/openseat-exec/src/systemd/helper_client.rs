@@ -4,12 +4,14 @@
 use super::protocol::{
     CREDENTIALS_PROTOCOL_VERSION, FrameError, HELPER_SOCKET, HelperErrorCode,
     MOVE_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, RUST_PROTOCOL_VERSION,
-    Reply, Request, Response, UnitInfo, decode_body, decode_len, encode_frame,
+    Reply, Request, Response, UnitInfo, VOLUMES_PROTOCOL_VERSION, decode_body, decode_len,
+    encode_frame,
 };
+use crate::backend::VolumeUse;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::helper_protocol::MIN_DEADLINE_GRACE_MS;
 use openseat_types::helper_protocol::stop_wait;
-use openseat_types::id::{InstanceId, RunId, SpaceId};
+use openseat_types::id::{InstanceId, RunId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
 use openseat_types::spec::{RunFinished, RunStatus};
 use std::path::{Path, PathBuf};
@@ -21,6 +23,15 @@ use tokio::net::UnixStream;
 /// How long the helper is given for each operation of a move: it walks a
 /// space's whole data tree (C78).
 pub const MOVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long the helper is given to measure or to remove a volume. It walks
+/// the volume's tree and ends a walk itself after 300 seconds: its own
+/// answer comes first.
+const VOLUME_WALK_TIMEOUT: Duration = Duration::from_secs(330);
+
+/// How long the helper is given to make a volume or to set its quota: it
+/// asks the file system's own programs, each with a limit of its own.
+const VOLUME_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What went wrong with a request to the helper.
 #[derive(Debug)]
@@ -142,6 +153,8 @@ pub struct HelperClient {
     reads_rust: std::sync::atomic::AtomicBool,
     /// Whether the helper has answered a request of version 8.
     reads_credentials: std::sync::atomic::AtomicBool,
+    /// Whether the helper has answered a request of version 9.
+    reads_volumes: std::sync::atomic::AtomicBool,
 }
 
 impl Default for HelperClient {
@@ -160,6 +173,7 @@ impl HelperClient {
             prefix: Prefix::default(),
             reads_rust: std::sync::atomic::AtomicBool::new(false),
             reads_credentials: std::sync::atomic::AtomicBool::new(false),
+            reads_volumes: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -282,6 +296,32 @@ impl HelperClient {
         }
     }
 
+    /// Asks whether the helper reads version 9 of the protocol, which
+    /// everything about volumes needs. As [`Self::can_build_rust`], by an
+    /// old operation sent in the newer version; but the error of an earlier
+    /// helper is kept, which names its version.
+    pub async fn require_volumes(&self) -> std::result::Result<(), HelperError> {
+        if self.reads_volumes.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.call_in(Operation::List, VOLUMES_PROTOCOL_VERSION, self.timeout)
+            .await?;
+        self.reads_volumes.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Forgets what a helper was found to read, when one answered in the
+    /// version `answered`: it was replaced by one of an earlier release.
+    fn forget_newer_than(&self, answered: u32) {
+        self.reads_rust.store(false, Ordering::Relaxed);
+        if answered < CREDENTIALS_PROTOCOL_VERSION {
+            self.reads_credentials.store(false, Ordering::Relaxed);
+        }
+        if answered < VOLUMES_PROTOCOL_VERSION {
+            self.reads_volumes.store(false, Ordering::Relaxed);
+        }
+    }
+
     async fn call_within(
         &self,
         operation: Operation,
@@ -347,12 +387,28 @@ impl HelperClient {
         let response = tokio::time::timeout(limit, exchange).await.map_err(|_| {
             HelperError::Unavailable(format!("no answer to `{name}` within {limit:?}"))
         })??;
+        let older = response.version < version;
+        if older {
+            self.forget_newer_than(response.version);
+        }
+        // An earlier helper cannot read an operation or a field that a later
+        // version added: it answers `invalid` in its own version, with the
+        // id 0 too, and what is to report is the version.
+        let unread = older
+            && matches!(
+                response.outcome,
+                Outcome::Error {
+                    code: HelperErrorCode::Invalid,
+                    ..
+                }
+            );
         // A connection the helper refuses before it has read a request (a
         // caller whose user id is not the Hub's, a request that is not
         // complete) is answered in the helper's own version, with id 0, which
         // no request has. That version can be newer than the request's; the
         // refusal and its reason are what to report, not the version.
         if response.id == 0
+            && !unread
             && let Outcome::Error { code, message } = response.outcome
         {
             return Err(HelperError::Refused { code, message });
@@ -360,11 +416,7 @@ impl HelperClient {
         if response.version != version {
             // A helper that does not know the request's version, or its
             // operation, answers in its own version.
-            if response.version < version {
-                self.reads_rust.store(false, Ordering::Relaxed);
-                if response.version < CREDENTIALS_PROTOCOL_VERSION {
-                    self.reads_credentials.store(false, Ordering::Relaxed);
-                }
+            if older {
                 return Err(HelperError::OlderHelper(format!(
                     "`{name}` needs protocol version {version}, and the helper answered in \
                      version {}",
@@ -567,6 +619,74 @@ impl HelperClient {
         match self.call_within(operation, MOVE_TIMEOUT).await? {
             Reply::Path { path } => Ok(path),
             other => Err(unexpected(name, &other)),
+        }
+    }
+
+    /// Makes a volume: its group, and the project of a hard quota.
+    pub async fn create_volume(
+        &self,
+        volume_id: VolumeId,
+        quota_bytes: u64,
+        hard: bool,
+    ) -> std::result::Result<(u32, Option<u32>), HelperError> {
+        let operation = Operation::VolumeCreate {
+            volume_id,
+            quota_bytes,
+            hard,
+        };
+        match self.call_within(operation, VOLUME_TIMEOUT).await? {
+            Reply::Volume { gid, project_id } => Ok((gid, project_id)),
+            other => Err(unexpected("volume_create", &other)),
+        }
+    }
+
+    /// Sets the hard quota of a volume that has one.
+    pub async fn resize_volume(
+        &self,
+        volume_id: VolumeId,
+        quota_bytes: u64,
+    ) -> std::result::Result<(), HelperError> {
+        let operation = Operation::VolumeResize {
+            volume_id,
+            quota_bytes,
+        };
+        match self.call_within(operation, VOLUME_TIMEOUT).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected("volume_resize", &other)),
+        }
+    }
+
+    /// Measures a volume.
+    pub async fn measure_volume(
+        &self,
+        volume_id: VolumeId,
+    ) -> std::result::Result<VolumeUse, HelperError> {
+        let operation = Operation::VolumeMeasure { volume_id };
+        match self.call_within(operation, VOLUME_WALK_TIMEOUT).await? {
+            Reply::VolumeSize {
+                bytes,
+                files,
+                unshared,
+                unshared_paths,
+            } => Ok(VolumeUse {
+                bytes,
+                files,
+                unshared,
+                unshared_paths,
+            }),
+            other => Err(unexpected("volume_measure", &other)),
+        }
+    }
+
+    /// Removes a volume, and says whether there was one.
+    pub async fn remove_volume(
+        &self,
+        volume_id: VolumeId,
+    ) -> std::result::Result<bool, HelperError> {
+        let operation = Operation::VolumeRemove { volume_id };
+        match self.call_within(operation, VOLUME_WALK_TIMEOUT).await? {
+            Reply::Removed { removed } => Ok(removed),
+            other => Err(unexpected("volume_remove", &other)),
         }
     }
 

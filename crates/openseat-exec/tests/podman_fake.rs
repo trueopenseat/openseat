@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use openseat_exec::backend::{Backend, ExitReason, InstanceRef, Protection, Status};
-use openseat_exec::conformance::test_spec;
+use openseat_exec::conformance::{Harness, test_spec, volumes};
 use openseat_exec::podman::api;
 use openseat_exec::podman::check::{self, Host};
 use openseat_exec::podman::kind::{
@@ -10966,4 +10966,15 @@ async fn detection_says_which_bound_it_met() {
         !world.alive.values().any(|c| c.role() == "selftest"),
         "no self-test container is left"
     );
+}
+
+/// Volumes on this kind are a later piece: until it mounts them, it
+/// refuses a spec that names one before it asks the runtime anything. This
+/// needs no runtime that is accepted, so it holds as root too.
+#[tokio::test]
+async fn the_podman_kind_refuses_a_spec_with_volumes() {
+    let place = Place::new();
+    let harness = Harness::new(&place.settings.layout, "/usr/bin/python3").unwrap();
+    volumes::a_kind_without_volumes_refuses_the_spec(&place.backend(), &harness).await;
+    assert!(place.fake.calls().is_empty(), "{:?}", place.fake.calls());
 }

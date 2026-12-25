@@ -5,13 +5,14 @@ use crate::backend::unknown_instance;
 use crate::backend::{
     Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
     Environments, Established, ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink,
-    Output, ProbeResult, Protection, ReplaceCheck, RunRef, Status,
+    MadeVolume, Output, ProbeResult, Protection, ReplaceCheck, RunRef, Status, VolumeSupport,
+    VolumeUse,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::unsupported;
 use crate::logs::LogStream;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VolumeId};
 use openseat_types::plan::EnvironmentPlan;
 use openseat_types::spec::{
     InstanceMetadata, InstanceSpec, OutputTree, RunEnd, RunFinished, RunSpec, RunStatus,
@@ -22,6 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+mod volumes;
 
 /// How an instance of the fake backend behaves.
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +199,23 @@ pub enum Call {
     },
     RoomForMove {
         bytes: u64,
+    },
+    CreateVolume {
+        volume: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    },
+    ResizeVolume {
+        volume: VolumeId,
+        quota: u64,
+        hard: bool,
+    },
+    MeasureVolume {
+        volume: VolumeId,
+    },
+    RemoveVolume {
+        volume: VolumeId,
     },
     Establish,
     Housekeeping,
@@ -412,6 +432,7 @@ struct Inner {
     move_refusals: Vec<(String, SpaceId)>,
     /// What plans environments, when a test gave one.
     environments: Option<Arc<dyn Environments>>,
+    volumes: volumes::Volumes,
 }
 
 /// The files of a data directory: name and text.
@@ -455,6 +476,50 @@ pub struct FakeBackend {
 impl Default for FakeBackend {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl FakeBackend {
+    /// What the backend can do for volumes: everything, by default. Without
+    /// volumes, every call on one and every start with one is refused.
+    pub fn set_volume_support(&self, support: VolumeSupport) {
+        self.lock().volumes.support = support;
+    }
+
+    /// What a volume that was made holds from now on.
+    pub fn set_volume_use(&self, id: VolumeId, holds: VolumeUse) {
+        if let Some(volume) = self.lock().volumes.made.get_mut(&id) {
+            volume.holds = holds;
+        }
+    }
+
+    /// Makes a call on volumes fail with this error, by its name
+    /// (`create_volume`), until cleared with `None`.
+    pub fn set_volume_error(&self, call: &'static str, error: Option<Error>) {
+        let errors = &mut self.lock().volumes.errors;
+        match error {
+            Some(error) => errors.insert(call, error),
+            None => errors.remove(call),
+        };
+    }
+
+    /// Makes the next `times` calls of this name answer busy, as a helper
+    /// does while another request works on the volume.
+    pub fn busy_volume(&self, call: &'static str, times: u32) {
+        self.lock().volumes.busy.insert(call, times);
+    }
+
+    /// Lets no creation of a volume go on, once it is recorded, while set:
+    /// a helper that has not answered yet.
+    pub fn hold_volume_creations(&self, hold: bool) {
+        self.lock().volumes.held = hold;
+    }
+
+    /// The quota of a volume that is there, and whether it is a hard one.
+    pub fn volume(&self, id: VolumeId) -> Option<(u64, bool)> {
+        let inner = self.lock();
+        let volume = inner.volumes.made.get(&id)?;
+        Some((volume.quota, volume.hard))
     }
 }
 
@@ -536,6 +601,7 @@ impl FakeBackend {
                 remove_space_error: None,
                 move_refusals: Vec::new(),
                 environments: None,
+                volumes: volumes::Volumes::default(),
                 establish_error: None,
                 runtime_refusal: None,
                 runtime_test: false,
@@ -1545,6 +1611,7 @@ impl Backend for FakeBackend {
         });
         self.gate(None).await?;
         let mut inner = self.lock();
+        inner.volumes.may_mount(&spec.volumes)?;
         // As the `podman` kind's: a refusal of its runtime that stands is
         // made before anything was started (C148(1)), but for the one
         // start let through as its test (C149(1)), whose container is
@@ -1839,6 +1906,7 @@ impl Backend for FakeBackend {
         }
         self.gate(Some((spec.run_id, &spec.instance_id))).await?;
         let mut inner = self.lock();
+        inner.volumes.may_mount(&spec.volumes)?;
         // As the `podman` kind's: what an earlier try of the run left,
         // its stopped unit, is removed first (C150(1)).
         if inner.runs.get(&spec.run_id).is_some_and(|held| {
@@ -2424,6 +2492,53 @@ impl Backend for FakeBackend {
     fn move_refusal(&self, asked: &str, space: SpaceId, error: Error) -> Error {
         self.lock().move_refusals.push((asked.to_owned(), space));
         error
+    }
+
+    async fn volume_support(&self) -> VolumeSupport {
+        self.lock().volumes.support.clone()
+    }
+
+    async fn create_volume(
+        &self,
+        volume: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> Result<MadeVolume> {
+        self.lock().calls.push(Call::CreateVolume {
+            volume,
+            quota,
+            hard,
+            group,
+        });
+        while self.lock().volumes.held {
+            tokio::task::yield_now().await;
+        }
+        let mut inner = self.lock();
+        inner.volumes.create(volume, quota, hard, group)
+    }
+
+    async fn resize_volume(&self, volume: VolumeId, quota: u64, hard: bool) -> Result<()> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::ResizeVolume {
+            volume,
+            quota,
+            hard,
+        });
+        inner.volumes.resize(volume, quota, hard)
+    }
+
+    async fn measure_volume(&self, volume: VolumeId) -> Result<VolumeUse> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::MeasureVolume { volume });
+        inner.volumes.measure(volume)
+    }
+
+    async fn remove_volume(&self, volume: VolumeId) -> Result<bool> {
+        let mut inner = self.lock();
+        inner.calls.push(Call::RemoveVolume { volume });
+        let used = inner.uses_volume(volume);
+        inner.volumes.remove(volume, used)
     }
 
     /// Room for twice `bytes`, unless [`FakeBackend::set_room_for_move`]
