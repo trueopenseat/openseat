@@ -47,6 +47,10 @@ use tracing::Instrument;
 /// `Authorization` may hold and still be passed to the application.
 const MAX_CHECKED_KEYS: usize = 4;
 
+/// What a request is told of a space that no account owns, with
+/// [`ErrorCode::NodeSpaceElsewhere`]: this release does not serve it.
+pub const NO_ACCOUNT_OWNS_IT: &str = "This space belongs to a galaxy, or to an owner this node cannot read. A node of a newer release serves it. Try again in a moment, or when every node of the Hub runs that release.";
+
 /// What the listener knows about the connection a request came on.
 #[derive(Clone, Debug)]
 pub struct ConnInfo {
@@ -861,7 +865,7 @@ impl ProxyService {
                     rq,
                     Page::Error,
                     ErrorCode::NodeSpaceElsewhere,
-                    "This space belongs to a galaxy, or to an owner this node cannot read. A node of a newer release serves it. Try again in a moment, or when every node of the Hub runs that release.",
+                    NO_ACCOUNT_OWNS_IT,
                 )
                 .into();
         }

@@ -682,8 +682,11 @@ impl BackendSlots {
 impl BackendSlots {
     /// A space this node has no spec of, though the database says it has
     /// an active version: this node is asked to build the spec now, and
-    /// the request is told to come again (C98). `None` where the space is
-    /// really not deployed, or this node is no member of a cluster.
+    /// the request is told to come again (C98). A space that no account
+    /// owns gets no spec here: the request is refused as the proxy refuses
+    /// it once this node's route of the space is read again. `None` where
+    /// the space is really not deployed, or this node is no member of a
+    /// cluster.
     async fn told_to_wait(&self, space: SpaceId, refusal: &Refusal) -> Option<Grant> {
         use openseat_store::repo::SpaceRepo;
         let respec = self.respec.as_ref()?;
@@ -691,6 +694,14 @@ impl BackendSlots {
             return None;
         }
         let row = self.store.space(space).await.ok()??;
+        if !openseat_deploy::owner_runs_here(&row.owner) {
+            return Some(Grant::Refused(Refusal {
+                code: ErrorCode::NodeSpaceElsewhere,
+                message: openseat_proxy::NO_ACCOUNT_OWNS_IT.to_owned(),
+                retry_after: refusal.retry_after,
+                holder: None,
+            }));
+        }
         row.active_version_id?;
         let again = {
             let mut asked = self.respecced.lock().unwrap_or_else(|e| e.into_inner());

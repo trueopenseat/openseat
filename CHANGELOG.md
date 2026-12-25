@@ -178,6 +178,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
+- A build from before this one never runs beside a newer one, so an
+  installation that has such a build stops all its nodes for the upgrade.
+  In a cluster with nodes of two releases, the older node answers a space
+  that a galaxy owns with `503 node.space_elsewhere`. No new account name
+  may start with `galaxy:`.
+- A node that comes back while it still drains starts again. It ended at
+  its start with `node.draining` before.
 - Administrators make, change and delete roles (roles, AC5). `GET /roles`, `GET /roles/{kind}/{name}`,
   `POST /roles`, `PATCH /roles/{kind}/{name}`, `DELETE /roles/{kind}/{name}` and
   `GET /permissions` serve them, and `openseat admin roles` does the same

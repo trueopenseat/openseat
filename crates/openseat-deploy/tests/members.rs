@@ -364,3 +364,24 @@ async fn a_deployment_left_by_a_release_before_the_members_is_ended_at_the_first
         assert_eq!(ended.state, DeploymentState::Failed);
     }
 }
+
+/// A node that was drained and did not end its row in an orderly way comes
+/// back draining (piece 5.2e1). It starts: what it may not begin while it
+/// drains does not end the recovery. A Hub that may not work for another
+/// reason still ends its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_comes_back_draining_recovers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let hub = Hub::new().await;
+    let next = Hub::on(hub.host.clone(), config());
+    let drains = Arc::new(AtomicBool::new(true));
+    let asked = drains.clone();
+    next.deployer.gate_starts(Arc::new(|| false));
+    next.deployer
+        .gate_draining(Arc::new(move || asked.load(Ordering::SeqCst)));
+    next.deployer.recover().await.unwrap();
+    drains.store(false, Ordering::SeqCst);
+    let refused = next.deployer.recover().await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::StorageDatabaseUnavailable);
+}

@@ -4,7 +4,9 @@
 //! AC-18 cover when a group is made or deleted.
 
 use crate::Principal;
+use crate::access::{self, SpaceAccess, Who, visible_spaces};
 use crate::admin::UserChange;
+use crate::recipients::StoreRecipients;
 use crate::roles::{NewRole, RoleChange};
 use crate::testing::{Hub, hub};
 use openseat_store::model::{
@@ -14,10 +16,13 @@ use openseat_store::repo::{AccessRepo, GroupRepo, RoleRepo, SpaceRepo, UserRepo}
 use openseat_store::testing_faults::Faulty;
 use openseat_store::testing_galaxies;
 use openseat_types::id::{GalaxyId, UserId};
+use openseat_types::mail::MailRole;
 use openseat_types::permissions::RoleKind;
+use openseat_types::ports::Recipients;
 use openseat_types::project::Visibility;
 use openseat_types::{ErrorCode, Result};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Runs `call` with `method` held, and `change` while it is held: what a
@@ -830,4 +835,67 @@ async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
     // Without a bound rule and with an owner it is written.
     let plain = hub.space("plain", &owner, Visibility::Private).await;
     set(&cast.admin, &plain, plain.revision).await.unwrap();
+}
+
+/// GX-59: a stored rule that is bound to a galaxy gives nothing in this
+/// release, however it is asked: the permissions now, the list of spaces,
+/// whether a user may open the space, and the mail lists. The same rule gave
+/// all of it before it was bound.
+#[tokio::test]
+async fn a_stored_rule_gives_nothing_once_it_is_bound() {
+    let hub = hub().await;
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let direct = hub.user("gmem", ServerRole::Publisher).await;
+    let by_team = hub.user("of-team", ServerRole::Publisher).await;
+    let team = hub.group("team", &[&by_team]).await;
+    let mut people = Vec::new();
+    for user in [&direct, &by_team] {
+        let row = hub.store.user(user.id).await.unwrap().unwrap();
+        let mut with_mail = row.clone();
+        with_mail.email = Some(format!("{}@example.org", user.name));
+        with_mail.email_verified = true;
+        hub.store.update_user(&with_mail).await.unwrap();
+        people.push(hub.principal(&with_mail).await);
+    }
+    let space = hub.space("ingest", &owner, Visibility::Private).await;
+    let rules = [
+        RulePrincipal::User(direct.id),
+        RulePrincipal::Group(team.id),
+    ];
+    for principal in rules {
+        hub.grant(&space, principal, SpaceRole::Collaborator).await;
+    }
+    let recipients = StoreRecipients::new(Arc::new(hub.store.clone()));
+    let given = async || {
+        let row = hub.store.space(space.id).await.unwrap().unwrap();
+        let stored = hub.store.list_access_rules(space.id).await.unwrap();
+        assert_eq!(stored.len(), rules.len());
+        let mut given = Vec::new();
+        for person in &people {
+            let subject = person.subject();
+            let held = access::space_permissions(&subject, &SpaceAccess::of(&row, &stored));
+            let listed = visible_spaces(Who::User(&subject), [(&row, stored.as_slice())]);
+            let opens = hub.auth.cache().user_may_open(person.user.id, space.id);
+            given.push((held.is_empty(), listed.len(), opens.await));
+        }
+        let mut mailed = Vec::new();
+        for role in [MailRole::Collaborators, MailRole::Viewers] {
+            mailed.push(recipients.resolve(space.id, role).await.unwrap().len());
+        }
+        (given, mailed)
+    };
+    let all = (vec![(false, 1, Some(true)); 2], vec![2, 0]);
+    assert_eq!(given().await, all);
+
+    to_a_galaxy(&hub, &space, rules[0]).await;
+    let half = (
+        vec![(true, 0, Some(false)), (false, 1, Some(true))],
+        vec![1, 0],
+    );
+    assert_eq!(given().await, half);
+    testing_galaxies::bind_rule(&hub.store, space.id, rules[1])
+        .await
+        .unwrap();
+    let nothing = (vec![(true, 0, Some(false)); 2], vec![0, 0]);
+    assert_eq!(given().await, nothing);
 }

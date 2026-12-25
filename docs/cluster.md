@@ -389,6 +389,12 @@ drain waits for ever. An instance that crashed counts as left until its
 stop is confirmed, and a held space is freed only when the node has
 nothing of it counted.
 
+During a rolling upgrade a run may belong to a space that a galaxy owns,
+which only a node of the newer release runs. A node that found such a run
+at its start leaves it as it is: the node can be `empty` while the run goes
+on, and the deadline does not stop it. See
+[the upgrade notes](./upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
+
 A drain is one way. A node does not become `active` again; stop it. A
 node that was declared gone while it drained, and rejoins, is `draining`
 from the write that activates it, with the deadline it had, and the row is
