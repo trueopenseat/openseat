@@ -1,17 +1,17 @@
-//! A database of a release that has galaxies, read by this one (piece GX0
-//! of the design of galaxies): what it reads, and that it writes nothing of
-//! a space whose owner is no account.
+//! The schema of galaxies (§11 of the design of galaxies): the upgrade to
+//! it, what the store reads of a galaxy's rows, and that it writes nothing
+//! yet of a space whose owner is no account.
 //!
-//! The cases change the schema by raw SQL, so they take a [`HubStore`] and
-//! need the feature `testing`.
+//! The cases write rows by raw SQL, so they take a [`HubStore`] and need
+//! the feature `testing`.
 
 use super::integrations::{attachment_of, connection, grant_of, integration};
 use super::{T0, alias, bundle, deployment, group, space, user, version};
 use crate::HubStore;
 use crate::model::{
-    AccessRule, Approved, ForeignBundle, Grant, HookRotation, Integration, NEWER_VALUE_NOT_WRITTEN,
-    NotifyCaps, NotifyWait, Output, Owner, Principal, SecretChange, Space, SpaceHook, SpaceKind,
-    SpaceRole, User, Version, note_unknown_owner,
+    AccessRule, Approved, External, ForeignBundle, Grant, HookRotation, Integration,
+    NEWER_VALUE_NOT_WRITTEN, NotifyCaps, NotifyWait, Output, Owner, Principal, SecretChange, Space,
+    SpaceHook, SpaceKind, SpaceRole, User, Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
@@ -19,6 +19,7 @@ use crate::testing_roles;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, UserId};
+use sqlx::error::ErrorKind;
 
 const ELSEWHERE: StoreError = StoreError::SpaceElsewhere;
 
@@ -373,7 +374,7 @@ fn grant_as_stored(viewer: &User, space: &Space, integration: &Integration) -> G
     }
 }
 
-/// What a newer release stores reads as itself or as unknown, never as a
+/// What is stored of galaxies reads as itself or as unknown, never as a
 /// corrupt row.
 pub async fn the_newer_schema_is_read_and_never_corrupt(store: &HubStore) {
     let (ada, bob) = (user("ada"), user("bob"));
@@ -393,9 +394,6 @@ pub async fn the_newer_schema_is_read_and_never_corrupt(store: &HubStore) {
             .unwrap();
     }
 
-    testing_galaxies::add_newer_schema(store).await.unwrap();
-    // Once is enough.
-    testing_galaxies::add_newer_schema(store).await.unwrap();
     let analytics = GalaxyId::new();
     testing_galaxies::insert_galaxy(store, analytics, "analytics")
         .await
@@ -410,7 +408,7 @@ pub async fn the_newer_schema_is_read_and_never_corrupt(store: &HubStore) {
         store,
         "galaxy",
         "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a71",
-        "member",
+        "steward",
         "galaxy.open",
     )
     .await
@@ -507,8 +505,8 @@ pub async fn the_newer_schema_is_read_and_never_corrupt(store: &HubStore) {
     }
     assert_eq!(store.sealed_notifications().await.unwrap().len(), 2);
 
-    // The roles are the six of this release.
-    assert_eq!(store.list_roles().await.unwrap().len(), 6);
+    // The roles are the ten that are seeded, and the one made above.
+    assert_eq!(store.list_roles().await.unwrap().len(), 11);
 }
 
 /// A space with both owners or with none is `Unknown`, and the list with it
@@ -518,7 +516,6 @@ pub async fn an_owner_of_both_kinds_or_none_is_unknown(store: &HubStore) {
     store.insert_user(&ada).await.unwrap();
     let service = integration("github");
     store.insert_integration(&service).await.unwrap();
-    testing_galaxies::add_newer_schema(store).await.unwrap();
     let analytics = GalaxyId::new();
     testing_galaxies::insert_galaxy(store, analytics, "analytics")
         .await
@@ -569,9 +566,9 @@ pub async fn an_owner_of_both_kinds_or_none_is_unknown(store: &HubStore) {
     assert_eq!(store.space(both.id).await.unwrap(), Some(both));
 }
 
-/// Without the new columns and tables every owner is an account, no rule is
-/// bound, and no galaxy has a name.
-pub async fn the_schema_of_today_reads_as_before(store: &HubStore) {
+/// Where no galaxy was made every owner is an account, no rule is bound, and
+/// no galaxy has a name.
+pub async fn a_database_without_galaxies_reads_as_before(store: &HubStore) {
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
     let sales = full(store, &ada, "sales").await;
@@ -634,7 +631,7 @@ pub async fn a_handle_open_before_the_change_reads_after_it(store: &HubStore) {
     let now = written.into_iter().find_map(Result::ok).unwrap();
 
     let second = store.clone();
-    testing_galaxies::add_newer_schema(&second).await.unwrap();
+    testing_galaxies::add_later_columns(&second).await.unwrap();
     let analytics = GalaxyId::new();
     testing_galaxies::insert_galaxy(&second, analytics, "analytics")
         .await
@@ -666,7 +663,6 @@ pub async fn this_release_writes_no_row_of_a_galaxys_space(store: &HubStore) {
     let ingest = full(store, &ada, "ingest").await;
     let odd = full(store, &ada, "odd").await;
     let sales = full(store, &ada, "sales").await;
-    testing_galaxies::add_newer_schema(store).await.unwrap();
     let analytics = GalaxyId::new();
     testing_galaxies::insert_galaxy(store, analytics, "analytics")
         .await
@@ -721,7 +717,6 @@ pub async fn hub_wide_deletes_reach_a_galaxys_space(store: &HubStore) {
     store.put_source(&source).await.unwrap();
     let runs = super::hooks::run_hook(id, &bob, "nightly", "hash-of-bob");
     store.insert_hook(&runs, 10).await.unwrap();
-    testing_galaxies::add_newer_schema(store).await.unwrap();
     let analytics = GalaxyId::new();
     testing_galaxies::insert_galaxy(store, analytics, "analytics")
         .await
@@ -1053,9 +1048,8 @@ fn every_write_method_is_decided_on(called: &[&'static str]) {
     assert_eq!(decided, methods, "a method named twice, or that is none");
 }
 
-/// Hands `space` to the galaxy `analytics`, in the newer schema.
+/// Hands `space` to the galaxy `analytics`.
 async fn given_away(store: &HubStore, space: &Space) -> GalaxyId {
-    testing_galaxies::add_newer_schema(store).await.unwrap();
     let analytics = GalaxyId::new();
     testing_galaxies::insert_galaxy(store, analytics, "analytics")
         .await
@@ -1298,7 +1292,7 @@ pub async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond(s
     testing_galaxies::bind_rule(store, ingest.id, held.principal)
         .await
         .unwrap();
-    testing_roles::insert_raw_role(store, "galaxy", GALAXY_ROLE, "member", "galaxy.open")
+    testing_roles::insert_raw_role(store, "galaxy", GALAXY_ROLE, "steward", "galaxy.open")
         .await
         .unwrap();
     testing_galaxies::write_space_role(store, "galaxy", GALAXY_ROLE, K2)
@@ -1338,7 +1332,6 @@ pub async fn a_notification_recorded_for_another_owner_is_not_written(store: &Hu
     store.insert_user(&ada).await.unwrap();
     let sales = full(store, &ada, "sales").await;
     let id = sales.space.id;
-    testing_galaxies::add_newer_schema(store).await.unwrap();
     let mut wanted = super::notify::notify_of(&sales.space, &ada);
     for kind in ["galaxy", UNKNOWN_KIND] {
         testing_galaxies::write_owner_kind(store, OwnerKindAt::Notify(id), kind)
@@ -1363,7 +1356,7 @@ pub async fn a_notification_recorded_for_another_owner_is_not_written(store: &Hu
         .unwrap();
 }
 
-/// A value only a newer release writes is refused, not dropped: a rule that
+/// A value this release does not write is refused, not dropped: a rule that
 /// lost its bond would give more than was meant (review of A1).
 pub async fn a_value_of_a_newer_release_is_refused_and_not_dropped<S: Store>(store: &S) {
     let refused = StoreError::Invalid(NEWER_VALUE_NOT_WRITTEN);
@@ -1412,4 +1405,298 @@ pub async fn a_value_of_a_newer_release_is_refused_and_not_dropped<S: Store>(sto
     assert_eq!(store.put_grant(&numbered).await, Err(refused));
     assert_eq!(store.grants_of_user(ada.id).await.unwrap(), []);
     store.put_grant(&plain).await.unwrap();
+}
+
+/// Migration 40 on a database of the release before: no row of `spaces`
+/// changes but for the empty `galaxy_id`, no row of any other table is lost
+/// or changed, every rule is unbound, every recorded owner is an account,
+/// and there is no galaxy.
+pub async fn the_upgrade_changes_no_space(store: HubStore, reopen: impl AsyncFnOnce() -> HubStore) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    // One with a version that is active, a run's output that is served, and
+    // a row in every table a space has.
+    let ingest = full(&store, &ada, "ingest").await;
+    let mut active = ingest.space.clone();
+    active.active_version_id = Some(ingest.version.id);
+    store.activate_job_version(&active, None).await.unwrap();
+    assert!(
+        store
+            .publish_output(ingest.output.id, T0 + 4)
+            .await
+            .unwrap()
+    );
+    // One made by another program.
+    let mut report = space("report", &ada);
+    report.external = Some(External {
+        name: "My report".to_owned(),
+        id: 0,
+    });
+    store.insert_space(&report).await.unwrap();
+    let files = bundle(&report, "sha256:report");
+    store.insert_bundle(&files).await.unwrap();
+    store.lock_space(&deployment(&files, &ada)).await.unwrap();
+    // One with a backend.
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    store
+        .record_space_backend(sales.id, "process")
+        .await
+        .unwrap();
+
+    testing_galaxies::undo(&store).await.unwrap();
+    let old = testing_galaxies::schema(&store).await.unwrap();
+    assert!(!old.tables.contains_key("galaxies"));
+    let before = testing_galaxies::rows(&store, &old).await.unwrap();
+    store.close().await;
+    drop(store);
+    let set = |table: &str, column: &str| {
+        let values = &before[&(table.to_owned(), column.to_owned())];
+        values.iter().flatten().count()
+    };
+    assert_eq!(set("spaces", "id"), 3);
+    for column in [
+        "active_version_id",
+        "current_output_id",
+        "external_name",
+        "external_id",
+        "backend",
+    ] {
+        assert!(set("spaces", column) > 0, "no space has a `{column}`");
+    }
+    for table in [
+        "access_rules",
+        "addresses",
+        "deployments",
+        "outputs",
+        "versions",
+    ] {
+        assert!(set(table, "space_id") > 0, "`{table}` is empty");
+    }
+    assert!(set("grants", "owner_id") > 0 && set("space_notify", "owner_id") > 0);
+
+    let store = reopen().await;
+    let after = testing_galaxies::rows(&store, &old).await.unwrap();
+    // The rows these tables gain are the migration's own.
+    let own = ["access_revision", "roles", "schema_migrations"];
+    for ((table, column), values) in &before {
+        if !own.contains(&table.as_str()) {
+            let now = &after[&(table.clone(), column.clone())];
+            assert_eq!(now, values, "the column `{column}` of `{table}` changed");
+        }
+    }
+    assert_eq!(
+        testing_galaxies::broken_references(&store).await.unwrap(),
+        0
+    );
+    let new = testing_galaxies::schema(&store).await.unwrap();
+    let now = testing_galaxies::rows(&store, &new).await.unwrap();
+    let all = |table: &str, column: &str, wanted: &[&str]| {
+        let values = &now[&(table.to_owned(), column.to_owned())];
+        assert!(!values.is_empty(), "`{table}` is empty");
+        for value in values {
+            let value = value.as_deref().unwrap_or("null").trim_matches('\'');
+            assert!(wanted.contains(&value), "`{table}`.`{column}` is {value}");
+        }
+    };
+    all("spaces", "galaxy_id", &["null"]);
+    all("access_rules", "galaxy_bound", &["0", "false"]);
+    all("grants", "owner_kind", &["user"]);
+    all("grants", "control_revision", &["null"]);
+    all("space_notify", "owner_kind", &["user"]);
+    let made: Vec<&String> = new
+        .tables
+        .keys()
+        .filter(|name| !old.tables.contains_key(*name))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            "galaxies",
+            "galaxy_members",
+            "galaxy_volumes",
+            "space_offers",
+            "volume_mounts"
+        ]
+    );
+    for ((table, column), values) in &now {
+        if made.contains(&table) {
+            assert!(values.is_empty(), "`{table}`.`{column}` has rows");
+        }
+    }
+    let indexes: Vec<(&str, Vec<&str>, bool, bool)> = new.tables["spaces"]
+        .indexes
+        .iter()
+        .map(|(name, index)| {
+            (
+                name.as_str(),
+                index.columns.iter().map(String::as_str).collect(),
+                index.unique,
+                index.predicate.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        indexes,
+        [
+            ("spaces_backend", vec!["backend"], false, false),
+            ("spaces_external_id", vec!["external_id"], true, false),
+            (
+                "spaces_galaxy_external_name",
+                vec!["galaxy_id", "external_name"],
+                true,
+                true
+            ),
+            ("spaces_galaxy_id", vec!["galaxy_id"], false, false),
+            (
+                "spaces_owner_external_name",
+                vec!["owner_id", "external_name"],
+                true,
+                true
+            ),
+            ("spaces_owner_id", vec!["owner_id"], false, false),
+        ]
+    );
+    // And the store reads them.
+    for made in [&ingest.space, &report, &sales] {
+        let read = store.space(made.id).await.unwrap().unwrap();
+        assert_eq!(read.owner, Owner::User(ada.id), "{}", made.name);
+    }
+}
+
+/// A space has an account or a galaxy for its owner: the database refuses
+/// both and neither, and the store writes no other owner than an account.
+pub async fn a_space_has_exactly_one_owner(store: &HubStore) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let analytics = GalaxyId::new();
+    testing_galaxies::insert_galaxy(store, analytics, "analytics")
+        .await
+        .unwrap();
+    let (person, galaxy) = ((Some(ada.id), None), (None, Some(analytics)));
+    let wrong = [(Some(ada.id), Some(analytics)), (None, None)];
+    for owners in wrong {
+        assert_eq!(
+            testing_galaxies::insert_raw_space(store, "odd", owners, None).await,
+            Err(ErrorKind::CheckViolation),
+            "inserted with {owners:?}"
+        );
+    }
+    let mine = testing_galaxies::insert_raw_space(store, "mine", person, None)
+        .await
+        .unwrap();
+    let theirs = testing_galaxies::insert_raw_space(store, "theirs", galaxy, None)
+        .await
+        .unwrap();
+    for id in [mine, theirs] {
+        for owners in wrong {
+            assert_eq!(
+                testing_galaxies::update_raw_owners(store, id, owners).await,
+                Err(ErrorKind::CheckViolation),
+                "updated to {owners:?}"
+            );
+        }
+    }
+    // One owner may become the other.
+    testing_galaxies::update_raw_owners(store, mine, galaxy)
+        .await
+        .unwrap();
+    testing_galaxies::update_raw_owners(store, theirs, person)
+        .await
+        .unwrap();
+    // A galaxy that is not there owns nothing.
+    assert_eq!(
+        testing_galaxies::update_raw_owners(store, mine, (None, Some(GalaxyId::new()))).await,
+        Err(ErrorKind::ForeignKeyViolation)
+    );
+    // The store's own check, for an owner that is no account.
+    for owner in [Owner::Galaxy(analytics), Owner::Unknown] {
+        let mut made = space("made", &ada);
+        made.owner = owner;
+        assert!(
+            matches!(store.insert_space(&made).await, Err(StoreError::Invalid(_))),
+            "{owner:?}"
+        );
+        let mut read = store.space(theirs).await.unwrap().unwrap();
+        read.owner = owner;
+        assert!(
+            matches!(store.update_space(&read).await, Err(StoreError::Invalid(_))),
+            "{owner:?}"
+        );
+    }
+    assert_eq!(store.space_by_name("made").await.unwrap(), None);
+}
+
+/// The four galaxy roles that the migration seeds are those of the
+/// catalogue (GX-10).
+pub async fn the_seeded_galaxy_roles_are_the_catalogues(store: &HubStore) {
+    use crate::model::RolePerms;
+    use openseat_types::permissions::{RoleKind, SEEDED};
+    let mut listed = store.list_roles().await.unwrap();
+    listed.retain(|row| row.kind == RoleKind::Galaxy);
+    let names: Vec<&str> = listed.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["admin", "member", "owner", "publisher"]);
+    for row in &listed {
+        let key = row.key.as_str();
+        let of = openseat_types::permissions::seeded(RoleKind::Galaxy, key).unwrap();
+        assert_eq!(row.name, of.key);
+        assert_eq!(row.permissions.set(RoleKind::Galaxy), of.perms, "{key}");
+        assert_eq!(row.permissions == RolePerms::All, of.locked, "{key}");
+        assert_eq!(row.space_role.as_deref(), of.space_role, "{key}");
+        assert_eq!((row.locked, row.seeded), (of.locked, true), "{key}");
+        assert_eq!((&row.reach, &row.every_space), (&None, &None), "{key}");
+        assert_eq!(row.revision, 1, "{key}");
+        assert!(row.created_at > 0 && row.created_at == row.updated_at);
+        assert!(!row.description.is_empty(), "{key}");
+        let stored = testing_roles::raw_permissions(store, "galaxy", key)
+            .await
+            .unwrap();
+        assert_eq!(stored, row.permissions.to_stored(), "{key}");
+        let read = store.role(RoleKind::Galaxy, key).await.unwrap();
+        assert_eq!(read.as_ref(), Some(row));
+    }
+    let of_catalogue = SEEDED.iter().filter(|r| r.kind == RoleKind::Galaxy).count();
+    assert_eq!(listed.len(), of_catalogue);
+    // Only a galaxy role gives a space role.
+    for row in store.list_roles().await.unwrap() {
+        assert_eq!(row.space_role.is_some(), row.kind == RoleKind::Galaxy);
+    }
+    // The roles changed once more after migration 39 made them.
+    assert_eq!(store.access_revision().await.unwrap(), 2);
+}
+
+/// The name that a program knows a space by is one owner's: it is free in
+/// another galaxy and for an account, and taken in the same galaxy. The
+/// empty name is no name.
+pub async fn a_name_of_a_connect_item_is_free_in_another_galaxy(store: &HubStore) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let (one, two) = (GalaxyId::new(), GalaxyId::new());
+    for (id, name) in [(one, "analytics"), (two, "finance")] {
+        testing_galaxies::insert_galaxy(store, id, name)
+            .await
+            .unwrap();
+    }
+    let in_one = (None, Some(one));
+    let in_two = (None, Some(two));
+    let of_ada = (Some(ada.id), None);
+    let mut number = 100;
+    let mut insert = async |owners, external: &str| {
+        number += 1;
+        let name = format!("item-{number}");
+        testing_galaxies::insert_raw_space(store, &name, owners, Some((external, number)))
+            .await
+            .map(|_| ())
+    };
+    for owners in [in_one, in_two, of_ada] {
+        assert_eq!(insert(owners, "Report").await, Ok(()));
+        assert_eq!(
+            insert(owners, "Report").await,
+            Err(ErrorKind::UniqueViolation),
+            "twice for {owners:?}"
+        );
+        for _ in 0..2 {
+            assert_eq!(insert(owners, "").await, Ok(()), "{owners:?}");
+        }
+    }
 }

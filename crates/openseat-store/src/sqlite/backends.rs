@@ -95,8 +95,8 @@ async fn sync_in(
     Ok(clashes)
 }
 
-/// The ids of the spaces that no account owns, as a JSON list: they are a
-/// newer release's to place, with their versions and environments.
+/// The ids of the spaces that no account owns, as a JSON list: this
+/// release places none of them, nor their versions and environments.
 async fn elsewhere_in(conn: &mut SqliteConnection) -> StoreResult<String> {
     let owners = fetch_list(sqlx::query("SELECT * FROM spaces"), &mut *conn, |row| {
         Ok((get::<String>(row, "id")?, super::spaces::owner_from(row)?))

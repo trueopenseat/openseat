@@ -12,6 +12,7 @@ use openseat_store::model::{
 };
 use openseat_store::postgres::{LOCK_PLACEMENT, PgStore, Point};
 use openseat_store::repo::{LeaseRepo, MemberRepo, PlacementRepo, SpaceRepo, UserRepo};
+use openseat_store::testing_galaxies::UNDO_ON_POSTGRES;
 use openseat_types::id::{SpaceId, VersionId};
 use sqlx::postgres::PgConnection;
 use std::time::Duration;
@@ -1038,6 +1039,10 @@ async fn the_open_rows_before_migration_37_count_their_pods_memory() {
     store.close().await;
     drop(store);
     let mut admin = case.admin().await;
+    sqlx::raw_sql(UNDO_ON_POSTGRES)
+        .execute(&mut admin)
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "DROP TABLE roles; DROP TABLE access_revision; \
          ALTER TABLE groups DROP COLUMN server_role; \

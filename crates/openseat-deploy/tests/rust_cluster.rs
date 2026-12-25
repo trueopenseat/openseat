@@ -84,8 +84,8 @@ async fn rust_space(hub: &Hub, name: &str, content_type: &str) -> SpaceId {
 
 #[test]
 fn the_serial_that_knows_rust_is_never_after_this_release() {
-    // The release step freezes `RUST_KINDS_SERIAL` as a number; this only
-    // says it never passes `SERIAL`.
+    // `RUST_KINDS_SERIAL` is frozen as a number, which `openseat-types`
+    // tests; this only says it never passes `SERIAL`.
     #[allow(clippy::assertions_on_constants)]
     {
         assert!(RUST_KINDS_SERIAL <= SERIAL);

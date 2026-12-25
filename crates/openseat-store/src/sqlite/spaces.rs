@@ -1,8 +1,8 @@
 //! `spaces`, `access_rules` and `secrets`.
 
 use super::{
-    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, get_added, map_error, parsed,
-    parsed_opt, repeated_insert,
+    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
+    repeated_insert,
 };
 use crate::model::{
     AccessRule, BackendFacts, External, Millis, Owner, Principal, Secret, SecretChange, Space,
@@ -31,11 +31,10 @@ pub(super) fn kind_text(space: &Space) -> &'static str {
     }
 }
 
-/// The owner a space's row holds. The column `galaxy_id` is a newer
-/// release's: without it every owner is an account.
+/// The owner a space's row holds: its account or its galaxy.
 pub(super) fn owner_from(row: &SqliteRow) -> StoreResult<Owner> {
     let owner: Option<String> = get(row, "owner_id")?;
-    let galaxy: Option<String> = get_added(row, "galaxy_id")?;
+    let galaxy: Option<String> = get(row, "galaxy_id")?;
     Owner::from_columns(owner.as_deref(), galaxy.as_deref())
         .ok_or_else(|| corrupt("owner_id", owner.or(galaxy).as_deref().unwrap_or_default()))
 }
@@ -433,16 +432,6 @@ impl SpaceRepo for SqliteStore {
     }
 
     async fn galaxy_name(&self, id: GalaxyId) -> StoreResult<Option<String>> {
-        // The table is a newer release's.
-        let there: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'galaxies'",
-        )
-        .fetch_one(&self.readers)
-        .await
-        .map_err(map_error)?;
-        if there == 0 {
-            return Ok(None);
-        }
         fetch_opt(
             sqlx::query("SELECT name FROM galaxies WHERE id = ?").bind(id.to_string()),
             &self.readers,
@@ -747,8 +736,7 @@ fn access_rule_from(row: &SqliteRow) -> StoreResult<AccessRule> {
             _ => return Err(corrupt("principal_kind", &kind)),
         },
         role: SpaceRole::from_stored(&get::<String>(row, "role")?),
-        // A column of a newer release.
-        galaxy_bound: get_added(row, "galaxy_bound")?.unwrap_or(false),
+        galaxy_bound: get(row, "galaxy_bound")?,
     })
 }
 

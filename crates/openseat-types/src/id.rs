@@ -102,6 +102,8 @@ uuid_id! {
     RebuildId;
     /// A galaxy: what owns spaces that are no account's (galaxies, GX-5).
     GalaxyId;
+    /// A member of a galaxy: a user or a group with a role (galaxies, GX-8).
+    GalaxyMemberId;
     /// A volume of a galaxy (galaxies, GX-23).
     VolumeId;
 }

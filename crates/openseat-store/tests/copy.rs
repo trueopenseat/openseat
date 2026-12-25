@@ -505,10 +505,10 @@ mod on_postgres {
             all
         };
         let want = sqlite_roles(raw).await;
-        assert_eq!(want.0.len(), 7);
+        assert_eq!(want.0.len(), 11);
         assert_eq!(want.1, 7);
 
-        // To the target, which seeded its own six roles and its revision.
+        // To the target, which seeded its own ten roles and its revision.
         let (made, target) = fresh(server).await;
         copy_into(&source, &target).await.unwrap();
         every_table_has_the_source_s_rows(&source, &made).await;
@@ -540,6 +540,229 @@ mod on_postgres {
             .await
             .unwrap();
         assert_eq!(sqlite_roles(back).await, want);
+    }
+
+    /// A galaxy, its members (a user and a group), its volume, the mount of
+    /// it, an offer, and a space, a rule, a grant, a notification and a role
+    /// with something in every column that migration 40 added.
+    async fn with_galaxies(path: &Path) -> openseat_types::id::GalaxyId {
+        use openseat_store::HubStore;
+        use openseat_store::conformance::integrations::{grant_of, integration};
+        use openseat_store::conformance::{group, notify, space, user};
+        use openseat_store::model::{AccessRule, Grant, NotifyWait, Owner, Principal, SpaceRole};
+        use openseat_store::repo::*;
+        use openseat_store::testing_galaxies::{self, OwnerKindAt};
+        use openseat_types::id::{GalaxyId, GalaxyMemberId, VolumeId};
+        use sqlx::Connection;
+        let store = HubStore::from(SqliteStore::open(path, NOW).await.unwrap());
+        let (ada, bob) = (user("ada"), user("bob"));
+        store.insert_user(&ada).await.unwrap();
+        store.insert_user(&bob).await.unwrap();
+        let team = group("team");
+        store.insert_group(&team).await.unwrap();
+        let (ingest, sales) = (space("ingest", &ada), space("sales", &ada));
+        for made in [&ingest, &sales] {
+            store.insert_space(made).await.unwrap();
+        }
+        let rule = AccessRule {
+            created_at: 5,
+            space_id: ingest.id,
+            principal: Principal::User(bob.id),
+            role: SpaceRole::Viewer,
+            galaxy_bound: false,
+        };
+        store.put_access_rule(&rule).await.unwrap();
+        store
+            .put_notify(&notify::notify_of(&ingest, &ada), 0, NotifyWait::Keep)
+            .await
+            .unwrap();
+        let service = integration("github");
+        store.insert_integration(&service).await.unwrap();
+        let analytics = GalaxyId::new();
+        testing_galaxies::insert_galaxy(&store, analytics, "analytics")
+            .await
+            .unwrap();
+        testing_galaxies::give_to_galaxy(&store, ingest.id, analytics)
+            .await
+            .unwrap();
+        testing_galaxies::bind_rule(&store, ingest.id, rule.principal)
+            .await
+            .unwrap();
+        testing_galaxies::write_owner_kind(&store, OwnerKindAt::Notify(ingest.id), "galaxy")
+            .await
+            .unwrap();
+        let grant = Grant {
+            owner: Owner::Galaxy(analytics),
+            control_revision: Some(4),
+            ..grant_of(&bob, &ingest, &service)
+        };
+        testing_galaxies::insert_grant(&store, &grant)
+            .await
+            .unwrap();
+        store.close().await;
+        drop(store);
+        let url = format!("sqlite://{}", path.display());
+        let mut raw = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for (kind, id, role, direct) in [
+            ("user", ada.id.to_string(), "owner", 1),
+            ("group", team.id.to_string(), "member", 0),
+        ] {
+            sqlx::query(
+                "INSERT INTO galaxy_members (id, created_at, updated_at, revision, galaxy_id,
+                    principal_kind, principal_id, role, direct_owner)
+                 VALUES (?, 1, 2, 3, ?, ?, ?, ?, ?)",
+            )
+            .bind(GalaxyMemberId::new().to_string())
+            .bind(analytics.to_string())
+            .bind(kind)
+            .bind(id)
+            .bind(role)
+            .bind(direct)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        }
+        let volume = VolumeId::new().to_string();
+        sqlx::query(
+            "INSERT INTO galaxy_volumes (id, created_at, updated_at, revision, galaxy_id, name,
+                kind, backend, quota_bytes, method, shared_writers, state, group_id, project_id,
+                used_bytes, unshared_files, measured_at, delete_after)
+             VALUES (?, 1, 2, 3, ?, 'data', 'podman', 'containers', 1024, 'hard', 1, 'ready',
+                70001, 7, 512, 2, 9, 10)",
+        )
+        .bind(&volume)
+        .bind(analytics.to_string())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_mounts (volume_id, space_id, created_at, updated_at, revision,
+                path, read_only)
+             VALUES (?, ?, 1, 2, 3, '/data', 1)",
+        )
+        .bind(&volume)
+        .bind(ingest.id.to_string())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO space_offers (space_id, created_at, updated_at, revision, to_user,
+                by_user, expires_at)
+             VALUES (?, 1, 2, 3, ?, ?, 99)",
+        )
+        .bind(sales.id.to_string())
+        .bind(bob.id.to_string())
+        .bind(ada.id.to_string())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO roles (kind, key, name, permissions, space_role, locked, seeded,
+                revision, created_at, updated_at)
+             VALUES ('galaxy', ?, 'reader', 'galaxy.open', 'viewer', 0, 0, 1, 1, 1)",
+        )
+        .bind(K2)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        raw.close().await.unwrap();
+        analytics
+    }
+
+    /// The five tables of galaxies and the columns that migration 40 added
+    /// go to PostgreSQL and come back with every value (§11).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_takes_galaxies_along() {
+        use openseat_store::model::Owner;
+        use openseat_store::repo::SpaceRepo;
+        let Some(server) = server("a_copy_takes_galaxies_along").await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let analytics = with_galaxies(&source).await;
+
+        let (made, target) = fresh(server).await;
+        let copied = copy_into(&source, &target).await.unwrap();
+        every_table_has_the_source_s_rows(&source, &made).await;
+        let rows: Vec<(&str, u64)> = copied
+            .tables
+            .iter()
+            .map(|(name, digest)| (*name, digest.rows))
+            .filter(|(name, _)| {
+                name.starts_with("galax") || ["space_offers", "volume_mounts"].contains(name)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("galaxies", 1),
+                ("galaxy_members", 2),
+                ("galaxy_volumes", 1),
+                ("space_offers", 1),
+                ("volume_mounts", 1),
+            ]
+        );
+        // The new columns of the tables of before, read on the target.
+        let mut admin = made.admin().await;
+        type Row = (Option<String>, bool, String, Option<i64>, String);
+        let found: Vec<Row> = sqlx::query_as(
+            "SELECT s.galaxy_id, a.galaxy_bound, g.owner_kind, g.control_revision, n.owner_kind
+             FROM spaces s JOIN access_rules a ON a.space_id = s.id
+                JOIN grants g ON g.space_id = s.id JOIN space_notify n ON n.space_id = s.id",
+        )
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
+        let galaxy = "galaxy".to_owned();
+        assert_eq!(
+            found,
+            [(
+                Some(analytics.to_string()),
+                true,
+                galaxy.clone(),
+                Some(4),
+                galaxy
+            )]
+        );
+        let given: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT name, space_role FROM roles WHERE kind = 'galaxy' ORDER BY 1")
+                .fetch_all(&mut admin)
+                .await
+                .unwrap();
+        let given: Vec<(&str, Option<&str>)> = given
+            .iter()
+            .map(|(name, role)| (name.as_str(), role.as_deref()))
+            .collect();
+        assert_eq!(
+            given,
+            [
+                ("admin", Some("owner")),
+                ("member", Some("viewer")),
+                ("owner", Some("owner")),
+                ("publisher", Some("viewer")),
+                ("reader", Some("viewer")),
+            ]
+        );
+        // Each flag is the flag it was.
+        let flags: (bool, bool, bool) = sqlx::query_as(
+            "SELECT (SELECT direct_owner FROM galaxy_members WHERE principal_kind = 'user'),
+                (SELECT shared_writers FROM galaxy_volumes), (SELECT read_only FROM volume_mounts)",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        assert_eq!(flags, (true, true, true));
+
+        // And back to a new SQLite file.
+        let place = dir.path().join("back.db");
+        copy_back(&target, &place).await.unwrap();
+        target.close().await;
+        assert_eq!(digests(&place).await, digests(&source).await);
+        let back = SqliteStore::open(&place, NOW).await.unwrap();
+        let owner = back.space_by_name("ingest").await.unwrap().unwrap().owner;
+        assert_eq!(owner, Owner::Galaxy(analytics));
+        back.close().await;
     }
 
     /// C51, the store's part of the [5.1-D2] line: every database of the

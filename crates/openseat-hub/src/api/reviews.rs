@@ -2357,6 +2357,10 @@ async fn reach_of(app: &App, role: &RoleRow) -> Result<Reach, Error> {
     };
     let mut named_by = Vec::new();
     for (kind, key) in held.named_by {
+        // GX1: B6 tells of the galaxy roles that give it.
+        if kind != RoleKind::Server {
+            continue;
+        }
         if let Some(row) = app.store.role(kind, &key).await? {
             named_by.push((row.name, row.key));
         }
@@ -6838,6 +6842,7 @@ mod tests {
             permissions: openseat_store::model::RolePerms::Set(Default::default()),
             reach: None,
             every_space: None,
+            space_role: None,
             locked: false,
             seeded: false,
             revision,

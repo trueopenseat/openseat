@@ -482,6 +482,7 @@ fn schema_version(db: &TestDatabase) -> i64 {
 /// (22) and the members' tables (21). The schema is as the release before
 /// left it, at migration 20.
 fn back_to_the_release_before(db: &TestDatabase) {
+    as_administrator(db, openseat_store::testing_galaxies::UNDO_ON_POSTGRES);
     as_administrator(
         db,
         "DROP TABLE roles; DROP TABLE access_revision; ALTER TABLE groups DROP COLUMN server_role; DELETE FROM schema_migrations WHERE number = 39; DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;

@@ -12,11 +12,12 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
-/// Undoes the migrations from the thirty-eighth (the lock's row) down to
+/// Undoes the migrations from the fortieth (galaxies) down to
 /// the thirty-second (the mark of a told end), and the
 /// thirty-first (webhooks W1): the hooks and the notification go; then
 /// [`UNDO_30`].
-const UNDO_31: [&str; 30] = [
+const UNDO_31: [&str; 31] = [
+    openseat_store::testing_galaxies::UNDO_ON_SQLITE,
     "DROP TABLE roles",
     "DROP TABLE access_revision",
     "ALTER TABLE groups DROP COLUMN server_role",
