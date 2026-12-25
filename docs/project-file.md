@@ -130,7 +130,7 @@ The R types take `r = "4.3"` in the same way.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `command` | list of text | unset | Replaces the launch command of the content type's plan. Not an empty list. Refused with `plan.limit_exceeded` where the operator set `limits.allow_launch_override = false`. |
+| `command` | list of text | unset | Replaces the launch command of the content type's plan. Not an empty list. Refused with `plan.limit_exceeded` where the operator set `limits.allow_launch_override = false`. For a version that [brings a finished program](./content-types.md#rust), the first word must be the checked copy, `{env}/bin/<name>`; arguments may follow it. In a project file another command fails the deployment with `plan.invalid_project_file`; in a change of the settings, or a rollback that keeps them, it is refused with `settings.invalid`. |
 | `env` | table of text | empty | Variables for every instance. |
 
 A variable name is made of letters, digits and `_`, and does not begin with a

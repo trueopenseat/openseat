@@ -835,8 +835,8 @@ brings a finished program instead of source, and one of these:
 HTTP 409. Fault: operator.
 
 A node of the cluster runs a release that cannot build or start this
-content: Rust, or a program you bring. Finish the rolling upgrade, so that every node runs the new
-release, and deploy again.
+content: Rust, or a program you bring. Finish the rolling upgrade, so that
+every node runs the new release, and deploy again.
 
 ### `plan.mode_unsupported`
 

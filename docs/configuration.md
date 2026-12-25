@@ -590,8 +590,10 @@ the switch on, the account that deploys it still needs the permission
 | `allow_binary` | boolean | `false` | Whether a publisher may bring a finished program. With `false` nobody may, whatever their role. It is not about programs the Hub builds from source. |
 | `binary_max_size` | size | `"256MiB"` | The largest program that is accepted. When the table is changed from the defaults, it must be from `"1MiB"` to `limits.bundle_size`. |
 
-The switch is about the setting `[runtime] binary` of a project, and about an
-operator's content type that brings such a program. It does not search bundles:
+The switch is about the setting `[runtime] binary` of a project of the built-in
+types `rust` and `script-rust`, and about an operator's content type whose plan
+brings such a program. A setting of another type that happens to be named
+`binary` is not meant. The switch does not search bundles:
 it says nothing about a program that a script of a bundle starts, or that a
 Python or R package contains.
 

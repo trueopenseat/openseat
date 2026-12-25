@@ -347,7 +347,11 @@ A Rust web program, built by Cargo from `Cargo.lock`.
     with `.`. The Hub checks the file and does not build it. The operator must
     allow such programs, and your role too: see
     [`binary.not_allowed`](./troubleshooting.md#binarynot_allowed). They run
-    on a `systemd` or `process` backend only.
+    on a `systemd` or `process` backend only. A `[launch] command` of your
+    own must begin with `{env}/bin/hello` too, and may add arguments. The Hub
+    checks the program file only: libraries or other files that the program
+    loads from its bundle, for example through `LD_PRELOAD` in
+    `[launch] env`, are not checked.
 *   **Readiness:** `GET /` every 500 milliseconds until the answer is 200,
     204, 301, 302, 303, 307, 308, 401, 403 or 404. With `health`, that path
     must answer 200, and is checked every 10 seconds while the instance
