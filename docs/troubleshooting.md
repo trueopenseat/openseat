@@ -568,7 +568,8 @@ still allowed.
 
 HTTP 409. Fault: caller.
 
-The name of the space, user or group is in use, or a space name is reserved.
+The name of the space, user, group or galaxy is in use, or a space name is
+reserved.
 Choose another name. For a space, change `[space] name` in `openseat.toml`.
 A group name that the `group_map` of a sign-in provider yields belongs to
 that provider, whether the group exists yet or not.
