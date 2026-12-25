@@ -2138,13 +2138,37 @@ def stopped(pid):
             return None
         time.sleep(0.0002)
     return False
+def shown(pid, name, fd):
+    # The command of the process, and whether the open file is the memory of
+    # that program. The process may just be going from one program to the
+    # next: its command is empty for a moment then, and the file stays with
+    # the memory it was opened on. So the process is asked once it has
+    # stopped, and what the file shows must be what the process has now.
+    command = b""
+    if not stopped(pid):
+        return command, False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            command = f.read()
+        if name == "mem":
+            # The field `arg_start`: where the command is in its memory.
+            with open(f"/proc/{pid}/stat") as f:
+                start = int(f.read().rsplit(")", 1)[1].split()[45])
+            now, held = command, os.pread(fd, len(command), start)
+        else:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                now = f.read()
+            held = os.pread(fd, len(now), 0)
+    except OSError:
+        return command, False
+    return command, now != b"" and held == now
 def look(pid):
     # Whether the process is an application, which is no longer looked at.
     if stopped(pid) is False:
         return False
     for name, flags in (("mem", os.O_RDWR), ("environ", os.O_RDONLY)):
         try:
-            os.close(os.open(f"/proc/{pid}/{name}", flags))
+            fd = os.open(f"/proc/{pid}/{name}", flags)
         except OSError as e:
             if e.errno not in (errno.EACCES, errno.ENOENT):
                 print(name, "ODD", e.errno, flush=True)
@@ -2155,10 +2179,12 @@ def look(pid):
                 return False
             print(name, "refused", flush=True)
             continue
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            command = f.read()
+        try:
+            command, its_own = shown(pid, name, fd)
+        finally:
+            os.close(fd)
         # The application is the shell; anything else is the way there.
-        if command.startswith(b"/bin/sh\0"):
+        if its_own and command.startswith(b"/bin/sh\0"):
             print("application", flush=True)
             return True
         print(name, "TAKEN", command, flush=True)
