@@ -190,11 +190,12 @@ impl DbRead {
                 .await
                 .map_err(|e| e.to_string());
         }
-        let found = crate::api::versions::serve_uploaded(self.store()?, || ()).await;
+        use openseat_store::repo::DeploymentRepo;
+        let found = self.store()?.list_serving_uploaded().await;
         Ok(found
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|serves| serves.space.name.to_string())
+            .map(|serves| serves.space.to_string())
             .collect())
     }
 

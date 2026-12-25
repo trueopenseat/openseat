@@ -21,7 +21,7 @@ use openseat_types::id::{
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::permissions::{Kind as PermKind, Perm, PermSet, RoleKind};
-use openseat_types::plan::VersionPlan;
+use openseat_types::plan::{EnvironmentPlan, VersionPlan};
 pub use openseat_types::podman::StoredUid;
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
@@ -1423,6 +1423,30 @@ pub struct Change {
     /// was not recorded (DB-31 (4)). Kept with the row, so it is read after
     /// a restart and from another member.
     pub note: Option<String>,
+}
+
+/// A space whose active version is a program that its publisher uploaded and
+/// a Hub checked, with what is said of that version.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServesUploaded {
+    pub space_id: SpaceId,
+    pub space: SpaceName,
+    pub version_id: VersionId,
+    pub number: i64,
+    /// When the version was made.
+    pub created_at: Millis,
+    pub plan: VersionPlan,
+}
+
+/// Whether the plan brings an uploaded program that a Hub checked.
+pub(crate) fn brings_checked_upload(plan: &VersionPlan) -> bool {
+    matches!(
+        plan.environment(),
+        Some(EnvironmentPlan::PrebuiltBinary {
+            checked: Some(_),
+            ..
+        })
+    )
 }
 
 /// A version: a bundle with its stored plan, environment and settings.

@@ -5,12 +5,11 @@ use super::{ApiResult, Caller, Json, Query, accepted, not_found, ok, page};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_store::HubStore;
 use openseat_store::model;
-use openseat_store::repo::{DeploymentRepo, IntegrationRepo, SpaceRepo, StoreResult};
+use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
 use openseat_types::api::versions::{ActivateVersion, Program, Version};
 use openseat_types::api::{PageQuery, Timestamp};
-use openseat_types::plan::EnvironmentPlan;
+use openseat_types::plan::{EnvironmentPlan, VersionPlan};
 use std::sync::Arc;
 
 pub async fn list(
@@ -134,51 +133,28 @@ pub fn program_of(version: &model::Version) -> Option<Program> {
         EnvironmentPlan::RustCargo { .. } => Some(Program::Built {
             toolchain: interpreter_of(version).map(str::to_owned),
         }),
-        EnvironmentPlan::PrebuiltBinary { checked, .. } => {
-            let found = checked.clone()?;
-            Some(Program::Uploaded {
-                sha256: found.sha256,
-                size: found.size,
-                arch: found.arch,
-                linking: found.linking,
-                glibc: found.glibc,
-            })
-        }
+        EnvironmentPlan::PrebuiltBinary { .. } => uploaded_of(&version.plan),
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => None,
     }
 }
 
-/// A space whose active version is an uploaded program.
-pub struct Serves {
-    pub space: model::Space,
-    pub version: model::Version,
-    pub program: Program,
-}
-
-/// The spaces whose active version is an uploaded program, by name. The
-/// active version of every space is read for it: `progress` is called after
-/// each.
-pub async fn serve_uploaded(store: &HubStore, progress: impl Fn()) -> StoreResult<Vec<Serves>> {
-    let mut found = Vec::new();
-    for space in store.list_spaces().await? {
-        progress();
-        let Some(id) = space.active_version_id else {
-            continue;
-        };
-        // Gone meanwhile: another one serves, or the space is deleted.
-        let Some(version) = store.version(id).await? else {
-            continue;
-        };
-        if let Some(program @ Program::Uploaded { .. }) = program_of(&version) {
-            found.push(Serves {
-                space,
-                version,
-                program,
-            });
-        }
-    }
-    found.sort_by(|a, b| a.space.name.cmp(&b.space.name));
-    Ok(found)
+/// What the Hub found of the uploaded program of the plan, if it brings one
+/// that was checked.
+pub fn uploaded_of(plan: &VersionPlan) -> Option<Program> {
+    let EnvironmentPlan::PrebuiltBinary {
+        checked: Some(found),
+        ..
+    } = plan.environment()?
+    else {
+        return None;
+    };
+    Some(Program::Uploaded {
+        sha256: found.sha256.clone(),
+        size: found.size,
+        arch: found.arch.clone(),
+        linking: found.linking.clone(),
+        glibc: found.glibc.clone(),
+    })
 }
 
 /// The image a version runs on (stage 4.3): its id, and the name its row

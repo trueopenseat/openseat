@@ -44,7 +44,7 @@ use crate::model::{
 };
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
-use crate::model::{RoleRow, RoleUse, Written};
+use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -1292,6 +1292,19 @@ pub trait DeploymentRepo: Send + Sync {
         space: SpaceId,
         number: i64,
     ) -> impl Future<Output = StoreResult<Option<Version>>> + Send;
+    /// The spaces whose active version is a program that its publisher
+    /// uploaded and a Hub checked, by name: one read of the database,
+    /// whatever the number of spaces. A plan of a later release that this
+    /// one cannot read is not among them.
+    fn list_serving_uploaded(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<ServesUploaded>>> + Send;
+    /// The deployment that made the version: the first that names it.
+    /// `None` when no deployment names it any more.
+    fn deployment_of_version(
+        &self,
+        version: VersionId,
+    ) -> impl Future<Output = StoreResult<Option<Deployment>>> + Send;
     /// The versions of a space, newest first.
     fn list_versions(
         &self,

@@ -2,7 +2,7 @@
 
 use super::meta::meta_of;
 use super::status_reads::{Probe, Reads, Role, Slot, Slow, Staging};
-use super::versions::{Serves, serve_uploaded};
+use super::versions::uploaded_of;
 use super::{ApiResult, Caller, Query, ok, page};
 use crate::state::{App, has_protection};
 use axum::extract::State;
@@ -10,7 +10,7 @@ use axum::response::Response;
 use openseat_exec::env::Platform;
 use openseat_exec::{Capabilities, Established};
 use openseat_store::HubStore;
-use openseat_store::model::Version;
+use openseat_store::model::ServesUploaded;
 use openseat_store::repo::{DeploymentRepo, UserRepo};
 use openseat_types::api::admin::{
     AdminStatus, BackendStatus, DatabaseStatus, HeldEnvironment, HostBudget, NodeStatus,
@@ -18,7 +18,7 @@ use openseat_types::api::admin::{
 };
 use openseat_types::api::{Page, PageQuery, Timestamp};
 use openseat_types::config::Protection;
-use openseat_types::id::{SpaceName, UserId};
+use openseat_types::id::{SpaceName, UserId, VersionId};
 use openseat_types::permissions::{Perm, ScopeGrant};
 use openseat_types::plan::PLAN_VERSION;
 use openseat_types::units::ByteSize;
@@ -389,22 +389,26 @@ pub async fn binaries(
     caller: Caller,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    let serve = serve_uploaded(&app.store, || ()).await?;
+    let serve = app.store.list_serving_uploaded().await?;
     let serve = Reader::of(&caller).opens(&app, serve).await?;
     let found = page(
         serve,
-        |s| s.space.name.to_string(),
+        |s| s.space.to_string(),
         query.after.as_deref(),
         query.limit,
     )?;
     let mut items = Vec::with_capacity(found.items.len());
     for serves in found.items {
+        // The store lists no other.
+        let Some(program) = uploaded_of(&serves.plan) else {
+            continue;
+        };
         items.push(UploadedProgram {
-            version: u32::try_from(serves.version.number).unwrap_or(u32::MAX),
-            deployed_by: deployed_by(&app, &serves.version).await?,
-            deployed_at: Timestamp::from_millis(serves.version.created_at),
-            space: serves.space.name,
-            program: serves.program,
+            version: u32::try_from(serves.number).unwrap_or(u32::MAX),
+            deployed_by: deployed_by(&app, serves.version_id).await?,
+            deployed_at: Timestamp::from_millis(serves.created_at),
+            space: serves.space,
+            program,
         });
     }
     Ok(ok(&Page {
@@ -415,22 +419,11 @@ pub async fn binaries(
 
 /// The name of the account whose deployment made the version. `None` when
 /// the deployment is no longer kept, or the account is gone.
-async fn deployed_by(app: &App, version: &Version) -> ApiResult<Option<String>> {
-    const AT_ONCE: u32 = 100;
-    let mut before = None;
-    loop {
-        let rows = app
-            .store
-            .list_deployments(version.space_id, before, AT_ONCE)
-            .await?;
-        if let Some(row) = rows.iter().find(|row| row.version_id == Some(version.id)) {
-            return Ok(app.store.user(row.user_id).await?.map(|user| user.name));
-        }
-        before = rows.last().map(|row| row.id);
-        if before.is_none() {
-            return Ok(None);
-        }
-    }
+async fn deployed_by(app: &App, version: VersionId) -> ApiResult<Option<String>> {
+    let Some(made) = app.store.deployment_of_version(version).await? else {
+        return Ok(None);
+    };
+    Ok(app.store.user(made.user_id).await?.map(|user| user.name))
 }
 
 /// Whose answer it is, where it names spaces: the account, and what its
@@ -452,9 +445,9 @@ impl Reader {
     async fn opens(
         &self,
         app: &App,
-        serve: Vec<Serves>,
-    ) -> Result<Vec<Serves>, openseat_types::Error> {
-        let ids: Vec<_> = serve.iter().map(|s| s.space.id).collect();
+        serve: Vec<ServesUploaded>,
+    ) -> Result<Vec<ServesUploaded>, openseat_types::Error> {
+        let ids: Vec<_> = serve.iter().map(|s| s.space_id).collect();
         let Some(reader) = app.auth.spaces_opened_now(self.user, &ids).await? else {
             return Ok(Vec::new());
         };
@@ -465,7 +458,7 @@ impl Reader {
                 *opened == Some(true)
                     && self
                         .grant
-                        .covers(Some(&serves.space.name))
+                        .covers(Some(&serves.space))
                         .contains(Perm::SpaceOpen)
             })
             .map(|(serves, _)| serves)
@@ -484,12 +477,11 @@ async fn switched_off(
     if app.config.rust.allow_binary {
         return Some(Vec::new());
     }
-    let mut serve = serve_uploaded(&app.store.background(), &progress)
-        .await
-        .ok()?;
+    let store = app.store.background();
+    let mut serve = store.list_serving_uploaded().await.ok()?;
     progress();
     if let Some(reader) = reader {
         serve = reader.opens(app, serve).await.ok()?;
     }
-    Some(serve.into_iter().map(|s| s.space.name).collect())
+    Some(serve.into_iter().map(|s| s.space).collect())
 }
