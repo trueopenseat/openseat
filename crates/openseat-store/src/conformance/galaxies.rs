@@ -1829,6 +1829,11 @@ pub async fn a_galaxy_is_made_with_its_first_owner(store: &HubStore) {
         let answer = store.insert_galaxy(&finance, &wrong, 9).await;
         assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
     }
+    // Its owner's row would begin at revision 0, which stands for none.
+    let mut unborn = finance.clone();
+    unborn.control_revision = 0;
+    let answer = store.insert_galaxy(&unborn, &first, 9).await;
+    assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
     assert_eq!(store.galaxy(finance.id).await.unwrap(), None);
     assert_eq!(store.galaxy_members(finance.id).await.unwrap(), []);
 

@@ -2,7 +2,10 @@
 //!
 //! Every write runs in one transaction of the one writer, so what it reads
 //! is what it decides on. A row whose account or group is gone is nobody:
-//! every statement that reads members asks for the principal too.
+//! every statement that answers or counts members or owners asks for the
+//! principal too. `MEMBER` does not. It reads the one row that a write is
+//! about: the write of a member asks for the principal first, and a removal
+//! takes such a row away.
 
 use super::roles::{scalar, stored_role};
 use super::spaces::principal_columns;

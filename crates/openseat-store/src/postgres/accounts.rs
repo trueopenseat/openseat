@@ -257,6 +257,9 @@ impl UserRepo for PgStore {
                     .await?;
                 return Err(unmatched(stored).into());
             }
+            if user.disabled {
+                super::galaxies::lock_galaxies_of(tx, "user", &user.id.to_string()).await?;
+            }
             Ok(End::Commit(User {
                 revision: user.revision + 1,
                 ..user.clone()
@@ -310,6 +313,9 @@ impl UserRepo for PgStore {
                     other => unmatched(other),
                 }
                 .into());
+            }
+            if user.disabled {
+                super::galaxies::lock_galaxies_of(tx, "user", &user.id.to_string()).await?;
             }
             Ok(End::Commit(User {
                 revision: user.revision + 1,

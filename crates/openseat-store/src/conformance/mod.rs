@@ -214,6 +214,21 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        races::an_owner_who_leaves_while_the_other_is_disabled_is_noticed,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::an_owner_who_leaves_while_the_other_is_deleted_is_noticed,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_galaxy_and_the_delete_of_its_owner_are_in_one_order,
+        &open().await,
+    )
+    .await;
     boxed(roles::a_space_s_access_is_written_together, &open().await).await;
     boxed(crud::groups_and_identities, &open().await).await;
     boxed(crud::groups_of_a_source, &open().await).await;

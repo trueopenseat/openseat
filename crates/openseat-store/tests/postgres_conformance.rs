@@ -408,6 +408,12 @@ cases! {
         conformance::races::a_member_is_not_given_a_role_that_is_being_deleted,
     races_a_member_and_the_delete_of_its_account_leave_no_row =>
         conformance::races::a_member_and_the_delete_of_its_account_leave_no_row,
+    races_an_owner_who_leaves_while_the_other_is_disabled_is_noticed =>
+        conformance::races::an_owner_who_leaves_while_the_other_is_disabled_is_noticed,
+    races_an_owner_who_leaves_while_the_other_is_deleted_is_noticed =>
+        conformance::races::an_owner_who_leaves_while_the_other_is_deleted_is_noticed,
+    races_a_galaxy_and_the_delete_of_its_owner_are_in_one_order =>
+        conformance::races::a_galaxy_and_the_delete_of_its_owner_are_in_one_order,
     roles_a_space_s_access_is_written_together =>
         conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
@@ -5631,4 +5637,72 @@ async fn a_member_changes_at_the_revision_read() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
     Box::pin(conformance::galaxies::a_member_changes_at_the_revision_read(&store)).await;
+}
+
+/// Each of the two changes of an account waits, where it disables the
+/// account, for a write that decides over the owners of a galaxy the
+/// account is a member of, and no other change does. The race
+/// `an_owner_who_leaves_while_the_other_is_disabled_is_noticed` has the
+/// consequence; this says of each method that it takes the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_is_disabled_after_the_decision_over_its_galaxies() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let (gown, gmem) = (user("gown"), user("gmem"));
+    store.insert_user(&gown).await.unwrap();
+    store.insert_user(&gmem).await.unwrap();
+    let gx = conformance::galaxy("analytics");
+    let owner = conformance::galaxy_member(
+        &gx,
+        openseat_store::model::Principal::User(gown.id),
+        "owner",
+    );
+    store.insert_galaxy(&gx, &owner, 9).await.unwrap();
+    let member = conformance::galaxy_member(
+        &gx,
+        openseat_store::model::Principal::User(gmem.id),
+        "member",
+    );
+    store.put_galaxy_member(&member, 0, 1).await.unwrap();
+    let (mut holder, mut watcher) = (case.admin().await, case.admin().await);
+    for keeping_an_admin in [false, true] {
+        let change = |of: User| {
+            let store = store.clone();
+            async move {
+                if keeping_an_admin {
+                    store.update_user_keeping_an_admin(&of).await
+                } else {
+                    store.update_user(&of).await
+                }
+            }
+        };
+        sqlx::raw_sql("BEGIN; SELECT id FROM galaxies FOR NO KEY UPDATE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        // An account that stays enabled does not wait.
+        let mut of = store.user(gmem.id).await.unwrap().unwrap();
+        of.disabled = false;
+        let mut of = change(of).await.unwrap();
+        of.disabled = true;
+        let disabling = tokio::spawn(change(of));
+        let mut waits = false;
+        for _ in 0..1000 {
+            waits = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE usename = $1 AND wait_event_type = 'Lock')",
+            )
+            .bind(&case.role)
+            .fetch_one(&mut watcher)
+            .await
+            .unwrap();
+            if waits || disabling.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(waits, "keeping an administrator: {keeping_an_admin}");
+        sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+        assert!(disabling.await.unwrap().unwrap().disabled);
+    }
 }

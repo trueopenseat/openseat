@@ -1433,11 +1433,18 @@ impl Principal {
 /// The key of the galaxy role that owns a galaxy.
 const GALAXY_OWNER: &str = "owner";
 
-/// Refuses a galaxy whose first member is not its direct owner.
+/// Refuses a galaxy whose first member is not its direct owner, and one
+/// whose control revision is below 1: the owner's row begins at it, and a
+/// member's revision 0 stands for "there is none".
 pub(crate) fn refuse_first_owner(
     galaxy: &Galaxy,
     owner: &GalaxyMember,
 ) -> Result<(), crate::repo::StoreError> {
+    if galaxy.control_revision < 1 {
+        return Err(crate::repo::StoreError::Invalid(
+            "the control revision of a galaxy begins at 1",
+        ));
+    }
     if owner.galaxy_id == galaxy.id && owner.principal.owns_directly(&owner.role) {
         Ok(())
     } else {

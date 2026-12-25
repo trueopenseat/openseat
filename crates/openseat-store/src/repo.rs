@@ -348,6 +348,10 @@ pub trait UserRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<(User, Option<i64>)>>> + Send;
     /// Stores `user` if its `revision` is the stored one. Returns the row as
     /// stored, with the next revision.
+    ///
+    /// Where it disables an owner of a galaxy while the other owner leaves,
+    /// one of the two sees the other: the one who leaves is refused, or
+    /// [`GalaxyRepo::ownerless_galaxies`], read after this, names the galaxy.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
     /// As [`UserRepo::update_user`], but never leaves the Hub with no enabled
     /// administrator: where the stored account is an enabled administrator,
@@ -3746,7 +3750,7 @@ pub trait GalaxyRepo: Send + Sync {
     /// [`StoreError::AddressTaken`] when a space's name or an alias begins
     /// with the name and `--` (GX-77), and [`StoreError::NotFound`] when
     /// the account does not exist. The owner's revision is stored as the
-    /// galaxy's control revision.
+    /// galaxy's control revision, which is at least 1.
     fn insert_galaxy(
         &self,
         galaxy: &Galaxy,

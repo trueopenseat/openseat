@@ -9,7 +9,9 @@
 //! `insert_galaxy` holds the account's row in a way that goes with theirs.
 //!
 //! A row whose account or group is gone is nobody: every statement that
-//! reads members asks for the principal too.
+//! answers or counts members or owners asks for the principal too. `MEMBER`
+//! does not. It reads the one row that a write is about: the write of a
+//! member holds the principal first, and a removal takes such a row away.
 
 use super::roles::{ROLES, stored_role};
 use super::spaces::principal_columns;
@@ -503,8 +505,10 @@ async fn refuse_last_owner(tx: &mut Tx<'_>, galaxy: &str, member: &GalaxyMember)
     Ok(())
 }
 
-/// Locks the galaxies of an account or a group that is to be deleted, whose
-/// own row is locked, before anything of it is removed.
+/// Locks the galaxies of an account or a group whose own row is locked:
+/// before anything of it is removed when it is deleted, and when an account
+/// is disabled. A decision over the owners of one of them (`refuse_last_owner`)
+/// has committed then, or it waits and sees what this transaction wrote.
 pub(super) async fn lock_galaxies_of(
     tx: &mut Tx<'_>,
     kind: &'static str,
