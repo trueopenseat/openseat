@@ -5,7 +5,8 @@
 use crate::access::{self, SpaceAccess, Subject};
 use crate::admin::{at_revision, not_found};
 use crate::permissions::{
-    Act, Holdings, Missing, Power, is_admin, may_give_server, may_give_space, target_within,
+    Act, Holdings, Missing, Power, is_admin, may_give_server, may_give_space, target_beyond,
+    target_within,
 };
 use crate::{Auth, Principal, db};
 use openseat_store::model::{Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole};
@@ -343,13 +344,25 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if target_within(&mine, &theirs, act) {
             return Ok(());
         }
+        let missing = target_beyond(&mine, &theirs, act);
+        let message = if missing.0.is_empty() {
+            format!(
+                "`{name}` holds more than you do here: the role `admin`. Only an administrator's \
+                 sign-in, or a token of an administrator with the scope `admin`, can do this."
+            )
+        } else {
+            format!(
+                "`{name}` holds more than you do here: {missing}. Only someone who holds as much, \
+                 such as an administrator, can do this."
+            )
+        };
         Err(self.denied(
             actor,
             what,
             name,
-            None,
+            (!missing.0.is_empty()).then_some(missing),
             ErrorCode::RoleTargetExceeds,
-            format!("`{name}` holds more than you do, so only an administrator can do this."),
+            message,
         ))
     }
 

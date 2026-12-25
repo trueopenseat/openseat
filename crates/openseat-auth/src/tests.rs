@@ -2131,6 +2131,53 @@ async fn a_revocation_made_elsewhere_applies_within_the_ttl_and_at_once_after_in
     assert!(cache.session(&content).await.is_none());
 }
 
+/// G-3 of the roles design: a member who leaves a group loses its role at
+/// once on the node that made the change, and on another one when its cached
+/// entry is `access.cache_ttl` old.
+#[tokio::test]
+async fn leaving_a_group_takes_its_role_away_elsewhere_within_the_ttl() {
+    let hub = hub().await;
+    let adm = hub.user("adm", ServerRole::Admin).await;
+    let vwr = hub.user("vwr", ServerRole::Viewer).await;
+    let admin = hub.principal(&adm).await;
+    let group = hub
+        .auth
+        .create_group_with_role(&admin, "publishers", &[vwr.id], Some("publisher"))
+        .await
+        .unwrap();
+    let request = TokenRequest {
+        username: "vwr".into(),
+        password: PASSWORD.into(),
+        label: "laptop".into(),
+        admin: false,
+        provider: None,
+    };
+    let token = hub
+        .auth
+        .exchange_password(&request, addr(A))
+        .await
+        .unwrap()
+        .token;
+    let other = hub.second_member().await;
+    let publishes = async |member: &Hub| {
+        let caller = member.auth.authenticate_bearer(&token, None).await.unwrap();
+        crate::access::server_permissions(&caller.subject())
+            .contains(openseat_types::permissions::Perm::ServerSpacesCreate)
+    };
+    assert!(publishes(&hub).await);
+    assert!(publishes(&other).await);
+
+    hub.auth
+        .update_group_with_role(&admin, group.id, group.revision, "publishers", &[], None)
+        .await
+        .unwrap();
+    assert!(!publishes(&hub).await);
+    hub.clock.advance(TTL - 1);
+    assert!(publishes(&other).await, "its entry is still good");
+    hub.clock.advance(1);
+    assert!(!publishes(&other).await);
+}
+
 #[tokio::test]
 async fn without_the_database_entries_serve_until_max_stale_and_then_nothing_is_vouched_for() {
     let hub = hub().await;

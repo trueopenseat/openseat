@@ -358,6 +358,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.record(self.event_by("user.updated", actor).detail(json!({
             "user": user.name,
             "role": user.role.as_str(),
+            "role_name": actor.roles.server(&user.role.as_str()).map(|r| &r.name),
             "disabled": user.disabled,
             "email_changed": change.email.is_some(),
         })));
@@ -736,12 +737,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.inner.cache.invalidate(space.id);
         let listed: Vec<_> = rows
             .iter()
-            .map(|rule| match rule.principal {
-                RulePrincipal::User(id) => {
-                    json!({ "user_id": id.to_string(), "role": rule.role.as_str() })
-                }
-                RulePrincipal::Group(id) => {
-                    json!({ "group_id": id.to_string(), "role": rule.role.as_str() })
+            .map(|rule| {
+                let key = rule.role.as_str();
+                let name = actor.roles.space(&key).map(|r| &r.name);
+                match rule.principal {
+                    RulePrincipal::User(id) => {
+                        json!({ "user_id": id.to_string(), "role": key, "role_name": name })
+                    }
+                    RulePrincipal::Group(id) => {
+                        json!({ "group_id": id.to_string(), "role": key, "role_name": name })
+                    }
                 }
             })
             .collect();

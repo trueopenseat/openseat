@@ -776,6 +776,375 @@ async fn denied_actors(f: &Fixture, wanted: usize) -> usize {
     actors.len()
 }
 
+// --------------------------- the account manager through the API (G-4) ----
+
+/// The configuration of a provider that identities are linked to. Nobody
+/// signs in through it here, so it needs no secret that can be read.
+const PROVIDER: &str = "\n[[auth.providers]]\nid = \"corp\"\nname = \"Example Corp\"\n\
+     type = \"oidc\"\nissuer = \"https://idp.example.test\"\nclient_id = \"hub\"\n\
+     client_secret_file = \"/nonexistent\"\n";
+
+/// A token of the account manager `name` for all the manager holds.
+async fn manager_token(f: &Fixture, name: &str) -> String {
+    use openseat_types::api::tokens::ScopeEntry;
+    manager(f, name).await;
+    let scopes = [
+        "server.users.read",
+        "server.users.manage",
+        "server.groups.manage",
+        "server.spaces.create",
+    ];
+    f.app
+        .auth
+        .create_token(
+            &session_of(f, name).await,
+            openseat_auth::token::NewToken {
+                label: "manager".to_owned(),
+                scopes: scopes
+                    .iter()
+                    .map(|scope| ScopeEntry::parse_asked(scope).unwrap())
+                    .collect(),
+                expires_at: None,
+                user: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+}
+
+/// A custom role made by the administrator; its key.
+async fn role_key(f: &Fixture, kind: &str, name: &str, permissions: &[&str]) -> String {
+    let made = call(
+        f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({"kind": kind, "name": name, "permissions": permissions}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+    made.json()["key"].as_str().unwrap().to_owned()
+}
+
+/// A group made by the administrator, with a server role.
+async fn group_with(f: &Fixture, name: &str, members: &[&str], role: &str) {
+    let made = call(
+        f,
+        "POST",
+        "/api/v1/groups",
+        &f.admin,
+        None,
+        serde_json::json!({"name": name, "members": members, "role": role}),
+    )
+    .await;
+    assert_eq!(made.outcome(), (201, None), "{:?}", made.json());
+}
+
+/// `PUT /groups/{name}` with these members and the role left as it is.
+async fn put_members(f: &Fixture, token: &str, name: &str, members: &[&str]) -> Answer {
+    let path = format!("/api/v1/groups/{name}");
+    let revision = get(f, &path, &f.admin).await.json()["revision"].as_i64();
+    call(
+        f,
+        "PUT",
+        &path,
+        token,
+        revision,
+        serde_json::json!({"name": name, "members": members}),
+    )
+    .await
+}
+
+async fn link(f: &Fixture, token: &str, name: &str) -> Answer {
+    call(
+        f,
+        "POST",
+        &format!("/api/v1/users/{name}/identities"),
+        token,
+        None,
+        serde_json::json!({"provider": "corp", "subject": format!("sub-{name}")}),
+    )
+    .await
+}
+
+async fn disable(f: &Fixture, token: &str, name: &str, disabled: bool) -> Answer {
+    call(
+        f,
+        "PATCH",
+        &format!("/api/v1/users/{name}"),
+        token,
+        Some(revision_of(f, name).await),
+        serde_json::json!({"disabled": disabled}),
+    )
+    .await
+}
+
+async fn delete_account(f: &Fixture, token: &str, name: &str) -> Answer {
+    let path = format!("/api/v1/users/{name}");
+    send(f, "DELETE", &path, token, Body::empty()).await
+}
+
+/// The details of the `role.denied` events of the account `name`.
+async fn denials_of(f: &Fixture, name: &str) -> Vec<serde_json::Value> {
+    use openseat_store::repo::EventRepo;
+    let actor = Some(id_of(f, name).await);
+    f.app.events.flush().await;
+    let events = f.app.store.list_events(None, None, 500).await.unwrap();
+    events
+        .into_iter()
+        .filter(|e| e.kind == "role.denied" && e.actor_id == actor)
+        .map(|e| e.detail)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_manager_does_not_join_a_group_that_holds_admin() {
+    let f = fixture_with("\n[auth]\ngroups_may_hold_admin = true\n").await;
+    let mgr = manager_token(&f, "mgr").await;
+    group_with(&f, "admins", &[], "admin").await;
+    let refused = put_members(&f, &mgr, "admins", &["mgr"]).await;
+    assert_eq!(
+        refused.outcome(),
+        (403, Some("role.not_held")),
+        "{:?}",
+        refused.json()
+    );
+    let group = get(&f, "/api/v1/groups/admins", &f.admin).await.json();
+    assert_eq!(group["members"], serde_json::json!([]), "{group}");
+    let user = get(&f, "/api/v1/users/mgr", &f.admin).await.json();
+    assert_eq!(
+        user["roles"],
+        serde_json::json!([{"name": "account-manager", "via": "direct"}])
+    );
+    // A group whose role the manager holds takes the manager.
+    group_with(&f, "publishers", &[], "publisher").await;
+    let joined = put_members(&f, &mgr, "publishers", &["mgr"]).await;
+    assert_eq!(joined.outcome(), (200, None), "{:?}", joined.json());
+    // An administrator adds the manager to the group that holds `admin`.
+    let joined = put_members(&f, &f.admin, "admins", &["mgr"]).await;
+    assert_eq!(joined.outcome(), (200, None), "{:?}", joined.json());
+}
+
+/// AC-45: who may take over a sign-in holds all that the person holds, in
+/// every space. A linked identity and a replaced password are both that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_manager_takes_over_no_sign_in_that_holds_more() {
+    use openseat_store::model::Principal as Rule;
+    let f = fixture_with(PROVIDER).await;
+    let mgr = manager_token(&f, "mgr").await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let (_, member) = account(&f, "pub-member", "publisher").await;
+    f.app
+        .store
+        .put_access_rule(&openseat_store::model::AccessRule {
+            created_at: 0,
+            space_id: sales.id,
+            principal: Rule::User(member),
+            role: SpaceRole::Collaborator,
+            galaxy_bound: false,
+        })
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate(sales.id);
+    account(&f, "watcher", "viewer").await;
+    role_key(&f, "server", "status-reader", &["server.status.read"]).await;
+    group_with(&f, "watchers", &["watcher"], "status-reader").await;
+    account(&f, "pub-plain", "publisher").await;
+
+    // The owner of a space, a collaborator by a rule, a member of a group
+    // whose role reads the server's status, and an administrator.
+    for name in ["pub-owner", "pub-member", "watcher", "admin"] {
+        let before = f.app.store.user_by_name(name).await.unwrap().unwrap();
+        for refused in [link(&f, &mgr, name).await, reset(&f, &mgr, name).await] {
+            assert_eq!(
+                refused.outcome(),
+                (403, Some("role.target_exceeds")),
+                "{name}: {:?}",
+                refused.json()
+            );
+        }
+        // Nothing changed.
+        let path = format!("/api/v1/users/{name}/identities");
+        let linked = get(&f, &path, &f.admin).await.json();
+        assert_eq!(linked, serde_json::json!([]), "{name}");
+        let after = f.app.store.user_by_name(name).await.unwrap().unwrap();
+        assert_eq!(after, before, "{name}");
+    }
+    // An administrator then does it.
+    for name in ["pub-owner", "pub-member", "watcher"] {
+        let done = link(&f, &f.admin, name).await;
+        assert_eq!(done.outcome(), (201, None), "{name}: {:?}", done.json());
+        let done = reset(&f, &f.admin, name).await;
+        assert_eq!(done.outcome(), (200, None), "{name}: {:?}", done.json());
+    }
+    // A publisher who owns nothing holds no more than the manager.
+    let done = link(&f, &mgr, "pub-plain").await;
+    assert_eq!(done.outcome(), (201, None), "{:?}", done.json());
+    assert_eq!(done.json()["provider"], "corp");
+    assert_eq!(done.json()["subject"], "sub-pub-plain");
+    let linked = get(&f, "/api/v1/users/pub-plain/identities", &mgr).await;
+    assert_eq!(linked.json(), serde_json::json!([done.json()]));
+    let done = reset(&f, &mgr, "pub-plain").await;
+    assert_eq!(done.outcome(), (200, None), "{:?}", done.json());
+}
+
+/// The acts that take over nobody's sign-in count what the account holds of
+/// the server, and what its groups give is part of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_manager_disables_nobody_whose_group_gives_more() {
+    let f = fixture().await;
+    let mgr = manager_token(&f, "mgr").await;
+    account(&f, "auditor", "viewer").await;
+    role_key(&f, "server", "event-reader", &["server.events.read"]).await;
+    group_with(&f, "auditors", &["auditor"], "event-reader").await;
+    let refused = disable(&f, &mgr, "auditor", true).await;
+    assert_eq!(
+        refused.outcome(),
+        (403, Some("role.target_exceeds")),
+        "{:?}",
+        refused.json()
+    );
+    let user = get(&f, "/api/v1/users/auditor", &f.admin).await.json();
+    assert_eq!(user["disabled"], false);
+    // An administrator does it, and the manager does once the account has
+    // left the group.
+    for disabled in [true, false] {
+        let done = disable(&f, &f.admin, "auditor", disabled).await;
+        assert_eq!(done.outcome(), (200, None), "{:?}", done.json());
+        assert_eq!(done.json()["disabled"], disabled);
+    }
+    let left = put_members(&f, &f.admin, "auditors", &[]).await;
+    assert_eq!(left.outcome(), (200, None), "{:?}", left.json());
+    let done = disable(&f, &mgr, "auditor", true).await;
+    assert_eq!(done.outcome(), (200, None), "{:?}", done.json());
+}
+
+/// An account that owns a space is deleted by nobody, whatever they hold:
+/// the space would have no owner. The manager may disable it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_owns_a_space_is_disabled_and_not_deleted() {
+    let f = fixture().await;
+    let mgr = manager_token(&f, "mgr").await;
+    let (owner, owner_id) = account(&f, "pub-owner", "publisher").await;
+    account(&f, "pub-plain", "publisher").await;
+    make_space(&f, &owner, "sales").await;
+    for token in [&mgr, &f.admin] {
+        let refused = delete_account(&f, token, "pub-owner").await;
+        assert_eq!(
+            refused.outcome(),
+            (409, Some("conflict.revision")),
+            "{:?}",
+            refused.json()
+        );
+        let message = refused.json()["message"].as_str().unwrap().to_owned();
+        assert!(message.contains("a space it owns"), "{message}");
+        assert!(message.contains("Disable the account instead"), "{message}");
+    }
+    let kept = f.app.store.user(owner_id).await.unwrap().unwrap();
+    assert!(!kept.disabled);
+    let done = disable(&f, &mgr, "pub-owner", true).await;
+    assert_eq!(done.outcome(), (200, None), "{:?}", done.json());
+    // The manager deletes a publisher who owns nothing.
+    let gone = delete_account(&f, &mgr, "pub-plain").await;
+    assert_eq!(gone.outcome(), (204, None));
+    assert_eq!(f.app.store.user_by_name("pub-plain").await.unwrap(), None);
+}
+
+/// Section 10 of the design: `role.denied` has the act, the target and the
+/// permissions missing. The refusal names them too (section 4). Each case
+/// has a manager of its own, since one actor's refusals are recorded once a
+/// minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_names_what_is_missing_and_so_does_its_event() {
+    use openseat_store::model::Principal as Rule;
+    let f = fixture_with(PROVIDER).await;
+    let ops = role_key(&f, "server", "ops", &["server.status.read"]).await;
+    account(&f, "pub-plain", "publisher").await;
+
+    // A role beyond the manager's.
+    let mgr = manager_token(&f, "mgr-one").await;
+    let refused = call(
+        &f,
+        "PATCH",
+        "/api/v1/users/pub-plain",
+        &mgr,
+        Some(revision_of(&f, "pub-plain").await),
+        serde_json::json!({"role": "ops"}),
+    )
+    .await;
+    assert_eq!(refused.outcome(), (403, Some("role.not_held")));
+    assert_eq!(
+        denials_of(&f, "mgr-one").await,
+        [serde_json::json!({
+            "act": "user.update", "target": "pub-plain", "missing": "server.status.read"
+        })]
+    );
+
+    // An account that holds more of the server.
+    let (_, watcher) = account(&f, "watcher", "viewer").await;
+    let mut user = f.app.store.user(watcher).await.unwrap().unwrap();
+    user.role = openseat_store::model::ServerRole::parse(&ops).unwrap();
+    f.app.store.update_user(&user).await.unwrap();
+    f.app.auth.cache().invalidate_user(watcher);
+    let mgr = manager_token(&f, "mgr-two").await;
+    let refused = disable(&f, &mgr, "watcher", true).await;
+    assert_eq!(refused.outcome(), (403, Some("role.target_exceeds")));
+    assert_eq!(
+        refused.json()["message"],
+        "`watcher` holds more than you do here: server.status.read. Only someone who holds as much, \
+         such as an administrator, can do this."
+    );
+    assert_eq!(
+        denials_of(&f, "mgr-two").await,
+        [serde_json::json!({
+            "act": "user.update", "target": "watcher", "missing": "server.status.read"
+        })]
+    );
+
+    // An account that holds more in a space: the space is not named, since
+    // the manager may not see it.
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    let reader = role_key(
+        &f,
+        "space",
+        "log-reader",
+        &["space.logs.read", "space.open"],
+    )
+    .await;
+    f.app
+        .store
+        .put_access_rule(&openseat_store::model::AccessRule {
+            created_at: 0,
+            space_id: sales.id,
+            principal: Rule::User(id_of(&f, "pub-plain").await),
+            role: SpaceRole::parse(&reader).unwrap(),
+            galaxy_bound: false,
+        })
+        .await
+        .unwrap();
+    f.app.auth.cache().invalidate(sales.id);
+    let mgr = manager_token(&f, "mgr-three").await;
+    let refused = link(&f, &mgr, "pub-plain").await;
+    assert_eq!(refused.outcome(), (403, Some("role.target_exceeds")));
+    let message = refused.json()["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains(": space.logs.read, space.open."),
+        "{message}"
+    );
+    assert!(!message.contains("sales"), "{message}");
+    assert_eq!(
+        denials_of(&f, "mgr-three").await,
+        [serde_json::json!({
+            "act": "user.link_identity", "target": "pub-plain",
+            "missing": "space.logs.read, space.open"
+        })]
+    );
+}
+
 /// The accounts and spaces of the two tests of a narrowed token: `sales` of
 /// `pub-owner`, the server role `account-manager`, the groups `staff` (no
 /// rule) and `readers` (a rule in `sales`).

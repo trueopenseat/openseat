@@ -41,6 +41,16 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   through a custom role may do so in the dashboard, after a fresh sign-in.
 - **Tokens** lists your API tokens and what each can do now.
 
+### Roles in the event log and in refusals
+
+- The events `user.updated` and `access.changed` carry the name of a role
+  (`role_name`) beside its key (`role`), which is a UUID for a role an
+  administrator made.
+- A refusal with `role.target_exceeds` names the permissions that the other
+  account holds beyond yours, and so does its event `role.denied`. It does
+  not name the space. The refusal of a custom domain under
+  `content.custom_domains = "admin"` names `server.domains.attach`.
+
 ### The dashboard, piece FE-P1b
 - The dashboard has a new layout (theme 0.3.0): a sidebar with Spaces and, for
   an administrator, the parts of the administration (a bar at the top below

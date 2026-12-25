@@ -1359,7 +1359,8 @@ specification's request for a second reader is not met here.
     actor does not (`role.target_exceeds`). Identity acts (reset a
     password, link or unlink an identity, make a token) count every space;
     the other acts count the server permissions, the reach and the
-    every-space role.
+    every-space role. The refusal names the permissions, and not the space
+    where the account holds them.
 *   A group's role is checked as the actor's own gift, for the old role
     and the new. A change of a group's members is checked for each member
     added or removed, for the group's role and for each rule that names the
@@ -1388,8 +1389,9 @@ Two administrators who each remove the other's `admin` at the same moment
 leave one: the store counts and writes in one step. Its conformance tests
 `two_administrators_cannot_take_each_other_away` and
 `two_administrators_cannot_delete_each_other_away` run on SQLite and on
-PostgreSQL. A provider's sign-in that takes `admin` away from the only
-administrator by a group has no test.
+PostgreSQL. A provider's sign-in may take `admin` away from the only
+administrator by a group; the administrator who holds the role directly is
+left (`a_provider_that_drops_the_only_administrator_by_a_group_leaves_the_direct_one`).
 
 ## Token scopes (roles, AC6)
 
