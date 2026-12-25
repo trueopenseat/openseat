@@ -45,7 +45,7 @@ pub(crate) fn bundle_value<'v>(heap: Heap<'v>, host: &Host) -> starlark::Result<
 
 /// Builds `ctx` for `plan`.
 pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput) -> Value<'v> {
-    let versions = |list: &[String]| {
+    let texts = |list: &[String]| {
         heap.alloc(
             list.iter()
                 .map(|v| heap.alloc(v.as_str()))
@@ -60,10 +60,10 @@ pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput
         ("os", heap.alloc(input.platform.os.as_str())),
         ("os_version", heap.alloc(input.platform.os_version.as_str())),
         ("arch", heap.alloc(input.platform.arch.as_str())),
-        ("python_versions", versions(&input.platform.python_versions)),
-        ("r_versions", versions(&input.platform.r_versions)),
-        ("tools", versions(&input.platform.tools)),
-        ("rust", versions(&input.platform.rust_versions)),
+        ("python_versions", texts(&input.platform.python_versions)),
+        ("r_versions", texts(&input.platform.r_versions)),
+        ("tools", texts(&input.platform.tools)),
+        ("rust", texts(&input.platform.rust_versions)),
     ]));
     // Name to type, such as {"region": "string"}; empty without
     // declarations.
@@ -75,6 +75,7 @@ pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput
     heap.alloc(AllocStruct([
         ("bundle", bundle),
         ("settings", heap.alloc(&input.settings)),
+        ("settings_given", texts(&input.settings_given)),
         ("space", space),
         ("platform", platform),
         ("params", heap.alloc(&params)),

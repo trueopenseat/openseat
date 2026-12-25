@@ -154,6 +154,9 @@ impl Listing {
 pub(crate) struct PlanInput {
     /// Name to text or null.
     pub settings: serde_json::Map<String, serde_json::Value>,
+    /// The names of the settings `[runtime]` sets itself, sorted: a value
+    /// that is written there is not told from a default otherwise.
+    pub settings_given: Vec<String>,
     pub space_name: String,
     pub base_path: String,
     pub platform: crate::registry::Platform,

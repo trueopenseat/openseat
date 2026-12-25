@@ -1337,6 +1337,25 @@ fn a_plan_that_another_process_answered_is_checked_again_by_the_registry() {
     let mut plan = honest.clone();
     plan.routing.base_path_header = Some("Cookie".to_owned());
     assert!(answer(VersionPlan::Service(plan)).is_err());
+    // A program that the process says was checked: only the Hub says so.
+    let uploaded = |checked| openseat_types::plan::EnvironmentPlan::PrebuiltBinary {
+        path: "app.py".to_owned(),
+        checked,
+    };
+    let checked = openseat_types::plan::CheckedBinary {
+        sha256: "0".repeat(64),
+        size: 1,
+        arch: "x86_64".to_owned(),
+        linking: "static".to_owned(),
+        glibc: None,
+    };
+    let mut plan = honest.clone();
+    plan.environment = uploaded(None);
+    answer(VersionPlan::Service(plan.clone())).unwrap();
+    plan.environment = uploaded(Some(checked.clone()));
+    let refused = answer(VersionPlan::Service(plan)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(refused.message.contains("was checked"), "{refused:?}");
     // A plan of another kind, or of another slot unit, than the type's.
     let job = match registry_job_plan() {
         VersionPlan::Job(job) => job,

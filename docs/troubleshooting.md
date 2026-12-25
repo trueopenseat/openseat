@@ -822,9 +822,10 @@ environments yet, or that a Rust environment is not built in an image.
 brings a finished program instead of source. No backend runs one in this
 release, and `rust.allow_binary` does not change that. A deployment, a
 rollback, a restart, a run and a rebuild of such a version are refused; what
-the space already runs goes on. The version came from a newer node or from a
-restored database. Finish the upgrade of every node, activate another version,
-or deploy the source.
+the space already runs goes on. The project sets `[runtime] binary`, or the
+version came from a newer node or from a restored database. Remove the setting
+and deploy the source, finish the upgrade of every node, or activate another
+version.
 
 ### `plan.cluster_mixed`
 

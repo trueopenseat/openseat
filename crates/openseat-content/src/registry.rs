@@ -7,7 +7,7 @@
 use crate::convert::{Declaration, SettingInfo, match_from, plan_from};
 use crate::engine::{self, Failed, Failure, Limits, Listing, PlanInput};
 use openseat_types::params::ParamDecls;
-use openseat_types::plan::{ParamDelivery, SlotUnit, VersionPlan};
+use openseat_types::plan::{EnvironmentPlan, ParamDelivery, SlotUnit, VersionPlan};
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::RuntimeTable;
 use openseat_types::{Error, ErrorCode, Result};
@@ -633,6 +633,19 @@ impl Registry {
                         error.message = format!("{subject}: {}", error.message);
                         error
                     })?;
+                    // Only the Hub says what an uploaded program is.
+                    if let Some(EnvironmentPlan::PrebuiltBinary {
+                        checked: Some(_), ..
+                    }) = plan.environment()
+                    {
+                        return Err(Error::new(
+                            ErrorCode::PlanScriptError,
+                            format!(
+                                "{subject}: the plan that was made says that its program was \
+                                 checked; only the Hub says that"
+                            ),
+                        ));
+                    }
                     tools_listed(&subject, &plan, platform)?;
                     params_fit(&subject, &plan, space)?;
                     let unstable = unstable
@@ -660,6 +673,7 @@ impl Registry {
         let subject = format!("the content type `{content_type}`");
         let input = PlanInput {
             settings: definition.declaration.resolve_settings(runtime)?,
+            settings_given: runtime.keys().cloned().collect(),
             space_name: space.name.clone(),
             base_path: space.base_path.clone(),
             platform: platform.clone(),

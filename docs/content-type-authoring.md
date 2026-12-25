@@ -228,6 +228,8 @@ it uses:
 | `build = [step(...)]` in a plan | Provided; see below. |
 | `health = http_get(...)`, `warmup = http_get(...)` in `service_plan` | Provided; see below. |
 | `routing(base_path_header = ...)` | Provided; see below. |
+| `prebuilt_binary(path = ...)` | An environment that is one finished program of the bundle. A definition can name it; no backend runs one in this release, and the deployment ends with `plan.tool_unavailable`. |
+| `ctx.settings_given` | Provided. The names of the settings that the project's `[runtime]` sets, sorted, also where the value is the default. |
 
 ### `health`: a check while the instance serves
 

@@ -20,12 +20,16 @@ const ARGUMENTS: &[(&str, &str)] = &[
 const CALLS: &[(&str, &str)] = &[
     ("step", "build = [step(...)]"),
     ("rust_cargo", "rust_cargo(...)"),
+    ("prebuilt_binary", "prebuilt_binary(...)"),
 ];
 
 /// The attributes that are unstable parts: the name of the object, the
 /// attribute, and how a notice names it. `platform.rust` is read from
 /// `ctx.platform.rust`.
-const ATTRIBUTES: &[(&str, &str, &str)] = &[("platform", "rust", "ctx.platform.rust")];
+const ATTRIBUTES: &[(&str, &str, &str)] = &[
+    ("platform", "rust", "ctx.platform.rust"),
+    ("ctx", "settings_given", "ctx.settings_given"),
+];
 
 /// The name that ends just before the `.` at `dot`: `platform` in
 /// `ctx.platform.rust`.
@@ -153,6 +157,12 @@ mod tests {
             ["build = [step(...)]"]
         );
         assert_eq!(scan("e = rust_cargo(bin = \"x\")"), ["rust_cargo(...)"]);
+        assert_eq!(
+            scan("e = prebuilt_binary(path = \"x\")"),
+            ["prebuilt_binary(...)"]
+        );
+        assert_eq!(scan("n = ctx.settings_given\n"), ["ctx.settings_given"]);
+        assert!(scan("n = other.settings_given\n").is_empty());
     }
 
     #[test]

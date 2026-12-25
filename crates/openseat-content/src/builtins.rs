@@ -280,7 +280,10 @@ fn interface(builder: &mut GlobalsBuilder) {
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
         for (name, kinds) in [
-            ("environment", &["python_uv", "r_renv", "rust_cargo"][..]),
+            (
+                "environment",
+                &["python_uv", "r_renv", "rust_cargo", "prebuilt_binary"][..],
+            ),
             ("launch", &["launch"][..]),
             ("readiness", &["http_get"][..]),
             ("routing", &["routing"][..]),
@@ -399,6 +402,16 @@ fn interface(builder: &mut GlobalsBuilder) {
         )
     }
 
+    /// A finished program of the bundle, which the Hub checks and copies
+    /// and does not build. Takes keyword arguments only.
+    fn prebuilt_binary<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("prebuilt_binary", &kwargs, "path", "a string", is_text)?;
+        construct(heap, "prebuilt_binary", &kwargs, &["path"], &[])
+    }
+
     /// How an instance is started.
     fn launch<'v>(
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
@@ -514,7 +527,13 @@ fn interface(builder: &mut GlobalsBuilder) {
         for (name, kinds, optional) in [
             (
                 "environment",
-                &["python_uv", "r_renv", "rust_cargo", "no_environment"][..],
+                &[
+                    "python_uv",
+                    "r_renv",
+                    "rust_cargo",
+                    "prebuilt_binary",
+                    "no_environment",
+                ][..],
                 false,
             ),
             ("run", &["run"][..], false),
@@ -724,6 +743,7 @@ mod tests {
             "outputs",
             "params_env",
             "params_file",
+            "prebuilt_binary",
             "python_uv",
             "r_renv",
             "range",

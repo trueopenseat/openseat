@@ -327,7 +327,7 @@ fn the_bundle_value_has_no_members_beyond_the_reference() {
     );
     assert_eq!(
         seen["ctx"],
-        r#"["bundle", "params", "platform", "settings", "space"]"#
+        r#"["bundle", "params", "platform", "settings", "settings_given", "space"]"#
     );
 }
 
@@ -1496,5 +1496,104 @@ fn a_glob_over_a_large_listing_ends_at_the_time_limit() {
         started.elapsed() < Duration::from_secs(2),
         "{:?}",
         started.elapsed()
+    );
+}
+
+#[test]
+fn prebuilt_binary_makes_a_plan_and_is_an_unstable_part() {
+    use openseat_types::plan::EnvironmentPlan;
+    let bundle = MemoryBundle::new().with_file("dist/hello", "x");
+    let planned = |call: &str| {
+        let registry = probe_plan(&plan_with("environment", call));
+        let result = plan(&registry, "probe", &bundle, &[]);
+        (registry, result)
+    };
+    let (registry, result) = planned("prebuilt_binary(path = \"dist/hello\")");
+    assert_eq!(
+        result.unwrap().environment,
+        EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".to_owned(),
+            checked: None,
+        }
+    );
+    assert_eq!(
+        registry.get("probe").unwrap().unstable,
+        ["prebuilt_binary(...)"]
+    );
+    // What the plan refuses: a fault of the definition.
+    for bad in [
+        "prebuilt_binary()",
+        "prebuilt_binary(\"dist/hello\")",
+        "prebuilt_binary(path = 3)",
+        "prebuilt_binary(path = None)",
+        "prebuilt_binary(path = \"\")",
+        "prebuilt_binary(path = \".\")",
+        "prebuilt_binary(path = \"/dist/hello\")",
+        "prebuilt_binary(path = \"dist/../dist/hello\")",
+        "prebuilt_binary(path = \"dist//hello\")",
+        "prebuilt_binary(path = \"dist/-x\")",
+        "prebuilt_binary(path = \"dist/a b\")",
+        "prebuilt_binary(path = \"dist/a\\nb\")",
+    ] {
+        let e = planned(bad).1.unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanScriptError, "{bad}: {}", e.message);
+    }
+    // A file that is not there is the project's to fix.
+    let e = planned("prebuilt_binary(path = \"dist/other\")")
+        .1
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{}", e.message);
+    assert!(e.message.contains("`dist/other`"), "{}", e.message);
+    // Build steps beside it.
+    let registry = probe_plan(
+        &plan_with("environment", "prebuilt_binary(path = \"dist/hello\")").replace(
+            "service_plan(",
+            "service_plan(build = [step(command = [\"/usr/bin/true\"])],",
+        ),
+    );
+    let e = plan(&registry, "probe", &bundle, &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanScriptError);
+    assert!(e.message.contains("takes no build steps"), "{}", e.message);
+}
+
+#[test]
+fn a_definition_cannot_say_that_a_program_was_checked() {
+    let bundle = MemoryBundle::new().with_file("dist/hello", "x");
+    let checked = "struct(sha256 = \"00\", size = 1, arch = \"x86_64\", linking = \"static\")";
+    for call in [
+        format!("prebuilt_binary(path = \"dist/hello\", checked = {checked})"),
+        "prebuilt_binary(path = \"dist/hello\", checked = None)".to_owned(),
+        // A struct made by hand in the shape of what the function returns.
+        format!(
+            "struct(openseat_kind = \"prebuilt_binary\", path = \"dist/hello\", checked = {checked})"
+        ),
+    ] {
+        let registry = probe_plan(&plan_with("environment", &call));
+        let e = plan(&registry, "probe", &bundle, &[]).expect_err(&call);
+        assert_eq!(e.code, ErrorCode::PlanScriptError, "{call}: {}", e.message);
+        assert!(e.message.contains("`checked`"), "{call}: {}", e.message);
+    }
+}
+
+#[test]
+fn ctx_settings_given_names_what_the_project_sets_and_is_an_unstable_part() {
+    let registry = probe_plan(&plan_with(
+        "launch",
+        "launch(command = [\"x\"], listen = unix_socket(), \
+         env = {\"given\": str(ctx.settings_given)})",
+    ));
+    let given = |settings: &[(&str, &str)]| {
+        plan(&registry, "probe", &small_bundle(), settings)
+            .unwrap()
+            .launch
+            .env["given"]
+            .clone()
+    };
+    assert_eq!(given(&[]), "[]");
+    // Also where the value is the default.
+    assert_eq!(given(&[("entrypoint", "main:app")]), r#"["entrypoint"]"#);
+    assert_eq!(
+        registry.get("probe").unwrap().unstable,
+        ["ctx.settings_given"]
     );
 }

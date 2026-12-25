@@ -305,6 +305,38 @@ pub fn rust_name_refused(what: &str, text: &str) -> Option<String> {
     None
 }
 
+/// The longest path of an uploaded program in its bundle, in bytes.
+pub const MAX_UPLOADED_PATH: usize = 512;
+
+/// Why `path` cannot be the path of an uploaded program in a bundle, or
+/// `None`: it follows "the program's path `...`".
+///
+/// It is a plain relative path: no `..`, no empty part and no control
+/// character. Its last part is the program's name, which follows
+/// [`rust_name_refused`] and may also have dots inside.
+pub fn uploaded_path_refused(path: &str) -> Option<&'static str> {
+    if path.len() > MAX_UPLOADED_PATH {
+        return Some("is longer than 512 bytes");
+    }
+    if path.chars().any(char::is_control) {
+        return Some("holds a control character");
+    }
+    if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Some("is not a plain relative path");
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let fine = !name.starts_with('.')
+        && !name.ends_with('.')
+        && rust_name_refused("binary", &name.replace('.', "_")).is_none();
+    if !fine {
+        return Some(
+            "ends in a name that is not 1 to 64 letters, digits, `_`, `-` or `.`, or that \
+             starts with `-` or `.`, or ends with `.`",
+        );
+    }
+    None
+}
+
 /// The most extra build steps of one plan.
 pub const MAX_BUILD_STEPS: usize = 8;
 /// The most arguments of one build step, the program included.
@@ -1273,6 +1305,34 @@ mod tests {
                 .unwrap()
                 .contains("package")
         );
+    }
+
+    #[test]
+    fn the_path_of_an_uploaded_program_is_plain_and_ends_in_a_name() {
+        let name = "a".repeat(64);
+        let longest = format!("{}{name}", "d/".repeat(224));
+        for good in ["hello", "dist/hello", "dist/hello-1.2_x", ".d/a", &longest] {
+            assert_eq!(uploaded_path_refused(good), None, "{good}");
+        }
+        for (bad, why) in [
+            (format!("d{longest}"), "longer than 512 bytes"),
+            ("dist/a\nb".to_owned(), "a control character"),
+            (String::new(), "plain relative path"),
+            (".".to_owned(), "plain relative path"),
+            ("/bin/true".to_owned(), "plain relative path"),
+            ("dist/../hello".to_owned(), "plain relative path"),
+            ("dist//hello".to_owned(), "plain relative path"),
+            ("dist/".to_owned(), "plain relative path"),
+            (format!("{name}a"), "ends in a name"),
+            ("dist/-x".to_owned(), "ends in a name"),
+            ("dist/.x".to_owned(), "ends in a name"),
+            ("dist/x.".to_owned(), "ends in a name"),
+            ("dist/a b".to_owned(), "ends in a name"),
+            ("dist/{env}".to_owned(), "ends in a name"),
+        ] {
+            let said = uploaded_path_refused(&bad).unwrap_or_else(|| panic!("{bad:?}"));
+            assert!(said.contains(why), "{bad:?}: {said}");
+        }
     }
 
     pub(crate) fn fastapi_plan() -> Plan {
