@@ -793,6 +793,18 @@ fn an_installation_copied_back_to_sqlite_serves_what_was_written_on_postgres() {
     }
     let check = hub_command(&["check", "--config", pg]);
     assert!(check.stdout.contains("MOVED"), "{}", check.all());
+    // What this release cannot read of an older schema, `check` says.
+    let not_made = "are not made until the upgrade";
+    assert!(!check.stdout.contains(not_made), "{}", check.all());
+    runtime().block_on(async {
+        let mut conn = db.admin().await;
+        sqlx::raw_sql(openseat_store::testing_galaxies::UNDO_ON_POSTGRES)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    });
+    let check = hub_command(&["check", "--config", pg]);
+    assert!(check.stdout.contains(not_made), "{}", check.all());
 
     // The Hub on SQLite serves what the Hub on PostgreSQL left.
     hub.start();
