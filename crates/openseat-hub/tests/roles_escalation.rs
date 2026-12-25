@@ -312,7 +312,7 @@ async fn id_of(f: &Fixture, name: &str) -> UserId {
 }
 
 /// The account as a browser session holds it: its own role and no token
-/// scope (an `admin` scope is for the administrators until AC6).
+/// scope.
 async fn session_of(f: &Fixture, name: &str) -> openseat_auth::Principal {
     let signed_in = f
         .app
