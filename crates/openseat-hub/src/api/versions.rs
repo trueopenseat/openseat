@@ -5,9 +5,12 @@ use super::{ApiResult, Caller, Json, Query, accepted, not_found, ok, page};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
-use openseat_types::api::versions::{ActivateVersion, Version};
+use openseat_store::HubStore;
+use openseat_store::model;
+use openseat_store::repo::{DeploymentRepo, IntegrationRepo, SpaceRepo, StoreResult};
+use openseat_types::api::versions::{ActivateVersion, Program, Version};
 use openseat_types::api::{PageQuery, Timestamp};
+use openseat_types::plan::EnvironmentPlan;
 use std::sync::Arc;
 
 pub async fn list(
@@ -96,23 +99,86 @@ pub async fn versions_of(
             .await?
             .map(crate::api::sources::deployed_source_out);
         items.push(Version {
+            program: program_of(&v),
             id: v.id,
             number: u32::try_from(v.number).unwrap_or(u32::MAX),
             bundle_id: v.bundle_id,
             active: Some(v.id) == active,
-            interpreter_version: v.interpreter_version,
+            interpreter_version: interpreter_of(&v).map(str::to_owned),
             source,
             trigger: app.store.version_trigger(v.id).await?,
             created_at: Timestamp::from_millis(v.created_at),
             image: image_ref(app, v.backend.as_deref(), v.image_id.as_deref()).await?,
             backend: v.backend,
             not_understood: v.not_understood.map(str::to_owned),
-            // Read from the version's plan by the piece that runs uploaded
-            // programs.
-            program: None,
         });
     }
     Ok(items)
+}
+
+/// The interpreter or toolchain of the version. An uploaded program has
+/// neither, and an empty text is stored for it.
+fn interpreter_of(version: &model::Version) -> Option<&str> {
+    version
+        .interpreter_version
+        .as_deref()
+        .filter(|text| !text.is_empty())
+}
+
+/// Where the program of the version came from, by its plan: `None` for a
+/// version with an interpreter or no environment. So it is for an uploaded
+/// program that no Hub checked, which a changed database may hold: nothing
+/// is known of it, and it is never started.
+pub fn program_of(version: &model::Version) -> Option<Program> {
+    match version.plan.environment()? {
+        EnvironmentPlan::RustCargo { .. } => Some(Program::Built {
+            toolchain: interpreter_of(version).map(str::to_owned),
+        }),
+        EnvironmentPlan::PrebuiltBinary { checked, .. } => {
+            let found = checked.clone()?;
+            Some(Program::Uploaded {
+                sha256: found.sha256,
+                size: found.size,
+                arch: found.arch,
+                linking: found.linking,
+                glibc: found.glibc,
+            })
+        }
+        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => None,
+    }
+}
+
+/// A space whose active version is an uploaded program.
+pub struct Serves {
+    pub space: model::Space,
+    pub version: model::Version,
+    pub program: Program,
+}
+
+/// The spaces whose active version is an uploaded program, by name. The
+/// active version of every space is read for it: `progress` is called after
+/// each.
+pub async fn serve_uploaded(store: &HubStore, progress: impl Fn()) -> StoreResult<Vec<Serves>> {
+    let mut found = Vec::new();
+    for space in store.list_spaces().await? {
+        progress();
+        let Some(id) = space.active_version_id else {
+            continue;
+        };
+        // Gone meanwhile: another one serves, or the space is deleted.
+        let Some(version) = store.version(id).await? else {
+            continue;
+        };
+        if let Some(program @ Program::Uploaded { .. }) = program_of(&version) {
+            found.push(Serves {
+                space,
+                version,
+                program,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.space.name.cmp(&b.space.name));
+    Ok(found)
 }
 
 /// The image a version runs on (stage 4.3): its id, and the name its row

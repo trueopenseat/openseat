@@ -206,6 +206,18 @@ async fn a_node_that_differs_in_what_must_be_equal_stays_joining_and_a_shown_dif
             .contains("`cluster.balancer_cookie`")
     );
 
+    // Whether a publisher may bring a finished program (RS6, D6): a node
+    // with the switch on is refused by a cluster without it.
+    let member = join(
+        &at.open(0).await.unwrap(),
+        &config(dir.path(), "keys", "[rust]\nallow_binary = true\n"),
+        dir.path(),
+        "binaries",
+        "ubuntu 24.04 x86_64",
+    )
+    .await;
+    assert!(refusal_of(&member).await.contains("`rust.binary`"));
+
     // Whether a space is limited to one node is decided alike (C157):
     // the installation's default is refused when it differs ...
     let member = join(

@@ -602,6 +602,15 @@ program goes on. It may be restarted and scaled, and its settings and secrets
 may be changed. Deploying, rolling back, rebuilding and moving it are refused.
 After an upgrade of the host's system such a space needs a rebuild, so it may
 stay down until the switch is on again or its source is deployed.
+`openseat-hub check` names these spaces while the switch is off, and so does
+`GET /api/v1/admin/status`, in `uploaded_programs_switched_off`.
+`GET /api/v1/admin/binaries` lists every space that serves an uploaded program,
+whatever the switch says. Both routes need `server.status.read` and name only
+the spaces that the caller may open.
+
+In a cluster every node must have the same `[rust]` table, unless it is the
+default on all of them: see
+[Nodes must be alike](./cluster.md#nodes-must-be-alike).
 
 ## `[tools]`
 

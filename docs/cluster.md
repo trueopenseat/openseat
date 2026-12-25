@@ -557,6 +557,9 @@ be equal:
 *   for each backend, its name, its kind and the id range that owns a
     space's files (`isolation.uid_range`, or `space_uids` and
     `build_uids` of a `podman` backend);
+*   the table `[rust]`, when it is not the default: a node that takes
+    uploaded programs, or takes them up to another size, is not like one
+    without the table;
 *   the kind of the shared file system and, for NFS, its major version.
 
 A joining node runs the checks of its own data directory first (see

@@ -180,6 +180,7 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | Method | Path | If-Match |
 | --- | --- | --- |
 | GET | `/api/v1/admin/status` |  |
+| GET | `/api/v1/admin/binaries` |  |
 | POST | `/api/v1/admin/mail/test` |  |
 | GET | `/api/v1/admin/backends` |  |
 | POST | `/api/v1/admin/backends/{name}/state` |  |

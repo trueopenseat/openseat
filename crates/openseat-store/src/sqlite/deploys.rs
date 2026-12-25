@@ -15,7 +15,7 @@ use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hooks::{NotifyCap, NotifyEvent};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, VersionId};
 use openseat_types::params::ParamDecls;
-use openseat_types::plan::VersionPlan;
+use openseat_types::plan::{EnvironmentPlan, VersionPlan};
 use openseat_types::settings::SpaceSettings;
 use sqlx::sqlite::SqliteRow;
 
@@ -139,6 +139,59 @@ fn version_from(row: &SqliteRow) -> StoreResult<Version> {
 }
 
 impl SqliteStore {
+    /// The names of the spaces of the database at `path` whose active
+    /// version is a program that its publisher uploaded and a Hub checked, by
+    /// name. Read as [`Self::read_safeguard_facts`] reads; none for a
+    /// database that does not exist or has no tables yet.
+    pub async fn read_spaces_with_uploaded_program(
+        path: &std::path::Path,
+    ) -> StoreResult<Vec<String>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(super::map_error)?;
+        let read = async {
+            let has_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'versions'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(super::map_error)?;
+            if has_table == 0 {
+                return Ok(Vec::new());
+            }
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT spaces.name, versions.plan FROM spaces
+                 JOIN versions ON versions.id = spaces.active_version_id ORDER BY spaces.name",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(super::map_error)
+        }
+        .await;
+        super::close_pool(&pool).await;
+        Ok(read?
+            .into_iter()
+            .filter(|(_, plan)| {
+                // A plan of a later release cannot be read, and is not named.
+                let plan = serde_json::from_str::<VersionPlan>(plan).ok();
+                matches!(
+                    plan.as_ref().and_then(VersionPlan::environment),
+                    Some(EnvironmentPlan::PrebuiltBinary {
+                        checked: Some(_),
+                        ..
+                    })
+                )
+            })
+            .map(|(name, _)| name)
+            .collect())
+    }
+
     async fn bundle_on(
         &self,
         pool: &sqlx::SqlitePool,

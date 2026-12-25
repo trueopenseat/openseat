@@ -99,13 +99,18 @@ async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
 }
 
 async fn fixture_with(extra: &str) -> Fixture {
+    fixture_changed(extra, |_| ()).await
+}
+
+/// As `fixture_with`, with the configuration changed after it is read.
+async fn fixture_changed(extra: &str, change: impl FnOnce(&mut HubConfig)) -> Fixture {
     let dir = tempfile::Builder::new()
         .prefix("osh")
         .tempdir_in("/tmp")
         .unwrap();
-    let app = startup::build(config(dir.path(), extra), None)
-        .await
-        .unwrap();
+    let mut config = config(dir.path(), extra);
+    change(&mut config);
+    let app = startup::build(config, None).await.unwrap();
     startup::recover(&app).await.unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap().password;
     let admin = token_for(&app, "admin", &otp, true).await;
@@ -212,9 +217,9 @@ async fn every_route_of_the_api_is_mounted() {
     // exchange and renewal of its token and the reviews, and those that
     // came after: the confirmation of a second node, the dashboard's
     // later reads, hooks and notifications, and the discovery of an
-    // integration, and the one token shown with what it gives. The list is
-    // `ROUTES`.
-    assert_eq!(ROUTES.len(), 120);
+    // integration, the one token shown with what it gives, and the list of
+    // uploaded programs. The list is `ROUTES`.
+    assert_eq!(ROUTES.len(), 121);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -2996,4 +3001,425 @@ async fn check_lists_accounts_named_like_a_galaxy() {
         found[0].starts_with("accounts: WARNING:") && found[0].contains("`galaxy:x`"),
         "{text}"
     );
+}
+
+// ------------------------------------------------------- uploaded programs
+
+/// A Hub with the switch `rust.allow_binary` on or off.
+async fn fixture_with_switch(on: bool) -> Fixture {
+    fixture_changed("allow_insecure_cookies = true", |config| {
+        config.rust.allow_binary = on;
+    })
+    .await
+}
+
+/// An account of this server role, by its token: every scope but `admin`.
+async fn account(fixture: &Fixture, name: &str, role: &str) -> String {
+    let body = serde_json::json!({"name": name, "role": role});
+    let made = json(fixture, "POST", "/api/v1/users", &fixture.admin, body).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    token_for(&fixture.app, name, &otp, false).await
+}
+
+/// A custom role with these permissions, by its key.
+async fn custom_role(fixture: &Fixture, kind: &str, name: &str, permissions: &[&str]) -> String {
+    let body = serde_json::json!({"kind": kind, "name": name, "permissions": permissions});
+    let made = json(fixture, "POST", "/api/v1/roles", &fixture.admin, body).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    made.json()["key"].as_str().unwrap().to_owned()
+}
+
+/// Gives the account the role in the space.
+async fn give(fixture: &Fixture, space: &str, user: &str, role: &str) {
+    use openseat_store::model::{AccessRule, Principal, SpaceRole};
+    use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
+    let store = &fixture.app.store;
+    let rule = AccessRule {
+        created_at: 0,
+        space_id: store.space_by_name(space).await.unwrap().unwrap().id,
+        principal: Principal::User(store.user_by_name(user).await.unwrap().unwrap().id),
+        role: SpaceRole::parse(role).unwrap(),
+        galaxy_bound: false,
+    };
+    store.put_access_rule(&rule).await.unwrap();
+}
+
+/// A token of the account that holds these entries alone.
+async fn entry_token(fixture: &Fixture, token: &str, entries: &[&str]) -> String {
+    let body = serde_json::json!({"label": "entries", "scopes": entries});
+    let made = json(fixture, "POST", "/api/v1/tokens", token, body).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+async fn get(fixture: &Fixture, token: &str, path: &str) -> Answer {
+    send(fixture, "GET", path, Some(token), &[], "").await
+}
+
+fn rust_space(name: &str) -> serde_json::Value {
+    serde_json::json!({"name": name, "type": "rust"})
+}
+
+/// The plan of a service with this environment.
+fn plan_with(environment: serde_json::Value) -> openseat_types::plan::VersionPlan {
+    use openseat_types::plan::VersionPlan;
+    let VersionPlan::Service(mut plan) = VersionPlan::placeholder() else {
+        panic!("a service")
+    };
+    plan.environment = serde_json::from_value(environment).unwrap();
+    VersionPlan::Service(plan)
+}
+
+/// What the Hub stores of an uploaded program that it checked.
+fn uploaded() -> serde_json::Value {
+    serde_json::json!({"kind": "prebuilt_binary", "path": "dist/hello", "checked": {
+        "sha256": "ab".repeat(32), "size": 1024, "arch": "x86_64",
+        "linking": "dynamic", "glibc": "2.34",
+    }})
+}
+
+/// The same as a version of the API says it.
+fn shown_uploaded() -> serde_json::Value {
+    serde_json::json!({"kind": "uploaded", "sha256": "ab".repeat(32), "size": 1024,
+        "arch": "x86_64", "linking": "dynamic", "glibc": "2.34"})
+}
+
+fn built() -> serde_json::Value {
+    serde_json::json!({"kind": "rust_cargo", "lockfile": "Cargo.lock", "bin": "hello",
+        "profile": "release"})
+}
+
+/// Stores a version of the space for each plan and interpreter version, each
+/// deployed by the account, and makes the last one the active one.
+async fn versions(
+    fixture: &Fixture,
+    space: &str,
+    by: &str,
+    of: Vec<(openseat_types::plan::VersionPlan, Option<&str>)>,
+) {
+    use openseat_store::conformance::{bundle, deployment, version};
+    use openseat_store::repo::{DeploymentRepo, SpaceRepo, UserRepo};
+    let store = &fixture.app.store;
+    let mut space = store.space_by_name(space).await.unwrap().unwrap();
+    let by = store.user_by_name(by).await.unwrap().unwrap();
+    let bundle = bundle(&space, &"a".repeat(64));
+    store.insert_bundle(&bundle).await.unwrap();
+    for (plan, interpreter) in of {
+        let mut made = version(&bundle);
+        made.plan = plan;
+        made.interpreter_version = interpreter.map(str::to_owned);
+        store.insert_version(&made).await.unwrap();
+        let mut row = deployment(&bundle, &by);
+        row.state = openseat_store::model::DeploymentState::Succeeded;
+        row.version_id = Some(made.id);
+        row.finished_at = Some(row.created_at);
+        store.lock_space(&row).await.unwrap();
+        space.active_version_id = Some(made.id);
+    }
+    store.update_space(&space).await.unwrap();
+}
+
+/// The spaces a page of `GET /admin/binaries` names, and its `next`.
+async fn binaries(fixture: &Fixture, token: &str, query: &str) -> (Vec<String>, Option<String>) {
+    let answer = get(fixture, token, &format!("/api/v1/admin/binaries{query}")).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.json());
+    let said = answer.json();
+    let names = said["items"].as_array().unwrap().iter();
+    let names = names.map(|p| p["space"].as_str().unwrap().to_owned());
+    (names.collect(), said["next"].as_str().map(str::to_owned))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_says_built_or_uploaded() {
+    let fixture = fixture().await;
+    make_space(&fixture, "sales").await;
+    let python = openseat_types::plan::VersionPlan::placeholder();
+    // One that a restored database claims was never checked.
+    let unchecked = serde_json::json!({"kind": "prebuilt_binary", "path": "dist/hello"});
+    let of = vec![
+        (python, Some("3.13.1")),
+        (plan_with(built()), Some("1.97.0")),
+        (plan_with(uploaded()), Some("")),
+        (plan_with(unchecked), Some("")),
+    ];
+    versions(&fixture, "sales", "admin", of).await;
+    let said = get(&fixture, &fixture.admin, "/api/v1/spaces/sales/versions").await;
+    let said = said.json();
+    // Newest first.
+    let item = |number: usize| &said["items"][4 - number];
+    assert!(item(1).get("program").is_none(), "{said}");
+    assert_eq!(item(1)["interpreter_version"], "3.13.1");
+    assert_eq!(
+        item(2)["program"],
+        serde_json::json!({"kind": "built", "toolchain": "1.97.0"})
+    );
+    assert_eq!(item(3)["program"], shown_uploaded());
+    // There is none, and no empty text stands for it.
+    assert!(item(3)["interpreter_version"].is_null(), "{said}");
+    assert!(item(4).get("program").is_none(), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_programs_needs_status_and_names_only_spaces_one_may_open() {
+    use openseat_store::repo::UserRepo;
+    let fixture = fixture().await;
+    let _ = account(&fixture, "pub-owner", "publisher").await;
+    for name in ["sales", "ingest", "python", "was"] {
+        make_space(&fixture, name).await;
+    }
+    let up = || (plan_with(uploaded()), Some(""));
+    let python = || (openseat_types::plan::VersionPlan::placeholder(), None);
+    versions(&fixture, "sales", "pub-owner", vec![python(), up()]).await;
+    versions(&fixture, "ingest", "admin", vec![up()]).await;
+    versions(&fixture, "python", "admin", vec![python()]).await;
+    // Its uploaded program is a version it keeps and does not serve.
+    versions(&fixture, "was", "admin", vec![up(), python()]).await;
+
+    let admin = fixture.admin.as_str();
+    let answer = get(&fixture, admin, "/api/v1/admin/binaries").await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let said = answer.json();
+    assert_eq!(said["items"].as_array().unwrap().len(), 2, "{said}");
+    let sales = &said["items"][1];
+    assert_eq!(sales["space"], "sales", "{said}");
+    assert_eq!(sales["version"], 2, "{said}");
+    assert_eq!(sales["program"], shown_uploaded());
+    assert_eq!(sales["deployed_by"], "pub-owner", "{said}");
+    assert!(sales["deployed_at"].is_string(), "{said}");
+    // In pages, by name.
+    let first = binaries(&fixture, admin, "?limit=1").await;
+    assert_eq!(first, (vec!["ingest".into()], Some("ingest".into())));
+    let second = binaries(&fixture, admin, "?limit=1&after=ingest").await;
+    assert_eq!(second, (vec!["sales".into()], None));
+
+    // It needs `server.status.read`, and names a space only to who may open
+    // it, by the account and by the token.
+    let viewer = account(&fixture, "vwr", "viewer").await;
+    let refused = get(&fixture, &viewer, "/api/v1/admin/binaries").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let _ = account(&fixture, "status-reader", "viewer").await;
+    let key = custom_role(&fixture, "server", "status", &["server.status.read"]).await;
+    let store = &fixture.app.store;
+    let mut user = store.user_by_name("status-reader").await.unwrap().unwrap();
+    user.role = openseat_store::model::ServerRole::parse(&key).unwrap();
+    store.update_user(&user).await.unwrap();
+    fixture.app.auth.cache().invalidate_user(user.id);
+    let reader = fixture
+        .app
+        .auth
+        .exchange_password(
+            &TokenRequest {
+                username: "status-reader".to_owned(),
+                password: PASSWORD.to_owned(),
+                label: "admin".to_owned(),
+                admin: true,
+                provider: None,
+            },
+            [127, 0, 0, 1].into(),
+        )
+        .await
+        .unwrap()
+        .token;
+    assert_eq!(binaries(&fixture, &reader, "").await, (vec![], None));
+    let status = get(&fixture, &reader, "/api/v1/admin/status").await.json();
+    assert!(
+        status.get("uploaded_programs_switched_off").is_none(),
+        "{status}"
+    );
+    give(&fixture, "sales", "status-reader", "viewer").await;
+    assert_eq!(binaries(&fixture, &reader, "").await.0, ["sales"]);
+    let status = get(&fixture, &reader, "/api/v1/admin/status").await.json();
+    assert_eq!(
+        status["uploaded_programs_switched_off"],
+        serde_json::json!(["sales"])
+    );
+    let narrow = ["server.status.read", "space.open:ingest"];
+    let narrow = entry_token(&fixture, admin, &narrow).await;
+    assert_eq!(binaries(&fixture, &narrow, "").await.0, ["ingest"]);
+    let status = get(&fixture, &narrow, "/api/v1/admin/status").await.json();
+    assert_eq!(
+        status["uploaded_programs_switched_off"],
+        serde_json::json!(["ingest"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_and_status_name_the_spaces_that_serve_while_off() {
+    use openseat_hub::api::admin::status_with;
+    use openseat_hub::api::status_reads::{Probe, Role};
+    const PART: &str = "uploaded_programs_switched_off";
+    let fixture = fixture().await;
+    for name in ["sales", "python"] {
+        make_space(&fixture, name).await;
+    }
+    let check = async |on: bool| {
+        let mut config = fixture.app.config.clone();
+        config.rust.allow_binary = on;
+        let (text, _) = openseat_hub::check::report(&config).await;
+        let last = text.lines().last().unwrap().to_owned();
+        let note = text.lines().find(|line| line.contains("rust.allow_binary"));
+        (note.map(str::to_owned), last)
+    };
+    let (none, before) = check(false).await;
+    assert_eq!(none, None);
+    let python = openseat_types::plan::VersionPlan::placeholder();
+    versions(&fixture, "python", "admin", vec![(python, None)]).await;
+    let of = vec![(plan_with(uploaded()), Some(""))];
+    versions(&fixture, "sales", "admin", of).await;
+
+    // `check` names it as a note: the count of problems is as it was.
+    let (note, after) = check(false).await;
+    let note = note.expect("the note");
+    assert!(
+        note.contains("`sales`") && !note.contains("python`"),
+        "{note}"
+    );
+    assert!(!note.contains("PROBLEM"), "{note}");
+    assert_eq!(after, before);
+    // Its last line is not compared: on PostgreSQL this configuration is not
+    // like that of the running Hub, which is a problem (`rust.binary`).
+    assert_eq!(check(true).await.0, None);
+
+    let status = get(&fixture, &fixture.admin, "/api/v1/admin/status").await;
+    let status = status.json();
+    assert_eq!(status[PART], serde_json::json!(["sales"]), "{status}");
+    assert!(status.get("unknown").is_none(), "{status}");
+    // A read that does not answer is said to be unknown, not to be nothing.
+    let slow = Probe {
+        slow: Some(Arc::new(|role, part| {
+            (role == Role::Database && part == PART).then_some(Duration::from_secs(3))
+        })),
+        limit: Duration::from_millis(500),
+        ..Probe::of(&fixture.app)
+    };
+    let status = status_with(&fixture.app, &slow).await;
+    assert_eq!(status.unknown, [PART]);
+    assert!(status.uploaded_programs_switched_off.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_names_no_space_while_the_switch_is_on() {
+    let fixture = fixture_with_switch(true).await;
+    make_space(&fixture, "sales").await;
+    let of = vec![(plan_with(uploaded()), Some(""))];
+    versions(&fixture, "sales", "admin", of).await;
+    let status = get(&fixture, &fixture.admin, "/api/v1/admin/status").await;
+    let status = status.json();
+    assert!(
+        status.get("uploaded_programs_switched_off").is_none(),
+        "{status}"
+    );
+    assert_eq!(binaries(&fixture, &fixture.admin, "").await.0, ["sales"]);
+}
+
+/// A `tar.gz` of a project that names `dist/hello`, which is a script.
+fn names_a_program() -> Vec<u8> {
+    let project = "schema_version = 1\n[space]\nname = \"sales\"\ntype = \"rust\"\n\
+                   [runtime]\nbinary = \"dist/hello\"\n";
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(gz);
+    for (path, text) in [("openseat.toml", project), ("dist/hello", "#!/bin/sh\n")] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// The program is a script, so a deployment that is let through ends with
+/// `binary.not_elf`: the account was asked again before the file was read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_is_taken_by_the_right_of_the_token_and_of_the_account() {
+    use openseat_store::repo::{DeploymentRepo, EventRepo, SpaceRepo, UserRepo};
+    let fixture = fixture_with_switch(true).await;
+    let owner = account(&fixture, "pub-owner", "publisher").await;
+    let manager = account(&fixture, "mgr", "publisher").await;
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/spaces",
+        &owner,
+        rust_space("sales"),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    give(&fixture, "sales", "mgr", "collaborator").await;
+    let path = "/api/v1/spaces/sales/bundles";
+    let sent = send(&fixture, "POST", path, Some(&owner), &[], names_a_program()).await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{:?}", sent.json());
+    let bundle = sent.json()["id"].as_str().unwrap().to_owned();
+    let deploy = async |token: &str| {
+        json(
+            &fixture,
+            "POST",
+            "/api/v1/spaces/sales/deployments",
+            token,
+            serde_json::json!({"bundle_id": bundle}),
+        )
+        .await
+    };
+    let let_through = async |token: &str| {
+        let answer = deploy(token).await;
+        assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.json());
+        let id: DeploymentId = answer.json()["id"].as_str().unwrap().parse().unwrap();
+        for _ in 0..600 {
+            let row = fixture.app.store.deployment(id).await.unwrap().unwrap();
+            if row.finished_at.is_some() {
+                let code = row.error_code.map(|code| code.as_str());
+                assert_eq!(code, Some("binary.not_elf"));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the deployment does not end");
+    };
+    let refused = async |token: &str, whose: &str| {
+        let answer = deploy(token).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{:?}", answer.json());
+        assert_eq!(answer.error.as_deref(), Some("binary.not_allowed"));
+        let said = answer.json()["message"].as_str().unwrap().to_owned();
+        assert!(
+            said.contains(whose) && said.contains("`space.deploy_binary`"),
+            "{said}"
+        );
+    };
+
+    // The token's own reach, though its account is the owner.
+    let deploys = entry_token(&fixture, &owner, &["space.deploy:sales"]).await;
+    refused(&deploys, "the token of this request").await;
+    let both = ["space.deploy:sales", "space.deploy_binary:sales"];
+    let_through(&entry_token(&fixture, &owner, &both).await).await;
+    let_through(&owner).await;
+    // The account's roles in the space as they are now.
+    refused(&manager, "the account that asks for it").await;
+    let role = ["space.open", "space.deploy", "space.deploy_binary"];
+    let role = custom_role(&fixture, "space", "binary-deployer", &role).await;
+    give(&fixture, "sales", "mgr", &role).await;
+    let_through(&manager).await;
+
+    // The refusal names who asked, and from where.
+    let store = &fixture.app.store;
+    let space = store.space_by_name("sales").await.unwrap().unwrap().id;
+    let manager = store.user_by_name("mgr").await.unwrap().unwrap().id;
+    let mut found = None;
+    for _ in 0..100 {
+        let events = store.list_events(Some(space), None, 100).await.unwrap();
+        found = events
+            .into_iter()
+            .find(|e| e.kind == "binary.refused" && e.actor_id == Some(manager));
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let event = found.expect("the event of the refusal");
+    assert_eq!(event.source_addr, Some([127, 0, 0, 1].into()));
 }
