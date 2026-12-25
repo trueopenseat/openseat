@@ -73,8 +73,9 @@ async fn deadline_of(app: &App, id: &openseat_store::model::NodeId) -> Option<In
 
 /// Whether anything of this node is left that a drain waits for: an
 /// instance that is not retired (a crashed one counts until its stop is
-/// confirmed, C75), a run, or a deployment that names the member. When
-/// the database cannot say, yes.
+/// confirmed, C75), a run, or a deployment that names the member. A run
+/// the deployer left for a node of the newer release is not waited for.
+/// When the database cannot say, yes.
 async fn has_something(app: &App) -> bool {
     use openseat_store::repo::{DeploymentRepo, RunRepo};
     let Some(member) = app.holding.member() else {
@@ -93,6 +94,7 @@ async fn has_something(app: &App) -> bool {
             // which the node that builds it takes.
             runs.iter().any(|run| {
                 run.node_id == me.as_str()
+                    && !app.deployer.leaves_run(run.id)
                     && (run.state != openseat_types::api::runs::RunState::Queued
                         || matches!(
                             run.trigger,

@@ -149,6 +149,7 @@ impl SourcePoller for FakeGit {
 #[derive(Default)]
 struct FakeGuard {
     stop: Mutex<Option<FollowStop>>,
+    asked: Mutex<usize>,
 }
 
 impl FollowGuard for FakeGuard {
@@ -157,6 +158,7 @@ impl FollowGuard for FakeGuard {
         _source: &'a FollowedSource,
         _now: i64,
     ) -> PortFuture<'a, Result<Option<FollowStop>>> {
+        *self.asked.lock().unwrap() += 1;
         let stop = *self.stop.lock().unwrap();
         Box::pin(async move { Ok(stop) })
     }
@@ -1388,4 +1390,109 @@ async fn a_followed_push_makes_its_space_public_only_where_the_hub_allows_it() {
         openseat_types::project::Visibility::Private
     );
     assert_eq!(space.active_version_id, None);
+}
+
+/// GX0: a space that no account owns goes on following. This release asks
+/// neither whether its source owner may deploy, which could stop it, nor
+/// the Git service, and writes nothing on its source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_galaxys_space_is_not_polled_and_goes_on_following() {
+    let f = following().await;
+    f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+    *f.guard.stop.lock().unwrap() = Some(FollowStop::OwnerLostAccess);
+    let before = f.source().await;
+    let analytics = f.hub.newer_galaxy("analytics").await;
+    f.hub.give(f.space.id, analytics).await;
+    for _ in 0..3 {
+        let report = f.next_poll().await;
+        assert_eq!(report.polled, 0, "{report:?}");
+        assert!(report.stopped.is_empty(), "{report:?}");
+    }
+    assert_eq!(f.git.heads_asked(), 0);
+    assert_eq!(*f.guard.asked.lock().unwrap(), 0, "the guard was asked");
+    // Nor does a person turn it off here, and the answer says so.
+    let refused = f.hub.deployer.unfollow(f.space.id, f.hub.user).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::NodeSpaceElsewhere);
+    assert_eq!(f.source().await, before);
+
+    // The same when it is given away during the look, before the guard
+    // is asked and after the Git service answered.
+    for stop in [Some(FollowStop::OwnerLostAccess), None] {
+        openseat_store::testing_galaxies::write_owners(
+            &f.hub.store.inner,
+            f.space.id,
+            Some(f.hub.user),
+            None,
+        )
+        .await
+        .unwrap();
+        *f.guard.stop.lock().unwrap() = stop;
+        f.hub.store.hold("list_deployments", 1);
+        f.hub.clock.advance(INTERVAL);
+        let deployer = f.hub.deployer.clone();
+        let look = tokio::spawn(async move { deployer.tick_follow().await.unwrap() });
+        f.hub
+            .until("the look to be held", || async {
+                f.hub.store.held("list_deployments") == 1
+            })
+            .await;
+        f.hub.give(f.space.id, analytics).await;
+        f.hub.store.let_go("list_deployments");
+        let report = look.await.unwrap();
+        assert!(report.stopped.is_empty(), "{stop:?}: {report:?}");
+        assert_eq!(report.fetching, 0, "{stop:?}: {report:?}");
+        assert_eq!(f.source().await, before, "{stop:?}");
+    }
+    assert!(f.hub.events.kinds("source.follow").is_empty());
+}
+
+/// GX0: the space is given away while a commit is fetched, and while it is
+/// built. No deployment is made of the first, and the try does not count;
+/// the second ends as refused. Neither stops following, also when the
+/// source owner may no longer deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_of_a_space_given_away_is_not_deployed_and_does_not_stop_following() {
+    for built in [false, true] {
+        let f = following().await;
+        let analytics = f.hub.newer_galaxy("analytics").await;
+        f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+        f.git.hold_fetches(!built);
+        f.hub.backend.hold_prepare(built);
+        f.hub.clock.advance(INTERVAL);
+        let report = f.hub.deployer.tick_follow().await.unwrap();
+        assert_eq!(report.fetching, 1);
+        let deployment = if built {
+            let done = f.hub.deployer.follow_work_done().await;
+            assert_eq!(done.deployed.len(), 1, "{done:?}");
+            f.hub
+                .until("the build", || async {
+                    f.hub.backend.prepares_begun() == 1
+                })
+                .await;
+            Some(done.deployed[0])
+        } else {
+            None
+        };
+        *f.guard.stop.lock().unwrap() = Some(FollowStop::OwnerLostAccess);
+        let asked = *f.guard.asked.lock().unwrap();
+        f.hub.give(f.space.id, analytics).await;
+        f.git.hold_fetches(false);
+        f.hub.backend.hold_prepare(false);
+        let done = f.hub.deployer.follow_work_done().await;
+        assert!(done.deployed.is_empty(), "{done:?}");
+        assert!(done.stopped.is_empty(), "{done:?}");
+        if let Some(id) = deployment {
+            let ended = f.hub.finish(id).await;
+            assert_eq!(ended.state, DeploymentState::Failed);
+            assert_eq!(ended.error_code, Some(ErrorCode::NodeSpaceElsewhere));
+        }
+        let source = f.source().await;
+        assert!(source.follow, "{source:?}");
+        assert_eq!(source.stopped_reason, None);
+        assert!(!source.tried_given_up);
+        assert_eq!(source.tries, i64::from(built), "{source:?}");
+        assert!(f.hub.events.kinds("source.follow").is_empty());
+        assert_eq!(f.hub.starts(), 0);
+        assert_eq!(*f.guard.asked.lock().unwrap(), asked, "the guard was asked");
+    }
 }

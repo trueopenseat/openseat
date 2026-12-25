@@ -123,3 +123,59 @@ async fn a_hub_on_sqlite_has_no_placement() {
     );
     assert!(none.is_none());
 }
+
+/// GX0: the Hub claims no place for a space that no account owns. The
+/// store would give one, to a newer node that runs such a space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_place_is_claimed_for_a_galaxys_space() {
+    use openseat_store::testing_galaxies as newer;
+    use openseat_types::error::ErrorCode;
+    use openseat_types::id::GalaxyId;
+    let Some(server) = pg::server_or_skip("no_place_is_claimed_for_a_galaxys_space") else {
+        return;
+    };
+    let db = server.fresh().await;
+    let base = PgStore::open(&db.settings(), 0).await.unwrap();
+    let member = joined(&base, "placement-galaxy").await;
+    let owner = fx::user("placement-galaxy");
+    base.insert_user(&owner).await.unwrap();
+    let store = HubStore::Postgres(base.clone());
+    let (galaxys, unknown) = (fx::space("ingest", &owner), fx::space("board", &owner));
+    let mut numbers = Vec::new();
+    for space in [&galaxys, &unknown] {
+        base.insert_space(space).await.unwrap();
+        numbers.push(base.declare_place(space.id, 0, 0).await.unwrap());
+    }
+    let analytics = GalaxyId::new();
+    newer::add_newer_schema(&store).await.unwrap();
+    newer::insert_galaxy(&store, analytics, "analytics")
+        .await
+        .unwrap();
+    newer::give_to_galaxy(&store, galaxys.id, analytics)
+        .await
+        .unwrap();
+    newer::write_owners(&store, unknown.id, None, None)
+        .await
+        .unwrap();
+
+    let id = member.id.clone();
+    let port = StorePlacement::new(
+        HubStore::Postgres(base.as_member(&member.id)),
+        Arc::new(move || id.clone()),
+    );
+    let limits = PlaceLimits {
+        max: 2,
+        min: 0,
+        one: false,
+    };
+    for (space, wanted) in [&galaxys, &unknown].into_iter().zip(numbers) {
+        for reason in [ClaimReason::Demand, ClaimReason::Candidate] {
+            let refused = port
+                .claim(space.id, VersionId::new(), wanted, limits, reason, None)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::NodeSpaceElsewhere, "{refused:?}");
+        }
+        assert!(base.entries_of(space.id).await.unwrap().is_empty());
+    }
+}

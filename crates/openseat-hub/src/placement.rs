@@ -11,7 +11,7 @@ use crate::membership::BEAT_EVERY;
 use crate::shared::{PUBLISHED_FOR_BEATS, Published};
 use openseat_dispatch::{Dispatcher, Noted};
 use openseat_store::model::{MemberState, Millis};
-use openseat_store::repo::{MemberRepo, PlacementRepo};
+use openseat_store::repo::{MemberRepo, PlacementRepo, SpaceRepo, StoreError};
 use openseat_store::{DatabaseKind, HubStore, model::PlaceClaim};
 use openseat_types::error::Result;
 use openseat_types::id::{NodeId, SpaceId, UserId, VersionId};
@@ -76,6 +76,14 @@ impl Placement for StorePlacement {
         short_for_ms: u64,
     ) -> PortFuture<'a, Result<Claimed>> {
         Box::pin(async move {
+            // Read again right before the claim, which the store grants
+            // for any space: this release starts nothing of a space no
+            // account owns.
+            if let Some(row) = self.store.space(space).await?
+                && !openseat_deploy::owner_runs_here(&row.owner)
+            {
+                return Err(StoreError::SpaceElsewhere.into());
+            }
             let claim = PlaceClaim {
                 node: (self.node)(),
                 space,

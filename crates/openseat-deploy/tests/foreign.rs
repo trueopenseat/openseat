@@ -886,3 +886,59 @@ async fn a_foreign_bundle_makes_its_space_public_only_where_the_hub_allows_it() 
     );
     assert_eq!(space.active_version_id, None);
 }
+
+/// GX0: the clean-up takes no held archive of a space that no account
+/// owns, and does not delete such a space for being without a type; of
+/// the other spaces it does both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_held_archives_of_a_galaxys_space_are_kept() {
+    let hub = with_converter(None).await;
+    let mut kept = Vec::new();
+    for name in ["ingest", "sales"] {
+        let space = typeless(&hub, name, Some(name)).await;
+        let held = hub
+            .deployer
+            .hold_archive(space.id, FORMAT, &connect_archive(&[]), hub.user)
+            .await
+            .unwrap();
+        // A file no row names, old enough to be swept.
+        let orphan = hub
+            .layout
+            .held(space.id, openseat_types::id::ForeignBundleId::new());
+        std::fs::write(&orphan, b"left by a crash").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+        kept.push((space.id, held.id, orphan));
+    }
+    let analytics = hub.newer_galaxy("analytics").await;
+    hub.give(kept[0].0, analytics).await;
+    // The hour of an archive is over.
+    hub.clock.advance(HOUR * 2);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!((report.held, report.held_files), (1, 1), "{report:?}");
+    for (at, (space, held, orphan)) in kept.iter().enumerate() {
+        let there = at == 0;
+        assert_eq!(hub.layout.held(*space, *held).exists(), there);
+        assert_eq!(orphan.exists(), there);
+        assert_eq!(
+            hub.store.foreign_bundle(*held).await.unwrap().is_some(),
+            there
+        );
+    }
+    // And so is the day of a space without a type.
+    hub.clock.advance(HOUR * 48);
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.typeless_spaces, 1, "{report:?}");
+    assert!(hub.store.space(kept[0].0).await.unwrap().is_some());
+    assert!(hub.store.space(kept[1].0).await.unwrap().is_none());
+    // Nor does the next start sweep them.
+    let next = Hub::on(hub.host.clone(), config());
+    next.deployer.recover().await.unwrap();
+    assert!(hub.layout.held(kept[0].0, kept[0].1).exists() && kept[0].2.exists());
+}
