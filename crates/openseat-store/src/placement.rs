@@ -180,6 +180,16 @@ impl Facts {
             .sum()
     }
 
+    /// The instances of the members that are not `draining`, for any
+    /// number.
+    fn staying(&self) -> i64 {
+        self.held
+            .iter()
+            .filter(|held| !held.draining)
+            .map(|held| held.count)
+            .sum()
+    }
+
     fn all(&self) -> i64 {
         self.held.iter().map(|held| held.count).sum()
     }
@@ -191,6 +201,13 @@ impl Facts {
             .filter(|held| held.owner == node && held.version == version && held.wanted == wanted)
             .map(|held| held.count)
             .sum()
+    }
+
+    /// Whether `node` has a place of `version`, at any number.
+    fn has_any(&self, node: &str, version: &str) -> bool {
+        self.held
+            .iter()
+            .any(|held| held.owner == node && held.version == version && held.count > 0)
     }
 
     /// Whether the member that asks may be named holder: a draining one
@@ -306,10 +323,13 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
         ClaimReason::Candidate => within_twice,
         ClaimReason::Demand => within_twice && within_max,
         ClaimReason::Minimum => {
+            // Of the members that stay, for the maximum as for the minimum:
+            // a draining member's instance waits for this one, and a space
+            // whose minimum is its maximum would never be replaced. Twice
+            // the maximum bounds the two together, as in a change.
             within_twice
-                && within_max
                 && facts.standing != Some(MemberState::Draining)
-                && facts.staying_at(row.wanted) < min
+                && facts.staying_at(row.wanted) < min.min(max)
                 // A space below its minimum is spread one place per
                 // node for a while (C166).
                 && !(claim.short_for_ms < SPREAD_MS
@@ -353,33 +373,46 @@ pub(crate) fn shrink(
         minimum,
         holder: None,
     };
-    if facts.own(node, version, wanted) < 1 {
-        return answered(Shrunk::Nothing);
-    }
-    // An entry that is not current is of instances being replaced, and a
-    // draining member's count for no minimum.
+    let current = wanted == row.wanted;
     let draining = facts.standing == Some(MemberState::Draining);
-    let counts = wanted == row.wanted && !draining;
-    if counts && facts.staying_at(row.wanted) - 1 < i64::from(min) {
-        return answered(Shrunk::Refused);
+    if facts.own(node, version, wanted) < 1 {
+        // The place of a draining member may be at another number, where a
+        // stamp put it whose answer was lost: the row's, or one between
+        // when the number was raised since. The instance is not without a
+        // place, and is asked about again once the member knows.
+        return answered(if draining && facts.has_any(node, version) {
+            Shrunk::Refused
+        } else {
+            Shrunk::Nothing
+        });
     }
-    // A draining member's instance goes once the members that stay hold
-    // the minimum without it: they replace it first (§5, §7, piece 5.2e1).
-    // The one that holds a space kept on one member goes at once: no
-    // other member can claim its places while it holds the space, and the
-    // last place frees the holder ([`frees_holder`]).
-    //
-    // So with an entry of an earlier number too: the member may not know
-    // yet that the number was raised, and nobody has replaced its instance.
-    // The minimum is then the row's, as the caller knows that of the
-    // earlier number; a caller that brings none asks about an instance that
-    // is no part of one.
+    // The minimum is the row's for an entry that is not current: the member
+    // knows that of the earlier number only. A caller that brings none asks
+    // about an instance that is no part of one.
     let least = match i64::from(min) {
         0 => 0,
-        _ if wanted != row.wanted => row.minimum,
+        _ if !current => row.minimum,
         min => min,
     };
-    if draining && facts.staying_at(row.wanted) < least && facts.holder.as_deref() != Some(node) {
+    let left = if draining {
+        // It counts for no minimum itself, and goes once the members that
+        // stay hold the minimum without it: they replace it first (§5, §7,
+        // piece 5.2e1). So with an entry of an earlier number too: the
+        // member may not know yet that the number was raised.
+        facts.staying_at(row.wanted)
+    } else if current {
+        facts.staying_at(row.wanted) - 1
+    } else {
+        // Its number was raised and the member has not stamped it anew or
+        // replaced it: until then those of earlier numbers are what the
+        // space has.
+        facts.staying() - 1
+    };
+    // The one that holds a space kept on one member goes at once when it
+    // drains: no other member can claim its places while it holds the
+    // space, and the last place frees the holder ([`frees_holder`]).
+    let holds = draining && facts.holder.as_deref() == Some(node);
+    if left < least && !holds {
         return answered(Shrunk::Refused);
     }
     answered(Shrunk::Subtract)
@@ -413,6 +446,12 @@ pub(crate) enum Stamped {
 /// be stamped with `to` (C131(5)): as a claim for demand, no more than
 /// the maximum `max` may be at `to` afterwards, counting the entries of
 /// every member. What does not fit stays, and is stopped by its node.
+///
+/// In a drain a space may have its minimum beside the instances that go
+/// ([`claim`]), and a new number stops neither: the draining member's
+/// places all move, and a member that stays has room up to the minimum of
+/// the members that stay. A stamp adds no instance, so what the claims
+/// allowed is not passed.
 pub(crate) fn restamp(
     facts: &Facts,
     node: &str,
@@ -431,7 +470,14 @@ pub(crate) fn restamp(
     if from == to || have < 1 {
         return Stamped::Moved { moved: 0, left: 0 };
     }
-    let room = (i64::from(max) - facts.at(to)).max(0);
+    let max = i64::from(max);
+    let room = if facts.standing == Some(MemberState::Draining) {
+        have
+    } else {
+        (max - facts.at(to))
+            .max(row.minimum.min(max) - facts.staying_at(to))
+            .max(0)
+    };
     let moved = have.min(room);
     Stamped::Moved {
         moved,
@@ -615,6 +661,19 @@ mod tests {
             restamp(&own, "a", "v", 0, 1, 4),
             Stamped::Moved { moved: 1, left: 1 }
         );
+        // Beside a draining member's place, a member that stays has room up
+        // to the minimum, and a draining one for all it has.
+        let mut drain = now(vec![held("a", 0, 2, false), held("b", 1, 1, true)]);
+        let left = |facts: &Facts, node| restamp(facts, node, "v", 0, 1, 1);
+        assert_eq!(left(&drain, "a"), Stamped::Moved { moved: 0, left: 2 });
+        drain.row = Some(Row {
+            wanted: 1,
+            minimum: 1,
+        });
+        assert_eq!(left(&drain, "a"), Stamped::Moved { moved: 1, left: 1 });
+        drain.held = vec![held("a", 1, 1, false), held("b", 0, 2, true)];
+        drain.standing = Some(MemberState::Draining);
+        assert_eq!(left(&drain, "b"), Stamped::Moved { moved: 2, left: 0 });
         // A number that is not the row's, a node with nothing at the old
         // number, and a move to the same number change nothing.
         assert_eq!(restamp(&room, "a", "v", 0, 2, 4), Stamped::Stale);
@@ -639,6 +698,20 @@ mod tests {
         // An entry of an earlier number is being replaced.
         let old = facts(2, vec![held("a", 1, 1, false)]);
         assert_eq!(shrink(&old, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        // It stays while the space has no more than its minimum in all.
+        let raised = |held| {
+            let mut facts = facts(2, held);
+            facts.row = Some(Row {
+                wanted: 2,
+                minimum: 1,
+            });
+            facts
+        };
+        let mut one_left = raised(vec![held("a", 1, 1, false), held("b", 2, 1, true)]);
+        assert_eq!(shrink(&one_left, "a", "v", 1, 1).answer, Shrunk::Refused);
+        assert_eq!(shrink(&one_left, "a", "v", 1, 0).answer, Shrunk::Subtract);
+        one_left.held[1].draining = false;
+        assert_eq!(shrink(&one_left, "a", "v", 1, 3).answer, Shrunk::Subtract);
         // A draining member's entry counts for no minimum, and it goes once
         // the members that stay hold the minimum without it (piece 5.2e1).
         let mut alone = facts(1, vec![held("a", 1, 1, true)]);

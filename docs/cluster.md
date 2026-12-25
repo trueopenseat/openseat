@@ -382,6 +382,29 @@ it:
     without losing anything; its one-node spaces are then free for
     another node to take.
 
+A space that already has its `max_instances`, as one with a minimum equal
+to its maximum has, is replaced all the same: the other nodes start up to
+its minimum beside the instances of the draining node, so for a while more
+than the maximum run, and never more than twice the maximum.
+
+While twice the maximum run, no further instance starts. For a space with
+a minimum and a maximum of 1 that is so from the moment its replacement
+runs until the instance of the draining node has ended, and one open
+WebSocket is enough to keep that one. Until then every deployment, every
+restart, and every change of settings or secrets without `--force` that
+starts a new instance is refused with
+[`node.at_capacity`](./troubleshooting.md#nodeat_capacity); what ran
+before goes on. Make the change again once the old instance has ended. A
+drain without a deadline waits for as long as that takes, and a deadline
+cannot be added later: asked again, the drain keeps the first one, or none.
+So drain a node with such spaces with `--deadline`.
+
+An instance of the space's current version that is in use on the draining
+node also counts against the maximum when another node wants to start one
+for a visitor. With a minimum of 0 and a maximum of 1, the other nodes
+have no replacement and may not start one: they refuse new visitors with
+`node.at_capacity` until that instance is idle and has stopped.
+
 With `--deadline`, what is left at the deadline is stopped: the
 instances, with their WebSockets, and the runs of this node; the stops are
 asked again at every look until nothing is left. Without a deadline the
@@ -837,7 +860,9 @@ instances there are. On SQLite the Hub is alone and decides by itself.
 *   **The maximum.** At most `max_instances` of the space's current
     version run among the members. While a change replaces the version,
     the new version's first instance may bring the total up to twice the
-    maximum, and never further: see **A change** below.
+    maximum, and never further: see **A change** below. So may a
+    [drain](#draining-a-node), up to the minimum beside the instances of
+    the draining node.
 *   **The minimum.** A node does not keep a minimum of its own: the
     minimum is the cluster's. Every few seconds each node looks for the
     spaces that have fewer instances than their minimum, waits half a

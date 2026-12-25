@@ -833,6 +833,39 @@ fn with_the_database_gone_for_longer_than_max_stale_both_answer_503_on_every_nod
     });
 }
 
+/// A node drains, without a deadline, with the one instance of a space
+/// whose minimum and maximum are one: another node starts the replacement
+/// beside it, and the instance goes only then.
+#[test]
+fn a_space_whose_minimum_is_its_maximum_is_replaced_in_a_drain() {
+    let Some((cluster, _types)) =
+        cluster_of("a_space_whose_minimum_is_its_maximum", 2, false, false, "")
+    else {
+        return;
+    };
+    started(&cluster);
+    deploy(&cluster, "single", 1, 1);
+    let first = eventually("the instance", Duration::from_secs(150), || {
+        let counts = instances_by_node(&cluster, "single");
+        counts.into_iter().find(|(_, count)| *count > 0)
+    })
+    .0;
+    let ran = drain_command(&cluster, &first, None);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let counts = eventually("the replacement", Duration::from_secs(120), || {
+        let counts = instances_by_node(&cluster, "single");
+        assert!(
+            counts.values().sum::<i64>() > 0,
+            "the instance went with none in its place"
+        );
+        (!counts.contains_key(&first)).then_some(counts)
+    });
+    assert_eq!(counts.values().sum::<i64>(), 1, "{counts:?}");
+    eventually("the node to report empty", Duration::from_secs(60), || {
+        listed_node(&cluster, &first).filter(|node| node["empty"] == true)
+    });
+}
+
 /// [5.2e1, H1] A node that holds a space kept on one node, with a minimum
 /// of one, drains without a deadline: its instance is retired once idle
 /// though no other node can claim the space while it holds it, the holder

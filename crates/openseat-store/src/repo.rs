@@ -1856,17 +1856,19 @@ pub trait PlacementRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Subtracts one from the node's entry before the node stops an idle
-    /// instance. `false`, and nothing subtracted, when the entry is
-    /// current, the node is not `draining`, and the current entries of
-    /// the members that are not `draining` would fall below `min`. Also
-    /// `false` when the node is `draining` and those entries are fewer
-    /// than `min`, or than the row's minimum when the entry is of an
-    /// earlier number and `min` is not 0: the others replace the instance
-    /// first, but for the holder of a space kept on one member. A
-    /// call whose number is the row's writes the row's minimum. `true`
-    /// when the node has no such entry. With `user`, the count of that
-    /// user's own instance goes down by one with the entry, as a release
-    /// does (C131(6)).
+    /// instance. `false`, and nothing subtracted, when the space would
+    /// have fewer than its minimum left: `min` for an entry that is
+    /// current, the row's minimum for one of an earlier number, and none
+    /// when `min` is 0. What is left are the current entries of the members
+    /// that are not `draining`; for a node that is not `draining` and an
+    /// entry of an earlier number, their entries of every number. The
+    /// holder of a space kept on one member gives its places up at once
+    /// when it is `draining`. A call whose number is the row's writes the
+    /// row's minimum. `true` when the node has no such entry, but for a
+    /// `draining` node that has one of `version` at another number: that
+    /// one was stamped anew and the node does not know. With `user`, the
+    /// count of that user's own instance goes down by one with the entry,
+    /// as a release does (C131(6)).
     fn shrink_place(
         &self,
         node: &NodeId,
@@ -1883,6 +1885,8 @@ pub trait PlacementRepo: Send + Sync {
     /// maximum `max` as a claim does (C131(5)): no more than fit under
     /// it, counting the entries of every member that are at `to`, are
     /// moved; the others stay at `from` and the answer names how many.
+    /// The entry of a `draining` node is moved whole, and one of another
+    /// node at least up to the row's minimum without the draining nodes'.
     fn restamp_place(
         &self,
         node: &NodeId,
