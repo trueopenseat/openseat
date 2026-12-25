@@ -8,15 +8,19 @@ use super::concurrency::{Rounds, at_once};
 use super::integrations::{attachment_of, connection, grant_of, integration};
 use super::roles::{K2, K4, crowd_key, custom};
 use super::runs::{job_plan, output, run};
-use super::{T0, bundle, deployment, device_code, group, space, user, version};
+use super::{
+    T0, alias, bundle, deployment, device_code, galaxy, galaxy_member, group, member_revision,
+    space, user, version,
+};
 use crate::model::MAX_ROLES_PER_KIND;
 use crate::model::{
-    DeploymentState, DevicePoll, DeviceStart, DeviceStartLimit, SamlCaps, SamlRequest, Source,
-    SpaceKind,
+    DeploymentState, DevicePoll, DeviceStart, DeviceStartLimit, Principal, SamlCaps, SamlRequest,
+    Source, SpaceKind,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::id::GalaxyId;
 use openseat_types::permissions::{Perm, RoleKind};
 use std::collections::BTreeMap;
 
@@ -713,7 +717,7 @@ pub async fn a_delete_and_an_insert_that_refers_to_it<S: Store + Clone + 'static
                 let made = made.clone();
                 async move {
                     if n == 0 {
-                        store.delete_user(gone.id, revision).await
+                        store.delete_user(gone.id, revision).await.map(|_| ())
                     } else {
                         store.insert_token(&made).await
                     }
@@ -738,7 +742,7 @@ pub async fn a_delete_and_an_insert_that_refers_to_it<S: Store + Clone + 'static
                 let store = store.clone();
                 async move {
                     if n == 0 {
-                        store.delete_group(gone.id, revision).await
+                        store.delete_group(gone.id, revision).await.map(|_| ())
                     } else {
                         store.add_group_member(gone.id, member.id, T0).await
                     }
@@ -1638,5 +1642,398 @@ pub async fn a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token
             None,
             "round {round}: a token names a role that is gone"
         );
+    }
+}
+
+/// Fifty times, two owners of a galaxy remove each other at once: one of
+/// them is told that it is the last, and one owner is left.
+pub async fn two_owners_who_remove_each_other_leave_one<S: Store + Clone + 'static>(store: &S) {
+    let (one, two) = (user("gown"), user("gown2"));
+    store.insert_user(&one).await.unwrap();
+    store.insert_user(&two).await.unwrap();
+    let both = [Principal::User(one.id), Principal::User(two.id)];
+    let analytics = galaxy("analytics");
+    let first = galaxy_member(&analytics, both[0], "owner");
+    store.insert_galaxy(&analytics, &first, 9).await.unwrap();
+    for round in 0..50 {
+        let mut read = [0, 0];
+        for (principal, read) in both.into_iter().zip(&mut read) {
+            let owner = galaxy_member(&analytics, principal, "owner");
+            let is = member_revision(store, analytics.id, principal).await;
+            let stored = store.put_galaxy_member(&owner, is, 1).await.unwrap();
+            *read = stored.revision;
+        }
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let mut demoted = galaxy_member(&analytics, both[n], "member");
+            demoted.updated_at = T0 + 1;
+            async move {
+                // Half of the rounds take the role, half the whole row.
+                if round % 2 == 0 {
+                    let gone = store.delete_galaxy_member(demoted.galaxy_id, both[n], read[n], T0);
+                    gone.await.map(|_| ())
+                } else {
+                    store
+                        .put_galaxy_member(&demoted, read[n], 1)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        })
+        .await;
+        let done = answers.iter().filter(|a| a.is_ok()).count();
+        let last = Err(StoreError::LastOwner);
+        assert!(
+            done == 1 && answers.contains(&last),
+            "round {round}: {answers:?}"
+        );
+        let members = store.galaxy_members(analytics.id).await.unwrap();
+        let owners = members.iter().filter(|m| m.direct_owner).count();
+        assert_eq!(owners, 1, "round {round}: {members:?}");
+    }
+}
+
+/// Fifty times, a galaxy is made while a space (or an alias) takes a name
+/// that begins with the galaxy's and `--`: exactly one of the two is stored
+/// (GX-77).
+pub async fn a_galaxy_and_a_space_that_take_one_prefix_do_not_both_win<
+    S: Store + Clone + 'static,
+>(
+    store: &S,
+) {
+    let gown = user("gown");
+    store.insert_user(&gown).await.unwrap();
+    let sales = space("sales", &gown);
+    store.insert_space(&sales).await.unwrap();
+    for round in 0..50 {
+        let team = galaxy(&format!("team{round}"));
+        let owner = galaxy_member(&team, Principal::User(gown.id), "owner");
+        let label = format!("team{round}--x");
+        let (made, other) = (space(&label, &gown), alias(&sales, &label));
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let (team, owner) = (team.clone(), owner.clone());
+            let (made, other) = (made.clone(), other.clone());
+            async move {
+                if n == 0 {
+                    store.insert_galaxy(&team, &owner, 100).await
+                } else if round % 2 == 0 {
+                    store.insert_space(&made).await
+                } else {
+                    store.insert_address(&other, 100).await.map(|_| ())
+                }
+            }
+        })
+        .await;
+        let lost = Err(StoreError::AddressTaken);
+        let is_there = (
+            store.galaxy(team.id).await.unwrap().is_some(),
+            store.address_by_value(&label).await.unwrap().is_some(),
+        );
+        assert_eq!(
+            (is_there.0, is_there.1),
+            (answers[0].is_ok(), answers[1].is_ok()),
+            "round {round}: {answers:?}"
+        );
+        assert!(
+            is_there.0 != is_there.1 && answers.contains(&lost),
+            "round {round}: {answers:?}"
+        );
+    }
+}
+
+/// Fifty times, a galaxy role is deleted while it is given to a member: the
+/// role is there and the member has it, or it is gone and no member's row
+/// names it.
+pub async fn a_member_is_not_given_a_role_that_is_being_deleted<S: Store + Clone + 'static>(
+    store: &S,
+) {
+    let (gown, gmem) = (user("gown"), user("gmem"));
+    store.insert_user(&gown).await.unwrap();
+    store.insert_user(&gmem).await.unwrap();
+    let analytics = galaxy("analytics");
+    let owner = galaxy_member(&analytics, Principal::User(gown.id), "owner");
+    store.insert_galaxy(&analytics, &owner, 9).await.unwrap();
+    for round in 0..50 {
+        let key = crowd_key(round);
+        let role = custom(RoleKind::Galaxy, &key, "steward", &[Perm::GalaxyOpen]);
+        let revision = store.insert_role(&role).await.unwrap().revision;
+        let given = galaxy_member(&analytics, Principal::User(gmem.id), &key);
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let (key, given) = (key.clone(), given.clone());
+            async move {
+                if n == 0 {
+                    let gone = store.delete_role(RoleKind::Galaxy, &key, revision, None, T0);
+                    gone.await.map(|_| ())
+                } else {
+                    store
+                        .put_galaxy_member(&given, 0, revision)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        })
+        .await;
+        let role_is_there = store.role(RoleKind::Galaxy, &key).await.unwrap().is_some();
+        let members = store.galaxy_members(analytics.id).await.unwrap();
+        let held = members.iter().any(|m| m.role == key);
+        assert_eq!(held, role_is_there, "round {round}: {answers:?}");
+        let want = if held {
+            [Err(StoreError::InUse), Ok(())]
+        } else {
+            [Ok(()), Err(StoreError::NotFound)]
+        };
+        assert_eq!(answers, want, "round {round}");
+        // Let go of the role for the next round.
+        let is = member_revision(store, analytics.id, given.principal).await;
+        store
+            .delete_galaxy_member(analytics.id, given.principal, is, T0)
+            .await
+            .unwrap();
+        store
+            .delete_role(RoleKind::Galaxy, &key, revision, None, T0)
+            .await
+            .unwrap();
+    }
+}
+
+/// Fifty times, an account (or a group) is deleted while it is made a member
+/// of a galaxy: it is deleted, and it holds no role of the galaxy.
+pub async fn a_member_and_the_delete_of_its_account_leave_no_row<S: Store + Clone + 'static>(
+    store: &S,
+) {
+    let gown = user("gown");
+    store.insert_user(&gown).await.unwrap();
+    let analytics = galaxy("analytics");
+    let owner = galaxy_member(&analytics, Principal::User(gown.id), "owner");
+    store.insert_galaxy(&analytics, &owner, 9).await.unwrap();
+    for round in 0..50 {
+        let (gmem, team) = (user("gmem"), group("team"));
+        store.insert_user(&gmem).await.unwrap();
+        store.insert_group(&team).await.unwrap();
+        let principal = if round % 2 == 0 {
+            Principal::User(gmem.id)
+        } else {
+            Principal::Group(team.id)
+        };
+        let given = galaxy_member(&analytics, principal, "publisher");
+        let before = control_revision(store, analytics.id).await;
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let given = given.clone();
+            async move {
+                match (n, given.principal) {
+                    (0, Principal::User(id)) => store.delete_user(id, 1).await.map(|_| ()),
+                    (0, Principal::Group(id)) => store.delete_group(id, 1).await.map(|_| ()),
+                    _ => store.put_galaxy_member(&given, 0, 1).await.map(|_| ()),
+                }
+            }
+        })
+        .await;
+        assert_eq!(answers[0], Ok(()), "round {round}");
+        assert!(
+            matches!(answers[1], Ok(()) | Err(StoreError::NotFound)),
+            "round {round}: {answers:?}"
+        );
+        // The row that was made is gone again: both moved the revision. A
+        // row left behind would be read as nobody, and moved it once.
+        let moved = control_revision(store, analytics.id).await - before;
+        let want = if answers[1].is_ok() { 2 } else { 0 };
+        assert_eq!(moved, want, "round {round}: {answers:?}");
+        assert_eq!(store.galaxy_members(analytics.id).await.unwrap().len(), 1);
+        if round % 2 == 0 {
+            store.delete_group(team.id, 1).await.unwrap();
+        } else {
+            store.delete_user(gmem.id, 1).await.unwrap();
+        }
+    }
+}
+
+async fn control_revision<S: Store>(store: &S, id: GalaxyId) -> i64 {
+    store.galaxy(id).await.unwrap().unwrap().control_revision
+}
+
+/// Fifty times, two people make one member at once, and then change it at
+/// once, each at the revision both read: one of them is told that it
+/// changed, and what the other wrote is stored.
+pub async fn two_writes_of_one_member_do_not_overwrite_each_other<S: Store + Clone + 'static>(
+    store: &S,
+) {
+    let gown = user("gown");
+    store.insert_user(&gown).await.unwrap();
+    let analytics = galaxy("analytics");
+    let owner = galaxy_member(&analytics, Principal::User(gown.id), "owner");
+    store.insert_galaxy(&analytics, &owner, 9).await.unwrap();
+    for round in 0..50 {
+        let team = group(&format!("team-{round}"));
+        store.insert_group(&team).await.unwrap();
+        let principal = Principal::Group(team.id);
+        for roles in [["member", "publisher"], ["admin", "owner"]] {
+            let read = member_revision(store, analytics.id, principal).await;
+            let answers = at_once(2, |n| {
+                let store = store.clone();
+                let wanted = galaxy_member(&analytics, principal, roles[n]);
+                async move { store.put_galaxy_member(&wanted, read, 1).await }
+            })
+            .await;
+            let won: Vec<_> = answers.iter().filter_map(|a| a.as_ref().ok()).collect();
+            assert!(
+                won.len() == 1 && answers.contains(&Err(StoreError::Conflict)),
+                "round {round}: {answers:?}"
+            );
+            let members = store.galaxy_members(analytics.id).await.unwrap();
+            assert!(members.contains(won[0]), "round {round}: {members:?}");
+        }
+        store.delete_group(team.id, 1).await.unwrap();
+    }
+}
+
+/// A hundred times, one of two owners of a galaxy leaves while the account
+/// of the other is disabled: the one who leaves is told that it is the last,
+/// or the galaxy has no owner and whoever disabled the account sees that in
+/// the next read.
+pub async fn an_owner_who_leaves_while_the_other_is_disabled_is_noticed<
+    S: Store + Clone + 'static,
+>(
+    store: &S,
+) {
+    let (one, mut two) = (user("gown"), user("gown2"));
+    store.insert_user(&one).await.unwrap();
+    store.insert_user(&two).await.unwrap();
+    let analytics = galaxy("analytics");
+    let ownerless = [(analytics.id, analytics.name.clone())];
+    let first = galaxy_member(&analytics, Principal::User(one.id), "owner");
+    let second = galaxy_member(&analytics, Principal::User(two.id), "owner");
+    store.insert_galaxy(&analytics, &first, 9).await.unwrap();
+    store.put_galaxy_member(&second, 0, 1).await.unwrap();
+    for round in 0..100 {
+        let read = member_revision(store, analytics.id, first.principal).await;
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let mut demoted = first.clone();
+            demoted.role = "member".to_owned();
+            let mut disabled = two.clone();
+            disabled.disabled = true;
+            async move {
+                // Some reads first move the disabling along the other write.
+                for _ in 0..n * (round / 4 % 4) {
+                    store.user(disabled.id).await.unwrap();
+                }
+                match (n, round % 2) {
+                    (0, 0) => {
+                        let gone = store.delete_galaxy_member(
+                            demoted.galaxy_id,
+                            demoted.principal,
+                            read,
+                            T0,
+                        );
+                        return (gone.await.map(|_| ()), Vec::new());
+                    }
+                    (0, _) => {
+                        let done = store.put_galaxy_member(&demoted, read, 1).await;
+                        return (done.map(|_| ()), Vec::new());
+                    }
+                    // Two rounds of the four with each of the two methods.
+                    _ if round % 4 < 2 => store.update_user(&disabled).await.unwrap(),
+                    _ => store.update_user_keeping_an_admin(&disabled).await.unwrap(),
+                };
+                (Ok(()), store.ownerless_galaxies().await.unwrap())
+            }
+        })
+        .await;
+        let left = &answers[0].0;
+        if left.is_ok() {
+            assert_eq!(answers[1].1, ownerless, "round {round}: nobody is told");
+        } else {
+            assert_eq!(left, &Err(StoreError::LastOwner), "round {round}");
+        }
+        // Both own it again.
+        two = store.user(two.id).await.unwrap().unwrap();
+        two.disabled = false;
+        two = store.update_user(&two).await.unwrap();
+        let read = member_revision(store, analytics.id, first.principal).await;
+        store.put_galaxy_member(&first, read, 1).await.unwrap();
+    }
+}
+
+/// Fifty times, one of two owners of a galaxy leaves while the account of
+/// the other is deleted: the one who leaves is told that it is the last, or
+/// the answer of the delete names the galaxy.
+pub async fn an_owner_who_leaves_while_the_other_is_deleted_is_noticed<
+    S: Store + Clone + 'static,
+>(
+    store: &S,
+) {
+    let one = user("gown");
+    store.insert_user(&one).await.unwrap();
+    let analytics = galaxy("analytics");
+    let first = galaxy_member(&analytics, Principal::User(one.id), "owner");
+    store.insert_galaxy(&analytics, &first, 9).await.unwrap();
+    for round in 0..50 {
+        let two = user("gown2");
+        store.insert_user(&two).await.unwrap();
+        let second = galaxy_member(&analytics, Principal::User(two.id), "owner");
+        store.put_galaxy_member(&second, 0, 1).await.unwrap();
+        let read = member_revision(store, analytics.id, first.principal).await;
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let (galaxy, principal) = (analytics.id, first.principal);
+            async move {
+                if n == 0 {
+                    let gone = store.delete_galaxy_member(galaxy, principal, read, T0);
+                    gone.await.map(|_| Vec::new())
+                } else {
+                    store.delete_user(two.id, 1).await
+                }
+            }
+        })
+        .await;
+        let want = if answers[0].is_ok() {
+            vec![(analytics.id, analytics.name.clone())]
+        } else {
+            assert_eq!(answers[0], Err(StoreError::LastOwner), "round {round}");
+            Vec::new()
+        };
+        assert_eq!(answers[1], Ok(want.clone()), "round {round}");
+        assert_eq!(store.ownerless_galaxies().await.unwrap(), want);
+        let read = member_revision(store, analytics.id, first.principal).await;
+        store.put_galaxy_member(&first, read, 1).await.unwrap();
+    }
+}
+
+/// Fifty times, a galaxy is made while the account of its first owner is
+/// deleted: it is not made, or the answer of the delete names it.
+pub async fn a_galaxy_and_the_delete_of_its_owner_are_in_one_order<S: Store + Clone + 'static>(
+    store: &S,
+) {
+    for round in 0..50 {
+        let gown = user("gown");
+        store.insert_user(&gown).await.unwrap();
+        let analytics = galaxy("analytics");
+        let owner = galaxy_member(&analytics, Principal::User(gown.id), "owner");
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let (analytics, owner) = (analytics.clone(), owner.clone());
+            async move {
+                if n == 0 {
+                    let made = store.insert_galaxy(&analytics, &owner, 9).await;
+                    made.map(|()| Vec::new())
+                } else {
+                    store.delete_user(gown.id, 1).await
+                }
+            }
+        })
+        .await;
+        let made = store.galaxy(analytics.id).await.unwrap();
+        assert_eq!(made.is_some(), answers[0].is_ok(), "round {round}");
+        let want = if let Some(made) = made {
+            store.delete_galaxy(made.id, made.revision).await.unwrap();
+            vec![(analytics.id, analytics.name.clone())]
+        } else {
+            assert_eq!(answers[0], Err(StoreError::NotFound), "round {round}");
+            Vec::new()
+        };
+        assert_eq!(answers[1], Ok(want), "round {round}");
     }
 }

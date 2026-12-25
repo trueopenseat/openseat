@@ -41,9 +41,9 @@ use openseat_store::postgres::{
     Fault, Migrations, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS,
 };
 use openseat_store::repo::{
-    DashboardRepo, EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo,
-    RemoteRepo, ReviewRepo, RoleRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo,
-    UserRepo, VariantRepo,
+    DashboardRepo, EnvironmentRepo, EventRepo, GalaxyRepo, GroupRepo, HostAccountRepo, LeaseRepo,
+    ProviderRepo, RemoteRepo, ReviewRepo, RoleRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError,
+    TokenRepo, UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::testing_galaxies::UNDO_ON_POSTGRES;
@@ -398,6 +398,22 @@ cases! {
         conformance::roles::a_token_naming_a_missing_role_is_not_written,
     races_a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token =>
         conformance::races::a_role_deleted_while_a_token_naming_it_is_made_leaves_no_such_token,
+    races_two_owners_who_remove_each_other_leave_one =>
+        conformance::races::two_owners_who_remove_each_other_leave_one,
+    races_a_galaxy_and_a_space_that_take_one_prefix_do_not_both_win =>
+        conformance::races::a_galaxy_and_a_space_that_take_one_prefix_do_not_both_win,
+    races_two_writes_of_one_member_do_not_overwrite_each_other =>
+        conformance::races::two_writes_of_one_member_do_not_overwrite_each_other,
+    races_a_member_is_not_given_a_role_that_is_being_deleted =>
+        conformance::races::a_member_is_not_given_a_role_that_is_being_deleted,
+    races_a_member_and_the_delete_of_its_account_leave_no_row =>
+        conformance::races::a_member_and_the_delete_of_its_account_leave_no_row,
+    races_an_owner_who_leaves_while_the_other_is_disabled_is_noticed =>
+        conformance::races::an_owner_who_leaves_while_the_other_is_disabled_is_noticed,
+    races_an_owner_who_leaves_while_the_other_is_deleted_is_noticed =>
+        conformance::races::an_owner_who_leaves_while_the_other_is_deleted_is_noticed,
+    races_a_galaxy_and_the_delete_of_its_owner_are_in_one_order =>
+        conformance::races::a_galaxy_and_the_delete_of_its_owner_are_in_one_order,
     roles_a_space_s_access_is_written_together =>
         conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
@@ -2307,6 +2323,11 @@ const WRITE_METHODS: &[&str] = &[
     "delete_role",
     "set_group_server_role",
     "write_group",
+    "insert_galaxy",
+    "update_galaxy",
+    "delete_galaxy",
+    "put_galaxy_member",
+    "delete_galaxy_member",
     "add_group_member",
     "remove_group_member",
     "set_group_members",
@@ -2558,6 +2579,14 @@ fn addr() -> IpAddr {
 /// Drops an answer the test does not look at.
 fn ignore<T>(_: T) {}
 
+/// The writes that need a galaxy to be there.
+const WRITES_OF_A_GALAXY: &[&str] = &[
+    "update_galaxy",
+    "delete_galaxy",
+    "put_galaxy_member",
+    "delete_galaxy_member",
+];
+
 /// Calls `method` once, on rows it makes first.
 async fn call(store: &PgStore, method: &str) {
     let owner = user(&format!("owner-{}", random_hex()));
@@ -2585,6 +2614,20 @@ async fn call(store: &PgStore, method: &str) {
             .unwrap()
             .unwrap();
     }
+    let gx = conformance::galaxy(&format!("g{}", &random_hex()[..12]));
+    let gown = conformance::galaxy_member(
+        &gx,
+        openseat_store::model::Principal::User(owner.id),
+        "owner",
+    );
+    let gmem =
+        conformance::galaxy_member(&gx, openseat_store::model::Principal::Group(g.id), "member");
+    if WRITES_OF_A_GALAXY.contains(&method) {
+        store.insert_galaxy(&gx, &gown, 1000).await.unwrap();
+    }
+    if method == "delete_galaxy_member" {
+        store.put_galaxy_member(&gmem, 0, 1).await.unwrap();
+    }
     store.record(true);
     match method {
         "insert_user" => store.insert_user(&user(&random_hex())).await.unwrap(),
@@ -2592,14 +2635,16 @@ async fn call(store: &PgStore, method: &str) {
         "update_user_keeping_an_admin" => {
             ignore(store.update_user_keeping_an_admin(&owner).await.unwrap())
         }
-        "delete_user" => store.delete_user(owner.id, 1).await.unwrap(),
-        "delete_user_keeping_an_admin" => store
-            .delete_user_keeping_an_admin(owner.id, 1)
-            .await
-            .unwrap(),
+        "delete_user" => ignore(store.delete_user(owner.id, 1).await.unwrap()),
+        "delete_user_keeping_an_admin" => ignore(
+            store
+                .delete_user_keeping_an_admin(owner.id, 1)
+                .await
+                .unwrap(),
+        ),
         "insert_group" => store.insert_group(&group(&random_hex())).await.unwrap(),
         "update_group" => ignore(store.update_group(&g).await.unwrap()),
-        "delete_group" => store.delete_group(g.id, 1).await.unwrap(),
+        "delete_group" => ignore(store.delete_group(g.id, 1).await.unwrap()),
         "insert_role" => ignore(
             store
                 .insert_role(&conformance::roles::custom(
@@ -2632,6 +2677,16 @@ async fn call(store: &PgStore, method: &str) {
                     members: Some(&[owner.id]),
                     role: Some(Some(("publisher", 1))),
                 })
+                .await
+                .unwrap(),
+        ),
+        "insert_galaxy" => store.insert_galaxy(&gx, &gown, 1000).await.unwrap(),
+        "update_galaxy" => ignore(store.update_galaxy(&gx).await.unwrap()),
+        "delete_galaxy" => store.delete_galaxy(gx.id, 1).await.unwrap(),
+        "put_galaxy_member" => ignore(store.put_galaxy_member(&gmem, 0, 1).await.unwrap()),
+        "delete_galaxy_member" => ignore(
+            store
+                .delete_galaxy_member(gx.id, gmem.principal, 2, NOW)
                 .await
                 .unwrap(),
         ),
@@ -5502,4 +5557,153 @@ async fn a_name_of_a_connect_item_is_free_in_another_galaxy() {
     let store = openseat_store::HubStore::from(store);
     Box::pin(conformance::galaxies::a_name_of_a_connect_item_is_free_in_another_galaxy(&store))
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_galaxy_is_made_with_its_first_owner() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_galaxy_is_made_with_its_first_owner(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_galaxy_is_changed_and_deleted_at_the_revision_read() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_galaxy_is_changed_and_deleted_at_the_revision_read(&store))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prefix_of_a_galaxys_addresses_is_kept_free() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_prefix_of_a_galaxys_addresses_is_kept_free(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_direct_owner_stays() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_last_direct_owner_stays(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_go_with_their_account_or_group() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::members_go_with_their_account_or_group(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_control_moves_the_control_revision() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_change_of_control_moves_the_control_revision(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_is_a_principal_and_a_role_that_exist() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_member_is_a_principal_and_a_role_that_exist(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_galaxy_role_has_the_shape_of_the_design() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_galaxy_role_has_the_shape_of_the_design(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_galaxy_role_in_use_is_not_deleted() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_galaxy_role_in_use_is_not_deleted(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_row_of_an_account_that_is_gone_is_nobody() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_row_of_an_account_that_is_gone_is_nobody(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_changes_at_the_revision_read() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_member_changes_at_the_revision_read(&store)).await;
+}
+
+/// Each of the two changes of an account waits, where it disables the
+/// account, for a write that decides over the owners of a galaxy the
+/// account is a member of, and no other change does. The race
+/// `an_owner_who_leaves_while_the_other_is_disabled_is_noticed` has the
+/// consequence; this says of each method that it takes the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_is_disabled_after_the_decision_over_its_galaxies() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let (gown, gmem) = (user("gown"), user("gmem"));
+    store.insert_user(&gown).await.unwrap();
+    store.insert_user(&gmem).await.unwrap();
+    let gx = conformance::galaxy("analytics");
+    let owner = conformance::galaxy_member(
+        &gx,
+        openseat_store::model::Principal::User(gown.id),
+        "owner",
+    );
+    store.insert_galaxy(&gx, &owner, 9).await.unwrap();
+    let member = conformance::galaxy_member(
+        &gx,
+        openseat_store::model::Principal::User(gmem.id),
+        "member",
+    );
+    store.put_galaxy_member(&member, 0, 1).await.unwrap();
+    let (mut holder, mut watcher) = (case.admin().await, case.admin().await);
+    for keeping_an_admin in [false, true] {
+        let change = |of: User| {
+            let store = store.clone();
+            async move {
+                if keeping_an_admin {
+                    store.update_user_keeping_an_admin(&of).await
+                } else {
+                    store.update_user(&of).await
+                }
+            }
+        };
+        sqlx::raw_sql("BEGIN; SELECT id FROM galaxies FOR NO KEY UPDATE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        // An account that stays enabled does not wait.
+        let mut of = store.user(gmem.id).await.unwrap().unwrap();
+        of.disabled = false;
+        let mut of = change(of).await.unwrap();
+        of.disabled = true;
+        let disabling = tokio::spawn(change(of));
+        let mut waits = false;
+        for _ in 0..1000 {
+            waits = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE usename = $1 AND wait_event_type = 'Lock')",
+            )
+            .bind(&case.role)
+            .fetch_one(&mut watcher)
+            .await
+            .unwrap();
+            if waits || disabling.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(waits, "keeping an administrator: {keeping_an_admin}");
+        sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+        assert!(disabling.await.unwrap().unwrap().disabled);
+    }
 }

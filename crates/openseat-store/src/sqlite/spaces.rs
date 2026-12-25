@@ -317,6 +317,7 @@ impl SpaceRepo for SqliteStore {
             }
             return repeated_insert(stored, &given);
         }
+        super::galaxies::refuse_reserved(&mut tx, space.name.as_str()).await?;
         let external = match &space.external {
             None => None,
             Some(external) => {
@@ -718,7 +719,7 @@ const LOWEST_FREE_UID: &str = "SELECT MIN(free) FROM (
           AND NOT EXISTS (SELECT 1 FROM container_uids AS next WHERE next.uid = held.uid + 1)
     )";
 
-fn principal_columns(principal: Principal) -> (&'static str, String) {
+pub(super) fn principal_columns(principal: Principal) -> (&'static str, String) {
     match principal {
         Principal::User(id) => ("user", id.to_string()),
         Principal::Group(id) => ("group", id.to_string()),

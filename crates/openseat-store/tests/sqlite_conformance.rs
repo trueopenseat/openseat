@@ -3412,3 +3412,84 @@ async fn a_name_of_a_connect_item_is_free_in_another_galaxy() {
     Box::pin(conformance::galaxies::a_name_of_a_connect_item_is_free_in_another_galaxy(&store))
         .await;
 }
+
+#[tokio::test]
+async fn a_galaxy_is_made_with_its_first_owner() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_galaxy_is_made_with_its_first_owner(&store)).await;
+}
+
+#[tokio::test]
+async fn a_galaxy_is_changed_and_deleted_at_the_revision_read() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_galaxy_is_changed_and_deleted_at_the_revision_read(&store))
+        .await;
+}
+
+#[tokio::test]
+async fn the_prefix_of_a_galaxys_addresses_is_kept_free() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_prefix_of_a_galaxys_addresses_is_kept_free(&store)).await;
+}
+
+#[tokio::test]
+async fn the_last_direct_owner_stays() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_last_direct_owner_stays(&store)).await;
+}
+
+#[tokio::test]
+async fn members_go_with_their_account_or_group() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::members_go_with_their_account_or_group(&store)).await;
+}
+
+#[tokio::test]
+async fn a_change_of_control_moves_the_control_revision() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_change_of_control_moves_the_control_revision(&store)).await;
+}
+
+#[tokio::test]
+async fn a_member_is_a_principal_and_a_role_that_exist() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_member_is_a_principal_and_a_role_that_exist(&store)).await;
+}
+
+#[tokio::test]
+async fn a_galaxy_role_has_the_shape_of_the_design() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_galaxy_role_has_the_shape_of_the_design(&store)).await;
+}
+
+#[tokio::test]
+async fn a_galaxy_role_in_use_is_not_deleted() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_galaxy_role_in_use_is_not_deleted(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn the_row_of_an_account_that_is_gone_is_nobody() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_row_of_an_account_that_is_gone_is_nobody(&store)).await;
+}
+
+#[tokio::test]
+async fn a_member_changes_at_the_revision_read() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_member_changes_at_the_revision_read(&store)).await;
+}

@@ -6,9 +6,9 @@
 //! fails for a write method that this table leaves out.
 
 use super::{
-    accounts, backends, dashboard, environments, events, hooks, images, integrations, leases,
-    members, providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules, sessions,
-    spaces,
+    accounts, backends, dashboard, environments, events, galaxies, hooks, images, integrations,
+    leases, members, providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules,
+    sessions, spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -90,6 +90,30 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::Advisory(roles::ROLES.0),
     ),
     ("write_group", Kind::K, Guard::Advisory(roles::ROLES.0)),
+    // galaxies.rs
+    (
+        "insert_galaxy",
+        Kind::K,
+        Guard::Advisory(galaxies::GALAXIES.0),
+    ),
+    ("update_galaxy", Kind::R, Guard::None),
+    (
+        "delete_galaxy",
+        Kind::P,
+        Guard::First(galaxies::LOCK_GALAXY_TO_DELETE),
+    ),
+    // The galaxy's row owns the decision; it is locked after the shared
+    // guard of the roles, whose writers lock galaxies' rows under theirs.
+    (
+        "put_galaxy_member",
+        Kind::R,
+        Guard::AdvisoryShared(roles::ROLES.0),
+    ),
+    (
+        "delete_galaxy_member",
+        Kind::O,
+        Guard::First(galaxies::LOCK_GALAXY),
+    ),
     ("add_group_member", Kind::R, Guard::None),
     ("remove_group_member", Kind::R, Guard::None),
     (

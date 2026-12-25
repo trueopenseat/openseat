@@ -22,6 +22,13 @@ use sqlx::postgres::PgRow;
 /// that no two writes wait on each other in a cycle.
 pub(crate) const ROLES: (&str, &str) = ("roles", "");
 
+/// The members of galaxies that hold a galaxy role. A row whose account or
+/// group is gone is nobody.
+const MEMBERS_WITH_ROLE: &str = "SELECT COUNT(*) AS n FROM galaxy_members m
+     LEFT JOIN users u ON m.principal_kind = 'user' AND u.id = m.principal_id
+     LEFT JOIN groups g ON m.principal_kind = 'group' AND g.id = m.principal_id
+     WHERE m.role = $1 AND (u.id IS NOT NULL OR g.id IS NOT NULL)";
+
 /// The statement that moves the access revision by one.
 const BUMP: &str = "UPDATE access_revision SET value = value + 1 WHERE id = 1 RETURNING value AS n";
 
@@ -123,8 +130,22 @@ impl RoleRepo for PgStore {
                     .filter_map(|(kind, key)| kind.map(|k| (k, key)))
                     .collect();
             }
-            // GX1: B3 counts the members of galaxies.
-            RoleKind::Galaxy => {}
+            RoleKind::Galaxy => {
+                used.members = self.count(sql(MEMBERS_WITH_ROLE).bind(key)).await?;
+                used.galaxies = self
+                    .count(
+                        sql(
+                            "SELECT COUNT(DISTINCT m.galaxy_id) AS n FROM galaxy_members m
+                             LEFT JOIN users u
+                               ON m.principal_kind = 'user' AND u.id = m.principal_id
+                             LEFT JOIN groups g
+                               ON m.principal_kind = 'group' AND g.id = m.principal_id
+                             WHERE m.role = $1 AND (u.id IS NOT NULL OR g.id IS NOT NULL)",
+                        )
+                        .bind(key),
+                    )
+                    .await?;
+            }
         }
         Ok(used)
     }
@@ -184,8 +205,9 @@ impl RoleRepo for PgStore {
             tx.execute(
                 sql(
                     "INSERT INTO roles (kind, key, name, description, permissions, reach,
-                        every_space, locked, seeded, revision, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, false, false, 1, $8, $9)",
+                        every_space, space_role, locked, seeded, revision, created_at,
+                        updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, false, 1, $9, $10)",
                 )
                 .bind(kind)
                 .bind(&role.key)
@@ -194,6 +216,7 @@ impl RoleRepo for PgStore {
                 .bind(role.permissions.to_stored())
                 .bind(&role.reach)
                 .bind(&role.every_space)
+                .bind(&role.space_role)
                 .bind(role.created_at)
                 .bind(role.updated_at),
             )
@@ -243,19 +266,24 @@ impl RoleRepo for PgStore {
             tx.execute(
                 sql(
                     "UPDATE roles SET name = $1, description = $2, permissions = $3, reach = $4,
-                        every_space = $5, revision = revision + 1, updated_at = $6
-                     WHERE kind = $7 AND key = $8",
+                        every_space = $5, space_role = $6, revision = revision + 1,
+                        updated_at = $7
+                     WHERE kind = $8 AND key = $9",
                 )
                 .bind(&role.name)
                 .bind(&role.description)
                 .bind(role.permissions.to_stored_keeping(&raw))
                 .bind(&role.reach)
                 .bind(&role.every_space)
+                .bind(&role.space_role)
                 .bind(role.updated_at)
                 .bind(kind)
                 .bind(&role.key),
             )
             .await?;
+            if role.kind == RoleKind::Galaxy {
+                super::galaxies::raise_where_held(tx, &role.key, role.updated_at).await?;
+            }
             let access_revision = tx.one(sql(BUMP), number).await?;
             Ok(End::Commit(Written {
                 revision: role.revision + 1,
@@ -337,9 +365,7 @@ impl RoleRepo for PgStore {
                     )
                     .await?
                 }
-                // GX1: B3 deletes them. Until then none is made, and the
-                // seeded ones are refused above.
-                RoleKind::Galaxy => return Err(StoreError::NotFound.into()),
+                RoleKind::Galaxy => tx.one(sql(MEMBERS_WITH_ROLE).bind(key), number).await?,
             };
             match replace_with {
                 None if held > 0 => return Err(StoreError::InUse.into()),
@@ -376,7 +402,22 @@ impl RoleRepo for PgStore {
                         )
                         .await?;
                     }
-                    RoleKind::Galaxy => return Err(StoreError::NotFound.into()),
+                    RoleKind::Galaxy => {
+                        super::galaxies::raise_where_held(tx, key, now).await?;
+                        // A user with the role `owner` is a direct owner.
+                        tx.execute(
+                            sql(
+                                "UPDATE galaxy_members SET role = $1, revision = revision + 1,
+                                    updated_at = $2,
+                                    direct_owner = (principal_kind = 'user' AND $1 = 'owner')
+                                 WHERE role = $3",
+                            )
+                            .bind(replacement)
+                            .bind(now)
+                            .bind(key),
+                        )
+                        .await?;
+                    }
                 },
             }
             let (whole, up_to_space) = role_entry_patterns(kind, key);
@@ -575,7 +616,11 @@ fn number(row: &PgRow) -> StoreResult<i64> {
 }
 
 /// The role as stored, in the transaction. `kind` is its text.
-async fn stored_role(tx: &mut Tx<'_>, kind: &str, key: &str) -> TxResult<Option<RoleRow>> {
+pub(super) async fn stored_role(
+    tx: &mut Tx<'_>,
+    kind: &str,
+    key: &str,
+) -> TxResult<Option<RoleRow>> {
     let row = tx
         .optional(
             sql("SELECT * FROM roles WHERE kind = $1 AND key = $2")
@@ -609,10 +654,15 @@ async fn name_is_taken(
     Ok(taken > 0)
 }
 
-/// A server role's reach and its every-space role are `*` or the key of a
-/// space role that exists.
+/// A server role's reach is `*` or the key of a space role that exists. Its
+/// every-space role, and the space role that a galaxy role gives, are the
+/// key of one.
 async fn check_references(tx: &mut Tx<'_>, role: &RoleRow) -> TxResult<()> {
-    for (reach, key) in [(true, &role.reach), (false, &role.every_space)] {
+    for (reach, key) in [
+        (true, &role.reach),
+        (false, &role.every_space),
+        (false, &role.space_role),
+    ] {
         let Some(key) = key else { continue };
         if reach && key == "*" {
             continue;

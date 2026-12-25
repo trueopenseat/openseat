@@ -128,6 +128,10 @@ impl AddressRepo for SqliteStore {
         if space.is_none() {
             return Err(StoreError::NotFound);
         }
+        // A custom domain is no label under the Hub's own domain.
+        if alias.kind == AddressKind::Alias {
+            super::galaxies::refuse_reserved(&mut tx, &alias.value).await?;
+        }
         // Aliases and domains are counted apart, each against its limit.
         let aliases: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM addresses WHERE space_id = ? AND kind = ?")

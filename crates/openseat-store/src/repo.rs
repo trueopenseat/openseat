@@ -43,13 +43,16 @@ use crate::model::{
     SpaceNotify,
 };
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
+use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
 use openseat_types::api::backends::BackendState;
+use openseat_types::api::galaxies::GalaxyCounts;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
+use openseat_types::galaxies::GalaxyName;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
     ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId,
@@ -110,6 +113,13 @@ pub enum StoreError {
     /// release does not know. Only a newer release changes it (galaxies,
     /// DL-4). Nothing is written.
     SpaceElsewhere,
+    /// The change would leave the galaxy without an enabled account that
+    /// holds `owner` directly (galaxies, GX-15). Nothing is written.
+    LastOwner,
+    /// The name begins with a galaxy's name and `--`, or a name that is in
+    /// use begins with the new galaxy's name and `--` (galaxies, GX-77).
+    /// Nothing is written.
+    AddressTaken,
 }
 
 /// How the text of `Unavailable` begins for a stored value that does not
@@ -170,6 +180,13 @@ impl fmt::Display for StoreError {
             StoreError::SpaceElsewhere => f.write_str(
                 "the space belongs to no account, and this release of the Hub does not change \
                  such a space; a newer release does",
+            ),
+            StoreError::LastOwner => f.write_str(
+                "the change would leave the galaxy without an enabled account that is its owner",
+            ),
+            StoreError::AddressTaken => f.write_str(
+                "a name may not begin with the name of a galaxy followed by `--`: the addresses \
+                 of that galaxy's spaces do",
             ),
         }
     }
@@ -286,6 +303,8 @@ impl From<StoreError> for Error {
             StoreError::UidOutsideRange(_) => ErrorCode::BackendRuntimeRefused,
             StoreError::TooMany => ErrorCode::RequestInvalid,
             StoreError::SpaceElsewhere => ErrorCode::NodeSpaceElsewhere,
+            StoreError::LastOwner => ErrorCode::GalaxyLastOwner,
+            StoreError::AddressTaken => ErrorCode::ConflictAddressTaken,
         };
         Error::new(code, e.to_string())
     }
@@ -329,6 +348,10 @@ pub trait UserRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<(User, Option<i64>)>>> + Send;
     /// Stores `user` if its `revision` is the stored one. Returns the row as
     /// stored, with the next revision.
+    ///
+    /// Where it disables an owner of a galaxy while the other owner leaves,
+    /// one of the two sees the other: the one who leaves is refused, or
+    /// [`GalaxyRepo::ownerless_galaxies`], read after this, names the galaxy.
     fn update_user(&self, user: &User) -> impl Future<Output = StoreResult<User>> + Send;
     /// As [`UserRepo::update_user`], but never leaves the Hub with no enabled
     /// administrator: where the stored account is an enabled administrator,
@@ -345,11 +368,16 @@ pub trait UserRepo: Send + Sync {
     /// the device codes it decided and the access rules that name it. Fails with
     /// [`StoreError::InUse`] while a space, deployment, change or run
     /// refers to the account. Deleting an account that does not exist succeeds.
+    ///
+    /// The account leaves its galaxies in the same transaction, which moves
+    /// their control revisions. The answer names, by name, the galaxies of
+    /// which it was the last enabled account that held `owner` directly:
+    /// they have no owner now (galaxies, GX-15).
     fn delete_user(
         &self,
         id: UserId,
         revision: i64,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, GalaxyName)>>> + Send;
     /// As [`UserRepo::delete_user`], but never leaves the Hub with no enabled
     /// administrator: where the stored account is an enabled administrator
     /// and no other enabled administrator exists, nothing is written and the
@@ -360,14 +388,14 @@ pub trait UserRepo: Send + Sync {
         &self,
         id: UserId,
         revision: i64,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, GalaxyName)>>> + Send;
 }
 
 /// The roles (migration 39; §7 and §11 of the design of roles), the server
 /// role of a group, and the access revision.
 pub trait RoleRepo: Send + Sync {
-    /// Every role this release can read: server roles first, then space
-    /// roles, each by name. A role of a kind this release does not know is
+    /// Every role this release can read: galaxy roles first, then server
+    /// roles, then space roles, each by name. A role of a kind this release does not know is
     /// left out, and noted.
     fn list_roles(&self) -> impl Future<Output = StoreResult<Vec<RoleRow>>> + Send;
     fn role(
@@ -400,14 +428,16 @@ pub trait RoleRepo: Send + Sync {
     /// kind holds [`crate::model::MAX_ROLES_PER_KIND`] roles, [`StoreError::NameTaken`]
     /// for a name of the kind, [`StoreError::Conflict`] for a key of the
     /// kind, [`StoreError::Invalid`] for a role that is locked or seeded or
-    /// a space role with a reach, and [`StoreError::InUse`] when its reach
-    /// or its every-space role is no space role. The access revision moves
-    /// by one.
+    /// a space role with a reach, and [`StoreError::InUse`] when its reach,
+    /// its every-space role or the space role it gives (a galaxy role) is
+    /// no space role. The access revision moves by one.
     fn insert_role(&self, role: &RoleRow) -> impl Future<Output = StoreResult<Written>> + Send;
     /// Changes a role. `role.revision` is the revision read; the row is
     /// stored with the next one. A locked role is not changed, a seeded
     /// role keeps its name, and `locked` and `seeded` do not change. The
-    /// other refusals are those of [`RoleRepo::insert_role`].
+    /// other refusals are those of [`RoleRepo::insert_role`]. A change of a
+    /// galaxy role moves the control revision of every galaxy where it is
+    /// held (galaxies, GX-62).
     fn update_role(&self, role: &RoleRow) -> impl Future<Output = StoreResult<Written>> + Send;
     /// Deletes a role, and answers the new access revision and the tokens
     /// it revoked. A role that does not exist is already deleted: nothing
@@ -417,9 +447,11 @@ pub trait RoleRepo: Send + Sync {
     /// role, or as the space role that a galaxy role gives on the spaces
     /// of its galaxy) is refused with [`StoreError::InUse`], with
     /// `replace_with` and without it. A role that is held (by an account
-    /// or a group, or by a rule) is refused with the same error, unless
-    /// `replace_with` names another role of the kind: then what holds it
-    /// holds the replacement from the same step.
+    /// or a group, by a rule, or by a member of a galaxy) is refused with
+    /// the same error, unless `replace_with` names another role of the
+    /// kind: then what holds it holds the replacement from the same step.
+    /// Members of galaxies that are moved so move the control revisions of
+    /// their galaxies.
     ///
     /// The tokens whose scopes name the role are removed in the same
     /// transaction, with and without a replacement, the expired ones too.
@@ -473,11 +505,16 @@ pub trait GroupRepo: Send + Sync {
     /// Deletes the group if `revision` is the stored one, with its
     /// memberships and the access rules that name it. Deleting a group that
     /// does not exist succeeds.
+    ///
+    /// The group leaves its galaxies in the same transaction, which moves
+    /// their control revisions. The answer is that of
+    /// [`UserRepo::delete_user`]. A group is no direct owner (GX-15), so it
+    /// names no galaxy.
     fn delete_group(
         &self,
         id: GroupId,
         revision: i64,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, GalaxyName)>>> + Send;
 
     /// Makes the user a member. Does nothing if it is one.
     fn add_group_member(
@@ -966,7 +1003,8 @@ pub trait ForeignBundleRepo: Send + Sync {
 pub trait SpaceRepo: Send + Sync {
     /// Inserts the space with its generated address, which is primary.
     /// Fails with [`StoreError::NameTaken`] when the name is the name or an
-    /// alias of another space. A space with an external name gets the next
+    /// alias of another space, and with [`StoreError::AddressTaken`] when it
+    /// begins with a galaxy's name and `--` (galaxies, GX-77). A space with an external name gets the next
     /// external number, which is never given again; it fails with
     /// [`StoreError::ExternalNameTaken`] when its owner has a space with
     /// the same non-empty external name. A space inserted with an active
@@ -1063,7 +1101,9 @@ pub trait AddressRepo: Send + Sync {
     /// than `limit` addresses of that kind. The count and the insert are
     /// one step, so that requests at one moment cannot pass the limit
     /// together. Fails with [`StoreError::NameTaken`] when the value is an
-    /// address already, of this space or another, and with
+    /// address already, of this space or another, with
+    /// [`StoreError::AddressTaken`] for an alias that begins with a
+    /// galaxy's name and `--` (galaxies, GX-77), and with
     /// [`StoreError::NotFound`] when the space does not exist. The address
     /// must be an alias or a domain that is not primary.
     fn insert_address(
@@ -3706,6 +3746,111 @@ pub trait RemainsRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
+/// The galaxies, and who is in them (§11 of the design of galaxies).
+///
+/// A member's row whose account or group is gone (an older release does not
+/// remove it) is nobody: no read shows it and no count counts it.
+///
+/// Every write of a member decides under the galaxy's lock, so that two of
+/// them follow one another, and moves the galaxy's `control_revision`
+/// (GX-62). It leaves the galaxy's `revision`, which is that of what
+/// [`GalaxyRepo::update_galaxy`] writes.
+pub trait GalaxyRepo: Send + Sync {
+    /// Makes a galaxy and its first owner in one transaction: a user who
+    /// holds `owner` ([`StoreError::Invalid`] for any other member).
+    /// Refused with [`StoreError::TooMany`] when there are `max` galaxies,
+    /// [`StoreError::NameTaken`] for the name of another,
+    /// [`StoreError::AddressTaken`] when a space's name or an alias begins
+    /// with the name and `--` (GX-77), and [`StoreError::NotFound`] when
+    /// the account does not exist. The owner's revision is stored as the
+    /// galaxy's control revision, which is at least 1.
+    fn insert_galaxy(
+        &self,
+        galaxy: &Galaxy,
+        owner: &GalaxyMember,
+        max: u32,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn galaxy(&self, id: GalaxyId) -> impl Future<Output = StoreResult<Option<Galaxy>>> + Send;
+    fn galaxy_by_name(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<Galaxy>>> + Send;
+    /// All galaxies, by name.
+    fn list_galaxies(&self) -> impl Future<Output = StoreResult<Vec<Galaxy>>> + Send;
+    /// Stores the title, the description, the settings and the bounds, if
+    /// `galaxy.revision` is the stored one, and answers the row as stored.
+    /// The name and the control revision are not written.
+    fn update_galaxy(&self, galaxy: &Galaxy) -> impl Future<Output = StoreResult<Galaxy>> + Send;
+    /// Deletes the galaxy if `revision` is the stored one, with its members.
+    /// [`StoreError::InUse`] with a space or a volume of any state in it.
+    /// Deleting a galaxy that does not exist succeeds.
+    fn delete_galaxy(
+        &self,
+        id: GalaxyId,
+        revision: i64,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// What the galaxy has now, its volumes of any state. All zeros for a
+    /// galaxy that does not exist.
+    fn galaxy_counts(&self, id: GalaxyId)
+    -> impl Future<Output = StoreResult<GalaxyCounts>> + Send;
+    /// The members: the users first, then the groups, each by id.
+    fn galaxy_members(
+        &self,
+        id: GalaxyId,
+    ) -> impl Future<Output = StoreResult<Vec<GalaxyMember>>> + Send;
+    /// Makes the one row of the principal, or gives it another role, and
+    /// answers it as stored. `expected` is the revision read of the member,
+    /// 0 for none: the row must not exist then, and must exist with that
+    /// revision otherwise. `role_revision` is the revision read of the
+    /// role; `updated_at` is the moment of the write. The store sets
+    /// `revision` and `direct_owner`, and a row that is there keeps its id.
+    /// The role it has already writes nothing.
+    ///
+    /// A change of a member raises its revision by one. A new one begins at
+    /// the control revision that its write gives the galaxy, which is above
+    /// every revision a member of the galaxy ever had: what was read of a
+    /// member that was removed never fits one that was added again.
+    ///
+    /// [`StoreError::NotFound`] for a galaxy, a principal or a role that
+    /// does not exist, [`StoreError::Conflict`] when the member or the role
+    /// changed since it was read, [`StoreError::TooMany`] for a new member of a galaxy with
+    /// `MAX_GALAXY_MEMBERS`, and [`StoreError::LastOwner`] when it takes
+    /// `owner` from the last enabled account that holds it directly.
+    fn put_galaxy_member(
+        &self,
+        member: &GalaxyMember,
+        expected: i64,
+        role_revision: i64,
+    ) -> impl Future<Output = StoreResult<GalaxyMember>> + Send;
+    /// Removes a member; false when there is none. [`StoreError::Conflict`]
+    /// when its revision is not `expected`, and [`StoreError::LastOwner`]
+    /// for the last enabled account that holds `owner` directly.
+    fn delete_galaxy_member(
+        &self,
+        galaxy: GalaxyId,
+        principal: Principal,
+        expected: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// The keys of the galaxy roles of the account, its own and its
+    /// groups', by galaxy and key, each once.
+    fn galaxy_roles_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, String)>>> + Send;
+    /// The key of the galaxy role that the group holds in each galaxy it is
+    /// a member of, by galaxy.
+    fn galaxy_roles_of_group(
+        &self,
+        group: GroupId,
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, String)>>> + Send;
+    /// The galaxies with no enabled account that holds `owner` directly, by
+    /// name.
+    fn ownerless_galaxies(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, GalaxyName)>>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -3740,6 +3885,7 @@ pub trait Store:
     + RemainsRepo
     + PlacementRepo
     + RemoteRepo
+    + GalaxyRepo
 {
 }
 
@@ -3776,6 +3922,7 @@ impl<T> Store for T where
         + RemainsRepo
         + PlacementRepo
         + RemoteRepo
+        + GalaxyRepo
 {
 }
 
@@ -3798,6 +3945,14 @@ mod tests {
         let e = Error::from(StoreError::SpaceElsewhere);
         assert_eq!(e.code, ErrorCode::NodeSpaceElsewhere);
         assert_eq!(e.code.http_status(), Some(503));
+    }
+
+    #[test]
+    fn the_refusals_of_a_galaxy_have_the_codes_of_the_design() {
+        let e = Error::from(StoreError::LastOwner);
+        assert_eq!(e.code.as_str(), "galaxy.last_owner");
+        let e = Error::from(StoreError::AddressTaken);
+        assert_eq!(e.code.as_str(), "conflict.address_taken");
     }
 
     #[test]

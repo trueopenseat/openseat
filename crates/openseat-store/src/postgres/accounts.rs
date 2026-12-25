@@ -8,7 +8,8 @@ use crate::model::{
     Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User, role_kind_text, roles_named,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
-use openseat_types::id::{EventId, GroupId, TokenId, UserId};
+use openseat_types::galaxies::GalaxyName;
+use openseat_types::id::{EventId, GalaxyId, GroupId, TokenId, UserId};
 use openseat_types::permissions::RoleKind;
 use sqlx::postgres::PgRow;
 use std::collections::BTreeSet;
@@ -256,6 +257,9 @@ impl UserRepo for PgStore {
                     .await?;
                 return Err(unmatched(stored).into());
             }
+            if user.disabled {
+                super::galaxies::lock_galaxies_of(tx, "user", &user.id.to_string()).await?;
+            }
             Ok(End::Commit(User {
                 revision: user.revision + 1,
                 ..user.clone()
@@ -310,6 +314,9 @@ impl UserRepo for PgStore {
                 }
                 .into());
             }
+            if user.disabled {
+                super::galaxies::lock_galaxies_of(tx, "user", &user.id.to_string()).await?;
+            }
             Ok(End::Commit(User {
                 revision: user.revision + 1,
                 ..user.clone()
@@ -327,14 +334,22 @@ impl UserRepo for PgStore {
         Ok(number.flatten())
     }
 
-    async fn delete_user(&self, id: UserId, revision: i64) -> StoreResult<()> {
+    async fn delete_user(
+        &self,
+        id: UserId,
+        revision: i64,
+    ) -> StoreResult<Vec<(GalaxyId, GalaxyName)>> {
         let id = id.to_string();
         with_retry!(self, "delete_user", |tx| {
             delete_user_in(tx, &id, revision, false).await
         })
     }
 
-    async fn delete_user_keeping_an_admin(&self, id: UserId, revision: i64) -> StoreResult<()> {
+    async fn delete_user_keeping_an_admin(
+        &self,
+        id: UserId,
+        revision: i64,
+    ) -> StoreResult<Vec<(GalaxyId, GalaxyName)>> {
         let id = id.to_string();
         with_retry!(self, "delete_user_keeping_an_admin", |tx| {
             // Every change that may take an administrator away goes one at
@@ -353,7 +368,7 @@ async fn delete_user_in(
     id: &str,
     revision: i64,
     keep_an_admin: bool,
-) -> TxResult<End<()>> {
+) -> TxResult<End<Vec<(GalaxyId, GalaxyName)>>> {
     // The user locked to be deleted: no row that refers to it can be
     // inserted meanwhile.
     tx.guard_row(sql(LOCK_USER_TO_DELETE).bind(id)).await?;
@@ -361,7 +376,7 @@ async fn delete_user_in(
         .optional(sql(REVISION_OF_USER).bind(id), revision_from)
         .await?
     {
-        None => return Ok(End::Rollback(())),
+        None => return Ok(End::Rollback(Vec::new())),
         Some(stored) if stored != revision => return Err(StoreError::Conflict.into()),
         Some(_) => {}
     }
@@ -385,6 +400,9 @@ async fn delete_user_in(
     // back. No session can be added now.
     tx.lock_ids(sql(LOCK_SESSIONS_OF_USER_TO_DELETE).bind(id))
         .await?;
+    // The galaxies before the tokens: the delete of a galaxy role takes
+    // them in this order.
+    super::galaxies::lock_galaxies_of(tx, "user", id).await?;
     for text in [
         "DELETE FROM auth_codes
          WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
@@ -404,13 +422,15 @@ async fn delete_user_in(
         "DELETE FROM grants WHERE user_id = $1",
         "DELETE FROM connections WHERE user_id = $1",
         "DELETE FROM sources WHERE set_by = $1",
-        // Fails, and undoes the above, while a space, deployment, change or
-        // run refers to the account.
-        "DELETE FROM users WHERE id = $1",
     ] {
         tx.execute(sql(text).bind(id)).await?;
     }
-    Ok(End::Commit(()))
+    let ownerless = super::galaxies::leave_galaxies(tx, "user", id).await?;
+    // Fails, and undoes the above, while a space, deployment, change or run
+    // refers to the account.
+    tx.execute(sql("DELETE FROM users WHERE id = $1").bind(id))
+        .await?;
+    Ok(End::Commit(ownerless))
 }
 
 /// Makes `users` the members of the group, in the caller's transaction.
@@ -515,7 +535,11 @@ impl GroupRepo for PgStore {
         })
     }
 
-    async fn delete_group(&self, id: GroupId, revision: i64) -> StoreResult<()> {
+    async fn delete_group(
+        &self,
+        id: GroupId,
+        revision: i64,
+    ) -> StoreResult<Vec<(GalaxyId, GalaxyName)>> {
         let id = id.to_string();
         with_retry!(self, "delete_group", |tx| {
             tx.guard_row(sql(LOCK_GROUP_TO_DELETE).bind(&id)).await?;
@@ -530,12 +554,13 @@ impl GroupRepo for PgStore {
                 })
                 .await?
             {
-                None => return Ok(End::Rollback(())),
+                None => return Ok(End::Rollback(Vec::new())),
                 Some((stored, _)) if stored != revision => {
                     return Err(StoreError::Conflict.into());
                 }
                 Some((_, role)) => role.is_some(),
             };
+            super::galaxies::lock_galaxies_of(tx, "group", &id).await?;
             for text in [
                 "DELETE FROM group_members WHERE group_id = $1",
                 "DELETE FROM access_rules WHERE principal_kind = 'group' AND principal_id = $1",
@@ -543,6 +568,7 @@ impl GroupRepo for PgStore {
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
             }
+            let ownerless = super::galaxies::leave_galaxies(tx, "group", &id).await?;
             // A group that held a server role changed what its members may
             // do. The row of the access revision is locked last.
             if held_a_role {
@@ -551,7 +577,7 @@ impl GroupRepo for PgStore {
                 ))
                 .await?;
             }
-            Ok(End::Commit(()))
+            Ok(End::Commit(ownerless))
         })
     }
 
@@ -737,7 +763,7 @@ impl GroupRepo for PgStore {
 impl TokenRepo for PgStore {
     async fn insert_token(&self, token: &Token) -> StoreResult<()> {
         let scopes = serde_json::to_string(&token.scopes).expect("scopes serialise to JSON");
-        let named = [RoleKind::Space, RoleKind::Server]
+        let named = [RoleKind::Space, RoleKind::Server, RoleKind::Galaxy]
             .map(|kind| (role_kind_text(kind), roles_named(&token.scopes, kind)));
         with_retry!(self, "insert_token", |tx| {
             // The roles the token names are held in place against their

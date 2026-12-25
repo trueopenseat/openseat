@@ -453,10 +453,7 @@ pub async fn a_role_has_the_shape_of_the_design<S: Store>(store: &S) {
     publisher.reach = Some("viewer".to_owned());
     publisher.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen]));
     assert!(invalid(store.update_role(&publisher).await));
-    // GX1: B3 writes galaxy roles; until then none is written, and no other
-    // role takes a space role.
-    let galaxy = custom(RoleKind::Galaxy, K2, "steward", &[Perm::GalaxyOpen]);
-    assert!(invalid(store.insert_role(&galaxy).await));
+    // Only a galaxy role takes a space role.
     for kind in [RoleKind::Server, RoleKind::Space] {
         let mut gives = custom(kind, K2, "gives", &[]);
         gives.space_role = Some("viewer".to_owned());

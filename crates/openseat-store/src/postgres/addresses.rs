@@ -80,6 +80,10 @@ impl AddressRepo for PgStore {
             if !space_exists(tx, &space).await? {
                 return Err(StoreError::NotFound.into());
             }
+            // A custom domain is no label under the Hub's own domain.
+            if alias.kind == AddressKind::Alias {
+                super::galaxies::refuse_reserved(tx, &alias.value).await?;
+            }
             // Aliases and domains are counted apart, each against its limit.
             let count = tx
                 .one(
