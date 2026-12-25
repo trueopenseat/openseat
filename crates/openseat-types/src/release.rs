@@ -10,25 +10,18 @@
 pub const SERIAL: u32 = 1;
 
 /// The serial of the first release whose members build and start
-/// `rust_cargo` environments. The release step that ships RS4 and RS5 sets
-/// it to that release's serial, which then no later release changes. RS0
-/// ships in the release one serial before it.
-///
-/// While Rust is not released it follows [`SERIAL`]. The release step must
-/// freeze it as a number in the first release that has Rust: a later
-/// release raises `SERIAL` and must not raise this. It can never be greater
-/// than `SERIAL`.
-pub const RUST_KINDS_SERIAL: u32 = SERIAL;
+/// `rust_cargo` environments (RS4, RS5). It is frozen: a plain number, which
+/// no later release changes. It can never be greater than [`SERIAL`].
+pub const RUST_KINDS_SERIAL: u32 = 1;
 
-/// The serial of the first release whose members read custom roles. The
-/// release step that ships AC5 sets it to that release's serial, which no
-/// later release changes.
-pub const ROLES_SERIAL: u32 = SERIAL;
+/// The serial of the first release whose members read custom roles (AC5).
+/// It is frozen: a plain number, which no later release changes.
+pub const ROLES_SERIAL: u32 = 1;
 
 /// The serial of the first release whose members read a token's permission
-/// and role entries. The release step that ships AC6 sets it to that
-/// release's serial, which no later release changes.
-pub const TOKEN_SCOPES_SERIAL: u32 = SERIAL;
+/// and role entries (AC6). It is frozen: a plain number, which no later
+/// release changes.
+pub const TOKEN_SCOPES_SERIAL: u32 = 1;
 
 /// The serial of the first release whose members know the kind
 /// `prebuilt_binary` and the permission `space.deploy_binary` (RS6). It is
@@ -96,6 +89,20 @@ pub fn away(ours: u32, theirs: u32) -> Option<Away> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A serial that followed [`SERIAL`] would rise with it: one live node of
+    /// the release before would then stop what it understands.
+    #[test]
+    fn the_serials_of_what_is_built_are_plain_numbers() {
+        for (what, serial) in [
+            ("RUST_KINDS_SERIAL", RUST_KINDS_SERIAL),
+            ("ROLES_SERIAL", ROLES_SERIAL),
+            ("TOKEN_SCOPES_SERIAL", TOKEN_SCOPES_SERIAL),
+            ("PREBUILT_KINDS_SERIAL", PREBUILT_KINDS_SERIAL),
+        ] {
+            assert_eq!(serial, 1, "{what}");
+        }
+    }
 
     #[test]
     fn the_serial_of_token_scopes_is_not_above_this_release() {
