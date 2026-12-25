@@ -858,8 +858,11 @@ reads and checks it; volumes come with a later part of the galaxies work.
 
 ## `[galaxies]`
 
-Galaxies: groups of spaces with members and volumes of their own. The table
-is optional. This release reads and checks it; galaxies come later.
+Galaxies: groups of spaces with members and volumes of their own; see
+[`openseat galaxy`](./cli.md#openseat-galaxy). The table is optional.
+`max`, `reserved_names` and the default bounds count when a galaxy is made.
+Volumes come with a later part of the galaxies work, and until then the two
+`volume_` keys are only read and checked.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

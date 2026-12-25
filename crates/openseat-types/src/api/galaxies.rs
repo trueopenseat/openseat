@@ -2,6 +2,7 @@
 //! spaces (design `galaxies.md`, part A §7). The routes come with the pieces
 //! that serve them.
 
+use super::roles::Answered;
 use super::{PrincipalKind, Timestamp};
 use crate::config::BackendKind;
 use crate::galaxies::{GalaxyBounds, GalaxyName, VolumeName};
@@ -76,11 +77,14 @@ pub struct PutBounds {
 /// An account or a group that is a member of a galaxy, and its galaxy role.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalaxyMember {
-    pub kind: PrincipalKind,
+    pub kind: Answered<PrincipalKind>,
     /// The user name or group name.
     pub name: String,
     /// The name of a galaxy role.
     pub role: String,
+    /// What a change or a removal of the member sends as `If-Match`; `0`
+    /// makes a member, and is refused when there is one.
+    pub revision: i64,
 }
 
 /// The body that gives a member its role.
@@ -296,11 +300,12 @@ mod tests {
         );
         round_trip(
             &GalaxyMember {
-                kind: PrincipalKind::Group,
+                kind: PrincipalKind::Group.into(),
                 name: "team".into(),
                 role: "member".into(),
+                revision: 2,
             },
-            json!({"kind": "group", "name": "team", "role": "member"}),
+            json!({"kind": "group", "name": "team", "role": "member", "revision": 2}),
         );
         round_trip(
             &SpaceMount {
@@ -362,6 +367,11 @@ mod tests {
             serde_json::from_value::<QuotaMethod>(json!("soft")).unwrap(),
             QuotaMethod::Unknown
         );
+        // A kind of member of a later release keeps its word.
+        let robot = json!({"kind": "robot", "name": "r2", "role": "member", "revision": 1});
+        let member: GalaxyMember = serde_json::from_value(robot.clone()).unwrap();
+        assert_eq!(member.kind, Answered::Unknown("robot".into()));
+        assert_eq!(serde_json::to_value(&member).unwrap(), robot);
         let offer: Offer = serde_json::from_value(json!({
             "space": "board", "to_user": "a", "by_user": "b", "expires_at": AT, "why": "x"
         }))

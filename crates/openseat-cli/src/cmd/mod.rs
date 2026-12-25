@@ -4,6 +4,7 @@ pub mod addresses;
 pub mod admin;
 pub mod content_types;
 pub mod deploy;
+pub mod galaxy;
 pub mod init;
 pub mod integrations;
 pub mod login;
