@@ -435,7 +435,13 @@ fn a_token_uploads_only_where_its_entry_says() {
     let both = hub.entry_token(&owner, &both);
     deploy(&both, "sales").ok();
     let other = deploy(&both, "other");
+    // It may not open that space, so nothing of a program is said.
     assert_ne!(other.code, 0, "{}", other.all());
+    assert!(
+        other.all().contains("does not cover `space.open`"),
+        "{}",
+        other.all()
+    );
     assert_eq!(programs(&hub, "other").len(), 1, "{}", other.all());
     // It reaches the other space, and may bring a program to the first only.
     let uneven = [

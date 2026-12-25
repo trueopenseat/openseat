@@ -1430,8 +1430,9 @@ left (`a_provider_that_drops_the_only_administrator_by_a_group_leaves_the_direct
 ## Uploaded programs (RS6)
 
 What was read: who may put a finished program into service, what the Hub
-checks of its file, and what is recorded. It was read by its author, not by
-someone else; the specification's request for a second reader is not met here.
+checks of its file, and what is recorded. It was read by its author and by a
+separate automated review, and not yet by a person; the specification's request
+for a second reader is not met here.
 
 **What this is not.** The Hub cannot know what an uploaded program contains or
 does, and cannot tie it to any source. A program built from source is no safer
@@ -1440,9 +1441,12 @@ sandbox protects the Hub, the host and other spaces in the same way in both
 cases. It does not protect the space's own secrets and data from its own
 program. The switch is no promise that the Hub runs no uploaded program: it is
 about the setting `[runtime] binary` of `rust` and `script-rust`, and about an
-operator's content type whose plan brings a program. A script of another type
-can start any file of its bundle, a compiled one too, in the same sandbox. No
-check of this section sees that file, and no event names it.
+operator's content type whose plan brings a program with `prebuilt_binary`. A
+compiled file of the bundle can also be started, in the same sandbox, by a
+script of another type, by a `rust` or `script-rust` program that the Hub built
+from source, and by the command of an operator's type that does not use
+`prebuilt_binary`. No check of this section sees that file, and no event names
+it.
 
 *   **One gate** is asked before anything of the program is read:
     `may_put_in_service`. It asks the operator's switch
@@ -1477,17 +1481,20 @@ check of this section sees that file, and no event names it.
     has no result of the check is not started.
 *   **What is not checked.** Only the program's own file is. Libraries or
     other files that it loads from its bundle, for example through
-    `LD_PRELOAD` in `[launch] env`, are not. They run with the same rights as
-    the program, so they give its publisher nothing more.
+    `LD_PRELOAD` in `[launch] env`, are not. Nor is another program that it
+    starts, from its bundle or downloaded while it runs. So the recorded
+    SHA-256 names the program that was started, not everything that runs. All
+    of it runs with the same rights as the program, so it gives its publisher
+    nothing more.
 *   **What is recorded.** `binary.deployed` and `binary.activated` (a rollback)
     name the version, the SHA-256, the size, the architecture, the linking, the
     glibc version, the account and the address of the request. Following and a
     rebuild have no address. `binary.refused` has the code, at most once a
     minute for each account.
-*   **In a cluster** no uploaded program is deployed, and no role or token
-    entry with `space.deploy_binary` is made, while a node is alive whose
-    release does not know them. The table `[rust]` must be alike on every
-    node, unless it is the default.
+*   **In a cluster** no uploaded program is deployed or rolled back to, and no
+    role or token entry with `space.deploy_binary` is made, while a node is
+    alive whose release does not know them. The table `[rust]` must be alike on
+    every node, unless it is the default.
 
 Not run here: the tests of an uploaded program on the `systemd` backend
 (`tests/e2e_systemd_rust.rs`) need a host with systemd and the helper.

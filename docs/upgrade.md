@@ -892,9 +892,10 @@ and the error says so.
 ### Uploaded programs (RS6)
 
 Nothing changes for an installation that does nothing: `rust.allow_binary` is
-`false`, and no uploaded program is taken while it is. The roles `owner` and
-`admin` hold the new permission `space.deploy_binary`, and the token words
-`deploy` and `deploy:<space>` cover it. A role that an administrator made is
+`false`, and no uploaded program is taken while it is. The new permission
+`space.deploy_binary` is in the space role `owner`, which administrators have
+in every space, and the token words `deploy` and `deploy:<space>` cover it. The
+role `collaborator` does not hold it, and a role that an administrator made is
 not changed. To take finished programs:
 
 1.  Upgrade every node first. While a node of an older release is alive,
@@ -902,12 +903,31 @@ not changed. To take finished programs:
     [`plan.cluster_mixed`](./troubleshooting.md#plancluster_mixed). A role
     that gains `space.deploy_binary`, and a token entry that names it, are
     refused with [`role.cluster_mixed`](./troubleshooting.md#rolecluster_mixed).
-2.  Then write [`[rust]`](./configuration.md#rust) with `allow_binary = true`.
+2.  Know who may upload the moment the switch is on, without a further step:
+    every owner of a space, in that space, and every administrator, in every
+    space. So may every token that such an account made before with the word
+    `deploy` or `admin`, with `deploy:<space>` in that space, or with an entry
+    that names the role `owner`. The roles `owner` and `admin` cannot be
+    edited. To narrow this, before you go on:
+
+    *   Give people who are `owner` by an access rule a space role that you
+        make, with `space.deploy` and without `space.deploy_binary`, or
+        `collaborator`.
+    *   Whoever created a space owns it whatever the rules say, and so may
+        upload. A role beside it takes nothing away, and a server role that
+        may create spaces cannot be given a narrower reach. Only a server role
+        without `server.spaces.create`, whose reach is a space role without
+        `space.deploy_binary`, holds such an account back.
+    *   Replace such tokens with ones that have the entries
+        `space.deploy:<space>`, `space.logs.read:<space>` and
+        `space.deployments.read:<space>`. This narrows the token, not the
+        account.
+3.  Then write [`[rust]`](./configuration.md#rust) with `allow_binary = true`.
     In a cluster this needs every node stopped once: see
     [Changing the table `[rust]`](./cluster.md#changing-the-table-rust). An
     older release does not know the table and does not start with it, so take
     it out of the configuration before you go back.
-3.  Give the permission to whom it is meant for, by a space role that holds
+4.  Only for people who are not owners: give them a space role that holds
     `space.deploy` and `space.deploy_binary`.
 
 After an upgrade of the host's system a space that serves an uploaded program

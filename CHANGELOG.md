@@ -14,14 +14,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - A Rust space may bring a finished program instead of source: `[runtime]
   binary = "dist/hello"`, for the types `rust` and `script-rust`. It is off
   until the operator sets `rust.allow_binary`, and needs the new permission
-  `space.deploy_binary`, which owners and administrators hold. It runs on a
-  `systemd` or `process` backend.
+  `space.deploy_binary`, which owners and administrators hold: from then on
+  they may upload, also by existing tokens with the word `deploy`. It
+  runs on a `systemd` or `process` backend.
 - The Hub checks that the program can start here, without running it, and
   records its SHA-256. A refusal has a code of its own (`binary.not_allowed`,
   `binary.glibc_too_new` and others) and says what to change.
 - `openseat status` and `openseat versions` say where a program came from, and
   `openseat admin binaries` lists the spaces that serve an uploaded one.
-- Existing roles that an administrator made and existing tokens are unchanged.
+- Existing roles that an administrator made do not get the permission.
   In a cluster, uploaded programs and the permission wait until every node runs
   this release: see [docs/upgrade.md](./docs/upgrade.md).
 
