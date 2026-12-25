@@ -368,11 +368,18 @@ pub(crate) fn shrink(
     // The one that holds a space kept on one member goes at once: no
     // other member can claim its places while it holds the space, and the
     // last place frees the holder ([`frees_holder`]).
-    if draining
-        && wanted == row.wanted
-        && facts.staying_at(row.wanted) < i64::from(min)
-        && facts.holder.as_deref() != Some(node)
-    {
+    //
+    // So with an entry of an earlier number too: the member may not know
+    // yet that the number was raised, and nobody has replaced its instance.
+    // The minimum is then the row's, as the caller knows that of the
+    // earlier number; a caller that brings none asks about an instance that
+    // is no part of one.
+    let least = match i64::from(min) {
+        0 => 0,
+        _ if wanted != row.wanted => row.minimum,
+        min => min,
+    };
+    if draining && facts.staying_at(row.wanted) < least && facts.holder.as_deref() != Some(node) {
         return answered(Shrunk::Refused);
     }
     answered(Shrunk::Subtract)
@@ -642,10 +649,24 @@ mod tests {
         replaced.standing = Some(MemberState::Draining);
         assert_eq!(shrink(&replaced, "a", "v", 1, 1).answer, Shrunk::Subtract);
         assert_eq!(shrink(&replaced, "a", "v", 1, 2).answer, Shrunk::Refused);
-        // An entry of an earlier number is being replaced, and goes.
+        // Its entry of an earlier number waits as well, by the minimum of
+        // the row: the caller knows that of its own number only.
         let mut stale = facts(2, vec![held("a", 1, 1, true)]);
         stale.standing = Some(MemberState::Draining);
-        assert_eq!(shrink(&stale, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        let answer = |stale: &Facts, min| shrink(stale, "a", "v", 1, min).answer;
+        stale.row = Some(Row {
+            wanted: 2,
+            minimum: 1,
+        });
+        assert_eq!(answer(&stale, 1), Shrunk::Refused);
+        assert_eq!(answer(&stale, 0), Shrunk::Subtract);
+        stale.held.push(held("b", 2, 1, false));
+        assert_eq!(answer(&stale, 1), Shrunk::Subtract);
+        assert_eq!(answer(&stale, 2), Shrunk::Subtract);
+        stale.held[1].wanted = 1;
+        assert_eq!(answer(&stale, 1), Shrunk::Refused);
+        stale.holder = Some("a".to_owned());
+        assert_eq!(answer(&stale, 1), Shrunk::Subtract);
         // The minimum is written by a call whose number is the row's.
         assert_eq!(shrink(&one, "a", "v", 1, 1).minimum, Some(1));
         assert_eq!(shrink(&old, "a", "v", 1, 1).minimum, None);

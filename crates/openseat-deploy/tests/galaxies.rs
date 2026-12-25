@@ -1340,52 +1340,108 @@ async fn stopping_a_backend_leaves_a_waiting_run_whose_space_cannot_be_read() {
     assert!(answer.is_err(), "{answer:?}");
 }
 
-/// The run of an interrupted deployment whose space cannot be read at the
-/// start is neither stopped nor ended: it may be a newer node's. The next
-/// start that can read the space ends it. Another run is watched as ever.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_render_of_a_space_that_cannot_be_read_is_not_stopped_at_a_start() {
+/// A Hub that stopped, and one on the same host that has ended its
+/// deployments and is about to take up its runs: a run of `sales`, and the
+/// render of a deployment of `board`. Both are going.
+async fn a_render_and_a_run_left_going() -> (Hub, Hub, Run, Run) {
     let hub = Hub::new().await;
     let board = document(&hub, "board").await;
     let sales = job(&hub, "sales", "").await;
     hub.fake.set_run_behaviour(RunBehaviour::Hangs);
-    let plain = going_run(&hub, sales.id).await;
     let project = job_project("board", "quarto", "");
     hub.begin(
         board.id,
         &[("openseat.toml", &project), ("report.qmd", "# Two\n")],
     )
     .await;
+    // The render comes first: a start looks at the runs in this order.
     hub.until("the render to be going", || async {
-        hub.fake.running_runs().len() == 2
+        hub.fake.running_runs().len() == 1
     })
     .await;
+    let plain = going_run(&hub, sales.id).await;
     hub.deployer.release_runs();
     let unfinished = hub.store.list_unfinished_runs().await.unwrap();
     let render = unfinished
         .into_iter()
         .find(|run| run.space_id == board.id)
         .unwrap();
-
     let next = Hub::on(hub.host.clone(), config());
     next.deployer.recover().await.unwrap();
-    for space in [board.id, sales.id] {
+    (hub, next, plain, render)
+}
+
+/// The run of an interrupted deployment whose space's row cannot be
+/// decoded at the start is neither stopped nor ended: it may be a newer
+/// node's. The next start that can read the space ends it. Another run is
+/// watched as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_render_of_a_space_that_cannot_be_read_is_not_stopped_at_a_start() {
+    let (hub, next, plain, render) = a_render_and_a_run_left_going().await;
+    for space in [render.space_id, plain.space_id] {
         hub.unreadable(space).await;
     }
+    let reads = next.store.calls("space");
     let report = next.deployer.resume_runs().await.unwrap();
     assert!(report.abandoned.is_empty(), "{report:?}");
     assert_eq!(report.left, [render.id], "{report:?}");
     assert_eq!(report.watched, [plain.id], "{report:?}");
     assert_eq!(hub.deployer.run(render.id).await.unwrap(), render);
     assert!(hub.fake.running_runs().contains(&render.id));
+    // Such a row reads the same again: it is not asked for again.
+    assert!(next.store.calls("space") - reads < 6);
     next.deployer.release_runs();
 
-    for space in [board.id, sales.id] {
+    for space in [render.space_id, plain.space_id] {
         hub.readable(space).await;
     }
     let last = Hub::on(hub.host.clone(), config());
     let report = last.deployer.resume_runs().await.unwrap();
     assert_eq!(report.abandoned, [render.id], "{report:?}");
+}
+
+/// A database that does not answer for a moment while a start looks at the
+/// space of a run leaves no run behind that nothing watches: the space is
+/// read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_failure_of_the_database_at_a_start_leaves_no_run_behind() {
+    openseat_deploy::set_end_reread_wait(Some(Duration::from_millis(1)));
+    let (hub, next, plain, render) = a_render_and_a_run_left_going().await;
+    let fired = next.store.fired("space");
+    next.store.arm("space", 3);
+    let report = next.deployer.resume_runs().await.unwrap();
+    assert_eq!(next.store.fired("space"), fired + 3);
+    assert!(report.left.is_empty(), "{report:?}");
+    assert_eq!(report.abandoned, [render.id], "{report:?}");
+    assert_eq!(report.watched, [plain.id], "{report:?}");
+    assert!(!hub.fake.running_runs().contains(&render.id));
+}
+
+/// When the database does not answer at all, taking up the runs fails, as
+/// it does when their list cannot be read: nothing is stopped or ended.
+/// Asked again, every run is taken up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_cannot_read_the_space_of_a_run_fails() {
+    openseat_deploy::set_end_reread_wait(Some(Duration::from_millis(1)));
+    let (hub, next, plain, render) = a_render_and_a_run_left_going().await;
+    let fired = next.store.fired("space");
+    next.store.arm("space", 6);
+    let error = next.deployer.resume_runs().await.unwrap_err();
+    assert_eq!(next.store.fired("space"), fired + 6);
+    assert_eq!(error.code, ErrorCode::StorageDatabaseUnavailable);
+    assert!(
+        error.message.contains("the space of run"),
+        "{}",
+        error.message
+    );
+    for run in [&plain, &render] {
+        assert_eq!(hub.deployer.run(run.id).await.unwrap(), *run);
+        assert!(hub.fake.running_runs().contains(&run.id));
+        assert!(!next.deployer.leaves_run(run.id));
+    }
+    let report = next.deployer.resume_runs().await.unwrap();
+    assert_eq!(report.abandoned, [render.id], "{report:?}");
+    assert_eq!(report.watched, [plain.id], "{report:?}");
 }
 
 /// After a rejoin a render this process still waits for is ended, also

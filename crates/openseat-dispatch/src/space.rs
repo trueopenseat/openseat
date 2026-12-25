@@ -19,7 +19,7 @@ use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::ports::{ClaimReason, Signer};
 use openseat_types::spec::InstanceMetadata;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -373,6 +373,13 @@ pub(crate) struct SpaceCore {
     pub shrinking: Option<InstanceId>,
     /// That instance ended before the answer came.
     pub shrunk_gone: bool,
+    /// The calls under way that stamp places anew. An instance is not
+    /// asked about meanwhile: the store would look for its place at a
+    /// number it may have left.
+    pub restamping: u32,
+    /// The versions and numbers whose places are stamped anew once the
+    /// question about `shrinking` is answered, for the same reason.
+    pub restamp_after: BTreeSet<(openseat_types::id::VersionId, i64)>,
     /// The places given up and not yet given back to the store, by version
     /// and number: the comparison counts them as running (C131(2)).
     pub backs_owed: BTreeMap<
@@ -437,6 +444,8 @@ impl SpaceCore {
             held_by: None,
             shrinking: None,
             shrunk_gone: false,
+            restamping: 0,
+            restamp_after: BTreeSet::new(),
             backs_owed: BTreeMap::new(),
             shrink_again: 0,
             declared: None,
