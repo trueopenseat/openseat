@@ -82,6 +82,8 @@ enum Command {
     ContentTypes(cmd::content_types::ContentTypesArgs),
     /// Create, list and revoke your own tokens.
     Tokens(cmd::admin::OwnTokensArgs),
+    /// Galaxies: spaces that a team owns together, and their members.
+    Galaxy(cmd::galaxy::GalaxyArgs),
     /// Your connections to external services such as GitHub.
     Integrations(cmd::integrations::IntegrationsArgs),
     /// Show, set or clear a space's Git source.
@@ -126,6 +128,7 @@ fn main() -> ExitCode {
         Command::Delete(args) => cmd::space::delete(&ctx, args),
         Command::ContentTypes(args) => cmd::content_types::run(&ctx, args),
         Command::Tokens(args) => cmd::admin::own_tokens(&ctx, args),
+        Command::Galaxy(args) => cmd::galaxy::run(&ctx, args),
         Command::Integrations(args) => cmd::integrations::run(&ctx, args),
         Command::Source(args) => cmd::integrations::source(&ctx, args),
         Command::Admin(args) => cmd::admin::run(&ctx, args),
@@ -147,5 +150,55 @@ mod tests {
     fn the_command_line_definition_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// Each command under `openseat galaxy` and each of its options is in
+    /// the command reference, and the reference names no other.
+    #[test]
+    fn the_command_reference_has_the_galaxy_commands() {
+        use clap::CommandFactory;
+        fn walk(command: &clap::Command, name: &str, lines: &mut Vec<String>) {
+            if command.has_subcommands() {
+                for sub in command.get_subcommands() {
+                    walk(sub, &format!("{name} {}", sub.get_name()), lines);
+                }
+                return;
+            }
+            let mut options: Vec<_> = command
+                .get_arguments()
+                .filter_map(|a| a.get_long())
+                .map(|long| format!("--{long}"))
+                .collect();
+            options.sort();
+            lines.push(format!("{name}: {}", options.join(" ")));
+        }
+        let cli = Cli::command();
+        let mut real = Vec::new();
+        walk(cli.find_subcommand("galaxy").unwrap(), "galaxy", &mut real);
+
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md"),
+        )
+        .unwrap();
+        let (_, section) = text.split_once("### `openseat galaxy`").unwrap();
+        let section = section.split("\n### ").next().unwrap();
+        let mut written: Vec<String> = section
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `galaxy "))
+            .map(|rest| {
+                let usage = rest.split('`').next().unwrap();
+                let words: Vec<_> = usage.split(['<', '[', '(']).collect();
+                let mut options: Vec<_> = usage
+                    .split(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                    .map(|w| if w == "-y" { "--yes" } else { w })
+                    .filter(|w| w.starts_with("--"))
+                    .collect();
+                options.sort_unstable();
+                format!("galaxy {}: {}", words[0].trim(), options.join(" "))
+            })
+            .collect();
+        real.sort();
+        written.sort();
+        assert_eq!(written, real);
     }
 }
