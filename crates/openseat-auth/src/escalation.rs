@@ -5,10 +5,13 @@
 use crate::access::{self, SpaceAccess, Subject};
 use crate::admin::{at_revision, not_found};
 use crate::permissions::{
-    Act, Holdings, Missing, Power, is_admin, may_give_server, may_give_space, target_within,
+    Act, Holdings, Missing, Power, is_admin, may_give_server, may_give_space, target_beyond,
+    target_within,
 };
 use crate::{Auth, Principal, db};
-use openseat_store::model::{Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole};
+use openseat_store::model::{
+    AccessRule, Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole,
+};
 use openseat_store::repo::Store;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
 use openseat_types::id::{GroupId, SpaceId, SpaceName, UserId};
@@ -91,6 +94,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// What the account holds: its power, and its permissions in each space
     /// where it holds any.
     pub async fn holdings(&self, user: UserId) -> Result<Holdings> {
+        let subject = self.subject_of(user).await?;
+        self.holdings_of(&subject).await
+    }
+
+    /// [`Auth::holdings`] of an account that somebody else acts on (AC-45):
+    /// a galaxy-bound rule counts as any other. It gives nothing here, but
+    /// a node of a newer release may count it.
+    async fn holdings_as_target(&self, user: UserId) -> Result<Holdings> {
+        let subject = self.subject_of(user).await?;
+        self.holdings_by(&subject, |mut rule| {
+            rule.galaxy_bound = false;
+            rule
+        })
+        .await
+    }
+
+    async fn subject_of(&self, user: UserId) -> Result<Subject> {
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
@@ -102,11 +122,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .into_iter()
             .map(|g| g.id)
             .collect();
-        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
-        self.holdings_of(&subject).await
+        Ok(Subject::new(user.id, user.role, groups, self.roles()?))
     }
 
     pub(crate) async fn holdings_of(&self, subject: &Subject) -> Result<Holdings> {
+        self.holdings_by(subject, |rule| rule).await
+    }
+
+    /// The holdings by the rules as `read` gives them.
+    async fn holdings_by(
+        &self,
+        subject: &Subject,
+        read: impl Fn(AccessRule) -> AccessRule,
+    ) -> Result<Holdings> {
         let store = &self.inner.store;
         let rules = store
             .list_access_rules_of_user(subject.user_id)
@@ -118,6 +146,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 .iter()
                 .filter(|r| r.space_id == space.id)
                 .cloned()
+                .map(&read)
                 .collect();
             let held = access::space_permissions(subject, &SpaceAccess::of(&space, &mine));
             if !held.is_empty() {
@@ -131,13 +160,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// Records the refusal (one event a minute for each actor) and answers
-    /// it.
+    /// it. `missing` is what the actor lacks: permissions, or `admin`.
     pub(crate) fn denied(
         &self,
         actor: &Principal,
         act: &str,
         target: &str,
-        missing: Option<Missing>,
+        missing: impl std::fmt::Display,
         code: ErrorCode,
         message: String,
     ) -> Error {
@@ -152,7 +181,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.record(self.event_by("role.denied", actor).detail(json!({
                 "act": act,
                 "target": target,
-                "missing": missing.map(|m| m.to_string()).unwrap_or_default(),
+                "missing": missing.to_string(),
             })));
         }
         Error::new(code, message)
@@ -200,7 +229,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 actor,
                 act,
                 target,
-                Some(missing),
+                missing,
                 ErrorCode::RoleNotHeld,
                 format!(
                     "You cannot give `{}`: it holds {missing}, which you do not hold here. Ask \
@@ -214,7 +243,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 actor,
                 act,
                 target,
-                None,
+                "admin",
                 ErrorCode::RoleNotHeld,
                 format!(
                     "You cannot give `{}` with this token: only an administrator's sign-in, or a \
@@ -256,7 +285,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     actor,
                     act,
                     target,
-                    Some(Missing(missing)),
+                    Missing(missing),
                     ErrorCode::RoleNotHeld,
                     format!(
                         "You cannot give `{}`: it widens what the rules of spaces give by \
@@ -286,7 +315,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 actor,
                 act,
                 target,
-                Some(missing),
+                missing,
                 ErrorCode::RoleNotHeld,
                 format!(
                     "You cannot give `{}`: it holds {missing}, which you do not hold here. Ask \
@@ -339,17 +368,51 @@ impl<S: Store + Clone + 'static> Auth<S> {
         act: Act,
         what: &str,
     ) -> Result<()> {
-        let theirs = self.holdings(target).await?;
+        // Both sides of one's own account are read alike: a bound rule on it
+        // is not more than the actor holds.
+        let theirs = if target == actor.user.id {
+            self.holdings(target).await?
+        } else {
+            self.holdings_as_target(target).await?
+        };
         if target_within(&mine, &theirs, act) {
             return Ok(());
         }
+        let missing = target_beyond(&mine, &theirs, act);
+        // `target_within` refuses for a permission, for `admin`, or for both.
+        let admin = theirs.power.admin && !mine.power.admin;
+        // The actor may hold a permission of a space in other spaces.
+        let where_held = match act {
+            Act::Identity => {
+                format!(" You do not hold that, or not in every space where `{name}` does.")
+            }
+            Act::Other => String::new(),
+        };
+        let (listed, message) = if missing.0.is_empty() {
+            let message = format!(
+                "`{name}` holds more than you do here: the role `admin`. Only an administrator's \
+                 sign-in, or a token of an administrator with the scope `admin`, can do this."
+            );
+            ("admin".to_owned(), message)
+        } else {
+            let (listed, role) = if admin {
+                (format!("{missing}, admin"), " and the role `admin`")
+            } else {
+                (missing.to_string(), "")
+            };
+            let message = format!(
+                "`{name}` holds more than you do here: {missing}{role}.{where_held} Only someone \
+                 who holds as much, such as an administrator, can do this."
+            );
+            (listed, message)
+        };
         Err(self.denied(
             actor,
             what,
             name,
-            None,
+            listed,
             ErrorCode::RoleTargetExceeds,
-            format!("`{name}` holds more than you do, so only an administrator can do this."),
+            message,
         ))
     }
 

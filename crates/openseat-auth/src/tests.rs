@@ -2131,6 +2131,53 @@ async fn a_revocation_made_elsewhere_applies_within_the_ttl_and_at_once_after_in
     assert!(cache.session(&content).await.is_none());
 }
 
+/// G-3 of the roles design: a member who leaves a group loses its role at
+/// once on the node that made the change, and on another one when its cached
+/// entry is `access.cache_ttl` old.
+#[tokio::test]
+async fn leaving_a_group_takes_its_role_away_elsewhere_within_the_ttl() {
+    let hub = hub().await;
+    let adm = hub.user("adm", ServerRole::Admin).await;
+    let vwr = hub.user("vwr", ServerRole::Viewer).await;
+    let admin = hub.principal(&adm).await;
+    let group = hub
+        .auth
+        .create_group_with_role(&admin, "publishers", &[vwr.id], Some("publisher"))
+        .await
+        .unwrap();
+    let request = TokenRequest {
+        username: "vwr".into(),
+        password: PASSWORD.into(),
+        label: "laptop".into(),
+        admin: false,
+        provider: None,
+    };
+    let token = hub
+        .auth
+        .exchange_password(&request, addr(A))
+        .await
+        .unwrap()
+        .token;
+    let other = hub.second_member().await;
+    let publishes = async |member: &Hub| {
+        let caller = member.auth.authenticate_bearer(&token, None).await.unwrap();
+        crate::access::server_permissions(&caller.subject())
+            .contains(openseat_types::permissions::Perm::ServerSpacesCreate)
+    };
+    assert!(publishes(&hub).await);
+    assert!(publishes(&other).await);
+
+    hub.auth
+        .update_group_with_role(&admin, group.id, group.revision, "publishers", &[], None)
+        .await
+        .unwrap();
+    assert!(!publishes(&hub).await);
+    hub.clock.advance(TTL - 1);
+    assert!(publishes(&other).await, "its entry is still good");
+    hub.clock.advance(1);
+    assert!(!publishes(&other).await);
+}
+
 #[tokio::test]
 async fn without_the_database_entries_serve_until_max_stale_and_then_nothing_is_vouched_for() {
     let hub = hub().await;
@@ -6382,6 +6429,10 @@ async fn no_entries_but_the_word_admin_add_up_to_giving_admin() {
             .map(|_| ())
             .unwrap_err(),
     );
+    assert_eq!(
+        s.hub.events.details("role.denied").last().unwrap(),
+        &serde_json::json!({ "act": "user.create", "target": "new", "missing": "admin" })
+    );
     refused(
         auth.update_user(&mixed, s.vwr.id, s.vwr.revision, promote.clone())
             .await
@@ -6546,12 +6597,23 @@ async fn a_mix_of_entries_acts_on_no_administrator() {
         disabled: Some(disabled),
         ..UserChange::default()
     };
-    // The account, by each act on its identity.
-    exceeds(
-        "a password reset",
-        auth.reset_password(&mixed, adm2.id, adm2.revision)
-            .await
-            .map(|_| ()),
+    // The account, by each act on its identity. The credential covers every
+    // permission, so the refusal and its event name the role `admin`.
+    let refused = auth
+        .reset_password(&mixed, adm2.id, adm2.revision)
+        .await
+        .map(|_| ());
+    assert_eq!(
+        refused.as_ref().unwrap_err().message,
+        "`adm2` holds more than you do here: the role `admin`. Only an administrator's sign-in, \
+         or a token of an administrator with the scope `admin`, can do this."
+    );
+    exceeds("a password reset", refused);
+    assert_eq!(
+        hub.events.details("role.denied"),
+        [serde_json::json!({
+            "act": "user.reset_password", "target": "adm2", "missing": "admin"
+        })]
     );
     exceeds(
         "an identity link",
@@ -6832,6 +6894,29 @@ mod of_a_galaxy {
                 let error = error.expect("the name is refused");
                 assert_eq!(error.code, ErrorCode::RequestInvalid);
                 assert!(error.message.contains("starts with `galaxy:`"), "{error:?}");
+            }
+        }
+        // A name that only looks like one of these holds a character
+        // that no name may hold, so it is refused too: another case, a space before
+        // it, a letter of another script, a colon of full width.
+        for name in [
+            "Galaxy:x",
+            "GALAXY:x",
+            " galaxy:x",
+            "\u{a0}galaxy:x",
+            "\u{200b}galaxy:x",
+            "g\u{430}laxy:x",
+            "galaxy\u{ff1a}x",
+            "galaxy\u{a789}x",
+        ] {
+            let refused = [
+                hub.auth.create_user(&adm, name, None, role).await.err(),
+                hub.auth.check_new_user(&adm, name, role).await.err(),
+                hub.auth.insert_user(name, None, role).await.err(),
+            ];
+            for error in refused {
+                let error = error.unwrap_or_else(|| panic!("{name:?} is accepted"));
+                assert_eq!(error.code, ErrorCode::RequestInvalid, "{name:?}");
             }
         }
         for name in ["galaxy", "galaxy-x"] {

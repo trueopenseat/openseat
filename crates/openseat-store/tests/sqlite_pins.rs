@@ -254,8 +254,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/hooks.rs",
-        20,
-        "6d6bcaf930ddc6270aac88d1d57901cbecf88c044dd82ef304d2b900b343a8ca",
+        21,
+        "fc199350ede6d373c1e62b7ff38c5c96e1f3d67385d96ee9f43221805c9d871d",
     ),
     (
         "src/sqlite/host_accounts.rs",
@@ -314,8 +314,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/providers.rs",
-        27,
-        "794803ebb98cc1312b9bee239757890d9551a0f1f2cd9041d421b379ec44d7cc",
+        29,
+        "f76fd604ad83563b422710fa6a69e883ba76cb37e42bffc0838c2174f018c803",
     ),
     (
         "src/sqlite/rebuilds.rs",

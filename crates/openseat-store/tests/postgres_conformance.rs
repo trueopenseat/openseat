@@ -5245,6 +5245,13 @@ async fn this_release_writes_no_row_of_a_galaxys_space() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_wide_deletes_reach_a_galaxys_space() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::hub_wide_deletes_reach_a_galaxys_space(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);

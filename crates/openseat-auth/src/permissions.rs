@@ -502,6 +502,24 @@ pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
     }
 }
 
+/// The permissions the target holds and the actor does not, for a refusal by
+/// [`target_within`] to name. The space of one is not said: the actor may not
+/// see it. Empty where the target only holds `admin` and the actor every
+/// permission without it.
+pub fn target_beyond(actor: &Holdings, target: &Holdings, act: Act) -> Missing {
+    let (a, t) = (&actor.power, &target.power);
+    let mut beyond = t.server.difference(a.server)
+        | t.reach.difference(a.reach)
+        | t.every_space.difference(a.every_space);
+    if act == Act::Identity {
+        for (space, theirs) in &target.spaces {
+            let mine = actor.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
+            beyond = beyond | theirs.difference(mine);
+        }
+    }
+    Missing(beyond)
+}
+
 /// What somebody who is not signed in holds in the space.
 pub fn visitor_permissions(space: &SpaceAccess<'_>) -> PermSet {
     if space.visibility == Visibility::Public {
@@ -984,6 +1002,18 @@ pub(crate) mod tests {
         assert!(!target_within(&mixed, &admin_actor, Act::Other));
         assert!(target_within(&mixed, &mixed, Act::Identity));
         assert!(target_within(&admin_actor, &mixed, Act::Identity));
+        // A refusal names what the target holds beyond the actor: a space
+        // counts for an act on the identity alone.
+        assert_eq!(target_beyond(&actor, &owns, Act::Other).0, PermSet::EMPTY);
+        assert_eq!(target_beyond(&actor, &owns, Act::Identity).0, owner);
+        assert_eq!(
+            target_beyond(&actor, &above, Act::Other).0,
+            admin.server.difference(manager.server) | admin.every_space
+        );
+        assert_eq!(
+            target_beyond(&mixed, &admin_actor, Act::Other).0,
+            PermSet::EMPTY
+        );
     }
 
     #[test]

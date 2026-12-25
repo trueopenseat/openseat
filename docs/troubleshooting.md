@@ -480,7 +480,7 @@ You cannot give a role that holds a permission you do not hold yourself, where i
 
 HTTP 403. Fault: caller.
 
-The account or group holds more than you do, so only an administrator can do this. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions, the reach and the every-space role. Ask an administrator.
+The account, or a member of the group, holds permissions that you do not hold, or not in every space where the account does, or that your token does not cover. The message names them, and not the space. It names the role `admin` where the account holds that and you do not. Only someone who holds as much can do this, and an administrator does. Taking over a person's sign-in (a password reset, a linked identity, a token) counts everything the person holds, spaces included; other acts count the server permissions, the reach and the every-space role. For the role `admin`, sign in as an administrator or use an administrator's token with the scope `admin`.
 
 ## Token scopes
 
@@ -600,7 +600,8 @@ HTTP 403. Fault: caller.
 
 This server does not let you attach this custom domain. Either custom
 domains are off (`content.custom_domains = "off"`, the default); or only
-administrators may attach them (`"admin"`); or the server has a list of
+someone who holds the permission `server.domains.attach` may attach them
+(`"admin"`), as an administrator does; or the server has a list of
 suffixes and the name is not under one of them, or its first label is a
 reserved one such as `www`. Ask the operator, or choose a name under a
 listed suffix. See [Custom domains](custom-domains.md).
@@ -1777,6 +1778,35 @@ set, such as AWS Elastic Load Balancing or Traefik, a space on one node is
 not supported, and work that must run once for the cluster belongs in a
 scheduled job. See "A space on one node" in
 [cluster.md](./cluster.md#a-space-on-one-node).
+
+A node also answers this code for a space that a galaxy owns, or whose owner
+it cannot read, when its release does not know galaxies. The Hub's database
+was written by a newer release. This node shows such a space, its versions,
+runs and logs, and does not serve it, change it, start work for it, or give a
+token to a unit of it. Who may not open the space gets the same answer as for
+a space that does not exist. Finish the upgrade, so that every node runs the
+newer release, and send the request again.
+
+What an administrator does for the whole Hub stays possible on this node,
+and reaches such a space too:
+
+- Deleting an account removes the access rules that name it, its grants, its
+  connections and the run hooks it made, in every space. It also removes the
+  Git source of a space if the account set the source: the space keeps its
+  versions and no longer follows the repository. Somebody has to set the
+  source again. Look at the source of the galaxy's spaces before you delete
+  an account.
+- Deleting a group removes the access rules that name it.
+- Deleting an integration detaches it from every space, and removes the
+  sources and the grants that use it.
+- Deleting a role for spaces gives the access rules that use it the role
+  named as its replacement. Without a replacement, a role in use is not
+  deleted. Neither is one that a role for galaxies gives on its spaces.
+
+`openseat-hub check` prints a line `accounts: WARNING:` for each account
+whose name starts with `galaxy:`. No new account may have such a name,
+because `galaxy:<name>` stands for a galaxy that owns a space. Make an
+account with another name for the person, and delete the old one.
 
 ### `node.unconfirmed`
 

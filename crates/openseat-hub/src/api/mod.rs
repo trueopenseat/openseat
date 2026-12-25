@@ -59,8 +59,9 @@ use bytes::Bytes;
 use openseat_auth::Principal;
 use openseat_auth::session::CookieKind;
 use openseat_store::model::{Owner, Space};
-use openseat_store::repo::{StoreError, UserRepo};
+use openseat_store::repo::{SpaceRepo, StoreError, UserRepo};
 use openseat_types::api::{self as types, ErrorBody, Method, Page, Route};
+use openseat_types::galaxies::{OwnerKind, owner_text};
 use openseat_types::id::UserId;
 use openseat_types::{Error, ErrorCode};
 pub use route_table::check::Granted;
@@ -589,35 +590,45 @@ pub fn page<T>(
 }
 
 /// A user's name for display; empty for an account that was deleted.
-/// What the API shows as the owner: the account's name, or
-/// `galaxy:<id>` for a galaxy, whose name this release cannot read yet.
-pub(crate) async fn owner_name(app: &App, owner: Owner) -> String {
-    match owner {
-        Owner::User(id) => user_name(app, id).await,
-        // GX0: A5. The galaxy's name, once the store reads it.
-        Owner::Galaxy(id) => openseat_types::galaxies::owner_text(&id.to_string()),
-        Owner::Unknown => String::new(),
-    }
-}
-
-/// The refusal of what needs an account behind the space, for a space
-/// that no account owns.
-pub(crate) fn owned_elsewhere(space: &Space) -> Error {
-    Error::new(
-        ErrorCode::NodeSpaceElsewhere,
-        format!(
-            "Space `{}` has an owner this release does not know; a node of a newer release \
-             serves it.",
-            space.name
-        ),
-    )
-}
-
 pub async fn user_name(app: &App, id: UserId) -> String {
     match app.store.user(id).await {
         Ok(Some(user)) => user.name,
         _ => String::new(),
     }
+}
+
+/// What the API shows of an owner: the fields `owner`, `owner_kind` and
+/// `galaxy`. An account is its name; a galaxy is `galaxy:<name>`, or
+/// `galaxy:<id>` with no name in the third where none is stored; an owner
+/// this release cannot read is empty.
+pub(crate) async fn owner_out(
+    app: &App,
+    owner: Owner,
+) -> ApiResult<(String, OwnerKind, Option<String>)> {
+    let (text, galaxy) = match owner {
+        Owner::User(id) => (user_name(app, id).await, None),
+        Owner::Galaxy(id) => {
+            let name = app.store.galaxy_name(id).await?;
+            let shown = name.clone().unwrap_or_else(|| id.to_string());
+            (owner_text(&shown), name)
+        }
+        Owner::Unknown => (String::new(), None),
+    };
+    Ok((text, owner.kind(), galaxy))
+}
+
+/// The refusal of a change of a space that no account owns, and of what
+/// needs an account behind it (galaxies, DL-4): this release does neither.
+pub(crate) fn changed_elsewhere(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::NodeSpaceElsewhere,
+        format!(
+            "Space `{}` belongs to a galaxy, or to an owner this node cannot read. A node of a \
+             newer release serves it and changes it. Try again when every node runs that \
+             release.",
+            space.name
+        ),
+    )
 }
 
 fn filter(method: Method) -> MethodFilter {

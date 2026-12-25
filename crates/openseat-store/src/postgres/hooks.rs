@@ -16,6 +16,12 @@ use sqlx::postgres::PgRow;
 /// guard.
 pub(crate) const LOCK_CREATOR: &str = "SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE";
 
+/// `LOCK_SPACE` for a write that names a hook alone: the row of the hook's
+/// space, which a hook keeps for its life.
+pub(crate) const LOCK_SPACE_OF_HOOK: &str =
+    "SELECT owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL AS personal
+     FROM spaces WHERE id = (SELECT space_id FROM space_hooks WHERE id = $1) FOR NO KEY UPDATE";
+
 const HOOK: &str = "SELECT * FROM space_hooks WHERE id = $1";
 
 pub(super) fn hook_from(row: &PgRow) -> StoreResult<SpaceHook> {
@@ -166,6 +172,8 @@ impl HookRepo for PgStore {
         rotation: &HookRotation,
     ) -> StoreResult<Option<SpaceHook>> {
         with_retry!(self, "rotate_hook", |tx| {
+            tx.guard_personal(sql(LOCK_SPACE_OF_HOOK).bind(id.to_string()))
+                .await?;
             // The row decides: one statement, on the row it changes.
             let stored = tx
                 .optional(
@@ -191,6 +199,8 @@ impl HookRepo for PgStore {
 
     async fn delete_hook(&self, id: HookId) -> StoreResult<Option<SpaceHook>> {
         with_retry!(self, "delete_hook", |tx| {
+            tx.guard_personal(sql(LOCK_SPACE_OF_HOOK).bind(id.to_string()))
+                .await?;
             let stored = tx
                 .optional(
                     sql("DELETE FROM space_hooks WHERE id = $1 RETURNING *").bind(id.to_string()),
@@ -208,6 +218,8 @@ impl HookRepo for PgStore {
         limit: u32,
     ) -> StoreResult<HookCounted> {
         with_retry!(self, "count_hook_call", |tx| {
+            tx.guard_personal(sql(LOCK_SPACE_OF_HOOK).bind(id.to_string()))
+                .await?;
             // One conditional update of the hook's row: of any number of
             // calls at once, on any node, the row's own lock lets no more
             // than the limit through.
@@ -291,6 +303,8 @@ impl HookRepo for PgStore {
 
     async fn request_poll(&self, space: SpaceId, now: Millis) -> StoreResult<PollMarked> {
         with_retry!(self, "request_poll", |tx| {
+            tx.guard_personal(sql(LOCK_SPACE).bind(space.to_string()))
+                .await?;
             // The mark is set by an update that changes it only when it is
             // empty, and never writes `sources.revision` (C23).
             let changed = tx

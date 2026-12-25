@@ -3200,6 +3200,13 @@ async fn this_release_writes_no_row_of_a_galaxys_space() {
 }
 
 #[tokio::test]
+async fn hub_wide_deletes_reach_a_galaxys_space() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::hub_wide_deletes_reach_a_galaxys_space(&store)).await;
+}
+
+#[tokio::test]
 async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

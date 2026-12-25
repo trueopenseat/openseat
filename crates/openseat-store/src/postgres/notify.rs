@@ -381,7 +381,7 @@ impl NotifyRepo for PgStore {
     ) -> StoreResult<NotifyEnqueued> {
         let id = space.to_string();
         with_retry!(self, "enqueue_notify_test", |tx| {
-            tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
             let enqueued = enqueue_made_in(
                 tx,
                 space,

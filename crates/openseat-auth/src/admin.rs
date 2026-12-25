@@ -358,6 +358,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.record(self.event_by("user.updated", actor).detail(json!({
             "user": user.name,
             "role": user.role.as_str(),
+            "role_name": actor.roles.server(&user.role.as_str()).map(|r| &r.name),
             "disabled": user.disabled,
             "email_changed": change.email.is_some(),
         })));
@@ -642,6 +643,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "Only an owner of the space may change who has access to it.",
             ));
         }
+        // DL-4: this release would write the rules without what binds them
+        // to a galaxy. The store refuses a space no account owns; a bound
+        // rule on another is refused here alone.
+        if space.owner.user().is_none() {
+            return Err(db(StoreError::SpaceElsewhere));
+        }
+        if current.iter().any(|rule| rule.galaxy_bound) {
+            return Err(Error::new(
+                ErrorCode::NodeSpaceElsewhere,
+                format!(
+                    "A rule of the space `{}` is bound to a galaxy, and this release of the Hub \
+                     does not change the access of such a space. Change it when every node runs \
+                     a newer release.",
+                    space.name
+                ),
+            ));
+        }
         if let Some(revision) = revision {
             at_revision(space.revision, revision)?;
         }
@@ -736,12 +754,16 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.inner.cache.invalidate(space.id);
         let listed: Vec<_> = rows
             .iter()
-            .map(|rule| match rule.principal {
-                RulePrincipal::User(id) => {
-                    json!({ "user_id": id.to_string(), "role": rule.role.as_str() })
-                }
-                RulePrincipal::Group(id) => {
-                    json!({ "group_id": id.to_string(), "role": rule.role.as_str() })
+            .map(|rule| {
+                let key = rule.role.as_str();
+                let name = actor.roles.space(&key).map(|r| &r.name);
+                match rule.principal {
+                    RulePrincipal::User(id) => {
+                        json!({ "user_id": id.to_string(), "role": key, "role_name": name })
+                    }
+                    RulePrincipal::Group(id) => {
+                        json!({ "group_id": id.to_string(), "role": key, "role_name": name })
+                    }
                 }
             })
             .collect();

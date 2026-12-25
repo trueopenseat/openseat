@@ -46,6 +46,9 @@ pub struct UnitRecord {
     pub info: UnitInfo,
     /// The numeric user the unit runs as, when it has one.
     pub uid: Option<u32>,
+    /// The unit has the mark of one whose programs have the filter of
+    /// `project_filter` (`unit::PROJECT_FILTER_MARK`).
+    pub keeps_projects: bool,
     /// The unit is stopping or stopped without a failure, and no job is
     /// queued for it: it is on its way out of systemd's list (a stopped
     /// unit stays loaded for a moment while something refers to it).
@@ -490,6 +493,7 @@ impl Bus {
                 service.number("ExecMainStatus"),
             ),
             uid: service.text("User").parse().ok(),
+            keeps_projects: service.text("SyslogIdentifier") == crate::unit::PROJECT_FILTER_MARK,
             result: service.text("Result"),
             stop_post: service.last_exit("ExecStopPost"),
             times: UnitTimes {
@@ -905,13 +909,15 @@ pub mod fake {
             self.state().units.keys().cloned().collect()
         }
 
-        /// Puts a unit there, as if something had started it.
+        /// Puts a unit there, as if something had started it: without the
+        /// mark of the filter, as a helper before it started its units.
         pub fn insert(&self, info: UnitInfo, uid: Option<u32>) {
             self.state().units.insert(
                 info.unit.clone(),
                 UnitRecord {
                     info,
                     uid,
+                    keeps_projects: false,
                     settling: false,
                     result: String::new(),
                     stop_post: None,
@@ -1103,6 +1109,8 @@ pub mod fake {
                         oom_killed: false,
                     },
                     uid,
+                    keeps_projects: unit.get("SyslogIdentifier")
+                        == Some(&Value::Str(crate::unit::PROJECT_FILTER_MARK.to_owned())),
                     settling: false,
                     result: if ended { "exit-code" } else { "success" }.to_owned(),
                     stop_post: None,

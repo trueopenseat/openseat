@@ -945,6 +945,10 @@ impl<S: DeploymentRepo + 'static> Upload<'_, S> {
                     .await
                     .map_err(|e| io_error("cannot look for the bundle", &e))?;
                 if !there {
+                    // The store takes the same record again, and refuses it
+                    // for a space given to a galaxy meanwhile: then the
+                    // files are not brought back.
+                    bundles.store.insert_bundle(&bundle).await?;
                     shared_files::call(move || tmp.keep_as(&dir))
                         .await
                         .map_err(|e| io_error("cannot put the bundle in place", &e))?;

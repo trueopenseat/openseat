@@ -2314,3 +2314,149 @@ async fn an_integration_named_discover_can_be_created_read_changed_and_deleted()
         "{body}"
     );
 }
+
+// -------------------------------------------------- spaces of a galaxy ----
+
+/// A page of the Hub for the administrator, signed in with the password:
+/// a `GET`, or the `POST` of a form.
+async fn as_admin_in_a_browser(f: &Fixture, path: &str, form: Option<String>) -> (u16, String) {
+    use http_body_util::BodyExt;
+    use openseat_auth::session::CookieKind;
+    use tower::ServiceExt;
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let signed_in = f.app.auth.sign_in("admin", PASSWORD, client).await.unwrap();
+    let cookie = f
+        .app
+        .auth
+        .cookies()
+        .set(CookieKind::Session, &signed_in.value, false)
+        .unwrap();
+    let mut request = axum::http::Request::builder()
+        .method(if form.is_some() { "POST" } else { "GET" })
+        .uri(path)
+        .header("cookie", cookie.split(';').next().unwrap())
+        .header("origin", f.app.hub_origin.clone())
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(form.unwrap_or_default()))
+        .unwrap();
+    request.extensions_mut().insert(openseat_hub::api::Ctx {
+        request_id: "test-request".to_owned(),
+        client,
+        https: false,
+    });
+    let response = openseat_hub::api::router(Arc::clone(&f.app))
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// One request without a body on a Hub socket.
+async fn asked_on_socket(socket: &std::path::Path, line: &str) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let request = format!("{line} HTTP/1.1\r\nHost: hub\r\nContent-Length: 0\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let status = text.split(' ').nth(1).and_then(|s| s.parse().ok());
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (
+        status.unwrap_or(0),
+        serde_json::from_str(body).unwrap_or_default(),
+    )
+}
+
+/// Nobody is asked to let a space of a galaxy, or of an owner that is not
+/// known, use their account; a grant that is stored with the space's own
+/// owner counts for nothing and is not touched; and the Hub socket of a
+/// unit that still runs gives nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_consent_and_no_token_for_a_galaxys_space() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_store::testing_galaxies as newer;
+    use openseat_types::api::hub_socket::AttachedAs;
+    let f = fixture().await;
+    let store = &f.app.store;
+    let connection = connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (space, sockets, _) =
+        bound_space(&f, model::SpaceKind::Service, AttachedAs::Viewer, 1).await;
+    store.set_self_access(space.id, true, now()).await.unwrap();
+    let page = format!("/auth/connect?space={}&integration=o2", space.id);
+    let form = |decision: &str| {
+        Some(format!(
+            "space={}&integration=o2&address=&return=%2F&account={}&generation={}\
+             &decision={decision}",
+            space.id, connection.account_id, connection.generation
+        ))
+    };
+    // As long as an account owns it, it asks and is answered.
+    let (status, body) = as_admin_in_a_browser(&f, &page, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("value=\"agree\""), "{body}");
+    let (status, body) = as_admin_in_a_browser(&f, "/auth/consent", form("agree")).await;
+    assert_eq!(status, 303, "{body}");
+    let mut grant = store
+        .grant(f.admin, space.id, f.o2.id)
+        .await
+        .unwrap()
+        .expect("the consent is stored");
+    let (status, body) = asked_on_socket(&sockets[0], "GET /v1/space/versions").await;
+    assert_eq!(status, 200, "{body}");
+
+    newer::add_newer_schema(store).await.unwrap();
+    let analytics = openseat_types::id::GalaxyId::new();
+    newer::insert_galaxy(store, analytics, "analytics")
+        .await
+        .unwrap();
+    for (owner, galaxy) in [
+        (Owner::Galaxy(analytics), Some(analytics)),
+        (Owner::Unknown, None),
+    ] {
+        store.delete_grant(grant.id).await.unwrap();
+        newer::write_owners(store, space.id, None, galaxy)
+            .await
+            .unwrap();
+        // The grant a newer release would store.
+        grant.id = openseat_types::id::GrantId::new();
+        grant.owner = owner;
+        newer::insert_grant(store, &grant).await.unwrap();
+        let stored = store.grant_by_id(grant.id).await.unwrap().unwrap();
+        let of_space = store.space(space.id).await.unwrap().unwrap().owner;
+        assert_eq!((stored.owner, of_space), (owner, owner));
+
+        for (path, form) in [
+            (page.as_str(), None),
+            ("/auth/consent", form("agree")),
+            ("/auth/consent", form("decline")),
+        ] {
+            let what = format!("{owner:?} {path} {form:?}");
+            let (status, body) = as_admin_in_a_browser(&f, path, form).await;
+            assert_eq!(status, 503, "{what}: {body}");
+            assert!(body.contains("belongs to a galaxy"), "{what}: {body}");
+            assert!(!body.contains("value=\"agree\""), "{what}: {body}");
+        }
+        // Whatever its unit asks: a token, or the state of the space.
+        for line in [
+            "POST /v1/integrations/o2/token",
+            "POST /v1/integrations/nothing-here/token",
+            "GET /v1/space",
+            "GET /v1/space/instances",
+            "GET /v1/space/versions",
+            "POST /v1/space/runs",
+        ] {
+            let (status, body) = asked_on_socket(&sockets[0], line).await;
+            assert_eq!(
+                (status, body["code"].as_str()),
+                (503, Some("node.space_elsewhere")),
+                "{owner:?} {line}: {body}"
+            );
+        }
+        let left = store.grant_by_id(grant.id).await.unwrap();
+        assert_eq!(left, Some(stored));
+    }
+    assert_eq!(store.grants_of_user(f.admin).await.unwrap().len(), 1);
+}

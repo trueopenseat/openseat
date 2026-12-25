@@ -2,6 +2,7 @@
 //! running instances are replaced.
 
 use crate::id::{InstanceId, RunId, SpaceId, UserId, VersionId, VolumeId};
+use crate::paths::lexical;
 use crate::plan::Plan;
 use crate::settings::{Identity, Network};
 use crate::units::{ByteSize, Duration};
@@ -85,30 +86,77 @@ pub fn check_mount_target(target: &Path) -> Result<(), String> {
     }
 }
 
+/// Why the volumes of one space cannot be mounted as asked, with the
+/// message for the person who asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VolumeMountsError {
+    /// More than [`MAX_VOLUMES`].
+    TooMany(String),
+    /// A target no volume may have, or one that does not go with the others.
+    Target(String),
+}
+
+impl std::fmt::Display for VolumeMountsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooMany(message) | Self::Target(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for VolumeMountsError {}
+
 /// Checks the mounts of one space together: at most [`MAX_VOLUMES`], each
 /// target as [`check_mount_target`] has it, no volume twice, and no target
 /// that is another or lies inside another, where one would hide the other.
-pub fn check_volume_mounts(volumes: &[VolumeMount]) -> Result<(), String> {
+pub fn check_volume_mounts(volumes: &[VolumeMount]) -> Result<(), VolumeMountsError> {
+    use VolumeMountsError::Target;
     if volumes.len() > MAX_VOLUMES {
-        return Err(format!(
+        return Err(VolumeMountsError::TooMany(format!(
             "{} volumes are mounted; a space mounts at most {MAX_VOLUMES}",
             volumes.len()
-        ));
+        )));
     }
     for (n, mount) in volumes.iter().enumerate() {
-        check_mount_target(&mount.target)?;
+        check_mount_target(&mount.target).map_err(Target)?;
         for other in &volumes[..n] {
             let (one, two) = (mount.target.display(), other.target.display());
             if mount.volume_id == other.volume_id {
-                return Err(format!("the volume {} is mounted twice", mount.volume_id));
+                return Err(Target(format!(
+                    "the volume {} is mounted twice",
+                    mount.volume_id
+                )));
             }
             if mount.target == other.target {
-                return Err(format!("two volumes are mounted at `{one}`"));
+                return Err(Target(format!("two volumes are mounted at `{one}`")));
             }
             if mount.target.starts_with(&other.target) || other.target.starts_with(&mount.target) {
-                return Err(format!(
+                return Err(Target(format!(
                     "one of the mount paths `{two}` and `{one}` lies inside the other"
-                ));
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a target that is one of `own`, holds one or lies inside one: a
+/// volume there would hide what a unit needs, or give another space's files
+/// in its place. `own` are the directories of the Hub and of its programs.
+/// The paths are compared as text, as they are mounted.
+pub fn check_targets_beside(
+    volumes: &[VolumeMount],
+    own: &[PathBuf],
+) -> Result<(), VolumeMountsError> {
+    for target in volumes.iter().map(|mount| &mount.target) {
+        for dir in own.iter().map(|dir| lexical(dir)) {
+            if target.starts_with(&dir) || dir.starts_with(target) {
+                return Err(VolumeMountsError::Target(format!(
+                    "the mount path `{}` meets `{}`, which the Hub or a program uses; choose \
+                     another path under `/mnt`",
+                    target.display(),
+                    dir.display()
+                )));
             }
         }
     }
@@ -918,7 +966,6 @@ mod tests {
         let mut nine = eight.to_vec();
         nine.push("/mnt/i");
         for (refused, part) in [
-            (mounts(&nine), "at most 8"),
             (mounts(&["/mnt/a", "/mnt/a"]), "two volumes"),
             (mounts(&["/mnt/a", "/mnt/a/b"]), "inside"),
             (mounts(&["/mnt/a/b", "/mnt/a"]), "inside"),
@@ -928,9 +975,36 @@ mod tests {
                 "mounted twice",
             ),
         ] {
-            let message = check_volume_mounts(&refused).unwrap_err();
-            assert!(message.contains(part), "`{part}` in: {message}");
+            match check_volume_mounts(&refused).unwrap_err() {
+                VolumeMountsError::Target(message) => {
+                    assert!(message.contains(part), "`{part}` in: {message}");
+                }
+                other => panic!("{other:?}"),
+            }
         }
+        assert!(matches!(
+            check_volume_mounts(&mounts(&nine)),
+            Err(VolumeMountsError::TooMany(message)) if message.contains("at most 8")
+        ));
+
+        // Beside the directories of the Hub and of its programs.
+        let beside = |target: &str, own: &str| {
+            check_targets_beside(
+                &mounts(&["/mnt/z", target]),
+                &["/var/lib/other".into(), own.into()],
+            )
+        };
+        for (target, own) in [
+            ("/mnt/data", "/mnt/data"),
+            ("/mnt/data", "/mnt/data/openseat"),
+            ("/mnt/data/openseat/x", "/mnt/data/openseat"),
+            ("/mnt/data", "/mnt/other/../data/./x"),
+        ] {
+            let message = beside(target, own).unwrap_err().to_string();
+            assert!(message.contains(&format!("`{target}` meets")), "{message}");
+        }
+        assert_eq!(beside("/mnt/data", "/mnt/data2"), Ok(()));
+        assert_eq!(beside("/mnt/data", "/var/lib/openseat"), Ok(()));
     }
 
     #[test]

@@ -556,6 +556,7 @@ impl StoreResolver {
             allowed_origins: Vec::new(),
             pass_authorization: false,
             connect_identity: false,
+            elsewhere: space.owner.user().is_none(),
         };
         // A script or a document has no instance to route to: its output
         // is served as files, and these values are not used either.
@@ -756,6 +757,7 @@ mod route_cache_tests {
             allowed_origins: Vec::new(),
             pass_authorization: false,
             connect_identity: false,
+            elsewhere: false,
         }
     }
 
