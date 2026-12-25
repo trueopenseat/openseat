@@ -3101,8 +3101,10 @@ async fn versions(
     by: &str,
     of: Vec<(openseat_types::plan::VersionPlan, Option<&str>)>,
 ) {
-    use openseat_store::conformance::{bundle, deployment, version};
-    use openseat_store::repo::{DeploymentRepo, SpaceRepo, UserRepo};
+    use openseat_store::conformance::{bundle, deployment, environment, version};
+    use openseat_store::model::EnvironmentKind;
+    use openseat_store::repo::{DeploymentRepo, EnvironmentRepo, SpaceRepo, UserRepo};
+    use openseat_types::plan::EnvironmentPlan;
     let store = &fixture.app.store;
     let mut space = store.space_by_name(space).await.unwrap().unwrap();
     let by = store.user_by_name(by).await.unwrap().unwrap();
@@ -3110,6 +3112,15 @@ async fn versions(
     store.insert_bundle(&bundle).await.unwrap();
     for (plan, interpreter) in of {
         let mut made = version(&bundle);
+        if let Some(EnvironmentPlan::PrebuiltBinary { .. }) = plan.environment() {
+            // The program of the space, which its versions name.
+            let mut row = environment(&made.id.to_string());
+            row.kind = EnvironmentKind::PrebuiltBinary;
+            row.private_space_id = Some(space.id);
+            store.insert_environment(&row).await.unwrap();
+            made.environment_id = Some(row.id);
+            made.backend = Some("testing".to_owned());
+        }
         made.plan = plan;
         made.interpreter_version = interpreter.map(str::to_owned);
         store.insert_version(&made).await.unwrap();
@@ -3422,4 +3433,74 @@ async fn a_program_is_taken_by_the_right_of_the_token_and_of_the_account() {
     }
     let event = found.expect("the event of the refusal");
     assert_eq!(event.source_addr, Some([127, 0, 0, 1].into()));
+}
+
+/// The other ways a request puts a stored program into service again: the
+/// token must cover it there too, though its account is the administrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_without_the_right_neither_goes_back_to_a_program_nor_rebuilds_it() {
+    use openseat_store::repo::{BackendRepo, SpaceRepo};
+    use openseat_types::plan::VersionPlan;
+    let fixture = fixture_with_switch(true).await;
+    let admin = fixture.admin.as_str();
+    for name in ["sales", "ingest"] {
+        make_space(&fixture, name).await;
+    }
+    let program = || {
+        let VersionPlan::Service(mut plan) = plan_with(uploaded()) else {
+            panic!("a service")
+        };
+        plan.launch.command = vec!["{env}/bin/hello".to_owned()];
+        plan.defaults.capacity.slots_per_instance = Some(10);
+        (VersionPlan::Service(plan), Some(""))
+    };
+    let python = (VersionPlan::placeholder(), None);
+    versions(&fixture, "sales", "admin", vec![program(), python]).await;
+    versions(&fixture, "ingest", "admin", vec![program()]).await;
+    for name in ["sales", "ingest"] {
+        let store = &fixture.app.store;
+        let id = store.space_by_name(name).await.unwrap().unwrap().id;
+        store.record_space_backend(id, "testing").await.unwrap();
+    }
+    let lacks = "the token of this request does not cover `space.deploy_binary`";
+
+    // A rollback.
+    let back = async |entries: &[&str]| {
+        let token = entry_token(&fixture, admin, entries).await;
+        let path = "/api/v1/spaces/sales/versions/1/activate";
+        json(&fixture, "POST", path, &token, serde_json::json!({})).await
+    };
+    let refused = back(&["space.deploy:sales", "space.deploy_binary:ingest"]).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.error.as_deref(), Some("binary.not_allowed"));
+    let said = refused.json()["message"].as_str().unwrap().to_owned();
+    assert!(said.contains(lacks), "{said}");
+    let taken = back(&["space.deploy:sales", "space.deploy_binary:sales"]).await;
+    assert_eq!(taken.status, StatusCode::ACCEPTED, "{:?}", taken.json());
+
+    // A rebuild: the space is skipped, and the answer says why.
+    let rebuild = async |more: &[&str]| {
+        let mut entries = vec![
+            "server.rebuilds.manage",
+            "space.open:ingest",
+            "space.deploy:ingest",
+        ];
+        entries.extend(more);
+        let token = entry_token(&fixture, admin, &entries).await;
+        let body = serde_json::json!({"spaces": ["ingest"]});
+        let answer = json(&fixture, "POST", "/api/v1/admin/rebuilds", &token, body).await;
+        assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.json());
+        answer.json()["spaces"][0].clone()
+    };
+    let skipped = rebuild(&["space.deploy_binary:sales"]).await;
+    assert_eq!(skipped["state"], "skipped", "{skipped}");
+    let said = skipped["reason"].as_str().unwrap();
+    assert!(said.contains(lacks), "{said}");
+    let taken = rebuild(&["space.deploy_binary:ingest"]).await;
+    assert_ne!(taken["state"], "skipped", "{taken}");
 }
