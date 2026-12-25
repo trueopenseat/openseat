@@ -368,7 +368,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(spaces::LOCK_SPACE),
     ),
     // deploys.rs
-    ("insert_bundle", Kind::R, Guard::None),
+    ("insert_bundle", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_bundle", Kind::R, Guard::None),
     ("lock_space", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("update_deployment", Kind::R, Guard::None),

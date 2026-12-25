@@ -136,6 +136,7 @@ async fn everything(store: &HubStore, of: &Full) -> String {
                 store.mail_settings(id).await.unwrap(),
                 store.hooks_of_space(id).await.unwrap(),
                 store.list_foreign_bundles().await.unwrap(),
+                store.list_bundles(id).await.unwrap(),
                 store.space_schedules(id).await.unwrap(),
                 store.list_versions(id).await.unwrap(),
                 store.list_deployments(id, None, 10).await.unwrap(),
@@ -265,7 +266,7 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
         store.publish_output_as(of.output.id, &NodeId("node-1".to_owned()), T0 + 4)
     );
     let files = bundle(&of.space, &format!("sha256:2-{}", of.space.name));
-    store.insert_bundle(&files).await.unwrap();
+    write!("insert_bundle", store.insert_bundle(&files));
     write!("insert_version", store.insert_version(&version(&files)));
     write!("lock_space", store.lock_space(&deployment(&files, ada)));
     write!(
@@ -838,8 +839,14 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "asked for by a person: the API refuses it before the store is asked",
-        &["insert_bundle", "stop_following", "insert_rebuild"],
+        "asked for by a person, and the API refuses it; the follower, which stops by itself too, \
+         first asks the deployer's check whether the account may still deploy to the space",
+        &["stop_following"],
+    ),
+    (
+        "asked for by a person for many spaces: the deployer marks such a space as skipped, and \
+         the rebuild of the others goes on",
+        &["insert_rebuild"],
     ),
     (
         "only removes access",

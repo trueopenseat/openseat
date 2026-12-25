@@ -2862,6 +2862,88 @@ async fn a_galaxys_space_is_shown_and_not_served() {
     assert!(!answer.contains("belongs to a galaxy"), "{answer}");
 }
 
+/// A `tar.gz` of a project file and `main.py`.
+fn small_archive(main: &str) -> Vec<u8> {
+    let project = "schema_version = 1\n[space]\nname = \"a\"\ntype = \"fastapi\"\n";
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(gz);
+    for (path, text) in [("openseat.toml", project), ("main.py", main)] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// A space given to a galaxy while an upload to it arrives: the store
+/// refuses the bundle at the end, and nothing of the upload stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_to_a_space_given_away_meanwhile_leaves_nothing() {
+    use openseat_store::repo::{DeploymentRepo, SpaceRepo};
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = fixture().await;
+    let path = "/api/v1/spaces/ingest/bundles";
+    make_space(&fixture, "ingest").await;
+    let store = &fixture.app.store;
+    let space = store.space_by_name("ingest").await.unwrap().unwrap().id;
+    let known = small_archive("known = 1\n");
+    let first = send(
+        &fixture,
+        "POST",
+        path,
+        Some(&fixture.admin),
+        &[],
+        known.clone(),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    // Its files are gone, as the retention leaves a bundle nothing uses: an
+    // upload of the same content would bring them back.
+    let stored = store.list_bundles(space).await.unwrap();
+    let dir = fixture.app.deployer.bundles().path(space, stored[0].id);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let (given, _) = tokio::sync::watch::channel(false);
+    let upload = async |archive: Vec<u8>| {
+        let (parts, body) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+        let half = archive.len() / 2;
+        let (begin, end) = (archive[..half].to_vec(), archive[half..].to_vec());
+        let feed = async {
+            parts.send(Ok(begin)).await.unwrap();
+            // Taken once the route has begun, after its own check.
+            drop(parts.reserve().await.unwrap());
+            given.subscribe().wait_for(|given| *given).await.unwrap();
+            parts.send(Ok(end)).await.unwrap();
+            drop(parts);
+        };
+        let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(body));
+        let sent = send(&fixture, "POST", path, Some(&fixture.admin), &[], body);
+        tokio::join!(sent, feed).0
+    };
+    let give = async {
+        while given.receiver_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        give_to_analytics(&fixture, "ingest").await;
+        given.send(true).unwrap();
+    };
+    let (new, again, ()) = tokio::join!(upload(small_archive("new = 1\n")), upload(known), give);
+    let left: Vec<_> = std::fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let of = |answer: &Answer| (answer.status.as_u16(), answer.error.clone());
+    let refused = (503, Some("node.space_elsewhere".to_owned()));
+    assert_eq!((of(&new), of(&again)), (refused.clone(), refused));
+    assert_eq!(left, Vec::<std::ffi::OsString>::new());
+    assert_eq!(store.list_bundles(space).await.unwrap(), stored);
+}
+
 /// A galaxy whose name is not stored is shown by its id, and an owner that
 /// cannot be read as an empty name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -367,7 +367,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         act: Act,
         what: &str,
     ) -> Result<()> {
-        let theirs = self.holdings_as_target(target).await?;
+        // Both sides of one's own account are read alike: a bound rule on it
+        // is not more than the actor holds.
+        let theirs = if target == actor.user.id {
+            self.holdings(target).await?
+        } else {
+            self.holdings_as_target(target).await?
+        };
         if target_within(&mine, &theirs, act) {
             return Ok(());
         }

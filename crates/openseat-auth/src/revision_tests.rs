@@ -7,7 +7,9 @@ use crate::Principal;
 use crate::admin::UserChange;
 use crate::roles::{NewRole, RoleChange};
 use crate::testing::{Hub, hub};
-use openseat_store::model::{Principal as RulePrincipal, ServerRole, Space, SpaceRole, User};
+use openseat_store::model::{
+    IdentityId, Principal as RulePrincipal, ServerRole, Space, SpaceRole, User,
+};
 use openseat_store::repo::{AccessRepo, GroupRepo, RoleRepo, SpaceRepo, UserRepo};
 use openseat_store::testing_faults::Faulty;
 use openseat_store::testing_galaxies;
@@ -653,17 +655,21 @@ async fn an_account_with_a_bound_rule_is_no_ones_to_take_over() {
     let plain = hub.user("vwr", ServerRole::Viewer).await;
     let team = hub.group("team", &[&by_group]).await;
     let space = hub.space("ingest", &owner, Visibility::Private).await;
-    let (to_member, to_team) = (
+    let own = cast.manager.user.id;
+    let (to_member, to_team, to_manager) = (
         RulePrincipal::User(member.id),
         RulePrincipal::Group(team.id),
+        RulePrincipal::User(own),
     );
-    for principal in [to_member, to_team] {
+    for principal in [to_member, to_team, to_manager] {
         hub.grant(&space, principal, SpaceRole::Collaborator).await;
     }
     to_a_galaxy(hub, &space, to_member).await;
-    testing_galaxies::bind_rule(&hub.store, space.id, to_team)
-        .await
-        .unwrap();
+    for principal in [to_team, to_manager] {
+        testing_galaxies::bind_rule(&hub.store, space.id, principal)
+            .await
+            .unwrap();
+    }
     for (user, refused) in [(&member, true), (&by_group, true), (&plain, false)] {
         let row = hub.store.user(user.id).await.unwrap().unwrap();
         let answer = hub
@@ -694,6 +700,22 @@ async fn an_account_with_a_bound_rule_is_no_ones_to_take_over() {
             .await;
         assert_eq!(linked.unwrap_err().code, code, "{}", user.name);
     }
+    // The same rule on the manager's own account keeps it from nothing.
+    let linked = hub
+        .auth
+        .link_identity(&cast.manager, own, "company", "s-2", false)
+        .await;
+    let unlinked = hub
+        .auth
+        .unlink_identity(&cast.manager, own, IdentityId::new())
+        .await;
+    let row = hub.store.user(own).await.unwrap().unwrap();
+    let reset = hub
+        .auth
+        .reset_password(&cast.manager, own, row.revision)
+        .await;
+    let codes = [linked.err(), unlinked.err(), reset.err()].map(|e| e.map(|e| e.code));
+    assert_eq!(codes, [Some(ErrorCode::RequestInvalid), None, None]);
     // The account itself holds nothing by the rule, and an administrator,
     // who holds every space, may act on it.
     assert!(
@@ -787,6 +809,13 @@ async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
         for revision in [before.revision, before.revision + 1] {
             let error = set(&cast.admin, space, revision).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::NodeSpaceElsewhere, "{error}");
+            // The message is true of the space: `sales` has an owner here.
+            let of_the_rule = space.id == sales.id;
+            assert_eq!(
+                error.message.contains("belongs to no account"),
+                !of_the_rule
+            );
+            assert_eq!(error.message.contains("bound to a galaxy"), of_the_rule);
         }
         // Who may not change the access learns nothing of the owner.
         let error = set(&cast.manager, space, before.revision)
