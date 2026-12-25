@@ -373,7 +373,8 @@ fn rust_axum_is_served_on_systemd_and_ends_on_sigterm() {
     // The fetch goes through the proxy, which names the hosts it carried
     // for; the compile has no network (CUJ-RS1).
     for expected in [
-        "fetch    done from",
+        // The helper counted what was fetched: `fetch    70 crates from ...`.
+        " crates from ",
         "index.crates.io",
         "compile  network closed",
         "binary   rust-axum,",
