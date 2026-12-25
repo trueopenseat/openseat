@@ -279,6 +279,10 @@ async fn the_catalogue_and_the_roles_are_read_by_any_account() {
     assert_eq!(
         names,
         [
+            ("galaxy", "admin"),
+            ("galaxy", "member"),
+            ("galaxy", "owner"),
+            ("galaxy", "publisher"),
             ("server", "admin"),
             ("server", "publisher"),
             ("server", "viewer"),
@@ -722,8 +726,9 @@ async fn a_put_that_changes_nothing_is_refused_on_a_stale_revision() {
     );
 }
 
-/// GX1: a galaxy's rule cannot be ended and a role has no `space_role` yet.
-/// Each is refused by name, not passed over, and nothing is written.
+/// GX1: a galaxy's rule cannot be ended yet, and a space role takes no
+/// `space_role`. Each is refused by name, not passed over, and nothing is
+/// written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_belongs_to_galaxies_is_refused_and_writes_nothing() {
     let f = fixture().await;

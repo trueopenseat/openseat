@@ -30,6 +30,7 @@ pub fn custom(kind: RoleKind, key: &str, name: &str, perms: &[Perm]) -> RoleRow 
         permissions: RolePerms::Set(PermSet::of(perms)),
         reach: (kind == RoleKind::Server).then(|| "viewer".to_owned()),
         every_space: None,
+        space_role: None,
         locked: false,
         seeded: false,
         revision: 0,
@@ -43,10 +44,10 @@ pub fn crowd_key(n: usize) -> String {
     format!("0193e9a2-7c41-7d3e-9b8a-4f2c1d0f{n:04x}")
 }
 
-/// The six seeded roles read as the six sets of the design, and nothing
-/// holds them yet.
+/// The seeded server and space roles read as the six sets of the design,
+/// and nothing holds them yet. The galaxy roles are listed first; what they
+/// hold is tested by `the_seeded_galaxy_roles_are_the_catalogues`.
 pub async fn the_six_seeded_roles_read_as_the_seeded_sets<S: Store>(store: &S) {
-    // GX1: B2 adds the rows of the galaxy roles.
     for r in SEEDED.iter().filter(|r| r.kind != RoleKind::Galaxy) {
         let row = store.role(r.kind, r.key).await.unwrap().unwrap();
         assert_eq!(row.name, r.key);
@@ -84,6 +85,10 @@ pub async fn the_six_seeded_roles_read_as_the_seeded_sets<S: Store>(store: &S) {
         .map(|r| (r.kind, r.name.clone()))
         .collect();
     let want = [
+        (RoleKind::Galaxy, "admin"),
+        (RoleKind::Galaxy, "member"),
+        (RoleKind::Galaxy, "owner"),
+        (RoleKind::Galaxy, "publisher"),
         (RoleKind::Server, "admin"),
         (RoleKind::Server, "publisher"),
         (RoleKind::Server, "viewer"),
@@ -93,7 +98,7 @@ pub async fn the_six_seeded_roles_read_as_the_seeded_sets<S: Store>(store: &S) {
     ];
     assert_eq!(listed, want.map(|(kind, name)| (kind, name.to_owned())));
     assert_eq!(store.role(RoleKind::Space, "nothing").await.unwrap(), None);
-    assert_eq!(store.access_revision().await.unwrap(), 1);
+    assert_eq!(store.access_revision().await.unwrap(), 2);
     // Nothing holds a role yet. The seeded server roles name the seeded
     // space roles: `viewer` gives `viewer` its reach, and `admin` gives
     // `owner` in every space.
@@ -134,7 +139,7 @@ pub async fn a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_
         ))
         .await
         .unwrap();
-    assert_eq!((made.revision, made.access_revision), (1, 2));
+    assert_eq!((made.revision, made.access_revision), (1, 3));
     let mut r = store.role(RoleKind::Space, K2).await.unwrap().unwrap();
     assert_eq!(
         r.permissions,
@@ -144,9 +149,9 @@ pub async fn a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_
     r.name = "auditor".into();
     r.permissions = RolePerms::Set(PermSet::of(&[SpaceOpen]));
     let w = store.update_role(&r).await.unwrap();
-    assert_eq!((w.revision, w.access_revision), (r.revision + 1, 3));
+    assert_eq!((w.revision, w.access_revision), (r.revision + 1, 4));
     assert_eq!(store.update_role(&r).await, Err(StoreError::Conflict));
-    assert_eq!(store.access_revision().await.unwrap(), 3);
+    assert_eq!(store.access_revision().await.unwrap(), 4);
     let read = store.role(RoleKind::Space, K2).await.unwrap().unwrap();
     assert_eq!((read.name.as_str(), read.revision), ("auditor", 2));
     // A wrong revision deletes nothing.
@@ -159,7 +164,7 @@ pub async fn a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_
             .delete_role(RoleKind::Space, K2, w.revision, None, T0)
             .await
             .map(|d| d.access_revision),
-        Ok(4)
+        Ok(5)
     );
     assert_eq!(store.role(RoleKind::Space, K2).await.unwrap(), None);
     // Already gone: nothing moves.
@@ -168,9 +173,9 @@ pub async fn a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_
             .delete_role(RoleKind::Space, K2, 1, None, T0)
             .await
             .map(|d| d.access_revision),
-        Ok(4)
+        Ok(5)
     );
-    assert_eq!(store.access_revision().await.unwrap(), 4);
+    assert_eq!(store.access_revision().await.unwrap(), 5);
 }
 
 /// A kind holds sixty-four roles at most.
@@ -439,11 +444,17 @@ pub async fn a_role_has_the_shape_of_the_design<S: Store>(store: &S) {
     publisher.reach = Some("viewer".to_owned());
     publisher.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen]));
     assert!(invalid(store.update_role(&publisher).await));
-    // GX1: B2 stores galaxy roles; until then none is written.
+    // GX1: B3 writes galaxy roles; until then none is written, and no other
+    // role takes a space role.
     let galaxy = custom(RoleKind::Galaxy, K2, "steward", &[Perm::GalaxyOpen]);
     assert!(invalid(store.insert_role(&galaxy).await));
+    for kind in [RoleKind::Server, RoleKind::Space] {
+        let mut gives = custom(kind, K2, "gives", &[]);
+        gives.space_role = Some("viewer".to_owned());
+        assert!(invalid(store.insert_role(&gives).await), "{kind:?}");
+    }
     // Nothing was written, and a role of the right shape still is.
-    assert_eq!(store.list_roles().await.unwrap().len(), 6);
+    assert_eq!(store.list_roles().await.unwrap().len(), 10);
     let mut ok = custom(RoleKind::Space, K2, "reader", &[Perm::SpaceOpen]);
     ok.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen, Perm::SpaceLogsRead]));
     store.insert_role(&ok).await.unwrap();
@@ -1294,15 +1305,15 @@ mod with_raw_writes {
         assert!(!note_unknown_permission("server.users.read"));
         testing_roles::insert_raw_role(
             store,
-            "galaxy",
+            "planet",
             "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a64",
             "gx",
             "space.open",
         )
         .await
         .unwrap();
-        assert_eq!(store.list_roles().await.unwrap().len(), 7);
-        assert!(!note_unknown_role_kind("galaxy"));
+        assert_eq!(store.list_roles().await.unwrap().len(), 11);
+        assert!(!note_unknown_role_kind("planet"));
         assert_eq!(
             store
                 .role(RoleKind::Space, "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a64")

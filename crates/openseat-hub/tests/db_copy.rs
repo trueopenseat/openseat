@@ -431,8 +431,8 @@ fn a_copy_is_refused_and_the_target_s_tables_stay_as_they_were() {
             counts.iter().all(|(table, n)| *n == 0
                 || ["external_ids", "user_numbers", "installation", "access_revision"]
                     .contains(table)
-                // The six roles the target's own migration made.
-                || (*table == "roles" && *n == 6)),
+                // The ten roles the target's own migrations made.
+                || (*table == "roles" && *n == 10)),
             "{counts:?}"
         );
         assert!(before.is_none_or(|before| before == counts), "{counts:?}");

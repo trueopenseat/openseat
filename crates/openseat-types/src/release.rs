@@ -7,7 +7,7 @@
 /// has which serial.
 ///
 /// Every release before the first with several nodes counts as serial 1.
-pub const SERIAL: u32 = 1;
+pub const SERIAL: u32 = 2;
 
 /// The serial of the first release whose members build and start
 /// `rust_cargo` environments (RS4, RS5). It is frozen: a plain number, which
@@ -33,6 +33,10 @@ pub const TOKEN_SCOPES_SERIAL: u32 = 1;
 /// for the permission. So the release step has to set it, and nothing else
 /// reminds of it. It can never be greater than `SERIAL`.
 pub const PREBUILT_KINDS_SERIAL: u32 = 1;
+
+/// The serial of the first release whose members know galaxies (DL-6). It
+/// is frozen: a plain number, which no later release changes.
+pub const GALAXIES_SERIAL: u32 = 2;
 
 /// The marker of a build that reads the serial from the environment. It is
 /// in the binary of such a build, whatever crate turned the feature on, so
@@ -102,6 +106,7 @@ mod tests {
         ] {
             assert_eq!(serial, 1, "{what}");
         }
+        assert_eq!(GALAXIES_SERIAL, 2);
     }
 
     #[test]
@@ -112,6 +117,11 @@ mod tests {
     #[test]
     fn the_serial_of_uploaded_programs_is_not_above_this_release() {
         assert_eq!(PREBUILT_KINDS_SERIAL.max(SERIAL), SERIAL);
+    }
+
+    #[test]
+    fn the_serial_of_galaxies_is_not_above_this_release() {
+        assert_eq!(GALAXIES_SERIAL.max(SERIAL), SERIAL);
     }
 
     #[test]

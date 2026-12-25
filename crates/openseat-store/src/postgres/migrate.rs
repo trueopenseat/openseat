@@ -101,6 +101,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/postgres/0038_hub_lock.sql"),
     ),
     (39, include_str!("../../migrations/postgres/0039_roles.sql")),
+    (
+        40,
+        include_str!("../../migrations/postgres/0040_galaxies.sql"),
+    ),
 ];
 
 /// The number of the newest migration.
@@ -570,6 +574,7 @@ mod tests {
         use crate::conformance::{group, space, token, user};
         use crate::model::{AccessRule, Principal, SpaceRole};
         use crate::repo::{AccessRepo, GroupRepo, SpaceRepo, TokenRepo, UserRepo};
+        use crate::testing_galaxies::UNDO_ON_POSTGRES;
         let name = "the_roles_migration_seeds_the_six_roles_and_changes_no_other_row";
         let Some(server) = crate::testing_postgres::server_or_skip(name) else {
             return;
@@ -597,9 +602,12 @@ mod tests {
         store.close().await;
         drop(store);
 
-        // The schema as the release before left it: migration 39 is
-        // taken out.
+        // The schema as migration 38 left it: 39 and 40 are taken out.
         let mut conn = made.admin().await;
+        sqlx::raw_sql(UNDO_ON_POSTGRES)
+            .execute(&mut conn)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             "DROP TABLE roles; DROP TABLE access_revision;
              ALTER TABLE groups DROP COLUMN server_role;
@@ -629,7 +637,7 @@ mod tests {
         );
         let roles: Vec<Row> = sqlx::query_as(
             "SELECT kind, key, name, permissions, reach, every_space, locked, seeded, revision
-             FROM roles ORDER BY kind, key",
+             FROM roles WHERE kind <> 'galaxy' ORDER BY kind, key",
         )
         .fetch_all(&mut conn)
         .await
@@ -689,7 +697,8 @@ mod tests {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-        assert_eq!(revision, [(1, 1)]);
+        // One from this migration, and one from the galaxy roles of 40.
+        assert_eq!(revision, [(1, 2)]);
         let held: Vec<Option<String>> = sqlx::query_scalar("SELECT server_role FROM groups")
             .fetch_all(&mut conn)
             .await
@@ -699,8 +708,7 @@ mod tests {
             let kind = match r.kind {
                 openseat_types::permissions::RoleKind::Server => "server",
                 openseat_types::permissions::RoleKind::Space => "space",
-                // GX1: B2 adds their rows.
-                openseat_types::permissions::RoleKind::Galaxy => continue,
+                openseat_types::permissions::RoleKind::Galaxy => "galaxy",
             };
             let text: String =
                 sqlx::query_scalar("SELECT permissions FROM roles WHERE kind = $1 AND key = $2")

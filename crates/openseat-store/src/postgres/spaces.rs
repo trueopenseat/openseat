@@ -2,7 +2,7 @@
 
 use super::accounts::LOCK_USER;
 use super::tx::{End, Tx, TxResult};
-use super::{PgStore, corrupt, get, get_added, parsed, parsed_opt, repeated_insert, sql};
+use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql};
 use crate::model::{
     AccessRule, External, Millis, Owner, Principal, Secret, SecretChange, Space, SpaceKind,
     SpaceRole, StoredUid, note_unknown_owner,
@@ -16,16 +16,13 @@ use sqlx::postgres::PgRow;
 /// The guard of every transaction that reads or writes what a space owns
 /// (kind S): its row, `FOR NO KEY UPDATE`, which does not hold back rows
 /// that refer to it. It answers whether an account owns the space, for the
-/// writes that refuse any other owner (`Tx::guard_personal`). `galaxy_id`
-/// is a newer release's column, so it is read from the row as JSON, where a
-/// column that is missing is null.
-pub(crate) const LOCK_SPACE: &str =
-    "SELECT owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL AS personal
+/// writes that refuse any other owner (`Tx::guard_personal`).
+pub(crate) const LOCK_SPACE: &str = "SELECT owner_id IS NOT NULL AND galaxy_id IS NULL AS personal
      FROM spaces WHERE id = $1 FOR NO KEY UPDATE";
 /// The guard of a space deleted (kind P): `FOR UPDATE` also holds back
 /// every new row that would refer to it.
 pub(crate) const LOCK_SPACE_TO_DELETE: &str =
-    "SELECT owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL AS personal
+    "SELECT owner_id IS NOT NULL AND galaxy_id IS NULL AS personal
      FROM spaces WHERE id = $1 FOR UPDATE";
 /// The compare-and-set of a change of secrets: it raises the space's
 /// revisions and locks its row, which the transaction's guard holds
@@ -99,11 +96,10 @@ pub(super) fn kind_text(space: &Space) -> &'static str {
     }
 }
 
-/// The owner a space's row holds. The column `galaxy_id` is a newer
-/// release's: without it every owner is an account.
+/// The owner a space's row holds: its account or its galaxy.
 pub(super) fn owner_from(row: &PgRow) -> StoreResult<Owner> {
     let owner: Option<String> = get(row, "owner_id")?;
-    let galaxy: Option<String> = get_added(row, "galaxy_id")?;
+    let galaxy: Option<String> = get(row, "galaxy_id")?;
     Owner::from_columns(owner.as_deref(), galaxy.as_deref()).ok_or_else(|| corrupt("owner_id"))
 }
 
@@ -503,16 +499,6 @@ impl SpaceRepo for PgStore {
     }
 
     async fn galaxy_name(&self, id: GalaxyId) -> StoreResult<Option<String>> {
-        // The table is a newer release's.
-        let there = self
-            .fetch_one(
-                sql("SELECT to_regclass('galaxies') IS NOT NULL AS there"),
-                |row| get::<bool, _>(row, "there"),
-            )
-            .await?;
-        if !there {
-            return Ok(None);
-        }
         self.fetch_opt(
             sql("SELECT name FROM galaxies WHERE id = $1").bind(id.to_string()),
             |row| get(row, "name"),
@@ -674,8 +660,7 @@ fn access_rule_from(row: &PgRow) -> StoreResult<AccessRule> {
             _ => return Err(corrupt("principal_kind")),
         },
         role: SpaceRole::from_stored(&get::<String, _>(row, "role")?),
-        // A column of a newer release.
-        galaxy_bound: get_added(row, "galaxy_bound")?.unwrap_or(false),
+        galaxy_bound: get(row, "galaxy_bound")?,
     })
 }
 

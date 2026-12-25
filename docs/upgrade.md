@@ -958,6 +958,17 @@ release before, which reads a role it does not know as no access, runs
 beside it. To go back further, restore the backup taken before the
 upgrade.
 
+Migration 40 adds the schema of galaxies, and is the first of a release
+with serial 2: the tables `galaxies`, `galaxy_members`, `galaxy_volumes`,
+`volume_mounts` and `space_offers`; the columns `spaces.galaxy_id`,
+`access_rules.galaxy_bound`, `grants.owner_kind`, `grants.control_revision`,
+`space_notify.owner_kind` and `roles.space_role`; and four galaxy roles.
+`spaces.owner_id` may be empty from now on, and each space has exactly one
+owner, an account or a galaxy. No row of a space, a rule, a grant or a
+notification changes its meaning: each stays an account's. On SQLite the
+table `spaces` is written again, so keep free disk space of about the size
+of that table for the upgrade.
+
 **Galaxies.** In a later release a galaxy, a group of accounts, can own a
 space. This release does not run such a space and leaves all of it to a
 node of the newer release. A build from before this release cannot do that,

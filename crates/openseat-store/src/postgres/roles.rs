@@ -42,6 +42,7 @@ fn role_from(row: &PgRow) -> StoreResult<Option<RoleRow>> {
         permissions: RolePerms::from_stored(&permissions, kind),
         reach: get(row, "reach")?,
         every_space: get(row, "every_space")?,
+        space_role: get(row, "space_role")?,
         locked: get(row, "locked")?,
         seeded: get(row, "seeded")?,
         revision: get(row, "revision")?,
@@ -295,11 +296,11 @@ impl RoleRepo for PgStore {
             if kind == RoleKind::Space {
                 let named = tx
                     .one(
-                        // `space_role` is a newer release's: what a
-                        // galaxy's role gives on its spaces.
+                        // `space_role` is what a galaxy role gives on its
+                        // spaces.
                         sql(
                             "SELECT COUNT(*) AS n FROM roles WHERE reach = $1 OR every_space = $1
-                               OR to_jsonb(roles) ->> 'space_role' = $1",
+                               OR space_role = $1",
                         )
                         .bind(key),
                         number,
@@ -335,7 +336,8 @@ impl RoleRepo for PgStore {
                     )
                     .await?
                 }
-                // GX1: B3. No galaxy role is read yet, so none is deleted.
+                // GX1: B3 deletes them. Until then none is made, and the
+                // seeded ones are refused above.
                 RoleKind::Galaxy => return Err(StoreError::NotFound.into()),
             };
             match replace_with {

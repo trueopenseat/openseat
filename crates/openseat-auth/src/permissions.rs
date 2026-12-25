@@ -95,6 +95,10 @@ impl openseat_types::permissions::RoleSets for RoleSnapshot {
     }
 }
 
+/// The access revision of a new database: one from the migration that made
+/// the server and space roles, and one from the galaxy roles.
+const NEW_DATABASE: i64 = 2;
+
 static SEEDED_SNAPSHOT: LazyLock<Arc<RoleSnapshot>> = LazyLock::new(|| {
     let data = SEEDED.iter().map(|role| RoleData {
         kind: role.kind,
@@ -110,11 +114,17 @@ static SEEDED_SNAPSHOT: LazyLock<Arc<RoleSnapshot>> = LazyLock::new(|| {
         seeded: true,
         revision: 1,
     });
-    Arc::new(RoleSnapshot::build(data, BTreeMap::new(), 1, false))
+    Arc::new(RoleSnapshot::build(
+        data,
+        BTreeMap::new(),
+        NEW_DATABASE,
+        false,
+    ))
 });
 
 impl RoleSnapshot {
-    /// The six seeded roles, revision 1, no group role. One shared value.
+    /// The six seeded server and space roles at the access revision of a new
+    /// database, no group role. One shared value.
     pub fn seeded() -> Arc<RoleSnapshot> {
         Arc::clone(&SEEDED_SNAPSHOT)
     }
@@ -242,7 +252,7 @@ impl RoleSnapshot {
         match kind {
             RoleKind::Server => self.server.len(),
             RoleKind::Space => self.space.len(),
-            // GX1: B5 loads them; until then none is stored.
+            // GX1: B5 loads them; until then the seeded ones are only stored.
             RoleKind::Galaxy => 0,
         }
     }
@@ -825,6 +835,7 @@ pub(crate) mod tests {
             permissions: RolePerms::Set(perms),
             reach: reach.map(str::to_owned),
             every_space: every_space.map(str::to_owned),
+            space_role: None,
             locked: false,
             seeded: false,
             revision: 1,
@@ -856,6 +867,7 @@ pub(crate) mod tests {
                     Reach::Role(key) => key.to_owned(),
                 }),
                 every_space: role.every_space.map(str::to_owned),
+                space_role: role.space_role.map(str::to_owned),
                 locked: role.locked,
                 seeded: true,
                 revision: 1,
@@ -1037,7 +1049,7 @@ pub(crate) mod tests {
     #[test]
     fn a_snapshot_read_from_the_seeded_rows_is_the_seeded_one() {
         assert_eq!(
-            RoleSnapshot::from_rows(&seeded_rows(), &[], 1, false),
+            RoleSnapshot::from_rows(&seeded_rows(), &[], NEW_DATABASE, false),
             *RoleSnapshot::seeded()
         );
     }

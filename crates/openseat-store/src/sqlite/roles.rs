@@ -31,6 +31,7 @@ fn role_from(row: &SqliteRow) -> StoreResult<Option<RoleRow>> {
         permissions: RolePerms::from_stored(&permissions, kind),
         reach: get(row, "reach")?,
         every_space: get(row, "every_space")?,
+        space_role: get(row, "space_role")?,
         locked: get(row, "locked")?,
         seeded: get(row, "seeded")?,
         revision: get(row, "revision")?,
@@ -289,25 +290,17 @@ impl RoleRepo for SqliteStore {
         if kind == RoleKind::Space
             && scalar(
                 &mut tx,
-                sqlx::query("SELECT COUNT(*) AS n FROM roles WHERE reach = ?1 OR every_space = ?1")
-                    .bind(key),
+                // `space_role` is what a galaxy role gives on its spaces.
+                sqlx::query(
+                    "SELECT COUNT(*) AS n FROM roles
+                     WHERE reach = ?1 OR every_space = ?1 OR space_role = ?1",
+                )
+                .bind(key),
             )
             .await?
                 > 0
         {
             return Err(StoreError::InUse);
-        }
-        if kind == RoleKind::Space {
-            // What a galaxy's role gives on its spaces: a column of a
-            // newer release.
-            let given: Vec<Option<String>> =
-                fetch_list(sqlx::query("SELECT * FROM roles"), &mut *tx, |row| {
-                    super::get_added(row, "space_role")
-                })
-                .await?;
-            if given.iter().flatten().any(|role| role == key) {
-                return Err(StoreError::InUse);
-            }
         }
         if let Some(replacement) = replace_with
             && (replacement == key || stored_role(&mut tx, kind, replacement).await?.is_none())
@@ -335,7 +328,8 @@ impl RoleRepo for SqliteStore {
                 )
                 .await?
             }
-            // GX1: B3. No galaxy role is read yet, so none is deleted.
+            // GX1: B3 deletes them. Until then none is made, and the
+            // seeded ones are refused above.
             RoleKind::Galaxy => return Err(StoreError::NotFound),
         };
         match replace_with {

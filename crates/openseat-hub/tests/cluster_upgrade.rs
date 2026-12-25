@@ -15,10 +15,12 @@
 //! `/usr/local/bin/python3`; without them each test writes one line and
 //! passes.
 //!
-//! The last three tests are of a release that knows of galaxies and does
-//! not run them (GX0), beside the release that made the schema of galaxies.
-//! What the newer release writes, the test writes: the store's
-//! `testing_galaxies` makes its schema and gives a space to a galaxy.
+//! The last three tests are of a member of the serial before galaxies,
+//! which does not run a galaxy's space (GX0), beside one of the serial that
+//! has them. Both are this build, so the older one knows the schema of
+//! galaxies too: these tests show what a build that runs no galaxy's space
+//! does with one, not that a build without migration 40 starts on it. The
+//! store's `testing_galaxies` gives a space to a galaxy.
 
 #[path = "common/cluster.rs"]
 mod cluster;
@@ -283,11 +285,10 @@ fn a_database_two_releases_ahead_is_refused_and_check_says_so_first() {
 // ---------------------------------------------------------------------
 // Beside a release with galaxies.
 
-/// The serial of this release, which does not run a galaxy's space, and of
-/// the release that made the schema of galaxies. The first must become the
-/// number 1 when the release with galaxies raises `release::SERIAL`.
-const WITHOUT_GALAXIES: u32 = openseat_types::release::SERIAL;
-const WITH_GALAXIES: u32 = WITHOUT_GALAXIES + 1;
+/// The serial of the release before galaxies, a number which no later
+/// release changes, and of the release that made their schema.
+const WITHOUT_GALAXIES: u32 = 1;
+const WITH_GALAXIES: u32 = openseat_types::release::GALAXIES_SERIAL;
 
 /// Two nodes that know the service of [`content`], none of them started.
 /// The directory of types is to be kept for the test's length.
@@ -310,7 +311,8 @@ fn two_nodes_with_services(test: &str) -> Option<(Cluster, tempfile::TempDir)> {
     Some((cluster, types))
 }
 
-/// The migration of the release with galaxies, recorded with its serial.
+/// Where the newer release brought its schema. The migrations of this build
+/// have made it at the first start, so nothing is left to do.
 fn add_the_schema_of_galaxies(cluster: &Cluster) {
     cluster.database().with_store(async |store: &HubStore| {
         newer::add_newer_schema(store).await.unwrap();

@@ -39,6 +39,8 @@ mod variants;
 pub use events::EventWriter;
 pub use remote::RemoteFacts;
 pub use safeguards::SafeguardFacts;
+#[cfg(feature = "testing")]
+pub(crate) use schema::describe;
 
 use crate::model::Millis;
 use crate::repo::{StoreError, StoreResult};
@@ -190,6 +192,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0038_hub_lock.sql"),
     ),
     (39, include_str!("../../migrations/sqlite/0039_roles.sql")),
+    (
+        40,
+        include_str!("../../migrations/sqlite/0040_galaxies.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.
@@ -852,25 +858,13 @@ where
     row.try_get(column).map_err(map_error)
 }
 
-/// Reads a column that a newer release added: `None` while the table does
-/// not have it.
-fn get_added<'r, T>(row: &'r SqliteRow, column: &str) -> StoreResult<Option<T>>
-where
-    Option<T>: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
-{
-    match row.try_get(column) {
-        Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
-        read => read.map_err(map_error),
-    }
-}
-
 /// The owner recorded in a row of a space (a grant, its notification): the
-/// columns `owner_kind`, which a newer release added, and `owner_id`.
+/// columns `owner_kind` and `owner_id`.
 fn recorded_owner(row: &SqliteRow) -> StoreResult<crate::model::Owner> {
     use crate::model::{Owner, note_unknown_owner};
-    let kind: Option<String> = get_added(row, "owner_kind")?;
+    let kind: String = get(row, "owner_kind")?;
     let id: String = get(row, "owner_id")?;
-    let owner = Owner::from_kind(kind.as_deref(), &id).ok_or_else(|| corrupt("owner_id", &id))?;
+    let owner = Owner::from_kind(&kind, &id).ok_or_else(|| corrupt("owner_id", &id))?;
     if owner == Owner::Unknown {
         note_unknown_owner(parsed(row, "space_id")?);
     }
@@ -1041,11 +1035,11 @@ mod tests {
         store.close().await;
         drop(store);
 
-        // The database as the release before left it: migration 39 is
-        // taken out.
+        // The database as migration 38 left it: 39 and 40 are taken out.
         let url = format!("sqlite://{}", path.display());
         let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
         for statement in [
+            crate::testing_galaxies::UNDO_ON_SQLITE,
             "DROP TABLE roles",
             "DROP TABLE access_revision",
             "ALTER TABLE groups DROP COLUMN server_role",
@@ -1075,7 +1069,7 @@ mod tests {
         );
         let roles: Vec<Row> = sqlx::query_as(
             "SELECT kind, key, name, permissions, reach, every_space, locked, seeded, revision
-             FROM roles ORDER BY kind, key",
+             FROM roles WHERE kind <> 'galaxy' ORDER BY kind, key",
         )
         .fetch_all(&mut conn)
         .await
@@ -1135,7 +1129,8 @@ mod tests {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-        assert_eq!(revision, [(1, 1)]);
+        // One from this migration, and one from the galaxy roles of 40.
+        assert_eq!(revision, [(1, 2)]);
         let held: Vec<Option<String>> = sqlx::query_scalar("SELECT server_role FROM groups")
             .fetch_all(&mut conn)
             .await
@@ -1146,8 +1141,7 @@ mod tests {
             let kind = match r.kind {
                 openseat_types::permissions::RoleKind::Server => "server",
                 openseat_types::permissions::RoleKind::Space => "space",
-                // GX1: B2 adds their rows.
-                openseat_types::permissions::RoleKind::Galaxy => continue,
+                openseat_types::permissions::RoleKind::Galaxy => "galaxy",
             };
             let text: String =
                 sqlx::query_scalar("SELECT permissions FROM roles WHERE kind = ? AND key = ?")

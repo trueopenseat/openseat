@@ -6832,6 +6832,7 @@ mod tests {
             permissions: openseat_store::model::RolePerms::Set(Default::default()),
             reach: None,
             every_space: None,
+            space_role: None,
             locked: false,
             seeded: false,
             revision,

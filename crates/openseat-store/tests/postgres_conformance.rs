@@ -46,6 +46,7 @@ use openseat_store::repo::{
     UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
+use openseat_store::testing_galaxies::UNDO_ON_POSTGRES;
 use openseat_store::{LeaseTiming, lease_clock};
 use openseat_types::api::tokens::TokenForm;
 use openseat_types::event::Event;
@@ -1396,6 +1397,10 @@ async fn a_populated_database_at_17_takes_migration_18() {
         store.close().await;
     }
     let mut conn = case.admin().await;
+    sqlx::raw_sql(UNDO_ON_POSTGRES)
+        .execute(&mut conn)
+        .await
+        .unwrap();
     sqlx::raw_sql(UNDO_18).execute(&mut conn).await.unwrap();
     let at: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
         .fetch_one(&mut conn)
@@ -1412,7 +1417,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
         applied,
         [
             17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-            39
+            39, 40
         ]
     );
     assert_eq!(
@@ -1724,7 +1729,7 @@ async fn the_record_of_hubs_outside_is_refused_by_a_release_that_does_not_know_i
     let unknown: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT number, release_serial FROM schema_migrations WHERE number > $1 ORDER BY number",
     )
-    .bind(39_i64)
+    .bind(PgStore::SCHEMA_VERSION)
     .fetch_all(&mut conn)
     .await
     .unwrap();
@@ -1779,7 +1784,7 @@ async fn a_schema_is_served_one_release_ahead_and_refused_two_ahead() {
     }
     let recorded: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT release_serial FROM schema_migrations
-         WHERE number < $1 AND NOT number = ANY($2)",
+         WHERE number < $1 AND NOT number = ANY($2) ORDER BY 1",
     )
     .bind(newer)
     .bind(openseat_store::releases::MUST_KNOW)
@@ -1788,8 +1793,8 @@ async fn a_schema_is_served_one_release_ahead_and_refused_two_ahead() {
     .unwrap();
     assert_eq!(
         recorded,
-        [1],
-        "every migration so far but those every binary must know is of serial 1"
+        [1, 2],
+        "every migration so far but those every binary must know is of serial 1 or 2"
     );
 }
 
@@ -1840,6 +1845,10 @@ async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
     let Some(case) = case().await else { return };
     case.open().await.close().await;
     let mut admin = case.admin().await;
+    sqlx::raw_sql(UNDO_ON_POSTGRES)
+        .execute(&mut admin)
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "DROP TABLE roles; DROP TABLE access_revision; ALTER TABLE groups DROP COLUMN server_role; DELETE FROM schema_migrations WHERE number = 39; DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
          DROP INDEX remote_instances_ended;
@@ -4604,6 +4613,10 @@ async fn a_renewal_during_a_migration_lets_it_commit() {
     let store = upgraded.open().await;
     store.close().await;
     let mut admin = upgraded.admin().await;
+    sqlx::raw_sql(UNDO_ON_POSTGRES)
+        .execute(&mut admin)
+        .await
+        .unwrap();
     sqlx::raw_sql(UNDO_20).execute(&mut admin).await.unwrap();
     let mut settings = upgraded.settings();
     settings.identity = "c4000000000000000000000000000003".to_owned();
@@ -4646,6 +4659,10 @@ async fn a_schema_upgraded_takes_the_installation_s_id_it_is_given() {
     let store = upgraded.open().await;
     store.close().await;
     let mut admin = upgraded.admin().await;
+    sqlx::raw_sql(UNDO_ON_POSTGRES)
+        .execute(&mut admin)
+        .await
+        .unwrap();
     sqlx::raw_sql(UNDO_20).execute(&mut admin).await.unwrap();
     let store = PgStore::open_with(&upgraded.settings(), NOW, Migrations::None)
         .await
@@ -4893,33 +4910,19 @@ fn statements_of_the_source() -> Vec<(String, String)> {
 #[tokio::test]
 async fn every_statement_of_the_source_is_prepared_by_the_server() {
     // L-2: each text is parsed and planned against a migrated schema, with
-    // no type given for its parameters, as the server sees it first. Then
-    // again against the schema of the release that has galaxies, which this
-    // one runs on too; the one statement on a table of that release is not
-    // sent before the table is there.
-    const NEWER: &str = "SELECT name FROM galaxies WHERE id = $1";
+    // no type given for its parameters, as the server sees it first.
     let Some(case) = case().await else { return };
-    let store = openseat_store::HubStore::from(case.open().await);
+    let _store = case.open().await;
     let mut conn = case.admin().await;
     let statements = statements_of_the_source();
     assert!(statements.len() > 300, "{} statements", statements.len());
-    for newer in [false, true] {
-        if newer {
-            openseat_store::testing_galaxies::add_newer_schema(&store)
-                .await
-                .unwrap();
+    let mut refused = Vec::new();
+    for (file, text) in &statements {
+        if let Err(e) = sqlx::Executor::prepare(&mut conn, text.as_str()).await {
+            refused.push(format!("{file}: {e}: {text}"));
         }
-        let mut refused = Vec::new();
-        for (file, text) in &statements {
-            if !newer && text == NEWER {
-                continue;
-            }
-            if let Err(e) = sqlx::Executor::prepare(&mut conn, text.as_str()).await {
-                refused.push(format!("{file}: {e}: {text}"));
-            }
-        }
-        assert!(refused.is_empty(), "{}", refused.join("\n\n"));
     }
+    assert!(refused.is_empty(), "{}", refused.join("\n\n"));
 }
 
 // ---------------------------------------------------------------------
@@ -5227,13 +5230,10 @@ async fn an_owner_of_both_kinds_or_none_is_unknown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_schema_of_today_reads_as_before() {
+async fn a_database_without_galaxies_reads_as_before() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
-    Box::pin(conformance::galaxies::the_schema_of_today_reads_as_before(
-        &store,
-    ))
-    .await;
+    Box::pin(conformance::galaxies::a_database_without_galaxies_reads_as_before(&store)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5302,4 +5302,94 @@ async fn a_notification_recorded_for_another_owner_is_not_written() {
         conformance::galaxies::a_notification_recorded_for_another_owner_is_not_written(&store),
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_upgrade_changes_no_space() {
+    let Some(case) = case().await else { return };
+    let store = openseat_store::HubStore::from(case.open().await);
+    Box::pin(conformance::galaxies::the_upgrade_changes_no_space(
+        store,
+        async || openseat_store::HubStore::from(case.open().await),
+    ))
+    .await;
+}
+
+/// The test support that takes migration 40 out leaves the schema that the
+/// files up to migration 39 make.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fortieth_migration_undone_gives_the_schema_of_39_back() {
+    let Some(case) = case().await else { return };
+    let store = openseat_store::HubStore::from(case.open().await);
+    openseat_store::testing_galaxies::undo(&store)
+        .await
+        .unwrap();
+    let undone = openseat_store::testing_galaxies::schema(&store)
+        .await
+        .unwrap();
+    store.close().await;
+
+    // A schema with the files as they are, and nothing else. The store's
+    // role owns what they make.
+    let plain = self::case().await.unwrap();
+    let mut conn = plain.admin().await;
+    sqlx::query("SELECT set_config('role', $1, false)")
+        .bind(&plain.role)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut files: Vec<_> =
+        std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                ("0017".."0040").contains(&&name[..4])
+            })
+            .collect();
+    files.sort();
+    assert_eq!(files.len(), 23);
+    sqlx::raw_sql(
+        "CREATE TABLE schema_migrations (number bigint PRIMARY KEY, applied_at bigint NOT NULL)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        sqlx::raw_sql(&text).execute(&mut conn).await.unwrap();
+    }
+    let store = PgStore::open_with(&plain.settings(), NOW, Migrations::None)
+        .await
+        .unwrap();
+    let want = store.schema().await.unwrap();
+    store.close().await;
+    assert!(!want.tables.contains_key("galaxies"));
+    let found: Vec<String> = differences(&want, &undone)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(found, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_has_exactly_one_owner() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_space_has_exactly_one_owner(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_seeded_galaxy_roles_are_the_catalogues() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::the_seeded_galaxy_roles_are_the_catalogues(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_of_a_connect_item_is_free_in_another_galaxy() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_name_of_a_connect_item_is_free_in_another_galaxy(&store))
+        .await;
 }
