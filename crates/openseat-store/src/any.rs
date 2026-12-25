@@ -40,6 +40,7 @@ use crate::model::{
     SpaceHook, SpaceNotify,
 };
 use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
+use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 #[cfg(feature = "postgres")]
@@ -48,10 +49,12 @@ use crate::repo::*;
 use crate::sqlite::{SafeguardFacts, SqliteStore};
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
+use openseat_types::api::galaxies::GalaxyCounts;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
+use openseat_types::galaxies::GalaxyName;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
     ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId,
@@ -787,8 +790,8 @@ forward! {
         fn list_users_numbered() -> StoreResult<Vec<(User, Option<i64>)>>;
         fn update_user(user: &User) -> StoreResult<User>;
         fn update_user_keeping_an_admin(user: &User) -> StoreResult<User>;
-        fn delete_user(id: UserId, revision: i64) -> StoreResult<()>;
-        fn delete_user_keeping_an_admin(id: UserId, revision: i64) -> StoreResult<()>;
+        fn delete_user(id: UserId, revision: i64) -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
+        fn delete_user_keeping_an_admin(id: UserId, revision: i64) -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
     }
     GroupRepo {
         fn insert_group(group: &Group) -> StoreResult<()>;
@@ -796,7 +799,7 @@ forward! {
         fn group_by_name(name: &str) -> StoreResult<Option<Group>>;
         fn list_groups() -> StoreResult<Vec<Group>>;
         fn update_group(group: &Group) -> StoreResult<Group>;
-        fn delete_group(id: GroupId, revision: i64) -> StoreResult<()>;
+        fn delete_group(id: GroupId, revision: i64) -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
         fn add_group_member(group: GroupId, user: UserId, now: Millis) -> StoreResult<()>;
         fn remove_group_member(group: GroupId, user: UserId) -> StoreResult<()>;
         fn set_group_members(group: GroupId, users: &[UserId], now: Millis) -> StoreResult<()>;
@@ -1148,6 +1151,21 @@ forward! {
         fn tokens_of_role(kind: RoleKind, key: &str, now: Millis, limit: u32) -> StoreResult<(Vec<Token>, u64)>;
         fn set_group_server_role(group: GroupId, group_revision: i64, role: Option<(&str, i64)>, now: Millis) -> StoreResult<Written>;
         fn write_group(write: GroupWrite<'_>) -> StoreResult<GroupWritten>;
+    }
+    GalaxyRepo {
+        fn insert_galaxy(galaxy: &Galaxy, owner: &GalaxyMember, max: u32) -> StoreResult<()>;
+        fn galaxy(id: GalaxyId) -> StoreResult<Option<Galaxy>>;
+        fn galaxy_by_name(name: &str) -> StoreResult<Option<Galaxy>>;
+        fn list_galaxies() -> StoreResult<Vec<Galaxy>>;
+        fn update_galaxy(galaxy: &Galaxy) -> StoreResult<Galaxy>;
+        fn delete_galaxy(id: GalaxyId, revision: i64) -> StoreResult<()>;
+        fn galaxy_counts(id: GalaxyId) -> StoreResult<GalaxyCounts>;
+        fn galaxy_members(id: GalaxyId) -> StoreResult<Vec<GalaxyMember>>;
+        fn put_galaxy_member(member: &GalaxyMember, expected: i64, role_revision: i64) -> StoreResult<GalaxyMember>;
+        fn delete_galaxy_member(galaxy: GalaxyId, principal: Principal, expected: i64, now: Millis) -> StoreResult<bool>;
+        fn galaxy_roles_of_user(user: UserId) -> StoreResult<Vec<(GalaxyId, String)>>;
+        fn galaxy_roles_of_group(group: GroupId) -> StoreResult<Vec<(GalaxyId, String)>>;
+        fn ownerless_galaxies() -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
     }
     HostAccountRepo {
         fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;

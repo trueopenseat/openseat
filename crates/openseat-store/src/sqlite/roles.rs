@@ -14,6 +14,13 @@ use openseat_types::permissions::RoleKind;
 use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteRow;
 
+/// The members of galaxies that hold a galaxy role. A row whose account or
+/// group is gone is nobody.
+const MEMBERS_WITH_ROLE: &str = "SELECT COUNT(*) AS n FROM galaxy_members m
+     LEFT JOIN users u ON m.principal_kind = 'user' AND u.id = m.principal_id
+     LEFT JOIN groups g ON m.principal_kind = 'group' AND g.id = m.principal_id
+     WHERE m.role = ? AND (u.id IS NOT NULL OR g.id IS NOT NULL)";
+
 /// A role as stored. A row of a kind this release does not know is noted
 /// and read as none.
 fn role_from(row: &SqliteRow) -> StoreResult<Option<RoleRow>> {
@@ -119,8 +126,18 @@ impl RoleRepo for SqliteStore {
                 .filter_map(|(kind, key)| kind.map(|k| (k, key)))
                 .collect();
             }
-            // GX1: B3 counts the members of galaxies.
-            RoleKind::Galaxy => {}
+            RoleKind::Galaxy => {
+                used.members = count(self, MEMBERS_WITH_ROLE, key).await?;
+                used.galaxies = count(
+                    self,
+                    "SELECT COUNT(DISTINCT m.galaxy_id) AS n FROM galaxy_members m
+                     LEFT JOIN users u ON m.principal_kind = 'user' AND u.id = m.principal_id
+                     LEFT JOIN groups g ON m.principal_kind = 'group' AND g.id = m.principal_id
+                     WHERE m.role = ? AND (u.id IS NOT NULL OR g.id IS NOT NULL)",
+                    key,
+                )
+                .await?;
+            }
         }
         Ok(used)
     }
@@ -181,8 +198,8 @@ impl RoleRepo for SqliteStore {
         check_references(&mut tx, role).await?;
         sqlx::query(
             "INSERT INTO roles (kind, key, name, description, permissions, reach, every_space,
-                locked, seeded, revision, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)",
+                space_role, locked, seeded, revision, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)",
         )
         .bind(kind)
         .bind(&role.key)
@@ -191,6 +208,7 @@ impl RoleRepo for SqliteStore {
         .bind(role.permissions.to_stored())
         .bind(&role.reach)
         .bind(&role.every_space)
+        .bind(&role.space_role)
         .bind(role.created_at)
         .bind(role.updated_at)
         .execute(&mut *tx)
@@ -238,7 +256,7 @@ impl RoleRepo for SqliteStore {
                 .map_err(map_error)?;
         sqlx::query(
             "UPDATE roles SET name = ?, description = ?, permissions = ?, reach = ?,
-                every_space = ?, revision = revision + 1, updated_at = ?
+                every_space = ?, space_role = ?, revision = revision + 1, updated_at = ?
              WHERE kind = ? AND key = ?",
         )
         .bind(&role.name)
@@ -246,12 +264,16 @@ impl RoleRepo for SqliteStore {
         .bind(role.permissions.to_stored_keeping(&raw))
         .bind(&role.reach)
         .bind(&role.every_space)
+        .bind(&role.space_role)
         .bind(role.updated_at)
         .bind(kind)
         .bind(&role.key)
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+        if role.kind == RoleKind::Galaxy {
+            super::galaxies::raise_where_held(&mut tx, &role.key, role.updated_at).await?;
+        }
         let access_revision = bump(&mut tx).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Written {
@@ -329,9 +351,7 @@ impl RoleRepo for SqliteStore {
                 )
                 .await?
             }
-            // GX1: B3 deletes them. Until then none is made, and the
-            // seeded ones are refused above.
-            RoleKind::Galaxy => return Err(StoreError::NotFound),
+            RoleKind::Galaxy => scalar(&mut tx, sqlx::query(MEMBERS_WITH_ROLE).bind(key)).await?,
         };
         match replace_with {
             None if held > 0 => return Err(StoreError::InUse),
@@ -368,7 +388,22 @@ impl RoleRepo for SqliteStore {
                         .await
                         .map_err(map_error)?;
                 }
-                RoleKind::Galaxy => return Err(StoreError::NotFound),
+                RoleKind::Galaxy => {
+                    super::galaxies::raise_where_held(&mut tx, key, now).await?;
+                    // A user with the role `owner` is a direct owner.
+                    sqlx::query(
+                        "UPDATE galaxy_members SET role = ?1, revision = revision + 1,
+                            updated_at = ?2,
+                            direct_owner = (principal_kind = 'user' AND ?1 = 'owner')
+                         WHERE role = ?3",
+                    )
+                    .bind(replacement)
+                    .bind(now)
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_error)?;
+                }
             },
         }
         let (whole, up_to_space) = role_entry_patterns(kind, key);
@@ -555,13 +590,16 @@ impl RoleRepo for SqliteStore {
 }
 
 /// One number a query answers as `n`.
-async fn scalar(conn: &mut SqliteConnection, query: super::Query<'_>) -> StoreResult<i64> {
+pub(super) async fn scalar(
+    conn: &mut SqliteConnection,
+    query: super::Query<'_>,
+) -> StoreResult<i64> {
     let row = query.fetch_one(&mut *conn).await.map_err(map_error)?;
     get::<i64>(&row, "n")
 }
 
 /// The role as stored, in the writer's transaction.
-async fn stored_role(
+pub(super) async fn stored_role(
     conn: &mut SqliteConnection,
     kind: RoleKind,
     key: &str,
@@ -598,10 +636,15 @@ async fn name_is_taken(
     Ok(taken > 0)
 }
 
-/// A server role's reach and its every-space role are `*` or the key of a
-/// space role that exists.
+/// A server role's reach is `*` or the key of a space role that exists. Its
+/// every-space role, and the space role that a galaxy role gives, are the
+/// key of one.
 async fn check_references(conn: &mut SqliteConnection, role: &RoleRow) -> StoreResult<()> {
-    for (reach, key) in [(true, &role.reach), (false, &role.every_space)] {
+    for (reach, key) in [
+        (true, &role.reach),
+        (false, &role.every_space),
+        (false, &role.space_role),
+    ] {
         let Some(key) = key else { continue };
         if reach && key == "*" {
             continue;

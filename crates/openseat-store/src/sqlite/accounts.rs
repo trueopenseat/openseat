@@ -10,7 +10,8 @@ use crate::model::{
     Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User, role_kind_text, roles_named,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
-use openseat_types::id::{EventId, GroupId, TokenId, UserId};
+use openseat_types::galaxies::GalaxyName;
+use openseat_types::id::{EventId, GalaxyId, GroupId, TokenId, UserId};
 use openseat_types::permissions::RoleKind;
 use sqlx::sqlite::SqliteRow;
 use std::net::IpAddr;
@@ -234,11 +235,19 @@ impl UserRepo for SqliteStore {
         Ok(number.flatten())
     }
 
-    async fn delete_user(&self, id: UserId, revision: i64) -> StoreResult<()> {
+    async fn delete_user(
+        &self,
+        id: UserId,
+        revision: i64,
+    ) -> StoreResult<Vec<(GalaxyId, GalaxyName)>> {
         self.delete_user_in(id, revision, false).await
     }
 
-    async fn delete_user_keeping_an_admin(&self, id: UserId, revision: i64) -> StoreResult<()> {
+    async fn delete_user_keeping_an_admin(
+        &self,
+        id: UserId,
+        revision: i64,
+    ) -> StoreResult<Vec<(GalaxyId, GalaxyName)>> {
         self.delete_user_in(id, revision, true).await
     }
 }
@@ -252,7 +261,7 @@ impl SqliteStore {
         id: UserId,
         revision: i64,
         keep_an_admin: bool,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<Vec<(GalaxyId, GalaxyName)>> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM users WHERE id = ?")
@@ -261,7 +270,7 @@ impl SqliteStore {
             .await
             .map_err(map_error)?;
         match stored {
-            None => return Ok(()),
+            None => return Ok(Vec::new()),
             Some(stored) if stored != revision => return Err(StoreError::Conflict),
             Some(_) => {}
         }
@@ -299,13 +308,19 @@ impl SqliteStore {
             "DELETE FROM grants WHERE user_id = ?",
             "DELETE FROM connections WHERE user_id = ?",
             "DELETE FROM sources WHERE set_by = ?",
-            // Fails, and undoes the above, while a space, deployment,
-            // change or run refers to the account.
-            "DELETE FROM users WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
         }
-        tx.commit().await.map_err(map_error)
+        let ownerless = super::galaxies::leave_galaxies(&mut tx, "user", &id).await?;
+        // Fails, and undoes the above, while a space, deployment, change or
+        // run refers to the account.
+        execute(
+            sqlx::query("DELETE FROM users WHERE id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(ownerless)
     }
 }
 
@@ -435,7 +450,11 @@ impl GroupRepo for SqliteStore {
         })
     }
 
-    async fn delete_group(&self, id: GroupId, revision: i64) -> StoreResult<()> {
+    async fn delete_group(
+        &self,
+        id: GroupId,
+        revision: i64,
+    ) -> StoreResult<Vec<(GalaxyId, GalaxyName)>> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let stored: Option<(i64, Option<String>)> =
@@ -445,7 +464,7 @@ impl GroupRepo for SqliteStore {
                 .await
                 .map_err(map_error)?;
         let held_a_role = match stored {
-            None => return Ok(()),
+            None => return Ok(Vec::new()),
             Some((stored, _)) if stored != revision => return Err(StoreError::Conflict),
             Some((_, role)) => role.is_some(),
         };
@@ -456,6 +475,7 @@ impl GroupRepo for SqliteStore {
         ] {
             execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
         }
+        let ownerless = super::galaxies::leave_galaxies(&mut tx, "group", &id).await?;
         // A group that held a server role changed what its members may do.
         if held_a_role {
             execute(
@@ -464,7 +484,8 @@ impl GroupRepo for SqliteStore {
             )
             .await?;
         }
-        tx.commit().await.map_err(map_error)
+        tx.commit().await.map_err(map_error)?;
+        Ok(ownerless)
     }
 
     async fn add_group_member(&self, group: GroupId, user: UserId, now: Millis) -> StoreResult<()> {
@@ -683,7 +704,7 @@ impl TokenRepo for SqliteStore {
         // In one transaction of the writer, so that no delete of a role it
         // names comes between the check and the row.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        for kind in [RoleKind::Space, RoleKind::Server] {
+        for kind in [RoleKind::Space, RoleKind::Server, RoleKind::Galaxy] {
             let keys = roles_named(&token.scopes, kind);
             super::roles::require_custom_role(&mut tx, role_kind_text(kind), &keys).await?;
         }

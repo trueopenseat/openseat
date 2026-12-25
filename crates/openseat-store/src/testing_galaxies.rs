@@ -7,7 +7,7 @@ use crate::model::{Grant, Owner, Principal};
 use crate::repo::{StoreError, StoreResult};
 use crate::testing_roles::{failed, writing};
 use crate::{DatabaseKind, HubStore};
-use openseat_types::id::{GalaxyId, GrantId, SpaceId, UserId};
+use openseat_types::id::{GalaxyId, GalaxyMemberId, GrantId, SpaceId, UserId};
 use sqlx::Row;
 use sqlx::error::ErrorKind;
 use std::collections::BTreeMap;
@@ -385,6 +385,85 @@ pub async fn insert_galaxy(store: &HubStore, id: GalaxyId, name: &str) -> StoreR
     .map_err(failed)
 }
 
+/// Makes the principal a member of the galaxy with the role of this key, or
+/// ends its membership with `None`. The role is not checked.
+pub async fn write_member(
+    store: &HubStore,
+    galaxy: GalaxyId,
+    principal: Principal,
+    role: Option<&str>,
+) -> StoreResult<()> {
+    let (kind, principal_id) = crate::testing_roles::columns(principal);
+    let id = GalaxyMemberId::new().to_string();
+    let galaxy = galaxy.to_string();
+    let direct_owner = kind == "user" && role == Some("owner");
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            let pool = s.writer_pool();
+            sqlx::query(
+                "DELETE FROM galaxy_members
+                 WHERE galaxy_id = ? AND principal_kind = ? AND principal_id = ?",
+            )
+            .bind(&galaxy)
+            .bind(kind)
+            .bind(&principal_id)
+            .execute(pool)
+            .await
+            .map_err(failed)?;
+            let Some(role) = role else { return Ok(()) };
+            sqlx::query(
+                "INSERT INTO galaxy_members (id, created_at, updated_at, revision, galaxy_id,
+                    principal_kind, principal_id, role, direct_owner)
+                 VALUES (?, 0, 0, 1, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(galaxy)
+            .bind(kind)
+            .bind(principal_id)
+            .bind(role)
+            .bind(direct_owner)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
+        }
+        HubStore::Postgres(s) => {
+            let pool = s.pool_for_tests();
+            writing(
+                pool,
+                sqlx::query(
+                    "DELETE FROM galaxy_members
+                     WHERE galaxy_id = $1 AND principal_kind = $2 AND principal_id = $3",
+                )
+                .bind(galaxy.clone())
+                .bind(kind)
+                .bind(principal_id.clone()),
+            )
+            .await
+            .map_err(failed)?;
+            let Some(role) = role else { return Ok(()) };
+            writing(
+                pool,
+                sqlx::query(
+                    "INSERT INTO galaxy_members (id, created_at, updated_at, revision, galaxy_id,
+                        principal_kind, principal_id, role, direct_owner)
+                     VALUES ($1, 0, 0, 1, $2, $3, $4, $5, $6)",
+                )
+                .bind(id)
+                .bind(galaxy)
+                .bind(kind)
+                .bind(principal_id)
+                .bind(role.to_owned())
+                .bind(direct_owner),
+            )
+            .await
+            .map(|_| ())
+            .map_err(failed)
+        }
+        HubStore::Following(_) => Err(PINNED),
+    }
+}
+
 /// Makes the space the galaxy's: `owner_id` null and `galaxy_id` set, as
 /// raw SQL. The space reads as `Owner::Galaxy(galaxy)`.
 pub async fn give_to_galaxy(store: &HubStore, space: SpaceId, galaxy: GalaxyId) -> StoreResult<()> {
@@ -605,6 +684,74 @@ pub async fn insert_grant(store: &HubStore, grant: &Grant) -> StoreResult<()> {
             .bind(grant.last_used_at)
             .bind(kind)
             .bind(grant.control_revision),
+        )
+        .await
+        .map(|_| ()),
+        HubStore::Following(_) => return Err(PINNED),
+    }
+    .map_err(failed)
+}
+
+/// How many rows name the principal as a member, whether or not it exists:
+/// no read of the store shows the row of one that is gone.
+pub async fn count_raw_members(store: &HubStore, principal: Principal) -> StoreResult<i64> {
+    let (kind, id) = crate::testing_roles::columns(principal);
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM galaxy_members WHERE principal_kind = ? AND principal_id = ?",
+        )
+        .bind(kind)
+        .bind(id)
+        .fetch_one(s.writer_pool())
+        .await
+        .map_err(failed),
+        HubStore::Postgres(s) => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM galaxy_members WHERE principal_kind = $1 AND principal_id = $2",
+        )
+        .bind(kind)
+        .bind(id)
+        .fetch_one(s.pool_for_tests())
+        .await
+        .map_err(failed),
+        HubStore::Following(_) => Err(PINNED),
+    }
+}
+
+/// Stores a volume of the galaxy as raw SQL.
+pub async fn insert_raw_volume(
+    store: &HubStore,
+    galaxy: GalaxyId,
+    name: &str,
+    state: &str,
+    quota: i64,
+) -> StoreResult<()> {
+    let row = openseat_types::id::VolumeId::new().to_string();
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query(
+            "INSERT INTO galaxy_volumes (id, created_at, updated_at, revision, galaxy_id, name,
+                kind, quota_bytes, method, shared_writers, state)
+             VALUES (?, 0, 0, 1, ?, ?, 'process', ?, 'measured', 0, ?)",
+        )
+        .bind(row)
+        .bind(galaxy.to_string())
+        .bind(name)
+        .bind(quota)
+        .bind(state)
+        .execute(s.writer_pool())
+        .await
+        .map(|_| ()),
+        HubStore::Postgres(s) => writing(
+            s.pool_for_tests(),
+            sqlx::query(
+                "INSERT INTO galaxy_volumes (id, created_at, updated_at, revision, galaxy_id,
+                    name, kind, quota_bytes, method, shared_writers, state)
+                 VALUES ($1, 0, 0, 1, $2, $3, 'process', $4, 'measured', false, $5)",
+            )
+            .bind(row)
+            .bind(galaxy.to_string())
+            .bind(name)
+            .bind(quota)
+            .bind(state),
         )
         .await
         .map(|_| ()),
