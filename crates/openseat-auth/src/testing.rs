@@ -18,7 +18,7 @@ use openseat_store::testing_faults::Faulty;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::Addressing;
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{AddressId, GroupId, SessionId, SpaceId, TokenId, UserId};
+use openseat_types::id::{AddressId, GalaxyId, GroupId, SessionId, SpaceId, TokenId, UserId};
 use openseat_types::ports::{AuthCode, ContentSessionValue, Place, ReturnPath, Signer, StateValue};
 use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
@@ -514,6 +514,10 @@ impl AccessSource for Flaky {
     async fn groups_of_user(&self, id: UserId) -> StoreResult<Vec<Group>> {
         self.check()?;
         self.inner.groups_of_user(id).await
+    }
+    async fn galaxy_roles_of_user(&self, id: UserId) -> StoreResult<Vec<(GalaxyId, String)>> {
+        self.check()?;
+        self.inner.galaxy_roles_of_user(id).await
     }
     async fn space(&self, id: SpaceId) -> StoreResult<Option<Space>> {
         self.check()?;

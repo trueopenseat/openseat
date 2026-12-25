@@ -1133,6 +1133,10 @@ forward! {
         fn finish_saml_sign_in(provider_id: &str, assertion_id: &str, replay_until: Millis, session: Option<&Session>, now: Millis) -> StoreResult<SamlFinish>;
         fn delete_expired_saml_rows(now: Millis) -> StoreResult<u64>;
     }
+    GalaxyRepo {
+        fn galaxy_roles_of_user(user: UserId) -> StoreResult<Vec<(GalaxyId, String)>>;
+        fn galaxy_roles_of_group(group: GroupId) -> StoreResult<Vec<(GalaxyId, String)>>;
+    }
     RoleRepo {
         fn list_roles() -> StoreResult<Vec<RoleRow>>;
         fn role(kind: RoleKind, key: &str) -> StoreResult<Option<RoleRow>>;

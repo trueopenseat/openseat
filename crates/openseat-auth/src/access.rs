@@ -5,9 +5,9 @@
 //! and the space's rules, and asks. Token scopes are a separate question,
 //! answered by `TokenScope::allows`.
 
-use crate::permissions::{Power, RoleSnapshot};
+use crate::permissions::{HeldGalaxies, Power, RoleSnapshot};
 use openseat_store::model::{AccessRule, Owner, ServerRole, Space, SpaceRole};
-use openseat_types::id::{GroupId, UserId};
+use openseat_types::id::{GalaxyId, GroupId, UserId};
 use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::project::Visibility;
 use std::sync::Arc;
@@ -21,6 +21,8 @@ pub struct Subject {
     pub role: ServerRole,
     /// The groups the account is a member of.
     pub groups: Vec<GroupId>,
+    /// The galaxy roles of the account, its own and its groups' (DL-7).
+    pub galaxies: Arc<HeldGalaxies>,
     /// The roles every answer is evaluated from: the snapshot the request
     /// started with.
     pub roles: Arc<RoleSnapshot>,
@@ -35,20 +37,28 @@ impl Subject {
         user_id: UserId,
         role: ServerRole,
         groups: Vec<GroupId>,
+        galaxies: Arc<HeldGalaxies>,
         roles: Arc<RoleSnapshot>,
     ) -> Subject {
         Subject {
             user_id,
             role,
             groups,
+            galaxies,
             roles,
             limited: false,
         }
     }
 
-    /// A subject over the seeded roles.
+    /// A subject over the seeded roles, a member of no galaxy.
     pub fn seeded(user_id: UserId, role: ServerRole, groups: Vec<GroupId>) -> Subject {
-        Subject::new(user_id, role, groups, RoleSnapshot::seeded())
+        Subject::new(
+            user_id,
+            role,
+            groups,
+            Arc::default(),
+            RoleSnapshot::seeded(),
+        )
     }
 }
 
@@ -96,9 +106,25 @@ pub fn space_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet 
     power(subject).in_space(
         subject
             .roles
-            .granted(subject.user_id, &subject.groups, space),
+            .granted(subject.user_id, &subject.groups, &subject.galaxies, space),
         space,
     )
+}
+
+/// The galaxy permissions the subject holds in the galaxy (section 3 of the
+/// galaxies design, step 4a).
+pub fn galaxy_permissions(subject: &Subject, galaxy: GalaxyId) -> PermSet {
+    subject
+        .roles
+        .galaxy_set(&power(subject), &subject.galaxies, galaxy)
+}
+
+/// What the galaxy itself gives the subject in its spaces (DL-8): the space
+/// roles of its galaxy roles within its reach, and its every-space roles.
+/// The same whether the galaxy has a space or not.
+pub fn galaxy_space_power(subject: &Subject, galaxy: GalaxyId) -> PermSet {
+    let power = power(subject);
+    (subject.roles.galaxy_space_set(&subject.galaxies, galaxy) & power.reach) | power.every_space
 }
 
 /// The server permissions the subject holds. Every enabled account holds
@@ -159,19 +185,22 @@ fn highest_role(roles: &RoleSnapshot, held: PermSet) -> Option<SpaceRole> {
 /// visibility alone gives access.
 pub fn my_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
     let power = power(subject);
-    let given = subject
-        .roles
-        .granted_without_visibility(subject.user_id, &subject.groups, space);
+    let given = subject.roles.granted_without_visibility(
+        subject.user_id,
+        &subject.groups,
+        &subject.galaxies,
+        space,
+    );
     highest_role(&subject.roles, (given & power.reach) | power.every_space)
 }
 
 /// What the rules of the space give the subject by name, directly or
-/// through its groups, within its reach: no ownership, no visibility and no
-/// every-space role. For the lists of recipients.
-pub fn named_permissions(subject: &Subject, rules: &[AccessRule]) -> PermSet {
+/// through its groups, within its reach: no ownership, no visibility, no
+/// galaxy role and no every-space role. For the lists of recipients.
+pub fn named_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet {
     subject
         .roles
-        .rules_set(subject.user_id, &subject.groups, rules)
+        .granted_by_name(subject.user_id, &subject.groups, &subject.galaxies, space)
         & power(subject).reach
 }
 
@@ -243,7 +272,12 @@ mod tests {
         rules: &[AccessRule],
     ) -> Option<SpaceRole> {
         let subject = Subject::seeded(user, role, groups.to_vec());
-        highest_role(&subject.roles, named_permissions(&subject, rules))
+        let space = SpaceAccess {
+            owner: Owner::User(UserId::new()),
+            visibility: Visibility::Private,
+            rules,
+        };
+        highest_role(&subject.roles, named_permissions(&subject, &space))
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]

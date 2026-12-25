@@ -887,6 +887,7 @@ mod tests {
             user,
             role,
             groups: Vec::new(),
+            galaxies: std::sync::Arc::default(),
             scopes: scopes.map(|words| words.into_iter().map(Into::into).collect()),
             session: None,
             token: None,

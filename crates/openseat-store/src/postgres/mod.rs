@@ -25,6 +25,7 @@ mod deploys;
 mod environments;
 mod events;
 mod foreign;
+mod galaxies;
 mod hooks;
 mod host_accounts;
 mod hub_socket;

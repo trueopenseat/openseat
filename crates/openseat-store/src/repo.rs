@@ -363,6 +363,22 @@ pub trait UserRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
+/// Galaxies and their members (galaxies, section 11).
+pub trait GalaxyRepo: Send + Sync {
+    /// The galaxy roles of the account, its own and its groups', as keys,
+    /// ordered by galaxy. A role held in two ways is there twice.
+    fn galaxy_roles_of_user(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, String)>>> + Send;
+    /// The galaxy role the group holds in each galaxy it is a member of, as
+    /// a key, ordered by galaxy.
+    fn galaxy_roles_of_group(
+        &self,
+        group: GroupId,
+    ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, String)>>> + Send;
+}
+
 /// The roles (migration 39; §7 and §11 of the design of roles), the server
 /// role of a group, and the access revision.
 pub trait RoleRepo: Send + Sync {
@@ -3697,6 +3713,7 @@ pub trait RemainsRepo: Send + Sync {
 pub trait Store:
     UserRepo
     + GroupRepo
+    + GalaxyRepo
     + RoleRepo
     + ProviderRepo
     + TokenRepo
@@ -3733,6 +3750,7 @@ pub trait Store:
 impl<T> Store for T where
     T: UserRepo
         + GroupRepo
+        + GalaxyRepo
         + RoleRepo
         + ProviderRepo
         + TokenRepo

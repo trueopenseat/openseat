@@ -4,9 +4,9 @@
 //! `owner` is the space's owner; for a space that a galaxy owns it names
 //! nobody. `collaborators` and `viewers` are the users the space's access
 //! rules name with that role, directly or through a group, by
-//! [`access::named_permissions`]: a galaxy-bound rule names nobody. Being an `admin`, or a space visible to all
-//! users or public, makes nobody a recipient. Only enabled accounts with a
-//! valid address that have not switched mail off are named, and, when the
+//! [`access::named_permissions`]: a galaxy-bound rule names a member of the
+//! galaxy only. Being an `admin`, or a space visible to all users or public,
+//! makes nobody a recipient. Only enabled accounts with a valid address that have not switched mail off are named, and, when the
 //! operator asks for it (`email.verified_addresses_only`), only at a
 //! verified address.
 //!
@@ -14,7 +14,7 @@
 //! who set up following, while they may still deploy to the space: as an
 //! `admin` too.
 
-use crate::access::{self, SpaceAccess, Subject};
+use crate::access::{self, SpaceAccess};
 use crate::db;
 use crate::permissions::{RoleSnapshot, RoleView};
 use openseat_store::model::{AccessRule, Principal, ServerRole, Space, User};
@@ -140,17 +140,11 @@ impl<S: Store> StoreRecipients<S> {
             if space.owner.is_user(user.id) {
                 continue;
             }
-            let groups = self
-                .store
-                .list_groups_of_user(user.id)
-                .await
-                .map_err(db)?
-                .into_iter()
-                .map(|g| g.id)
-                .collect();
-            let subject = Subject::new(user.id, user.role, groups, roles.clone());
-            if wanted(access::named_permissions(&subject, rules))
-                && let Some(recipient) = self.recipient(user)
+            let subject = crate::subject_of(self.store.as_ref(), user, roles.clone()).await?;
+            if wanted(access::named_permissions(
+                &subject,
+                &SpaceAccess::of(space, rules),
+            )) && let Some(recipient) = self.recipient(user)
             {
                 found.push((user.name.clone(), recipient));
             }
@@ -168,15 +162,7 @@ impl<S: Store> StoreRecipients<S> {
         let Some(user) = self.store.user(user).await.map_err(db)? else {
             return Ok(None);
         };
-        let groups = self
-            .store
-            .list_groups_of_user(user.id)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        let subject = Subject::new(user.id, user.role, groups, self.snapshot()?);
+        let subject = crate::subject_of(self.store.as_ref(), &user, self.snapshot()?).await?;
         let rules = self.store.list_access_rules(space.id).await.map_err(db)?;
         let held = access::space_permissions(&subject, &SpaceAccess::of(&space, &rules));
         if !held.contains(Perm::SpaceDeploy) {
@@ -439,8 +425,8 @@ mod tests {
         let member = with_address(&hub, "member", ServerRole::Publisher).await;
         let reader = with_address(&hub, "reader", ServerRole::Publisher).await;
         let team = hub.group("team", &[&member]).await;
-        // The space as a newer release gave it to a galaxy. This release
-        // stores no such row, so the values are made here.
+        // The space as it is when a galaxy owns it; the accounts of the
+        // bound rules are in no galaxy. No row is stored.
         let mut space = hub.space("ingest", &owner, Visibility::AllUsers).await;
         space.owner = Owner::Galaxy(GalaxyId::new());
         let rule = |principal, role, galaxy_bound| AccessRule {
@@ -487,6 +473,15 @@ mod tests {
         );
     }
 
+    /// A private space of another account with these rules.
+    fn private(rules: &[AccessRule]) -> SpaceAccess<'_> {
+        SpaceAccess {
+            owner: Owner::User(UserId::new()),
+            visibility: Visibility::Private,
+            rules,
+        }
+    }
+
     #[test]
     fn a_named_role_ignores_ownership_and_the_admin_role() {
         use openseat_store::model::AccessRule;
@@ -511,10 +506,17 @@ mod tests {
                 .unwrap()
         };
         let named = |user, role, groups: &[GroupId]| {
-            named_permissions(&Subject::seeded(user, role, groups.to_vec()), &rules)
+            named_permissions(
+                &Subject::seeded(user, role, groups.to_vec()),
+                &private(&rules),
+            )
         };
         assert!(
-            named_permissions(&Subject::seeded(user, ServerRole::Admin, vec![]), &[]).is_empty()
+            named_permissions(
+                &Subject::seeded(user, ServerRole::Admin, vec![]),
+                &private(&[]),
+            )
+            .is_empty()
         );
         assert_eq!(
             named(user, ServerRole::Publisher, &[group]),

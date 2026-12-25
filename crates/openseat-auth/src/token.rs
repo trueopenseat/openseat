@@ -746,6 +746,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .spaces
             .values()
             .fold(held.power.every_space, |all, here| all | *here);
+        // Held in at least one galaxy, or in every one.
+        let in_a_galaxy = held
+            .galaxies
+            .values()
+            .fold(held.every_galaxy, |all, here| all | *here)
+            & PermSet::kind(Kind::Galaxy);
         let grant = actor.grant();
         let mut unnamed = BTreeSet::new();
         if let Some(limited) = &limited {
@@ -779,9 +785,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 Some((RoleKind::Space, key)) => roles.space(key).is_none(),
                 Some((RoleKind::Galaxy, _)) => true,
             };
-            // GX1: B4 shows what the token gives in galaxies; until then no
-            // account holds any of it.
-            let wanted = gives(&entry, &roles).difference(PermSet::kind(Kind::Galaxy));
+            let wanted = gives(&entry, &roles);
             let in_space = match entry.space() {
                 Some(name) => match spaces.iter().find(|s| &s.name == name) {
                     Some(space) => held.spaces.get(&space.id).copied().unwrap_or_default(),
@@ -789,7 +793,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 },
                 None => anywhere,
             };
-            let has = wanted & (held.power.server | (in_space & space_perms));
+            let has = wanted & (held.power.server | (in_space & space_perms) | in_a_galaxy);
             if entry == ScopeEntry::Word(TokenScope::Admin) {
                 shown.permissions = vec!["*".to_owned()];
                 // All the account holds, whatever that is now.

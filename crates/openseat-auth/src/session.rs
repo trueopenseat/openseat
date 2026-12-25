@@ -1,7 +1,7 @@
 //! Sign-in sessions, content sessions, the code and `state` of the
 //! content-session flow, and the cookies.
 
-use crate::access::{self, SpaceAccess, Subject};
+use crate::access::{self, SpaceAccess};
 use crate::{Auth, DAY, HOUR, MINUTE, SECOND, db, random_value};
 use openseat_store::model::{
     AuthCode as CodeRow, AuthCodeId, ContentSession, ContentSessionId, Millis, Session,
@@ -693,14 +693,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some((session, user)) = live else {
             return Ok(Authorized::SignInRequired);
         };
-        let groups = store.list_groups_of_user(user.id).await.map_err(db)?;
         let rules = store.list_access_rules(space_id).await.map_err(db)?;
-        let subject = Subject::new(
-            user.id,
-            user.role,
-            groups.iter().map(|g| g.id).collect(),
-            self.roles()?,
-        );
+        let subject = crate::subject_of(store, &user, self.roles()?).await?;
         if !access::space_permissions(&subject, &SpaceAccess::of(&space, &rules))
             .contains(Perm::SpaceOpen)
         {

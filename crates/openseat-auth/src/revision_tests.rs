@@ -655,9 +655,9 @@ async fn to_a_galaxy(hub: &Hub, space: &Space, principal: RulePrincipal) {
         .unwrap();
 }
 
-/// AC-45: a rule bound to a galaxy counts for the account that is acted on.
-/// It gives nothing here, and a node of a newer release may count it, so
-/// nobody signs in as the account by a node of this release.
+/// AC-45: a rule bound to a galaxy counts for the account that is acted on,
+/// also while the account is not a member. It gives nothing then, and all of
+/// it again when the account is back in the galaxy.
 #[tokio::test]
 async fn an_account_with_a_bound_rule_is_no_ones_to_take_over() {
     let cast = cast().await;
@@ -845,8 +845,8 @@ async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
     set(&cast.admin, &plain, plain.revision).await.unwrap();
 }
 
-/// GX-59: a stored rule that is bound to a galaxy gives nothing in this
-/// release, however it is asked: the permissions now, the list of spaces,
+/// GX-16: a stored rule that is bound to a galaxy gives nothing to an account
+/// that is not a member, however it is asked: the permissions now, the list of spaces,
 /// whether a user may open the space, and the mail lists. The same rule gave
 /// all of it before it was bound.
 #[tokio::test]

@@ -5,13 +5,13 @@
 //! groups, and the space's rules. Nothing here reads the database except
 //! [`RoleWatch`], which reads through a [`RoleSource`].
 
-use crate::access::SpaceAccess;
+use crate::access::{self, SpaceAccess, Subject};
 use openseat_store::model::{
-    AccessRule, Millis, Principal as RulePrincipal, RoleRow, ServerRole, SpaceRole,
+    AccessRule, Millis, Owner, Principal as RulePrincipal, RoleRow, ServerRole, SpaceRole,
     note_unknown_role,
 };
 use openseat_store::repo::{RoleRepo, Store, StoreError, StoreResult};
-use openseat_types::id::{GroupId, UserId};
+use openseat_types::id::{GalaxyId, GroupId, UserId};
 use openseat_types::permissions::{Class, Kind, Perm, PermSet, Reach, RoleKind, SEEDED};
 use openseat_types::project::Visibility;
 use std::collections::BTreeMap;
@@ -57,6 +57,34 @@ pub struct SpaceRoleEntry {
     pub revision: i64,
 }
 
+/// A galaxy role in a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalaxyRoleEntry {
+    pub key: String,
+    pub name: String,
+    /// Galaxy permissions only.
+    pub perms: PermSet,
+    /// The set of its space role, which its holders have in every space of
+    /// the galaxy; empty without one.
+    pub space_perms: PermSet,
+    pub locked: bool,
+}
+
+/// The galaxy roles of one account, its own and its groups', as keys.
+pub type HeldGalaxies = BTreeMap<GalaxyId, Vec<String>>;
+
+/// The roles by galaxy, from what the store answers for an account.
+pub fn held_galaxies(roles: Vec<(GalaxyId, String)>) -> Arc<HeldGalaxies> {
+    let mut held = HeldGalaxies::new();
+    for (galaxy, key) in roles {
+        let keys = held.entry(galaxy).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Arc::new(held)
+}
+
 /// A role as the snapshot is built from it, whether it came from a row or
 /// from the seeded list.
 struct RoleData {
@@ -66,6 +94,7 @@ struct RoleData {
     perms: PermSet,
     reach: Option<String>,
     every_space: Option<String>,
+    space_role: Option<String>,
     locked: bool,
     seeded: bool,
     revision: i64,
@@ -80,6 +109,7 @@ pub struct RoleSnapshot {
     revision: i64,
     server: BTreeMap<String, ServerRoleEntry>,
     space: BTreeMap<String, SpaceRoleEntry>,
+    galaxy: BTreeMap<String, GalaxyRoleEntry>,
     groups: BTreeMap<GroupId, String>,
     admin_by_group: bool,
 }
@@ -110,6 +140,7 @@ static SEEDED_SNAPSHOT: LazyLock<Arc<RoleSnapshot>> = LazyLock::new(|| {
             Reach::Role(key) => key.to_owned(),
         }),
         every_space: role.every_space.map(str::to_owned),
+        space_role: role.space_role.map(str::to_owned),
         locked: role.locked,
         seeded: true,
         revision: 1,
@@ -123,7 +154,7 @@ static SEEDED_SNAPSHOT: LazyLock<Arc<RoleSnapshot>> = LazyLock::new(|| {
 });
 
 impl RoleSnapshot {
-    /// The six seeded server and space roles at the access revision of a new
+    /// The seeded roles of the three kinds at the access revision of a new
     /// database, no group role. One shared value.
     pub fn seeded() -> Arc<RoleSnapshot> {
         Arc::clone(&SEEDED_SNAPSHOT)
@@ -145,6 +176,7 @@ impl RoleSnapshot {
             perms: row.permissions.set(row.kind),
             reach: row.reach.clone(),
             every_space: row.every_space.clone(),
+            space_role: row.space_role.clone(),
             locked: row.locked,
             seeded: row.seeded,
             revision: row.revision,
@@ -217,10 +249,37 @@ impl RoleSnapshot {
                 },
             );
         }
+        let mut galaxy = BTreeMap::new();
+        for role in data.iter().filter(|r| r.kind == RoleKind::Galaxy) {
+            // Without the set of its space role nobody can say what the
+            // role gives, nor whether a reach covers it (GX-14): it is left
+            // out, as a key in no row is.
+            let space_perms = match role.space_role.as_deref() {
+                None => PermSet::EMPTY,
+                Some(key) => match space.get(key) {
+                    Some(entry) => entry.perms,
+                    None => {
+                        note_unknown_role("space", key);
+                        continue;
+                    }
+                },
+            };
+            galaxy.insert(
+                role.key.clone(),
+                GalaxyRoleEntry {
+                    key: role.key.clone(),
+                    name: role.name.clone(),
+                    perms: role.perms.intersection(PermSet::kind(Kind::Galaxy)),
+                    space_perms,
+                    locked: role.locked,
+                },
+            );
+        }
         RoleSnapshot {
             revision,
             server,
             space,
+            galaxy,
             groups,
             admin_by_group,
         }
@@ -239,6 +298,10 @@ impl RoleSnapshot {
         self.space.get(key)
     }
 
+    pub fn galaxy(&self, key: &str) -> Option<&GalaxyRoleEntry> {
+        self.galaxy.get(key)
+    }
+
     pub fn server_by_name(&self, name: &str) -> Option<&ServerRoleEntry> {
         self.server.values().find(|entry| entry.name == name)
     }
@@ -247,13 +310,16 @@ impl RoleSnapshot {
         self.space.values().find(|entry| entry.name == name)
     }
 
+    pub fn galaxy_by_name(&self, name: &str) -> Option<&GalaxyRoleEntry> {
+        self.galaxy.values().find(|entry| entry.name == name)
+    }
+
     /// How many roles of the kind there are, the seeded ones included.
     pub(crate) fn count(&self, kind: RoleKind) -> usize {
         match kind {
             RoleKind::Server => self.server.len(),
             RoleKind::Space => self.space.len(),
-            // GX1: B5 loads them; until then the seeded ones are only stored.
-            RoleKind::Galaxy => 0,
+            RoleKind::Galaxy => self.galaxy.len(),
         }
     }
 
@@ -304,16 +370,70 @@ impl RoleSnapshot {
         power
     }
 
+    /// The galaxy roles of `galaxies` in the galaxy that this snapshot has
+    /// (step 4a of the galaxies design). A key in no row gives nothing.
+    fn roles_in<'a>(
+        &'a self,
+        galaxies: &'a HeldGalaxies,
+        galaxy: GalaxyId,
+    ) -> impl Iterator<Item = &'a GalaxyRoleEntry> {
+        galaxies
+            .get(&galaxy)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.galaxy.get(key))
+    }
+
+    /// Step 4a of the galaxies design: the galaxy permissions an account
+    /// with this power holds in the galaxy. What its roles there change
+    /// counts only where its reach covers the whole space role, and
+    /// creating a space only where it also covers the role a creator
+    /// receives (GX-14).
+    pub(crate) fn galaxy_set(
+        &self,
+        power: &Power,
+        galaxies: &HeldGalaxies,
+        galaxy: GalaxyId,
+    ) -> PermSet {
+        let creates = self
+            .space
+            .get("collaborator")
+            .is_some_and(|role| power.reach.is_superset(role.perms));
+        self.roles_in(galaxies, galaxy)
+            .map(|role| {
+                let held = if power.reach.is_superset(role.space_perms) {
+                    role.perms
+                } else {
+                    role.perms.of_class(Class::Read)
+                };
+                if creates {
+                    held
+                } else {
+                    held.without(Perm::GalaxySpacesCreate)
+                }
+            })
+            .fold(power.every_galaxy(), |all, held| all | held)
+    }
+
+    /// The union of the space roles of the account's roles in the galaxy.
+    /// Not yet bounded by reach.
+    pub(crate) fn galaxy_space_set(&self, galaxies: &HeldGalaxies, galaxy: GalaxyId) -> PermSet {
+        self.roles_in(galaxies, galaxy)
+            .fold(PermSet::EMPTY, |all, role| all | role.space_perms)
+    }
+
     /// Step 5 of section 3: what the account is granted in the space, by
-    /// ownership, by the rules that name it or one of its groups, and by
-    /// visibility. Not yet bounded by reach.
+    /// ownership or by its roles in the space's galaxy, by the rules that
+    /// name it or one of its groups, and by visibility. Not yet bounded by
+    /// reach.
     pub(crate) fn granted(
         &self,
         user: UserId,
         groups: &[GroupId],
+        galaxies: &HeldGalaxies,
         space: &SpaceAccess<'_>,
     ) -> PermSet {
-        let mut granted = self.granted_without_visibility(user, groups, space);
+        let mut granted = self.granted_without_visibility(user, groups, galaxies, space);
         if matches!(space.visibility, Visibility::AllUsers | Visibility::Public) {
             granted = granted | self.space_set("viewer");
         }
@@ -326,39 +446,50 @@ impl RoleSnapshot {
         &self,
         user: UserId,
         groups: &[GroupId],
+        galaxies: &HeldGalaxies,
         space: &SpaceAccess<'_>,
     ) -> PermSet {
-        let mut granted = self.granted_by_name(user, groups, space);
+        let mut granted = self.granted_by_name(user, groups, galaxies, space);
         if space.owner.is_user(user) {
             granted = granted | self.space_set("owner");
+        }
+        if let Owner::Galaxy(galaxy) = space.owner {
+            granted = granted | self.galaxy_space_set(galaxies, galaxy);
         }
         granted
     }
 
     /// What the rules of the space give the account by name, directly or
-    /// through a group: no ownership and no visibility. For the mail lists
-    /// and for `named_permissions`.
+    /// through a group: no ownership, no galaxy role and no visibility. For
+    /// the mail lists and for `named_permissions`. A galaxy-bound rule counts
+    /// only while the account has a role in the galaxy of the space (GX-16).
     pub(crate) fn granted_by_name(
         &self,
         user: UserId,
         groups: &[GroupId],
+        galaxies: &HeldGalaxies,
         space: &SpaceAccess<'_>,
     ) -> PermSet {
-        self.rules_set(user, groups, space.rules)
+        let member = match space.owner {
+            Owner::Galaxy(galaxy) => self.roles_in(galaxies, galaxy).next().is_some(),
+            Owner::User(_) | Owner::Unknown => false,
+        };
+        self.rules_set(user, groups, member, space.rules)
     }
 
     /// The sets of the rules that name `user` or one of `groups`. A
-    /// galaxy-bound rule counts only for a member of the galaxy, and this
-    /// release knows no members: it gives nothing.
+    /// galaxy-bound rule counts only when the account is a `member` of the
+    /// space's galaxy.
     pub(crate) fn rules_set(
         &self,
         user: UserId,
         groups: &[GroupId],
+        member: bool,
         rules: &[AccessRule],
     ) -> PermSet {
         rules
             .iter()
-            .filter(|rule| !rule.galaxy_bound)
+            .filter(|rule| member || !rule.galaxy_bound)
             .filter(|rule| match rule.principal {
                 RulePrincipal::User(id) => id == user,
                 RulePrincipal::Group(id) => groups.contains(&id),
@@ -400,10 +531,24 @@ impl Power {
         (granted & self.reach) | self.every_space | visitor_permissions(space)
     }
 
+    /// The galaxy permissions held in every galaxy, without a role there:
+    /// all of them by `admin`, and `galaxy.open` by
+    /// `server.galaxies.manage` (GX-7).
+    pub fn every_galaxy(&self) -> PermSet {
+        if self.admin {
+            PermSet::kind(Kind::Galaxy)
+        } else if self.server.contains(Perm::ServerGalaxiesManage) {
+            PermSet::of(&[Perm::GalaxyOpen])
+        } else {
+            PermSet::EMPTY
+        }
+    }
+
     /// The power without a fresh sign-in, for the dashboard's token
     /// (section 3, the generalised DB-25 (3)): of the server permissions,
     /// only `server.spaces.create` and the account's; no every-space role;
-    /// not an administrator. Reach stays.
+    /// not an administrator. Reach stays, and so do the galaxy roles, which
+    /// are not part of it.
     pub fn limited(&self) -> Power {
         Power {
             server: self.server & (ACCOUNT | PermSet::of(&[Perm::ServerSpacesCreate])),
@@ -422,7 +567,8 @@ impl Power {
 
 /// Which kind of act on another account is decided (AC-45): an act on the
 /// account's identity (reset its password, link an identity, make it a
-/// token) lets the actor sign in as it, so it counts every space too. Any
+/// token) lets the actor sign in as it, so it counts every space and every
+/// galaxy too. Any
 /// other act counts the server side alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -430,12 +576,58 @@ pub enum Act {
     Other,
 }
 
-/// What an account holds: its power, and its permissions in each space
-/// where it holds any.
+/// What an account holds: its power, and its permissions in each space and
+/// each galaxy where it holds any.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holdings {
     pub power: Power,
-    pub spaces: std::collections::BTreeMap<openseat_types::id::SpaceId, PermSet>,
+    pub spaces: BTreeMap<openseat_types::id::SpaceId, PermSet>,
+    /// By galaxy, for each galaxy it has a role in: its galaxy permissions,
+    /// and what the galaxy gives it in its spaces, also when it has none.
+    pub galaxies: BTreeMap<GalaxyId, PermSet>,
+    /// The galaxy permissions it has in every galaxy, without a role there.
+    pub every_galaxy: PermSet,
+}
+
+impl Holdings {
+    /// What the account holds, with its permissions in the spaces.
+    pub fn of(
+        subject: &Subject,
+        spaces: BTreeMap<openseat_types::id::SpaceId, PermSet>,
+    ) -> Holdings {
+        let power = access::power(subject);
+        let galaxies = subject
+            .galaxies
+            .keys()
+            .map(|galaxy| {
+                let held = access::galaxy_permissions(subject, *galaxy)
+                    | access::galaxy_space_power(subject, *galaxy);
+                (*galaxy, held)
+            })
+            .filter(|(_, held)| !held.is_empty())
+            .collect();
+        Holdings {
+            power,
+            spaces,
+            galaxies,
+            every_galaxy: power.every_galaxy(),
+        }
+    }
+
+    /// Everything held in the galaxy: by a role there, and by what counts in
+    /// every galaxy and every space.
+    fn in_galaxy(&self, galaxy: GalaxyId) -> PermSet {
+        let here = self.galaxies.get(&galaxy).copied().unwrap_or_default();
+        here | self.every_galaxy | self.power.every_space
+    }
+
+    /// What `self` holds in a galaxy and `actor` does not, over all of them.
+    fn beyond_in_galaxies(&self, actor: &Holdings) -> PermSet {
+        self.galaxies.keys().fold(
+            self.every_galaxy.difference(actor.every_galaxy),
+            |beyond, galaxy| beyond | self.in_galaxy(*galaxy).difference(actor.in_galaxy(*galaxy)),
+        )
+    }
 }
 
 /// The permissions an actor lacks for what it tried to give.
@@ -482,9 +674,22 @@ pub fn may_give_space(actor_here: PermSet, role: PermSet) -> Result<(), Missing>
     }
 }
 
+/// AC-18 for a galaxy role (GX-15, DL-8): the actor holds in the galaxy every
+/// galaxy permission of the role, and from the galaxy itself every permission
+/// of its space role. `here` is both, within the scope of the credential.
+pub fn may_give_galaxy(here: PermSet, role: &GalaxyRoleEntry) -> Result<(), Missing> {
+    let missing = (role.perms | role.space_perms).difference(here);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Missing(missing))
+    }
+}
+
 /// Whether the target holds nothing the actor does not: its server
 /// permissions, reach and every-space set each lie within the actor's, and
-/// for an act on its identity, so does its set in every space of either.
+/// for an act on its identity, so does its set in every space of either and
+/// in every galaxy.
 /// An administrator is within an administrator only: a credential whose
 /// entries add up to every permission still does not hold `admin` (AC-18).
 pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
@@ -500,22 +705,25 @@ pub fn target_within(actor: &Holdings, target: &Holdings, act: Act) -> bool {
     }
     match act {
         Act::Other => true,
-        Act::Identity => actor
-            .spaces
-            .keys()
-            .chain(target.spaces.keys())
-            .all(|space| {
-                let mine = actor.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
-                let theirs = target.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
-                mine.is_superset(theirs)
-            }),
+        Act::Identity => {
+            actor
+                .spaces
+                .keys()
+                .chain(target.spaces.keys())
+                .all(|space| {
+                    let mine = actor.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
+                    let theirs = target.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
+                    mine.is_superset(theirs)
+                })
+                && target.beyond_in_galaxies(actor).is_empty()
+        }
     }
 }
 
 /// The permissions the target holds and the actor does not, for a refusal by
-/// [`target_within`] to name. The space of one is not said: the actor may not
-/// see it. Empty where the target only holds `admin` and the actor every
-/// permission without it.
+/// [`target_within`] to name. The space or the galaxy of one is not said: the
+/// actor may not see it. Empty where the target only holds `admin` and the
+/// actor every permission without it.
 pub fn target_beyond(actor: &Holdings, target: &Holdings, act: Act) -> Missing {
     let (a, t) = (&actor.power, &target.power);
     let mut beyond = t.server.difference(a.server)
@@ -525,6 +733,10 @@ pub fn target_beyond(actor: &Holdings, target: &Holdings, act: Act) -> Missing {
         for (space, theirs) in &target.spaces {
             let mine = actor.spaces.get(space).copied().unwrap_or(PermSet::EMPTY);
             beyond = beyond | theirs.difference(mine);
+        }
+        // What `admin` holds in every galaxy is said by naming `admin`.
+        if !t.admin || a.admin {
+            beyond = beyond | target.beyond_in_galaxies(actor);
         }
     }
     Missing(beyond)
@@ -988,6 +1200,7 @@ pub(crate) mod tests {
         let holds = |power: Power, here: PermSet| Holdings {
             power,
             spaces: [(space, here)].into_iter().collect(),
+            ..Holdings::default()
         };
         let actor = holds(manager, PermSet::EMPTY);
         let plain = holds(snap.power(ServerRole::Viewer, &[]), PermSet::EMPTY);
@@ -1041,7 +1254,7 @@ pub(crate) mod tests {
             RulePrincipal::User(user),
             SpaceRole::parse(K2).unwrap(),
         )];
-        let named = snap.rules_set(user, &[], &rules);
+        let named = snap.rules_set(user, &[], false, &rules);
         assert!(named.contains(Perm::SpaceLogsRead));
         assert!(!named.contains(Perm::SpaceDeploy));
     }
@@ -1066,7 +1279,10 @@ pub(crate) mod tests {
 
         let plain = snap.power(ServerRole::Viewer, &[]);
         assert_eq!(
-            plain.in_space(snap.granted(user, &[], &access), &access),
+            plain.in_space(
+                snap.granted(user, &[], &HeldGalaxies::new(), &access),
+                &access
+            ),
             viewer_set()
         );
 
@@ -1074,14 +1290,20 @@ pub(crate) mod tests {
         assert!(power.server.contains(Perm::ServerStatusRead));
         assert!(!power.server.contains(Perm::ServerSpacesCreate));
         assert_eq!(
-            power.in_space(snap.granted(user, &[support], &access), &access),
+            power.in_space(
+                snap.granted(user, &[support], &HeldGalaxies::new(), &access),
+                &access
+            ),
             viewer_set()
         );
 
         let power = snap.power(ServerRole::Viewer, &[publishers]);
         assert!(power.server.contains(Perm::ServerSpacesCreate));
         assert_eq!(
-            power.in_space(snap.granted(user, &[publishers], &access), &access),
+            power.in_space(
+                snap.granted(user, &[publishers], &HeldGalaxies::new(), &access),
+                &access
+            ),
             snap.space("collaborator").unwrap().perms
         );
     }
@@ -1094,18 +1316,27 @@ pub(crate) mod tests {
         let access = private(UserId::new(), &[]);
         let power = snap.power(ServerRole::Viewer, &[auditors]);
         assert_eq!(
-            power.in_space(snap.granted(user, &[auditors], &access), &access),
+            power.in_space(
+                snap.granted(user, &[auditors], &HeldGalaxies::new(), &access),
+                &access
+            ),
             viewer_set()
         );
         let rules = [rule(RulePrincipal::User(user), SpaceRole::Owner)];
         let owned = private(UserId::new(), &rules);
         assert_eq!(
-            power.in_space(snap.granted(user, &[auditors], &owned), &owned),
+            power.in_space(
+                snap.granted(user, &[auditors], &HeldGalaxies::new(), &owned),
+                &owned
+            ),
             viewer_set()
         );
         let without = snap.power(ServerRole::Viewer, &[]);
         assert_eq!(
-            without.in_space(snap.granted(user, &[], &access), &access),
+            without.in_space(
+                snap.granted(user, &[], &HeldGalaxies::new(), &access),
+                &access
+            ),
             PermSet::EMPTY
         );
     }
@@ -1124,7 +1355,10 @@ pub(crate) mod tests {
         assert_eq!(power.server, PermSet::kind(Kind::Server) | ACCOUNT);
         assert!(power.admin);
         assert_eq!(
-            power.in_space(on.granted(user, &[admins], &access), &access),
+            power.in_space(
+                on.granted(user, &[admins], &HeldGalaxies::new(), &access),
+                &access
+            ),
             on.space("owner").unwrap().perms
         );
     }
@@ -1158,7 +1392,10 @@ pub(crate) mod tests {
         let access = private(UserId::new(), &rules);
         let power = snap.power(ServerRole::Publisher, &[]);
         assert_eq!(
-            power.in_space(snap.granted(user, &[], &access), &access),
+            power.in_space(
+                snap.granted(user, &[], &HeldGalaxies::new(), &access),
+                &access
+            ),
             PermSet::EMPTY
         );
 
@@ -1169,7 +1406,10 @@ pub(crate) mod tests {
         };
         let power = snap.power(ServerRole::Unknown, &[]);
         assert_eq!(
-            power.in_space(snap.granted(user, &[], &public), &public),
+            power.in_space(
+                snap.granted(user, &[], &HeldGalaxies::new(), &public),
+                &public
+            ),
             PermSet::of(&[Perm::SpaceOpen])
         );
         let all_users = SpaceAccess {
@@ -1177,7 +1417,10 @@ pub(crate) mod tests {
             ..public
         };
         assert_eq!(
-            power.in_space(snap.granted(user, &[], &all_users), &all_users),
+            power.in_space(
+                snap.granted(user, &[], &HeldGalaxies::new(), &all_users),
+                &all_users
+            ),
             PermSet::EMPTY
         );
 

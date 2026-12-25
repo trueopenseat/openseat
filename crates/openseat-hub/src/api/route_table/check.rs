@@ -804,6 +804,7 @@ mod tests {
             user,
             role,
             groups: Vec::new(),
+            galaxies: std::sync::Arc::default(),
             scopes: None,
             session: None,
             token: None,
