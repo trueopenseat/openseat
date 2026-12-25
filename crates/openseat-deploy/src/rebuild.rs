@@ -30,7 +30,7 @@
 //! a pause; after the last try it ends the rebuild with the reason, and
 //! the next wake takes up what is left.
 
-use crate::{Deployer, deployment::DeployFrom, locked};
+use crate::{Asked, Deployer, deployment::DeployFrom, locked};
 use openseat_store::model::{DeploymentState, RebuildRow, RebuildSpaceRow, ServerRole, Space};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::Timestamp;
@@ -198,7 +198,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// `in_scope` answers whether the credential opens a space: one it does
     /// not open is not named. `deploys` answers whether it covers
     /// `space.deploy` there: where it does not, the space is skipped with
-    /// [`NO_DEPLOY_HERE`].
+    /// [`NO_DEPLOY_HERE`]. `binaries` answers whether it covers
+    /// `space.deploy_binary` there: where it does not, a space that serves
+    /// an uploaded program is skipped with the reason.
     ///
     /// Errors: `request.invalid` for a request with none or more than one
     /// of `spaces`, `all` and `image`, with `image` and `to_backend`, or
@@ -213,6 +215,7 @@ impl<S: Store + 'static> Deployer<S> {
         request: RebuildRequest,
         in_scope: InScope<'_>,
         deploys: InScope<'_>,
+        binaries: InScope<'_>,
     ) -> Result<Rebuild> {
         let store = &self.inner.store;
         if request.allow_weaker && request.to_backend.is_none() {
@@ -302,7 +305,11 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             let reason = if deploys(&space.name) {
-                self.rebuild_skip_reason(&space, request.include_owner_integrations, by)
+                let asked = Asked {
+                    deploys_binary: binaries(&space.name),
+                    ..Asked::by_the_hub()
+                };
+                self.rebuild_skip_reason(&space, request.include_owner_integrations, by, &asked)
                     .await?
             } else {
                 Some(NO_DEPLOY_HERE.to_owned())
@@ -562,6 +569,7 @@ impl<S: Store + 'static> Deployer<S> {
         space: &Space,
         include_owner_integrations: bool,
         by: UserId,
+        asked: &Asked,
     ) -> Result<Option<String>> {
         // A rebuild is a deployment: the account must hold `space.deploy`.
         if let Some(check) = self.inner.may_rebuild.get() {
@@ -610,8 +618,8 @@ impl<S: Store + 'static> Deployer<S> {
             );
             return Ok(Some(reason));
         }
-        // Nor is a version whose program was uploaded, which this release
-        // does not run.
+        // Nor is a version with an uploaded program that no Hub checked,
+        // which nothing here starts.
         if let Some(version) = &version
             && let Err(refused) = self.check_uploaded(version).await
         {
@@ -622,6 +630,15 @@ impl<S: Store + 'static> Deployer<S> {
                 "version {}: {}",
                 version.number, refused.message
             )));
+        }
+        // A rebuild puts the program into service again: the account that
+        // started it is asked, and not the space's owner (RS-38). The
+        // deployment's plan asks once more.
+        if let Some(version) = &version
+            && crate::uploaded::is_uploaded(&version.plan)
+            && let Err(refused) = self.may_put_in_service(space, by, asked).await
+        {
+            return Ok(Some(refused.message));
         }
         if let Some(reason) = self.backend_skip_reason(space).await? {
             return Ok(Some(reason));
@@ -1258,7 +1275,14 @@ impl<S: Store + 'static> Deployer<S> {
                 return Ok(());
             };
             if let Some(reason) = self
-                .rebuild_skip_reason(&space, rebuild.include_owner_integrations, by)
+                .rebuild_skip_reason(
+                    &space,
+                    rebuild.include_owner_integrations,
+                    by,
+                    // The credential is asked once, when the rebuild starts:
+                    // it is not kept. The account is asked at each turn.
+                    &Asked::by_the_hub(),
+                )
                 .await?
             {
                 next.state = RebuildSpaceState::Skipped;
@@ -1342,7 +1366,8 @@ impl<S: Store + 'static> Deployer<S> {
                     source,
                     DeploymentTrigger::Rebuild,
                     true,
-                    true,
+                    // As above: the plan asks the account alone.
+                    Asked::by_the_hub(),
                 )
                 .await;
             // The space was looked at before the deployment was made, and

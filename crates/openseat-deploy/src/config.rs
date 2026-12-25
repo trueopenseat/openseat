@@ -4,7 +4,7 @@ use crate::bundle::BundleLimits;
 use openseat_content::Platform;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
-use openseat_types::config::HubConfig;
+use openseat_types::config::{HubConfig, RustConfig};
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -203,6 +203,9 @@ pub struct DeployConfig {
     /// groups whose members may deploy to it (C29). A backend not listed
     /// admits everyone who may deploy.
     pub publishers: BTreeMap<String, Vec<String>>,
+    /// The `[rust]` table: whether a publisher may bring a finished
+    /// program, and the largest one that is accepted.
+    pub rust: RustConfig,
 }
 
 /// The server's limits on runs of jobs, and the times the runner keeps.
@@ -392,6 +395,7 @@ impl DeployConfig {
                 .filter(|b| !b.publishers.is_empty())
                 .map(|b| (b.name.clone(), b.publishers.clone()))
                 .collect(),
+            rust: config.rust.clone(),
         }
     }
 }

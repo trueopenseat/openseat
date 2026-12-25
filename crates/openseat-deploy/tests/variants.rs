@@ -641,7 +641,13 @@ async fn a_rollback_that_keeps_variants_the_version_cannot_take_is_refused() {
     deploy(&hub, space.id, &report_project(&variants(&["apac"])), "two").await;
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, true)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            true,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     let ended = hub.finish_change(&change).await;
@@ -652,7 +658,13 @@ async fn a_rollback_that_keeps_variants_the_version_cannot_take_is_refused() {
     // which have no variants, and the removal is recorded.
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -822,7 +834,13 @@ async fn a_rollback_queues_the_refresh_too() {
     deploy(&hub, space.id, &report_project(&variants(&["apac"])), "two").await;
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -961,7 +979,13 @@ async fn a_removed_variant_is_kept_seven_days_and_returns_only_with_its_values()
     hub.fake.push_run_behaviour(RunBehaviour::fails(3));
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -1099,7 +1123,13 @@ async fn a_variant_run_with_values_the_settings_no_longer_have_gets_no_state() {
     .await;
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, true)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            true,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;

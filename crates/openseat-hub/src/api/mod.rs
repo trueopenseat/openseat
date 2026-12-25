@@ -321,6 +321,21 @@ impl Caller {
     }
 }
 
+/// What the deployer is told of a request that puts a version of the space
+/// into service: what its credential may do there.
+///
+/// The Hub does not answer yet whether an account may bring an uploaded
+/// program, so no credential brings one here: the deployer refuses it.
+pub fn asked(caller: &Caller, space: &openseat_types::id::SpaceName) -> openseat_deploy::Asked {
+    openseat_deploy::Asked {
+        // What the project file's visibility gives, only a credential that
+        // may give it (AC-18).
+        sets_visibility: caller.p.may_set_who_opens(space),
+        deploys_binary: false,
+        client: None,
+    }
+}
+
 pub fn ctx_of(parts: &Parts) -> Ctx {
     parts.extensions.get::<Ctx>().cloned().unwrap_or(Ctx {
         request_id: String::new(),

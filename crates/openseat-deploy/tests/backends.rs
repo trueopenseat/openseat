@@ -367,7 +367,13 @@ async fn a_backend_that_is_unknown_closed_or_not_allowed_refuses_and_nothing_fal
     failed(&hub, &begun, ErrorCode::BackendNotAllowed).await;
     let refused = hub
         .deployer
-        .activate_version(kept.id, member, 1, false)
+        .activate_version(
+            kept.id,
+            member,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -400,7 +406,13 @@ async fn a_rollback_to_a_version_of_another_backend_is_refused() {
     assert_eq!(on_b.backend.as_deref(), Some("b"));
     let refused = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::BackendMismatch);
@@ -417,7 +429,13 @@ async fn a_rollback_to_a_version_of_another_backend_is_refused() {
         .await;
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 2, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            2,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -473,7 +491,13 @@ async fn a_closed_backend_takes_no_new_space_and_its_spaces_go_on() {
     .await;
     let change = hub
         .deployer
-        .activate_version(space.id, hub.user, 1, false)
+        .activate_version(
+            space.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
         .await
         .unwrap();
     hub.succeeded(&change).await;
@@ -485,6 +509,7 @@ async fn a_closed_backend_takes_no_new_space_and_its_spaces_go_on() {
                 spaces: vec!["sales".parse().unwrap()],
                 ..Default::default()
             },
+            &|_| true,
             &|_| true,
             &|_| true,
         )

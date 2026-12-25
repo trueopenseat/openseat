@@ -79,9 +79,10 @@ pub async fn create(
         .with_detail(serde_json::json!({ "missing": names, "backend": backend }))
         .into());
     }
+    let binaries = |name: &SpaceName| super::asked(&caller, name).deploys_binary;
     let rebuild = app
         .deployer
-        .start_rebuild(caller.user_id(), body, &in_scope, &deploys)
+        .start_rebuild(caller.user_id(), body, &in_scope, &deploys, &binaries)
         .await?;
     Ok(accepted(&rebuild))
 }

@@ -253,6 +253,25 @@ impl Scripted {
     }
 }
 
+/// What runs builds where none may run: the copy of an uploaded program.
+struct NoBuild;
+
+impl openseat_exec::env::BuildRunner for NoBuild {
+    async fn run(
+        &self,
+        _job: &openseat_exec::env::BuildJob,
+    ) -> Result<openseat_exec::env::BuildOutcome> {
+        panic!("a build was started for an uploaded program");
+    }
+    fn discard(
+        &self,
+        _key: &str,
+        _build: openseat_types::id::BuildId,
+    ) -> openseat_exec::BoxFuture<'static, Result<()>> {
+        panic!("the runner was asked to discard a copy");
+    }
+}
+
 impl Backend for Scripted {
     fn capabilities(&self) -> Capabilities {
         Backend::capabilities(&self.fake)
@@ -272,6 +291,10 @@ impl Backend for Scripted {
                 ));
             };
             check.run().await?;
+        }
+        // An uploaded program is copied for real: that is all its build is.
+        if spec.prebuilt.is_some() {
+            return self.envs().prepare(spec, log, &NoBuild).await;
         }
         Backend::prepare(&self.fake, spec, log).await
     }
@@ -475,6 +498,14 @@ impl Environments for Scripted {
             bundle,
             image,
         )
+    }
+    fn check_binary(
+        &self,
+        bundle_dir: &std::path::Path,
+        path: &str,
+        max: u64,
+    ) -> Result<openseat_types::plan::CheckedBinary> {
+        Environments::check_binary(&*self.envs(), bundle_dir, path, max)
     }
     fn refused_on_image(
         &self,
@@ -724,6 +755,7 @@ pub fn config() -> DeployConfig {
         domains_per_space: 3,
         domains_upstream: false,
         publishers: Default::default(),
+        rust: Default::default(),
     }
 }
 

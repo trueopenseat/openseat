@@ -10,7 +10,7 @@ use crate::bundle::{TEMP_PREFIX, UnpackedBundle};
 use crate::deploy_log::{DeployLog, LogEnd};
 use crate::spec_builder::{effective_settings, install_runtime_scripts};
 use crate::util::{internal, remove_tree, tree_size};
-use crate::{Counters, Deployer, Running, locked};
+use crate::{Asked, Counters, Deployer, Running, locked, uploaded};
 use openseat_content::SpaceInfo;
 use openseat_dispatch::{Gate, WantedSpec};
 use openseat_exec::{EnvKind, EnvironmentSpec, LogSink, ReplaceCheck};
@@ -239,10 +239,10 @@ struct Run {
     /// The environment and the tree this deployment starts from; when it
     /// succeeds, the tree is proved with its end (C149(1)).
     proves: Option<(EnvironmentId, String)>,
-    /// Whether the credential that asked for this deployment may give what
-    /// the project file's visibility gives. Held in memory only: a
-    /// deployment this process did not begin is not carried on.
-    sets_visibility: bool,
+    /// What the credential that asked for this deployment may do, and where
+    /// the request came from. Held in memory only: a deployment this
+    /// process did not begin is not carried on.
+    asked: Asked,
 }
 
 struct Planned {
@@ -456,15 +456,14 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         wait: bool,
     ) -> Result<Deployment> {
-        self.create_deployment_from(space_id, bundle_id, user, wait, None, true)
+        self.create_deployment_from(space_id, bundle_id, user, wait, None, Asked::by_the_hub())
             .await
     }
 
     /// [`Deployer::create_deployment`] for a bundle fetched from a Git
     /// source: what was fetched is stored with the deployment's row, in
-    /// the same write. `sets_visibility` says whether the request's
-    /// credential may give what the project file's visibility gives
-    /// (AC-18); the account is asked besides.
+    /// the same write. `asked` says what the request's credential may do;
+    /// the account is asked besides.
     pub async fn create_deployment_from(
         &self,
         space_id: SpaceId,
@@ -472,7 +471,7 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         wait: bool,
         source: Option<openseat_store::model::DeploymentSource>,
-        sets_visibility: bool,
+        asked: Asked,
     ) -> Result<Deployment> {
         self.create_deployment_full(
             space_id,
@@ -482,7 +481,7 @@ impl<S: Store + 'static> Deployer<S> {
             source,
             Default::default(),
             false,
-            sets_visibility,
+            asked,
         )
         .await
     }
@@ -509,7 +508,7 @@ impl<S: Store + 'static> Deployer<S> {
             source,
             trigger,
             false,
-            true,
+            Asked::by_the_hub(),
         )
         .await
     }
@@ -525,7 +524,7 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         wait: bool,
         keep_settings: bool,
-        sets_visibility: bool,
+        asked: Asked,
     ) -> Result<Deployment> {
         self.create_deployment_full(
             space_id,
@@ -535,7 +534,7 @@ impl<S: Store + 'static> Deployer<S> {
             None,
             DeploymentTrigger::Request,
             keep_settings,
-            sets_visibility,
+            asked,
         )
         .await
     }
@@ -557,7 +556,7 @@ impl<S: Store + 'static> Deployer<S> {
         source: Option<openseat_store::model::DeploymentSource>,
         trigger: DeploymentTrigger,
         keep_settings: bool,
-        sets_visibility: bool,
+        asked: Asked,
     ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space_to_run(space_id).await?;
@@ -597,6 +596,18 @@ impl<S: Store + 'static> Deployer<S> {
                             && let Ok(project) = ProjectFile::parse(&text)
                         {
                             check_project(&space, &project)?;
+                            // A request for an uploaded program is refused
+                            // as one. Following and a rebuild are refused in
+                            // the plan, where their failure is recorded.
+                            if trigger == DeploymentTrigger::Request
+                                && uploaded::names_one(
+                                    &inner.registry,
+                                    &space.content_type,
+                                    &project,
+                                )
+                            {
+                                self.may_put_in_service(&space, user, &asked).await?;
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -753,7 +764,7 @@ impl<S: Store + 'static> Deployer<S> {
             phase: None,
             phase_started: inner.clock.now(),
             proves: None,
-            sets_visibility,
+            asked,
         };
         let deployer = self.clone();
         tokio::spawn(async move {
@@ -1312,7 +1323,8 @@ impl<S: Store + 'static> Deployer<S> {
                     _ => run.row.user_id,
                 },
                 moving.clone(),
-                run.sets_visibility,
+                run.row.user_id,
+                run.asked,
             ),
         )
         .await?;
@@ -1333,7 +1345,12 @@ impl<S: Store + 'static> Deployer<S> {
             },
             self.restore(&space, &planned, &bundle_dir, &run.log),
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            if uploaded::is_uploaded(&planned.plan) {
+                self.file_refused(space.id, (run.row.user_id, &run.asked), e);
+            }
+        })?;
 
         self.enter(run, DeploymentState::Starting).await?;
         // From here to the end nothing else changes what the space runs.
@@ -1549,7 +1566,9 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// The plan phase: the project file, the space's backend, the content
     /// type's plan, and the settings checked against the operator's
-    /// limits. `user` is who the backend must admit.
+    /// limits. `user` is who the backend must admit; `by` is who asked for
+    /// the deployment, the starter of a rebuild, who must be allowed to put
+    /// an uploaded program into service.
     #[allow(clippy::too_many_arguments)]
     async fn plan(
         &self,
@@ -1561,7 +1580,8 @@ impl<S: Store + 'static> Deployer<S> {
         rebuild: bool,
         user: UserId,
         moving: Option<crate::moving::MoveEnds>,
-        sets_visibility: bool,
+        by: UserId,
+        credential: Asked,
     ) -> Result<Planned> {
         let inner = &self.inner;
         // The plan's task, through a guarded call (C132(2)).
@@ -1590,6 +1610,12 @@ impl<S: Store + 'static> Deployer<S> {
         })?;
         let mut project = ProjectFile::parse(&text)?;
         check_project(space, &project)?;
+        // Before the type looks at the bundle: whoever may not put a
+        // program into service learns nothing about the file.
+        let named = uploaded::names_one(&inner.registry, &space.content_type, &project);
+        if named {
+            self.may_put_in_service(space, by, &credential).await?;
+        }
         // The backend is chosen before anything is planned for it, and
         // nothing falls through to another (C28, C31).
         let backend = match &moving {
@@ -1728,7 +1754,7 @@ impl<S: Store + 'static> Deployer<S> {
         // deployment, not only when its own time limit passes.
         let given_up = GivenUpOnDrop(Arc::new(AtomicBool::new(false)));
         let flag = Arc::clone(&given_up.0);
-        let plan = tokio::task::spawn_blocking(move || {
+        let mut plan = tokio::task::spawn_blocking(move || {
             let facts = UnpackedBundle::open(&dir)?.given_up_when(flag);
             registry.plan(&content_type, &facts, &runtime, &info, &platform)
         })
@@ -1802,6 +1828,14 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
 
+        // An operator's type brings a program without the project file
+        // naming one. The gate comes before the file is opened, below.
+        if uploaded::is_uploaded(&plan) {
+            if !named {
+                self.may_put_in_service(space, by, &credential).await?;
+            }
+            uploaded::must_start_its_program(&space.content_type, &plan)?;
+        }
         self.check_cluster_knows(&plan).await?;
 
         let definition = inner
@@ -1870,7 +1904,7 @@ impl<S: Store + 'static> Deployer<S> {
         if first
             && let Some(asked) = project.access.visibility
             && asked != space.visibility
-            && !(sets_visibility && self.may_set_visibility(user, space.id, asked).await)
+            && !(credential.sets_visibility && self.may_set_visibility(user, space.id, asked).await)
         {
             log.hub(&format!(
                 "notice: `[access] visibility` in the project file was not applied: the \
@@ -1920,6 +1954,17 @@ impl<S: Store + 'static> Deployer<S> {
                 .backends
                 .refused_on_image(&backend, env_plan, plan.build())?;
         }
+        // Last: what was found is the Hub's word, and replaces whatever the
+        // plan says. The restore copies the file and compares it with this.
+        self.check_program(
+            space.id,
+            (by, &credential),
+            &backend,
+            bundle_dir,
+            &mut plan,
+            log,
+        )
+        .await?;
         Ok(Planned {
             project,
             plan,
@@ -3044,7 +3089,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             if let Some(to) = apply
                 && space.visibility != to
-                && !(run.sets_visibility
+                && !(run.asked.sets_visibility
                     && self.may_set_visibility(run.row.user_id, space_id, to).await)
             {
                 if !std::mem::replace(&mut said_account, true) {
@@ -3220,6 +3265,7 @@ impl<S: Store + 'static> Deployer<S> {
                 "deployment": run.row.id.to_string(),
             }),
         );
+        self.binary_in_service("binary.deployed", &version, run.row.user_id, &run.asked);
         Ok(version)
     }
 
@@ -4525,27 +4571,30 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// A Rust program is built and started by a release that knows the
-    /// kind. While a live member runs an earlier release, a plan of a
-    /// `rust_cargo` environment is refused with `plan.cluster_mixed`, for a
-    /// deployment and for a rollback to a version that has one.
+    /// kind, and so is an uploaded one. While a live member runs an earlier
+    /// release, a plan of a `rust_cargo` or a `prebuilt_binary` environment
+    /// is refused with `plan.cluster_mixed`, for a deployment and for a
+    /// rollback to a version that has one.
     pub(crate) async fn check_cluster_knows(&self, plan: &VersionPlan) -> Result<()> {
-        let environment = match plan {
-            VersionPlan::Service(service) => Some(&service.environment),
-            VersionPlan::Job(job) => job.environment.as_ref(),
+        use openseat_types::release::{PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL};
+        let (serial, lacks) = match plan.environment() {
+            Some(EnvironmentPlan::RustCargo { .. }) => {
+                (RUST_KINDS_SERIAL, "cannot build or start Rust content")
+            }
+            Some(EnvironmentPlan::PrebuiltBinary { .. }) => {
+                (PREBUILT_KINDS_SERIAL, "does not know uploaded programs")
+            }
+            Some(EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. }) | None => {
+                return Ok(());
+            }
         };
-        if !matches!(environment, Some(EnvironmentPlan::RustCargo { .. })) {
-            return Ok(());
-        }
         let mut names: Vec<String> = self
             .inner
             .store
             .members()
             .await?
             .into_iter()
-            .filter(|(member, _)| {
-                !member.state.is_ended()
-                    && member.release.serial < openseat_types::release::RUST_KINDS_SERIAL
-            })
+            .filter(|(member, _)| !member.state.is_ended() && member.release.serial < serial)
             .map(|(member, _)| format!("`{}`", member.name))
             .collect();
         names.sort();
@@ -4556,8 +4605,7 @@ impl<S: Store + 'static> Deployer<S> {
         Err(Error::new(
             ErrorCode::PlanClusterMixed,
             format!(
-                "{} {} a release that cannot build or start Rust content; finish the upgrade of \
-                 every node, then deploy again",
+                "{} {} a release that {lacks}; finish the upgrade of every node, then deploy again",
                 if names.len() == 1 {
                     format!("node {}", names[0])
                 } else {

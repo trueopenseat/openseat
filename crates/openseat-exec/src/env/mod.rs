@@ -552,8 +552,8 @@ pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> 
 }
 
 /// What a plan with an uploaded program is answered on a backend that runs
-/// none and where the file was not checked, and a stored version of one at
-/// every start: nothing starts it yet.
+/// none and where the file was not checked, and at every start a stored
+/// version whose program no Hub checked.
 pub fn uploaded_program_refused() -> Error {
     Error::new(
         ErrorCode::PlanToolUnavailable,

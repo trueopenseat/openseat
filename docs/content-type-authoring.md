@@ -228,7 +228,7 @@ it uses:
 | `build = [step(...)]` in a plan | Provided; see below. |
 | `health = http_get(...)`, `warmup = http_get(...)` in `service_plan` | Provided; see below. |
 | `routing(base_path_header = ...)` | Provided; see below. |
-| `prebuilt_binary(path = ...)` | An environment that is one finished program of the bundle. A definition can name it; no backend runs one in this release, and the deployment ends with `plan.tool_unavailable`. |
+| `prebuilt_binary(path = ...)` | An environment that is one finished program of the bundle. The Hub checks the file and copies it to `{env}/bin/<name>`, where `<name>` is the last part of `path`. The first word of the command must be that copy, or the deployment ends with `plan.script_error`. It runs on a `systemd` or `process` backend, where the operator and the account's role allow it: see [`binary.not_allowed`](troubleshooting.md#binarynot_allowed). |
 | `ctx.settings_given` | Provided. The names of the settings that the project's `[runtime]` sets, sorted, also where the value is the default. |
 
 ### `health`: a check while the instance serves

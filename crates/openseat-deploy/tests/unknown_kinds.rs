@@ -1,7 +1,7 @@
 //! A version whose plan is of an environment kind this release does not
 //! know is listed, never run and reported once (C13, RS-36). The kinds
-//! `rust_cargo` and `prebuilt_binary` are known; an uploaded program is
-//! refused at every start, because this release runs none.
+//! `rust_cargo` and `prebuilt_binary` are known; a version whose uploaded
+//! program no Hub checked is refused at every start.
 
 mod common;
 
@@ -211,7 +211,13 @@ async fn a_rollback_to_a_version_with_an_uploaded_program_is_refused() {
         make_uploaded(&hub, &first, says).await;
         let refused = hub
             .deployer
-            .activate_version(space, hub.user, 1, false)
+            .activate_version(
+                space,
+                hub.user,
+                1,
+                false,
+                openseat_deploy::Asked::by_the_hub(),
+            )
             .await
             .unwrap_err();
         assert_uploaded_refused(&refused);
@@ -350,8 +356,9 @@ async fn an_uploaded_program_is_refused_until_a_backend_runs_it() {
     assert_eq!(hub.starts(), 0, "nothing was started");
 }
 
-/// A project that names a finished program is planned, and its deployment
-/// is refused: nothing is stored, built or started.
+/// The operator allows no uploaded program unless the configuration says so:
+/// a deployment that names one is refused at the request, and nothing is
+/// stored, built or started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deployment_that_names_a_finished_program_is_refused() {
     use openseat_store::repo::DeploymentRepo;
@@ -374,18 +381,19 @@ async fn a_deployment_that_names_a_finished_program_is_refused() {
             "schema_version = 1\n\n[space]\nname = \"with-{content_type}\"\n\
              type = \"{content_type}\"\n\n[runtime]\nbinary = \"dist/hello\"\n"
         );
-        let begun = hub
-            .begin(
-                space,
-                &[("openseat.toml", &project), ("dist/hello", "a program")],
-            )
-            .await;
-        let ended = hub.finish(begun.id).await;
-        assert_eq!(
-            ended.error_code,
-            Some(ErrorCode::PlanToolUnavailable),
-            "{ended:?}"
-        );
+        let files = [
+            ("openseat.toml", project.as_str()),
+            ("dist/hello", "a program"),
+        ];
+        let bundle = hub.upload(space, &files).await;
+        let refused = hub
+            .deployer
+            .create_deployment(space, bundle, hub.user, false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::BinaryNotAllowed, "{refused}");
+        let begun = hub.store.list_deployments(space, None, 10).await.unwrap();
+        assert!(begun.is_empty(), "{begun:?}");
         assert!(hub.store.list_versions(space).await.unwrap().is_empty());
     }
     assert_eq!(hub.starts(), 0, "nothing was started");
