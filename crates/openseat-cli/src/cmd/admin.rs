@@ -43,7 +43,7 @@ enum AdminCommand {
         #[command(subcommand)]
         command: GroupsCommand,
     },
-    /// Roles: the permissions a server or a space role holds.
+    /// Roles: the permissions a server, a space or a galaxy role holds.
     Roles {
         #[command(subcommand)]
         command: super::roles::RolesCommand,
@@ -374,7 +374,7 @@ enum OwnTokensCommand {
 
 /// Reads a resource, changes it and writes it back with the revision read.
 /// On a conflict, reads again and tries once more.
-fn update<T: DeserializeOwned, B: Serialize>(
+pub(super) fn update<T: DeserializeOwned, B: Serialize>(
     client: &Client,
     method: Method,
     path: &str,
@@ -394,7 +394,7 @@ fn update<T: DeserializeOwned, B: Serialize>(
     }
 }
 
-fn confirm_delete(what: &str, yes: bool) -> Result<()> {
+pub(super) fn confirm_delete(what: &str, yes: bool) -> Result<()> {
     if yes || output::confirm(&format!("Delete {what}? This cannot be undone.")) {
         Ok(())
     } else {

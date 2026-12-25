@@ -1163,7 +1163,7 @@ pub struct AccessArgs {
 
 #[derive(clap::Args)]
 #[group(required = true, multiple = false)]
-struct PrincipalArg {
+pub(super) struct PrincipalArg {
     /// A user, by name.
     #[arg(long, value_name = "NAME")]
     user: Option<String>,
@@ -1173,7 +1173,7 @@ struct PrincipalArg {
 }
 
 impl PrincipalArg {
-    fn principal(&self) -> (PrincipalKind, String) {
+    pub(super) fn principal(&self) -> (PrincipalKind, String) {
         match (&self.user, &self.group) {
             (Some(user), _) => (PrincipalKind::User, user.clone()),
             (None, group) => (PrincipalKind::Group, group.clone().unwrap_or_default()),
