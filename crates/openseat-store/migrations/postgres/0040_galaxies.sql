@@ -43,6 +43,18 @@ CREATE TABLE galaxies (
     control_revision bigint NOT NULL
 );
 
+-- `spaces` is changed before any table that refers to it is made: a table
+-- that refers to it takes a weaker lock on it, and a member that has a space
+-- locked and then writes it would wait for this migration, which waits for
+-- the member.
+ALTER TABLE spaces ALTER COLUMN owner_id DROP NOT NULL;
+ALTER TABLE spaces ADD COLUMN galaxy_id text COLLATE "C" REFERENCES galaxies (id) DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE spaces ADD CONSTRAINT spaces_one_owner
+    CHECK ((owner_id IS NULL) <> (galaxy_id IS NULL));
+CREATE INDEX spaces_galaxy_id ON spaces (galaxy_id);
+CREATE UNIQUE INDEX spaces_galaxy_external_name ON spaces (galaxy_id, external_name)
+    WHERE galaxy_id IS NOT NULL AND external_name IS NOT NULL AND external_name <> '';
+
 CREATE TABLE galaxy_members (
     id text COLLATE "C" PRIMARY KEY NOT NULL,
     created_at bigint NOT NULL,
@@ -103,14 +115,6 @@ CREATE TABLE space_offers (
     expires_at bigint NOT NULL
 );
 CREATE INDEX space_offers_to_user ON space_offers (to_user);
-
-ALTER TABLE spaces ALTER COLUMN owner_id DROP NOT NULL;
-ALTER TABLE spaces ADD COLUMN galaxy_id text COLLATE "C" REFERENCES galaxies (id) DEFERRABLE INITIALLY IMMEDIATE;
-ALTER TABLE spaces ADD CONSTRAINT spaces_one_owner
-    CHECK ((owner_id IS NULL) <> (galaxy_id IS NULL));
-CREATE INDEX spaces_galaxy_id ON spaces (galaxy_id);
-CREATE UNIQUE INDEX spaces_galaxy_external_name ON spaces (galaxy_id, external_name)
-    WHERE galaxy_id IS NOT NULL AND external_name IS NOT NULL AND external_name <> '';
 
 ALTER TABLE access_rules ADD COLUMN galaxy_bound boolean NOT NULL DEFAULT false;
 ALTER TABLE grants ADD COLUMN owner_kind text COLLATE "C" NOT NULL DEFAULT 'user';

@@ -1883,6 +1883,115 @@ async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
     assert_eq!(newest, PgStore::SCHEMA_VERSION);
 }
 
+/// Opens a store on a schema at 39, so that migration 40 runs, beside a
+/// transaction of a serving member that writes `spaces` once the migration
+/// waits for it. The transaction locks a space first, or, with
+/// `users_first`, writes `users`. It looks for a deadlock only after a
+/// minute, and the migration after a second: of two that wait for each
+/// other over two tables, the server then ends the migration.
+///
+/// Answers how the open and the transaction ended.
+async fn migrate_beside_a_writer(
+    case: &Case,
+    users_first: bool,
+) -> (Result<(), StoreError>, Result<(), sqlx::Error>) {
+    let owner = user("owner");
+    let space = conformance::space("busy", &owner);
+    let store = case.open().await;
+    store.insert_user(&owner).await.unwrap();
+    store.insert_space(&space).await.unwrap();
+    store.close().await;
+    let mut admin = case.admin().await;
+    sqlx::raw_sql(UNDO_ON_POSTGRES)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut member = case.admin().await;
+    sqlx::query("SET deadlock_timeout = '60s'")
+        .execute(&mut member)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN").execute(&mut member).await.unwrap();
+    if users_first {
+        sqlx::query("UPDATE users SET updated_at = updated_at")
+            .execute(&mut member)
+            .await
+            .unwrap();
+    } else {
+        sqlx::query("SELECT id FROM spaces FOR NO KEY UPDATE")
+            .execute(&mut member)
+            .await
+            .unwrap();
+    }
+    let settings = case.settings();
+    tokio::join!(
+        async {
+            PgStore::open(&settings, NOW).await?.close().await;
+            Ok(())
+        },
+        async {
+            let mut waits = false;
+            for _ in 0..1000 {
+                waits = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE usename = $1 AND wait_event_type = 'Lock')",
+                )
+                .bind(&case.role)
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+                if waits {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(waits, "the migration did not wait for the transaction");
+            let wrote = sqlx::query("UPDATE spaces SET updated_at = updated_at")
+                .execute(&mut member)
+                .await
+                .map(|_| ());
+            sqlx::query("COMMIT").execute(&mut member).await.unwrap();
+            wrote
+        }
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_and_a_member_that_writes_a_space_do_not_stop_each_other() {
+    // §7: the migration takes its strongest lock on `spaces` first, so a
+    // member that has a space locked still writes it, and then the
+    // migration goes on. With a weaker lock before it, the two would wait
+    // for each other, and the server would end the member's transaction.
+    let Some(case) = case().await else { return };
+    let (opened, wrote) = migrate_beside_a_writer(&case, false).await;
+    assert!(opened.is_ok(), "the store: {opened:?}");
+    assert!(wrote.is_ok(), "the member: {wrote:?}");
+    let mut conn = case.admin().await;
+    let newest: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(newest, PgStore::SCHEMA_VERSION);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_a_deadlock_ends_is_tried_again() {
+    // A member that writes `users` and then `spaces` waits for the
+    // migration, which waits for `users`: no order of one migration's
+    // statements suits every member. The server ends the migration, and it
+    // is tried again.
+    let Some(case) = case().await else { return };
+    let (opened, wrote) = migrate_beside_a_writer(&case, true).await;
+    assert!(opened.is_ok(), "the store: {opened:?}");
+    assert!(wrote.is_ok(), "the member: {wrote:?}");
+    let mut conn = case.admin().await;
+    let newest: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(newest, PgStore::SCHEMA_VERSION);
+}
+
 /// The role's lock timeout the tests' stores send.
 fn settings_lock_timeout() -> Duration {
     PgSettings::new("localhost").lock_timeout

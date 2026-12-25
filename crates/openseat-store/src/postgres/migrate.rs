@@ -294,14 +294,15 @@ pub(crate) async fn migrate(
             .map_err(map_error)?;
         if let Err(e) = (&mut *tx).execute(script(text)).await {
             let refused = map_error(e);
-            let lock_wait =
-                matches!(&refused, StoreError::Unavailable(why) if why.contains("55P03"));
+            let lock_wait = matches!(&refused, StoreError::Unavailable(why)
+                if why.contains("55P03") || why.contains("40P01"));
             if !lock_wait {
                 return Err(refused);
             }
             // The migration waited for a table that a member's long
-            // transaction holds: nothing is kept of it, and it is tried
-            // again (§7).
+            // transaction holds, or it and a member waited for each other
+            // and the server ended it (a deadlock): nothing is kept of it,
+            // and it is tried again (§7).
             tx.rollback().await.map_err(map_error)?;
             tries += 1;
             if tries >= STATEMENT_TRIES {
