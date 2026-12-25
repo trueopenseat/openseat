@@ -463,9 +463,16 @@ async fn checked_of(hub: &Hub, space: SpaceId) -> CheckedBinary {
     }
 }
 
-/// The bundle's copy of the program, for a test that changes it.
-fn file_in(hub: &Hub, space: SpaceId, bundle: BundleId) -> PathBuf {
-    hub.layout.bundle(space, bundle).join("dist/hello")
+/// The bundle's copy of the program, for a test that changes it. Nothing of
+/// an unpacked bundle is writable, so its directory and the file are made so:
+/// only root could change them without.
+fn file_to_change(hub: &Hub, space: SpaceId, bundle: BundleId) -> PathBuf {
+    use std::fs::{Permissions, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+    let file = hub.layout.bundle(space, bundle).join("dist/hello");
+    set_permissions(file.parent().unwrap(), Permissions::from_mode(0o755)).unwrap();
+    set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+    file
 }
 
 /// A program is checked, copied and recorded; the log says so.
@@ -692,7 +699,7 @@ async fn an_answer_that_cannot_be_had_refuses() {
         // The file is not even there: an open would say so.
         let space = new_space(hub, "sales", "rust").await;
         let bundle_id = bundle(hub, (space, "sales", "rust"), true, &elf("")).await;
-        std::fs::remove_file(file_in(hub, space, bundle_id)).unwrap();
+        std::fs::remove_file(file_to_change(hub, space, bundle_id)).unwrap();
         let refused = hub
             .deployer
             .create_deployment(space, bundle_id, hub.user, false)
@@ -703,7 +710,7 @@ async fn an_answer_that_cannot_be_had_refuses() {
         let own = bundle(hub, (mine, "tool", "mine"), false, &elf("")).await;
         // Of an operator's type the plan itself looks for the file in the
         // bundle's list. It is there, and no program: an open would say so.
-        std::fs::write(file_in(hub, mine, own), "no program").unwrap();
+        std::fs::write(file_to_change(hub, mine, own), "no program").unwrap();
         let ended = deploy_as(hub, mine, own, hub.user).await;
         assert_not_allowed(&error_of(hub, &ended), "could not find out");
     }
@@ -777,7 +784,7 @@ async fn a_person_without_the_right_learns_nothing_of_the_file() {
     let ended = deploy_as(&hub, mine, own, hub.user).await;
     assert_eq!(ended.error_code, Some(ErrorCode::BinaryNotAllowed));
     // By following, also where the bundle does not have the file at all.
-    std::fs::remove_file(file_in(&hub, space, named)).unwrap();
+    std::fs::remove_file(file_to_change(&hub, space, named)).unwrap();
     let ended = push(&hub, &git, "c1", named).await;
     assert_eq!(ended.error_code, Some(ErrorCode::BinaryNotAllowed));
     // Whoever may is told what the file is, and the event log has the code.
@@ -989,7 +996,7 @@ async fn a_link_or_a_file_changed_after_its_check_is_refused() {
     };
     // `dist/other` is the same program, so only the link is wrong.
     let linked = bundle(&hub, (space, "sales", "rust"), true, &elf("linked")).await;
-    relink(&file_in(&hub, space, linked));
+    relink(&file_to_change(&hub, space, linked));
     // The type does not find it in the bundle's list, which has no links.
     let ended = deploy_as(&hub, space, linked, hub.user).await;
     assert_eq!(ended.error_code, Some(ErrorCode::PlanInvalidProjectFile));
@@ -1007,7 +1014,7 @@ async fn a_link_or_a_file_changed_after_its_check_is_refused() {
             hub.backend.prepares_begun() > builds
         })
         .await;
-        let file = file_in(&hub, space, swapped);
+        let file = file_to_change(&hub, space, swapped);
         if what == "link" {
             relink(&file);
         } else {

@@ -781,6 +781,174 @@ fn place_of(file: &[u8], at: u64) -> Vec<u8> {
     file[at as usize..at as usize + 56].to_vec()
 }
 
+/// Real programs whose headers send the loader to another dynamic table
+/// than the one they name, started under this machine's kernel and loader.
+/// `ld.so --list` does not find what they load: it maps the file itself.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+mod under_the_real_loader {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The entries of the dynamic table whose value is an address, which the
+    /// loader moves with the program.
+    const ADDRESSES: [u64; 15] = [
+        3,
+        5,
+        6,
+        7,
+        12,
+        13,
+        23,
+        25,
+        26,
+        36,
+        0x6fff_fef5,
+        0x6fff_fff0,
+        0x6fff_fffc,
+        0x6fff_fffe,
+        0x6fff_fef6,
+    ];
+    /// Where the test puts the table that the headers name.
+    const NAMED: u64 = 0x100_0000;
+
+    fn at(row: &[u8], place: usize) -> u64 {
+        u64::from_le_bytes(row[place..place + 8].try_into().unwrap())
+    }
+
+    /// What is wrong with a program that is made here.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Lie {
+        /// Nothing: its headers name the table with the hidden library.
+        None,
+        /// `PT_PHDR` gives another address than the headers have.
+        OwnAddress,
+        /// A second segment holds the headers, at another address.
+        SecondHolder,
+    }
+
+    /// `true` of this machine with two dynamic tables: its own, and one that
+    /// also needs the library `hidden`. The loader reads the second one.
+    /// Gives the file and the name of that library, a text the program has.
+    fn program(lie: Lie) -> (Vec<u8>, String) {
+        const SHIFT: u64 = 0x1000_0000;
+        let mut file = std::fs::read("/usr/bin/true").unwrap();
+        let headers = at(&file, 32) as usize;
+        let count = usize::from(u16::from_le_bytes([file[56], file[57]]));
+        let mut rows: Vec<Vec<u8>> = file[headers..headers + 56 * count]
+            .chunks_exact(56)
+            .map(<[u8]>::to_vec)
+            .collect();
+        let kind = |row: &[u8]| u32::from_le_bytes(row[..4].try_into().unwrap());
+
+        // Its own table, the strings of it, and the first of them.
+        let dynamic = rows.iter().find(|row| kind(row) == elf::PT_DYNAMIC);
+        let mut own: Vec<(u64, u64)> = file[at(dynamic.unwrap(), 8) as usize..]
+            .chunks_exact(16)
+            .map(|entry| (at(entry, 0), at(entry, 8)))
+            .take_while(|(tag, _)| *tag != 0)
+            .collect();
+        own.push((0, 0));
+        let strings = own.iter().find(|(tag, _)| *tag == 5).unwrap().1;
+        let load = rows.iter().find(|row| {
+            kind(row) == elf::PT_LOAD && (at(row, 16)..at(row, 16) + at(row, 32)).contains(&strings)
+        });
+        let load = load.unwrap();
+        let text = &file[(strings - at(load, 16) + at(load, 8)) as usize + 1..];
+        let end = text.iter().position(|b| *b == 0).unwrap();
+        let hidden = String::from_utf8(text[..end].to_vec()).unwrap();
+
+        // With a lie the loader takes every address `shift` further on, so
+        // the second table's are that much less.
+        let shift = if lie == Lie::None { 0 } else { SHIFT };
+        let mut second = vec![(1, 1)];
+        second.extend(own.iter().map(|&(tag, value)| {
+            let moved = ADDRESSES.contains(&tag);
+            (tag, value.wrapping_sub(if moved { shift } else { 0 }))
+        }));
+
+        // Three headers no loader needs make room for the new segments.
+        rows.retain(|row| {
+            !matches!(
+                kind(row),
+                elf::PT_NOTE | elf::PT_GNU_PROPERTY | elf::PT_GNU_EH_FRAME
+            )
+        });
+        let mut segment = |address: u64, table: &[(u64, u64)]| {
+            file.resize(file.len().next_multiple_of(4096), 0);
+            let (offset, table) = (file.len() as u64, pairs(table));
+            file.extend_from_slice(&table);
+            program_header(1, offset, address, table.len() as u64)
+        };
+        let mut new = vec![segment(
+            NAMED,
+            if lie == Lie::None { &second } else { &own },
+        )];
+        if lie != Lie::None {
+            new.push(segment(NAMED + shift, &second));
+        }
+        if lie == Lie::SecondHolder {
+            let first = program_header(1, 0, shift, 4096);
+            new.insert(1, first);
+        }
+        for row in &mut new {
+            // Readable and writable: the loader writes into its table.
+            row[4] = 6;
+            row[48..56].copy_from_slice(&4096u64.to_le_bytes());
+        }
+        for row in &mut rows {
+            let address = match kind(row) {
+                elf::PT_DYNAMIC => NAMED,
+                elf::PT_LOAD => continue,
+                // So that the loader finds these where they are.
+                _ if lie == Lie::OwnAddress => at(row, 16).wrapping_sub(shift),
+                _ => continue,
+            };
+            put(row, 16, &address.to_le_bytes());
+        }
+        rows.extend(new);
+        assert!(rows.len() <= count, "no room for the segments");
+        rows.resize(count, vec![0; 56]);
+        file[headers..headers + 56 * count].copy_from_slice(&rows.concat());
+        (file, hidden)
+    }
+
+    /// The libraries the loader takes for the file, started as a program.
+    fn loaded(file: &[u8]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("program");
+        std::fs::write(&path, file).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(&path)
+            .env_clear()
+            .env("LD_TRACE_LOADED_OBJECTS", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn a_real_program_is_shown_with_all_its_loader_loads_or_refused() {
+        let (honest, hidden) = program(Lie::None);
+        assert!(loaded(&honest).contains(&hidden));
+        assert_eq!(read_bytes(&honest).unwrap().needed[0], hidden);
+
+        // Its headers name a table without the library, and it is loaded.
+        let (lying, hidden) = program(Lie::OwnAddress);
+        assert!(loaded(&lying).contains(&hidden));
+        assert_eq!(read_bytes(&lying), Err(ElfRefusal::Truncated));
+
+        // Here kernels before 5.18 take the table that is named.
+        let (lying, _) = program(Lie::SecondHolder);
+        assert!(!loaded(&lying).is_empty());
+        assert_eq!(read_bytes(&lying), Err(ElfRefusal::Truncated));
+    }
+}
+
 /// Linux 5.18 and later take the last segment that holds the program
 /// headers, not the first.
 #[test]

@@ -94,6 +94,8 @@ impl openseat_dispatch::Clock for MovedClock {
 /// What outlives one Hub process: its directory and the stand-ins.
 struct Place {
     dir: tempfile::TempDir,
+    /// The content type of the space.
+    content_type: &'static str,
     si: StandIn,
     /// The stand-in SMTP server, and the runtime it runs on.
     smtp: smtp::StandIn,
@@ -102,6 +104,10 @@ struct Place {
 
 impl Place {
     fn new() -> Place {
+        Place::of("script-bash")
+    }
+
+    fn of(content_type: &'static str) -> Place {
         let dir = tempfile::Builder::new()
             .prefix("osf")
             .tempdir_in("/tmp")
@@ -122,6 +128,7 @@ impl Place {
         }
         Place {
             dir,
+            content_type,
             si,
             smtp,
             _smtp_runtime: smtp_runtime,
@@ -232,7 +239,8 @@ fn start(place: Arc<Place>, follow: bool, first: Option<Carry>) -> World {
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n[safeguards]\nallow_unprotected = true\n\
-         [sources]\nfollow = {follow}\npoll_interval = \"1m\"\nfollow_max_idle = \"1d\"\n{1}{2}",
+         [sources]\nfollow = {follow}\npoll_interval = \"1m\"\nfollow_max_idle = \"1d\"\n\
+         [rust]\nallow_binary = true\n{1}{2}",
         place.dir.path().display(),
         place.si.hub_config(),
         place.email_config(),
@@ -269,7 +277,7 @@ fn start(place: Arc<Place>, follow: bool, first: Option<Carry>) -> World {
     });
     let (admin, carl, dora, space, carl_id, dora_id) = match first {
         Some(c) => (c.admin, c.carl, c.dora, c.space, c.carl_id, c.dora_id),
-        None => runtime.block_on(first_start(&app, &place.si)),
+        None => runtime.block_on(first_start(&app, &place.si, place.content_type)),
     };
     World {
         runtime,
@@ -290,6 +298,7 @@ fn start(place: Arc<Place>, follow: bool, first: Option<Carry>) -> World {
 async fn first_start(
     app: &Arc<App>,
     si: &StandIn,
+    content_type: &str,
 ) -> (String, String, String, SpaceId, UserId, UserId) {
     let otp = app
         .auth
@@ -349,7 +358,7 @@ async fn first_start(
         .deployer
         .ensure_space(
             &SPACE.parse().unwrap(),
-            "script-bash",
+            content_type,
             None,
             None,
             principal.user.id,
@@ -509,14 +518,18 @@ impl World {
 
     /// Makes a commit of `files` and moves `main` to it.
     fn push(&self, seed: &str, project: &str) -> String {
-        let commit = sha(seed);
-        let archive = tarball(
-            &format!("acme-reports-{}", &commit[..7]),
+        self.push_files(
+            seed,
             &[
                 ("openseat.toml", project.as_bytes()),
                 ("main.sh", b"#!/bin/bash\necho hello\n"),
             ],
-        );
+        )
+    }
+
+    fn push_files(&self, seed: &str, files: &[(&str, &[u8])]) -> String {
+        let commit = sha(seed);
+        let archive = tarball(&format!("acme-reports-{}", &commit[..7]), files);
         self.si().with(|s| {
             s.archives.insert(commit.clone(), archive);
             s.branches
@@ -1103,4 +1116,78 @@ fn write_project(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("openseat.toml"), project(None)).unwrap();
     std::fs::write(dir.join("main.sh"), "#!/bin/bash\necho uploaded\n").unwrap();
+}
+
+// ---------------------------------------------- finished programs (RS6) ----
+
+/// A finished program on a followed branch is judged at every push by what
+/// the person who turned following on may do then (RS-38). Following goes on
+/// after a refusal: the next push that is allowed is deployed.
+#[test]
+fn a_followed_program_is_judged_at_every_push() {
+    let w = start(Arc::new(Place::of("script-rust")), true, None);
+    let made = w.api(
+        &w.admin,
+        "POST",
+        "/api/v1/roles",
+        Some(
+            r#"{"kind":"space","name":"binary-deployer",
+                "permissions":["space.open","space.deploy","space.deploy_binary"]}"#,
+        ),
+    );
+    assert_eq!(made.status, 201, "{}", made.text());
+    let uploads = SpaceRole::parse(made.json()["key"].as_str().unwrap()).unwrap();
+    let is_now = |role: SpaceRole| w.runtime.block_on(grant(&w.app, w.space, w.carl_id, role));
+    let project = common::finished_project_file(SPACE, "script-rust");
+    let push = |seed: &str| {
+        let program = common::finished_program(seed);
+        let files = [
+            ("openseat.toml", project.as_bytes()),
+            (common::FINISHED, &program[..]),
+        ];
+        let commit = w.push_files(seed, &files);
+        (commit, common::sha256(&program))
+    };
+    let newest = |n: usize| {
+        let all = w.ended(n);
+        let newest = all.iter().max_by_key(|d| d.created_at).unwrap();
+        assert_eq!(newest.user_id, w.carl_id);
+        newest.clone()
+    };
+
+    is_now(uploads);
+    w.follow(&w.carl);
+    let (_, program) = push("a");
+    w.poll();
+    assert_eq!(newest(1).state, model::DeploymentState::Succeeded);
+    assert_eq!(w.active_version(), Some(1));
+    let deployed = w.events("binary.deployed", 1);
+    assert_eq!(deployed[0].detail["sha256"], program.as_str());
+    assert_eq!(deployed[0].actor_id, Some(w.carl_id));
+
+    // Carl still may deploy, but no longer a program he brings.
+    is_now(SpaceRole::Collaborator);
+    let (refused, _) = push("b");
+    w.poll();
+    let ended = newest(2);
+    assert_eq!(ended.state, model::DeploymentState::Failed);
+    assert_eq!(
+        ended.error_code,
+        Some(openseat_types::error::ErrorCode::BinaryNotAllowed)
+    );
+    assert_eq!(w.active_version(), Some(1));
+    assert_eq!(w.events("binary.refused", 1).len(), 1);
+    let source = w.source();
+    assert_eq!(source["follow"], true, "{source}");
+    assert_eq!(source["tried_commit"], refused.as_str(), "{source}");
+    // The refused commit is not tried again.
+    w.poll();
+    assert_eq!(w.deployments().len(), 2);
+
+    // He may again: the next push is deployed.
+    is_now(uploads);
+    push("c");
+    w.poll();
+    assert_eq!(newest(3).state, model::DeploymentState::Succeeded);
+    assert_eq!(w.active_version(), Some(2));
 }

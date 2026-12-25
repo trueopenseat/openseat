@@ -5896,20 +5896,15 @@ async fn a_role_with_the_new_permission_waits_for_the_whole_cluster() {
         .unwrap_err();
     assert!(waits_for_uploads(&e), "{e}");
 
-    // To take it from a role, and to make one without it, waits for nothing
-    // more than roles do. While both came in one release, the node is too
-    // old for any role.
-    let removed = auth
-        .update_role(&admin, Space, "binary-deployer", 1, permissions(DEPLOYER))
-        .await;
-    let without = auth
-        .create_role(&admin, new_role(Space, "plain", DEPLOYER))
-        .await;
-    for (what, result) in [("removed", removed), ("without", without)] {
-        if let Err(e) = result {
-            assert!(!waits_for_uploads(&e), "{what}: {e}");
-        }
-    }
+    // The node knows roles, which came a release earlier: to take the
+    // permission from a role, and to make a role without it, waits for
+    // nothing.
+    auth.update_role(&admin, Space, "binary-deployer", 1, permissions(DEPLOYER))
+        .await
+        .unwrap();
+    auth.create_role(&admin, new_role(Space, "plain", DEPLOYER))
+        .await
+        .unwrap();
 
     // The member ended.
     assert!(s.hub.store.leave_member(&node, false).await.unwrap());

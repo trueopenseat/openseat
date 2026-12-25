@@ -16,7 +16,7 @@ mod cluster;
 mod common;
 
 use cluster::{Cluster, ClusterOptions, Needs, NodeOptions, RuntimeDir, StartNodes};
-use openseat_types::release::{ROLES_SERIAL, TOKEN_SCOPES_SERIAL};
+use openseat_types::release::{PREBUILT_KINDS_SERIAL, ROLES_SERIAL, TOKEN_SCOPES_SERIAL};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -363,4 +363,62 @@ fn a_role_edited_or_deleted_on_one_node_reaches_its_tokens_on_the_other() {
             .status
             == 401
     });
+}
+
+/// The permission `space.deploy_binary` came a release after roles and the
+/// entries of tokens (RS-37, D1): beside a node of the release before, only
+/// a role or an entry that names it waits.
+#[test]
+fn an_older_node_alive_refuses_only_the_right_to_upload_programs() {
+    let Some(cluster) = two_nodes("an_older_node_alive_refuses_only_the_right_to_upload_programs")
+    else {
+        return;
+    };
+    // Node 0 is of this release, node 1 of the release before.
+    for (node, serial) in [(0, PREBUILT_KINDS_SERIAL), (1, PREBUILT_KINDS_SERIAL - 1)] {
+        cluster
+            .node(node)
+            .set_env("OPENSEAT_TEST_SERIAL", &serial.to_string());
+    }
+    let token = two_active(&cluster);
+    make_sales(&cluster, &token);
+    let api = cluster.node(0).api();
+    let new_role = |name: &str, permissions: &[&str]| {
+        let body = serde_json::json!({
+            "kind": "space", "name": name, "permissions": permissions,
+        });
+        api.request(
+            "POST",
+            "/api/v1/roles",
+            Some(&token),
+            Some(&body.to_string()),
+        )
+    };
+    let deploys = ["space.open", "space.deploy"];
+    let uploads = ["space.open", "space.deploy", "space.deploy_binary"];
+    let waits = |reply: &common::Reply| {
+        assert_eq!(reply.status, 409, "{}", reply.text());
+        assert_eq!(reply.json()["code"], "role.cluster_mixed");
+        let text = reply.text();
+        assert!(
+            text.contains("n1") && text.contains("space.deploy_binary"),
+            "{text}"
+        );
+    };
+
+    waits(&new_role("binary-deployer", &uploads));
+    waits(&new_token(&cluster, &token, "space.deploy_binary:sales"));
+    let role = new_role("deployer", &deploys);
+    assert_eq!(role.status, 201, "{}", role.text());
+    let entry = new_token(&cluster, &token, "space.deploy:sales");
+    assert_eq!(entry.status, 201, "{}", entry.text());
+    // The word gives the right too, and every release reads it.
+    let word = new_token(&cluster, &token, "deploy:sales");
+    assert_eq!(word.status, 201, "{}", word.text());
+
+    cluster.node(1).stop_clean();
+    let role = new_role("binary-deployer", &uploads);
+    assert_eq!(role.status, 201, "{}", role.text());
+    let entry = new_token(&cluster, &token, "space.deploy_binary:sales");
+    assert_eq!(entry.status, 201, "{}", entry.text());
 }
