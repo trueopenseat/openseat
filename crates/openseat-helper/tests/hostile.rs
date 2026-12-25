@@ -97,6 +97,8 @@ struct Steps {
     after: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The next question for a unit's state fails.
     status_fails: std::sync::atomic::AtomicBool,
+    /// What runs while the next unit that is no step is being started.
+    unit_starts: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Steps start and never end.
     hang: std::sync::atomic::AtomicBool,
 }
@@ -149,6 +151,10 @@ impl Systemd for Shared {
             };
             self.0.set_state(&unit.name, state, Some(code.into()));
             return Ok(());
+        }
+        let hook = self.3.unit_starts.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
         let mut script = self.1.lock().unwrap();
         let (Some(play), Some(role)) = (script.as_mut(), probe_role_of(&unit.name)) else {
@@ -476,6 +482,7 @@ impl World {
             tools: policy.quota_tools.clone(),
             before: Mutex::default(),
             after: Mutex::default(),
+            unit_starts: Mutex::default(),
             hang: false.into(),
             status_fails: false.into(),
         });
@@ -3422,6 +3429,171 @@ fn the_first_program_of_a_unit_runs_nothing_where_a_directory_is_not_the_one_che
         .output()
         .unwrap();
     assert_eq!(other_program.status.code(), Some(2), "{other_program:?}");
+}
+
+/// GX-29: whatever the first program of a unit is, the calls that change
+/// the project of a file are refused to what it runs, with and without a
+/// list of directories.
+#[test]
+fn a_program_of_a_unit_cannot_change_the_project_of_a_file() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    chmod(dir.path(), 0o755);
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    chown(&file, HUB);
+    // 1 is EPERM; without the filter, the file system's own answer. An
+    // empty filter for `seccomp` and for `prctl` is 14, EFAULT, where the
+    // call is not refused: only `seccomp` is.
+    let script = "import ctypes, os, sys\n\
+        libc = ctypes.CDLL(None, use_errno=True)\n\
+        libc.syscall.restype = ctypes.c_long\n\
+        file = open(sys.argv[1])\n\
+        fd = file.fileno()\n\
+        area = ctypes.create_string_buffer(64)\n\
+        def tried(request):\n\
+        \x20   ctypes.set_errno(0)\n\
+        \x20   libc.ioctl(fd, ctypes.c_ulong(request), area)\n\
+        \x20   return ctypes.get_errno()\n\
+        print('get', tried(0x801c581f) == 1, 'project', tried(0x401c5820), \
+        'flags', tried(0x40086602))\n\
+        libc.syscall(ctypes.c_long(469), fd, b'', None, ctypes.c_size_t(0), 0)\n\
+        print('setattr', ctypes.get_errno())\n\
+        libc.syscall(ctypes.c_long({'x86_64': 317, 'aarch64': 277}[os.uname().machine]), 1, 0, None)\n\
+        print('seccomp', ctypes.get_errno())\n\
+        libc.prctl(22, 2, None)\n\
+        print('prctl', ctypes.get_errno())\n";
+    let command = ["python3", "-c", script, file.to_str().unwrap()];
+    let limit = u64::MAX.to_string();
+    let watched = dir.path().to_str().unwrap();
+    let run = |front: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-helper"))
+            .args(front)
+            .args(command)
+            .stdin(std::process::Stdio::null())
+            .uid(HUB.uid)
+            .gid(HUB.gid)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let list = mounted_list(&[dir.path()]);
+    for front in [
+        vec!["launch", "--"],
+        vec!["mounted", &list[0], "--", "launch", "--"],
+        vec!["watch-disk", &limit, watched, "--"],
+        // One under another, as in the units of builds: the inner one
+        // cannot install the filter again and need not.
+        vec![
+            "watch-disk",
+            &limit,
+            watched,
+            "--",
+            env!("CARGO_BIN_EXE_openseat-helper"),
+            "launch",
+            "--",
+        ],
+    ] {
+        let (out, err) = run(&front);
+        assert_eq!(
+            out, "get False project 1 flags 1\nsetattr 1\nseccomp 1\nprctl 14\n",
+            "{front:?}: {err}"
+        );
+    }
+}
+
+/// Whether another process of the Hub's user may look into the process
+/// `pid` and write its memory. The first needs the kernel's lesser right,
+/// which no setting of `kernel.yama.ptrace_scope` takes away.
+fn a_peer_reaches(pid: u32) -> (bool, bool) {
+    use std::os::unix::process::CommandExt;
+    let opens = |file: &str, mode: &str| {
+        std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, sys; os.open(sys.argv[1], getattr(os, sys.argv[2]))",
+            ])
+            .args([&format!("/proc/{pid}/{file}"), mode])
+            .stderr(std::process::Stdio::null())
+            .uid(HUB.uid)
+            .gid(HUB.gid)
+            .status()
+            .unwrap()
+            .success()
+    };
+    (opens("environ", "O_RDONLY"), opens("mem", "O_RDWR"))
+}
+
+/// Whether the kernel leaves the memory of a process to its own user.
+fn peers_may_write() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map_or(true, |scope| scope.trim() == "0")
+}
+
+/// GX-29: before it has its filter, the first program of a unit could be
+/// stopped and given other code by a program of the same user. From its
+/// start, its mode prevents that, and from its first statement on, it
+/// does so itself.
+#[test]
+fn a_starting_unit_is_out_of_reach_of_its_own_user() {
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    chmod(dir.path(), 0o755);
+    let copy = |name: &str, mode: u32| {
+        let path = dir.path().join(name);
+        std::fs::copy(env!("CARGO_BIN_EXE_openseat-helper"), &path).unwrap();
+        chmod(&path, mode);
+        path
+    };
+    let (readable, packaged) = (copy("readable", 0o755), copy("packaged", 0o711));
+
+    // The mode alone, in a process that makes no such statement: serving
+    // begins with a notice, and here nobody reads it.
+    for (program, reached) in [(&readable, true), (&packaged, false)] {
+        let (_reader, writer) = std::io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&writer, true).unwrap();
+        while rustix::io::write(&writer, &[b' '; 4096]).is_ok() {}
+        rustix::io::ioctl_fionbio(&writer, false).unwrap();
+        let mut child = std::process::Command::new(program)
+            .stderr(writer)
+            .uid(HUB.uid)
+            .gid(HUB.gid)
+            .spawn()
+            .unwrap();
+        // `spawn` returns once the program is executed.
+        let found = a_peer_reaches(child.id());
+        assert!(child.try_wait().unwrap().is_none(), "it waits");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found.0, reached, "{}", program.display());
+        if peers_may_write() {
+            assert_eq!(found.1, reached, "{}", program.display());
+        }
+    }
+
+    // The statement alone: a program everybody may read.
+    let mut child = std::process::Command::new(&readable)
+        .args(["launch", "--", "/bin/true"])
+        .stdin(std::process::Stdio::piped())
+        .uid(HUB.uid)
+        .gid(HUB.gid)
+        .spawn()
+        .unwrap();
+    // It waits for its environment. Its files in /proc are root's once it
+    // is out of reach.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let environ = format!("/proc/{}/environ", child.id());
+    while std::fs::metadata(&environ).unwrap().uid() != 0 {
+        assert!(Instant::now() < deadline, "it stays within reach");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(a_peer_reaches(child.id()), (false, false));
+    child.stdin.take();
+    assert!(child.wait().unwrap().success());
 }
 
 // ---------------------------------------------------------------------
@@ -7387,55 +7559,554 @@ fn the_trial_as_root_is_refused_in_an_older_version_and_with_a_name_that_leads_o
     world.victim.assert_untouched();
 }
 
-/// This release starts no unit with volumes yet (GX-65): such a start is
-/// refused before anything is made or started, for its unit would
-/// otherwise run without its volume.
-#[test]
-fn a_start_with_a_volume_is_refused_whole() {
-    let world = run_world();
-    let id = VolumeId::new();
-    let mounts = vec![VolumeMount {
-        volume_id: id,
-        target: "/mnt/shared".into(),
-        read_only: false,
-    }];
-    let mut instance = Instance::new(&world).start();
-    let mut run = Run::new(&world).start();
-    for start in [&mut instance, &mut run] {
-        match start {
-            Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } => {
-                volumes.clone_from(&mounts);
-            }
-            _ => unreachable!(),
+/// A start with volumes `mounts`, of an instance or a run.
+fn mounting(mut start: Operation, mounts: Vec<VolumeMount>) -> Operation {
+    match &mut start {
+        Operation::StartInstance { volumes, .. } | Operation::StartRun { volumes, .. } => {
+            *volumes = mounts;
         }
+        other => panic!("`{}` has no volumes", other.name()),
     }
-    for operation in [instance.clone(), run] {
-        world.refused(
-            operation,
-            HelperErrorCode::Invalid,
-            "starts no unit with volumes yet",
+    start
+}
+
+fn mount(volume_id: VolumeId, target: &str, read_only: bool) -> VolumeMount {
+    VolumeMount {
+        volume_id,
+        target: target.into(),
+        read_only,
+    }
+}
+
+/// A world for runs whose helper may make volumes, with room for the
+/// users of many spaces.
+fn run_volume_world() -> World {
+    run_world_with(|policy| {
+        policy.volume_gids = Some((FIRST_GID, LAST_GID));
+        policy.uid_range = (FIRST_ID, FIRST_ID + 60);
+    })
+}
+
+/// GX-25: the volumes a start names are bound from the helper's own
+/// directory, with their groups, and are among what the unit's first
+/// program compares.
+#[test]
+fn a_start_mounts_its_volumes() {
+    let world = run_volume_world();
+    let (one, two) = (VolumeId::new(), VolumeId::new());
+    let (first, gid) = made(&world, one);
+    let (second, other_gid) = made(&world, two);
+    // As on a node of a cluster that did not make the volume.
+    openseat_helper::users::remove_volume_group(
+        &world.helper.policy().userdb,
+        &Prefix::default(),
+        gid,
+    );
+    let mounts = || {
+        vec![
+            mount(one, "/mnt/shared", false),
+            mount(two, "/mnt/tables", true),
+        ]
+    };
+    let steps = world.started().len();
+    world.done(mounting(Instance::new(&world).start(), mounts()));
+    assert!(records_of(&world).contains(&format!("openseat-v{gid}.group")));
+    world.done(mounting(Run::new(&world).start(), mounts()));
+    let started = world.started();
+    assert_eq!(started.len(), steps + 2);
+    let numbers = |dir: &Path, target: &str| {
+        let meta = std::fs::metadata(dir).unwrap();
+        format!("{}:{}:{target}", meta.dev(), meta.ino())
+    };
+    for unit in started[steps..].iter().map(|s| &s.unit) {
+        assert_eq!(
+            unit.get("SupplementaryGroups"),
+            Some(&Value::List(vec![gid.to_string(), other_gid.to_string()]))
+        );
+        for (property, dir, target) in [
+            ("BindPaths", &first, "/mnt/shared"),
+            ("BindReadOnlyPaths", &second, "/mnt/tables"),
+        ] {
+            let Some(Value::Binds(binds)) = unit.get(property) else {
+                panic!("{property}")
+            };
+            let found: Vec<_> = binds
+                .iter()
+                .filter(|b| b.destination.starts_with("/mnt"))
+                .map(|b| (b.source.as_str(), b.destination.as_str(), b.optional))
+                .collect();
+            assert_eq!(found, [(dir.to_str().unwrap(), target, false)]);
+        }
+        let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+            panic!()
+        };
+        let argv = &commands[0].argv;
+        let end = argv.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            argv[end - 2..end],
+            [
+                numbers(&first, "/mnt/shared"),
+                numbers(&second, "/mnt/tables")
+            ]
         );
     }
+}
+
+/// Fails unless both starts are refused with `code` and nothing was made
+/// or started.
+fn start_refused(world: &World, mounts: &[VolumeMount], code: HelperErrorCode, word: &str) {
+    let before = world.started().len();
+    for start in [Instance::new(world).start(), Run::new(world).start()] {
+        world.refused(mounting(start, mounts.to_vec()), code, word);
+    }
+    assert_eq!(world.started().len(), before, "a refused unit started");
+}
+
+/// GX-24, GX-65: the helper checks each target itself, whatever the Hub
+/// checked, and answers with the codes of volumes.
+#[test]
+fn a_target_is_checked_again_by_the_helper() {
+    use HelperErrorCode::{VolumeTargetInvalid, VolumeTooMany, VolumeUnknown};
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    let (dir, gid) = made(&world, id);
+    for target in ["/etc", "/mnt/../x", "/mnt", "/usr/bin", "mnt/x"] {
+        let mounts = [mount(id, target, false)];
+        start_refused(&world, &mounts, VolumeTargetInvalid, "under `/mnt`");
+    }
+    let twice = [mount(id, "/mnt/a", false), mount(id, "/mnt/b", true)];
+    start_refused(&world, &twice, VolumeTargetInvalid, "mounted twice");
+    let inside = [
+        mount(id, "/mnt/a", false),
+        mount(VolumeId::new(), "/mnt/a/b", true),
+    ];
+    start_refused(&world, &inside, VolumeTargetInvalid, "inside the other");
+    let nine: Vec<VolumeMount> = (0..9)
+        .map(|n| mount(VolumeId::new(), &format!("/mnt/v{n}"), false))
+        .collect();
+    start_refused(&world, &nine, VolumeTooMany, "at most 8");
+
+    // Not made by this helper: one good volume beside it does not help.
+    let good = mount(id, "/mnt/a", false);
+    let stranger = [good.clone(), mount(VolumeId::new(), "/mnt/b", false)];
+    start_refused(&world, &stranger, VolumeUnknown, "has no directory");
+    chown(&dir, Owner { uid: HUB.uid, gid });
+    start_refused(
+        &world,
+        std::slice::from_ref(&good),
+        VolumeUnknown,
+        "not root's",
+    );
+    chown(&dir, Owner { uid: 0, gid });
+    chmod(&dir, 0o2770);
+    world.done(mounting(Instance::new(&world).start(), vec![good.clone()]));
+
     // An older version cannot carry one at all.
     let request = Request {
         version: 8,
         id: 1,
-        operation: instance,
+        operation: mounting(Instance::new(&world).start(), vec![good]),
     };
-    let caller = Caller {
-        uid: Some(HUB.uid),
-        pid: Some(1),
-    };
-    match world.helper.handle(&request, caller).outcome {
+    match world.helper.handle(&request, Caller::default()).outcome {
         Outcome::Error { code, message } => {
-            assert_eq!(code, HelperErrorCode::Invalid);
+            assert_eq!(code, Invalid);
             assert!(message.contains("protocol version 9"), "{message}");
         }
         other => panic!("{other:?}"),
     }
-    assert!(world.started().is_empty());
-    assert!(!world.data.join("volumes").exists(), "nothing was made");
     world.victim.assert_untouched();
+}
+
+/// No volume covers, holds or lies in a directory of the Hub or of a
+/// program units are shown.
+#[test]
+fn a_volume_covers_nothing_the_hub_or_a_program_uses() {
+    let start = {
+        let world = run_volume_world();
+        [Instance::new(&world).start(), Run::new(&world).start()]
+    };
+    let layout = |data: &str, run: &str, volumes: &str| {
+        openseat_types::paths::Layout::new(data, run).with_volumes_dir(volumes)
+    };
+    type Change = Box<dyn FnOnce(&mut Policy)>;
+    let away = "/var/lib/other";
+    let cases: [(&str, Change); 6] = [
+        (
+            "data directory",
+            Box::new(move |p| p.layout = layout("/mnt/hub/own", away, away)),
+        ),
+        (
+            "run directory",
+            Box::new(move |p| p.layout = layout(away, "/mnt/hub/own", away)),
+        ),
+        (
+            "volumes",
+            Box::new(move |p| p.layout = layout(away, away, "/mnt/hub/own")),
+        ),
+        (
+            "interpreter",
+            Box::new(|p| p.interpreters = vec!["/mnt/hub/own/bin/python3".into()]),
+        ),
+        (
+            "tool",
+            Box::new(|p| p.tools = vec!["/mnt/hub/own/bin".into()]),
+        ),
+        (
+            "helper",
+            Box::new(|p| p.host.launcher = "/mnt/hub/own".into()),
+        ),
+    ];
+    for (what, change) in cases {
+        let world = World::with(change);
+        for target in ["/mnt/hub/own", "/mnt/hub", "/mnt/hub/own/in"] {
+            for start in &start {
+                let mounts = vec![mount(VolumeId::new(), target, true)];
+                match world.call(mounting(start.clone(), mounts)) {
+                    Outcome::Error { code, message } => {
+                        assert_eq!(
+                            code,
+                            HelperErrorCode::VolumeTargetInvalid,
+                            "{what}: {message}"
+                        );
+                        assert!(
+                            message.contains("meets `/mnt/hub/own`"),
+                            "{what}: {message}"
+                        );
+                    }
+                    other => panic!("{what}, {target}: {other:?}"),
+                }
+            }
+        }
+        // Beside them is allowed: it fails later, for other reasons.
+        let mounts = vec![mount(VolumeId::new(), "/mnt/hub/other", true)];
+        match world.call(mounting(start[0].clone(), mounts)) {
+            Outcome::Error { code, message } => {
+                assert_ne!(
+                    code,
+                    HelperErrorCode::VolumeTargetInvalid,
+                    "{what}: {message}"
+                );
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(world.started().is_empty());
+    }
+}
+
+/// A start has its volumes until the unit's process holds their groups: no
+/// removal gives a group to other files in between. Two starts do not
+/// wait for each other.
+#[test]
+fn a_volume_is_not_removed_while_a_unit_that_mounts_it_starts() {
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    let (dir, gid) = made(&world, id);
+    let start = |start| mounting(start, vec![mount(id, "/mnt/shared", false)]);
+    let remove = || Operation::VolumeRemove { volume_id: id };
+    let resize = Operation::VolumeResize {
+        volume_id: id,
+        quota_bytes: 1,
+    };
+    let requests = [
+        start(Instance::new(&world).start()),
+        start(Run::new(&world).start()),
+    ];
+    for operation in requests {
+        let second = start(Instance::new(&world).start());
+        let (reached, at_start) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        *world.steps.unit_starts.lock().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        }));
+        let helper = &world.helper;
+        std::thread::scope(|scope| {
+            let starting = scope.spawn(move || {
+                let request = Request {
+                    version: PROTOCOL_VERSION,
+                    id: 1,
+                    operation,
+                };
+                helper.handle(&request, Caller::default()).outcome
+            });
+            at_start.recv_timeout(Duration::from_secs(20)).unwrap();
+            world.refused(remove(), HelperErrorCode::Busy, "another request");
+            // Another start has it too, and is done first.
+            world.done(second);
+            world.refused(remove(), HelperErrorCode::Busy, "another request");
+            world.refused(resize.clone(), HelperErrorCode::Busy, "another request");
+            go_on.send(()).unwrap();
+            assert_eq!(starting.join().unwrap(), Outcome::Ok { reply: Reply::Done });
+        });
+    }
+    assert!(dir.exists());
+
+    // Then the unit's process holds the group, which is what a removal
+    // looks for.
+    let process = plant_process(&world, 4242, 5);
+    std::fs::write(
+        process.join("status"),
+        format!("Name:\tx\nUid:\t5\t5\t5\t5\nGid:\t5\t5\t5\t5\nGroups:\t{gid} \n"),
+    )
+    .unwrap();
+    world.refused(remove(), HelperErrorCode::Busy, "holds group");
+    std::fs::remove_dir_all(&process).unwrap();
+
+    // A start that failed leaves no unit that could still get the group,
+    // and lets the volume go.
+    for operation in [Instance::new(&world).start(), Run::new(&world).start()] {
+        let unit = match &operation {
+            Operation::StartInstance { instance_id, .. } => instance_unit(instance_id),
+            Operation::StartRun { instance_id, .. } => run_unit(instance_id),
+            _ => unreachable!(),
+        };
+        world.systemd.fail_next_start("no unit today");
+        match world.call(start(operation)) {
+            Outcome::Error { message, .. } => assert!(message.contains("no unit today")),
+            other => panic!("{other:?}"),
+        }
+        assert!(world.systemd.calls().contains(&Call::Stop(unit)));
+    }
+    assert_eq!(world.done(remove()), Reply::Removed { removed: true });
+    // And while a request changes a volume, nothing starts with it.
+    let slow = VolumeId::new();
+    let (reached, at_step) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    *world.steps.before.lock().unwrap() = Some(Box::new(move |_| {
+        reached.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }));
+    let helper = &world.helper;
+    std::thread::scope(|scope| {
+        let making = scope.spawn(move || helper.volumes().unwrap().create(slow, 1, false));
+        at_step.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mounts = vec![mount(slow, "/mnt/shared", false)];
+        world.refused(
+            mounting(Instance::new(&world).start(), mounts),
+            HelperErrorCode::Busy,
+            "another request",
+        );
+        go_on.send(()).unwrap();
+        assert!(making.join().unwrap().is_ok());
+    });
+}
+
+/// [`quota_world`] for runs too, with a program of the units in `tools`
+/// that has `mode`; a hard volume and one without a quota.
+fn hard_world(tools: &Path, mode: u32) -> (World, VolumeId, VolumeId) {
+    let launcher = tools.join("openseat-helper");
+    std::fs::write(&launcher, "").unwrap();
+    chmod(&launcher, mode);
+    let world = run_world_with(|policy| {
+        policy.volume_gids = Some((FIRST_GID, LAST_GID));
+        policy.project_ids = Some((500_000, 500_002));
+        policy.quota_tools = quota_tools(tools);
+        policy.uid_range = (FIRST_ID, FIRST_ID + 60);
+        policy.host.launcher = launcher;
+        policy.cgroup_dir = tools.join("cgroup");
+    });
+    let (hard, soft) = (VolumeId::new(), VolumeId::new());
+    world.done(create(hard, true));
+    made(&world, soft);
+    (world, hard, soft)
+}
+
+/// GX-29: with a program of the units that others may read, a unit that is
+/// starting can be taken over, so none starts with a hard quota.
+#[test]
+fn no_unit_with_a_hard_quota_starts_from_a_program_others_may_read() {
+    let tools = tempfile::tempdir().unwrap();
+    let (world, hard, soft) = hard_world(tools.path(), 0o755);
+    let steps = world.started().len();
+    let starts = |id| {
+        [Instance::new(&world).start(), Run::new(&world).start()]
+            .map(|start| mounting(start, vec![mount(id, "/mnt/shared", true)]))
+    };
+    for start in starts(hard) {
+        world.refused(start, Refused, "chmod 0711");
+    }
+    assert_eq!(world.started().len(), steps, "a refused unit started");
+    for start in starts(soft) {
+        world.done(start);
+    }
+    chmod(&world.helper.policy().host.launcher, 0o711);
+    for start in starts(hard) {
+        world.done(start);
+    }
+
+    // Whether a volume has a hard quota must be known, whatever the range
+    // of projects is now.
+    let inode = std::fs::metadata(volume_dir(&world, hard)).unwrap().ino();
+    std::fs::write(tools.path().join(format!("project-{inode}")), "7\n").unwrap();
+    chmod(&world.helper.policy().host.launcher, 0o755);
+    for start in starts(hard) {
+        world.refused(start, Refused, "chmod 0711");
+    }
+    // Nor do the options its file system is mounted with now, on both
+    // kinds that keep projects.
+    let mountinfo = tools.path().join("mountinfo");
+    let mounts = std::fs::read_to_string(&mountinfo).unwrap();
+    for kind in ["ext4", "xfs"] {
+        let without = mounts
+            .replace("- ext4 ", &format!("- {kind} "))
+            .replace(",prjquota", "");
+        std::fs::write(&mountinfo, without).unwrap();
+        for start in starts(hard) {
+            world.refused(start, Refused, "chmod 0711");
+        }
+        for start in starts(soft) {
+            world.done(start);
+        }
+    }
+    std::fs::write(&mountinfo, mounts).unwrap();
+    // A program of another owner, who can read it whatever its mode is.
+    let launcher = world.helper.policy().host.launcher.clone();
+    chown(&launcher, HUB);
+    chmod(&launcher, 0o711);
+    for start in starts(hard) {
+        world.refused(start, Refused, "chown root:root");
+    }
+    std::fs::write(tools.path().join("lsattr-fails"), "").unwrap();
+    for start in starts(hard) {
+        match world.call(start) {
+            Outcome::Error { code, message } => {
+                assert_eq!(code, HelperErrorCode::Failed);
+                assert!(message.contains("cannot be read"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// GX-29: a unit of a helper from before the filter goes on without it
+/// after an upgrade. While one of the space is there, nothing of the space
+/// starts with a hard quota.
+#[test]
+fn a_unit_of_an_earlier_helper_holds_a_hard_quota_back() {
+    let tools = tempfile::tempdir().unwrap();
+    let (world, hard, soft) = hard_world(tools.path(), 0o711);
+    let earlier = Instance::new(&world);
+    let uid = std::fs::metadata(&earlier.data_dir).unwrap().uid();
+    let unit = instance_unit(&earlier.id);
+    let starts = |id| {
+        let instance = Instance::in_space(&world, earlier.space, earlier.data_dir.clone());
+        mounting(instance.start(), vec![mount(id, "/mnt/shared", false)])
+    };
+    let put = |uid| {
+        world.systemd.insert(
+            openseat_types::helper_protocol::UnitInfo {
+                unit: unit.clone(),
+                state: UnitState::Active,
+                exit_code: None,
+                signal: None,
+                oom_killed: false,
+            },
+            Some(uid),
+        );
+    };
+    // Another space's is none of this one's.
+    put(uid + 1);
+    world.done(starts(hard));
+    put(uid);
+    for state in [
+        UnitState::Activating,
+        UnitState::Active,
+        // Its program ended; what that started may not have.
+        UnitState::Exited,
+    ] {
+        world.systemd.set_state(&unit, state, None);
+        world.refused(starts(hard), Refused, "restart the space's instances");
+        world.refused(starts(hard), Refused, &unit);
+    }
+    // A failed one, until the kernel says that no process of it is left.
+    world.systemd.set_state(&unit, UnitState::Failed, None);
+    let cgroup = tools.path().join("cgroup");
+    let group = cgroup.join("system.slice").join(&unit);
+    std::fs::create_dir_all(&group).unwrap();
+    let events = group.join("cgroup.events");
+    std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    // Without the unified hierarchy nothing is known of it.
+    world.refused(starts(hard), Refused, &unit);
+    std::fs::write(cgroup.join("cgroup.controllers"), "memory pids\n").unwrap();
+    world.done(starts(hard));
+    std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+    world.refused(starts(hard), Refused, &unit);
+    // systemd removed its group.
+    std::fs::remove_dir_all(&group).unwrap();
+    world.done(starts(hard));
+    world.systemd.set_state(&unit, UnitState::Active, None);
+    // A quota that is only measured asks for nothing of it.
+    world.done(starts(soft));
+    world.done(Operation::Stop {
+        unit: unit.clone(),
+        grace_ms: 0,
+    });
+    world.done(starts(hard));
+    // The units this helper starts, of every kind, do not hold it back.
+    world.done(earlier.start());
+    world.done(starts(hard));
+}
+
+/// Two starts of one unit at the same time: the second is refused, and its
+/// failure ends nothing of the first, neither the unit nor its network.
+#[test]
+fn two_starts_of_one_unit_do_not_end_each_other() {
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    made(&world, id);
+    let instance = Instance::new(&world);
+    let mut online = Instance::new(&world).start();
+    if let Operation::StartInstance { network, .. } = &mut online {
+        *network = Network::Allow;
+    }
+    for start in [instance.start(), Run::new(&world).start(), online] {
+        let start = mounting(start, vec![mount(id, "/mnt/shared", false)]);
+        let before = world.systemd.calls().len();
+        let (reached, at_start) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        // The network unit is started first, where there is one.
+        *world.steps.unit_starts.lock().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        }));
+        let (helper, first) = (&world.helper, start.clone());
+        std::thread::scope(|scope| {
+            let starting = scope.spawn(move || {
+                let request = Request {
+                    version: PROTOCOL_VERSION,
+                    id: 1,
+                    operation: first,
+                };
+                helper.handle(&request, Caller::default()).outcome
+            });
+            at_start.recv_timeout(Duration::from_secs(20)).unwrap();
+            world.refused(start, HelperErrorCode::Busy, "is starting the unit");
+            go_on.send(()).unwrap();
+            assert_eq!(starting.join().unwrap(), Outcome::Ok { reply: Reply::Done });
+        });
+        let calls = world.systemd.calls();
+        assert!(
+            calls[before..].iter().all(|c| matches!(c, Call::Start(_))),
+            "{:?}",
+            &calls[before..]
+        );
+    }
+    assert!(world.systemd.units().contains(&instance_unit(&instance.id)));
+}
+
+/// A unit that is there already is not ended by the failure of a second
+/// start of the same name.
+#[test]
+fn a_second_start_with_a_volume_does_not_end_the_first() {
+    let world = run_volume_world();
+    let id = VolumeId::new();
+    made(&world, id);
+    let instance = Instance::new(&world);
+    let start = || mounting(instance.start(), vec![mount(id, "/mnt/shared", false)]);
+    world.done(start());
+    world.refused(start(), Refused, "exists already");
+    assert_eq!(world.systemd.units(), [instance_unit(&instance.id)]);
 }
 
 fn going(world: &World, unit: &str, state: UnitState) {
@@ -9406,6 +10077,86 @@ fn no_unit_of_a_step_is_left() {
     made(&world, id);
 }
 
+/// The group of a removed volume is given back while no volume is made, and
+/// not when another volume has it.
+#[test]
+fn a_removal_leaves_the_record_of_another_volume() {
+    let world = volume_world();
+    let (first, second) = (VolumeId::new(), VolumeId::new());
+    let (dir, gid) = made(&world, first);
+    let record = format!("openseat-v{gid}.group");
+    // Another node gave the same group to a volume of its own.
+    let theirs = volume_dir(&world, VolumeId::new());
+    std::fs::create_dir(&theirs).unwrap();
+    chown(&theirs, Owner { uid: 0, gid });
+    chmod(&theirs, 0o2770);
+    let remove = |volume_id| world.done(Operation::VolumeRemove { volume_id });
+    remove(first);
+    assert!(records_of(&world).contains(&record), "{gid} was forgotten");
+    std::fs::remove_dir(&theirs).unwrap();
+
+    // While a volume is made, the removal of another waits before it
+    // gives anything back.
+    made(&world, first);
+    assert!(records_of(&world).contains(&record));
+    let (reached, at_step) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    *world.steps.before.lock().unwrap() = Some(Box::new(move |_| {
+        reached.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }));
+    let helper = &world.helper;
+    std::thread::scope(|scope| {
+        let making = scope.spawn(move || helper.volumes().unwrap().create(second, 1, false));
+        at_step.recv_timeout(Duration::from_secs(20)).unwrap();
+        let removing = scope.spawn(move || helper.volumes().unwrap().remove(first, &|| false));
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while dir.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let kept = records_of(&world).contains(&record);
+        go_on.send(()).unwrap();
+        assert!(making.join().unwrap().is_ok());
+        assert_eq!(removing.join().unwrap(), Ok(true));
+        assert!(kept, "the record went while a volume was made");
+    });
+    assert!(!records_of(&world).contains(&record));
+}
+
+/// A helper that was ended while it waited for a step leaves the step's
+/// unit: the next one stops it, and no unit of another kind or prefix.
+#[test]
+fn the_steps_an_earlier_helper_left_are_stopped() {
+    let world = volume_world();
+    let id = VolumeId::new();
+    let instance = InstanceId::new();
+    let step = format!("openseat-v-{id}.service");
+    let others = [
+        instance_unit(&instance),
+        format!("openseat-ns-t-v-{id}.service"),
+        "openseat-v-other.service".to_owned(),
+    ];
+    for unit in std::iter::once(&step).chain(&others) {
+        going(&world, unit, UnitState::Active);
+    }
+    assert_eq!(world.helper.sweep_volume_steps(), 1);
+    let mut left = world.systemd.units();
+    left.sort();
+    let mut kept = others.to_vec();
+    kept.sort();
+    assert_eq!(left, kept);
+    assert!(world.systemd.calls().contains(&Call::Stop(step.clone())));
+    assert!(
+        world
+            .events(Event::Done)
+            .iter()
+            .any(|r| r.subject.as_deref() == Some(step.as_str()))
+    );
+    assert_eq!(world.helper.sweep_volume_steps(), 0);
+}
+
 /// A record that no volume and no process holds, as a helper that was
 /// killed leaves it, does not use up the range.
 #[test]
@@ -9435,7 +10186,16 @@ fn a_left_record_of_a_group_is_dropped() {
         ),
     )
     .unwrap();
+    // A request that makes the directory of volumes itself knows no more:
+    // what was there may be on a file system that is not mounted.
     let id = VolumeId::new();
+    world.refused(
+        create(id, false),
+        HelperErrorCode::VolumeNoGid,
+        "every group",
+    );
+    assert_eq!(records_of(&world).len(), 6, "a record was dropped");
+    // Now the directory was there before the request.
     assert_eq!(made(&world, id).1, FIRST_GID);
     assert_eq!(records_of(&world).len(), 6);
 
