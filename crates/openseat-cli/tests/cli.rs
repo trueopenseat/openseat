@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Home, Mock, Recorded, Reply, TOKEN, archive_names, error, json, run};
+use openseat_types::api::admin::UploadedProgram;
 use openseat_types::api::auth::{
     PasswordChangeRequired, PasswordRequest, TokenRequest, TokenResponse,
 };
@@ -20,7 +21,7 @@ use openseat_types::api::spaces::{
     CreateSpace, Space, SpaceKind, SpaceState, SpaceSummary, UpdateSpace,
 };
 use openseat_types::api::users::User;
-use openseat_types::api::versions::Version;
+use openseat_types::api::versions::{Program, Version};
 use openseat_types::api::{ErrorBody, LogStream, Page, Phase, SseFrame, Timestamp};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, UserId, VersionId};
@@ -6169,4 +6170,530 @@ fn a_name_that_several_kinds_have_names_each_of_them() {
         .expect(2);
         assert!(ran.stderr.contains(says), "{ran:#?}");
     }
+}
+
+// ----- uploaded programs (RS6, P8) -----
+
+fn uploaded(sha256: &str, arch: &str, linking: &str, glibc: Option<&str>) -> Program {
+    Program::Uploaded {
+        sha256: sha256.into(),
+        size: 6_501_171,
+        arch: arch.into(),
+        linking: linking.into(),
+        glibc: glibc.map(Into::into),
+    }
+}
+
+fn a_version(number: u32, active: bool, program: Option<Program>) -> Version {
+    Version {
+        id: VersionId::new(),
+        number,
+        bundle_id: BundleId::new(),
+        active,
+        interpreter_version: None,
+        source: None,
+        trigger: Default::default(),
+        created_at: ts(),
+        backend: None,
+        image: None,
+        not_understood: None,
+        program,
+    }
+}
+
+/// The space `demo`, which serves the version `active` of `versions`; two of
+/// them are on a page.
+fn versions_mock(active: Option<u32>, versions: Vec<Version>) -> Mock {
+    Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo/versions") {
+            let first = r.query == "limit=200";
+            assert!(first || r.query == "limit=200&after=more", "{}", r.query);
+            let at = versions.len().min(2);
+            let (items, next) = match first {
+                true => (
+                    &versions[..at],
+                    (at < versions.len()).then(|| "more".into()),
+                ),
+                false => (&versions[at..], None),
+            };
+            let items = items.to_vec();
+            return json(200, &Page { items, next });
+        }
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return json(200, &space(1, active));
+        }
+        r.is("GET", "/api/v1/spaces/demo/instances")
+            .then(|| json(200, &Page::<()>::last(Vec::new())))
+            .flatten()
+    })
+}
+
+#[test]
+fn versions_and_status_say_where_the_program_came_from() {
+    let hash = "0123456789abcdef".repeat(4);
+    let built = |toolchain: Option<&str>| Program::Built {
+        toolchain: toolchain.map(Into::into),
+    };
+    let cases = [
+        (
+            Some(uploaded(&hash, "x86_64", "static", None)),
+            Some("uploaded, sha256 0123456789ab…, 6.2 MiB"),
+        ),
+        (Some(built(Some("1.97.0"))), Some("built, Rust 1.97.0")),
+        (
+            Some(built(None)),
+            Some("built, Rust of a version that is not known"),
+        ),
+        (
+            Some(Program::Unknown),
+            Some("of a kind that this `openseat` does not know"),
+        ),
+        // A version that runs with an interpreter.
+        (None, None),
+    ];
+    let home = Home::new();
+    // The newest version first; each is the active one in turn, also when
+    // it is not on the first page.
+    let count = u32::try_from(cases.len()).unwrap();
+    for (at, (program, says)) in cases.iter().enumerate() {
+        let versions: Vec<_> = (0..count)
+            .zip(&cases)
+            .map(|(i, (p, _))| a_version(count - i, i as usize == at, p.clone()))
+            .collect();
+        let active = versions[at].number;
+        let mock = versions_mock(Some(active), versions.clone());
+
+        let ran = run(home.signed_in(&mock).args(["status", "-s", "demo"]), "").expect(0);
+        let lines: Vec<_> = ran
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("program:"))
+            .collect();
+        let expected: Vec<_> = says.iter().map(|s| format!("program:  {s}")).collect();
+        assert_eq!(lines, expected, "{ran:#?}");
+        assert_eq!(ran.stderr, "", "{ran:#?}");
+
+        let ran = run(
+            home.signed_in(&mock)
+                .args(["status", "-s", "demo", "--json"]),
+            "",
+        )
+        .expect(0);
+        let shown: serde_json::Value = ran.parse();
+        assert_eq!(shown["program"], serde_json::to_value(program).unwrap());
+
+        let ran = run(home.signed_in(&mock).args(["versions", "-s", "demo"]), "").expect(0);
+        let mut lines = ran.stdout.lines();
+        let header = lines.next().unwrap();
+        let from = header.find("PROGRAM").expect(header);
+        for ((_, says), line) in cases.iter().zip(lines) {
+            let cell: String = line.chars().skip(from).collect();
+            assert_eq!(cell.split("  ").next(), Some(says.unwrap_or("-")), "{line}");
+        }
+
+        let ran = run(
+            home.signed_in(&mock)
+                .args(["versions", "-s", "demo", "--json"]),
+            "",
+        )
+        .expect(0);
+        assert_eq!(ran.parse::<Page<Version>>().items, versions);
+    }
+}
+
+/// A space without such a version has the table it always had.
+#[test]
+fn versions_without_a_program_have_no_column_for_it() {
+    let mock = versions_mock(Some(1), vec![a_version(1, true, None)]);
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["versions", "-s", "demo"]), "").expect(0);
+    let header: Vec<_> = ran
+        .stdout
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        header,
+        [
+            "VERSION",
+            "INTERPRETER",
+            "CREATED",
+            "BUNDLE",
+            "COMMIT",
+            "BY",
+            "BACKEND"
+        ]
+    );
+}
+
+#[test]
+fn status_goes_on_without_the_versions() {
+    let home = Home::new();
+    let status = |mock: &Mock| run(home.signed_in(mock).args(["status", "-s", "demo"]), "");
+
+    // Nothing is asked of a space that serves no version.
+    let mock = versions_mock(None, Vec::new());
+    assert_eq!(status(&mock).expect(0).stderr, "");
+    assert!(mock.calls("GET", "/api/v1/spaces/demo/versions").is_empty());
+
+    // Who may not list the versions, as who may not list the instances, is
+    // shown the rest. Any other failure is said: the space may bring one.
+    for (code, says) in [
+        (ErrorCode::AuthForbidden, ""),
+        (
+            ErrorCode::AccessUnchecked,
+            "warning: the versions of `demo` could not be read, so where its program came from is \
+             not known\n",
+        ),
+    ] {
+        let mock = Mock::start(move |r| {
+            if r.is("GET", "/api/v1/spaces/demo/versions") {
+                return error(code, "no");
+            }
+            if r.is("GET", "/api/v1/spaces/demo") {
+                return json(200, &space(1, Some(4)));
+            }
+            r.is("GET", "/api/v1/spaces/demo/instances")
+                .then(|| json(200, &Page::<()>::last(Vec::new())))
+                .flatten()
+        });
+        let ran = status(&mock).expect(0);
+        assert_eq!(ran.stderr, says, "{ran:#?}");
+        assert!(ran.stdout.contains("version:  4\n"), "{ran:#?}");
+        assert!(!ran.stdout.contains("program:"), "{ran:#?}");
+    }
+}
+
+fn serves(name: &str, program: Program, deployed_by: Option<&str>) -> UploadedProgram {
+    UploadedProgram {
+        space: name.parse().unwrap(),
+        version: 7,
+        program,
+        deployed_by: deployed_by.map(Into::into),
+        deployed_at: ts(),
+    }
+}
+
+/// A Hub whose list of uploaded programs is `items`, one on a page.
+fn binaries_mock(items: Vec<UploadedProgram>) -> Mock {
+    Mock::start(move |r| {
+        if !r.is("GET", "/api/v1/admin/binaries") {
+            return None;
+        }
+        let at = match r.query.strip_prefix("limit=200") {
+            Some("") => 0,
+            Some(after) => after.strip_prefix("&after=").unwrap().parse().unwrap(),
+            None => panic!("unexpected query {}", r.query),
+        };
+        let next = (at + 1 < items.len()).then(|| (at + 1).to_string());
+        let items = items.iter().skip(at).take(1).cloned().collect();
+        json(200, &Page { items, next })
+    })
+}
+
+#[test]
+fn admin_binaries_lists_spaces_with_their_programs() {
+    let home = Home::new();
+    let hash = "0123456789abcdef".repeat(4);
+    let items = vec![
+        serves(
+            "ingest",
+            uploaded(&hash, "x86_64", "dynamic", Some("2.34")),
+            Some("pub-owner"),
+        ),
+        // The account is gone.
+        serves("sales", uploaded(&hash, "x86_64", "static", None), None),
+        serves("spare", Program::Unknown, Some("mgr")),
+    ];
+    let mock = binaries_mock(items.clone());
+    let list = |args: &[&str]| {
+        let mut command = home.signed_in(&mock);
+        run(command.args(["admin", "binaries"]).args(args), "").expect(0)
+    };
+    let ran = list(&[]);
+    let rows: Vec<Vec<_>> = ran
+        .stdout
+        .lines()
+        .map(|l| {
+            l.split("  ")
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+                .collect()
+        })
+        .collect();
+    let program = "uploaded, sha256 0123456789ab…, 6.2 MiB";
+    let at = ts().to_string();
+    assert_eq!(
+        rows,
+        [
+            vec![
+                "SPACE",
+                "VERSION",
+                "PROGRAM",
+                "ARCH",
+                "LINKING",
+                "GLIBC",
+                "DEPLOYED BY",
+                "DEPLOYED"
+            ],
+            vec![
+                "ingest",
+                "7",
+                program,
+                "x86_64",
+                "dynamic",
+                "2.34",
+                "pub-owner",
+                &at
+            ],
+            vec!["sales", "7", program, "x86_64", "static", "-", "-", &at],
+            vec![
+                "spare",
+                "7",
+                "of a kind that this `openseat` does not know",
+                "-",
+                "-",
+                "-",
+                "mgr",
+                &at
+            ],
+        ],
+        "{ran:#?}"
+    );
+    // The whole hash is there for a program that compares it.
+    assert_eq!(
+        list(&["--json"]).parse::<Page<UploadedProgram>>().items,
+        items
+    );
+
+    let mock = binaries_mock(Vec::new());
+    let list = |args: &[&str]| {
+        let mut command = home.signed_in(&mock);
+        run(command.args(["admin", "binaries"]).args(args), "").expect(0)
+    };
+    assert_eq!(
+        list(&[]).stdout,
+        "No space serves an uploaded program, of those you may open.\n"
+    );
+    let page: Page<UploadedProgram> = list(&["--json"]).parse();
+    assert!(page.items.is_empty());
+}
+
+#[test]
+fn a_hub_older_than_uploaded_programs_says_so() {
+    let mock = Mock::start(|r| {
+        r.is("GET", "/api/v1/admin/binaries")
+            .then(|| {
+                error(
+                    ErrorCode::RequestNotFound,
+                    "The Hub has nothing at this address.",
+                )
+            })
+            .flatten()
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "binaries"]), "").expect(4);
+    assert!(
+        ran.stderr.contains("does not know uploaded programs"),
+        "{ran:#?}"
+    );
+}
+
+/// `admin status` names the spaces that serve an uploaded program while the
+/// switch is off (RS-29), says when they were not read, and is silent
+/// otherwise.
+#[test]
+fn admin_status_names_the_spaces_that_serve_while_switched_off() {
+    let status = |spaces: &[&str], unknown: &[&str]| {
+        let mut value = serde_json::json!({
+            "node": {"id": "local", "host": "hub", "platform": "linux"},
+            "backend": {"name": "main", "kind": "systemd", "protections": [], "ready": true},
+            "database": {"kind": "sqlite", "available": true, "schema_version": 1},
+            "versions": {"hub": "0.1.0", "api": ["v1"], "project_schema": [1], "plan": 1,
+                "uv": null, "renv": null},
+            "host_budget": {"instances": 0, "max_instances": 10, "memory": "0B",
+                "max_memory": null},
+            "content_mode": "subdomain",
+            "warnings": [],
+            "backends": [],
+        });
+        if !spaces.is_empty() {
+            value["uploaded_programs_switched_off"] = serde_json::json!(spaces);
+        }
+        if !unknown.is_empty() {
+            value["unknown"] = serde_json::json!(unknown);
+        }
+        value
+    };
+    let part = "uploaded_programs_switched_off";
+    let home = Home::new();
+    for (answer, says) in [
+        (status(&[], &[]), None),
+        (
+            status(&["ingest", "sales"], &[]),
+            Some(
+                "programs: note: `rust.allow_binary` is off, and these spaces serve an uploaded \
+                 program: ingest, sales. They go on, and may be restarted and configured. They \
+                 cannot be deployed with such a program, rolled back to one, rebuilt or moved \
+                 until it is on",
+            ),
+        ),
+        (
+            status(&[], &[part]),
+            Some(
+                "programs: UNKNOWN (which spaces serve an uploaded program while \
+                 `rust.allow_binary` is off was not read)",
+            ),
+        ),
+    ] {
+        let sent = answer.clone();
+        let mock = Mock::start(move |r| {
+            r.is("GET", "/api/v1/admin/status")
+                .then(|| json(200, &answer))
+                .flatten()
+        });
+        let ran = run(home.signed_in(&mock).args(["admin", "status"]), "").expect(0);
+        let lines: Vec<_> = ran
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("programs:") || l.contains("allow_binary"))
+            .collect();
+        assert_eq!(lines, Vec::from_iter(says), "{ran:#?}");
+
+        let ran = run(
+            home.signed_in(&mock).args(["admin", "status", "--json"]),
+            "",
+        )
+        .expect(0);
+        let shown: serde_json::Value = ran.parse();
+        assert_eq!(shown.get(part), sent.get(part));
+    }
+}
+
+#[test]
+fn a_programs_texts_cannot_steer_the_terminal() {
+    let text = "a\u{1b}[31mb\nx: c\u{202e}d";
+    let shown = "a [31mb x: c d";
+    let home = Home::new();
+
+    let program = uploaded(text, text, text, Some(text));
+    let mock = binaries_mock(vec![serves("sales", program.clone(), Some(text))]);
+    let ran = run(home.signed_in(&mock).args(["admin", "binaries"]), "").expect(0);
+    assert_eq!(ran.stdout.lines().count(), 2, "{ran:#?}");
+    // The architecture, the linking, the glibc and the account; twelve
+    // characters of the hash.
+    assert_eq!(ran.stdout.matches(shown).count(), 4, "{ran:#?}");
+    assert!(ran.stdout.contains("sha256 a [31mb x: c…,"), "{ran:#?}");
+    assert!(!ran.all().contains(['\u{1b}', '\u{202e}']), "{ran:#?}");
+
+    let built = Program::Built {
+        toolchain: Some(text.into()),
+    };
+    for (program, says) in [
+        (program, "uploaded, sha256 a [31mb x: c…, 6.2 MiB"),
+        (built, "built, Rust a [31mb x: c d"),
+    ] {
+        let mock = versions_mock(Some(1), vec![a_version(1, true, Some(program))]);
+        for command in ["status", "versions"] {
+            let ran = run(home.signed_in(&mock).args([command, "-s", "demo"]), "").expect(0);
+            assert!(ran.stdout.contains(says), "{ran:#?}");
+            assert!(!ran.all().contains(['\u{1b}', '\u{202e}']), "{ran:#?}");
+        }
+    }
+}
+
+/// A refusal at the request ends as the other refusals that are no `auth.*`
+/// error, with the Hub's text of what to change.
+#[test]
+fn a_refused_program_is_shown_with_what_to_change() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let bundle_id = BundleId::new();
+    for (code, message) in [
+        (
+            ErrorCode::BinaryNotAllowed,
+            "an uploaded program may not be put into service: the token of this request does not \
+             cover `space.deploy_binary` in the space `demo`. Use a token that does, or deploy \
+             the source",
+        ),
+        // Refused for a setting that the space keeps: the file is not at
+        // fault, and nothing says that it is.
+        (
+            ErrorCode::SettingsInvalid,
+            "`[launch] command` must begin with `{env}/bin/hello`. This is one of the space's own \
+             settings, which this deployment keeps, and they do not go with this version: change \
+             them with `openseat settings set`, or deploy without keeping them",
+        ),
+    ] {
+        let mock = Mock::start(move |r| {
+            if r.is("GET", "/api/v1/spaces/demo") {
+                return json(200, &space(1, Some(4)));
+            }
+            if r.is("POST", "/api/v1/spaces/demo/bundles") {
+                let bundle = Bundle {
+                    id: bundle_id,
+                    content_hash: "ab".repeat(32),
+                    existing: false,
+                };
+                return json(201, &bundle);
+            }
+            if r.is("POST", "/api/v1/spaces/demo/deployments")
+                || r.is("POST", "/api/v1/spaces/demo/versions/3/activate")
+            {
+                return error(code, message);
+            }
+            None
+        });
+        for args in [
+            &["deploy", "--keep-settings"][..],
+            &["rollback", "3", "-s", "demo"],
+        ] {
+            let mut command = home.signed_in(&mock);
+            let ran = run(command.args(args).current_dir(&dir), "").expect(1);
+            assert!(
+                ran.stderr
+                    .starts_with(&format!("error: {code}: {message}\n")),
+                "{ran:#?}"
+            );
+            assert!(
+                ran.stderr
+                    .contains("  fault: caller (the request needs a change)\n"),
+                "{ran:#?}"
+            );
+            assert!(!ran.stderr.contains("  next:"), "{ran:#?}");
+        }
+    }
+}
+
+/// The definition of a content type that starts another file than the
+/// program it brings: the publisher is told who can correct it.
+#[test]
+fn a_fault_of_a_content_type_names_who_corrects_it() {
+    let end = ResultEvent {
+        state: DeploymentState::Failed,
+        error: Some(
+            Error::new(
+                ErrorCode::PlanScriptError,
+                "the content type `acme` brings the program `dist/hello` and its command starts \
+                 something else.",
+            )
+            .into(),
+        ),
+    };
+    let result = end.clone();
+    let mock = deploy_mock(true, end, move |_, _| {
+        Reply::Sse(frames(&[DeploymentLogEvent::Result(result.clone())], false))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+    assert!(
+        ran.stderr.contains(
+            "  next:  The content type's definition is at fault, not your project: give this \
+             message to the server's operator.\n"
+        ),
+        "{ran:#?}"
+    );
 }

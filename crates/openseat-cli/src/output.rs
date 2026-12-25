@@ -114,6 +114,9 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
         }
         ErrorCode::PlanUnknownType => "See the installed types with `openseat content-types list`.",
         ErrorCode::PlanInvalidProjectFile => "Correct openseat.toml and deploy again.",
+        ErrorCode::PlanScriptError => {
+            "The content type's definition is at fault, not your project: give this message to the server's operator."
+        }
         ErrorCode::PlanLockfileMissing => {
             "Add a lockfile: `uv lock` for Python, `renv::snapshot()` for R."
         }

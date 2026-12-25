@@ -347,6 +347,11 @@ space without a type says so.
 It also shows the backend the space is on, on a Hub of stage 4, and says
 so when that backend is no longer in the server's configuration.
 
+For a version without an interpreter it shows where the program came from,
+to who may list the versions: `program:  built, Rust 1.97.0` when the Hub
+built it, or `program:  uploaded, sha256 0123456789ab…, 6.2 MiB` when its
+publisher brought it. With `--json` it is in `program`, with the whole hash.
+
 ### `openseat logs`
 
 Print what a space's instances wrote.
@@ -376,7 +381,9 @@ with their reason codes, and changes.
 List the versions of a space: for each, the commit it was fetched from, if
 any, and `BY`, `request` for a deployment a person asked for or `follow`
 for one that following a branch made. `BACKEND` is the backend the
-version was built on. A version built on another backend than the
+version was built on. `PROGRAM` says where the program of a version without
+an interpreter came from, as in [`openseat status`](#openseat-status); the
+column is there when a version of the list has one. A version built on another backend than the
 space's is marked with `*`: it cannot be activated (`backend.mismatch`),
 so deploy the space again instead.
 
@@ -776,7 +783,8 @@ as one a newer release made. It cannot be set (`role.not_found`).
 | `admin tokens show <ID>` | As `tokens show`, for any user's token. |
 | `admin tokens create --label <LABEL> --scope <ENTRY> [--user <NAME>] [--expires <TIME>]` | Create a token, for yourself or another user. `--scope` is an entry as in [`openseat tokens`](#openseat-tokens), and may be repeated; for another user it is checked against that user's account. `--expires` is a time or a duration from now. The value is printed once. A token for Posit Connect's clients is made only by its user, with `openseat tokens create --connect`. |
 | `admin tokens revoke <ID>` | Revoke a token by its id. |
-| `admin status` | The node, backend, protections, database, versions and host budget, and each environment held because it could not be put right (`held:`). A part the Hub did not read (the gate of `hub.lock` is shut, or a read of the database or the data directory did not answer in 2 s) is shown `UNKNOWN`, and a `warning:` line says why. |
+| `admin status` | The node, backend, protections, database, versions and host budget, and each environment held because it could not be put right (`held:`). A part the Hub did not read (the gate of `hub.lock` is shut, or a read of the database or the data directory did not answer in 2 s) is shown `UNKNOWN`, and a `warning:` line says why. A `programs:` line names the spaces that serve an uploaded program while [`rust.allow_binary`](./configuration.md#rust) is off, of those you may open. |
+| `admin binaries` | The spaces that serve a program their publisher uploaded, whatever `rust.allow_binary` says now, of those you may open. Columns: `SPACE VERSION PROGRAM ARCH LINKING GLIBC DEPLOYED BY DEPLOYED`. `GLIBC` is the lowest version the program asks for, `-` for a static one. `DEPLOYED BY` is `-` when the account or the record of the deployment is gone. `PROGRAM` has the first 12 characters of the SHA-256; `--json` has all of it. Needs `server.status.read`. |
 | `admin backends` | The backends: kind, state, how many spaces and instances, and who may deploy to each. A backend the database records and the configuration no longer has is shown as `missing`. It answers also when the database or the data directory does not: a part that was not read within 2 seconds, or while the gate of `hub.lock` is shut, is shown as unknown and named as `NOT READ` with the reason, never as absent; when the database was not read, the list may lack `missing` entries, and says so. |
 | `admin backends open\|close\|stop <NAME>` | Change a backend's state. `close`: it takes no new space, and its spaces go on; the default backend cannot be closed (`backend.is_default`). `stop`: its instances and runs under way are stopped, and its spaces are unavailable (`backend.stopped`). `open`: it takes new spaces again and its spaces start again. See [configuration.md](./configuration.md#backend-states). |
 | `admin mail test <ADDRESS>` | Send one mail to the address now, without the outbox, and print the server's answer or the error. Ends with exit code 1 when the mail was not sent. See [mail.md](./mail.md). |

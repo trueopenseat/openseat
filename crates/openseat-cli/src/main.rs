@@ -201,4 +201,25 @@ mod tests {
         written.sort();
         assert_eq!(written, real);
     }
+    /// The reference names each command under `openseat admin`.
+    #[test]
+    fn the_command_reference_has_the_admin_commands() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let admin = cli.find_subcommand("admin").unwrap();
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md"),
+        )
+        .unwrap();
+        let missing: Vec<_> = admin
+            .get_subcommands()
+            .map(|c| format!("| `admin {}", c.get_name()))
+            .filter(|row| {
+                !text
+                    .match_indices(row.as_str())
+                    .any(|(at, _)| text[at + row.len()..].starts_with([' ', '`']))
+            })
+            .collect();
+        assert_eq!(missing, Vec::<String>::new());
+    }
 }
