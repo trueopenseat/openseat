@@ -854,6 +854,135 @@ fn groups_follow_the_provider_at_the_next_sign_in_and_a_missing_claim_changes_no
     );
 }
 
+/// The token a person signed in to `browser` approves for a command line.
+/// One with `admin` is approved by a new sign-in at the provider as `sub`.
+fn approved_token(world: &World, browser: &mut Browser, scopes: Option<&str>, sub: &str) -> String {
+    let (device_code, user_code) = world.device_start(scopes);
+    let mut reply = browser.post(
+        "/auth/device",
+        &[("user_code", &user_code), ("action", "approve")],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    if let Some((_, rest)) = reply.text().split_once("<a class=\"choice\" href=\"") {
+        let address = rest.split_once('"').unwrap().0.replace("&amp;", "&");
+        let callback = browser.at_provider(&address, sub);
+        reply = browser.get(&callback);
+    }
+    assert!(
+        reply.text().contains("The sign-in is approved"),
+        "{}",
+        reply.text()
+    );
+    world.clock.0.fetch_add(6_000, Ordering::Relaxed);
+    let poll = world.device_poll(&device_code);
+    assert_eq!(poll.status, 200, "{}", poll.text());
+    poll.json()["token"].as_str().unwrap().to_owned()
+}
+
+/// Journey CUJ-R2 of the roles design: the operator maps the provider's
+/// group to one of the Hub, an administrator gives that group a role, and
+/// who is in the provider's group has the role from their first sign-in to
+/// the first one after they left it.
+#[test]
+fn members_of_a_providers_group_publish_until_the_sign_in_after_they_leave_it() {
+    let world = World::start_with("", |issuer, secret| {
+        oidc_provider("corp", issuer, secret)
+            .replace("[\"data-team\"]", "\"always\"")
+            .replace(
+                "\"data-team\" = \"analysts\"",
+                "\"data-publishers\" = \"publishers\"",
+            )
+    });
+    // The first sign-in makes the groups of the map, and an administrator
+    // gives one a role.
+    world.idp.person(Person::new("sub-bob", 1003, "bob", &[]));
+    assert_eq!(world.browser().sign_in("corp", "sub-bob").status, 303);
+    world
+        .admin_cli(&["admin", "groups", "role", "publishers", "publisher"])
+        .ok();
+
+    let ada = |groups: &[&str]| Person::new("sub-ada", 1001, "ada", groups);
+    world.idp.person(ada(&["data-publishers"]));
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    let user = world.user("ada").json();
+    assert_eq!(user["role"], "viewer");
+    assert_eq!(
+        user["roles"],
+        serde_json::json!([
+            {"name": "viewer", "via": "direct"},
+            {"name": "publisher", "via": "group:publishers"}
+        ])
+    );
+    let token = approved_token(&world, &mut browser, None, "sub-ada");
+    let create = |name: &str| {
+        let body = format!("{{\"name\":\"{name}\",\"type\":\"fastapi\"}}");
+        world.api("POST", "/api/v1/spaces", Some(&token), Some(&body))
+    };
+    let made = create("first");
+    assert_eq!(made.status, 201, "{}", made.text());
+
+    // Removed at the provider: nothing changes until the next sign-in, and
+    // then the same token makes no more spaces.
+    world.idp.person(ada(&[]));
+    let made = create("second");
+    assert_eq!(made.status, 201, "{}", made.text());
+    assert_eq!(world.browser().sign_in("corp", "sub-ada").status, 303);
+    let refused = create("third");
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "auth.forbidden");
+    let user = world.user("ada").json();
+    assert_eq!(user["groups"], serde_json::json!([]));
+    assert_eq!(
+        user["roles"],
+        serde_json::json!([{"name": "viewer", "via": "direct"}])
+    );
+}
+
+/// A provider may take `admin` away from the only account that holds it
+/// through a group: its sign-in goes on, and the administrator who holds
+/// the role directly is left.
+#[test]
+fn a_provider_that_drops_the_only_administrator_by_a_group_leaves_the_direct_one() {
+    let world = World::start_with("groups_may_hold_admin = true\n", |issuer, secret| {
+        oidc_provider("corp", issuer, secret)
+    });
+    world.idp.person(ada());
+    let mut browser = world.browser();
+    assert_eq!(browser.sign_in("corp", "sub-ada").status, 303);
+    world
+        .admin_cli(&["admin", "groups", "role", "traders", "admin"])
+        .ok();
+    let token = approved_token(&world, &mut browser, Some(WITH_ADMIN), "sub-ada");
+    let events = |token: &str| world.api("GET", "/api/v1/events", Some(token), None);
+    let read = events(&token);
+    assert_eq!(read.status, 200, "{}", read.text());
+
+    world
+        .idp
+        .person(Person::new("sub-ada", 1001, "ada", &["data-team"]));
+    let mut again = world.browser();
+    assert_eq!(again.sign_in("corp", "sub-ada").status, 303);
+    assert_eq!(again.signed_in_as().as_deref(), Some("ada"));
+    assert_eq!(world.groups_of("ada"), ["analysts"]);
+    assert_eq!(
+        world.user("ada").json()["roles"],
+        serde_json::json!([{"name": "viewer", "via": "direct"}])
+    );
+    let refused = events(&token);
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "auth.forbidden");
+
+    // The direct administrator is as before.
+    let admin = world.user("admin").json();
+    assert_eq!(
+        admin["roles"],
+        serde_json::json!([{"name": "admin", "via": "direct"}])
+    );
+    let read = events(&world.admin);
+    assert_eq!(read.status, 200, "{}", read.text());
+}
+
 #[test]
 fn a_callback_with_a_wrong_or_reused_state_is_refused() {
     let world = World::start();
