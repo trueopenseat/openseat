@@ -3,7 +3,8 @@
 //! a client asks each for a page every 100 ms.
 //!
 //! Needs uv on the `PATH`, Python at `/usr/local/bin/python3`, and a
-//! network that reaches `pypi.org` and `files.pythonhosted.org`.
+//! network that reaches `pypi.org` and `files.pythonhosted.org`. The last
+//! test, of an uploaded program, builds nothing and needs no network.
 //!
 //! Part of the neutral suite: with `OPENSEAT_TEST_BACKEND=systemd` it runs
 //! on the systemd backend (`scripts/host-tests.sh neutral`).
@@ -225,4 +226,95 @@ fn a_rebuild_takes_only_spaces_its_credential_opens() {
     let empty = start(&none, serde_json::json!({"all": true}));
     assert_eq!(empty.status, 202, "{}", empty.text());
     assert_eq!(shown(&token, &id_of(&empty)), Vec::<String>::new());
+}
+
+/// A rebuild asks whether the account that started it may put an uploaded
+/// program into service, and not the space's owner, who may (RS-38).
+#[test]
+fn a_rebuild_skips_a_program_its_starter_may_not_deploy() {
+    if common::left_out_on_podman(
+        "the uploaded program: this kind runs none until its own piece",
+        "RS-32",
+    ) {
+        return;
+    }
+    let mut hub = Hub::new();
+    hub.allow_uploads(true);
+    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    hub.start();
+    hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
+        .ok();
+    let token = hub.token("admin");
+    let make_role = |body: serde_json::Value| {
+        let made = hub.api(
+            "POST",
+            "/api/v1/roles",
+            Some(&token),
+            Some(&body.to_string()),
+        );
+        assert_eq!(made.status, 201, "{}", made.text());
+    };
+    make_role(serde_json::json!({
+        "kind": "space", "name": "binary-deployer",
+        "permissions": ["space.open", "space.deploy", "space.deploy_binary"],
+    }));
+    // Its reach bounds what an access rule can give its holder.
+    make_role(serde_json::json!({
+        "kind": "server", "name": "rebuilder", "reach": "binary-deployer",
+        "permissions": ["server.rebuilds.manage"],
+    }));
+    hub.add_account(&token, "starter", "rebuilder");
+    // The rebuild needs a sign-in with `--admin`, as every such act.
+    hub.login("starter", "starter", ADMIN_PASSWORD, None, true)
+        .ok();
+
+    // The administrator owns the space and brings the program.
+    let space = "finished";
+    let program = common::finished_program("");
+    let dir = common::finished_project(&hub, space, "script-rust", &program);
+    hub.cli("admin", Some(&dir), &["deploy"], None).ok();
+    let is_now = |role: &str| {
+        let grant = [
+            "access", "grant", "--user", "starter", "--role", role, "--space", space,
+        ];
+        hub.cli("admin", None, &grant, None).ok();
+    };
+    let rebuild = || {
+        let started = hub.api(
+            "POST",
+            "/api/v1/admin/rebuilds",
+            Some(&hub.token("starter")),
+            Some(&serde_json::json!({ "spaces": [space] }).to_string()),
+        );
+        assert_eq!(started.status, 202, "{}", started.text());
+        let id = started.json()["id"].as_str().unwrap().to_owned();
+        hub.wait_for("the rebuild to end", Duration::from_secs(120), || {
+            let path = format!("/api/v1/admin/rebuilds/{id}");
+            let body = hub.api("GET", &path, Some(&token), None).json();
+            (body["state"] != "running").then(|| body["spaces"][0].clone())
+        })
+    };
+    let newest = || {
+        let path = format!("/api/v1/spaces/{space}/versions");
+        hub.api("GET", &path, Some(&token), None).json()["items"][0].clone()
+    };
+
+    is_now("collaborator");
+    let skipped = rebuild();
+    assert_eq!(skipped["state"], "skipped", "{skipped}");
+    let reason = skipped["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("lacks the permission `space.deploy_binary`"),
+        "{reason}"
+    );
+    assert_eq!(newest()["number"], 1);
+
+    // With the permission the same person rebuilds it: the same program.
+    is_now("binary-deployer");
+    let rebuilt = rebuild();
+    assert_eq!(rebuilt["state"], "succeeded", "{rebuilt}");
+    let version = newest();
+    assert_eq!(version["number"], 2, "{version}");
+    assert_eq!(version["program"]["sha256"], common::sha256(&program));
+    common::delete_spaces(&mut hub);
 }

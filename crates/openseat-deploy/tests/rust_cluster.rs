@@ -1,6 +1,7 @@
 //! A Rust deployment waits until every member of the cluster knows the
 //! kind (RS-36): while a member of an earlier release is live, the plan of
-//! a `rust_cargo` environment is refused with `plan.cluster_mixed`.
+//! a `rust_cargo` environment is refused with `plan.cluster_mixed`. An
+//! uploaded program waits for a later release than a build does (D1).
 
 mod common;
 
@@ -10,7 +11,7 @@ use openseat_types::api::Phase;
 use openseat_types::api::deployments::DeploymentLogEvent;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::SpaceId;
-use openseat_types::release::{RUST_KINDS_SERIAL, SERIAL};
+use openseat_types::release::{PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL, SERIAL};
 
 const CARGO_TOML: &str = include_str!("../../../tests/fixtures/rust-std/Cargo.toml");
 const CARGO_LOCK: &str = include_str!("../../../tests/fixtures/rust-std/Cargo.lock");
@@ -63,6 +64,22 @@ fn older_serial() -> u32 {
         .expect("a release before the one that knows Rust has a serial")
 }
 
+/// Joins members, by id and name, and then gives them the serial of
+/// [`older_serial`]: a database of this release may refuse the join of one so
+/// far behind, and what is tested is the plan beside one that is there.
+async fn join_older(hub: &Hub, members: &[(&str, &str)]) {
+    for (id, name) in members {
+        join_member_as(&hub.store.inner, id, name, false).await;
+    }
+    let serial = older_serial();
+    for (id, _) in members {
+        hub.on_the_database(&format!(
+            "UPDATE nodes SET release_serial = {serial} WHERE id = '{id}'"
+        ))
+        .await;
+    }
+}
+
 /// Puts the members in a state, whatever a join made of them.
 async fn set_state(hub: &Hub, ids: &[&str], state: &str) {
     for id in ids {
@@ -97,7 +114,7 @@ async fn a_rust_deployment_is_refused_while_an_older_member_is_live() {
     let hub = Hub::new().await;
     let space = rust_space(&hub, "native", "rust").await;
     // A member of the release before the one that knows the kind.
-    join_member_of_serial(&hub.store.inner, "old-1", "old", false, older_serial()).await;
+    join_older(&hub, &[("old-1", "old")]).await;
 
     let starts = hub.starts();
     let (code, message) = refusal(&hub, space).await.expect("refused");
@@ -145,8 +162,7 @@ async fn a_rust_deployment_is_refused_while_an_older_member_is_live() {
 async fn several_older_members_are_named_and_a_job_is_refused_too() {
     let hub = Hub::new().await;
     let job = rust_space(&hub, "report", "script-rust").await;
-    join_member_of_serial(&hub.store.inner, "old-a", "alpha", false, older_serial()).await;
-    join_member_of_serial(&hub.store.inner, "old-b", "beta", false, older_serial()).await;
+    join_older(&hub, &[("old-a", "alpha"), ("old-b", "beta")]).await;
     // A member that does not beat is declared gone by the next join; the
     // test needs both to be live.
     set_state(&hub, &["old-a", "old-b"], "active").await;
@@ -168,8 +184,7 @@ async fn several_older_members_are_named_and_a_job_is_refused_too() {
 async fn only_a_member_that_is_not_ended_counts() {
     let hub = Hub::new().await;
     let space = rust_space(&hub, "native", "rust").await;
-    join_member_of_serial(&hub.store.inner, "old-d", "drained", false, older_serial()).await;
-    join_member_of_serial(&hub.store.inner, "old-g", "gone", false, older_serial()).await;
+    join_older(&hub, &[("old-d", "drained"), ("old-g", "gone")]).await;
     set_state(&hub, &["old-d", "old-g"], "active").await;
     // Draining is not ended: the node still runs what it has.
     set_state(&hub, &["old-d"], "draining").await;
@@ -212,7 +227,7 @@ async fn a_rollback_to_a_rust_version_is_refused_while_an_older_member_is_live()
         let ended = hub.finish(begun.id).await;
         assert_eq!(ended.error_code, None, "{ended:?}");
     }
-    join_member_of_serial(&hub.store.inner, "old-1", "old", false, older_serial()).await;
+    join_older(&hub, &[("old-1", "old")]).await;
     let error = hub
         .deployer
         .activate_version(
@@ -243,4 +258,32 @@ async fn a_rollback_to_a_rust_version_is_refused_while_an_older_member_is_live()
         .await
         .unwrap();
     hub.finish_change(&change).await;
+}
+
+/// A member that builds Rust, and is of the release before uploaded
+/// programs, keeps an uploaded program out and nothing else: the kinds have
+/// a serial each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_builds_rust_and_knows_no_uploaded_program_stops_only_those() {
+    let mut config = config();
+    config.rust.allow_binary = true;
+    let hub = Hub::with(config).await;
+    hub.deployer
+        .set_may_deploy_binary(openseat_deploy::allow_binaries());
+    let older = PREBUILT_KINDS_SERIAL - 1;
+    assert!(older >= RUST_KINDS_SERIAL, "the older member builds Rust");
+    join_member_of_serial(&hub.store.inner, "old-1", "old", false, older).await;
+
+    let built = rust_space(&hub, "native", "rust").await;
+    assert_eq!(refusal(&hub, built).await, None);
+
+    let uploaded = rust_space(&hub, "finished", "rust").await;
+    let project = PROJECT.replace("native", "finished") + "\n[runtime]\nbinary = \"dist/hello\"\n";
+    let files = [("openseat.toml", project.as_str()), ("dist/hello", "text")];
+    let (code, message) = refusal_of(&hub, uploaded, &files).await.expect("refused");
+    assert_eq!(code, ErrorCode::PlanClusterMixed, "{message}");
+    assert!(
+        message.contains("node `old` runs a release that does not know uploaded programs"),
+        "{message}"
+    );
 }

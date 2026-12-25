@@ -15,12 +15,15 @@
 //! `/usr/local/bin/python3`; without them each test writes one line and
 //! passes.
 //!
-//! The last three tests are of a member of the serial before galaxies,
+//! Three tests are of a member of the serial before galaxies,
 //! which does not run a galaxy's space (GX0), beside one of the serial that
 //! has them. Both are this build, so the older one knows the schema of
 //! galaxies too: these tests show what a build that runs no galaxy's space
 //! does with one, not that a build without migration 40 starts on it. The
 //! store's `testing_galaxies` gives a space to a galaxy.
+//!
+//! The last test is of a member of the serial before uploaded programs
+//! (RS6), and of the operator's switch for them in a running cluster.
 
 #[path = "common/cluster.rs"]
 mod cluster;
@@ -668,4 +671,119 @@ fn an_older_node_drains_and_is_upgraded_beside_a_run_it_left_for_the_newer() {
         std::fs::read_to_string(&lines).unwrap() == "+\n-\n"
     });
     no_node_calls_anything_corrupt(&cluster);
+}
+
+// ---------------------------------------------------------------------
+// Beside a release without uploaded programs.
+
+/// The serials of the release before the one that takes uploaded programs,
+/// and of that one.
+const WITH_UPLOADS: u32 = openseat_types::release::PREBUILT_KINDS_SERIAL;
+const WITHOUT_UPLOADS: u32 = WITH_UPLOADS - 1;
+
+/// RS-36, RS-37, D1 and D6. A node of the release with uploaded programs
+/// joins the one before while the switch `rust.allow_binary` is at its
+/// default. A node with the switch on is refused while the other has it off,
+/// so it is turned on with every node stopped (`docs/cluster.md`). While
+/// the older node is there, no uploaded program is deployed and no role gets
+/// the permission; both are taken once it has left.
+#[test]
+fn an_older_member_keeps_a_binary_out() {
+    let Some(cluster) = nodes_of("an_older_member_keeps_a_binary_out", 2) else {
+        return;
+    };
+    let (older, newer) = (cluster.node(0), cluster.node(1));
+    older.set_env("OPENSEAT_TEST_SERIAL", &WITHOUT_UPLOADS.to_string());
+    newer.set_env("OPENSEAT_TEST_SERIAL", &WITH_UPLOADS.to_string());
+    let active = |index: usize| {
+        let name = format!("n{index}");
+        eventually(
+            &format!("node {name} active"),
+            Duration::from_secs(90),
+            || live_state(&cluster, &name) == "active",
+        );
+    };
+    let token = cluster.first_admin(0);
+    active(0);
+    newer.start();
+    active(1);
+
+    // The switch cannot be turned on one node after the other.
+    let switch_on = |node: &cluster::Node| {
+        let config = std::fs::read_to_string(node.config_path()).unwrap();
+        let config = format!("{config}\n[rust]\nallow_binary = true\n");
+        std::fs::write(node.config_path(), config).unwrap();
+    };
+    newer.stop_clean();
+    switch_on(newer);
+    newer.launch();
+    let ended = newer
+        .ended_within(Duration::from_secs(120))
+        .expect("a node with another switch is refused");
+    assert!(!ended.success(), "ended with {ended}");
+    let log = newer.log();
+    assert!(log.contains("node.mismatch"), "{log}");
+    assert!(log.contains("rust.binary"), "{log}");
+    assert_eq!(live_state(&cluster, "n0"), "active");
+
+    // With every node stopped it can: the first one that starts sets it.
+    older.stop_clean();
+    switch_on(older);
+    older.start();
+    active(0);
+    newer.start();
+    active(1);
+
+    // The administrator works at the newer node.
+    cluster
+        .login(
+            &newer.url(),
+            "newer",
+            "admin",
+            common::ADMIN_PASSWORD,
+            None,
+            true,
+        )
+        .ok();
+    let dir = content::project_of(&cluster, "finished");
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    std::fs::write(dir.join(common::FINISHED), common::finished_program("")).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        common::finished_project_file("finished", "script-rust"),
+    )
+    .unwrap();
+    let deploy = || cluster.cli("newer", Some(&dir), &["deploy"], None);
+    let make_role = || {
+        newer.api().request(
+            "POST",
+            "/api/v1/roles",
+            Some(&token),
+            Some(
+                r#"{"kind":"space","name":"binary-deployer",
+                    "permissions":["space.open","space.deploy","space.deploy_binary"]}"#,
+            ),
+        )
+    };
+    let refused = deploy();
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    for expected in [
+        "plan.cluster_mixed",
+        "node `n0` runs a release that does not know uploaded programs",
+    ] {
+        assert!(refused.all().contains(expected), "{}", refused.all());
+    }
+    let refused = make_role();
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(refused.json()["code"], "role.cluster_mixed");
+
+    // The older node leaves: both are taken.
+    older.stop_clean();
+    deploy().ok();
+    let made = make_role();
+    assert_eq!(made.status, 201, "{}", made.text());
+    let listed = cluster
+        .cli("newer", None, &["admin", "binaries"], None)
+        .ok();
+    assert!(listed.stdout.contains("finished"), "{}", listed.stdout);
 }

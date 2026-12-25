@@ -889,6 +889,32 @@ the program by other means, set the same mode: the helper starts no unit
 with a volume of a hard quota while others than root may read its program,
 and the error says so.
 
+### Uploaded programs (RS6)
+
+Nothing changes for an installation that does nothing: `rust.allow_binary` is
+`false`, and no uploaded program is taken while it is. The roles `owner` and
+`admin` hold the new permission `space.deploy_binary`, and the token words
+`deploy` and `deploy:<space>` cover it. A role that an administrator made is
+not changed. To take finished programs:
+
+1.  Upgrade every node first. While a node of an older release is alive,
+    a deployment of an uploaded program is refused with
+    [`plan.cluster_mixed`](./troubleshooting.md#plancluster_mixed). A role
+    that gains `space.deploy_binary`, and a token entry that names it, are
+    refused with [`role.cluster_mixed`](./troubleshooting.md#rolecluster_mixed).
+2.  Then write [`[rust]`](./configuration.md#rust) with `allow_binary = true`.
+    In a cluster this needs every node stopped once: see
+    [Changing the table `[rust]`](./cluster.md#changing-the-table-rust). An
+    older release does not know the table and does not start with it, so take
+    it out of the configuration before you go back.
+3.  Give the permission to whom it is meant for, by a space role that holds
+    `space.deploy` and `space.deploy_binary`.
+
+After an upgrade of the host's system a space that serves an uploaded program
+needs a rebuild, as others do. While the switch is off that rebuild is refused,
+so the space may stay down until the switch is on again or its source is
+deployed. `openseat-hub check` names these spaces.
+
 ## A rolling upgrade across one release (stage 5, piece 5.2e2)
 
 A cluster is upgraded one node at a time, and across one release only:

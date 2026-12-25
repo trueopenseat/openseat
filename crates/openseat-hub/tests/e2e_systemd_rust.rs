@@ -199,6 +199,24 @@ fn judge_stop(shown: &Snapshot, log: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a program that says nothing of SIGTERM ended on it, and was not
+/// killed after the time a unit is given. `took` is the time from the last
+/// look at which the unit was active to the first at which it was over.
+fn judge_silent_stop(shown: &Snapshot, took: Duration) -> Result<(), String> {
+    let limit = openseat_types::helper_protocol::UNIT_STOP_TIME;
+    if shown.result == "timeout" || shown.exit_status == "9" {
+        return Err(format!(
+            "the program was killed, not ended by SIGTERM: {shown:?}"
+        ));
+    }
+    if took >= limit {
+        return Err(format!(
+            "the unit took {took:?} to stop, and is killed after {limit:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// What an instance wrote, from its log file in the helper's data directory.
 fn instance_log_of(data_dir: &std::path::Path, instance: &str) -> String {
     std::fs::read_to_string(
@@ -252,6 +270,26 @@ mod judging {
         let mut late = clean();
         late.stopped = late.stopping + 2_500_000;
         assert!(judge_stop(&late, &ended).is_err());
+    }
+
+    #[test]
+    fn a_silent_program_that_is_killed_does_not_pass() {
+        let limit = openseat_types::helper_protocol::UNIT_STOP_TIME;
+        let soon = limit / 4;
+        let mut term = clean();
+        term.exit_code = "2".into();
+        term.exit_status = "15".into();
+        for shown in [Snapshot::default(), clean(), term.clone()] {
+            judge_silent_stop(&shown, soon).unwrap();
+            // Killed, with no look that caught why: the time says it.
+            assert!(judge_silent_stop(&shown, limit).is_err());
+        }
+        let mut killed = term.clone();
+        killed.exit_status = "9".into();
+        assert!(judge_silent_stop(&killed, soon).is_err());
+        let mut timeout = term;
+        timeout.result = "timeout".into();
+        assert!(judge_silent_stop(&timeout, soon).is_err());
     }
 }
 
@@ -444,28 +482,15 @@ fn rust_axum_is_served_on_systemd_and_ends_on_sigterm() {
     assert_eq!(get(&hub, space, "/").text(), "hello again");
 }
 
-#[test]
-fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
-    let Some(toolchain) = on_host("rust_std_runs_as_the_spaces_user_without_the_toolchain") else {
-        return;
-    };
+/// Asserts that the unit's user is the space's: the owner of the space's
+/// data directory in the helper's data directory, a user of the range that
+/// is neither root nor the Hub's.
+fn runs_as_the_spaces_user(hub: &Hub, space: &str, unit: &str) {
     let host = common::host_config();
-    let hub = started(&toolchain);
-    let space = "rust-std-host";
-    let dir = project(&hub, "rust-std", space, "");
-    admin(&hub, Some(&dir), &["deploy"]).ok();
-    assert_eq!(get(&hub, space, "/").text(), "hello");
-    let instances = ready_instances(&hub, space);
-    assert_eq!(instances.len(), 1, "{instances:?}");
-    let unit = common::host_unit('i', &instances[0]);
-
-    // The unit's user is the space's: the owner of the space's data directory
-    // in the helper's data directory, a user of the range that is neither
-    // root nor the Hub's.
-    let user: u32 = property(&unit, "User").parse().unwrap_or_else(|_| {
+    let user: u32 = property(unit, "User").parse().unwrap_or_else(|_| {
         panic!(
             "the unit has no numeric user: {}",
-            systemctl(&["show", &unit])
+            systemctl(&["show", unit])
         )
     });
     let [first, last] = host.isolation.uid_range;
@@ -491,6 +516,22 @@ fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
         .unwrap_or_else(|e| panic!("the space's directory: {e}"))
         .uid();
     assert_eq!(user, owner, "the unit does not run as the space's user");
+}
+
+#[test]
+fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
+    let Some(toolchain) = on_host("rust_std_runs_as_the_spaces_user_without_the_toolchain") else {
+        return;
+    };
+    let hub = started(&toolchain);
+    let space = "rust-std-host";
+    let dir = project(&hub, "rust-std", space, "");
+    admin(&hub, Some(&dir), &["deploy"]).ok();
+    assert_eq!(get(&hub, space, "/").text(), "hello");
+    let instances = ready_instances(&hub, space);
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    let unit = common::host_unit('i', &instances[0]);
+    runs_as_the_spaces_user(&hub, space, &unit);
 
     // No way of the unit shows it the toolchain.
     let root = toolchain
@@ -511,5 +552,76 @@ fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
             !shown.contains(&root),
             "{name} of the instance's unit names the toolchain {root}: {shown}"
         );
+    }
+}
+
+/// A finished program that its publisher built, dynamic and then static, is
+/// served in a unit as the space's user by a Hub that lists no toolchain,
+/// and ends on SIGTERM when another version replaces it (RS-26, RS-27).
+#[test]
+fn an_uploaded_program_is_served_on_systemd() {
+    let Some(toolchain) = on_host("an_uploaded_program_is_served_on_systemd") else {
+        return;
+    };
+    let mut hub = Hub::on_systemd("");
+    hub.allow_uploads(true);
+    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    hub.start();
+    hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)
+        .ok();
+    let space = "finished-host";
+    let mut before: Option<String> = None;
+    for (linking, is_static, says) in [("dynamic", false, "hello"), ("static-pie", true, "still")] {
+        let machine = hub.dir.path().join(format!("publishers-{linking}"));
+        let program = common::built_by_its_publisher(&toolchain, &machine, says, is_static);
+        let dir = common::finished_project(&hub, space, "rust", &program);
+        let ran = admin(&hub, Some(&dir), &["deploy"]).ok();
+        for expected in ["this program was not built by the Hub", linking] {
+            assert!(ran.all().contains(expected), "{}", ran.all());
+        }
+        assert!(!ran.all().contains("compile "), "{}", ran.all());
+        assert_eq!(get(&hub, space, "/").text(), says);
+        assert_eq!(get(&hub, space, "/me").text(), "admin");
+        let version = hub.api(
+            "GET",
+            &format!("/api/v1/spaces/{space}/versions"),
+            Some(&hub.token("admin")),
+            None,
+        );
+        let shown = version.json()["items"][0]["program"].clone();
+        assert_eq!(shown["linking"], linking, "{shown}");
+        assert_eq!(shown["sha256"], common::sha256(&program), "{shown}");
+
+        // The instance of the version before ends on SIGTERM: the program
+        // does nothing about it, so it ends at once and is not killed.
+        if let Some(old) = &before {
+            let (mut active, mut last) = (Instant::now(), snapshot(old));
+            let begun = Instant::now();
+            loop {
+                let now = snapshot(old);
+                if now.load == "loaded" {
+                    last = now.clone();
+                }
+                if now.load == "loaded" && now.active == "active" {
+                    active = Instant::now();
+                } else if now.load != "loaded" || now.active != "deactivating" {
+                    break;
+                }
+                assert!(
+                    begun.elapsed() < Duration::from_secs(120),
+                    "the instance of before did not stop: {}",
+                    systemctl(&["status", old, "--no-pager"])
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            judge_silent_stop(&last, active.elapsed()).unwrap_or_else(|why| panic!("{why}"));
+        }
+        let unit = hub.wait_for("one instance", Duration::from_secs(60), || {
+            let ready = ready_instances(&hub, space);
+            let [only] = &ready[..] else { return None };
+            Some(common::host_unit('i', only)).filter(|unit| Some(unit) != before.as_ref())
+        });
+        runs_as_the_spaces_user(&hub, space, &unit);
+        before = Some(unit);
     }
 }
