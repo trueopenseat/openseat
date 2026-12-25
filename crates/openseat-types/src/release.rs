@@ -7,39 +7,37 @@
 /// has which serial.
 ///
 /// Every release before the first with several nodes counts as serial 1.
-pub const SERIAL: u32 = 1;
+pub const SERIAL: u32 = 2;
 
 /// The serial of the first release whose members build and start
-/// `rust_cargo` environments. The release step that ships RS4 and RS5 sets
-/// it to that release's serial, which then no later release changes. RS0
-/// ships in the release one serial before it.
-///
-/// While Rust is not released it follows [`SERIAL`]. The release step must
-/// freeze it as a number in the first release that has Rust: a later
-/// release raises `SERIAL` and must not raise this. It can never be greater
-/// than `SERIAL`.
-pub const RUST_KINDS_SERIAL: u32 = SERIAL;
+/// `rust_cargo` environments (RS4, RS5). It is frozen: a plain number, which
+/// no later release changes. It can never be greater than [`SERIAL`].
+pub const RUST_KINDS_SERIAL: u32 = 1;
 
-/// The serial of the first release whose members read custom roles. The
-/// release step that ships AC5 sets it to that release's serial, which no
-/// later release changes.
-pub const ROLES_SERIAL: u32 = SERIAL;
+/// The serial of the first release whose members read custom roles (AC5).
+/// It is frozen: a plain number, which no later release changes.
+pub const ROLES_SERIAL: u32 = 1;
 
 /// The serial of the first release whose members read a token's permission
-/// and role entries. The release step that ships AC6 sets it to that
-/// release's serial, which no later release changes.
-pub const TOKEN_SCOPES_SERIAL: u32 = SERIAL;
+/// and role entries (AC6). It is frozen: a plain number, which no later
+/// release changes.
+pub const TOKEN_SCOPES_SERIAL: u32 = 1;
 
 /// The serial of the first release whose members know the kind
 /// `prebuilt_binary` and the permission `space.deploy_binary` (RS6). It is
-/// a plain number and does not follow [`SERIAL`]: the release step that
-/// ships RS6 sets it to that release's serial, which no later release
-/// changes. That must be the first release that has all of RS6, not only the
-/// names. The value fails open: one that is too low lets a deployment pass
-/// while a member runs a release that does not know the kind or does not ask
-/// for the permission. So the release step has to set it, and nothing else
-/// reminds of it. It can never be greater than `SERIAL`.
-pub const PREBUILT_KINDS_SERIAL: u32 = 1;
+/// a plain number and does not follow [`SERIAL`]: the last parts of RS6
+/// arrive in builds of serial 2, before any release of that serial. The
+/// value fails open: one that is too low lets a deployment pass while a
+/// member runs a release that does not know the kind or does not ask for the
+/// permission. So a release of serial 2 must have all of RS6; if RS6 comes
+/// later, its release step raises this number to that release's serial, and
+/// nothing else reminds of it. No release after that changes it. It can
+/// never be greater than `SERIAL`.
+pub const PREBUILT_KINDS_SERIAL: u32 = 2;
+
+/// The serial of the first release whose members know galaxies (DL-6). It
+/// is frozen: a plain number, which no later release changes.
+pub const GALAXIES_SERIAL: u32 = 2;
 
 /// The marker of a build that reads the serial from the environment. It is
 /// in the binary of such a build, whatever crate turned the feature on, so
@@ -97,6 +95,25 @@ pub fn away(ours: u32, theirs: u32) -> Option<Away> {
 mod tests {
     use super::*;
 
+    /// A serial that followed [`SERIAL`] would rise with it: one live node of
+    /// the release before would then stop what it understands.
+    #[test]
+    fn the_serials_of_what_is_built_are_plain_numbers() {
+        for (what, serial) in [
+            ("RUST_KINDS_SERIAL", RUST_KINDS_SERIAL),
+            ("ROLES_SERIAL", ROLES_SERIAL),
+            ("TOKEN_SCOPES_SERIAL", TOKEN_SCOPES_SERIAL),
+        ] {
+            assert_eq!(serial, 1, "{what}");
+        }
+        for (what, serial) in [
+            ("PREBUILT_KINDS_SERIAL", PREBUILT_KINDS_SERIAL),
+            ("GALAXIES_SERIAL", GALAXIES_SERIAL),
+        ] {
+            assert_eq!(serial, 2, "{what}");
+        }
+    }
+
     #[test]
     fn the_serial_of_token_scopes_is_not_above_this_release() {
         assert_eq!(TOKEN_SCOPES_SERIAL.max(SERIAL), SERIAL);
@@ -105,6 +122,11 @@ mod tests {
     #[test]
     fn the_serial_of_uploaded_programs_is_not_above_this_release() {
         assert_eq!(PREBUILT_KINDS_SERIAL.max(SERIAL), SERIAL);
+    }
+
+    #[test]
+    fn the_serial_of_galaxies_is_not_above_this_release() {
+        assert_eq!(GALAXIES_SERIAL.max(SERIAL), SERIAL);
     }
 
     #[test]

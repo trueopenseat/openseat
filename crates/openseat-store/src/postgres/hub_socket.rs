@@ -50,7 +50,7 @@ fn grant_from(row: &PgRow) -> StoreResult<Grant> {
         account_id: get(row, "account_id")?,
         granted_scopes: json(row, "granted_scopes")?,
         owner: super::recorded_owner(row)?,
-        control_revision: super::get_added(row, "control_revision")?,
+        control_revision: get(row, "control_revision")?,
         granted_at: get(row, "granted_at")?,
         last_used_at: get(row, "last_used_at")?,
     })

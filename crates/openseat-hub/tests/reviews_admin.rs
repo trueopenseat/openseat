@@ -2723,8 +2723,8 @@ fn what_the_role_routes_refuse_is_refused_when_the_review_is_prepared() {
         ),
         (
             update("galaxy", "member", 1, json!({ "description": "x" })),
-            404,
-            "request.not_found",
+            400,
+            "role.invalid",
         ),
         // A revision that is not the role's, and a role that is not there.
         (

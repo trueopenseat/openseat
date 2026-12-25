@@ -169,8 +169,8 @@ impl PgImport {
                 .map_err(failed)?;
             let allowed = match table.name {
                 "external_ids" | "user_numbers" | "installation" | "access_revision" => 1,
-                // The six roles the target's own migration made.
-                "roles" => 6,
+                // The ten roles the target's own migrations made.
+                "roles" => 10,
                 _ => 0,
             };
             if rows > allowed {

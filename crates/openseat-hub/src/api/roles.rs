@@ -112,6 +112,11 @@ pub async fn list(
     let with_holders = caller.holds(Perm::ServerUsersRead);
     let mut items = Vec::new();
     for row in app.store.list_roles().await? {
+        // GX1: B6 shows the galaxy roles. The programs of today know two
+        // kinds and would find `admin` twice.
+        if row.kind == RoleKind::Galaxy {
+            continue;
+        }
         if query.kind.is_some_and(|kind| kind != row.kind) {
             continue;
         }

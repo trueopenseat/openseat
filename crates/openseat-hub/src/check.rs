@@ -287,6 +287,14 @@ async fn postgres_lines(
                 "  schema version: {version} (this release: {})",
                 PgStore::SCHEMA_VERSION
             );
+            if version < PgStore::SCHEMA_VERSION {
+                let _ = writeln!(
+                    out,
+                    "  the checks of the names of the server roles and of the spaces kept on one \
+                     node are not made until the upgrade: this release does not read them from \
+                     an older schema"
+                );
+            }
         }
         Ok(None) => {
             let _ = writeln!(

@@ -14,7 +14,7 @@
 /// serial 1. A release that raises
 /// [`openseat_types::release::SERIAL`] adds its entry here, and a test
 /// fails until it does.
-pub const RELEASES: &[(u32, i64)] = &[(1, 1)];
+pub const RELEASES: &[(u32, i64)] = &[(1, 1), (2, 40)];
 
 /// The first migration whose record has the release's serial: the
 /// migration that adds the column. The records before it are read as
@@ -133,6 +133,8 @@ mod tests {
         assert_eq!(release_of(1), 1);
         assert_eq!(release_of(33), 1);
         assert_eq!(release_of(RECORDED_FROM), 1);
+        assert_eq!(release_of(39), 1);
+        assert_eq!((release_of(40), recorded_serial(40)), (2, 2));
     }
 
     #[test]

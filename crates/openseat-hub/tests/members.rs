@@ -151,6 +151,7 @@ fn a_hub_on_the_sqlite_database_of_the_release_before_serves_at_its_first_start(
                 .await
                 .unwrap();
             for undo in [
+                openseat_store::testing_galaxies::UNDO_ON_SQLITE,
                 "DROP TABLE roles",
                 "DROP TABLE access_revision",
                 "ALTER TABLE groups DROP COLUMN server_role",

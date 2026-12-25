@@ -1835,6 +1835,7 @@ fn user_with_server_role(
             permissions: RolePerms::Set(perms),
             reach: Some("viewer".to_owned()),
             every_space: every_space.map(str::to_owned),
+            space_role: None,
             locked: false,
             seeded: false,
             revision: 1,
