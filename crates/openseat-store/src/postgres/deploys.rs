@@ -6,7 +6,7 @@ use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql, unmatched, word};
 use crate::model::{
     Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
-    NotifyFacts, Version,
+    NotifyFacts, ServesUploaded, Version, brings_checked_upload,
 };
 use crate::notify_body::{deployment_ended, text, wants_deployment};
 use crate::repo::{DeploymentRepo, StoreError, StoreResult};
@@ -21,6 +21,13 @@ use sqlx::postgres::PgRow;
 
 /// The version deleted (kind P).
 pub(crate) const LOCK_VERSION_TO_DELETE: &str = "SELECT 1 FROM versions WHERE id = $1 FOR UPDATE";
+
+/// The spaces with their active version, by name, where the text of its plan
+/// has the word of an uploaded program: the plan itself is read to be sure.
+const SERVING_UPLOADED: &str = "SELECT spaces.id AS space_id, spaces.name AS space,
+        versions.id AS version_id, versions.number, versions.created_at, versions.plan
+    FROM spaces JOIN versions ON versions.id = spaces.active_version_id
+    WHERE versions.plan LIKE '%prebuilt_binary%' ORDER BY spaces.name";
 
 const BUNDLE: &str = "SELECT * FROM bundles WHERE id = $1";
 const DEPLOYMENT: &str = "SELECT * FROM deployments WHERE id = $1";
@@ -143,6 +150,26 @@ fn version_from(row: &PgRow) -> StoreResult<Version> {
         image_id: get(row, "image_id")?,
         not_understood,
     })
+}
+
+/// The space and its active version, when that brings an uploaded program
+/// that a Hub checked. A plan that this release cannot read brings none.
+fn serves_uploaded_from(row: &PgRow) -> StoreResult<Option<ServesUploaded>> {
+    let text: String = get(row, "plan")?;
+    let Some(plan) = serde_json::from_str(&text)
+        .ok()
+        .filter(brings_checked_upload)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ServesUploaded {
+        space_id: parsed(row, "space_id")?,
+        space: parsed(row, "space")?,
+        version_id: parsed(row, "version_id")?,
+        number: get(row, "number")?,
+        created_at: get(row, "created_at")?,
+        plan,
+    }))
 }
 
 fn busy_from(row: &PgRow) -> StoreResult<bool> {
@@ -840,6 +867,22 @@ impl DeploymentRepo for PgStore {
                 .bind(space.to_string())
                 .bind(number),
             version_from,
+        )
+        .await
+    }
+
+    async fn list_serving_uploaded(&self) -> StoreResult<Vec<ServesUploaded>> {
+        let rows = self
+            .fetch_list(sql(SERVING_UPLOADED), serves_uploaded_from)
+            .await?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    async fn deployment_of_version(&self, version: VersionId) -> StoreResult<Option<Deployment>> {
+        self.fetch_opt(
+            sql("SELECT * FROM deployments WHERE version_id = $1 ORDER BY created_at LIMIT 1")
+                .bind(version.to_string()),
+            deployment_from,
         )
         .await
     }

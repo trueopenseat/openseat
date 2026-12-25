@@ -2,18 +2,24 @@
 
 use super::meta::meta_of;
 use super::status_reads::{Probe, Reads, Role, Slot, Slow, Staging};
-use super::{ApiResult, Caller, ok};
+use super::versions::uploaded_of;
+use super::{ApiResult, Caller, Query, ok, page};
 use crate::state::{App, has_protection};
 use axum::extract::State;
 use axum::response::Response;
 use openseat_exec::env::Platform;
 use openseat_exec::{Capabilities, Established};
 use openseat_store::HubStore;
+use openseat_store::model::ServesUploaded;
+use openseat_store::repo::{DeploymentRepo, UserRepo};
 use openseat_types::api::admin::{
     AdminStatus, BackendStatus, DatabaseStatus, HeldEnvironment, HostBudget, NodeStatus,
-    ProtectionStatus, VersionsStatus,
+    ProtectionStatus, UploadedProgram, VersionsStatus,
 };
+use openseat_types::api::{Page, PageQuery, Timestamp};
 use openseat_types::config::Protection;
+use openseat_types::id::{SpaceName, UserId, VersionId};
+use openseat_types::permissions::{Perm, ScopeGrant};
 use openseat_types::plan::PLAN_VERSION;
 use openseat_types::units::ByteSize;
 use std::path::Path;
@@ -60,8 +66,14 @@ pub async fn status_of(app: &Arc<App>) -> AdminStatus {
 /// The answer of `admin status`, made with `probe`: which lock's gate
 /// decides what is read, how long a read may take, and, for the tests,
 /// which reads are slow. A part that was not read is named in `unknown`
-/// and said among the warnings ([`Reads`]).
+/// and said among the warnings ([`Reads`]). It is the operator's: it names
+/// every space there is to name.
 pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
+    status_for(app, probe, None).await
+}
+
+/// [`status_with`] as `reader` is answered.
+async fn status_for(app: &Arc<App>, probe: &Probe, reader: Option<Reader>) -> AdminStatus {
     let reads = Reads::new(app, probe);
     // The default backend, by its name; the others are shown by
     // `GET /api/v1/admin/backends`.
@@ -143,7 +155,7 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
         .staged(
             Role::Database,
             db.clone(),
-            read_db(Arc::clone(app), db.clone(), reads.slow_hook()),
+            read_db(Arc::clone(app), db.clone(), reads.slow_hook(), reader),
         )
         .await;
     let (ping, remains, held, facts) = (
@@ -258,10 +270,13 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
                 tries: failure.tries,
             })
             .collect(),
-        uploaded_programs_switched_off: Vec::new(),
+        uploaded_programs_switched_off: db.programs.take().unwrap_or_default(),
         unknown: reads.unknown(),
     }
 }
+
+/// The part of the answer that names the spaces with an uploaded program.
+const PROGRAMS: &str = "uploaded_programs_switched_off";
 
 /// What `admin status` reads from the database: each part is put as its
 /// read ends.
@@ -270,6 +285,7 @@ struct Db {
     remains: Slot<Vec<String>>,
     held: Slot<Vec<String>>,
     facts: Slot<super::backends::StoreFacts>,
+    programs: Slot<Vec<SpaceName>>,
 }
 
 impl Db {
@@ -279,6 +295,7 @@ impl Db {
             remains: Slot::new("warnings"),
             held: Slot::new("warnings"),
             facts: Slot::new("backends"),
+            programs: Slot::new(PROGRAMS),
         }
     }
 }
@@ -290,6 +307,7 @@ impl Staging for Db {
             self.remains.waiting(),
             self.held.waiting(),
             self.facts.waiting(),
+            self.programs.waiting(),
         ]
         .into_iter()
         .flatten()
@@ -299,7 +317,7 @@ impl Staging for Db {
 
 /// The reads, side by side: one that does not answer holds back none of
 /// the others.
-async fn read_db(app: Arc<App>, db: Arc<Db>, slow: Option<Slow>) {
+async fn read_db(app: Arc<App>, db: Arc<Db>, slow: Option<Slow>, reader: Option<Reader>) {
     // The stand-in for a slow read of a part, for the tests.
     let wait = |part: &'static str| {
         let delay = slow.as_ref().and_then(|slow| slow(Role::Database, part));
@@ -327,6 +345,15 @@ async fn read_db(app: Arc<App>, db: Arc<Db>, slow: Option<Slow>) {
             let facts = super::backends::StoreFacts::read(&app, || db.facts.beat()).await;
             db.facts.put(facts);
         },
+        async {
+            wait(PROGRAMS).await;
+            let beat = || db.programs.beat();
+            // Left unanswered when it could not be read: nothing is not
+            // what was found.
+            if let Some(names) = switched_off(&app, reader.as_ref(), beat).await {
+                db.programs.put(names);
+            }
+        },
     );
 }
 
@@ -350,6 +377,111 @@ async fn held_warnings(app: &App) -> Vec<String> {
         .collect()
 }
 
-pub async fn status(State(app): State<Arc<App>>, _caller: Caller) -> ApiResult<Response> {
-    Ok(ok(&status_of(&app).await))
+pub async fn status(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
+    let reader = Reader::of(&caller);
+    Ok(ok(&status_for(&app, &Probe::of(&app), Some(reader)).await))
+}
+
+/// The spaces whose active version is an uploaded program, by name, of
+/// those the caller may open.
+pub async fn binaries(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Response> {
+    let serve = app.store.list_serving_uploaded().await?;
+    let serve = Reader::of(&caller).opens(&app, serve).await?;
+    let found = page(
+        serve,
+        |s| s.space.to_string(),
+        query.after.as_deref(),
+        query.limit,
+    )?;
+    let mut items = Vec::with_capacity(found.items.len());
+    for serves in found.items {
+        // The store lists no other.
+        let Some(program) = uploaded_of(&serves.plan) else {
+            continue;
+        };
+        items.push(UploadedProgram {
+            version: u32::try_from(serves.number).unwrap_or(u32::MAX),
+            deployed_by: deployed_by(&app, serves.version_id).await?,
+            deployed_at: Timestamp::from_millis(serves.created_at),
+            space: serves.space,
+            program,
+        });
+    }
+    Ok(ok(&Page {
+        items,
+        next: found.next,
+    }))
+}
+
+/// The name of the account whose deployment made the version. `None` when
+/// the deployment is no longer kept, or the account is gone.
+async fn deployed_by(app: &App, version: VersionId) -> ApiResult<Option<String>> {
+    let Some(made) = app.store.deployment_of_version(version).await? else {
+        return Ok(None);
+    };
+    Ok(app.store.user(made.user_id).await?.map(|user| user.name))
+}
+
+/// Whose answer it is, where it names spaces: the account, and what its
+/// credential covers.
+struct Reader {
+    user: UserId,
+    grant: ScopeGrant,
+}
+
+impl Reader {
+    fn of(caller: &Caller) -> Reader {
+        Reader {
+            user: caller.user_id(),
+            grant: caller.p.grant(),
+        }
+    }
+
+    /// Those of the spaces that the reader may open now.
+    async fn opens(
+        &self,
+        app: &App,
+        serve: Vec<ServesUploaded>,
+    ) -> Result<Vec<ServesUploaded>, openseat_types::Error> {
+        let ids: Vec<_> = serve.iter().map(|s| s.space_id).collect();
+        let Some(reader) = app.auth.spaces_opened_now(self.user, &ids).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(serve
+            .into_iter()
+            .zip(reader.opened)
+            .filter(|(serves, opened)| {
+                *opened == Some(true)
+                    && self
+                        .grant
+                        .covers(Some(&serves.space))
+                        .contains(Perm::SpaceOpen)
+            })
+            .map(|(serves, _)| serves)
+            .collect())
+    }
+}
+
+/// The names of the spaces that serve an uploaded program while the switch
+/// is off, for the reader or, without one, for the operator. `None` when
+/// they could not be read.
+async fn switched_off(
+    app: &App,
+    reader: Option<&Reader>,
+    progress: impl Fn(),
+) -> Option<Vec<SpaceName>> {
+    if app.config.rust.allow_binary {
+        return Some(Vec::new());
+    }
+    let store = app.store.background();
+    let mut serve = store.list_serving_uploaded().await.ok()?;
+    progress();
+    if let Some(reader) = reader {
+        serve = reader.opens(app, serve).await.ok()?;
+    }
+    Some(serve.into_iter().map(|s| s.space).collect())
 }

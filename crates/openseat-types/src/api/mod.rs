@@ -930,6 +930,7 @@ pub const ROUTES: &[Route] = &[
     tokens::CREATE,
     tokens::DELETE,
     admin::STATUS,
+    admin::BINARIES,
     // Stage 2a.
     device::START,
     device::TOKEN,
@@ -1048,7 +1049,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 120);
+        assert_eq!(ROUTES.len(), 121);
     }
 
     #[test]

@@ -1379,6 +1379,17 @@ fn the_status_keeps_the_backends_when_the_store_cannot_be_read() {
         assert_eq!(entry.protections.len(), 6);
         assert_eq!(entry.established_at, None);
         assert_eq!(entry.spaces, 0);
+        // The spaces that serve an uploaded program are not known, which is
+        // not that there is none.
+        assert_eq!(status.unknown, ["uploaded_programs_switched_off"]);
+        assert!(
+            status
+                .warnings
+                .iter()
+                .any(|w| w.contains("reading the database failed")),
+            "{:?}",
+            status.warnings
+        );
         f.app.dispatcher.shutdown();
     });
 }
