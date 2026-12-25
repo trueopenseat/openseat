@@ -19,7 +19,7 @@ use openseat_types::api::roles::{MAX_LISTED_TOKENS, RoleFollower};
 use openseat_types::api::roles::{MAX_ROLE_DESCRIPTION, check_role_name};
 use openseat_types::id::UserId;
 use openseat_types::permissions::{Class, Kind, Perm, PermSet, RoleKind};
-use openseat_types::release::ROLES_SERIAL;
+use openseat_types::release::{PREBUILT_KINDS_SERIAL, ROLES_SERIAL};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::HashMap;
@@ -133,6 +133,13 @@ fn own_kind(kind: RoleKind) -> Kind {
     }
 }
 
+/// Whether the names hold `space.deploy_binary`.
+fn names_uploads(given: &[String]) -> bool {
+    given
+        .iter()
+        .any(|name| name == Perm::SpaceDeployBinary.name())
+}
+
 /// Checks 5 of the order: each name is a permission of this release, of the
 /// kind of the role, and not reserved.
 fn parse_permissions(kind: RoleKind, given: &[String]) -> Result<PermSet> {
@@ -173,6 +180,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
     pub(crate) async fn require_roles_readable_everywhere(&self, actor: &Principal) -> Result<()> {
         self.require_serial_everywhere(actor, ROLES_SERIAL, "roles made here")
             .await
+    }
+
+    /// Refuses while a live member runs a release that does not know the
+    /// permission `space.deploy_binary` (RS-37): it would drop the name from
+    /// a role it reads, and refuse a whole token whose entry names it.
+    pub(crate) async fn require_uploads_known_everywhere(&self, actor: &Principal) -> Result<()> {
+        self.require_serial_everywhere(
+            actor,
+            PREBUILT_KINDS_SERIAL,
+            "the permission `space.deploy_binary`",
+        )
+        .await
     }
 
     /// Refuses while a live member runs a release before `serial`, which
@@ -399,6 +418,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if new.kind == RoleKind::Galaxy {
             return Err(no_galaxy_role());
         }
+        if names_uploads(&new.permissions) {
+            self.require_uploads_known_everywhere(actor).await?;
+        }
         self.require_roles_readable_everywhere(actor).await?;
         check_role_name(&new.name).map_err(|why| invalid(format!("`{}`: {why}.", new.name)))?;
         if new.description.chars().count() > MAX_ROLE_DESCRIPTION {
@@ -502,9 +524,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
         change: &RoleChange,
     ) -> Result<PlannedChange> {
         require(actor, Perm::ServerRolesManage)?;
-        self.require_roles_readable_everywhere(actor).await?;
         let store = &self.inner.store;
-        let Some(old) = store.role_by_name(kind, name).await.map_err(db)? else {
+        let old = store.role_by_name(kind, name).await.map_err(db)?;
+        // What the role will hold: to take the permission away is allowed.
+        let uploads = match &change.permissions {
+            Some(given) => names_uploads(given),
+            None => old.as_ref().is_some_and(|role| {
+                role.permissions
+                    .set(role.kind)
+                    .contains(Perm::SpaceDeployBinary)
+            }),
+        };
+        if uploads {
+            self.require_uploads_known_everywhere(actor).await?;
+        }
+        self.require_roles_readable_everywhere(actor).await?;
+        let Some(old) = old else {
             return Err(not_found("role with this name"));
         };
         crate::admin::at_revision(old.revision, revision)?;

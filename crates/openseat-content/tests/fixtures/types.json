@@ -113,7 +113,7 @@
   },
   {
     "api_version": 1,
-    "definition_version": "1.0.0",
+    "definition_version": "1.1.0",
     "file": "rust.star",
     "kind": "service",
     "load_error": null,
@@ -125,6 +125,12 @@
         "doc": "the program to run, when the package has more than one",
         "name": "bin",
         "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "a finished program of the bundle, which is run instead of a build",
+        "name": "binary",
+        "type": "path"
       },
       {
         "default": "true",
@@ -171,7 +177,9 @@
     ],
     "slot_unit": "request",
     "unstable": [
+      "ctx.settings_given",
       "health = http_get(...)",
+      "prebuilt_binary(...)",
       "rust_cargo(...)",
       "setting(type = \"bool\")"
     ],
@@ -251,7 +259,7 @@
   },
   {
     "api_version": 1,
-    "definition_version": "1.0.0",
+    "definition_version": "1.1.0",
     "file": "script-rust.star",
     "kind": "job",
     "load_error": null,
@@ -263,6 +271,12 @@
         "doc": "the program to run, when the package has more than one",
         "name": "bin",
         "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "a finished program of the bundle, which is run instead of a build",
+        "name": "binary",
+        "type": "path"
       },
       {
         "default": "true",
@@ -303,6 +317,8 @@
     ],
     "slot_unit": null,
     "unstable": [
+      "ctx.settings_given",
+      "prebuilt_binary(...)",
       "rust_cargo(...)",
       "setting(type = \"bool\")"
     ],

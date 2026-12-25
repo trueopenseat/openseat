@@ -1,7 +1,8 @@
 # script-rust.star
-# A Rust program that runs to completion, built by Cargo from Cargo.lock.
+# A Rust program that runs to completion, built by Cargo from
+# Cargo.lock or brought finished.
 content_type(
-    name = "script-rust", api_version = 1, definition_version = "1.0.0",
+    name = "script-rust", api_version = 1, definition_version = "1.1.0",
     kind = "job",
     settings = {
         "package": setting(type = "string", default = None,
@@ -18,6 +19,8 @@ content_type(
                         doc = "the toolchain: a version, a constraint such as >=1.85, stable, beta or nightly-YYYY-MM-DD"),
         "vendor": setting(type = "path", default = None,
                           doc = "a directory of the bundle that holds the vendored sources"),
+        "binary": setting(type = "path", default = None,
+                          doc = "a finished program of the bundle, which is run instead of a build"),
     },
 )
 
@@ -225,6 +228,26 @@ def _selection(ctx, label):
         bin = bin,
     )
 
+_WITH_BINARY = ["binary"]
+
+def _uploaded(ctx):
+    # The finished program `[runtime] binary` names. Nothing of Cargo is
+    # read, and a setting of the build would do nothing, so it is refused,
+    # also where it says what the default is. The rule of the path is the
+    # Hub's for `prebuilt_binary`; the setting's type has checked its
+    # characters and that it stays inside the bundle.
+    path = ctx.settings["binary"]
+    others = ["`%s`" % name for name in ctx.settings_given if name not in _WITH_BINARY]
+    if others:
+        _invalid("`[runtime] binary` names a finished program, and nothing is built; remove %s from `[runtime]`, or remove `binary` to build from source" %
+                 ", ".join(others))
+    name = path.split("/")[-1]
+    if (len(path) > 512 or len(name) > 64 or name.startswith("-") or name.startswith(".") or
+        name.endswith(".")):
+        _invalid("`[runtime] binary` is `%s`, which cannot name a program: use a path of at most 512 bytes whose last part is 1 to 64 letters, digits, `_`, `-` or `.`, does not start with `-` or `.` and does not end with `.`" % (
+            path if len(path) <= 80 else "a long text"))
+    return struct(environment = prebuilt_binary(path = path), bin = name)
+
 def detect(bundle):
     if bundle.has("Cargo.toml"):
         # Below the services: a Cargo.toml that names a web framework says more.
@@ -232,7 +255,7 @@ def detect(bundle):
     return None
 
 def plan(ctx):
-    chosen = _selection(ctx, "script-rust")
+    chosen = _uploaded(ctx) if ctx.settings["binary"] else _selection(ctx, "script-rust")
     return job_plan(
         environment = chosen.environment,
         run = run(command = ["{env}/bin/" + chosen.bin]),

@@ -15,7 +15,7 @@ instances running:
 | `plumber` | 0.1.0 | request | 1 |
 | `shiny-python` | 1.0.0 | session | 20 |
 | `shiny-r` | 1.0.0 | session | 20 |
-| `rust` | 1.0.0 | request | 100 |
+| `rust` | 1.1.0 | request | 100 |
 | `streamlit` | 0.1.0 | session | 10 |
 
 Seven are jobs, which run to completion; see [Job types](#job-types) and
@@ -26,7 +26,7 @@ Seven are jobs, which run to completion; see [Job types](#job-types) and
 | `script-python` | 1.0.0 | A Python script. |
 | `script-r` | 1.0.0 | An R script. |
 | `script-bash` | 1.0.0 | A shell script. |
-| `script-rust` | 1.0.0 | A Rust program. |
+| `script-rust` | 1.1.0 | A Rust program. |
 | `quarto` | 1.0.0 | A Quarto document or project, rendered to HTML. |
 | `rmarkdown` | 1.0.0 | An R Markdown document, rendered to HTML. |
 | `static` | 1.0.0 | Finished files, such as HTML pages, served as they are. |
@@ -337,6 +337,16 @@ A Rust web program, built by Cargo from `Cargo.lock`.
     `health`. Without `rust` the toolchain is the `channel` of
     `rust-toolchain.toml` or `rust-toolchain`, else the `rust-version` of
     the package, else the newest one listed.
+*   **A finished program:** `binary` names a program of the bundle, such as
+    `dist/hello`, which is run as `{env}/bin/hello` instead of a build.
+    `Cargo.toml` and `Cargo.lock` are then not needed. Of the other settings
+    only `health` may be set beside it; any other is refused with
+    `plan.invalid_project_file`, also where it says what the default is. The
+    path has at most 512 bytes and ends in a name of 1 to 64 letters, digits,
+    `_`, `-` or `.`, which does not start with `-` or `.` and does not end
+    with `.`. This release reads the setting and does not run such a program
+    yet: the deployment ends with
+    [`plan.tool_unavailable`](./troubleshooting.md#plantool_unavailable).
 *   **Readiness:** `GET /` every 500 milliseconds until the answer is 200,
     204, 301, 302, 303, 307, 308, 401, 403 or 404. With `health`, that path
     must answer 200, and is checked every 10 seconds while the instance
@@ -389,6 +399,7 @@ named `main.py`.
     [`rust`](#rust) does.
 *   **Runs:** `{env}/bin/<bin>`, built by Cargo from the lockfile.
 *   **Settings in `[runtime]`:** the same as `rust`, without `health`.
+    `binary` too is as [there](#rust).
 *   **Parameters:** one variable each, `OPENSEAT_PARAM_<name>`.
 
 ### `quarto`

@@ -444,7 +444,7 @@ The Hub holds at most 64 roles of each kind (server and space), the three of the
 
 HTTP 409. Fault: operator.
 
-A node of the cluster runs a release that cannot read roles made here, or an entry of a token's scope that is a permission or a role. A token with the words alone (`read`, `deploy`, `run`, `admin`) can be made meanwhile. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
+A node of the cluster runs a release that cannot read roles made here, or an entry of a token's scope that is a permission or a role, or a role or an entry that names the permission `space.deploy_binary`. A token with the words alone (`read`, `deploy`, `run`, `admin`) can be made meanwhile. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
 
 ### `role.invalid`
 
@@ -822,9 +822,10 @@ environments yet, or that a Rust environment is not built in an image.
 brings a finished program instead of source. No backend runs one in this
 release, and `rust.allow_binary` does not change that. A deployment, a
 rollback, a restart, a run and a rebuild of such a version are refused; what
-the space already runs goes on. The version came from a newer node or from a
-restored database. Finish the upgrade of every node, activate another version,
-or deploy the source.
+the space already runs goes on. The project sets `[runtime] binary`, or the
+version came from a newer node or from a restored database. Remove the setting
+and deploy the source, finish the upgrade of every node, or activate another
+version.
 
 ### `plan.cluster_mixed`
 

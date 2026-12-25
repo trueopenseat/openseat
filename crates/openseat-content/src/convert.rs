@@ -431,12 +431,58 @@ fn duration(function: &str, name: &str, value: &str) -> Result<Duration, String>
         .map_err(|e| format!("{function}(): `{name}`: {e}"))
 }
 
-/// A Rust environment is built by the Hub alone.
-fn no_steps_for_rust(environment: &EnvironmentPlan, steps: usize) -> Result<(), String> {
-    if steps > 0 && matches!(environment, EnvironmentPlan::RustCargo { .. }) {
-        return Err("rust_cargo() takes no build steps; the build is the Hub's".to_owned());
+/// A Rust environment is built by the Hub alone, and an uploaded program is
+/// not built.
+pub(crate) fn no_steps_for_programs(
+    environment: &EnvironmentPlan,
+    steps: usize,
+) -> Result<(), String> {
+    let why = match environment {
+        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => return Ok(()),
+        EnvironmentPlan::RustCargo { .. } => {
+            "rust_cargo() takes no build steps; the build is the Hub's"
+        }
+        EnvironmentPlan::PrebuiltBinary { .. } => {
+            "prebuilt_binary() takes no build steps; the program is not built here"
+        }
+    };
+    if steps == 0 {
+        return Ok(());
     }
-    Ok(())
+    Err(why.to_owned())
+}
+
+/// What `prebuilt_binary(...)` made, as a plan. What the Hub finds in the
+/// file is not the definition's to say, also not with a struct that was not
+/// made by the function.
+fn uploaded_program(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Error> {
+    let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    if object.contains_key("checked") {
+        return Err(script(
+            "prebuilt_binary() has no `checked`: the Hub checks the program itself".to_owned(),
+        ));
+    }
+    let path = text(object, "prebuilt_binary", "path").map_err(script)?;
+    if let Some(why) = openseat_types::plan::uploaded_path_refused(path) {
+        return Err(script(format!(
+            "prebuilt_binary(): `path` is `{}`, which {why}",
+            path.escape_default()
+        )));
+    }
+    if listing.get(path).is_none() {
+        return Err(Error::new(
+            ErrorCode::PlanInvalidProjectFile,
+            format!(
+                "the bundle holds no file `{}`, which is to be the program; a directory such \
+                 as `target/` may be left out of an upload, so put the program into another one",
+                path.escape_default()
+            ),
+        ));
+    }
+    Ok(EnvironmentPlan::PrebuiltBinary {
+        path: path.to_owned(),
+        checked: None,
+    })
 }
 
 /// What `rust_cargo(...)` made, as a plan.
@@ -539,6 +585,9 @@ fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Er
     let kind = object.get(KIND).and_then(Json::as_str).unwrap_or_default();
     if kind == "rust_cargo" {
         return rust_environment(object, listing);
+    }
+    if kind == "prebuilt_binary" {
+        return uploaded_program(object, listing);
     }
     let lockfile = text(object, kind, "lockfile").map_err(script)?;
     let accepted: &[&str] = if kind == "python_uv" {
@@ -686,7 +735,13 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
     let in_plan = |e: String| script(format!("job_plan(): {e}"));
     let environment_object = made_by(
         object.get("environment"),
-        &["python_uv", "r_renv", "rust_cargo", "no_environment"],
+        &[
+            "python_uv",
+            "r_renv",
+            "rust_cargo",
+            "prebuilt_binary",
+            "no_environment",
+        ],
         "environment",
     )
     .map_err(in_plan)?;
@@ -747,7 +802,7 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
     }
     let build = steps(object, "job_plan").map_err(script)?;
     if let Some(environment) = &environment {
-        no_steps_for_rust(environment, build.len()).map_err(script)?;
+        no_steps_for_programs(environment, build.len()).map_err(script)?;
     }
     let plan = JobPlan {
         kind: JobMark::Job,
@@ -939,7 +994,7 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
     let in_plan = |e: String| script(format!("service_plan(): {e}"));
     let environment_object = made_by(
         object.get("environment"),
-        &["python_uv", "r_renv", "rust_cargo"],
+        &["python_uv", "r_renv", "rust_cargo", "prebuilt_binary"],
         "environment",
     )
     .map_err(in_plan)?;
@@ -980,7 +1035,7 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
         }
     };
     let build = steps(object, "service_plan").map_err(script)?;
-    no_steps_for_rust(&environment, build.len()).map_err(script)?;
+    no_steps_for_programs(&environment, build.len()).map_err(script)?;
 
     let plan = Plan {
         plan_version: PLAN_VERSION,
