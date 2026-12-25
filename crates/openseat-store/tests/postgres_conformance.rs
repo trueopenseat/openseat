@@ -696,6 +696,10 @@ cases! {
         conformance::placement::a_draining_member_counts_for_no_minimum,
     placement_a_draining_member_s_entry_of_an_earlier_number_waits_for_another =>
         conformance::placement::a_draining_member_s_entry_of_an_earlier_number_waits_for_another,
+    placement_a_full_space_is_replaced_in_a_drain =>
+        conformance::placement::a_full_space_is_replaced_in_a_drain,
+    placement_a_draining_member_s_place_is_found_at_the_new_number =>
+        conformance::placement::a_draining_member_s_place_is_found_at_the_new_number,
     placement_a_draining_holder_gives_up_its_last_place_and_the_holder =>
         conformance::placement::a_draining_holder_gives_up_its_last_place_and_the_holder,
     placement_a_drained_holder_is_freed_only_with_no_place_counted =>

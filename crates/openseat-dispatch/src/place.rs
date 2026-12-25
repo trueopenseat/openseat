@@ -101,6 +101,8 @@ pub(crate) fn stopped_event(core: &SpaceCore, why: Why, ids: &[InstanceId], vers
 const SHRINK_AGAIN_MS: u64 = 60_000;
 /// A declaration of the minimum that failed is made again after this.
 const DECLARE_AGAIN_MS: u64 = 10_000;
+/// Places whose stamping anew got no answer are stamped again after this.
+const RESTAMP_AGAIN_MS: u64 = 2_000;
 /// The row of a user whose instance ended without its place being given
 /// back, and whose deletion got no answer, is deleted again after this
 /// (piece 5.2c2).
@@ -1055,6 +1057,12 @@ impl SpaceCore {
         let PlaceAnswer { call, answer } = answered;
         if matches!(call, PlaceCall::Restamp { .. }) {
             self.restamping = self.restamping.saturating_sub(1);
+            if answer == Answered::Nothing {
+                // It may have been made all the same: the store would not
+                // find the places at the number this node knows. Made
+                // again, it says so.
+                self.restamp_again = Some(now.saturating_add(RESTAMP_AGAIN_MS));
+            }
         }
         match call {
             PlaceCall::GiveBack {
@@ -1317,12 +1325,18 @@ impl SpaceCore {
         {
             self.declare(&spec);
         }
+        if self.restamp_again.is_some_and(|at| now >= at) {
+            self.restamp_behind();
+        }
     }
 
     /// Moves the instances whose number is behind the spec's, when the
     /// spec is the one they were started from. True when a call was
-    /// asked for.
+    /// asked for. It covers every number, so a call that is due again is
+    /// made with it; a new number alone ([`Self::spec_placed`]) covers the
+    /// one before it, and leaves that call due.
     fn restamp_behind(&mut self) -> bool {
+        self.restamp_again = None;
         let Some(spec) = self.current.clone() else {
             return false;
         };

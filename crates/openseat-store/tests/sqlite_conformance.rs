@@ -41,6 +41,43 @@ async fn sqlite_keeps_the_storage_contract() {
     .await;
 }
 
+/// Two active members, on SQLite too. It ends every other member at a
+/// join, so the row of the first is made active again by hand.
+async fn two_members(dir: &TempDir) -> (SqliteStore, [openseat_store::model::Member; 2]) {
+    use openseat_store::conformance::members::joined;
+    use openseat_store::repo::MemberRepo;
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let beta = joined(&store, "beta").await;
+    let alpha = joined(&store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let pool = one_connection(&path).await.unwrap();
+    sqlx::query(
+        "UPDATE nodes SET state = 'active', ended_at = NULL, ended_why = NULL,
+            cleaned_at = NULL WHERE id = ?",
+    )
+    .bind(beta.id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    (store, [alpha, beta])
+}
+
+#[tokio::test]
+async fn a_full_space_is_replaced_in_a_drain_as_on_postgres() {
+    let dir = TempDir::new().unwrap();
+    let (store, [alpha, beta]) = two_members(&dir).await;
+    conformance::placement::a_full_space_is_replaced_by(&store, &alpha, &beta).await;
+}
+
+#[tokio::test]
+async fn a_draining_member_s_place_is_found_at_the_new_number_as_on_postgres() {
+    let dir = TempDir::new().unwrap();
+    let (store, [alpha, _]) = two_members(&dir).await;
+    conformance::placement::a_place_is_found_at_the_new_number(&store, &alpha).await;
+}
+
 /// Stage 5, piece 5.2a1: on SQLite a join removes the ended rows that
 /// ended more than a day ago, and no younger one.
 #[tokio::test]

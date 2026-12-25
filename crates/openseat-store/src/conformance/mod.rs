@@ -896,6 +896,16 @@ where
         )
         .await;
         boxed(
+            placement::a_full_space_is_replaced_in_a_drain,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::a_draining_member_s_place_is_found_at_the_new_number,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::a_draining_holder_gives_up_its_last_place_and_the_holder,
             &open().await,
         )
