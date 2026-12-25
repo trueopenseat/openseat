@@ -365,8 +365,9 @@ follow_max_idle = "90d"
 #   measured_quotas = false          # allow quotas that are only measured
 #   project_ids = [500000, 500999]   # needed for quotas the disk enforces
 
-# Galaxies: groups of spaces with members and volumes of their own. Read
-# and checked in this release; galaxies come with a later part of the work.
+# Galaxies: groups of spaces with members and volumes of their own. The
+# two `volume_` keys are read and checked only; volumes come with a later
+# part of the work.
 #   [galaxies]
 #   max = 1000
 #   reserved_names = []              # names no galaxy may take
