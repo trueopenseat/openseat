@@ -1865,7 +1865,7 @@ pub trait PlacementRepo: Send + Sync {
     /// holder of a space kept on one member gives its places up at once
     /// when it is `draining`. A call whose number is the row's writes the
     /// row's minimum. `true` when the node has no such entry, but for a
-    /// `draining` node that has one of `version` at the row's number: that
+    /// `draining` node that has one of `version` at another number: that
     /// one was stamped anew and the node does not know. With `user`, the
     /// count of that user's own instance goes down by one with the entry,
     /// as a release does (C131(6)).

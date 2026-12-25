@@ -203,6 +203,13 @@ impl Facts {
             .sum()
     }
 
+    /// Whether `node` has a place of `version`, at any number.
+    fn has_any(&self, node: &str, version: &str) -> bool {
+        self.held
+            .iter()
+            .any(|held| held.owner == node && held.version == version && held.count > 0)
+    }
+
     /// Whether the member that asks may be named holder: a draining one
     /// may hold places but is never named (C157).
     pub(crate) fn may_be_named(&self) -> bool {
@@ -369,11 +376,11 @@ pub(crate) fn shrink(
     let current = wanted == row.wanted;
     let draining = facts.standing == Some(MemberState::Draining);
     if facts.own(node, version, wanted) < 1 {
-        // The place of a draining member may be at the row's number, where
-        // a stamp put it whose answer was lost: the instance is not
-        // without one, and is asked about again once the member knows.
-        let moved = draining && !current && facts.own(node, version, row.wanted) > 0;
-        return answered(if moved {
+        // The place of a draining member may be at another number, where a
+        // stamp put it whose answer was lost: the row's, or one between
+        // when the number was raised since. The instance is not without a
+        // place, and is asked about again once the member knows.
+        return answered(if draining && facts.has_any(node, version) {
             Shrunk::Refused
         } else {
             Shrunk::Nothing

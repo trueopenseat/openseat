@@ -1443,6 +1443,18 @@ pub async fn a_place_is_found_at_the_new_number<S: Store>(store: &S, alpha: &Mem
     );
     // An entry of another version is of other instances.
     assert!(shrink(VersionId::new()).await);
+    // Raised once more: the entry is at neither the member's number nor
+    // the row's, and nothing is subtracted.
+    assert_eq!(store.raise_wanted(site, 1).await.unwrap(), 2);
+    assert!(!shrink(one).await, "the place is at a number between");
+    // The member learns the new number and stamps from the one it knows,
+    // which finds nothing: the entry is still found under the row's.
+    let at_the_row = store.shrink_place(&alpha.id, site, one, 2, 1, None).await;
+    assert!(!at_the_row.unwrap(), "the place is at an earlier number");
+    assert_eq!(
+        store.entries_of(site).await.unwrap(),
+        vec![entry(site, &alpha.id, one, 1, 1)]
+    );
 }
 
 /// What a member publishes: the spaces it has a spec of, whether it can

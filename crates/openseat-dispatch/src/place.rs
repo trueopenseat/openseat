@@ -1326,15 +1326,17 @@ impl SpaceCore {
             self.declare(&spec);
         }
         if self.restamp_again.is_some_and(|at| now >= at) {
-            self.restamp_again = None;
             self.restamp_behind();
         }
     }
 
     /// Moves the instances whose number is behind the spec's, when the
     /// spec is the one they were started from. True when a call was
-    /// asked for.
+    /// asked for. It covers every number, so a call that is due again is
+    /// made with it; a new number alone ([`Self::spec_placed`]) covers the
+    /// one before it, and leaves that call due.
     fn restamp_behind(&mut self) -> bool {
+        self.restamp_again = None;
         let Some(spec) = self.current.clone() else {
             return false;
         };
@@ -1364,7 +1366,6 @@ impl SpaceCore {
             self.restamp_after.insert((spec.version_id, from));
             return;
         }
-        self.restamp_again = None;
         self.restamping += 1;
         self.effects.push(Effect::Place(PlaceCall::Restamp {
             version: spec.version_id,
