@@ -14,7 +14,7 @@ The keys, in `hub.toml`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `content.custom_domains` | `"off"` | `"off"`: no custom domains. `"admin"`: only an administrator attaches them, any name. A list of suffixes, such as `["apps.example.com"]`: the owner of a space attaches names under them. |
+| `content.custom_domains` | `"off"` | `"off"`: no custom domains. `"admin"`: only who holds `server.domains.attach` (an administrator does) attaches them, any name. A list of suffixes, such as `["apps.example.com"]`: the owner of a space attaches names under them. |
 | `content.certificates` | `[]` | Certificates for custom domains, as `[{ cert = "/path/cert.pem", key = "/path/key.pem" }]`. Read at start. |
 | `content.tls_terminated_upstream` | `false` | `true` when a proxy in front of the Hub ends TLS for custom domains. |
 | `content.reserved_labels` | `www`, `mail`, `login`, `auth`, `sso`, `api`, `admin`, `hub` | First labels an owner cannot attach under a suffix. |
@@ -69,8 +69,9 @@ The rules:
     every space. `address.invalid_domain` (400), also for an
     administrator.
 *   Under `"off"`: refused with `address.domain_not_allowed` (403).
-*   Under `"admin"`: the caller needs the `admin` role, or
-    `address.domain_not_allowed` (403).
+*   Under `"admin"`: the caller needs `server.domains.attach` as well as
+    `space.addresses.manage` in the space, or `address.domain_not_allowed`
+    (403).
 *   Under a suffix list: the caller needs the `owner` role on the space.
     The name must be under a listed suffix, at a label boundary; a suffix
     itself cannot be attached. Its first label must not be reserved. Both

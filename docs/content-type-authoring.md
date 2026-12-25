@@ -54,7 +54,7 @@ have read.
 
 ## Check, install, reload
 
-Check a file before installing it. The check needs the `admin` role and
+Check a file before installing it. The check needs `server.content_types.manage` and
 installs nothing:
 
 ```bash
@@ -102,7 +102,7 @@ has the files of the oldest active member. A member that crashed and is
 still `active` counts with its old files until it is declared gone; `--first`
 goes past it.
 
-`reload` needs the `admin` role and reads the whole directory again. The Hub
+`reload` needs `server.content_types.manage` and reads the whole directory again. The Hub
 is not restarted, and nothing that runs is touched: instances, runs and
 open connections go on. For each file it says one of:
 

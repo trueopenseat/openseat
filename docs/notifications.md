@@ -21,8 +21,10 @@ openseat notify -s nightly-load --test           # one delivery of the kind "tes
 openseat notify -s nightly-load --clear
 ```
 
-Only the space's owner (or an administrator) may set, rotate, test or clear;
-a collaborator may read. The command needs the `deploy` scope of a token.
+Setting, rotating, testing and clearing need `space.notifications.manage`,
+which the space's owner and administrators hold; reading needs
+`space.settings.read`, which a collaborator holds too. A token needs the same
+permission in its scope: the word `deploy` gives the first, `read` the second.
 
 *   The address must be `https://`, with a host name, no user name or
     password, and at most 2,000 characters. The Hub does not show the address
@@ -218,17 +220,18 @@ which the part shows, because the dashboard never sees a secret. See
 
 ## A notification that starts a run
 
-An owner may point a notification at a run hook of the same Hub, to start one
-job when another ends. The run hook ignores the body, and its limits bound a
-loop of a space that starts itself: sixty runs an hour at most per hook, and
-`concurrency`.
+This release has no run hooks yet. When they come, a notification may point at
+a run hook of the same Hub, to start one job when another ends. A run hook will
+have the power of `space.runs.start:<space>` and no other: it starts runs in
+its one space. It ignores the body, and its limits bound a loop of a space that
+starts itself: sixty runs an hour at most per hook, and `concurrency`.
 
 ## API
 
 | Request | Who | Answer |
 | --- | --- | --- |
-| `GET /api/v1/spaces/{name}/notify` | collaborator, scope `read` | `host`, `on`, `set_by`, `revision`, `suspended`, `last_outcome`, `last_outcome_at`, `given_up`, `dropped`; `last_outcome` is `delivered`, a status code, `redirect`, `connect`, `timeout`, `tls`, `address_refused` or `expired`; `404` `notify.not_set`. |
-| `PUT /api/v1/spaces/{name}/notify` | owner, scope `deploy` | `If-Match` with the `revision` read, `0` when none is set; `{url, on}`; the settings and, when the secret is new, `secret`, once. `409` `conflict.revision` for a stale revision, `400` `notify.address_invalid`, `notify.host_not_allowed` or `notify.address_refused`. |
-| `POST /api/v1/spaces/{name}/notify/rotate` | owner, scope `deploy` | The settings and the new `secret`, once. `404` `notify.not_set`; `409` `notify.suspended`. |
-| `POST /api/v1/spaces/{name}/notify/test` | owner, scope `deploy` | `202`; one call of the kind `test` is queued. `404` `notify.not_set`; `409` `notify.suspended`. |
-| `DELETE /api/v1/spaces/{name}/notify` | owner, scope `deploy` | `204`; the waiting calls are deleted. |
+| `GET /api/v1/spaces/{name}/notify` | `space.settings.read` | `host`, `on`, `set_by`, `revision`, `suspended`, `last_outcome`, `last_outcome_at`, `given_up`, `dropped`; `last_outcome` is `delivered`, a status code, `redirect`, `connect`, `timeout`, `tls`, `address_refused` or `expired`; `404` `notify.not_set`. |
+| `PUT /api/v1/spaces/{name}/notify` | `space.notifications.manage` | `If-Match` with the `revision` read, `0` when none is set; `{url, on}`; the settings and, when the secret is new, `secret`, once. `409` `conflict.revision` for a stale revision, `400` `notify.address_invalid`, `notify.host_not_allowed` or `notify.address_refused`. |
+| `POST /api/v1/spaces/{name}/notify/rotate` | `space.notifications.manage` | The settings and the new `secret`, once. `404` `notify.not_set`; `409` `notify.suspended`. |
+| `POST /api/v1/spaces/{name}/notify/test` | `space.notifications.manage` | `202`; one call of the kind `test` is queued. `404` `notify.not_set`; `409` `notify.suspended`. |
+| `DELETE /api/v1/spaces/{name}/notify` | `space.notifications.manage` | `204`; the waiting calls are deleted. |

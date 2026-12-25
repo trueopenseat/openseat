@@ -321,8 +321,8 @@ takes over from it.
 
 `openseat admin nodes drain <node> [--deadline 30s]` takes a node out of
 service without breaking what its visitors are doing. It is for an
-upgrade, a reboot or a removal. Only an administrator may run it, it
-needs a database server (a Hub on SQLite has one node and refuses it with
+upgrade, a reboot or a removal. It needs `server.nodes.manage` and
+a database server (a Hub on SQLite has one node and refuses it with
 `node.not_drainable`), and the node must be `active`; a node that is
 `joining`, `gone` or `left`, the only active node, and a name that is no
 node, are refused (`409 node.not_drainable`, `404`). That a node is the

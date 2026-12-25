@@ -477,7 +477,7 @@ fn a_node_that_is_not_active_answers_503_on_both_and_cannot_be_drained() {
         "{}",
         refused.all()
     );
-    // Only an administrator drains.
+    // Nobody drains without a sign-in (`server.nodes.manage`).
     let nobody = api.request("POST", "/api/v1/admin/nodes/n0/drain", None, Some("{}"));
     assert!(matches!(nobody.status, 401 | 403), "{}", nobody.text());
     assert_eq!(status(&cluster, 0, READY), Some(200));

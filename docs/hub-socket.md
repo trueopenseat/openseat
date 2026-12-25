@@ -234,7 +234,8 @@ openseat integrations detach team-repos github
 ```
 
 The space's owner may detach any integration from it, one attached as
-`service` included; an administrator may detach a `service` one.
+`service` included; a holder of `server.integrations.manage` may detach a
+`service` one.
 
 An integration is attached in one way at a time; attaching it another way
 ends the grants given for it. Attaching, detaching, approving and switching

@@ -130,10 +130,10 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 
 /// The space as `viewer` sees it: its owner also sees whether its state
 /// is approved (B13). Everyone who sees it sees the protections its
-/// backend was established to lack (C42). Only an administrator (`admin`)
-/// sees its container-side id, an internal identifier (C125(8)). The
-/// status of each node (`nodes`) is for collaborators and above, as the web
-/// page shows it (5.2c2 review, Low 2): `with_nodes` says whether the
+/// backend was established to lack (C42). Only a holder of
+/// `server.status.read` (`admin`) sees its container-side id, an internal
+/// identifier (C125(8)). The status of each node (`nodes`) is for holders of
+/// `space.logs.read` (5.2c2 review, Low 2): `with_nodes` says whether the
 /// viewer is one.
 pub async fn space_out(
     app: &App,
