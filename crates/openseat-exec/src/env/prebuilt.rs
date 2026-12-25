@@ -20,7 +20,7 @@ use crate::backend::{BoxFuture, EnvKind, EnvironmentSpec, Interpreter, LogSink, 
 use crate::logs;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, SpaceId};
-use openseat_types::plan::{CheckedBinary, EnvironmentPlan, rust_name_refused};
+use openseat_types::plan::{CheckedBinary, EnvironmentPlan, uploaded_path_refused};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -30,8 +30,6 @@ use std::path::{Path, PathBuf};
 /// The version of the checks and the copy, in the key where other kinds
 /// have the version of their tool.
 const TOOL_VERSION: &str = "prebuilt 1";
-/// The longest path of a program in a bundle.
-const MAX_PATH: usize = 512;
 /// The most libraries a message names, and the most characters it shows of
 /// a text that comes from the file.
 const SHOWN_LIBRARIES: usize = 10;
@@ -57,8 +55,8 @@ pub struct PrebuiltSpec {
     pub checked: CheckedBinary,
 }
 
-/// The name of the program at `path`, which must be a plain relative path of
-/// a bundle: no `..`, no empty part and no control character.
+/// The name of the program at `path`, which must be a path
+/// [`uploaded_path_refused`] accepts.
 fn program_name(path: &str) -> Result<&str> {
     let refused = |why: &str| {
         Error::new(
@@ -70,27 +68,10 @@ fn program_name(path: &str) -> Result<&str> {
             ),
         )
     };
-    if path.len() > MAX_PATH {
-        return Err(refused("is longer than 512 bytes"));
+    if let Some(why) = uploaded_path_refused(path) {
+        return Err(refused(why));
     }
-    if path.chars().any(char::is_control) {
-        return Err(refused("holds a control character"));
-    }
-    if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
-        return Err(refused("is not a plain relative path"));
-    }
-    let name = path.rsplit('/').next().unwrap_or(path);
-    // A name of Cargo's rules, which may also have dots inside.
-    let fine = !name.starts_with('.')
-        && !name.ends_with('.')
-        && rust_name_refused("binary", &name.replace('.', "_")).is_none();
-    if !fine {
-        return Err(refused(
-            "ends in a name that is not 1 to 64 letters, digits, `_`, `-` or `.`, or that \
-             starts with `-` or `.`, or ends with `.`",
-        ));
-    }
-    Ok(name)
+    Ok(path.rsplit('/').next().unwrap_or(path))
 }
 
 /// A text from a file or a definition, safe to show: escaped and cut.

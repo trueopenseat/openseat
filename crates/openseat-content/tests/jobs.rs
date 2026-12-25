@@ -618,3 +618,39 @@ fn a_rust_script_runs_its_program_with_its_parameters() {
     assert_eq!(with.params, Some(ParamDelivery::Env));
     assert_eq!(with.run, plan.run);
 }
+
+#[test]
+fn a_job_with_an_uploaded_program_gets_its_parameters() {
+    use openseat_content::SpaceInfo;
+    use openseat_types::plan::ParamDelivery;
+    use openseat_types::project::ProjectFile;
+    let bundle = MemoryBundle::new().with_listed("dist/hello", 6_500_000, 0o755);
+    let text = "schema_version = 1\n[space]\nname = \"demo\"\ntype = \"script-rust\"\n\
+                [runtime]\nbinary = \"dist/hello\"\n\
+                [params.region]\ntype = \"string\"\ndefault = \"EMEA\"\n";
+    let project = ProjectFile::parse(text).unwrap();
+    let space = SpaceInfo {
+        params: project.params().unwrap(),
+        ..space()
+    };
+    let plan = all_types()
+        .plan(
+            "script-rust",
+            &bundle,
+            &project.runtime,
+            &space,
+            &platform(),
+        )
+        .unwrap()
+        .into_job();
+    plan.validate().unwrap();
+    assert_eq!(plan.params, Some(ParamDelivery::Env));
+    assert_eq!(plan.run.command, ["{env}/bin/hello"]);
+    assert_eq!(
+        plan.environment,
+        Some(EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".to_owned(),
+            checked: None,
+        })
+    );
+}

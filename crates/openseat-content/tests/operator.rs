@@ -1337,6 +1337,55 @@ fn a_plan_that_another_process_answered_is_checked_again_by_the_registry() {
     let mut plan = honest.clone();
     plan.routing.base_path_header = Some("Cookie".to_owned());
     assert!(answer(VersionPlan::Service(plan)).is_err());
+    // A program that the process says was checked: only the Hub says so.
+    let uploaded = |checked| openseat_types::plan::EnvironmentPlan::PrebuiltBinary {
+        path: "app.py".to_owned(),
+        checked,
+    };
+    let checked = openseat_types::plan::CheckedBinary {
+        sha256: "0".repeat(64),
+        size: 1,
+        arch: "x86_64".to_owned(),
+        linking: "static".to_owned(),
+        glibc: None,
+    };
+    let mut plan = honest.clone();
+    plan.environment = uploaded(None);
+    answer(VersionPlan::Service(plan.clone())).unwrap();
+    plan.environment = uploaded(Some(checked.clone()));
+    let refused = answer(VersionPlan::Service(plan)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(refused.message.contains("was checked"), "{refused:?}");
+    // A program outside the bundle, or with a name that is an option.
+    for path in ["../app.py", "/bin/true", "dist/-x", "dist/a\nb"] {
+        let mut plan = honest.clone();
+        plan.environment = openseat_types::plan::EnvironmentPlan::PrebuiltBinary {
+            path: path.to_owned(),
+            checked: None,
+        };
+        let refused = answer(VersionPlan::Service(plan)).expect_err(path);
+        assert_eq!(refused.code, ErrorCode::PlanScriptError);
+        assert!(
+            refused.message.contains("the content type `mine`")
+                && refused
+                    .message
+                    .contains(&*path.escape_default().to_string()),
+            "{refused:?}"
+        );
+    }
+    // Build steps beside a program.
+    let mut plan = honest.clone();
+    plan.environment = uploaded(None);
+    plan.build = vec![openseat_types::plan::PlanStep {
+        command: vec!["/usr/bin/true".to_owned()],
+        env: BTreeMap::new(),
+    }];
+    let refused = answer(VersionPlan::Service(plan)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(
+        refused.message.contains("takes no build steps"),
+        "{refused:?}"
+    );
     // A plan of another kind, or of another slot unit, than the type's.
     let job = match registry_job_plan() {
         VersionPlan::Job(job) => job,
@@ -1362,6 +1411,48 @@ fn a_plan_that_another_process_answered_is_checked_again_by_the_registry() {
         )
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::PlanScriptError);
+}
+
+/// The same for a job: its environment is judged as a service's is.
+#[test]
+fn a_job_plan_that_another_process_answered_cannot_say_that_its_program_was_checked() {
+    use openseat_types::plan::{CheckedBinary, EnvironmentPlan};
+    let VersionPlan::Job(honest) = registry_job_plan() else {
+        panic!("a job")
+    };
+    let registry = Registry::builtin().unwrap();
+    replace(&registry, &[("job.star", &definition("nightly", "job"))]);
+    let forged = std::sync::Arc::new(Forged(std::sync::Mutex::new(None)));
+    registry.evaluate_operator_types_outside(forged.clone());
+    let answer = |checked| {
+        let mut plan = honest.clone();
+        plan.environment = Some(EnvironmentPlan::PrebuiltBinary {
+            path: "app.py".to_owned(),
+            checked,
+        });
+        *forged.0.lock().unwrap() = Some(openseat_content::OutsideAnswer::Plan(Ok((
+            VersionPlan::Job(plan),
+            Vec::new(),
+        ))));
+        registry.plan(
+            "nightly",
+            &flask_project(),
+            &runtime(&[]),
+            &space(),
+            &platform(),
+        )
+    };
+    answer(None).unwrap();
+    let refused = answer(Some(CheckedBinary {
+        sha256: "0".repeat(64),
+        size: 1,
+        arch: "x86_64".to_owned(),
+        linking: "static".to_owned(),
+        glibc: None,
+    }))
+    .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(refused.message.contains("was checked"), "{refused:?}");
 }
 
 /// The plan of a job type, made in this process.

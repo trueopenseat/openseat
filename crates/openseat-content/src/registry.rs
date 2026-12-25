@@ -4,10 +4,12 @@
 //! over `Limits::eval_timeout` for each definition asked. A caller on an
 //! asynchronous runtime calls them from a blocking task.
 
-use crate::convert::{Declaration, SettingInfo, match_from, plan_from};
+use crate::convert::{Declaration, SettingInfo, match_from, no_steps_for_programs, plan_from};
 use crate::engine::{self, Failed, Failure, Limits, Listing, PlanInput};
 use openseat_types::params::ParamDecls;
-use openseat_types::plan::{ParamDelivery, SlotUnit, VersionPlan};
+use openseat_types::plan::{
+    EnvironmentPlan, ParamDelivery, SlotUnit, VersionPlan, uploaded_path_refused,
+};
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::RuntimeTable;
 use openseat_types::{Error, ErrorCode, Result};
@@ -128,6 +130,38 @@ fn tools_listed(subject: &str, plan: &VersionPlan, platform: &Platform) -> Resul
         }
     }
     Ok(())
+}
+
+/// What `convert.rs` holds a plan made in this process to about its
+/// program, asked again of a plan that another process made: only the Hub
+/// says that an uploaded program was checked, its path is a plain one of the
+/// bundle, and neither it nor a Rust build takes steps. Whether the bundle
+/// has the file is seen when the Hub opens it.
+fn program_as_declared(subject: &str, plan: &VersionPlan) -> Result<()> {
+    let refused = |why: String| {
+        Err(Error::new(
+            ErrorCode::PlanScriptError,
+            format!("{subject}: {why}"),
+        ))
+    };
+    let Some(environment) = plan.environment() else {
+        return Ok(());
+    };
+    if let EnvironmentPlan::PrebuiltBinary { path, checked } = environment {
+        if checked.is_some() {
+            return refused(
+                "the plan that was made says that its program was checked; only the Hub says that"
+                    .to_owned(),
+            );
+        }
+        if let Some(why) = uploaded_path_refused(path) {
+            return refused(format!(
+                "the program's path `{}` {why}",
+                path.escape_default()
+            ));
+        }
+    }
+    no_steps_for_programs(environment, plan.build().len()).or_else(refused)
 }
 
 /// What a registry knows about one content type.
@@ -633,6 +667,7 @@ impl Registry {
                         error.message = format!("{subject}: {}", error.message);
                         error
                     })?;
+                    program_as_declared(&subject, &plan)?;
                     tools_listed(&subject, &plan, platform)?;
                     params_fit(&subject, &plan, space)?;
                     let unstable = unstable
@@ -660,6 +695,7 @@ impl Registry {
         let subject = format!("the content type `{content_type}`");
         let input = PlanInput {
             settings: definition.declaration.resolve_settings(runtime)?,
+            settings_given: runtime.keys().cloned().collect(),
             space_name: space.name.clone(),
             base_path: space.base_path.clone(),
             platform: platform.clone(),

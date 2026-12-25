@@ -1330,3 +1330,226 @@ fn a_very_long_list_of_members_and_a_long_pattern_do_not_end_the_plan() {
         ["{env}/bin/root"]
     );
 }
+
+/// The plans of the Rust fixtures as the release before the setting `binary`
+/// stored them, byte for byte.
+#[test]
+fn a_project_without_binary_plans_what_it_planned() {
+    /// A fixture, a type and the settings.
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+    let cases: &[Case] = &[
+        ("rust-std", "rust", &[]),
+        ("rust-std", "rust", &[("health", "/healthz")]),
+        ("rust-std", "script-rust", &[]),
+        (
+            "rust-std",
+            "script-rust",
+            &[
+                ("features", "a, b"),
+                ("default_features", "false"),
+                ("profile", "dev"),
+                ("rust", ">=1.85"),
+                ("vendor", "vendor"),
+            ],
+        ),
+        (
+            "rust-std",
+            "rust",
+            &[("profile", "release"), ("default_features", "true")],
+        ),
+        ("rust-cli-reqwest", "script-rust", &[]),
+        ("rust-toolchain-file", "rust", &[]),
+        ("rust-two-bins", "script-rust", &[("bin", "two")]),
+        (
+            "rust-workspace",
+            "rust",
+            &[("package", "web"), ("bin", "web-server")],
+        ),
+    ];
+    let mut plans = serde_json::Map::new();
+    for (case, content_type, settings) in cases {
+        let plan = common::plan_any(&all_types(), content_type, &bundle(case), settings).unwrap();
+        plans.insert(
+            format!("{case} as {content_type} with {settings:?}"),
+            Value::from(serde_json::to_string(&plan).unwrap()),
+        );
+    }
+    assert_eq!(plans.len(), cases.len());
+    assert_snapshot(".", "plans-rust-without-binary.json", &plans.into());
+}
+
+/// A project with a finished program and nothing that Cargo reads.
+fn with_program(path: &str) -> MemoryBundle {
+    MemoryBundle::new()
+        .with_file("openseat.toml", "schema_version = 1\n")
+        .with_listed(path, 6_500_000, 0o755)
+}
+
+#[test]
+fn a_binary_setting_plans_an_uploaded_program() {
+    let bundle = with_program("dist/hello");
+    let expected = EnvironmentPlan::PrebuiltBinary {
+        path: "dist/hello".to_owned(),
+        checked: None,
+    };
+    for content_type in ["rust", "script-rust"] {
+        let planned = rust_plan(&bundle, content_type, &[("binary", "dist/hello")]).unwrap();
+        assert_eq!(planned.environment, expected, "{content_type}");
+        assert_eq!(planned.command, ["{env}/bin/hello"], "{content_type}");
+    }
+    // The program is started and checked as a built one is.
+    let built = plan(&all_types(), "rust", &self::bundle("rust-std"), &[]).unwrap();
+    let uploaded = plan(&all_types(), "rust", &bundle, &[("binary", "dist/hello")]).unwrap();
+    assert_eq!(
+        uploaded,
+        Plan {
+            environment: expected,
+            ..built
+        }
+    );
+    // `health` is still used, and its rule holds.
+    let healthy = plan(
+        &all_types(),
+        "rust",
+        &bundle,
+        &[("binary", "dist/hello"), ("health", "/healthz")],
+    )
+    .unwrap();
+    for check in [Some(healthy.readiness), healthy.health] {
+        let Some(Readiness::HttpGet {
+            path,
+            expect_status,
+            ..
+        }) = check
+        else {
+            panic!("no health check")
+        };
+        assert_eq!((path.as_str(), expect_status), ("/healthz", vec![200]));
+    }
+    let e = rust_plan(
+        &bundle,
+        "rust",
+        &[("binary", "dist/hello"), ("health", "healthz")],
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{}", e.message);
+    // Source beside the program is not read, not even where it is broken.
+    let beside = with_program("hello-1.2").with_file("Cargo.toml", "not toml ][");
+    let planned = rust_plan(&beside, "rust", &[("binary", "hello-1.2")]).unwrap();
+    assert_eq!(planned.command, ["{env}/bin/hello-1.2"]);
+    // Without the setting, a program in the bundle changes nothing.
+    let e = rust_plan(&bundle, "rust", &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanLockfileMissing, "{}", e.message);
+}
+
+#[test]
+fn a_binary_with_a_build_setting_is_refused() {
+    // Each one also with the value that is its default: the file sets it,
+    // and it would do nothing.
+    let settings = [
+        ("package", "web"),
+        ("bin", "hello"),
+        ("features", "a"),
+        ("default_features", "true"),
+        ("default_features", "false"),
+        ("profile", "release"),
+        ("profile", "dev"),
+        ("rust", "1.97"),
+        ("vendor", "vendor"),
+    ];
+    for content_type in ["rust", "script-rust"] {
+        for (key, value) in settings {
+            let e = rust_plan(
+                &with_program("dist/hello"),
+                content_type,
+                &[("binary", "dist/hello"), (key, value)],
+            )
+            .expect_err(key);
+            assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{}", e.message);
+            assert!(
+                e.message.contains(&format!("`{key}`")) && e.message.contains("`[runtime] binary`"),
+                "{key}: {}",
+                e.message
+            );
+        }
+        // Several are named together. `health` is never one of them.
+        let mut given = vec![("binary", "dist/hello"), ("rust", "1.97"), ("bin", "x")];
+        if content_type == "rust" {
+            given.push(("health", "/healthz"));
+        }
+        let e = rust_plan(&with_program("dist/hello"), content_type, &given).unwrap_err();
+        assert!(e.message.contains("`bin`, `rust`"), "{}", e.message);
+        assert!(!e.message.contains("health"), "{}", e.message);
+    }
+}
+
+#[test]
+fn a_binary_that_is_not_in_the_bundle_is_refused() {
+    for content_type in ["rust", "script-rust"] {
+        // `dist` is a directory of the bundle and no file of it.
+        for path in ["target/release/hello", "dist"] {
+            let e = rust_plan(
+                &with_program("dist/hello"),
+                content_type,
+                &[("binary", path)],
+            )
+            .expect_err(path);
+            assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{}", e.message);
+            assert!(e.message.contains(&format!("`{path}`")), "{}", e.message);
+            assert!(
+                e.message.contains("`target/` may be left out"),
+                "{}",
+                e.message
+            );
+        }
+    }
+}
+
+/// Every refusal of `prebuilt_binary(...)` in the Hub reaches the publisher
+/// as `invalid_project_file` through both built-in types, also where the
+/// bundle has a file of that name. When a rule is added to
+/// `uploaded_path_refused`, a case is added here.
+#[test]
+fn every_refusal_of_prebuilt_binary_is_met_by_the_built_ins_with_a_project_error() {
+    let long_name = "a".repeat(65);
+    let long_path = format!("{}hello", "d/".repeat(254));
+    for path in [
+        ".",
+        "/bin/true",
+        "../hello",
+        "dist//hello",
+        "dist/",
+        "dist/a b",
+        "dist/-x",
+        "dist/.hello",
+        "dist/hello.",
+        long_name.as_str(),
+        long_path.as_str(),
+    ] {
+        for content_type in ["rust", "script-rust"] {
+            let e =
+                rust_plan(&with_program(path), content_type, &[("binary", path)]).expect_err(path);
+            assert_eq!(
+                e.code,
+                ErrorCode::PlanInvalidProjectFile,
+                "{path}: {}",
+                e.message
+            );
+            assert!(
+                e.message.contains("`[runtime] binary"),
+                "{path}: {}",
+                e.message
+            );
+        }
+    }
+    // The longest name and path that are accepted.
+    let name = "a".repeat(64);
+    let path = format!("{}{name}", "d/".repeat(224));
+    assert_eq!(path.len(), 512);
+    let planned = rust_plan(&with_program(&path), "rust", &[("binary", &path)]).unwrap();
+    assert_eq!(planned.command, [format!("{{env}}/bin/{name}")]);
+}

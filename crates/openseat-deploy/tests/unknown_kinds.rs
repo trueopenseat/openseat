@@ -349,3 +349,44 @@ async fn an_uploaded_program_is_refused_until_a_backend_runs_it() {
     assert!(e.message.contains("prebuilt_binary()"), "{e}");
     assert_eq!(hub.starts(), 0, "nothing was started");
 }
+
+/// A project that names a finished program is planned, and its deployment
+/// is refused: nothing is stored, built or started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_names_a_finished_program_is_refused() {
+    use openseat_store::repo::DeploymentRepo;
+    let hub = Hub::new().await;
+    for content_type in ["rust", "script-rust"] {
+        let space = hub
+            .deployer
+            .ensure_space(
+                &format!("with-{content_type}").parse().unwrap(),
+                content_type,
+                None,
+                None,
+                hub.user,
+            )
+            .await
+            .unwrap()
+            .0
+            .id;
+        let project = format!(
+            "schema_version = 1\n\n[space]\nname = \"with-{content_type}\"\n\
+             type = \"{content_type}\"\n\n[runtime]\nbinary = \"dist/hello\"\n"
+        );
+        let begun = hub
+            .begin(
+                space,
+                &[("openseat.toml", &project), ("dist/hello", "a program")],
+            )
+            .await;
+        let ended = hub.finish(begun.id).await;
+        assert_eq!(
+            ended.error_code,
+            Some(ErrorCode::PlanToolUnavailable),
+            "{ended:?}"
+        );
+        assert!(hub.store.list_versions(space).await.unwrap().is_empty());
+    }
+    assert_eq!(hub.starts(), 0, "nothing was started");
+}
