@@ -93,13 +93,27 @@ page: `items` and `next`.
 | `role` | `collaborator`: only spaces you may deploy to. |
 | `external`, `external_name`, `external_id`, `id` | As before. |
 
-Each item has `my_role`: your role in that space, `viewer`,
-`collaborator` or `owner`. It is not there when you may open the space only
-because of its visibility (`all_users` or `public`) and no rule or
-ownership gives you a role. An administrator is `owner` everywhere. An
-account with the server role `viewer` is never more than `viewer`. (The
-filter is called `role`; the field is called `my_role` so that the two are
-not mixed up.)
+Two fields of each item are about you:
+
+*   `my_permissions`: your permissions in that space, by name and sorted, such
+    as `["space.logs.read", "space.open"]`. This is the field that says what
+    you may do: a program that offers a change asks it, not `my_role`. The
+    answer of `GET /api/v1/spaces/<name>` has it too. It is what your account may
+    do; a token whose scope is narrower may do less. The permissions are in the
+    [reference](./reference/permissions.md).
+*   `my_role`: the name of your role in that space, `viewer`, `collaborator` or
+    `owner`: the highest of the three whose permissions you hold, from your
+    ownership, the space's rules and your server role. It is for showing. It is
+    not there when you may open the space only because of its visibility
+    (`all_users` or `public`), and when a custom role gives you less than any
+    of the three holds. An administrator is `owner` everywhere. An account with
+    the server role `viewer` is never more than `viewer`, as long as nobody
+    changed that role.
+
+(The filter is called `role`; the field is called `my_role` so that the two are
+not mixed up.) A dashboard token without a fresh sign-in shows in
+`my_permissions` only what it may use then; see
+[dashboard-token.md](./dashboard-token.md).
 
 ### Paging
 

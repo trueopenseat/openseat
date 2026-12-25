@@ -3,7 +3,8 @@
 // to, never the address or the signing secret (the API sends neither). Setting
 // it, making a new secret and asking for a test delivery show a secret once, so
 // they are done with the command line, which this page shows; clearing it is a
-// review of the first strength, as for the mail settings, and the owner's alone.
+// review of the first strength, as for the mail settings, and needs
+// `space.notifications.manage`.
 
 interface NotifyData {
   host: string;
@@ -93,6 +94,7 @@ function notifyCommands(name: string, set: boolean): HTMLElement {
 
 async function notifyTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
   const path = "/api/v1/spaces/" + encodeURIComponent(name) + "/notify";
+  const manages = can(space, "space.notifications.manage");
   const at = route("spaces", name, "notify");
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
@@ -123,7 +125,7 @@ async function notifyTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         offNote,
         emptyState(
           "The space has no notification. When a run or a deployment of it ends, nobody is told.",
-          ...(isOwner(space) ? ["Set one with ", command("openseat notify"), "."] : []),
+          ...(manages ? ["Set one with ", command("openseat notify"), "."] : []),
         ),
         notifyCommands(name, false),
       );
@@ -167,7 +169,7 @@ async function notifyTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       h("dt", null, "Dropped"),
       h("dd", null, count(data.dropped, "notification", "notifications") + " (to make room for newer ones)"),
     ),
-    isOwner(space)
+    manages
       ? h(
           "div",
           { class: "actions" },
@@ -177,7 +179,7 @@ async function notifyTab(mine: number, body: HTMLElement, space: SpaceRow, name:
             },
           }),
         )
-      : h("p", null, "Only the owner of the space clears its notification."),
+      : h("p", null, notLet("clear its notification")),
     notifyCommands(name, true),
   );
 }

@@ -91,7 +91,7 @@ function h(tag: Tag, attrs: Attrs | null, ...kids: Kid[]): HTMLElement {
 
 // Sets or clears the one state of a control that a screen changes as the
 // person types: whether it is invalid, and which texts describe it.
-function setAria(el: HTMLElement, name: "aria-invalid" | "aria-describedby", value: string | null): void {
+function setAria(el: HTMLElement, name: "aria-invalid" | "aria-describedby" | "aria-expanded", value: string | null): void {
   if (value === null) {
     el.removeAttribute(name);
   } else {

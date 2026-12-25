@@ -116,14 +116,26 @@ the end of the session ends its tokens.
 
 ## The screens of this release
 
-Read only: the list of spaces, and a space's page with its status
-(instances), versions, deployments (with the followed log of one) and logs
-(followed). Settings, secrets, access, events, runs and the administrators'
-screens come with later pieces. Every screen has an address under `#/`.
+The list of spaces, the page of a space, the person's tokens and the
+administration. [dashboard.md](dashboard.md) says what each shows, and which
+changes go through a review. Every screen has an address under `#/`.
 
-Tests: `tests/dashboard_build_rule.rs` (no browser) and
-`tests/e2e_dashboard_browser.rs` (through Playwright; Chromium by default;
-`OPENSEAT_SKIP_BROWSER_TESTS=1` skips it and says so).
+A part or a button follows a **permission**, never the name of a role: a custom
+role has a name the dashboard does not know. `permissions.ts` holds what the
+screens use for this: `may("server.users.read")` for a permission of the server,
+`can(space, "space.deploy")` for one in a space, the roles and the catalogue as
+the Hub answers them, and `rolePicker`, the radio buttons that choose a role.
+`roles.ts` holds the Roles screens and `tokens.ts` the token list. The build rule
+refuses a source that decides by the name of a role, and a permission that is
+not in the Hub's catalogue.
+
+Tests: `tests/dashboard_build_rule.rs` (no browser), and two programs that
+drive a browser (through Playwright; Chromium by default;
+`OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so):
+`tests/e2e_dashboard_browser.rs`, and `tests/e2e_dashboard_roles/` for what the
+roles of the Hub change (one module for each part, with its script
+`tests/browser/roles_*.cjs`). `tests/e2e_dashboard_axe.rs` checks the
+accessibility ([dashboard-accessibility.md](dashboard-accessibility.md)).
 
 The dashboard supports Chromium, Firefox and WebKit (DB-21), and its browser
 tests run in all three. `OPENSEAT_TEST_BROWSER=chromium|firefox|webkit`

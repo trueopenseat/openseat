@@ -1,7 +1,8 @@
 // A space's mail settings (stage 3a): whom the runs of a script or a document
-// are mailed to. Shown to a collaborator; changed by the owner, through a
-// review of the first strength (design §5, "mail lists"). A variant's own
-// settings are shown on the command line and changed there.
+// are mailed to. Shown by `space.settings.read`; changed by
+// `space.notifications.manage`, through a review of the first strength (design
+// §5, "mail lists"). A variant's own settings are shown on the command line and
+// changed there.
 
 interface MailData {
   on_success: string[];
@@ -43,7 +44,7 @@ async function mailTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
         h("code", null, "openseat mail"),
         ").",
       ),
-      isOwner(space) ? mailForm(name, at, data, message) : h("p", null, "Only the owner of the space changes its mail settings."),
+      can(space, "space.notifications.manage") ? mailForm(name, at, data, message) : h("p", null, notLet("change its mail settings")),
     );
   } catch (e) {
     if (!stale(mine)) {

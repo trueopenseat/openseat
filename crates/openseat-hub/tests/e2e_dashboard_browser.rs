@@ -867,7 +867,7 @@ fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_r
     );
     assert!(!text("viewer_address_text").contains("Posts to"), "{seen}");
     // A collaborator reads the host and the state, has no button, and is told
-    // who clears it.
+    // so.
     assert!(
         names("collaborator_tabs").contains(&"Notifications".to_owned()),
         "{seen}"
@@ -878,7 +878,7 @@ fn the_dashboard_shows_a_notification_by_its_host_and_the_owner_clears_it_by_a_r
             && read.contains("Active")
             && read.contains("whatever the outcome")
             && read.contains("Nothing yet")
-            && read.contains("Only the owner of the space clears its notification."),
+            && read.contains("Your role in this space does not let you clear its notification."),
         "{read}"
     );
     assert_eq!(seen["collaborator_buttons"], json!([]), "{seen}");
@@ -1104,8 +1104,8 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
     assert!(seen["other_row_buttons"].as_i64().unwrap() >= 3, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert_eq!(seen["other_links"], 0, "{seen}");
-    // The count means something: an administrator has the nine links.
-    assert_eq!(seen["admin_links"], 9, "{seen}");
+    // The count means something: an administrator has the ten links.
+    assert_eq!(seen["admin_links"], 10, "{seen}");
     // Nothing but reviews, and the token's own exchange, was asked of the Hub.
     for post in seen["posts"].as_array().unwrap() {
         let post = post.as_str().unwrap();
@@ -1920,7 +1920,7 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
     // The Parameters tab says the declarations are not for a viewer, shows the
     // variants, and has no button.
     assert!(
-        text("viewer_params").contains("shown to its collaborators and owners")
+        text("viewer_params").contains("does not let you read the parameters it declares")
             && text("viewer_params").contains("Variants"),
         "{seen}"
     );
@@ -2601,7 +2601,7 @@ fn an_empty_list_says_why_and_what_to_do() {
         seen["viewer_text_status"]
             .as_str()
             .unwrap()
-            .contains("Only a collaborator or the owner of the space sees its instances."),
+            .contains("Your role in this space does not let you see its instances."),
         "{seen}"
     );
 
