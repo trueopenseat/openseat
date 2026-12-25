@@ -428,7 +428,8 @@ impl World {
         self.volumes.borrow_mut().push(id);
         let Reply::Volume { gid, .. } = self.done(Operation::VolumeCreate {
             volume_id: id,
-            quota_bytes: 0,
+            // Only measured; the least a volume may have is one byte.
+            quota_bytes: 1 << 20,
             hard: false,
         }) else {
             panic!("a volume was made")

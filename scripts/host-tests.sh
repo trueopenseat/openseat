@@ -173,6 +173,7 @@ fi
 # set-up is a separate script and must change none of them (C88, Z1): an
 # installation without a `podman` backend sees no change. If a later piece
 # changes one of these paths on purpose, it changes this table and says why.
+# Added since: `volumes`, for the volumes of galaxies (GX-25).
 PACKAGE_PATHS='/etc/openseat root:root 755
 /etc/openseat/keys openseat:openseat 700
 /etc/openseat/content-types root:root 755
@@ -189,6 +190,7 @@ PACKAGE_PATHS='/etc/openseat root:root 755
 /var/lib/openseat/logs/runs openseat:openseat 700
 /var/lib/openseat/runs openseat:openseat 700
 /var/lib/openseat/outputs openseat:openseat 700
+/var/lib/openseat/volumes openseat:openseat 700
 /run/openseat-helper root:openseat 750
 /run/openseat-pam root:openseat 750
 /run/openseat-pam/u root:root 700
