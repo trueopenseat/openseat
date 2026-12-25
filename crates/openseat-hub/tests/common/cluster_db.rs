@@ -33,6 +33,8 @@
 
 use super::net::{Mode, Relay, Switch, Whole};
 use super::ns::RunAs;
+use openseat_store::HubStore;
+use openseat_store::postgres::{Migrations, PgStore};
 use openseat_store::testing_postgres::{self as pg, TestDatabase};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::{Connection, Row};
@@ -1091,6 +1093,25 @@ impl Database {
                 rows
             }),
         }
+    }
+
+    /// Gives `work` a store of its own on the Hubs' schema, on
+    /// connections that pass no relay, as the Hubs' own role: for what the
+    /// store's test helpers write. Only on the server that
+    /// `OPENSEAT_TEST_POSTGRES` names.
+    pub fn with_store(&self, work: impl AsyncFnOnce(&HubStore) + Send) {
+        let settings = match &self.inner().kind {
+            Kind::Given(db) => db.settings(),
+            Kind::Own(_) => panic!("the store is opened on the given server only"),
+        };
+        block(move || async move {
+            let store = PgStore::open_with(&settings, 0, Migrations::IfEmpty)
+                .await
+                .expect("the store opens beside the nodes");
+            let store = HubStore::Postgres(store);
+            work(&store).await;
+            store.close().await;
+        });
     }
 
     /// Runs `sql` as the Hubs' own role through the relay of `relay`, as

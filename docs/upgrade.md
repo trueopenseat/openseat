@@ -958,6 +958,25 @@ release before, which reads a role it does not know as no access, runs
 beside it. To go back further, restore the backup taken before the
 upgrade.
 
+**Galaxies.** In a later release a galaxy, a group of accounts, can own a
+space. This release does not run such a space and leaves all of it to a
+node of the newer release. A build from before this release cannot do that,
+so it must never run beside a newer one. If any node of an installation has
+such a build, stop all nodes, take a backup, upgrade every node, and start
+them. Do not upgrade such an installation one node at a time.
+
+While nodes of this release and of the newer one run together:
+
+*   A node of this release answers a galaxy's space with `503`
+    [`node.space_elsewhere`](./troubleshooting.md#nodespace_elsewhere). A
+    node of the newer release serves the space.
+*   When a space is given to a galaxy, a node of this release stops its
+    instances of the space and closes their WebSockets, within a few
+    seconds.
+*   A run of the space that a node of this release finds at its start is
+    left as it is. A drain does not wait for it, and the deadline does not
+    stop it.
+
 To upgrade:
 
 1.  Take a backup, and run the new binary's `openseat-hub check --upgrade`

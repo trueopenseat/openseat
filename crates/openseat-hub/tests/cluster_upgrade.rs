@@ -14,13 +14,29 @@
 //! and `test-serial`, the database of the harness, and Python at
 //! `/usr/local/bin/python3`; without them each test writes one line and
 //! passes.
+//!
+//! The last three tests are of a release that knows of galaxies and does
+//! not run them (GX0), beside the release that made the schema of galaxies.
+//! What the newer release writes, the test writes: the store's
+//! `testing_galaxies` makes its schema and gives a space to a galaxy.
 
 #[path = "common/cluster.rs"]
 mod cluster;
 mod common;
+#[path = "common/cluster_content.rs"]
+mod content;
+#[path = "common/draining.rs"]
+mod draining;
+#[path = "common/types_dir.rs"]
+mod types_dir;
 
+use cluster::balancer::{Browser, Socket};
 use cluster::{Cluster, ClusterOptions, Needs, NodeOptions, RuntimeDir, StartNodes};
-use std::collections::BTreeMap;
+use openseat_store::HubStore;
+use openseat_store::repo::SpaceRepo;
+use openseat_store::testing_galaxies as newer;
+use openseat_types::id::GalaxyId;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 const CLUSTER: &str = "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\n";
@@ -32,6 +48,12 @@ const NEW: u32 = 11;
 const TWO_AWAY: u32 = NEW - 2;
 
 fn three_nodes(test: &str) -> Option<Cluster> {
+    nodes_of(test, 3)
+}
+
+/// `nodes` nodes with the `[cluster]` times, none of them started; `None`
+/// where the test cannot run.
+fn nodes_of(test: &str, nodes: usize) -> Option<Cluster> {
     if !cfg!(feature = "test-hooks") || !cfg!(feature = "test-serial") {
         eprintln!("skipped: {test}: needs the features test-hooks and test-serial");
         return None;
@@ -50,9 +72,9 @@ fn three_nodes(test: &str) -> Option<Cluster> {
         runtime_dir: RuntimeDir::Own,
     };
     let cluster = Cluster::start(ClusterOptions {
-        nodes: 3,
+        nodes,
         start: StartNodes::None,
-        node_options: BTreeMap::from([(0, own), (1, own), (2, own)]),
+        node_options: (0..nodes).map(|index| (index, own)).collect(),
         ..ClusterOptions::default()
     });
     for node in cluster.nodes() {
@@ -256,4 +278,392 @@ fn a_database_two_releases_ahead_is_refused_and_check_says_so_first() {
     assert!(!ended.success(), "ended with {ended}");
     let log = cluster.node(0).log();
     assert!(log.contains("at most one ahead"), "{log}");
+}
+
+// ---------------------------------------------------------------------
+// Beside a release with galaxies.
+
+/// The serial of this release, which does not run a galaxy's space, and of
+/// the release that made the schema of galaxies. The first must become the
+/// number 1 when the release with galaxies raises `release::SERIAL`.
+const WITHOUT_GALAXIES: u32 = openseat_types::release::SERIAL;
+const WITH_GALAXIES: u32 = WITHOUT_GALAXIES + 1;
+
+/// Two nodes that know the service of [`content`], none of them started.
+/// The directory of types is to be kept for the test's length.
+fn two_nodes_with_services(test: &str) -> Option<(Cluster, tempfile::TempDir)> {
+    let cluster = nodes_of(test, 2)?;
+    let types = types_dir::new();
+    std::fs::write(types.path().join("plainsocket.star"), content::TYPE).unwrap();
+    for node in cluster.nodes() {
+        let config = std::fs::read_to_string(node.config_path()).unwrap();
+        std::fs::write(
+            node.config_path(),
+            format!(
+                "{config}\n[content_types]\ndir = \"{}\"\n",
+                types.path().display()
+            ),
+        )
+        .unwrap();
+        node.set_env("OPENSEAT_TEST_SERIAL", &WITHOUT_GALAXIES.to_string());
+    }
+    Some((cluster, types))
+}
+
+/// The migration of the release with galaxies, recorded with its serial.
+fn add_the_schema_of_galaxies(cluster: &Cluster) {
+    cluster.database().with_store(async |store: &HubStore| {
+        newer::add_newer_schema(store).await.unwrap();
+    });
+}
+
+/// Gives the space to the galaxy `analytics`, as a node of the release with
+/// galaxies does: it writes the owner and raises the space's `wanted`
+/// number, by which every node learns that the space changed. The schema of
+/// galaxies must be there.
+fn give_to_analytics(cluster: &Cluster, space: &str) {
+    cluster.database().with_store(async |store: &HubStore| {
+        let galaxy = GalaxyId::new();
+        newer::insert_galaxy(store, galaxy, "analytics")
+            .await
+            .unwrap();
+        let row = store.space_by_name(space).await.unwrap().unwrap();
+        newer::give_to_galaxy(store, row.id, galaxy).await.unwrap();
+    });
+    cluster.database().sql(&format!(
+        "UPDATE space_placement SET wanted = wanted + 1, revision = revision + 1 \
+         WHERE space_id = (SELECT id FROM spaces WHERE name = '{space}')"
+    ));
+}
+
+/// What a node answers at the address of a space: the status, and the text
+/// of the service or the code of the refusal.
+fn open(cluster: &Cluster, node: usize, space: &str, token: &str) -> (u16, String) {
+    let node = cluster.node(node);
+    let reply = common::http(
+        node.port(),
+        "GET",
+        &node.space_host(space),
+        "/",
+        &[("Authorization", &format!("Bearer {token}"))],
+        None,
+    );
+    let text = reply.text();
+    let code = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|body| body["code"].as_str().map(str::to_owned));
+    (reply.status, code.unwrap_or(text))
+}
+
+/// The service's answer when the node serves the space, waited for: the
+/// text that names the instance.
+fn served(cluster: &Cluster, node: usize, space: &str, token: &str) -> String {
+    let mut last = (0, String::new());
+    let started = Instant::now();
+    while last.0 != 200 {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "node {node} does not serve {space}: {last:?}"
+        );
+        last = open(cluster, node, space, token);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(last.1.starts_with("pid="), "{last:?}");
+    last.1
+}
+
+fn elsewhere() -> (u16, String) {
+    (503, "node.space_elsewhere".to_owned())
+}
+
+/// The owner's columns and the revision of a space, as they are stored.
+fn owner_row(cluster: &Cluster, space: &str) -> serde_json::Value {
+    cluster
+        .database()
+        .sql(&format!(
+            "SELECT owner_id, galaxy_id, revision, active_version_id FROM spaces \
+             WHERE name = '{space}'"
+        ))
+        .remove(0)
+}
+
+fn no_node_calls_anything_corrupt(cluster: &Cluster) {
+    for node in cluster.nodes() {
+        let log = node.log();
+        let line = log
+            .lines()
+            .find(|line| line.to_ascii_lowercase().contains("corrupt"));
+        assert_eq!(line, None, "node {}", node.name());
+    }
+}
+
+/// GX-59: two nodes of this release go on when the database gets the schema
+/// of galaxies, and leave a galaxy's space to a node of the release that
+/// made it: both answer `503` and run nothing of it. An account's space is
+/// served and deployed as before, and a node started again on that schema
+/// starts.
+#[test]
+fn two_nodes_one_release_apart_leave_a_galaxys_space_to_the_newer() {
+    let Some((cluster, _types)) = two_nodes_with_services("two_nodes_one_release_apart") else {
+        return;
+    };
+    let token = cluster.first_admin(0);
+    cluster.node(1).start();
+    for space in ["ingest", "sales"] {
+        content::deploy_on(&cluster, space, 1, 2, "");
+        for node in 0..2 {
+            served(&cluster, node, space, &token);
+        }
+    }
+
+    add_the_schema_of_galaxies(&cluster);
+    for node in 0..2 {
+        for space in ["ingest", "sales"] {
+            served(&cluster, node, space, &token);
+        }
+    }
+    give_to_analytics(&cluster, "ingest");
+    let given = owner_row(&cluster, "ingest");
+    assert!(given["owner_id"].is_null(), "{given}");
+    let left_alone = |when: &str| {
+        for node in 0..2 {
+            eventually("the node to refuse", Duration::from_secs(30), || {
+                open(&cluster, node, "ingest", &token) == elsewhere()
+            });
+            served(&cluster, node, "sales", &token);
+        }
+        eventually(
+            "no instance of the galaxy's space",
+            Duration::from_secs(30),
+            || draining::instances_by_node(&cluster, "ingest").is_empty(),
+        );
+        assert_eq!(owner_row(&cluster, "ingest"), given, "{when}");
+    };
+    left_alone("after it was given");
+
+    // A node started again finds the newer schema at its start.
+    cluster.node(0).restart();
+    eventually("the restarted node active", Duration::from_secs(90), || {
+        live_state(&cluster, "n0") == "active"
+    });
+    left_alone("after a start on the newer schema");
+    // The minimum of `ingest` is 1, and nobody makes it up: some looks of
+    // the poll for spaces below their minimum pass.
+    std::thread::sleep(Duration::from_secs(12));
+    let started = draining::instances_by_node(&cluster, "ingest");
+    assert!(started.is_empty(), "{started:?}");
+    left_alone("after some polls");
+    // An account's space is deployed on the newer schema.
+    content::deploy_on(&cluster, "sales", 1, 2, "");
+    for node in 0..2 {
+        served(&cluster, node, "sales", &token);
+        assert_eq!(live_state(&cluster, &format!("n{node}")), "active");
+    }
+    no_node_calls_anything_corrupt(&cluster);
+}
+
+/// GX-59: a space is given to a galaxy while each node has its route in the
+/// cache, an instance of it and an open WebSocket. No node starts another
+/// instance; each request is answered by the instance of before or by
+/// `node.space_elsewhere`, and soon only so; the WebSockets are closed. The
+/// WebSocket of another space stays open.
+#[test]
+fn a_space_given_away_is_let_go_with_its_cached_route_and_its_websockets() {
+    let Some((cluster, _types)) = two_nodes_with_services("a_space_given_away") else {
+        return;
+    };
+    let token = cluster.first_admin(0);
+    cluster.node(1).start();
+    // A minimum of 0: only the space's number tells a node of the change.
+    content::deploy_on(&cluster, "ingest", 0, 2, "");
+    content::deploy_on(&cluster, "sales", 0, 2, "");
+    add_the_schema_of_galaxies(&cluster);
+    let bearer = format!("Bearer {token}");
+    let connect = |node: usize, space: &str| -> Socket {
+        let node = cluster.node(node);
+        Browser::at(node.port(), &node.space_host(space))
+            .websocket_with("/ws", &[("Authorization", bearer.as_str())])
+    };
+    let echo = |socket: &mut Socket, text: &str| {
+        socket.send(text);
+        let answer = socket.receive(Duration::from_secs(10));
+        assert!(answer.ends_with(&format!(":{text}")), "{answer}");
+    };
+    let mut instances = Vec::new();
+    let mut sockets = Vec::new();
+    for node in 0..2 {
+        instances.push(served(&cluster, node, "ingest", &token));
+        let mut socket = connect(node, "ingest");
+        echo(&mut socket, "before");
+        sockets.push(socket);
+    }
+    let sales = served(&cluster, 0, "sales", &token);
+    let mut kept = connect(0, "sales");
+    echo(&mut kept, "before");
+
+    // The route is in each node's cache when the space changes hands.
+    for (node, instance) in instances.iter().enumerate() {
+        assert_eq!(&served(&cluster, node, "ingest", &token), instance);
+    }
+    give_to_analytics(&cluster, "ingest");
+    let given = Instant::now();
+    let mut answers = [Vec::new(), Vec::new()];
+    while given.elapsed() < Duration::from_secs(20) {
+        for (node, seen) in answers.iter_mut().enumerate() {
+            seen.push((given.elapsed(), open(&cluster, node, "ingest", &token)));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for (node, seen) in answers.iter().enumerate() {
+        let served_by_the_old = (200, instances[node].clone());
+        let first = seen
+            .iter()
+            .position(|(_, answer)| *answer != served_by_the_old)
+            .unwrap_or_else(|| panic!("node {node} still serves the space after 20 s"));
+        assert!(
+            seen[first].0 < Duration::from_secs(10),
+            "node {node} served the space for {:?}",
+            seen[first].0
+        );
+        let others: BTreeSet<_> = seen[first..].iter().map(|(_, answer)| answer).collect();
+        assert_eq!(others, BTreeSet::from([&elsewhere()]), "node {node}");
+    }
+    for (node, socket) in sockets.iter_mut().enumerate() {
+        assert!(
+            socket.closed_within(Duration::from_secs(5)),
+            "the WebSocket at node {node} is still open 20 s after the space was given away"
+        );
+    }
+    // A new WebSocket is refused as a request is.
+    for node in cluster.nodes() {
+        let refused = common::http(
+            node.port(),
+            "GET",
+            &node.space_host("ingest"),
+            "/ws",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Connection", "Upgrade"),
+                ("Upgrade", "websocket"),
+                ("Sec-WebSocket-Version", "13"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+            None,
+        );
+        assert_eq!(refused.status, 503, "{}", refused.text());
+        assert!(
+            refused.text().contains("node.space_elsewhere"),
+            "{}",
+            refused.text()
+        );
+    }
+    eventually(
+        "no instance of the galaxy's space",
+        Duration::from_secs(10),
+        || draining::instances_by_node(&cluster, "ingest").is_empty(),
+    );
+    // The other space went on: the same instance, the same WebSocket.
+    echo(&mut kept, "after");
+    assert_eq!(served(&cluster, 0, "sales", &token), sales);
+    no_node_calls_anything_corrupt(&cluster);
+}
+
+/// GX-59, C13: an older node beside a newer one is stopped while its run
+/// goes, the run's space is given to a galaxy, and the older node joins
+/// again. It leaves the run as it is, is empty in a drain that has a
+/// deadline, and is upgraded; the run goes on through all of it, for a node
+/// that runs the spaces of galaxies.
+#[test]
+fn an_older_node_drains_and_is_upgraded_beside_a_run_it_left_for_the_newer() {
+    let Some((cluster, _types)) = two_nodes_with_services("an_older_node_is_upgraded") else {
+        return;
+    };
+    cluster
+        .node(1)
+        .set_env("OPENSEAT_TEST_SERIAL", &WITH_GALAXIES.to_string());
+    // The older node is alone when the run starts, so the run is its own.
+    let token = cluster.first_admin(0);
+    let (lines, hold) = content::job(&cluster, "ingest");
+    std::fs::write(&hold, "").unwrap();
+    let asked =
+        cluster
+            .node(0)
+            .api()
+            .request("POST", "/api/v1/spaces/ingest/runs", Some(&token), None);
+    assert_eq!(asked.status, 202, "{}", asked.text());
+    let (run, _) = draining::eventually("the run to go", Duration::from_secs(120), || {
+        content::going(&cluster, "ingest").into_iter().next()
+    });
+    let row = || {
+        cluster
+            .database()
+            .sql(&format!(
+                "SELECT state, reason, exit_code, finished_at FROM runs \
+                 WHERE id = '{run}'"
+            ))
+            .remove(0)
+    };
+    let before = row();
+
+    // The newer node joins and brings its schema.
+    cluster.node(1).start();
+    eventually("the newer node active", Duration::from_secs(90), || {
+        live_state(&cluster, "n1") == "active"
+    });
+    add_the_schema_of_galaxies(&cluster);
+    let serials = || {
+        cluster
+            .database()
+            .sql("SELECT name, release_serial FROM nodes WHERE ended_at IS NULL ORDER BY name")
+            .iter()
+            .map(|row| row["release_serial"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (old, new) = (u64::from(WITHOUT_GALAXIES), u64::from(WITH_GALAXIES));
+    assert_eq!(serials(), [old, new]);
+
+    // The older node is stopped and joins again: the space is a galaxy's.
+    cluster.node(0).stop_clean();
+    give_to_analytics(&cluster, "ingest");
+    cluster.node(0).start();
+    eventually("the older node active", Duration::from_secs(90), || {
+        live_state(&cluster, "n0") == "active"
+    });
+    assert_eq!(serials(), [old, new]);
+    let going = || content::going(&cluster, "ingest");
+    assert_eq!(going(), [(run.clone(), "n0".to_owned())]);
+    assert_eq!(row(), before, "after the older node's start");
+
+    // It drains, and its deadline does not end the run.
+    let ran = draining::drain_command(&cluster, "n0", Some("5s"));
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    draining::eventually("the node to report empty", Duration::from_secs(60), || {
+        draining::listed_node(&cluster, "n0").filter(|node| node["empty"] == true)
+    });
+    std::thread::sleep(Duration::from_secs(10));
+    assert_eq!(row(), before, "after the drain's deadline");
+
+    // It is upgraded: its orderly stop ended the drain, though the run went
+    // on. The newer release joins as this node, is active, and has the run
+    // as its own.
+    cluster.node(0).stop_clean();
+    cluster
+        .node(0)
+        .set_env("OPENSEAT_TEST_SERIAL", &WITH_GALAXIES.to_string());
+    cluster.node(0).start();
+    eventually("the upgraded node active", Duration::from_secs(90), || {
+        live_state(&cluster, "n0") == "active"
+    });
+    assert_eq!(serials(), [new, new]);
+    // Some looks of the janitor and of the runs' own watch pass.
+    std::thread::sleep(Duration::from_secs(15));
+    assert_eq!(row(), before, "after the upgrade");
+    assert_eq!(going(), [(run.clone(), "n0".to_owned())]);
+    // One process ran it, and it runs still.
+    assert_eq!(std::fs::read_to_string(&lines).unwrap(), "+\n");
+    std::fs::remove_file(&hold).unwrap();
+    eventually("the run's own end", Duration::from_secs(10), || {
+        std::fs::read_to_string(&lines).unwrap() == "+\n-\n"
+    });
+    no_node_calls_anything_corrupt(&cluster);
 }

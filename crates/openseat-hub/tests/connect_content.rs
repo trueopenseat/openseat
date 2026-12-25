@@ -588,6 +588,104 @@ fn nobody_learns_of_content_they_may_not_deploy() {
     assert_eq!(wrong.json(), none.json());
 }
 
+/// A bundle as R uploads it: a gzip-compressed archive of one page.
+fn a_page() -> Vec<u8> {
+    use flate2::{Compression, write::GzEncoder};
+    let manifest = br#"{"version":1,"metadata":{"appmode":"static","primary_html":"index.html"},"files":{"index.html":{"checksum":""}}}"#;
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (name, bytes) in [
+        ("manifest.json", &manifest[..]),
+        ("index.html", b"<p>Page</p>"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive.append_data(&mut header, name, bytes).unwrap();
+    }
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
+/// GX0: the space of a content item was given to a galaxy by a newer
+/// release. Connect's routes that change it answer what the Hub's own
+/// routes answer, `503 node.space_elsewhere`, and change nothing. It is
+/// still read, and who may not see it still learns nothing.
+#[test]
+fn content_of_a_galaxy_is_read_and_every_change_of_it_is_refused() {
+    use openseat_store::repo::SpaceRepo;
+    use openseat_store::testing_galaxies as newer;
+    let w = World::start();
+    let (pat, bob, cat) = (
+        w.key(&w.pat, None),
+        w.key(&w.bob, None),
+        w.key(&w.cat, None),
+    );
+    let item = w.create(&pat, r#"{"name": "ingest"}"#);
+    let guid = item["guid"].as_str().unwrap().to_owned();
+    w.grant(&w.pat, "ingest", "bob", "collaborator");
+    let content = format!("/__api__/v1/content/{guid}");
+    let page = a_page();
+    let upload = |key: &str| {
+        let header = format!("Key {key}");
+        let headers = [
+            ("Authorization", header.as_str()),
+            ("Content-Type", "application/x-gzip"),
+        ];
+        let path = format!("{content}/bundles");
+        http(w.port, "POST", &w.host(), &path, &headers, Some(&page))
+    };
+    let made = upload(&bob);
+    assert_eq!(made.status, 200, "{}", made.text());
+    let deploy = json!({"bundle_id": made.json()["id"]}).to_string();
+    let changes = |key: &str| {
+        let environment = format!("{content}/environment");
+        vec![
+            w.connect("PATCH", &content, key, r#"{"title": "Theirs"}"#),
+            w.connect("PATCH", &environment, key, r#"[{"name":"A","value":"b"}]"#),
+            upload(key),
+            w.connect("POST", &format!("{content}/deploy"), key, &deploy),
+        ]
+    };
+    let id = guid.parse().unwrap();
+    let galaxy = openseat_types::id::GalaxyId::new();
+    let store = &w.app.store;
+    let before = w.runtime.block_on(async {
+        newer::add_newer_schema(store).await.unwrap();
+        newer::insert_galaxy(store, galaxy, "analytics")
+            .await
+            .unwrap();
+        newer::give_to_galaxy(store, id, galaxy).await.unwrap();
+        w.app.auth.cache().invalidate_all();
+        store.space(id).await.unwrap().unwrap()
+    });
+
+    for reply in changes(&bob) {
+        connect_refusal(&reply, 503, "node.space_elsewhere");
+    }
+    let read = w.connect("GET", &content, &bob, "");
+    assert_eq!(read.status, 200, "{}", read.text());
+    assert_eq!(read.json()["guid"], guid);
+    // Who has no rule on it is told what is told of content that is not
+    // there: also its owner of before.
+    let nowhere = w.connect(
+        "GET",
+        &format!("/__api__/v1/content/{RANDOM_GUID}"),
+        &cat,
+        "",
+    );
+    let nowhere = not_found(&nowhere, "no content");
+    for key in [&cat, &pat] {
+        let read = w.connect("GET", &content, key, "");
+        for reply in changes(key).iter().chain([&read]) {
+            assert_eq!(not_found(reply, "a stranger"), nowhere);
+        }
+    }
+    let after = w
+        .runtime
+        .block_on(async { store.space(id).await.unwrap().unwrap() });
+    assert_eq!(after, before);
+}
+
 #[test]
 fn a_key_for_one_space_acts_on_that_space_only() {
     let w = World::start();

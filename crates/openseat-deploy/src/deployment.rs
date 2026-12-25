@@ -4314,8 +4314,12 @@ impl<S: Store + 'static> Deployer<S> {
         // (C147(4)).
         for (backend, failed) in inner.backends.heal_bare_environments().await {
             // A heal skipped because the Hub may not work leaves it to
-            // the next start (C59(3)).
-            let failed = failed?;
+            // the next start (C59(3)). A node that comes back draining
+            // builds nothing: it starts, and leaves it too.
+            let failed = match failed {
+                Err(e) if e.code == ErrorCode::NodeDraining => continue,
+                failed => failed?,
+            };
             for (key, e) in failed {
                 tracing::warn!(
                     backend = %backend,

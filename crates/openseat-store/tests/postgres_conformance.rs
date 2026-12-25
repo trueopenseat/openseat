@@ -714,6 +714,12 @@ cases! {
         conformance::members::a_drain_is_carried_through_a_row_that_crashed_and_one_that_was_cleaned,
     members_a_drain_is_dropped_when_no_other_member_is_active =>
         conformance::members::a_drain_is_dropped_when_no_other_member_is_active,
+    members_an_orderly_stop_with_something_running_ends_a_drain =>
+        conformance::members::an_orderly_stop_with_something_running_ends_a_drain,
+    members_an_orderly_stop_ends_a_drain_that_was_carried =>
+        conformance::members::an_orderly_stop_ends_a_drain_that_was_carried,
+    members_a_dropped_drain_does_not_come_back =>
+        conformance::members::a_dropped_drain_does_not_come_back,
     members_the_last_active_member_is_not_drained =>
         conformance::members::the_last_active_member_is_not_drained,
     placement_the_minimum_is_spread_one_place_per_node =>
