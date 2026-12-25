@@ -414,8 +414,8 @@ pub trait RoleRepo: Send + Sync {
     /// moves. A seeded role is not deleted.
     ///
     /// A role that another role names (as its reach, as its every-space
-    /// role, or, in a newer schema, as the role a galaxy's role gives on
-    /// its spaces) is refused with [`StoreError::InUse`], with
+    /// role, or as the space role that a galaxy role gives on the spaces
+    /// of its galaxy) is refused with [`StoreError::InUse`], with
     /// `replace_with` and without it. A role that is held (by an account
     /// or a group, or by a rule) is refused with the same error, unless
     /// `replace_with` names another role of the kind: then what holds it
@@ -977,8 +977,7 @@ pub trait SpaceRepo: Send + Sync {
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     /// All spaces, ordered by name.
     fn list_spaces(&self) -> impl Future<Output = StoreResult<Vec<Space>>> + Send;
-    /// The name of a galaxy of a newer release; `None` when the table or
-    /// the row is not there.
+    /// The name of a galaxy; `None` when there is no such galaxy.
     fn galaxy_name(&self, id: GalaxyId)
     -> impl Future<Output = StoreResult<Option<String>>> + Send;
     /// Stores `space` if its `revision` is the stored one. A write that

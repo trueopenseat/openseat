@@ -113,43 +113,42 @@ async fn sync_in(
 }
 
 /// The spaces of before the upgrade: with a deployment and no backend. A
-/// space that no account owns is a newer release's to place. `galaxy_id`
-/// is a column of that release.
+/// space that no account owns is not placed by this release.
 const SPACES_WAITING: &str = "SELECT COUNT(*) AS n FROM spaces
      WHERE backend IS NULL
-       AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL
+       AND owner_id IS NOT NULL AND galaxy_id IS NULL
        AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)";
 const ASSIGN_SPACES: &str = "UPDATE spaces SET backend = $1
      WHERE backend IS NULL
-       AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL
+       AND owner_id IS NOT NULL AND galaxy_id IS NULL
        AND EXISTS (SELECT 1 FROM deployments WHERE deployments.space_id = spaces.id)";
 /// The versions of an account's spaces.
 const VERSIONS_WAITING: &str = "SELECT COUNT(*) AS n FROM versions
      WHERE backend IS NULL
        AND EXISTS (SELECT 1 FROM spaces WHERE spaces.id = versions.space_id
-                     AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL)";
+                     AND owner_id IS NOT NULL AND galaxy_id IS NULL)";
 const ASSIGN_VERSIONS: &str = "UPDATE versions SET backend = $1
      WHERE backend IS NULL
        AND EXISTS (SELECT 1 FROM spaces WHERE spaces.id = versions.space_id
-                     AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL)";
+                     AND owner_id IS NOT NULL AND galaxy_id IS NULL)";
 /// Every environment but one that is private to a space no account owns,
 /// or that only versions of such spaces use.
 const ENVIRONMENTS_WAITING: &str = "SELECT COUNT(*) AS n FROM environments
      WHERE backend IS NULL
        AND NOT EXISTS (SELECT 1 FROM spaces WHERE spaces.id = environments.private_space_id
-                         AND (owner_id IS NULL OR to_jsonb(spaces) ->> 'galaxy_id' IS NOT NULL))
+                         AND (owner_id IS NULL OR galaxy_id IS NOT NULL))
        AND (NOT EXISTS (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
             OR EXISTS (SELECT 1 FROM versions JOIN spaces ON spaces.id = versions.space_id
                        WHERE versions.environment_id = environments.id
-                         AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL))";
+                         AND owner_id IS NOT NULL AND galaxy_id IS NULL))";
 const ASSIGN_ENVIRONMENTS: &str = "UPDATE environments SET backend = $1
      WHERE backend IS NULL
        AND NOT EXISTS (SELECT 1 FROM spaces WHERE spaces.id = environments.private_space_id
-                         AND (owner_id IS NULL OR to_jsonb(spaces) ->> 'galaxy_id' IS NOT NULL))
+                         AND (owner_id IS NULL OR galaxy_id IS NOT NULL))
        AND (NOT EXISTS (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
             OR EXISTS (SELECT 1 FROM versions JOIN spaces ON spaces.id = versions.space_id
                        WHERE versions.environment_id = environments.id
-                         AND owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL))";
+                         AND owner_id IS NOT NULL AND galaxy_id IS NULL))";
 
 /// What waits for a backend after the upgrade: (spaces that have a
 /// deployment and no backend, versions and environments with none).
@@ -186,7 +185,7 @@ async fn assign_in(tx: &mut Tx<'_>, name: &str) -> TxResult<u64> {
                AND EXISTS (SELECT 1 FROM spaces
                            WHERE spaces.id = space_hub.space_id
                              AND spaces.owner_id = space_hub.approved_by
-                             AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL
+                             AND galaxy_id IS NULL
                              AND spaces.backend = $1)")
         .bind(name),
     )

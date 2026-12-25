@@ -67,6 +67,28 @@ pub fn count_rows(table: &str) -> Option<Built> {
     )))
 }
 
+/// Every value of one column as text, `NULL` where there is none, in the
+/// order of `order`. For tests that compare the rows of two schemas.
+#[cfg(feature = "testing")]
+pub(crate) fn column_as_text(
+    kind: crate::DatabaseKind,
+    table: &str,
+    column: &str,
+    order: &[&str],
+) -> Option<Built> {
+    let (table, column, order) = (quoted(table)?, quoted(column)?, list(order)?);
+    // SQLite's `quote` gives every value as text, bytes too.
+    let value = match kind {
+        crate::DatabaseKind::Sqlite => {
+            format!("CASE WHEN {column} IS NULL THEN NULL ELSE quote({column}) END")
+        }
+        crate::DatabaseKind::Postgres => format!("{column}::text"),
+    };
+    Some(Built(format!(
+        "SELECT {value} AS value FROM {table} ORDER BY {order}"
+    )))
+}
+
 /// The array types a Postgres insert of [`insert_unnest`] binds.
 const ARRAYS: [&str; 5] = [
     "bigint[]",

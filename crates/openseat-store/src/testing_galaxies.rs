@@ -1,16 +1,16 @@
-//! Makes a database as a release that has galaxies would leave it: the
-//! tables and columns of §11 of the design of galaxies, and the rows a
-//! release before them meets there. For the tests of piece GX0. Behind the
-//! feature `testing`.
-//!
-//! The seeded galaxy roles are not made: `testing_roles::insert_raw_role`
-//! makes a role of the kind `galaxy` where a test needs one.
+//! Rows of galaxies by raw SQL (§11 of the design of galaxies), for the
+//! tests of what the store does not write itself, and migration 40 taken
+//! out again, for the tests of an upgrade. Behind the feature `testing`.
 
-use crate::HubStore;
+use crate::conformance::schema::Schema;
 use crate::model::{Grant, Owner, Principal};
 use crate::repo::{StoreError, StoreResult};
 use crate::testing_roles::{failed, writing};
+use crate::{DatabaseKind, HubStore};
 use openseat_types::id::{GalaxyId, GrantId, SpaceId, UserId};
+use sqlx::Row;
+use sqlx::error::ErrorKind;
+use std::collections::BTreeMap;
 
 /// Where the kind of an owner is stored.
 #[derive(Clone, Copy, Debug)]
@@ -21,77 +21,18 @@ pub enum OwnerKindAt {
     Notify(SpaceId),
 }
 
-const SQLITE_SCHEMA: &str = r#"
-CREATE TABLE galaxies (
-    id TEXT PRIMARY KEY NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    name TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL,
-    settings TEXT NOT NULL,
-    bounds TEXT NOT NULL,
-    control_revision INTEGER NOT NULL
-) STRICT;
-CREATE TABLE galaxy_members (
-    id TEXT PRIMARY KEY NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    galaxy_id TEXT NOT NULL REFERENCES galaxies (id),
-    principal_kind TEXT NOT NULL,
-    principal_id TEXT NOT NULL,
-    role TEXT NOT NULL,
-    direct_owner INTEGER NOT NULL,
-    UNIQUE (galaxy_id, principal_kind, principal_id)
-) STRICT;
-CREATE INDEX galaxy_members_principal ON galaxy_members (principal_kind, principal_id);
-CREATE TABLE galaxy_volumes (
-    id TEXT PRIMARY KEY NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    galaxy_id TEXT NOT NULL REFERENCES galaxies (id),
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    backend TEXT,
-    quota_bytes INTEGER NOT NULL,
-    method TEXT NOT NULL,
-    shared_writers INTEGER NOT NULL,
-    state TEXT NOT NULL,
-    group_id INTEGER,
-    project_id INTEGER,
-    used_bytes INTEGER,
-    unshared_files INTEGER,
-    measured_at INTEGER,
-    delete_after INTEGER,
-    UNIQUE (galaxy_id, name)
-) STRICT;
-CREATE INDEX galaxy_volumes_state ON galaxy_volumes (state);
-CREATE TABLE volume_mounts (
-    volume_id TEXT NOT NULL REFERENCES galaxy_volumes (id),
-    space_id TEXT NOT NULL REFERENCES spaces (id),
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    path TEXT NOT NULL,
-    read_only INTEGER NOT NULL,
-    PRIMARY KEY (volume_id, space_id),
-    UNIQUE (space_id, path)
-) STRICT;
-CREATE INDEX volume_mounts_space_id ON volume_mounts (space_id);
-CREATE TABLE space_offers (
-    space_id TEXT PRIMARY KEY NOT NULL REFERENCES spaces (id),
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    to_user TEXT NOT NULL REFERENCES users (id),
-    by_user TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX space_offers_to_user ON space_offers (to_user);
-CREATE TABLE spaces_new (
+/// Takes migration 40 out of a SQLite database, for a test that needs one
+/// of a release before galaxies. The schema is then the one of migration 39
+/// (`undone_it_is_the_schema_of_39`), and the rows of before are as they
+/// were. Every space must be an account's. To be run in one piece on one
+/// connection, outside a transaction. References are enforced afterwards.
+pub const UNDO_ON_SQLITE: &str = r#"
+PRAGMA foreign_keys = OFF;
+DROP TABLE space_offers;
+DROP TABLE volume_mounts;
+DROP TABLE galaxy_volumes;
+DROP TABLE galaxy_members;
+CREATE TABLE spaces_old (
     id TEXT PRIMARY KEY NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -100,8 +41,7 @@ CREATE TABLE spaces_new (
     type TEXT NOT NULL,
     kind TEXT NOT NULL,
     title TEXT,
-    owner_id TEXT REFERENCES users (id),
-    galaxy_id TEXT REFERENCES galaxies (id),
+    owner_id TEXT NOT NULL REFERENCES users (id),
     visibility TEXT NOT NULL,
     settings TEXT NOT NULL,
     active_version_id TEXT,
@@ -110,116 +50,53 @@ CREATE TABLE spaces_new (
     current_output_id TEXT,
     external_name TEXT,
     external_id INTEGER,
-    backend TEXT,
-    CHECK ((owner_id IS NULL) <> (galaxy_id IS NULL))
+    backend TEXT
 ) STRICT;
-INSERT INTO spaces_new (id, created_at, updated_at, revision, name, type, kind,
-    title, owner_id, galaxy_id, visibility, settings, active_version_id,
-    secrets_revision, node_id, current_output_id, external_name, external_id, backend)
-SELECT id, created_at, updated_at, revision, name, type, kind, title, owner_id, NULL,
+INSERT INTO spaces_old (id, created_at, updated_at, revision, name, type, kind,
+    title, owner_id, visibility, settings, active_version_id, secrets_revision,
+    node_id, current_output_id, external_name, external_id, backend)
+SELECT id, created_at, updated_at, revision, name, type, kind, title, owner_id,
     visibility, settings, active_version_id, secrets_revision, node_id,
     current_output_id, external_name, external_id, backend FROM spaces;
 DROP TABLE spaces;
-ALTER TABLE spaces_new RENAME TO spaces;
+ALTER TABLE spaces_old RENAME TO spaces;
+DROP TABLE galaxies;
 CREATE INDEX spaces_owner_id ON spaces (owner_id);
-CREATE INDEX spaces_galaxy_id ON spaces (galaxy_id);
 CREATE INDEX spaces_backend ON spaces (backend);
 CREATE UNIQUE INDEX spaces_external_id ON spaces (external_id);
 CREATE UNIQUE INDEX spaces_owner_external_name ON spaces (owner_id, external_name)
     WHERE external_name IS NOT NULL AND external_name <> '';
-CREATE UNIQUE INDEX spaces_galaxy_external_name ON spaces (galaxy_id, external_name)
-    WHERE galaxy_id IS NOT NULL AND external_name IS NOT NULL AND external_name <> '';
-ALTER TABLE access_rules ADD COLUMN galaxy_bound INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE grants ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'user';
-ALTER TABLE grants ADD COLUMN control_revision INTEGER;
-ALTER TABLE space_notify ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'user';
-CREATE INDEX space_notify_owner ON space_notify (owner_kind, owner_id);
-ALTER TABLE roles ADD COLUMN space_role TEXT;
+ALTER TABLE access_rules DROP COLUMN galaxy_bound;
+ALTER TABLE grants DROP COLUMN owner_kind;
+ALTER TABLE grants DROP COLUMN control_revision;
+DROP INDEX space_notify_owner;
+ALTER TABLE space_notify DROP COLUMN owner_kind;
+DELETE FROM roles WHERE kind = 'galaxy';
+ALTER TABLE roles DROP COLUMN space_role;
+UPDATE access_revision SET value = value - 1;
+DELETE FROM schema_migrations WHERE number = 40;
+PRAGMA foreign_keys = ON;
 "#;
 
-const POSTGRES_SCHEMA: &str = r#"
-CREATE TABLE galaxies (
-    id text COLLATE "C" PRIMARY KEY,
-    created_at bigint NOT NULL,
-    updated_at bigint NOT NULL,
-    revision bigint NOT NULL,
-    name text COLLATE "C" NOT NULL UNIQUE,
-    title text COLLATE "C" NOT NULL,
-    description text COLLATE "C" NOT NULL,
-    settings text COLLATE "C" NOT NULL,
-    bounds text COLLATE "C" NOT NULL,
-    control_revision bigint NOT NULL
-);
-CREATE TABLE galaxy_members (
-    id text COLLATE "C" PRIMARY KEY,
-    created_at bigint NOT NULL,
-    updated_at bigint NOT NULL,
-    revision bigint NOT NULL,
-    galaxy_id text COLLATE "C" NOT NULL REFERENCES galaxies (id),
-    principal_kind text COLLATE "C" NOT NULL,
-    principal_id text COLLATE "C" NOT NULL,
-    role text COLLATE "C" NOT NULL,
-    direct_owner boolean NOT NULL,
-    UNIQUE (galaxy_id, principal_kind, principal_id)
-);
-CREATE INDEX galaxy_members_principal ON galaxy_members (principal_kind, principal_id);
-CREATE TABLE galaxy_volumes (
-    id text COLLATE "C" PRIMARY KEY,
-    created_at bigint NOT NULL,
-    updated_at bigint NOT NULL,
-    revision bigint NOT NULL,
-    galaxy_id text COLLATE "C" NOT NULL REFERENCES galaxies (id),
-    name text COLLATE "C" NOT NULL,
-    kind text COLLATE "C" NOT NULL,
-    backend text COLLATE "C",
-    quota_bytes bigint NOT NULL,
-    method text COLLATE "C" NOT NULL,
-    shared_writers boolean NOT NULL,
-    state text COLLATE "C" NOT NULL,
-    group_id bigint,
-    project_id bigint,
-    used_bytes bigint,
-    unshared_files bigint,
-    measured_at bigint,
-    delete_after bigint,
-    UNIQUE (galaxy_id, name)
-);
-CREATE INDEX galaxy_volumes_state ON galaxy_volumes (state);
-CREATE TABLE volume_mounts (
-    volume_id text COLLATE "C" NOT NULL REFERENCES galaxy_volumes (id),
-    space_id text COLLATE "C" NOT NULL REFERENCES spaces (id),
-    created_at bigint NOT NULL,
-    updated_at bigint NOT NULL,
-    revision bigint NOT NULL,
-    path text COLLATE "C" NOT NULL,
-    read_only boolean NOT NULL,
-    PRIMARY KEY (volume_id, space_id),
-    UNIQUE (space_id, path)
-);
-CREATE INDEX volume_mounts_space_id ON volume_mounts (space_id);
-CREATE TABLE space_offers (
-    space_id text COLLATE "C" PRIMARY KEY REFERENCES spaces (id),
-    created_at bigint NOT NULL,
-    updated_at bigint NOT NULL,
-    revision bigint NOT NULL,
-    to_user text COLLATE "C" NOT NULL REFERENCES users (id),
-    by_user text COLLATE "C" NOT NULL,
-    expires_at bigint NOT NULL
-);
-CREATE INDEX space_offers_to_user ON space_offers (to_user);
-ALTER TABLE spaces ALTER COLUMN owner_id DROP NOT NULL;
-ALTER TABLE spaces ADD COLUMN galaxy_id text COLLATE "C" REFERENCES galaxies (id);
-ALTER TABLE spaces ADD CONSTRAINT spaces_one_owner
-    CHECK ((owner_id IS NULL) <> (galaxy_id IS NULL));
-CREATE INDEX spaces_galaxy_id ON spaces (galaxy_id);
-CREATE UNIQUE INDEX spaces_galaxy_external_name ON spaces (galaxy_id, external_name)
-    WHERE galaxy_id IS NOT NULL AND external_name IS NOT NULL AND external_name <> '';
-ALTER TABLE access_rules ADD COLUMN galaxy_bound boolean NOT NULL DEFAULT false;
-ALTER TABLE grants ADD COLUMN owner_kind text COLLATE "C" NOT NULL DEFAULT 'user';
-ALTER TABLE grants ADD COLUMN control_revision bigint;
-ALTER TABLE space_notify ADD COLUMN owner_kind text COLLATE "C" NOT NULL DEFAULT 'user';
-CREATE INDEX space_notify_owner ON space_notify (owner_kind, owner_id);
-ALTER TABLE roles ADD COLUMN space_role text COLLATE "C";
+/// The same on PostgreSQL.
+pub const UNDO_ON_POSTGRES: &str = r#"
+DROP TABLE space_offers;
+DROP TABLE volume_mounts;
+DROP TABLE galaxy_volumes;
+DROP TABLE galaxy_members;
+ALTER TABLE spaces DROP CONSTRAINT spaces_one_owner;
+ALTER TABLE spaces DROP COLUMN galaxy_id;
+ALTER TABLE spaces ALTER COLUMN owner_id SET NOT NULL;
+DROP TABLE galaxies;
+ALTER TABLE access_rules DROP COLUMN galaxy_bound;
+ALTER TABLE grants DROP COLUMN owner_kind;
+ALTER TABLE grants DROP COLUMN control_revision;
+DROP INDEX space_notify_owner;
+ALTER TABLE space_notify DROP COLUMN owner_kind;
+DELETE FROM roles WHERE kind = 'galaxy';
+ALTER TABLE roles DROP COLUMN space_role;
+UPDATE access_revision SET value = value - 1;
+DELETE FROM schema_migrations WHERE number = 40;
 "#;
 
 /// The text of a kind of owner that no release has.
@@ -235,55 +112,31 @@ fn changed(rows: u64) -> StoreResult<()> {
     }
 }
 
-/// Makes the schema of galaxies when it is not there, and records the
-/// migration `schema_version + 1` with the serial of this release plus one.
-/// It may be called again.
+/// Does nothing: the migrations of this release make the schema of galaxies
+/// (GX1). The tests of GX0 call it where the schema of the newer release
+/// began.
+pub async fn add_newer_schema(_store: &HubStore) -> StoreResult<()> {
+    Ok(())
+}
+
+/// Changes the schema under open handles as the next release may: a column
+/// more in each table that a space's reader selects as a whole.
 ///
 /// On SQLite the statements that this handle's connections keep are
 /// forgotten: the store itself changes its schema only before it opens
 /// them.
-pub async fn add_newer_schema(store: &HubStore) -> StoreResult<()> {
-    let number = HubStore::schema_version() + 1;
-    let serial = i64::from(openseat_types::release::SERIAL) + 1;
+pub async fn add_later_columns(store: &HubStore) -> StoreResult<()> {
+    const LATER: &str = "ALTER TABLE spaces ADD COLUMN later text;
+        ALTER TABLE access_rules ADD COLUMN later text;
+        ALTER TABLE grants ADD COLUMN later text;
+        ALTER TABLE space_notify ADD COLUMN later text";
     match store.pinned() {
         HubStore::Sqlite(s) => {
             use sqlx::Connection;
-            let mut conn = s.writer_pool().acquire().await.map_err(failed)?;
-            let there: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'galaxies'",
-            )
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(failed)?;
-            if there > 0 {
-                return Ok(());
-            }
-            // As the migrations do: `spaces` is made again under the rows
-            // that refer to it.
-            sqlx::query("PRAGMA foreign_keys = OFF")
-                .execute(&mut *conn)
+            sqlx::raw_sql(LATER)
+                .execute(s.writer_pool())
                 .await
                 .map_err(failed)?;
-            let made: Result<(), sqlx::Error> = async {
-                let mut tx = conn.begin().await?;
-                sqlx::raw_sql(SQLITE_SCHEMA).execute(&mut *tx).await?;
-                sqlx::query(
-                    "INSERT INTO schema_migrations (number, applied_at, release_serial)
-                     VALUES (?, 0, ?)",
-                )
-                .bind(number)
-                .bind(serial)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await
-            }
-            .await;
-            sqlx::query("PRAGMA foreign_keys = ON")
-                .execute(&mut *conn)
-                .await
-                .map_err(failed)?;
-            drop(conn);
-            made.map_err(failed)?;
             for pool in s.pools_for_tests() {
                 let mut all = Vec::new();
                 for _ in 0..pool.options().get_max_connections() {
@@ -302,35 +155,204 @@ pub async fn add_newer_schema(store: &HubStore) -> StoreResult<()> {
         }
         HubStore::Postgres(s) => {
             use sqlx::Connection;
-            let there: bool = sqlx::query_scalar("SELECT to_regclass('galaxies') IS NOT NULL")
-                .fetch_one(s.pool_for_tests())
-                .await
-                .map_err(failed)?;
-            if there {
-                return Ok(());
-            }
             let mut conn = s.pool_for_tests().acquire().await.map_err(failed)?;
             let mut tx = conn
                 .begin_with(crate::postgres::tx::BEGIN_WRITING)
                 .await
                 .map_err(failed)?;
-            sqlx::raw_sql(POSTGRES_SCHEMA)
+            sqlx::raw_sql(LATER)
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
-            sqlx::query(
-                "INSERT INTO schema_migrations (number, applied_at, release_serial)
-                 VALUES ($1, 0, $2)",
-            )
-            .bind(number)
-            .bind(serial)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
             tx.commit().await.map_err(failed)
         }
         HubStore::Following(_) => Err(PINNED),
     }
+}
+
+/// Takes migration 40 out of an open database. The handle is only read by
+/// [`rows`] after this; close it and open the database again to upgrade it.
+pub async fn undo(store: &HubStore) -> StoreResult<()> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            let mut conn = s.writer_pool().acquire().await.map_err(failed)?;
+            sqlx::raw_sql(UNDO_ON_SQLITE)
+                .execute(&mut *conn)
+                .await
+                .map(|_| ())
+                .map_err(failed)
+        }
+        HubStore::Postgres(s) => {
+            use sqlx::Connection;
+            let mut conn = s.pool_for_tests().acquire().await.map_err(failed)?;
+            let mut tx = conn
+                .begin_with(crate::postgres::tx::BEGIN_WRITING)
+                .await
+                .map_err(failed)?;
+            sqlx::raw_sql(UNDO_ON_POSTGRES)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            tx.commit().await.map_err(failed)
+        }
+        HubStore::Following(_) => Err(PINNED),
+    }
+}
+
+/// The description of the schema as the database has it now.
+pub async fn schema(store: &HubStore) -> StoreResult<Schema> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => crate::sqlite::describe(s.writer_pool()).await,
+        HubStore::Postgres(s) => s.schema().await,
+        HubStore::Following(_) => Err(PINNED),
+    }
+}
+
+/// The values of every column of `of`, by table and column: each as text,
+/// in the order of the table's primary key. A table without a key is in the
+/// order of all its columns.
+pub async fn rows(
+    store: &HubStore,
+    of: &Schema,
+) -> StoreResult<BTreeMap<(String, String), Vec<Option<String>>>> {
+    let mut found = BTreeMap::new();
+    for (name, table) in &of.tables {
+        let names: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        let order: Vec<&str> = if table.primary_key.is_empty() {
+            names.clone()
+        } else {
+            table.primary_key.iter().map(String::as_str).collect()
+        };
+        for column in names {
+            let text = |kind| {
+                crate::ident::column_as_text(kind, name, column, &order)
+                    .expect("the names of a schema")
+            };
+            let values: Result<Vec<Option<String>>, sqlx::Error> = match store.pinned() {
+                HubStore::Sqlite(s) => crate::ident::sqlite(&text(DatabaseKind::Sqlite))
+                    .fetch_all(s.writer_pool())
+                    .await
+                    .map_err(failed)?
+                    .iter()
+                    .map(|row| row.try_get("value"))
+                    .collect(),
+                HubStore::Postgres(s) => crate::ident::pg(&text(DatabaseKind::Postgres))
+                    .fetch_all(s.pool_for_tests())
+                    .await
+                    .map_err(failed)?
+                    .iter()
+                    .map(|row| row.try_get("value"))
+                    .collect(),
+                HubStore::Following(_) => return Err(PINNED),
+            };
+            found.insert((name.clone(), column.to_owned()), values.map_err(failed)?);
+        }
+    }
+    Ok(found)
+}
+
+/// How many rows of the database refer to a row that is not there. Always 0
+/// on PostgreSQL, which checks every reference itself.
+pub async fn broken_references(store: &HubStore) -> StoreResult<usize> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(s.writer_pool())
+            .await
+            .map(|rows| rows.len())
+            .map_err(failed),
+        HubStore::Postgres(_) => Ok(0),
+        HubStore::Following(_) => Err(PINNED),
+    }
+}
+
+/// What the database itself says of a raw write that it refuses.
+fn refused(e: sqlx::Error) -> ErrorKind {
+    match e {
+        sqlx::Error::Database(e) => e.kind(),
+        other => panic!("the test support failed: {other}"),
+    }
+}
+
+/// Inserts a space by raw SQL, with these owners and this name and number
+/// of a Connect item, and answers what the database says.
+pub async fn insert_raw_space(
+    store: &HubStore,
+    name: &str,
+    (owner, galaxy): (Option<UserId>, Option<GalaxyId>),
+    external: Option<(&str, i64)>,
+) -> Result<SpaceId, ErrorKind> {
+    let id = SpaceId::new();
+    let (owner, galaxy) = (owner.map(|o| o.to_string()), galaxy.map(|g| g.to_string()));
+    let (external_name, external_id) = external.unzip();
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query(
+            "INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind,
+                owner_id, galaxy_id, visibility, settings, secrets_revision, node_id,
+                external_name, external_id)
+             VALUES (?, 0, 0, 1, ?, '', '', ?, ?, 'private', '{}', 0, 'node-1', ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(name)
+        .bind(owner)
+        .bind(galaxy)
+        .bind(external_name)
+        .bind(external_id)
+        .execute(s.writer_pool())
+        .await
+        .map(|_| ()),
+        HubStore::Postgres(s) => writing(
+            s.pool_for_tests(),
+            sqlx::query(
+                "INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind,
+                    owner_id, galaxy_id, visibility, settings, secrets_revision, node_id,
+                    external_name, external_id)
+                 VALUES ($1, 0, 0, 1, $2, '', '', $3, $4, 'private', '{}', 0, 'node-1', $5, $6)",
+            )
+            .bind(id.to_string())
+            .bind(name)
+            .bind(owner)
+            .bind(galaxy)
+            .bind(external_name)
+            .bind(external_id),
+        )
+        .await
+        .map(|_| ()),
+        HubStore::Following(_) => panic!("{PINNED}"),
+    }
+    .map_err(refused)?;
+    Ok(id)
+}
+
+/// Writes both columns of a space's owner by raw SQL, and answers what the
+/// database says. [`write_owners`] goes past the schema's own rule.
+pub async fn update_raw_owners(
+    store: &HubStore,
+    space: SpaceId,
+    (owner, galaxy): (Option<UserId>, Option<GalaxyId>),
+) -> Result<(), ErrorKind> {
+    let (owner, galaxy) = (owner.map(|o| o.to_string()), galaxy.map(|g| g.to_string()));
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("UPDATE spaces SET owner_id = ?, galaxy_id = ? WHERE id = ?")
+                .bind(owner)
+                .bind(galaxy)
+                .bind(space.to_string())
+                .execute(s.writer_pool())
+                .await
+                .map(|_| ())
+        }
+        HubStore::Postgres(s) => writing(
+            s.pool_for_tests(),
+            sqlx::query("UPDATE spaces SET owner_id = $1, galaxy_id = $2 WHERE id = $3")
+                .bind(owner)
+                .bind(galaxy)
+                .bind(space.to_string()),
+        )
+        .await
+        .map(|_| ()),
+        HubStore::Following(_) => panic!("{PINNED}"),
+    }
+    .map_err(refused)
 }
 
 /// Stores a galaxy without members.
@@ -370,7 +392,7 @@ pub async fn give_to_galaxy(store: &HubStore, space: SpaceId, galaxy: GalaxyId) 
 }
 
 /// Writes both columns of a space's owner, as raw SQL, also where the
-/// newer schema's own rule refuses the row. With both or neither the space
+/// schema's own rule refuses the row. With both or neither the space
 /// reads as `Owner::Unknown`; with `owner` alone it is personal again.
 pub async fn write_owners(
     store: &HubStore,

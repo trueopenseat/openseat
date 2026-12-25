@@ -12,12 +12,12 @@ use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
-use openseat_types::galaxies::OwnerKind;
+use openseat_types::galaxies::{GalaxyBounds, GalaxyName, GalaxySettings, OwnerKind};
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId,
-    ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, InvalidId,
-    MailId, OutputId, RebuildId, RoleId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId,
-    VersionId,
+    ForeignBundleId, GalaxyId, GalaxyMemberId, GrantId, GroupId, HookId, InstanceId, IntegrationId,
+    InvalidId, MailId, OutputId, RebuildId, RoleId, RunId, SessionId, SpaceId, SpaceName, TokenId,
+    UserId, VersionId, VolumeId,
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::permissions::{Kind as PermKind, Perm, PermSet, RoleKind};
@@ -180,8 +180,8 @@ pub fn note_unknown_permission(name: &str) -> bool {
     true
 }
 
-/// Notes a `kind` text that is neither `server` nor `space`. True the first
-/// time this process sees it, and then it logs it.
+/// Notes a `kind` text that is not `server`, `space` or `galaxy`. True the
+/// first time this process sees it, and then it logs it.
 pub fn note_unknown_role_kind(kind: &str) -> bool {
     let Some(kind) = first_time(&NOTED_ROLE_KINDS, kind) else {
         return false;
@@ -223,12 +223,12 @@ pub fn role_kind_text(kind: RoleKind) -> &'static str {
     }
 }
 
-/// The kind a text names, if it names one that this release reads. GX1: B2
-/// adds `galaxy`, with the column that holds the space role.
+/// The kind a text names, if it names one that this release reads.
 pub fn parse_role_kind(text: &str) -> Option<RoleKind> {
     match text {
         "server" => Some(RoleKind::Server),
         "space" => Some(RoleKind::Space),
+        "galaxy" => Some(RoleKind::Galaxy),
         _ => None,
     }
 }
@@ -323,6 +323,9 @@ pub struct RoleRow {
     pub reach: Option<String>,
     /// For a server role: the space role's key it gives in every space.
     pub every_space: Option<String>,
+    /// For a galaxy role: the space role's key it gives in every space of
+    /// the galaxy.
+    pub space_role: Option<String>,
     pub locked: bool,
     pub seeded: bool,
     /// Moves by one with every change of the role.
@@ -380,9 +383,12 @@ pub struct RoleUse {
 /// both stores, and for an insert and an update.
 pub(crate) fn refuse_role_shape(role: &RoleRow) -> Result<(), crate::repo::StoreError> {
     use crate::repo::StoreError::Invalid;
-    // GX1: B2 stores them, with their space role.
+    // GX1: B3 writes them. Until then only the migration makes one.
     if role.kind == RoleKind::Galaxy {
-        return Err(Invalid("a galaxy role is not stored yet"));
+        return Err(Invalid("a galaxy role is not written yet"));
+    }
+    if role.space_role.is_some() {
+        return Err(Invalid("only a galaxy role has a space role"));
     }
     if role.kind == RoleKind::Space && (role.reach.is_some() || role.every_space.is_some()) {
         return Err(Invalid("a space role has no reach and no every-space role"));
@@ -519,13 +525,12 @@ impl Owner {
     }
 
     /// The owner a grant's or a notification's row holds: a kind and an id.
-    /// The kind is `None` before the column was added, when every owner was
-    /// an account. `None` when the id is not one.
-    pub(crate) fn from_kind(kind: Option<&str>, id: &str) -> Option<Owner> {
+    /// `None` when the id is not one.
+    pub(crate) fn from_kind(kind: &str, id: &str) -> Option<Owner> {
         match kind {
-            None | Some("user") => id.parse().ok().map(Owner::User),
-            Some("galaxy") => id.parse().ok().map(Owner::Galaxy),
-            Some(_) => Some(Owner::Unknown),
+            "user" => id.parse().ok().map(Owner::User),
+            "galaxy" => id.parse().ok().map(Owner::Galaxy),
+            _ => Some(Owner::Unknown),
         }
     }
 
@@ -548,6 +553,92 @@ impl Owner {
             )),
         }
     }
+}
+
+/// A galaxy: a team, a project or a department that owns spaces (§11 of the
+/// design of galaxies).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Galaxy {
+    pub id: GalaxyId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    /// Unique among galaxies. The names of its spaces begin with it.
+    pub name: GalaxyName,
+    pub title: String,
+    pub description: String,
+    pub settings: GalaxySettings,
+    pub bounds: GalaxyBounds,
+    /// Moves with every change of who controls the galaxy (GX-62).
+    pub control_revision: i64,
+}
+
+/// A member of a galaxy: a user or a group with a galaxy role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalaxyMember {
+    pub id: GalaxyMemberId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub galaxy_id: GalaxyId,
+    pub principal: Principal,
+    /// The key of a galaxy role.
+    pub role: String,
+    /// The member is a user who holds the role `owner`.
+    pub direct_owner: bool,
+}
+
+/// A volume of a galaxy, as its row in `galaxy_volumes` (§5 of the design).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub id: VolumeId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub galaxy_id: GalaxyId,
+    /// Unique in the galaxy.
+    pub name: String,
+    /// The kind of backend that keeps it: `process`, `systemd` or `podman`.
+    pub kind: String,
+    /// The name of the backend, for the kind `podman`. `None` otherwise.
+    pub backend: Option<String>,
+    pub quota_bytes: i64,
+    /// How the quota is kept: `hard` or `measured`.
+    pub method: String,
+    pub shared_writers: bool,
+    pub state: String,
+    pub group_id: Option<i64>,
+    pub project_id: Option<i64>,
+    pub used_bytes: Option<i64>,
+    pub unshared_files: Option<i64>,
+    pub measured_at: Option<Millis>,
+    pub delete_after: Option<Millis>,
+}
+
+/// The mount of a volume in a space: a row of `volume_mounts`. A volume is
+/// mounted once in a space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeMountRow {
+    pub volume_id: VolumeId,
+    pub space_id: SpaceId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    /// Unique in the space.
+    pub path: String,
+    pub read_only: bool,
+}
+
+/// The offer of a space to another account. A space has one at most.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceOffer {
+    pub space_id: SpaceId,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+    pub revision: i64,
+    pub to_user: UserId,
+    pub by_user: UserId,
+    pub expires_at: Millis,
 }
 
 /// A space.
@@ -878,10 +969,13 @@ pub const LOCAL_SOURCE: &str = "local";
 /// flag in an `INTEGER` column holding 0 or 1; another database may keep
 /// it as a boolean. The schema description reads these, and only these,
 /// as flags.
-pub const FLAG_COLUMNS: [(&str, &str); 19] = [
+pub const FLAG_COLUMNS: [(&str, &str); 23] = [
+    ("access_rules", "galaxy_bound"),
     ("addresses", "is_primary"),
     ("deployments", "keep_settings"),
     ("device_codes", "fresh"),
+    ("galaxy_members", "direct_owner"),
+    ("galaxy_volumes", "shared_writers"),
     ("rebuilds", "allow_weaker"),
     ("rebuilds", "include_owner_integrations"),
     ("roles", "locked"),
@@ -898,6 +992,7 @@ pub const FLAG_COLUMNS: [(&str, &str); 19] = [
     ("users", "email_verified"),
     ("users", "mail_off"),
     ("users", "must_change_password"),
+    ("volume_mounts", "read_only"),
 ];
 
 impl Group {

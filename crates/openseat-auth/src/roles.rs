@@ -466,6 +466,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             permissions: RolePerms::Set(permissions),
             reach,
             every_space,
+            space_role: None,
             locked: false,
             seeded: false,
             revision: 1,
@@ -1332,7 +1333,7 @@ mod tests {
             .await,
         )
         .await;
-        // GX1: B5 makes them; until then none is stored.
+        // GX1: B5 makes them; until then only the seeded ones are stored.
         refused(
             h,
             a,

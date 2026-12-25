@@ -1014,6 +1014,15 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("events_pkey", UniqueMeans::NameTaken),
     ("external_ids_pkey", UniqueMeans::NameTaken),
     ("foreign_bundles_pkey", UniqueMeans::NameTaken),
+    ("galaxies_pkey", UniqueMeans::NameTaken),
+    ("galaxies_name_key", UniqueMeans::NameTaken),
+    ("galaxy_members_pkey", UniqueMeans::NameTaken),
+    (
+        "galaxy_members_galaxy_id_principal_kind_principal_id_key",
+        UniqueMeans::NameTaken,
+    ),
+    ("galaxy_volumes_pkey", UniqueMeans::NameTaken),
+    ("galaxy_volumes_galaxy_id_name_key", UniqueMeans::NameTaken),
     ("grants_pkey", UniqueMeans::NameTaken),
     (
         "grants_user_id_space_id_integration_id_key",
@@ -1076,6 +1085,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("space_hub_pkey", UniqueMeans::NameTaken),
     ("space_integrations_pkey", UniqueMeans::NameTaken),
     ("space_mail_pkey", UniqueMeans::NameTaken),
+    ("space_offers_pkey", UniqueMeans::NameTaken),
     ("space_placement_pkey", UniqueMeans::NameTaken),
     ("placement_entries_pkey", UniqueMeans::NameTaken),
     ("bound_instances_pkey", UniqueMeans::NameTaken),
@@ -1093,6 +1103,10 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("spaces_name_key", UniqueMeans::NameTaken),
     ("spaces_external_id", UniqueMeans::NameTaken),
     ("spaces_owner_external_name", UniqueMeans::ExternalNameTaken),
+    (
+        "spaces_galaxy_external_name",
+        UniqueMeans::ExternalNameTaken,
+    ),
     ("stray_units_pkey", UniqueMeans::NameTaken),
     ("tokens_pkey", UniqueMeans::NameTaken),
     ("tokens_hash_key", UniqueMeans::NameTaken),
@@ -1103,6 +1117,8 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("variants_gone_pkey", UniqueMeans::NameTaken),
     ("versions_pkey", UniqueMeans::NameTaken),
     ("versions_space_id_number_key", UniqueMeans::NameTaken),
+    ("volume_mounts_pkey", UniqueMeans::NameTaken),
+    ("volume_mounts_space_id_path_key", UniqueMeans::NameTaken),
 ];
 
 /// What a refused unique key means.
@@ -1269,25 +1285,13 @@ where
     row.try_get(column).map_err(map_error)
 }
 
-/// Reads a column that a newer release added: `None` while the table does
-/// not have it.
-pub(crate) fn get_added<'r, T>(row: &'r PgRow, column: &str) -> StoreResult<Option<T>>
-where
-    Option<T>: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
-{
-    match row.try_get(column) {
-        Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
-        read => read.map_err(map_error),
-    }
-}
-
 /// The owner recorded in a row of a space (a grant, its notification): the
-/// columns `owner_kind`, which a newer release added, and `owner_id`.
+/// columns `owner_kind` and `owner_id`.
 pub(crate) fn recorded_owner(row: &PgRow) -> StoreResult<crate::model::Owner> {
     use crate::model::{Owner, note_unknown_owner};
-    let kind: Option<String> = get_added(row, "owner_kind")?;
+    let kind: String = get(row, "owner_kind")?;
     let id: String = get(row, "owner_id")?;
-    let owner = Owner::from_kind(kind.as_deref(), &id).ok_or_else(|| corrupt("owner_id"))?;
+    let owner = Owner::from_kind(&kind, &id).ok_or_else(|| corrupt("owner_id"))?;
     if owner == Owner::Unknown {
         note_unknown_owner(parsed(row, "space_id")?);
     }

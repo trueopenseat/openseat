@@ -567,21 +567,20 @@ async fn a_migration_is_recorded_with_the_release_that_added_it() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(recorded.len(), 39);
-    // Every migration so far was added by a release of serial 1; the one
-    // every Hub must know (38, `hub.lock`) is recorded above any serial,
-    // so that a binary that does not know it refuses the database.
-    // Migration 39 is recorded with serial 1 until the release step raises
-    // the serial (AC-44).
+    assert_eq!(recorded.len(), 40);
+    // Every migration up to 39 was added by a release of serial 1, and 40
+    // (galaxies) by the one of serial 2; the one every Hub must know (38,
+    // `hub.lock`) is recorded above any serial, so that a binary that does
+    // not know it refuses the database.
     assert!(
         recorded
             .iter()
-            .filter(|(n, _)| *n != 38)
+            .filter(|(n, _)| *n < 40 && *n != 38)
             .all(|(_, serial)| *serial == 1),
         "{recorded:?}"
     );
     assert!(recorded.contains(&(38, i64::from(openseat_store::releases::MUST_KNOW_SERIAL))));
-    assert_eq!(recorded.last(), Some(&(39, 1)));
+    assert_eq!(recorded.last(), Some(&(40, 2)));
 }
 
 // ---------------------------------------------------------------------
@@ -856,7 +855,7 @@ async fn a_backup_holds_the_roles_and_the_access_revision() {
 
     let restored = SqliteStore::open(&copy, 7).await.unwrap();
     let roles = restored.list_roles().await.unwrap();
-    assert_eq!(roles.len(), 7);
+    assert_eq!(roles.len(), 11);
     assert!(roles.iter().any(|r| r.key == K2 && r.revision == 3));
     assert_eq!(restored.access_revision().await.unwrap(), 7);
     restored.close().await;
@@ -999,7 +998,8 @@ const UNDO_17: [&str; 12] = [
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 61] = [
+const UNDO_20: [&str; 62] = [
+    openseat_store::testing_galaxies::UNDO_ON_SQLITE,
     "DROP TABLE roles",
     "DROP TABLE access_revision",
     "ALTER TABLE groups DROP COLUMN server_role",
@@ -1213,7 +1213,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 39);
+    assert_eq!(SqliteStore::schema_version(), 40);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -1393,7 +1393,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         applied,
         [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1788,7 +1788,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 39);
+    assert_eq!(SqliteStore::schema_version(), 40);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1852,7 +1852,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 39);
+    assert_eq!(SqliteStore::schema_version(), 40);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -2158,7 +2158,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 39);
+    assert_eq!(SqliteStore::schema_version(), 40);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -2239,10 +2239,12 @@ async fn the_schema_is_described_and_compared() {
     // `review_proofs`, of the twenty-eighth, and `space_hooks`, `space_notify` and
     // `notify_outbox`, of the thirty-first, and `hub_lock`, of the
     // thirty-eighth, hold none. `roles`, of the thirty-ninth, holds two, which
-    // `FLAG_COLUMNS` lists.)
+    // `FLAG_COLUMNS` lists, as the one of `galaxy_members`, `galaxy_volumes`
+    // and `volume_mounts` each, of the fortieth, whose `galaxies` and
+    // `space_offers` hold none.)
     assert_eq!(
         schema.tables.len(),
-        76,
+        81,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );
@@ -2351,8 +2353,10 @@ async fn the_flags_of_the_schema_are_those_of_the_list() {
     );
     // The fourteen of the plan, the two flags of a rebuild (stage 4), and
     // whether a run has a deadline (stage 5, piece 5.2d1), and the two
-    // flags of a role (AC2).
-    assert_eq!(listed.len(), 19);
+    // flags of a role (AC2), and the four of galaxies (GX1): whether a rule
+    // is bound, a member is a direct owner, a volume has shared writers and
+    // a mount may only read.
+    assert_eq!(listed.len(), 23);
 
     // On SQLite each is an integer that may not be null.
     let pool = one_connection(&dir.path().join("hub.db")).await.unwrap();
@@ -3141,6 +3145,7 @@ async fn the_open_rows_before_migration_37_count_their_pods_memory() {
     // The database as the release before left it.
     let pool = one_connection(&path).await.unwrap();
     for statement in [
+        openseat_store::testing_galaxies::UNDO_ON_SQLITE,
         "DROP TABLE roles",
         "DROP TABLE access_revision",
         "ALTER TABLE groups DROP COLUMN server_role",
@@ -3260,13 +3265,10 @@ async fn an_owner_of_both_kinds_or_none_is_unknown() {
 }
 
 #[tokio::test]
-async fn the_schema_of_today_reads_as_before() {
+async fn a_database_without_galaxies_reads_as_before() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;
-    Box::pin(conformance::galaxies::the_schema_of_today_reads_as_before(
-        &store,
-    ))
-    .await;
+    Box::pin(conformance::galaxies::a_database_without_galaxies_reads_as_before(&store)).await;
 }
 
 #[tokio::test]
@@ -3335,4 +3337,78 @@ async fn a_notification_recorded_for_another_owner_is_not_written() {
         conformance::galaxies::a_notification_recorded_for_another_owner_is_not_written(&store),
     )
     .await;
+}
+
+#[tokio::test]
+async fn the_upgrade_changes_no_space() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_upgrade_changes_no_space(
+        store,
+        async || hub_store(&dir).await,
+    ))
+    .await;
+}
+
+/// The test support that takes migration 40 out leaves the schema that the
+/// files of migrations 1 to 39 make.
+#[tokio::test]
+async fn the_fortieth_migration_undone_gives_the_schema_of_39_back() {
+    let dir = TempDir::new().unwrap();
+    let at_39 = database_at_19(&dir.path().join("39.db")).await;
+    let mut files: Vec<_> = std::fs::read_dir(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().path())
+    .filter(|path| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        ("0020".."0040").contains(&&name[..4])
+    })
+    .collect();
+    files.sort();
+    assert_eq!(files.len(), 20);
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        sqlx::raw_sql(&text).execute(&at_39).await.unwrap();
+    }
+    let want = schema(&at_39).await;
+    at_39.close().await;
+    assert!(!want.iter().any(|line| line.contains("galax")));
+
+    let store = hub_store(&dir).await;
+    store.close().await;
+    drop(store);
+    let pool = one_connection(&dir.path().join("hub.db")).await.unwrap();
+    assert!(schema(&pool).await.iter().any(|l| l.contains("galax")));
+    sqlx::raw_sql(openseat_store::testing_galaxies::UNDO_ON_SQLITE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(schema(&pool).await, want);
+    pool.close().await;
+    // And forward again.
+    hub_store(&dir).await.close().await;
+}
+
+#[tokio::test]
+async fn a_space_has_exactly_one_owner() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_space_has_exactly_one_owner(&store)).await;
+}
+
+#[tokio::test]
+async fn the_seeded_galaxy_roles_are_the_catalogues() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::the_seeded_galaxy_roles_are_the_catalogues(&store)).await;
+}
+
+#[tokio::test]
+async fn a_name_of_a_connect_item_is_free_in_another_galaxy() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_name_of_a_connect_item_is_free_in_another_galaxy(&store))
+        .await;
 }

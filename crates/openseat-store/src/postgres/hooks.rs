@@ -19,7 +19,7 @@ pub(crate) const LOCK_CREATOR: &str = "SELECT 1 FROM users WHERE id = $1 FOR KEY
 /// `LOCK_SPACE` for a write that names a hook alone: the row of the hook's
 /// space, which a hook keeps for its life.
 pub(crate) const LOCK_SPACE_OF_HOOK: &str =
-    "SELECT owner_id IS NOT NULL AND to_jsonb(spaces) ->> 'galaxy_id' IS NULL AS personal
+    "SELECT owner_id IS NOT NULL AND galaxy_id IS NULL AS personal
      FROM spaces WHERE id = (SELECT space_id FROM space_hooks WHERE id = $1) FOR NO KEY UPDATE";
 
 const HOOK: &str = "SELECT * FROM space_hooks WHERE id = $1";

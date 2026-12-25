@@ -431,8 +431,8 @@ fn a_copy_is_refused_and_the_target_s_tables_stay_as_they_were() {
             counts.iter().all(|(table, n)| *n == 0
                 || ["external_ids", "user_numbers", "installation", "access_revision"]
                     .contains(table)
-                // The six roles the target's own migration made.
-                || (*table == "roles" && *n == 6)),
+                // The ten roles the target's own migrations made.
+                || (*table == "roles" && *n == 10)),
             "{counts:?}"
         );
         assert!(before.is_none_or(|before| before == counts), "{counts:?}");
@@ -793,6 +793,18 @@ fn an_installation_copied_back_to_sqlite_serves_what_was_written_on_postgres() {
     }
     let check = hub_command(&["check", "--config", pg]);
     assert!(check.stdout.contains("MOVED"), "{}", check.all());
+    // What this release cannot read of an older schema, `check` says.
+    let not_made = "are not made until the upgrade";
+    assert!(!check.stdout.contains(not_made), "{}", check.all());
+    runtime().block_on(async {
+        let mut conn = db.admin().await;
+        sqlx::raw_sql(openseat_store::testing_galaxies::UNDO_ON_POSTGRES)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    });
+    let check = hub_command(&["check", "--config", pg]);
+    assert!(check.stdout.contains(not_made), "{}", check.all());
 
     // The Hub on SQLite serves what the Hub on PostgreSQL left.
     hub.start();
