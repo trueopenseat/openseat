@@ -303,7 +303,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             actor,
             act,
             name,
-            Some(missing),
+            missing,
             ErrorCode::RoleNotHeld,
             format!(
                 "You cannot give a role {missing} here: you do not hold it, or the token you \

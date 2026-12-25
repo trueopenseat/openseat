@@ -200,8 +200,8 @@ impl Policy<'_> {
             }
             CustomDomains::Admin if !caller_is_admin => {
                 return not_allowed(
-                    "On this server only an administrator may attach a custom domain \
-                     (`content.custom_domains` is \"admin\")."
+                    "On this server only someone who holds the permission `server.domains.attach` may \
+                     attach a custom domain (`content.custom_domains` is \"admin\")."
                         .to_owned(),
                 );
             }
@@ -441,6 +441,15 @@ mod tests {
         assert_eq!(
             code(policy(&only_admin, &reserved).check("a.example.org", false)),
             ErrorCode::AddressDomainNotAllowed
+        );
+        // A permission decides, so the refusal names it.
+        let refused = policy(&only_admin, &reserved)
+            .check("a.example.org", false)
+            .unwrap_err();
+        assert!(
+            refused.message.contains("`server.domains.attach`"),
+            "{}",
+            refused.message
         );
         let p = policy(&only_admin, &reserved);
         assert_eq!(
