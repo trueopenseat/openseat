@@ -410,15 +410,14 @@ mod tests {
             uploads_per_user: 1,
         };
         let summary = |owner: &str, kind: &str, owner_id: Option<&str>| {
-            let space = serde_json::from_value(json!({
+            serde_json::from_value(json!({
                 "id": id, "name": "ingest", "type": "fastapi", "kind": "service",
                 "owner": owner, "owner_kind": kind, "visibility": "private",
                 "url": "https://ingest.example.com/", "state": "serving",
                 "active_version": 1, "updated_at": "2026-01-01T00:00:00Z",
                 "owner_id": owner_id,
             }))
-            .unwrap();
-            space
+            .unwrap()
         };
         let space: SpaceSummary = summary("galaxy:analytics", "galaxy", None);
         assert_eq!(item(&space, &info)["owner_guid"], "");

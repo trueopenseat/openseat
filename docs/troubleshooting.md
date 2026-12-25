@@ -1798,7 +1798,9 @@ and reaches such a space too:
 - Deleting a group removes the access rules that name it.
 - Deleting an integration detaches it from every space, and removes the
   sources and the grants that use it.
-- Deleting a role gives those who hold it the role named as its replacement.
+- Deleting a role for spaces gives the access rules that use it the role
+  named as its replacement. Without a replacement, a role in use is not
+  deleted. Neither is one that a role for galaxies gives on its spaces.
 
 `openseat-hub check` prints a line `accounts: WARNING:` for each account
 whose name starts with `galaxy:`. No new account may have such a name,
