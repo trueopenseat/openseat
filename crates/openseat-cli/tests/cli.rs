@@ -6301,6 +6301,21 @@ fn versions_and_status_say_where_the_program_came_from() {
     }
 }
 
+/// The list is newest first, so `status` reads no page after the one that
+/// holds the active version.
+#[test]
+fn status_stops_at_the_page_of_the_active_version() {
+    let home = Home::new();
+    let versions: Vec<_> = (1..=4).rev().map(|n| a_version(n, false, None)).collect();
+    // Two versions are on a page.
+    for (active, pages) in [(4, 1), (3, 1), (2, 2)] {
+        let mock = versions_mock(Some(active), versions.clone());
+        run(home.signed_in(&mock).args(["status", "-s", "demo"]), "").expect(0);
+        let asked = mock.calls("GET", "/api/v1/spaces/demo/versions");
+        assert_eq!(asked.len(), pages, "version {active}");
+    }
+}
+
 /// A space without such a version has the table it always had.
 #[test]
 fn versions_without_a_program_have_no_column_for_it() {
@@ -6363,6 +6378,14 @@ fn status_goes_on_without_the_versions() {
         assert_eq!(ran.stderr, says, "{ran:#?}");
         assert!(ran.stdout.contains("version:  4\n"), "{ran:#?}");
         assert!(!ran.stdout.contains("program:"), "{ran:#?}");
+
+        // For a program too: the key is there, and the warning is not among
+        // the JSON of the standard output.
+        let mut json = home.signed_in(&mock);
+        let ran = run(json.args(["status", "-s", "demo", "--json"]), "").expect(0);
+        assert_eq!(ran.stderr, says, "{ran:#?}");
+        let shown: serde_json::Value = ran.parse();
+        assert_eq!(shown.get("program"), Some(&serde_json::Value::Null));
     }
 }
 
@@ -6528,25 +6551,19 @@ fn admin_status_names_the_spaces_that_serve_while_switched_off() {
         value
     };
     let part = "uploaded_programs_switched_off";
+    let note = "programs: note: `rust.allow_binary` is off, and these spaces, of those you may \
+                open, serve an uploaded program: ingest, sales. They go on, and may be restarted \
+                and configured. They cannot be deployed with such a program, rolled back to one, \
+                rebuilt or moved until it is on";
+    let not_read = "programs: UNKNOWN (which spaces serve an uploaded program while \
+                    `rust.allow_binary` is off was not read)";
     let home = Home::new();
     for (answer, says) in [
-        (status(&[], &[]), None),
-        (
-            status(&["ingest", "sales"], &[]),
-            Some(
-                "programs: note: `rust.allow_binary` is off, and these spaces serve an uploaded \
-                 program: ingest, sales. They go on, and may be restarted and configured. They \
-                 cannot be deployed with such a program, rolled back to one, rebuilt or moved \
-                 until it is on",
-            ),
-        ),
-        (
-            status(&[], &[part]),
-            Some(
-                "programs: UNKNOWN (which spaces serve an uploaded program while \
-                 `rust.allow_binary` is off was not read)",
-            ),
-        ),
+        (status(&[], &[]), vec![]),
+        (status(&["ingest", "sales"], &[]), vec![note]),
+        (status(&[], &[part]), vec![not_read]),
+        // Names of a read that did not end: both are said.
+        (status(&["ingest", "sales"], &[part]), vec![not_read, note]),
     ] {
         let sent = answer.clone();
         let mock = Mock::start(move |r| {
@@ -6560,7 +6577,7 @@ fn admin_status_names_the_spaces_that_serve_while_switched_off() {
             .lines()
             .filter(|l| l.starts_with("programs:") || l.contains("allow_binary"))
             .collect();
-        assert_eq!(lines, Vec::from_iter(says), "{ran:#?}");
+        assert_eq!(lines, says, "{ran:#?}");
 
         let ran = run(
             home.signed_in(&mock).args(["admin", "status", "--json"]),

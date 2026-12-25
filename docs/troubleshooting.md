@@ -800,7 +800,8 @@ content-types check <file> --project <dir>`.
 HTTP none. Fault: hub.
 
 The content type's definition failed or returned something that is not a
-valid plan. The publisher cannot correct this. Report it with the message.
+valid plan. The publisher cannot correct this. Report it to the server's
+operator, with the message.
 
 ### `plan.tool_unavailable`
 

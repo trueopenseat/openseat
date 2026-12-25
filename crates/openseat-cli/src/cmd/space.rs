@@ -284,12 +284,8 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
 /// list the versions. Any other failure is said and does not end `status`.
 fn active_program(client: &Client, space: &Space) -> Option<Program> {
     let active = space.active_version?;
-    match list_versions(client, &space.name) {
-        Ok(page) => page
-            .items
-            .into_iter()
-            .find(|v| v.number == active)
-            .and_then(|v| v.program),
+    match find_version(client, &space.name, active) {
+        Ok(version) => version.and_then(|v| v.program),
         Err(Failure::Api(body)) if body.code == ErrorCode::AuthForbidden => None,
         Err(_) => {
             eprintln!(
@@ -300,6 +296,24 @@ fn active_program(client: &Client, space: &Space) -> Option<Program> {
             None
         }
     }
+}
+
+/// The version with this number. The list is newest first and the version
+/// that serves is mostly near its start, so no page after its own is read.
+fn find_version(client: &Client, name: &SpaceName, number: u32) -> Result<Option<Version>> {
+    let mut after = None;
+    // As in `list_all`: a list that never ends must not hold the CLI.
+    for _ in 0..10_000 {
+        let page: Page<Version> = client.get(&versions_page(name, after))?;
+        let found = page.items.into_iter().find(|v| v.number == number);
+        if found.is_some() || page.next.is_none() {
+            return Ok(found);
+        }
+        after = page.next;
+    }
+    Err(Failure::unreachable(
+        "the server's list did not end after 10000 pages",
+    ))
 }
 
 /// Where a program came from, in one line. Of a hash it shows the first 12
@@ -582,24 +596,19 @@ pub fn events(ctx: &Ctx, args: EventsArgs) -> Result<()> {
 
 // ---- versions and rollback ----
 
-fn list_versions(client: &Client, name: &SpaceName) -> Result<Page<Version>> {
-    client.list_all(|after| {
-        format!(
-            "{}{}",
-            versions_path(name),
-            PageQuery {
-                limit: Some(200),
-                after
-            }
-            .to_query()
-        )
-    })
+/// The path of one page of the versions of a space.
+fn versions_page(name: &SpaceName, after: Option<String>) -> String {
+    let query = PageQuery {
+        limit: Some(200),
+        after,
+    };
+    format!("{}{}", versions_path(name), query.to_query())
 }
 
 pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
     let name = args.name()?;
     let client = ctx.client()?;
-    let page = list_versions(&client, &name)?;
+    let page: Page<Version> = client.list_all(|after| versions_page(&name, after))?;
     // A version built on another backend than the space's cannot be
     // activated: it is marked.
     let on = if page.items.iter().any(|v| v.backend.is_some()) {

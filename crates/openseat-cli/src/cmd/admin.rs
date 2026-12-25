@@ -1030,15 +1030,16 @@ fn status(ctx: &Ctx) -> Result<()> {
                 "programs: UNKNOWN (which spaces serve an uploaded program while \
                  `rust.allow_binary` is off was not read)"
             );
-        } else if !s.uploaded_programs_switched_off.is_empty() {
+        }
+        if !s.uploaded_programs_switched_off.is_empty() {
             let names: Vec<_> = s
                 .uploaded_programs_switched_off
                 .iter()
                 .map(SpaceName::as_str)
                 .collect();
             println!(
-                "programs: note: `rust.allow_binary` is off, and these spaces serve an uploaded \
-                 program: {}. They go on, and may be restarted and configured. They cannot be \
+                "programs: note: `rust.allow_binary` is off, and these spaces, of those you may \
+                 open, serve an uploaded program: {}. They go on, and may be restarted and configured. They cannot be \
                  deployed with such a program, rolled back to one, rebuilt or moved until it is on",
                 names.join(", ")
             );

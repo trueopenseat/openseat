@@ -351,6 +351,10 @@ For a version without an interpreter it shows where the program came from,
 to who may list the versions: `program:  built, Rust 1.97.0` when the Hub
 built it, or `program:  uploaded, sha256 0123456789ab…, 6.2 MiB` when its
 publisher brought it. With `--json` it is in `program`, with the whole hash.
+That key is always there. `null` means none, or not known: the version runs
+with an interpreter, nothing is deployed, you may not list the versions,
+they could not be read (a warning on standard error says so), no Hub checked
+the uploaded program, or the Hub is older than this field.
 
 ### `openseat logs`
 
@@ -381,11 +385,14 @@ with their reason codes, and changes.
 List the versions of a space: for each, the commit it was fetched from, if
 any, and `BY`, `request` for a deployment a person asked for or `follow`
 for one that following a branch made. `BACKEND` is the backend the
-version was built on. `PROGRAM` says where the program of a version without
-an interpreter came from, as in [`openseat status`](#openseat-status); the
-column is there when a version of the list has one. A version built on another backend than the
+version was built on. A version built on another backend than the
 space's is marked with `*`: it cannot be activated (`backend.mismatch`),
 so deploy the space again instead.
+
+`PROGRAM` says where the program of a version without an interpreter came
+from, as in [`openseat status`](#openseat-status); the column is there when
+a version of the list has one. With `--json` a version without one has no
+key `program`, while `openseat status --json` always has the key.
 
 ### `openseat rollback`
 
