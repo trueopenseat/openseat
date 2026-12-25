@@ -703,6 +703,11 @@ where
     } else {
         boxed(members::one_hub_on_its_database, &open().await).await;
         boxed(members::draining_and_leaving, &open().await).await;
+        boxed(
+            placement::a_draining_member_s_entry_of_an_earlier_number_waits,
+            &open().await,
+        )
+        .await;
     }
     boxed(placement::a_claim_adds_one, &open().await).await;
     boxed(placement::the_first_claim_writes_the_holder, &open().await).await;
@@ -882,6 +887,11 @@ where
         .await;
         boxed(
             placement::a_draining_member_counts_for_no_minimum,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::a_draining_member_s_entry_of_an_earlier_number_waits_for_another,
             &open().await,
         )
         .await;

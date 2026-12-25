@@ -1053,6 +1053,9 @@ impl SpaceCore {
     /// Applies the answer of a call.
     pub(crate) fn on_place_answer(&mut self, answered: PlaceAnswer, now: u64) {
         let PlaceAnswer { call, answer } = answered;
+        if matches!(call, PlaceCall::Restamp { .. }) {
+            self.restamping = self.restamping.saturating_sub(1);
+        }
         match call {
             PlaceCall::GiveBack {
                 version,
@@ -1143,6 +1146,7 @@ impl SpaceCore {
                         *self.backs_owed.entry((version, wanted, user)).or_default() += 1;
                     }
                 }
+                self.restamp_waiting();
                 self.moved();
             }
             PlaceCall::Reclaim {
@@ -1282,12 +1286,7 @@ impl SpaceCore {
         if let Some(from) = earlier
             && from != spec.wanted
         {
-            self.effects.push(Effect::Place(PlaceCall::Restamp {
-                version: spec.version_id,
-                from,
-                to: spec.wanted,
-                max: spec.settings.max_instances,
-            }));
+            self.restamp(spec, from);
         }
         self.declare(spec);
     }
@@ -1339,14 +1338,42 @@ impl SpaceCore {
         behind.sort_unstable();
         behind.dedup();
         for from in &behind {
-            self.effects.push(Effect::Place(PlaceCall::Restamp {
-                version: spec.version_id,
-                from: *from,
-                to: spec.wanted,
-                max: spec.settings.max_instances,
-            }));
+            self.restamp(&spec, *from);
         }
         !behind.is_empty()
+    }
+
+    /// Stamps the places at `from` with the number of `spec`. The calls of
+    /// a space are answered in any order, so this one waits while an
+    /// instance is asked about ([`Self::ask_to_shrink`]): the store would
+    /// not find that instance's place, and let it go below the minimum.
+    fn restamp(&mut self, spec: &WantedSpec, from: i64) {
+        if self.shrinking.is_some() {
+            self.restamp_after.insert((spec.version_id, from));
+            return;
+        }
+        self.restamping += 1;
+        self.effects.push(Effect::Place(PlaceCall::Restamp {
+            version: spec.version_id,
+            from,
+            to: spec.wanted,
+            max: spec.settings.max_instances,
+        }));
+    }
+
+    /// Makes the calls that waited for the answer about an instance, to
+    /// the number of the present spec. Places of another version are
+    /// being replaced and keep their number.
+    fn restamp_waiting(&mut self) {
+        let waiting = std::mem::take(&mut self.restamp_after);
+        let Some(spec) = self.current.clone() else {
+            return;
+        };
+        for (version, from) in waiting {
+            if version == spec.version_id && from != spec.wanted {
+                self.restamp(&spec, from);
+            }
+        }
     }
 
     /// The place of an instance that ended is given back.
@@ -1378,7 +1405,8 @@ impl SpaceCore {
 
     /// Asks whether the idle instance `id` may be stopped. False when it
     /// has no place to ask about: it is drained as without a
-    /// `Placement`.
+    /// `Placement`. While places are stamped anew nothing is asked, and
+    /// the pass that follows the answer asks ([`Self::restamp`]).
     pub(crate) fn ask_to_shrink(&mut self, id: &InstanceId, min: u32) -> bool {
         let Some(instance) = self.instances.get(id) else {
             return true;
@@ -1386,6 +1414,9 @@ impl SpaceCore {
         let Place::Held(wanted) = instance.place else {
             return false;
         };
+        if self.restamping > 0 {
+            return true;
+        }
         self.shrinking = Some(id.clone());
         self.shrunk_gone = false;
         self.effects.push(Effect::Place(PlaceCall::Shrink {
