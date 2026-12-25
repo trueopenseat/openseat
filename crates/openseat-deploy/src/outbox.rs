@@ -486,7 +486,7 @@ impl<S: Store + 'static> Deployer<S> {
         if !self.may_start() {
             return Ok(report);
         }
-        let rows = self.inner.store.due_mail(self.now(), BATCH).await?;
+        let rows = self.due_mail_here().await?;
         // The rows of each run, in the order the runs came.
         let mut runs: Vec<(RunId, Vec<OutboxRow>)> = Vec::new();
         // The rows about commits that following gave up on.
@@ -558,6 +558,40 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         Ok(report)
+    }
+
+    /// The oldest [`BATCH`] rows that are due, without those of a space
+    /// this release does not run: these wait as they are for a newer node.
+    /// More rows are read while they fill the page, so that they never
+    /// hold back the mail of the other spaces.
+    async fn due_mail_here(&self) -> Result<Vec<OutboxRow>> {
+        let batch = usize::try_from(BATCH).unwrap_or(usize::MAX);
+        let mut left: BTreeMap<SpaceId, bool> = BTreeMap::new();
+        let mut limit = BATCH;
+        loop {
+            let due = self.inner.store.due_mail(self.now(), limit).await?;
+            let all = due.len() < usize::try_from(limit).unwrap_or(usize::MAX);
+            let mut here = Vec::new();
+            for row in due {
+                let space = row.space_id;
+                let elsewhere = match left.get(&space) {
+                    Some(known) => *known,
+                    None => {
+                        let read = self.left_to_newer(space).await?;
+                        left.insert(space, read);
+                        read
+                    }
+                };
+                if !elsewhere {
+                    here.push(row);
+                }
+            }
+            if all || here.len() >= batch || limit == u32::MAX {
+                here.truncate(batch);
+                return Ok(here);
+            }
+            limit = limit.saturating_mul(2);
+        }
     }
 
     /// Deals with the due rows of one run.

@@ -3829,3 +3829,88 @@ async fn a_move_whose_end_cannot_be_stored_stays_held_and_finishes_later() {
         assert!(hub.store.remains_of(space.id).await.unwrap().is_empty());
     }
 }
+
+/// GX0: a move skips a space that no account owns, also one given away
+/// after the request, and moves the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_skips_a_galaxys_space() {
+    let m = moving().await;
+    let mut others = Vec::new();
+    for name in ["ingest", "board"] {
+        let space = m.hub.space(name).await;
+        m.hub
+            .deploy(space.id, &fastapi_files(&project(name, ""), MAIN_PY))
+            .await;
+        others.push(space.id);
+    }
+    let analytics = m.hub.newer_galaxy("analytics").await;
+    m.hub.give(others[0], analytics).await;
+    let (stops, starts) = (m.hub.stops().len(), m.b.fake.instance_count());
+    // `board` is given away while `sales` is moved.
+    m.b.hold_prepare(true);
+    let started = m
+        .hub
+        .deployer
+        .start_rebuild(
+            m.admin,
+            to_b(&["ingest", "sales", "board"]),
+            &|_| true,
+            &|_| true,
+        )
+        .await
+        .unwrap();
+    m.hub
+        .until("the build on `b`", || async { m.b.prepares_begun() == 1 })
+        .await;
+    m.hub.give(others[1], analytics).await;
+    m.b.hold_prepare(false);
+    let rebuild = ended(&m.hub, started.id).await;
+    for row in &rebuild.spaces {
+        if row.space.as_str() == "sales" {
+            assert_eq!(row.state, RebuildSpaceState::Succeeded, "{row:?}");
+        } else {
+            assert_eq!(row.state, RebuildSpaceState::Skipped, "{row:?}");
+            assert_eq!(
+                row.reason.as_deref(),
+                Some(openseat_deploy::rebuild::NO_ACCOUNT_OWNS_IT)
+            );
+        }
+    }
+    assert_eq!(
+        m.hub.stops().len(),
+        stops + 1,
+        "only `sales` stopped on `a`"
+    );
+    assert_eq!(m.b.fake.instance_count(), starts + 1, "and runs on `b`");
+    for id in others {
+        assert_eq!(m.hub.reload(id).await.backend.as_deref(), Some("a"));
+    }
+}
+
+/// GX0: a space given away while its move is built is not stopped where
+/// it is: what stops it and moves its data is the newer node's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_stops_nothing_of_a_space_given_away_during_its_build() {
+    let m = moving().await;
+    let analytics = m.hub.newer_galaxy("analytics").await;
+    m.b.hold_prepare(true);
+    let started = m
+        .hub
+        .deployer
+        .start_rebuild(m.admin, to_b(&["sales"]), &|_| true, &|_| true)
+        .await
+        .unwrap();
+    m.hub
+        .until("the build on `b`", || async { m.b.prepares_begun() == 1 })
+        .await;
+    m.hub.give(m.space.id, analytics).await;
+    m.b.hold_prepare(false);
+    let rebuild = ended(&m.hub, started.id).await;
+    let row = &rebuild.spaces[0];
+    assert_eq!(row.state, RebuildSpaceState::Failed, "{row:?}");
+    let deployment = m.hub.deployment(row.deployment_id.unwrap()).await;
+    assert_eq!(deployment.error_code, Some(ErrorCode::NodeSpaceElsewhere));
+    assert!(m.hub.stops().is_empty(), "stopped on `a`");
+    assert!(!m.hub.fake.handed_over(m.space.id), "its data was moved");
+    assert_eq!(m.hub.reload(m.space.id).await.backend.as_deref(), Some("a"));
+}

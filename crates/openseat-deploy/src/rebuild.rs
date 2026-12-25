@@ -142,6 +142,10 @@ pub const OWNER_INTEGRATION: &str = "an integration is attached as `owner`: afte
 /// Why a space with no active version is skipped.
 pub const NO_ACTIVE_VERSION: &str = "the space has no active version";
 
+/// Why a space that no account owns is skipped (GX0).
+pub const NO_ACCOUNT_OWNS_IT: &str = "the space belongs to no account, and this release rebuilds \
+     only spaces of accounts; rebuild it on a node of the newer release";
+
 /// Why a rebuild's deployment does not change what a space runs once an
 /// integration was attached to it as `owner` during the deployment.
 pub const OWNER_ATTACHED_MEANWHILE: &str = "an integration was attached as `owner` while the \
@@ -574,6 +578,11 @@ impl<S: Store + 'static> Deployer<S> {
                     );
                 }
             }
+        }
+        // A space no account owns is skipped, and the others are rebuilt.
+        // Asked before anything that refuses the request as a whole.
+        if self.runs_here(space).is_err() {
+            return Ok(Some(NO_ACCOUNT_OWNS_IT.to_owned()));
         }
         let Some(active) = space.active_version_id else {
             return Ok(Some(NO_ACTIVE_VERSION.to_owned()));

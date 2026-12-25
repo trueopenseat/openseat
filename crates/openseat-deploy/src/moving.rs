@@ -377,7 +377,8 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         let Some(owner) = space.owner.user() else {
-            // GX0: A4. This release moves no space that no account owns.
+            // Not reached from a rebuild, which skips the space before it
+            // asks this.
             return Ok(Some(Error::new(
                 ErrorCode::NodeSpaceElsewhere,
                 format!(

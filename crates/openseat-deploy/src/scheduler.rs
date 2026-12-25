@@ -322,6 +322,11 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(space) = inner.store.space(row.space_id).await? else {
             return Ok(());
         };
+        // Before anything of the row is written: its next time and its mark
+        // stay as they are, so that a newer node fires what is due.
+        if self.runs_here(&space).is_err() {
+            return Ok(());
+        }
         report.looked_at += 1;
         let variant = row.variant.as_str();
         let Some(job) = job_of(&space.settings, variant) else {
@@ -442,6 +447,9 @@ impl<S: Store + 'static> Deployer<S> {
             }
             // Another scheduler dealt with the firing.
             Ok(None) => {}
+            // The space was given away since it was read: the firing is a
+            // newer node's, and the mark stays.
+            Err(error) if error.code == ErrorCode::NodeSpaceElsewhere => {}
             Err(error) if !is_refusal(error.code) && on_time => {
                 // Not an answer about the firing: the store or the Hub
                 // failed. The mark stays, and the next look tries again
