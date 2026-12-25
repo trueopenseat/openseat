@@ -3,6 +3,7 @@
 
 use super::schedule::{changed_line, schedule_if_any};
 use super::{Ctx, parse_word, prompt_secret, space_name, wait_change};
+use crate::bundle::human_size;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::access::{Access, AccessRule, PutAccess, access_path};
@@ -18,7 +19,9 @@ use openseat_types::api::spaces::{
     self, Space, SpaceKind, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, StateDetail,
     UpdateSpace, space_path,
 };
-use openseat_types::api::versions::{ActivateVersion, Version, activate_path, versions_path};
+use openseat_types::api::versions::{
+    ActivateVersion, Program, Version, activate_path, versions_path,
+};
 use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SseFrame, Timestamp};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, SpaceName};
@@ -157,8 +160,10 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         None
     };
     let warnings = newest_warnings(&client, &name);
+    let program = active_program(&client, &space);
     let value = serde_json::json!({
-        "space": space, "instances": instances, "schedule": schedule, "warnings": warnings
+        "space": space, "program": program, "instances": instances, "schedule": schedule,
+        "warnings": warnings
     });
     ctx.out.emit(&value, || {
         println!("space:    {}", space.name);
@@ -197,6 +202,9 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
             println!("next try: {at}");
         }
         println!("version:  {}", opt(space.active_version.as_ref()));
+        if let Some(program) = &program {
+            println!("program:  {}", program_text(program));
+        }
         if space.kind == Some(SpaceKind::Job) {
             match &space.current_output {
                 Some(current) => println!(
@@ -269,6 +277,62 @@ pub fn status(ctx: &Ctx, args: StatusArgs) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// Where the program of the version that the space serves came from. `None`
+/// for a version that runs with an interpreter, and for a caller who may not
+/// list the versions. Any other failure is said and does not end `status`.
+fn active_program(client: &Client, space: &Space) -> Option<Program> {
+    let active = space.active_version?;
+    match find_version(client, &space.name, active) {
+        Ok(version) => version.and_then(|v| v.program),
+        Err(Failure::Api(body)) if body.code == ErrorCode::AuthForbidden => None,
+        Err(_) => {
+            eprintln!(
+                "warning: the versions of `{}` could not be read, so where its program came \
+                 from is not known",
+                space.name
+            );
+            None
+        }
+    }
+}
+
+/// The version with this number. The list is newest first and the version
+/// that serves is mostly near its start, so no page after its own is read.
+fn find_version(client: &Client, name: &SpaceName, number: u32) -> Result<Option<Version>> {
+    let mut after = None;
+    // As in `list_all`: a list that never ends must not hold the CLI.
+    for _ in 0..10_000 {
+        let page: Page<Version> = client.get(&versions_page(name, after))?;
+        let found = page.items.into_iter().find(|v| v.number == number);
+        if found.is_some() || page.next.is_none() {
+            return Ok(found);
+        }
+        after = page.next;
+    }
+    Err(Failure::unreachable(
+        "the server's list did not end after 10000 pages",
+    ))
+}
+
+/// Where a program came from, in one line. Of a hash it shows the first 12
+/// characters; `--json` has all of it.
+pub(super) fn program_text(program: &Program) -> String {
+    let text = match program {
+        Program::Built {
+            toolchain: Some(toolchain),
+        } => format!("built, Rust {toolchain}"),
+        Program::Built { toolchain: None } => {
+            "built, Rust of a version that is not known".to_owned()
+        }
+        Program::Uploaded { sha256, size, .. } => {
+            let start: String = sha256.chars().take(12).collect();
+            format!("uploaded, sha256 {start}…, {}", human_size(*size))
+        }
+        Program::Unknown => "of a kind that this `openseat` does not know".to_owned(),
+    };
+    output::clean(&text)
 }
 
 /// The warnings of the space's newest deployment (stage 4, C21): the
@@ -532,20 +596,19 @@ pub fn events(ctx: &Ctx, args: EventsArgs) -> Result<()> {
 
 // ---- versions and rollback ----
 
+/// The path of one page of the versions of a space.
+fn versions_page(name: &SpaceName, after: Option<String>) -> String {
+    let query = PageQuery {
+        limit: Some(200),
+        after,
+    };
+    format!("{}{}", versions_path(name), query.to_query())
+}
+
 pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
     let name = args.name()?;
     let client = ctx.client()?;
-    let page: Page<Version> = client.list_all(|after| {
-        format!(
-            "{}{}",
-            versions_path(&name),
-            PageQuery {
-                limit: Some(200),
-                after
-            }
-            .to_query()
-        )
-    })?;
+    let page: Page<Version> = client.list_all(|after| versions_page(&name, after))?;
     // A version built on another backend than the space's cannot be
     // activated: it is marked.
     let on = if page.items.iter().any(|v| v.backend.is_some()) {
@@ -555,6 +618,8 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
     };
     let elsewhere = |v: &Version| matches!((&v.backend, &on), (Some(b), Some(s)) if b != s);
     ctx.out.emit(&page, || {
+        // Only versions without an interpreter have a program to speak of.
+        let programs = page.items.iter().any(|v| v.program.is_some());
         let rows: Vec<_> = page
             .items
             .iter()
@@ -563,7 +628,7 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                 if elsewhere(v) {
                     backend.push_str(" *");
                 }
-                vec![
+                let mut row = vec![
                     v.number.to_string(),
                     match (v.active, v.not_understood.is_some()) {
                         (true, true) => "active, not understood by this release",
@@ -581,22 +646,27 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                         .unwrap_or_default(),
                     v.trigger.as_str().to_owned(),
                     backend,
-                ]
+                ];
+                if programs {
+                    row.insert(3, opt(v.program.as_ref().map(program_text).as_ref()));
+                }
+                row
             })
             .collect();
-        table(
-            &[
-                "VERSION",
-                "",
-                "INTERPRETER",
-                "CREATED",
-                "BUNDLE",
-                "COMMIT",
-                "BY",
-                "BACKEND",
-            ],
-            &rows,
-        );
+        let mut headers = vec![
+            "VERSION",
+            "",
+            "INTERPRETER",
+            "CREATED",
+            "BUNDLE",
+            "COMMIT",
+            "BY",
+            "BACKEND",
+        ];
+        if programs {
+            headers.insert(3, "PROGRAM");
+        }
+        table(&headers, &rows);
         if page.items.iter().any(elsewhere) {
             println!(
                 "* built on another backend than the space's ({}): it cannot be activated. \
