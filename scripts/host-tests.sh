@@ -34,8 +34,8 @@
 #      scripts/boot-systemd-ns.sh, unless one is already running;
 #   3. inside: creates the system user `openseat` if the machine has none
 #      (useradd --system) and the test user `ostest-hub`, writes two test
-#      configurations into a new state directory, and starts two helpers
-#      from the build directory as transient units: the ordinary one, and
+#      configurations into a new state directory, and starts two helpers,
+#      a copy of the built program, as transient units: the ordinary one, and
 #      one whose `tools.uv` is the hostile build step of acceptance test
 #      G-3. The configurations name the namespaces `t` and `hostile`
 #      (`isolation.namespace`, C156): every unit, user, directory and
@@ -73,7 +73,7 @@
 # records are named by the prefix) and /run/openseat-pam, whose test
 # socket is /run/openseat-test-pam/test.sock. The test uid ranges are
 # taken outside the `isolation.uid_range` of an installed
-# /etc/openseat/hub.toml. The helper runs from the build directory. For openseat-pam it adds host accounts named ostest-*, the
+# /etc/openseat/hub.toml. The helper runs from a copy of the built program, with the package's mode. For openseat-pam it adds host accounts named ostest-*, the
 # group ostest-analysts and two files under /etc/pam.d, and removes them at
 # the end; the run fails if an ostest- account remains. The accounts'
 # password is made at random for each run and given to the tests in
@@ -543,7 +543,11 @@ TOML
   rm -rf /run/openseat-test-lock
   install -d -o $hubuser -g $hubuser -m 0700 /run/openseat-test-lock
 
-  helper=$target/debug/openseat-helper
+  # As the package installs it: root's, and readable by root alone. The
+  # helper starts no unit with a volume of a hard quota from a program that
+  # others may read.
+  helper=$state/bin/openseat-helper
+  install -o root -g root -m 0711 "$target/debug/openseat-helper" "$helper"
   # What an operator behind a TLS-inspecting network sets on the helper's unit.
   pass=()
   for name in SSL_CERT_FILE UV_NATIVE_TLS UV_SYSTEM_CERTS; do
