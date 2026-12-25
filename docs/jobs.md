@@ -222,8 +222,8 @@ type, or text in the type's form (`"7"` for an integer, `"true"` for a
 boolean); the CLI sends text. Parameters left out take their defaults.
 `openseat params <space>` lists the declarations.
 
-*   It needs what starting a run needs: the `collaborator` role and a
-    token with the `run` scope. A request from the space itself on its
+*   It needs what starting a run needs: `space.runs.start`, which a
+    collaborator holds, and a token whose scope covers it (`run` does). A request from the space itself on its
     Hub socket takes no values.
 *   A value that does not fit its declaration, an unknown name, or values
     for a space that declares no parameters is refused with

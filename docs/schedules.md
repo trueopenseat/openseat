@@ -194,7 +194,8 @@ keeps them, with the mark and the pause. The `PUT` above and a deployment
 are the only ways a schedule is set; both check it and record
 `schedule.changed` with who changed it.
 
-Each needs the `collaborator` role on the space. The body of `PUT` is
+Each change needs `space.schedule.edit` in the space and reading needs
+`space.settings.read`; a collaborator holds both. The body of `PUT` is
 `{"schedule": "0 7 * * 1-5", "timezone": "Europe/Warsaw", "missed":
 "skip"}`; `timezone` and `missed` may be left out.
 

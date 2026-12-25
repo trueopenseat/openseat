@@ -30,7 +30,7 @@ fn g2_an_administrator_registers_integrations_and_users_connect() {
     let alice = w.hub.token("alice");
     let base = w.si.base();
 
-    // Only an administrator; only https; no private host unless listed.
+    // Only with `server.integrations.manage`; only https; no private host unless listed.
     let body = |name: &str, url: &str| {
         format!(
             r#"{{"name":"{name}","template":"oauth2","authorize_url":"{url}/a","token_url":"{url}/t","userinfo_url":"{url}/u","client_id":"c","client_secret":"s"}}"#

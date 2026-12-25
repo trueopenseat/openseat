@@ -778,11 +778,16 @@ Nothing changes for an installation that makes no role: the six roles keep
 their keys and their sets. Four things are new to know before the upgrade.
 
 - A role made by an administrator has a key that is a UUID. An account, a
-  group or a rule names a role by that key. A Hub of the release before
-  reads such a key as an unknown role and keeps it, with the access of the
-  least role, so do not run the two releases side by side once roles were
-  made. A rolling upgrade across one release is safe if no role is made
-  until the last Hub is upgraded.
+  group or a rule names a role by that key. The release before must be one
+  that reads a role it does not know as no access: install that release on
+  every node first (see "Roles" under
+  [A rolling upgrade across one release](#a-rolling-upgrade-across-one-release-stage-5-piece-52e2)).
+  On such a node an account with a role made here signs in and opens public
+  spaces only, and a rule or a group with one gives nothing. While a node of
+  an older release is alive, making or changing a role, deleting one with a
+  replacement, and changing the role of a group are refused with
+  `role.cluster_mixed`; so no such role exists before the last node is
+  upgraded.
 - A provider's `default_role` is now the name of a server role and may be
   any but `admin`. The values `viewer` and `publisher` of before mean the
   same. A role named by a `default_role` cannot be deleted or renamed
@@ -916,11 +921,9 @@ visitor. A rule with an unknown role gives nothing. Following a Git
 source that such an account set up stops for good (`owner_lost_access`),
 and only that owner can turn it on again. A rebuild that such an account
 started is ended, and its remaining spaces are skipped. Each such role is
-logged once, as
-`role.unknown_key`. The release that lets administrators define roles
-needs this one first. During a rolling upgrade to it, an account with a
-custom role has less access on the members of this release until they
-are replaced.
+logged once, as `role.unknown_key`. The first release that reads an
+unknown role this way must be on every node before one that lets
+administrators define roles is installed.
 
 Each node reads the roles at start and checks the access revision every two
 seconds. A change of a role reaches every node within five seconds. When the

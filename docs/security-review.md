@@ -896,8 +896,11 @@ second person. The document that says what the token is and does:
 [dashboard-token.md](./dashboard-token.md).
 
 *   **What the token can reach.** One table, the route table in `api/route_table.rs`, lists
-    every route of the API; its dashboard column gives a rule: open, read, administrator's read,
-    allowed (with the one scope it takes) or refused. The router's layer looks the
+    every route of the API; its dashboard column gives a rule: open, read,
+    act (with the one permission it takes) or review (refused, with
+    `auth.review_required`). A server permission other than
+    `server.spaces.create`, and an every-space role, count only after a fresh
+    sign-in. The router's layer looks the
     request up (method and the path template the router matched; a `HEAD`
     as the `GET` of its route) before a handler runs, and `Caller` gives the
     request the scopes of its rule alone. A
@@ -1134,9 +1137,13 @@ The dashboard's token cannot change a setting or a secret (the dashboard column 
 route table, `route_table.rs`). A review lets a person agree to such a change in a
 page the dashboard does not write; the Hub then makes it as the person.
 
-*   **Who prepares.** Only the dashboard's token, and only for a space
-    where the person has a role that may make the change; a person with no
-    role gets the refusal the ordinary route gives. The change is data
+*   **Who prepares.** Only the dashboard's token, and only for a person who
+    holds the permission of the change itself (`need_of` in `api/reviews.rs`,
+    which names one for each kind); anyone else gets the refusal the ordinary
+    route gives. No kind asks for the role `admin`: who holds
+    `server.users.manage` prepares changes of accounts, and of nothing else. A
+    change that needs a server permission needs a fresh sign-in too. The
+    permission is asked for again at the agreement. The change is data
     (names and values), and is checked as the ordinary route checks it
     when it is prepared and again when it is made.
 *   **What has words.** Settings of the first strength (a fixed list in
@@ -1351,12 +1358,19 @@ specification's request for a second reader is not met here.
 *   An act on another account needs that the account holds nothing the
     actor does not (`role.target_exceeds`). Identity acts (reset a
     password, link or unlink an identity, make a token) count every space;
-    the other acts count the server alone.
+    the other acts count the server permissions, the reach and the
+    every-space role.
 *   A group's role is checked as the actor's own gift, for the old role
     and the new. A change of a group's members is checked for each member
     added or removed, for the group's role and for each rule that names the
-    group. `admin` held by a group counts only while the configuration
-    allows it.
+    group. `admin` held by a group counts only while
+    `auth.groups_may_hold_admin` is `true`. It is `false` by default: giving
+    `admin` to a group is then refused (`role.invalid`), and a group that
+    holds it from before gives nothing by it.
+*   Whom a role reaches (the counts of its holders, for
+    `server.users.read`; the tokens that follow it, for
+    `server.tokens.manage`) is shown on the dashboard only after a fresh
+    sign-in. The routes answer without it otherwise.
 *   An account that holds `admin` cannot take it from itself through its
     own role, by leaving a group or by a change of a group's role. A
     provider's sign-in changes a member's groups without this check, as
@@ -1370,9 +1384,12 @@ specification's request for a second reader is not met here.
     actor, so a refused actor cannot fill the event log. The refusals held
     back are counted in a `role.denied_suppressed` event when the window ends.
 
-Not tested here: the race between two administrators who each remove the
-other's `admin` at the same moment is held by the existing last
-administrator rule of the store, not by a new test.
+Two administrators who each remove the other's `admin` at the same moment
+leave one: the store counts and writes in one step. Its conformance tests
+`two_administrators_cannot_take_each_other_away` and
+`two_administrators_cannot_delete_each_other_away` run on SQLite and on
+PostgreSQL. A provider's sign-in that takes `admin` away from the only
+administrator by a group has no test.
 
 ## Token scopes (roles, AC6)
 

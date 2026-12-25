@@ -78,7 +78,8 @@ address is shown as text, not as a link.
 
 ## The API
 
-`GET /api/v1/spaces` takes any role and the scope `read`. It answers with a
+`GET /api/v1/spaces` takes any role and `account.read`, which the scope `read`
+gives. It lists the spaces that both the account and the token may open, in a
 page: `items` and `next`.
 
 | Query | Meaning |

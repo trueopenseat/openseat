@@ -63,7 +63,7 @@ which instance this is: its whole id, its version, its state, the slots in use
 ("1 of 4") and when it started. It says whether the instance runs the space's
 current settings or older ones (it is replaced when it ends), when the Hub
 says. Where the Hub gives them, it also names the pod and the node (the node
-is shown to administrators). The header is a picture of the moment the screen
+needs `server.status.read` and a fresh sign-in). The header is a picture of the moment the screen
 was opened and is not refreshed. The note under it says which instance is
 followed. All instances has no header.
 
@@ -76,7 +76,7 @@ Hub is not asked again.
 
 For a script or a document; a service has no such part. It needs
 `space.runs.read`, which the seeded role `viewer` holds: the list, one run and
-its log. The values a run was given need `space.settings.read`, and the buttons
+its log. The values a run was given need `space.outputs.read`, and the buttons
 `space.runs.start`. The list shows each run's state, what started it,
 its version, who asked, its variant and when it ended, newest first, fifty to
 a page. **Open** shows one run: its state, version, exit code, the reason it
@@ -287,8 +287,8 @@ parts of the space that changed since the owner last approved it. An
 attachment as the owner's carries the state of the space the owner saw, which
 the dashboard takes from the space's own answer (`owner_approval`); the Hub
 refuses it with `conflict.revision` if the state moved. An attachment for the
-service needs an administrator, as the route does, and the Hub's refusal is
-shown. Registering an integration needs `server.integrations.manage` (Administration).
+service needs `server.integrations.manage`, as the route does, and the Hub's
+refusal is shown. Registering an integration needs `server.integrations.manage` (Administration).
 
 ## Tokens
 
@@ -336,7 +336,8 @@ sends the person on to their provider, if the provider is set to ask again,
 a new token. The session is kept and made fresh in place, so the person's other
 tabs go on and read again at once; no new session is made. The trip is the one
 of the first sign-in (session storage, three tries in a tab at most). The page
-is for administrators and for the session that proves. An account that cannot
+is for accounts that hold a server permission other than
+`server.spaces.create`, or an every-space role, and for the session that proves. An account that cannot
 prove a fresh sign-in (a provider that does not set `fresh_sign_in`, an account
 with no password) gets a page that says so and names the command line:
 `openseat login --admin`, then `openseat admin users ...` or `openseat admin
@@ -498,9 +499,9 @@ and is read with `server.status.read` and a fresh sign-in only); why the Hub's m
 A space's **Status** lists, for an instance on a `kubernetes` backend, its pod:
 the name, the phase, the restarts of its containers, when the cluster made it,
 when the Hub saw it, and a **Node** column where the Hub gave a node. The Hub
-gives the node to an administrator whose token has the `admin` scope, and to a
-dashboard token of an administrator whose sign-in by proof is within fifteen
-minutes (as for the administrator's reads); to anyone else it leaves it out,
+gives the node to who holds `server.status.read`, with a token whose scope
+covers it, or on the dashboard with a sign-in by proof within fifteen minutes
+(as for the server's other reads); to anyone else it leaves it out,
 and the page shows the column only when a row has a node. A phase or restarts
 the cluster's status did not give is shown as "Unknown", never made up.
 

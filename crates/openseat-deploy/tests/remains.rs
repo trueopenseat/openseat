@@ -355,9 +355,9 @@ async fn a_lost_answer_of_the_store_step_is_read_again() {
     assert_eq!(hub.events.kinds("space.deleted").len(), 1);
 }
 
-/// C131(7): what waits is said to an administrator with why, and to an
-/// owner who is not one without the Hub's paths and without a command
-/// only an administrator can run. The deletion tries its removals for ten
+/// C131(7): what waits is said to a holder of `server.status.read` with
+/// why, and to any other owner without the Hub's paths and without a
+/// command that needs that permission. The deletion tries its removals for ten
 /// seconds in all: a backend that stays busy does not keep the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deletion_answers_within_ten_seconds_and_tells_an_owner_no_paths() {

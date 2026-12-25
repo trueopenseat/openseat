@@ -114,8 +114,9 @@ Each list holds entries:
     A user whose server role is `viewer` counts as a viewer whatever a rule
     says.
 *   Setting them is refused with `mail.not_configured` when the Hub has no
-    mail server, and with `mail.not_job` for a service. A collaborator may
-    read them (`GET`), only the owner may set them.
+    mail server, and with `mail.not_job` for a service. Reading them
+    (`GET`) needs `space.settings.read`, which a collaborator holds; setting
+    them needs `space.notifications.manage`, which the owner holds.
 
 ### Mail of variants
 
