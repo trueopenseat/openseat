@@ -2364,6 +2364,13 @@ async fn a_mail_list_asks_the_store_as_often_for_many_as_for_few() {
 async fn a_new_space_is_opened_by_who_holds_what_that_gives() {
     let w = world().await;
     let auth = &w.hub.auth;
+    // A member that the galaxy gives nothing in its spaces.
+    let adm = w.hub.principal(&w.adm).await;
+    let opens = galaxy_role("opens", &["galaxy.open"], None);
+    auth.create_galaxy_role(&adm, opens).await.unwrap();
+    w.put(&adm, w.analytics, user(&w.plain), "opens")
+        .await
+        .unwrap();
     let plain = w.hub.principal(&w.plain).await;
     let name = "board".parse().unwrap();
     let made = |rules| SpaceAccess {
