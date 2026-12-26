@@ -3049,6 +3049,42 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     assert_eq!(everything(store, &beside).await, others);
 }
 
+/// The access of a space to its own state is given by its owner: it is off
+/// after a move, into a galaxy and out of one, and stays on for the space
+/// beside.
+pub async fn self_access_ends_with_a_move(store: &HubStore) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let (sales, beside) = (space("sales", &ada), space("beside", &ada));
+    let id = sales.id;
+    for space in [&sales, &beside] {
+        store.insert_space(space).await.unwrap();
+        store.set_self_access(space.id, true, T0).await.unwrap();
+    }
+    let on = |space| async move { store.space_hub(space).await.unwrap().self_access };
+    for to in [MoveTo::Galaxy(analytics.id), MoveTo::Offered(bob.id)] {
+        let now = store.space(id).await.unwrap().unwrap();
+        if now.owner.galaxy().is_some() {
+            store.set_self_access(id, true, T0 + 1).await.unwrap();
+            let offer = offer_of(&now, bob.id, ada.id, T0 + 1);
+            store.put_offer(&offer).await.unwrap();
+        }
+        assert!(on(id).await, "{to:?}");
+        let events = move_events(id);
+        let refused = store.move_space(id, 99, to, T0 + 2, &events).await;
+        assert_eq!(refused, Err(StoreError::Conflict));
+        assert!(on(id).await, "a refused move ends nothing: {to:?}");
+        let revision = store.space(id).await.unwrap().unwrap().revision;
+        let moved = store.move_space(id, revision, to, T0 + 2, &events).await;
+        moved.unwrap();
+        assert!(!on(id).await, "{to:?}");
+    }
+    assert!(on(beside.id).await);
+}
+
 /// What else refuses a move, each with every row as it was.
 pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     let (ada, bob) = (user("ada"), user("bob"));

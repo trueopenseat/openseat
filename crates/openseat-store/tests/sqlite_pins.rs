@@ -274,8 +274,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/hub_socket.rs",
-        26,
-        "df5263710900b4e3371ece34c5006b492a64757bced727ffcae4b10ed60085b8",
+        27,
+        "9ef6da020fd10b43fec0fde360350f5d08cdf0507481c86ad033905e7fde63f8",
     ),
     (
         "src/sqlite/images.rs",

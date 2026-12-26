@@ -521,6 +521,7 @@ impl GalaxyRepo for SqliteStore {
         )
         .await?;
         super::hub_socket::end_approval(&mut tx, &id).await?;
+        super::hub_socket::end_self_access(&mut tx, &id).await?;
         let suspended = super::notify::suspend_for_owner_change(&mut tx, &id, now).await?;
         super::events::insert_in(&mut tx, &events.moved).await?;
         if suspended {

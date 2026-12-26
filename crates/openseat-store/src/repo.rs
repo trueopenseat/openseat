@@ -3951,8 +3951,9 @@ pub trait GalaxyRepo: Send + Sync {
     /// Moves a space to another owning principal, if `revision` is its
     /// stored one, in one transaction: the row's owner, and the end of what
     /// was given or approved under the former one, which is the viewers'
-    /// grants, the owner's approval, and the notification, which is
-    /// suspended and loses its waiting rows (GX-17, GX-18). The content
+    /// grants, the owner's approval, the space's access to its own state,
+    /// and the notification, which is suspended and loses its waiting rows
+    /// (GX-17, GX-18). The content
     /// sessions of the space end, so that everyone's access is decided
     /// again. The space's `wanted` number rises, and the events are written:
     /// `events.suspended` for a space with a notification. When it refuses,

@@ -602,6 +602,7 @@ impl GalaxyRepo for PgStore {
             tx.execute(sql("DELETE FROM content_sessions WHERE space_id = $1").bind(&id))
                 .await?;
             super::hub_socket::end_approval(tx, &id).await?;
+            super::hub_socket::end_self_access(tx, &id).await?;
             let suspended = super::notify::suspend_for_owner_change(tx, &id, now).await?;
             super::events::insert_in(tx, &events.moved).await?;
             if suspended {

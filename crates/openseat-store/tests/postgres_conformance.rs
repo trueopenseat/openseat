@@ -6112,6 +6112,13 @@ async fn an_offer_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_access_ends_with_a_move() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::self_access_ends_with_a_move(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_ends_with_its_maker() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);

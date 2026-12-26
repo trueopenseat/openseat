@@ -89,6 +89,16 @@ pub(super) async fn end_approval(tx: &mut Tx<'_>, space: &str) -> TxResult<()> {
     Ok(())
 }
 
+/// The access of a space to its own state ends when it moves: the new owner
+/// has not given it, and what the space starts would count as theirs.
+pub(super) async fn end_self_access(tx: &mut Tx<'_>, space: &str) -> TxResult<()> {
+    tx.execute(
+        sql("UPDATE space_hub SET self_access = false WHERE space_id = $1").bind(space.to_owned()),
+    )
+    .await?;
+    Ok(())
+}
+
 impl PgStore {
     pub(super) async fn hub_attachments(&self, space: SpaceId) -> StoreResult<Vec<Attachment>> {
         self.fetch_list(
