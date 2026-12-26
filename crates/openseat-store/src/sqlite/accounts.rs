@@ -561,12 +561,27 @@ impl GroupRepo for SqliteStore {
         &self,
         user: UserId,
         source: &str,
+        identity: IdentityId,
         groups: &[GroupId],
         now: Millis,
     ) -> StoreResult<()> {
         let user = user.to_string();
         let wanted = serde_json::to_string(&groups).expect("ids serialise to JSON");
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // An identity unlinked since the sign-in read it vouches for nothing.
+        let linked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM identities
+             WHERE id = ? AND user_id = ? AND provider = ?",
+        )
+        .bind(identity.to_string())
+        .bind(&user)
+        .bind(source)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if linked == 0 {
+            return Err(StoreError::Conflict);
+        }
         let found: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM groups
              WHERE source = ? AND id IN (SELECT value FROM json_each(?))",
@@ -660,13 +675,35 @@ impl GroupRepo for SqliteStore {
         .await
     }
 
-    async fn delete_identity(&self, id: IdentityId) -> StoreResult<()> {
-        execute(
-            sqlx::query("DELETE FROM identities WHERE id = ?").bind(id.to_string()),
-            &self.writer,
+    async fn delete_identity(&self, id: IdentityId) -> StoreResult<Vec<String>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let gone = fetch_opt(
+            sqlx::query("DELETE FROM identities WHERE id = ? RETURNING *").bind(id.to_string()),
+            &mut *tx,
+            identity_from,
         )
         .await?;
-        Ok(())
+        let mut left: Vec<String> = Vec::new();
+        if let Some(gone) = gone {
+            left = fetch_list(
+                sqlx::query(
+                    "DELETE FROM group_members
+                     WHERE user_id = ?1
+                       AND group_id IN (SELECT id FROM groups WHERE source = ?2)
+                       AND NOT EXISTS (SELECT 1 FROM identities
+                                       WHERE user_id = ?1 AND provider = ?2)
+                     RETURNING (SELECT name FROM groups WHERE id = group_id) AS name",
+                )
+                .bind(gone.user_id.to_string())
+                .bind(&gone.provider),
+                &mut *tx,
+                |r| get(r, "name"),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)?;
+        left.sort();
+        Ok(left)
     }
 }
 
