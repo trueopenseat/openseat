@@ -2435,9 +2435,13 @@ async fn no_consent_and_no_token_for_a_galaxys_space() {
     newer::insert_galaxy(store, analytics, "analytics")
         .await
         .unwrap();
-    for (owner, galaxy) in [
-        (Owner::Galaxy(analytics), Some(analytics)),
-        (Owner::Unknown, None),
+    for (owner, galaxy, why) in [
+        (
+            Owner::Galaxy(analytics),
+            Some(analytics),
+            "belongs to a galaxy",
+        ),
+        (Owner::Unknown, None, "an owner that this node cannot read"),
     ] {
         store.delete_grant(grant.id).await.unwrap();
         newer::write_owners(store, space.id, None, galaxy)
@@ -2459,7 +2463,7 @@ async fn no_consent_and_no_token_for_a_galaxys_space() {
             let what = format!("{owner:?} {path} {form:?}");
             let (status, body) = as_admin_in_a_browser(&f, path, form).await;
             assert_eq!(status, 503, "{what}: {body}");
-            assert!(body.contains("belongs to a galaxy"), "{what}: {body}");
+            assert!(body.contains(why), "{what}: {body}");
             assert!(!body.contains("value=\"agree\""), "{what}: {body}");
         }
         // Whatever its unit asks: a token, or the state of the space.

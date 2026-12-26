@@ -275,15 +275,24 @@ fn concrete(template: &str, ids: &Ids) -> String {
     } else {
         openseat_types::id::DeploymentId::new().to_string()
     };
+    // The space that a galaxy offers: `sales` has a deployment under way,
+    // and does not move.
+    let offered = [galaxies::ACCEPT, galaxies::DECLINE];
+    let name = if offered.iter().any(|r| r.path == template) {
+        "loaned"
+    } else {
+        "sales"
+    };
     template
         .replace("{kind}", "space")
-        .replace("{name}", "sales")
+        .replace("{name}", name)
         .replace("{id}", &id)
         .replace("{number}", "1")
         .replace("{secret}", "A_NAME")
         .replace("{value}", "an-alias")
         .replace("{integration}", "nothing-here")
         .replace("{galaxy}", "analytics")
+        .replace("{space}", "loaned")
 }
 
 /// A token of the account that made `token`, with these scopes.
@@ -339,7 +348,8 @@ fn body_for(route: &Route) -> Body {
             r#"{"integration":"a-forge","repository":"a/b","ref":"main"}"#
         }
         (_, p) if p.ends_with("/owner-approval") => r#"{"state":"a state"}"#,
-        (Method::Post, "/api/v1/spaces") => r#"{"name":"fresh-space"}"#,
+        (Method::Post, p) if p.ends_with("/spaces") => r#"{"name":"fresh-space"}"#,
+        (Method::Put, p) if p.ends_with("/offer") => r#"{"to_user":"olga"}"#,
         (Method::Put, p) if p.ends_with("/secrets/{secret}") => r#"{"value":"a value"}"#,
         (Method::Put, p) if p.ends_with("/schedule") => r#"{"schedule":"0 3 * * *"}"#,
         (Method::Put, p) if p.ends_with("/access") => r#"{"visibility":"private","rules":[]}"#,
@@ -691,23 +701,36 @@ async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_wi
     assert_eq!(snapshot(&n.fixture).await, before);
 }
 
-/// The one route of galaxies that needs a server permission.
-const GALAXIES_SERVER_ROUTES: &[Route] = &[galaxies::CREATE];
+/// The routes of galaxies that need a server permission.
+const GALAXIES_SERVER_ROUTES: &[Route] = &[galaxies::CREATE, galaxies::PUT_BOUNDS];
 
-/// The list, which shows what the caller may open.
-const GALAXIES_ACCOUNT_ROUTES: &[Route] = &[galaxies::LIST];
+/// The lists that show what the caller may open, or is offered.
+const GALAXIES_ACCOUNT_ROUTES: &[Route] = &[galaxies::LIST, galaxies::OFFERS];
 
 /// The routes that read one galaxy, and those that change it.
-const GALAXY_READ_ROUTES: &[Route] = &[galaxies::GET, galaxies::MEMBERS, galaxies::EVENTS];
+const GALAXY_READ_ROUTES: &[Route] = &[
+    galaxies::GET,
+    galaxies::MEMBERS,
+    galaxies::EVENTS,
+    galaxies::SPACES,
+];
 const GALAXY_WRITE_ROUTES: &[Route] = &[
     galaxies::UPDATE,
     galaxies::DELETE,
     galaxies::PUT_MEMBER,
     galaxies::DELETE_MEMBER,
+    galaxies::CREATE_SPACE,
+    galaxies::ADOPT,
 ];
+
+/// The routes of a space that is in the galaxy, and those of the account
+/// that it is offered to.
+const GALAXY_SPACE_ROUTES: &[Route] = &[galaxies::PUT_OFFER, galaxies::DELETE_OFFER];
+const OFFERED_ROUTES: &[Route] = &[galaxies::ACCEPT, galaxies::DECLINE];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_row_of_the_galaxies_refuses_a_credential_without_its_need() {
+    use openseat_store::repo::SpaceRepo;
     let n = narrow().await;
     let app = &n.fixture.app;
     let auth = &app.auth;
@@ -723,6 +746,17 @@ async fn every_row_of_the_galaxies_refuses_a_credential_without_its_need() {
         owner: Some(olga.id),
     };
     let made = auth.create_galaxy(&adm, new).await.unwrap();
+    let answer = send(
+        &n.fixture,
+        "POST",
+        "/api/v1/spaces",
+        Some(&n.olga),
+        &[("content-type", "application/json")],
+        Body::from(r#"{"name":"loaned"}"#),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.error);
+    let loaned = app.store.space_by_name("loaned").await.unwrap().unwrap();
     all_refuse(&n, &n.admin_read, GALAXIES_SERVER_ROUTES).await;
     all_refuse(&n, &n.olga_other, GALAXIES_ACCOUNT_ROUTES).await;
     // The account owns the galaxy; its token gives nothing there.
@@ -731,12 +765,29 @@ async fn every_row_of_the_galaxies_refuses_a_credential_without_its_need() {
     all_refuse(&n, &n.admin_read, GALAXY_WRITE_ROUTES).await;
     let left = app.store.galaxy_by_name("analytics").await.unwrap();
     assert_eq!(left.unwrap(), made);
+
+    // `loaned` goes into the galaxy, and is offered to olga.
+    let to = openseat_store::model::MoveTo::Galaxy(made.id);
+    let loaned = app
+        .deployer
+        .move_space(loaned.id, loaned.revision, to, olga.id)
+        .await
+        .unwrap();
+    app.space_changed(&loaned);
+    let offer = auth.offer_space(&adm, &loaned, &olga).await.unwrap();
+    all_refuse(&n, &n.olga_other, GALAXY_SPACE_ROUTES).await;
+    all_refuse(&n, &n.admin_read, GALAXY_SPACE_ROUTES).await;
+    all_refuse(&n, &n.olga_other, OFFERED_ROUTES).await;
+    let left = app.store.space(loaned.id).await.unwrap().unwrap();
+    assert_eq!(left, loaned);
+    let left = app.store.offer(loaned.id).await.unwrap();
+    assert_eq!(left.unwrap(), offer);
 }
 
 #[test]
 fn every_space_row_is_in_one_refusal_test() {
     use openseat_hub::api::route_table::{Need, table};
-    let groups: [&[Route]; 13] = [
+    let groups: [&[Route]; 15] = [
         SERVER_ROUTES,
         SERVER_ACCOUNT_ROUTES,
         ACCOUNT_SERVER_ROUTES,
@@ -750,6 +801,8 @@ fn every_space_row_is_in_one_refusal_test() {
         GALAXIES_ACCOUNT_ROUTES,
         GALAXY_READ_ROUTES,
         GALAXY_WRITE_ROUTES,
+        GALAXY_SPACE_ROUTES,
+        OFFERED_ROUTES,
     ];
     let listed: Vec<&Route> = groups.iter().flat_map(|g| g.iter()).collect();
     for (at, route) in listed.iter().enumerate() {
@@ -1271,7 +1324,7 @@ async fn set_access_needs_access_manage_in_the_scope() {
 /// open the space learns nothing of it (galaxies, DL-4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_change_of_a_space_of_an_unknown_owner_is_taken() {
-    use openseat_hub::api::route_table::table;
+    use openseat_hub::api::route_table::{Need, table};
     use openseat_store::repo::SpaceRepo;
     use openseat_store::testing_galaxies as newer;
     let n = narrow().await;
@@ -1291,7 +1344,8 @@ async fn no_change_of_a_space_of_an_unknown_owner_is_taken() {
         let named = ["/spaces/{name}", "/deployments/{id}", "/runs/{id}"]
             .iter()
             .any(|part| route.path.contains(part));
-        if !named || route.method == Method::Get {
+        // An offer is of a galaxy's space: here there is none, for anybody.
+        if !named || route.method == Method::Get || row.need == Need::Offered {
             continue;
         }
         asked += 1;
