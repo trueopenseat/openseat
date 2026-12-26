@@ -433,21 +433,21 @@ fn a_target_is_within_the_actor_in_every_galaxy_too() {
 
 /// The people of the plan, `team`, and two galaxies: `ingest` is a private
 /// space of `analytics`, and `finance` has none.
-struct World {
-    hub: Hub,
-    analytics: GalaxyId,
-    finance: GalaxyId,
-    ingest: Space,
-    adm: User,
+pub(crate) struct World {
+    pub(crate) hub: Hub,
+    pub(crate) analytics: GalaxyId,
+    pub(crate) finance: GalaxyId,
+    pub(crate) ingest: Space,
+    pub(crate) adm: User,
     /// Manages accounts and groups.
-    mgr: User,
-    gown: User,
-    gadm: User,
-    gmem: User,
-    plain: User,
+    pub(crate) mgr: User,
+    pub(crate) gown: User,
+    pub(crate) gadm: User,
+    pub(crate) gmem: User,
+    pub(crate) plain: User,
 }
 
-fn invalid_answer(code: ErrorCode) -> impl Fn(Error) -> Error {
+pub(crate) fn invalid_answer(code: ErrorCode) -> impl Fn(Error) -> Error {
     move |error| {
         assert_eq!(error.code, code, "{error}");
         error
@@ -457,7 +457,12 @@ fn invalid_answer(code: ErrorCode) -> impl Fn(Error) -> Error {
 impl World {
     /// Gives the principal this role in the galaxy, or ends its membership,
     /// with the revisions as they are stored now.
-    async fn member(&self, galaxy: GalaxyId, principal: RulePrincipal, role: Option<&str>) {
+    pub(crate) async fn member(
+        &self,
+        galaxy: GalaxyId,
+        principal: RulePrincipal,
+        role: Option<&str>,
+    ) {
         let store = &self.hub.store;
         let members = store.galaxy_members(galaxy).await.unwrap();
         let before = members.iter().find(|m| m.principal == principal);
@@ -491,18 +496,18 @@ impl World {
 
     /// Makes a galaxy role in the store as another node does: this one has
     /// not read the roles since.
-    async fn role_of_another_node(&self) -> &'static str {
+    pub(crate) async fn role_of_another_node(&self) -> &'static str {
         let row = galaxy_row(LATE, "late", &[Perm::GalaxyOpen], None);
         self.hub.store.insert_role(&row).await.unwrap();
         LATE
     }
 
-    async fn row(&self, user: &User) -> User {
+    pub(crate) async fn row(&self, user: &User) -> User {
         self.hub.store.user(user.id).await.unwrap().unwrap()
     }
 
     /// The members of the group, in order.
-    async fn members(&self, group: GroupId) -> Vec<UserId> {
+    pub(crate) async fn members(&self, group: GroupId) -> Vec<UserId> {
         let members = self.hub.store.list_group_members(group).await.unwrap();
         let mut ids: Vec<_> = members.into_iter().map(|m| m.id).collect();
         ids.sort();
@@ -510,7 +515,7 @@ impl World {
     }
 
     /// A token of the account with this one scope.
-    async fn token(&self, owner: &Principal, scope: &str) -> IssuedToken {
+    pub(crate) async fn token(&self, owner: &Principal, scope: &str) -> IssuedToken {
         let new = NewToken {
             label: "t".to_owned(),
             scopes: vec![ScopeEntry::parse_stored(scope).unwrap()],
@@ -524,16 +529,16 @@ impl World {
         self.hub.auth.create_token(&owner, new).await.unwrap()
     }
 
-    async fn holds(&self, user: &User, galaxy: GalaxyId) -> PermSet {
+    pub(crate) async fn holds(&self, user: &User, galaxy: GalaxyId) -> PermSet {
         galaxy_permissions(&self.hub.principal(user).await.subject(), galaxy)
     }
 }
 
-async fn world() -> World {
+pub(crate) async fn world() -> World {
     world_on(hub().await).await
 }
 
-async fn world_on(hub: Hub) -> World {
+pub(crate) async fn world_on(hub: Hub) -> World {
     let adm = hub.user("adm", ServerRole::Admin).await;
     let new = NewRole {
         kind: RoleKind::Server,

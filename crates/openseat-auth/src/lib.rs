@@ -13,6 +13,9 @@ pub mod device;
 mod escalation;
 pub mod flow;
 pub mod follow;
+pub mod galaxies;
+mod galaxy_roles;
+pub use galaxy_roles::{GalaxyRoleChange, NewGalaxyRole};
 pub mod limit;
 pub mod local;
 pub mod oauth2;
@@ -45,6 +48,8 @@ compile_error!(
 #[cfg(test)]
 mod dashboard_tests;
 #[cfg(test)]
+mod galaxy_act_tests;
+#[cfg(test)]
 mod galaxy_tests;
 #[cfg(test)]
 mod revision_tests;
@@ -66,7 +71,7 @@ use openseat_types::api::meta::Addressing;
 use openseat_types::api::tokens::{
     Needed, ScopeEntry, TokenForm, TokenScope, is_connect_token_shape,
 };
-use openseat_types::config::LocalSignIn;
+use openseat_types::config::{GalaxiesConfig, LocalSignIn};
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{GalaxyId, SessionId, SpaceName, TokenId, UserId};
 use openseat_types::permissions::{Perm, ScopeGrant};
@@ -182,6 +187,9 @@ pub struct AuthConfig {
     pub connect_tokens: bool,
     /// `auth.groups_may_hold_admin`: whether a group's `admin` role counts.
     pub groups_may_hold_admin: bool,
+    /// `[galaxies]`: the most galaxies, the names none may take and the
+    /// bounds a new one starts with.
+    pub galaxies: GalaxiesConfig,
 }
 
 /// The most passwords hashed at once, however many processors there are.
@@ -215,6 +223,7 @@ impl AuthConfig {
             token_max_lifetime: Duration::from_secs(365 * 24 * 60 * 60),
             connect_tokens: false,
             groups_may_hold_admin: false,
+            galaxies: GalaxiesConfig::default(),
         }
     }
 }

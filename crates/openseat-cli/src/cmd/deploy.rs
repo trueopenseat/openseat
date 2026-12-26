@@ -1,7 +1,7 @@
 //! `openseat deploy`: bundle, upload, deploy, and follow to the end.
 
 use super::{Ctx, read_project};
-use crate::bundle::{self, human_size};
+use crate::bundle::{self, RustProject, human_size};
 use crate::client::{Auth, Client, Payload};
 use crate::config::{DeployedSources, RememberedSource};
 use crate::output::{self, Failure, Output, Result};
@@ -382,7 +382,16 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     // Everything that can be checked here is checked before the upload.
     let file = read_project(&args.dir)?;
     check_locally(&file)?;
-    let tree = bundle::walk(&args.dir)?;
+    let rust = RustProject::of(&file);
+    let binary = rust.and_then(|r| r.binary);
+    let tree = bundle::walk_with(&args.dir, rust)?;
+    if tree.cargo_target {
+        let except = binary
+            .filter(|b| b.starts_with("target/") && tree.has(b))
+            .map(|b| format!(", except {b}"))
+            .unwrap_or_default();
+        eprintln!("Left out target/{except}: Cargo builds there.");
+    }
     for path in &tree.secrets {
         eprintln!(
             "Left out {path}: its name says it holds secrets. Set them with `openseat secrets set`."
@@ -393,6 +402,12 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             "Left out {path}: it is larger than {}.",
             human_size(bundle::MAX_FILE_SIZE)
         );
+    }
+    // A project that brings its program is not built.
+    if rust.is_some_and(|r| r.binary.is_none())
+        && let Some(warning) = bundle::cargo_lock_warning(&args.dir, &tree)
+    {
+        eprintln!("warning: {warning}");
     }
     let archive = bundle::build(&tree)?;
     let summary = format!(
