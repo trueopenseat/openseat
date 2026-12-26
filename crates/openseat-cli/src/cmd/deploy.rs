@@ -1,7 +1,7 @@
 //! `openseat deploy`: bundle, upload, deploy, and follow to the end.
 
 use super::{Ctx, read_project};
-use crate::bundle::{self, human_size};
+use crate::bundle::{self, RustProject, human_size};
 use crate::client::{Auth, Client, Payload};
 use crate::config::{DeployedSources, RememberedSource};
 use crate::output::{self, Failure, Output, Result};
@@ -382,8 +382,9 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     // Everything that can be checked here is checked before the upload.
     let file = read_project(&args.dir)?;
     check_locally(&file)?;
-    let binary = file.runtime.get("binary").map(String::as_str);
-    let tree = bundle::walk_with(&args.dir, binary)?;
+    let rust = RustProject::of(&file);
+    let binary = rust.and_then(|r| r.binary);
+    let tree = bundle::walk_with(&args.dir, rust)?;
     if tree.cargo_target {
         let except = binary
             .filter(|b| b.starts_with("target/") && tree.has(b))
@@ -403,7 +404,7 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
         );
     }
     // A project that brings its program is not built.
-    if binary.is_none()
+    if rust.is_some_and(|r| r.binary.is_none())
         && let Some(warning) = bundle::cargo_lock_warning(&args.dir, &tree)
     {
         eprintln!("warning: {warning}");
