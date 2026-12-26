@@ -1,13 +1,111 @@
 //! The bodies of galaxies, their members and volumes, and of offers of their
-//! spaces (design `galaxies.md`, part A §7). The routes come with the pieces
-//! that serve them.
+//! spaces (design `galaxies.md`, part A §7). The routes of volumes, offers and
+//! bounds come with the pieces that serve them.
 
 use super::roles::Answered;
-use super::{PrincipalKind, Timestamp};
+use super::{Method, PrincipalKind, Route, Timestamp, path};
 use crate::config::BackendKind;
 use crate::galaxies::{GalaxyBounds, GalaxyName, VolumeName};
 use crate::id::{GalaxyId, SpaceName, VolumeId};
 use serde::{Deserialize, Serialize};
+
+/// `GET /galaxies`. `account.read`. Query [`super::PageQuery`]; answers `200`
+/// with a page of [`Galaxy`]: those the caller may open, by name.
+pub const LIST: Route = Route::new(Method::Get, "/api/v1/galaxies");
+
+/// `POST /galaxies`. `server.galaxies.create`. Body [`CreateGalaxy`]; answers
+/// `201` with [`Galaxy`]. A name that a space's name or an alias stands in the
+/// way of is `conflict.address_taken`. So is the name of a space or an alias
+/// that begins with a galaxy's name and `--`, whoever asks: that answer tells
+/// that there is a galaxy of this name, also to who may not open it (GX-77).
+pub const CREATE: Route = Route::new(Method::Post, "/api/v1/galaxies");
+
+/// `GET /galaxies/{galaxy}`. `galaxy.open`. Answers `200` with [`Galaxy`].
+/// Without the permission the answer of every route of a galaxy is
+/// `galaxy.not_found`, as for a name that no galaxy has.
+pub const GET: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}");
+
+/// `PATCH /galaxies/{galaxy}`. `galaxy.settings.edit`. Takes `If-Match`. Body
+/// [`UpdateGalaxy`]; answers `200` with [`Galaxy`].
+pub const UPDATE: Route = Route::new(Method::Patch, "/api/v1/galaxies/{galaxy}").with_if_match();
+
+/// `DELETE /galaxies/{galaxy}`. `galaxy.delete`. Takes `If-Match`. Answers
+/// `204`; a galaxy with a space or a volume is `galaxy.not_empty`.
+pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/galaxies/{galaxy}").with_if_match();
+
+/// `GET /galaxies/{galaxy}/members`. `galaxy.open`. Answers `200` with a list
+/// of [`GalaxyMember`]: the accounts by name, those that are disabled
+/// included, then the groups by name. A galaxy has at most 1,000 members, so
+/// the list has no pages.
+pub const MEMBERS: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/members");
+
+/// `PUT /galaxies/{galaxy}/members/{kind}/{name}`. `galaxy.members.manage`.
+/// Takes `If-Match`: the revision of the member, `0` for who is none. `kind`
+/// is `user` or `group`. Body [`PutMember`]; answers `200` with
+/// [`GalaxyMember`].
+pub const PUT_MEMBER: Route = Route::new(
+    Method::Put,
+    "/api/v1/galaxies/{galaxy}/members/{kind}/{name}",
+)
+.with_if_match();
+
+/// `DELETE /galaxies/{galaxy}/members/{kind}/{name}`.
+/// `galaxy.members.manage`. Takes `If-Match`: the revision of the member.
+/// Answers `204`; who is no member is `request.not_found`.
+pub const DELETE_MEMBER: Route = Route::new(
+    Method::Delete,
+    "/api/v1/galaxies/{galaxy}/members/{kind}/{name}",
+)
+.with_if_match();
+
+/// `GET /galaxies/{galaxy}/events`. `galaxy.events.read`. Query
+/// [`super::logs::HubEventsQuery`]. Answers `200` with a page of
+/// [`super::logs::HubEvent`], oldest first: those of this galaxy only. A page
+/// may hold fewer events than `limit`, or none, and still have a `next`: the
+/// Hub looks through a bounded number of its events for one answer.
+pub const EVENTS: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/events");
+
+/// The path of one galaxy.
+pub fn galaxy_path(galaxy: &GalaxyName) -> String {
+    path(&GET, &[galaxy.as_str()])
+}
+
+/// The path of the members of a galaxy.
+pub fn members_path(galaxy: &GalaxyName) -> String {
+    path(&MEMBERS, &[galaxy.as_str()])
+}
+
+/// The path of the events of a galaxy.
+pub fn events_path(galaxy: &GalaxyName) -> String {
+    path(&EVENTS, &[galaxy.as_str()])
+}
+
+/// The path of one member of a galaxy.
+pub fn member_path(galaxy: &GalaxyName, kind: PrincipalKind, name: &str) -> String {
+    let kind = match kind {
+        PrincipalKind::User => "user",
+        PrincipalKind::Group => "group",
+    };
+    path(&PUT_MEMBER, &[galaxy.as_str(), kind, name])
+}
+
+/// The galaxies that an act on an account left with no owner who can sign
+/// in. The act is made all the same; an administrator gives each a new owner.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerlessGalaxies {
+    /// The names of those that the caller may open, sorted.
+    #[serde(default)]
+    pub named: Vec<GalaxyName>,
+    /// How many more there are.
+    #[serde(default)]
+    pub others: u64,
+}
+
+impl OwnerlessGalaxies {
+    pub fn is_empty(&self) -> bool {
+        self.named.is_empty() && self.others == 0
+    }
+}
 
 /// A galaxy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +327,32 @@ mod tests {
 
     fn at() -> Timestamp {
         AT.parse().unwrap()
+    }
+
+    #[test]
+    fn the_paths_are_as_written() {
+        let galaxy: GalaxyName = "analytics".parse().unwrap();
+        assert_eq!(galaxy_path(&galaxy), "/api/v1/galaxies/analytics");
+        assert_eq!(members_path(&galaxy), "/api/v1/galaxies/analytics/members");
+        assert_eq!(events_path(&galaxy), "/api/v1/galaxies/analytics/events");
+        assert_eq!(
+            member_path(&galaxy, PrincipalKind::Group, "data team"),
+            "/api/v1/galaxies/analytics/members/group/data%20team"
+        );
+        for route in [UPDATE, DELETE, PUT_MEMBER, DELETE_MEMBER] {
+            assert!(route.if_match, "{}", route.path);
+        }
+    }
+
+    #[test]
+    fn the_note_of_galaxies_without_an_owner_round_trips() {
+        let note = OwnerlessGalaxies {
+            named: vec!["analytics".parse().unwrap()],
+            others: 2,
+        };
+        assert!(!note.is_empty());
+        round_trip(&note, json!({"named": ["analytics"], "others": 2}));
+        assert!(OwnerlessGalaxies::default().is_empty());
     }
 
     /// The three answers of the design's section 7.

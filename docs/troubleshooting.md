@@ -414,43 +414,43 @@ code as its reason.
 
 HTTP 400. Fault: caller.
 
-The request names a role that this Hub does not have. `openseat admin roles list` lists the roles by name and kind: the six that come with the Hub and those an administrator made. Check the spelling, and that the role is of the right kind: an account and a group hold a server role, a rule of a space names a space role. A role may have been renamed or deleted. The name `unknown` stands for a stored role that this Hub does not have, made by a newer release; it cannot be written back. Give a role of the list in its place.
+The request names a role that this Hub does not have. `openseat admin roles list` lists the roles by name and kind: the ten that come with the Hub and those an administrator made. Check the spelling, and that the role is of the right kind: an account and a group hold a server role, a rule of a space names a space role, and a member of a galaxy has a galaxy role. A role may have been renamed or deleted. The name `unknown` stands for a stored role that this Hub does not have, made by a newer release; it cannot be written back. Give a role of the list in its place.
 
 ### `role.locked`
 
 HTTP 409. Fault: caller.
 
-The role `admin` or `owner` holds every permission and cannot be changed or deleted. To give less, make another role with a smaller set and give that one.
+The server role `admin`, the space role `owner` or the galaxy role `owner` holds every permission of its kind and cannot be changed or deleted. To give less, make another role with a smaller set and give that one.
 
 ### `role.seeded`
 
 HTTP 409. Fault: caller.
 
-The six roles that come with the Hub (`viewer`, `publisher` and `admin` for the server; `viewer`, `collaborator` and `owner` for a space) keep their names and cannot be deleted. You may change the permissions of `viewer`, `publisher` and `collaborator`. To have a role of another name, make a new one.
+The ten roles that come with the Hub (`viewer`, `publisher` and `admin` for the server; `viewer`, `collaborator` and `owner` for a space; `member`, `publisher`, `admin` and `owner` for a galaxy) keep their names and cannot be deleted. You may change the permissions of all but the server role `admin` and the two roles `owner`. To have a role of another name, make a new one.
 
 ### `role.in_use`
 
 HTTP 409. Fault: caller.
 
-The role is held by an account, a group or a rule, is named as the reach or the every-space role of another role, or is the `default_role` of a sign-in provider. The message says which. Move the holders first, or delete the role with `--replace-with <role>` to move them in one step. A role that another role names is refused with `--replace-with` too: change or delete the roles that name it first.
+The role is held by an account, a group, a rule or a member of a galaxy, is named as the reach, the every-space role or the space role of another role, or is the `default_role` of a sign-in provider. The message says which. Move the holders first, or delete the role with `--replace-with <role>` to move them in one step. A role that another role names is refused with `--replace-with` too: change or delete the roles that name it first.
 
 ### `role.too_many`
 
 HTTP 409. Fault: caller.
 
-The Hub holds at most 64 roles of each kind (server and space), the three of the kind that come with it included. Delete a role that nobody holds, then try again.
+The Hub holds at most 64 roles of each kind (server, space and galaxy), those that come with it included: three for the server, three for a space and four for a galaxy. Delete a role that nobody holds, then try again.
 
 ### `role.cluster_mixed`
 
 HTTP 409. Fault: operator.
 
-A node of the cluster runs a release that cannot read roles made here, or an entry of a token's scope that is a permission or a role, or a role or an entry that names the permission `space.deploy_binary`. A token with the words alone (`read`, `deploy`, `run`, `admin`) can be made meanwhile. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
+A node of the cluster runs a release that cannot read roles made here, or an entry of a token's scope that is a permission or a role, or a role or an entry that names the permission `space.deploy_binary`, or a galaxy role. A token with the words alone (`read`, `deploy`, `run`, `admin`) can be made meanwhile. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`.
 
 ### `role.invalid`
 
 HTTP 400. Fault: caller.
 
-The role, or the name or text given for it, breaks a rule. The message says which: a name has 1 to 32 lower-case letters, digits and `-`, starts with a letter and does not end with `-`; a description has at most 200 characters; a space role must hold `space.open`; the permissions must be of the kind of the role; an every-space role of a role other than `admin` may hold read permissions only; a group may hold `admin` only while `auth.groups_may_hold_admin` is on. Change what the message names.
+The role, or the name or text given for it, breaks a rule. The message says which: a name has 1 to 32 lower-case letters, digits and `-`, starts with a letter and does not end with `-`; a description has at most 200 characters; a space role must hold `space.open` and a galaxy role `galaxy.open`; only a server role has a reach and an every-space role, and only a galaxy role has a space role; the permissions must be of the kind of the role; an every-space role of a role other than `admin` may hold read permissions only; a group may hold `admin` only while `auth.groups_may_hold_admin` is on. Change what the message names.
 
 ### `role.permission_unknown`
 
@@ -474,7 +474,7 @@ A role that holds `server.spaces.create` must reach `owner` or `*`, because whoe
 
 HTTP 403. Fault: caller.
 
-You cannot give a role that holds a permission you do not hold yourself, where it applies. The message names the permissions that you lack, and the role `admin` where it is that role. Ask an administrator, or someone who holds them. The role `admin` is given only by an administrator who is signed in, or by a token of an administrator with the scope `admin`: no other scopes add up to it.
+You cannot give a role that holds a permission you do not hold yourself, where it applies: for a galaxy role, in that galaxy, where the permissions of its space role count too. The message names the permissions that you lack, and the role `admin` where it is that role. Ask an administrator, or someone who holds them. The role `admin` is given only by an administrator who is signed in, or by a token of an administrator with the scope `admin`: no other scopes add up to it. The same credential is needed to make a galaxy role that gives more than `galaxy.open`, or to change one so that somebody who has it may hold more.
 
 ### `role.target_exceeds`
 
@@ -581,6 +581,13 @@ HTTP 409. Fault: caller.
 The alias is the name or an alias of another space, or it is a reserved
 name. An address belongs to one space at a time. Choose another alias.
 `openseat addresses list <space>` lists the addresses of a space.
+
+The names that begin with the name of a galaxy and `--` are the addresses of
+that galaxy's spaces, so no other space takes one as its name or alias. The
+answer tells that a galaxy of this name exists, also to who may not open it.
+The other way round, a galaxy cannot be made under a name while a space or an
+alias begins with that name and `--`: choose another name for the galaxy, or
+rename the space or remove the alias first.
 
 ### `conflict.address_limit`
 
@@ -2344,7 +2351,7 @@ There is no galaxy of this name, or you may not open it: the answer is the same 
 
 HTTP 404. Fault: caller.
 
-The space is not one of this galaxy. Check both names. `openseat status <space>` shows the owner of a space you may open.
+There is no space of this name in the galaxy, or you may not open it: the answer is the same for both. Check both names. `openseat status <space>` shows the owner of a space you may open.
 
 ### `galaxy.not_empty`
 

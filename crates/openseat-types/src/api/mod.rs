@@ -1004,6 +1004,16 @@ pub const ROUTES: &[Route] = &[
     hooks::NOTIFY_ROTATE,
     hooks::NOTIFY_TEST,
     hooks::NOTIFY_DELETE,
+    // Galaxies, GX1.
+    galaxies::LIST,
+    galaxies::CREATE,
+    galaxies::GET,
+    galaxies::UPDATE,
+    galaxies::DELETE,
+    galaxies::MEMBERS,
+    galaxies::PUT_MEMBER,
+    galaxies::DELETE_MEMBER,
+    galaxies::EVENTS,
 ];
 
 #[cfg(test)]
@@ -1049,7 +1059,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 121);
+        assert_eq!(ROUTES.len(), 130);
     }
 
     #[test]
@@ -1064,7 +1074,11 @@ mod tests {
                 &groups::PUT,
                 &roles::UPDATE,
                 &mail::PUT,
-                &hooks::NOTIFY_PUT
+                &hooks::NOTIFY_PUT,
+                &galaxies::UPDATE,
+                &galaxies::DELETE,
+                &galaxies::PUT_MEMBER,
+                &galaxies::DELETE_MEMBER,
             ]
         );
     }

@@ -15,6 +15,7 @@ pub mod deployments;
 pub mod device;
 pub mod follow;
 pub mod foreign_bundles;
+pub mod galaxies;
 pub mod groups;
 pub mod identities;
 pub mod images;
@@ -708,12 +709,12 @@ pub fn router(app: Arc<App>) -> Router {
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
         bundles as t_bundles, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
-        groups as t_groups, hooks as t_hooks, hub_socket as t_hub, identities as t_identities,
-        instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
-        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, roles as t_roles,
-        runs as t_runs, schedules as t_schedules, secrets as t_secrets, sources as t_sources,
-        spaces as t_spaces, tokens as t_tokens, users as t_users, variants as t_variants,
-        versions as t_versions,
+        galaxies as t_galaxies, groups as t_groups, hooks as t_hooks, hub_socket as t_hub,
+        identities as t_identities, instances as t_instances, integrations as t_integrations,
+        interpreters as t_interpreters, logs as t_logs, mail as t_mail, meta as t_meta,
+        params as t_params, roles as t_roles, runs as t_runs, schedules as t_schedules,
+        secrets as t_secrets, sources as t_sources, spaces as t_spaces, tokens as t_tokens,
+        users as t_users, variants as t_variants, versions as t_versions,
     };
     let detect_limit = t_types::MAX_DETECT_CONTENT_BYTES * 2 + t_types::MAX_DETECT_FILES * 512;
     let api = Router::new()
@@ -796,6 +797,15 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_groups::GET, groups::get)
         .mount(&t_groups::PUT, groups::put)
         .mount(&t_groups::DELETE, groups::delete)
+        .mount(&t_galaxies::LIST, galaxies::list)
+        .mount(&t_galaxies::CREATE, galaxies::create)
+        .mount(&t_galaxies::GET, galaxies::get)
+        .mount(&t_galaxies::UPDATE, galaxies::update)
+        .mount(&t_galaxies::DELETE, galaxies::delete)
+        .mount(&t_galaxies::MEMBERS, galaxies::members)
+        .mount(&t_galaxies::PUT_MEMBER, galaxies::put_member)
+        .mount(&t_galaxies::DELETE_MEMBER, galaxies::delete_member)
+        .mount(&t_galaxies::EVENTS, galaxies::events)
         .mount(&t_roles::PERMISSIONS, roles::permissions)
         .mount(&t_roles::LIST, roles::list)
         .mount(&t_roles::GET, roles::get)

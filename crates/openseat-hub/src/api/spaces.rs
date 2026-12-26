@@ -412,8 +412,9 @@ fn role_out(role: StoredRole) -> SpaceRole {
     }
 }
 
-/// The permissions as `my_permissions` lists them.
-fn permission_names(held: PermSet) -> Vec<String> {
+/// The permissions as `my_permissions` and `my_galaxy_permissions` list
+/// them.
+pub(super) fn permission_names(held: PermSet) -> Vec<String> {
     let mut names: Vec<String> = held.names().into_iter().map(str::to_owned).collect();
     names.sort();
     names

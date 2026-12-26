@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 pub const PERMISSIONS: Route = Route::new(Method::Get, "/api/v1/permissions");
 
 /// `GET /roles`. `account.read`. Query [`RoleListQuery`]; answers `200` with
-/// a page of [`Role`] that holds them all, server roles first, each kind by
-/// name. `holders` is present for a caller who holds `server.users.read`.
+/// a page of [`Role`] that holds them all: the server roles, the space roles,
+/// then the galaxy roles, each kind by name. `holders` is present for a caller
+/// who holds `server.users.read`.
 pub const LIST: Route = Route::new(Method::Get, "/api/v1/roles");
 
 /// `GET /roles/{kind}/{name}`. `account.read`. Answers `200` with [`Role`].
@@ -101,8 +102,8 @@ pub struct RoleFollower {
     pub label: String,
 }
 
-/// How many accounts, groups, rules and spaces hold a role, and how many
-/// tokens follow it.
+/// How many accounts, groups, rules and spaces hold a role, how many members
+/// of how many galaxies hold a galaxy role, and how many tokens follow it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleHolders {
     pub users: u64,
@@ -111,6 +112,15 @@ pub struct RoleHolders {
     pub spaces: u64,
     #[serde(default)]
     pub tokens: u64,
+    /// Accounts and groups that hold a galaxy role, once for each galaxy.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub members: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub galaxies: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A role.
@@ -221,7 +231,8 @@ pub struct UpdateRole {
 /// The query of `DELETE /roles/{kind}/{name}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteRoleQuery {
-    /// A role of the same kind that takes every account, group and rule.
+    /// A role of the same kind that takes every account, group, rule and
+    /// member of a galaxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_with: Option<String>,
 }
@@ -240,6 +251,9 @@ pub struct Moved {
     pub users: u64,
     pub groups: u64,
     pub rules: u64,
+    /// Members of galaxies, for a galaxy role.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub members: u64,
     /// At most 100 of the revoked tokens.
     #[serde(default)]
     pub revoked: Vec<RoleFollower>,
@@ -372,6 +386,8 @@ mod tests {
                     rules: 3,
                     spaces: 2,
                     tokens: 0,
+                    members: 0,
+                    galaxies: 0,
                 }),
                 followers: None,
             },
@@ -397,14 +413,22 @@ mod tests {
                 locked: false,
                 seeded: true,
                 revision: 1,
-                holders: None,
+                holders: Some(RoleHolders {
+                    members: 3,
+                    galaxies: 2,
+                    ..RoleHolders::default()
+                }),
                 followers: None,
             },
             json!({
                 "kind": "galaxy", "name": "member", "key": "member",
                 "description": "", "permissions": ["galaxy.open"],
                 "space_role": "viewer",
-                "locked": false, "seeded": true, "revision": 1
+                "locked": false, "seeded": true, "revision": 1,
+                "holders": {
+                    "users": 0, "groups": 0, "rules": 0, "spaces": 0, "tokens": 0,
+                    "members": 3, "galaxies": 2
+                }
             }),
         );
         let create = json!({
