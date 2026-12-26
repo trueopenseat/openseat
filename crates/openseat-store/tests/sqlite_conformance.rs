@@ -3279,10 +3279,10 @@ async fn a_handle_open_before_the_change_reads_after_it() {
 }
 
 #[tokio::test]
-async fn this_release_writes_no_row_of_a_galaxys_space() {
+async fn no_write_changes_a_space_of_an_unknown_owner() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;
-    Box::pin(conformance::galaxies::this_release_writes_no_row_of_a_galaxys_space(&store)).await;
+    Box::pin(conformance::galaxies::no_write_changes_a_space_of_an_unknown_owner(&store)).await;
 }
 
 #[tokio::test]
@@ -3293,21 +3293,18 @@ async fn hub_wide_deletes_reach_a_galaxys_space() {
 }
 
 #[tokio::test]
-async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
+async fn a_bond_or_a_control_revision_out_of_place_is_refused() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;
-    Box::pin(conformance::galaxies::a_value_of_a_newer_release_is_refused_and_not_dropped(&store))
+    Box::pin(conformance::galaxies::a_bond_or_a_control_revision_out_of_place_is_refused(&store))
         .await;
 }
 
 #[tokio::test]
-async fn the_clean_up_leaves_a_galaxys_space() {
+async fn the_clean_up_leaves_a_space_of_an_unknown_owner() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;
-    Box::pin(conformance::galaxies::the_clean_up_leaves_a_galaxys_space(
-        &store,
-    ))
-    .await;
+    Box::pin(conformance::galaxies::the_clean_up_leaves_a_space_of_an_unknown_owner(&store)).await;
 }
 
 #[tokio::test]
@@ -3330,11 +3327,11 @@ async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond() {
 }
 
 #[tokio::test]
-async fn a_notification_recorded_for_another_owner_is_not_written() {
+async fn a_notification_recorded_for_an_unknown_owner_is_not_written() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;
     Box::pin(
-        conformance::galaxies::a_notification_recorded_for_another_owner_is_not_written(&store),
+        conformance::galaxies::a_notification_recorded_for_an_unknown_owner_is_not_written(&store),
     )
     .await;
 }
@@ -3492,4 +3489,95 @@ async fn a_member_changes_at_the_revision_read() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;
     Box::pin(conformance::galaxies::a_member_changes_at_the_revision_read(&store)).await;
+}
+
+#[tokio::test]
+async fn a_space_is_made_in_a_galaxy() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_space_is_made_in_a_galaxy(&store)).await;
+}
+
+#[tokio::test]
+async fn a_space_moves_in_and_out() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_space_moves_in_and_out(&store)).await;
+}
+
+#[tokio::test]
+async fn a_move_that_cannot_be_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_move_that_cannot_be_is_refused(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn an_owner_attachment_stops_a_move_in() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::an_owner_attachment_stops_a_move_in(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_galaxys_space_has_no_owners_act() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_galaxys_space_has_no_owners_act(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_deployment_under_way_stops_a_move() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_deployment_under_way_stops_a_move(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn an_offer_ends() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::an_offer_ends(&store)).await;
+}
+
+#[tokio::test]
+async fn offers_and_mounts_go_with_their_account_or_space() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::offers_and_mounts_go_with_their_account_or_space(&store)).await;
+}
+
+#[tokio::test]
+async fn max_spaces_holds() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::max_spaces_holds(&store)).await;
+}
+
+#[tokio::test]
+async fn a_bound_rule_is_kept_by_a_write_of_the_access_list() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_bound_rule_is_kept_by_a_write_of_the_access_list(&store))
+        .await;
+}
+
+#[tokio::test]
+async fn a_grant_for_a_galaxys_space_has_its_control_revision() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_grant_for_a_galaxys_space_has_its_control_revision(&store))
+        .await;
 }

@@ -2895,16 +2895,18 @@ fn small_archive(main: &str) -> Vec<u8> {
     builder.into_inner().unwrap().finish().unwrap()
 }
 
-/// A space given to a galaxy while an upload to it arrives: the store
-/// refuses the bundle at the end, and nothing of the upload stays.
+/// A space whose owner is no longer known when an upload to it ends: the
+/// store refuses the bundle, and nothing of the upload stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_upload_to_a_space_given_away_meanwhile_leaves_nothing() {
+async fn an_upload_to_a_space_of_an_owner_unknown_meanwhile_leaves_nothing() {
     use openseat_store::repo::{DeploymentRepo, SpaceRepo};
+    use openseat_store::testing_galaxies as newer;
     use std::os::unix::fs::PermissionsExt;
     let fixture = fixture().await;
     let path = "/api/v1/spaces/ingest/bundles";
     make_space(&fixture, "ingest").await;
     let store = &fixture.app.store;
+    newer::add_newer_schema(store).await.unwrap();
     let space = store.space_by_name("ingest").await.unwrap().unwrap().id;
     let known = small_archive("known = 1\n");
     let first = send(
@@ -2945,7 +2947,7 @@ async fn an_upload_to_a_space_given_away_meanwhile_leaves_nothing() {
         while given.receiver_count() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        give_to_analytics(&fixture, "ingest").await;
+        newer::write_owners(store, space, None, None).await.unwrap();
         given.send(true).unwrap();
     };
     let (new, again, ()) = tokio::join!(upload(small_archive("new = 1\n")), upload(known), give);

@@ -87,17 +87,18 @@ async fn drop_oldest(tx: &mut sqlx::SqliteConnection, space: &str) -> StoreResul
 }
 
 /// The space that holds the most waiting rows, among the owner's (`owner`
-/// given) or the Hub's, the one whose oldest row is the oldest first.
+/// given: its kind and its id) or the Hub's, the one whose oldest row is the oldest first.
 async fn fullest(
     tx: &mut sqlx::SqliteConnection,
-    owner: Option<&str>,
+    owner: Option<&(&'static str, String)>,
 ) -> StoreResult<Option<String>> {
     sqlx::query_scalar(
         "SELECT o.space_id FROM notify_outbox o JOIN space_notify n ON n.space_id = o.space_id
-         WHERE ?1 IS NULL OR n.owner_id = ?1
+         WHERE ?1 IS NULL OR (n.owner_kind = ?1 AND n.owner_id = ?2)
          GROUP BY o.space_id ORDER BY COUNT(*) DESC, MIN(o.created_at), o.space_id LIMIT 1",
     )
-    .bind(owner)
+    .bind(owner.map(|(kind, _)| *kind))
+    .bind(owner.map(|(_, id)| id))
     .fetch_optional(&mut *tx)
     .await
     .map_err(map_error)
@@ -162,11 +163,11 @@ pub(super) async fn enqueue_made_in(
     }
     // The owner's spaces together, then the Hub's: the oldest row of the
     // space that holds the most.
-    // GX0: A2. What no account owns has no owner's cap yet: the space's own
-    // cap and the Hub's hold.
-    let owner = notify.owner.user().map(|user| user.to_string());
+    // A space whose owner is not known has no owner's cap: its own cap and
+    // the Hub's hold.
+    let owner = notify.owner.recorded().ok();
     for (limit, cause, scope) in [
-        (caps.owner, NotifyCap::Owner, owner.as_deref()),
+        (caps.owner, NotifyCap::Owner, owner.as_ref()),
         (caps.hub, NotifyCap::Hub, None),
     ] {
         if cause == NotifyCap::Owner && scope.is_none() {
@@ -176,9 +177,10 @@ pub(super) async fn enqueue_made_in(
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM notify_outbox o
                  JOIN space_notify n ON n.space_id = o.space_id
-                 WHERE ?1 IS NULL OR n.owner_id = ?1",
+                 WHERE ?1 IS NULL OR (n.owner_kind = ?1 AND n.owner_id = ?2)",
             )
-            .bind(scope)
+            .bind(scope.map(|(kind, _)| *kind))
+            .bind(scope.map(|(_, id)| id))
             .fetch_one(&mut *tx)
             .await
             .map_err(map_error)?;
@@ -259,27 +261,28 @@ impl NotifyRepo for SqliteStore {
         wait: NotifyWait,
     ) -> StoreResult<SpaceNotify> {
         let id = notify.space_id.to_string();
-        let given = notify.owner.stored()?;
+        let (owner_kind, owner_id) = notify.owner.recorded()?;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         super::spaces::refuse_elsewhere(&mut tx, &id).await?;
-        let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM spaces WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_error)?;
+        let owner = fetch_opt(
+            sqlx::query(super::spaces::SPACE).bind(&id),
+            &mut *tx,
+            super::spaces::owner_from,
+        )
+        .await?;
         let Some(owner) = owner else {
             return Err(StoreError::NotFound);
         };
         // The owner the row is written for is the space's: a transfer made
         // meanwhile is a conflict (C30).
-        if owner != given {
+        if owner != notify.owner {
             return Err(StoreError::Conflict);
         }
         let current = fetch_opt(sqlx::query(NOTIFY).bind(&id), &mut *tx, notify_from).await?;
-        // This release cannot write another kind of owner over the one the
-        // row holds.
+        // What a row of an unknown kind of owner means is not known, so it is
+        // not written over.
         if let Some(row) = &current {
-            row.owner.refuse_elsewhere()?;
+            row.owner.refuse_unknown()?;
         }
         let current = current.map(|row| row.revision);
         if current.unwrap_or(0) != expected {
@@ -290,8 +293,8 @@ impl NotifyRepo for SqliteStore {
                 sqlx::query(
                     "INSERT INTO space_notify (space_id, created_at, updated_at, revision, host,
                         url_key_id, url_ciphertext, secret_key_id, secret_ciphertext, on_what,
-                        set_by, owner_id, suspended)
-                     VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        set_by, owner_kind, owner_id, suspended)
+                     VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&id)
                 .bind(notify.created_at)
@@ -303,7 +306,8 @@ impl NotifyRepo for SqliteStore {
                 .bind(&notify.secret_ciphertext)
                 .bind(notify.on.as_str())
                 .bind(notify.set_by.map(|u| u.to_string()))
-                .bind(&given)
+                .bind(owner_kind)
+                .bind(&owner_id)
                 .bind(notify.suspended.map(|s| s.as_str())),
                 &mut *tx,
             )
@@ -313,8 +317,8 @@ impl NotifyRepo for SqliteStore {
                 sqlx::query(
                     "UPDATE space_notify SET updated_at = ?, revision = revision + 1, host = ?,
                         url_key_id = ?, url_ciphertext = ?, secret_key_id = ?,
-                        secret_ciphertext = ?, on_what = ?, set_by = ?, owner_id = ?,
-                        suspended = ?
+                        secret_ciphertext = ?, on_what = ?, set_by = ?, owner_kind = ?,
+                        owner_id = ?, suspended = ?
                      WHERE space_id = ?",
                 )
                 .bind(notify.updated_at)
@@ -325,7 +329,8 @@ impl NotifyRepo for SqliteStore {
                 .bind(&notify.secret_ciphertext)
                 .bind(notify.on.as_str())
                 .bind(notify.set_by.map(|u| u.to_string()))
-                .bind(&given)
+                .bind(owner_kind)
+                .bind(&owner_id)
                 .bind(notify.suspended.map(|s| s.as_str()))
                 .bind(&id),
                 &mut *tx,
