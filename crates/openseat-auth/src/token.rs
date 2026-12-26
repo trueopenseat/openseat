@@ -413,15 +413,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let (entries, roles) = self.entries_by_key(new.scopes, maker_names_a_role).await?;
         // An entry that names a role needs nothing more: the role was
         // checked when it was made.
-        if entries.iter().any(|entry| {
-            matches!(entry, ScopeEntry::Perm { perm, .. } if *perm == Perm::SpaceDeployBinary)
-        }) {
-            self.require_uploads_known_everywhere(actor).await?;
-        }
+        self.require_known_everywhere(actor, |named| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry, ScopeEntry::Perm { perm, .. } if *perm == named))
+        })
+        .await?;
         let new_entries = entries.iter().any(|entry| !entry.is_word());
         if new_entries {
-            self.require_serial_everywhere(actor, TOKEN_SCOPES_SERIAL, "the entries of this token")
-                .await?;
+            self.require_serial_everywhere(
+                actor,
+                TOKEN_SCOPES_SERIAL,
+                "the entries of this token",
+                ErrorCode::RoleClusterMixed,
+            )
+            .await?;
         }
         if let Some(entry) = entries
             .iter()
