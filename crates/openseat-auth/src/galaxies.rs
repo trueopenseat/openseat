@@ -617,6 +617,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// space and does no more in it would otherwise become a way to read
     /// and change it.
     ///
+    /// The account that owns the space loses it, so the actor is that
+    /// account or an administrator, with a token that covers all of it. A
+    /// rule that gives another account the role of owner does not make the
+    /// space its own to give away.
+    ///
     /// The store's move asks what may have changed since: the revision, the
     /// bound of the galaxy, attachments and a deployment that runs.
     pub async fn may_adopt(&self, actor: &Principal, galaxy: &Galaxy, space: &Space) -> Result<()> {
@@ -650,13 +655,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ),
             ));
         }
-        self.require_give_space(
-            actor,
-            here,
-            SpaceRole::Owner,
-            "space.move",
-            &space.name.to_string(),
-        )?;
+        self.require_everything(actor, here, "space.move", "move", space)?;
+        if !space.owner.is_user(actor.user.id) && !actor.giving_power().admin {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                format!(
+                    "Only the account that owns the space `{}`, or an administrator, moves it \
+                     into a galaxy. Ask its owner.",
+                    space.name
+                ),
+            ));
+        }
         self.require_galaxies_everywhere(actor).await
     }
 
@@ -670,13 +679,34 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let galaxy = galaxy_of_space(space)?;
         self.galaxy_to_change(actor, galaxy, Perm::GalaxySpacesTransfer)
             .await?;
-        self.require_give_space(
-            actor,
-            here,
-            SpaceRole::Owner,
-            "space.offer",
-            &space.name.to_string(),
-        )
+        self.require_everything(actor, here, "space.offer", "offer", space)
+    }
+
+    /// The actor holds everything in the space that it gives away.
+    fn require_everything(
+        &self,
+        actor: &Principal,
+        here: PermSet,
+        act: &str,
+        verb: &str,
+        space: &Space,
+    ) -> Result<()> {
+        let everything = actor.roles.set_of_rule_role(SpaceRole::Owner);
+        may_give_space(here, everything).map_err(|missing| {
+            self.denied(
+                actor,
+                act,
+                &space.name.to_string(),
+                missing,
+                ErrorCode::RoleNotHeld,
+                format!(
+                    "You cannot {verb} the space `{}`: whoever gets it holds everything in it, \
+                     so you need every permission there, with a token whose scope covers it. You \
+                     do not hold {missing}. Ask an owner of the space.",
+                    space.name
+                ),
+            )
+        })
     }
 
     /// Whether the maker of an offer may still make it: the account exists
