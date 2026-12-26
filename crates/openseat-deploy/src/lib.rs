@@ -347,7 +347,7 @@ pub trait MaySetVisibility: Send + Sync {
 pub trait MayDeploy: Send + Sync {
     /// The account's own power now, whatever token it uses. `None` when
     /// this cannot be answered, which refuses.
-    fn may_deploy(
+    fn may_still_deploy(
         &self,
         user: UserId,
         space: SpaceId,
@@ -359,7 +359,7 @@ pub trait MayDeploy: Send + Sync {
 pub fn allow_deployments() -> Arc<dyn MayDeploy> {
     struct Every;
     impl MayDeploy for Every {
-        fn may_deploy(
+        fn may_still_deploy(
             &self,
             _: UserId,
             _: SpaceId,

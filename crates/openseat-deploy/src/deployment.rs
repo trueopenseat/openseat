@@ -3593,7 +3593,7 @@ impl<S: Store + 'static> Deployer<S> {
         let now = self.space_to_run(space).await?;
         crate::owned_by(owner, &now)?;
         let answer = match self.inner.may_deploy.get() {
-            Some(check) => check.may_deploy(user, space).await,
+            Some(check) => check.may_still_deploy(user, space).await,
             None => None,
         };
         match answer {

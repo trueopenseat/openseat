@@ -1074,7 +1074,7 @@ struct DeployCheck {
 }
 
 impl openseat_deploy::MayDeploy for DeployCheck {
-    fn may_deploy(
+    fn may_still_deploy(
         &self,
         user: openseat_types::id::UserId,
         space: openseat_types::id::SpaceId,

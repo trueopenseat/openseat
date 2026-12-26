@@ -728,7 +728,7 @@ async fn a_deployment_allowed_under_the_former_owner_ends_before_it_begins() {
 struct Says(Mutex<Option<bool>>);
 
 impl openseat_deploy::MayDeploy for Says {
-    fn may_deploy(
+    fn may_still_deploy(
         &self,
         _: UserId,
         _: SpaceId,
