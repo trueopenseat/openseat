@@ -235,8 +235,9 @@ pub fn requirement_names(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The toolchain a Cargo project names, and the file that names it, found as
-/// the types `rust` and `script-rust` find it.
+/// The toolchain a Cargo project names, and the file that names it. As for
+/// the types `rust` and `script-rust`, the first file that has a channel
+/// decides; one they refuse is not returned.
 fn rust_toolchain(read: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
     ["rust-toolchain.toml", "rust-toolchain"]
         .into_iter()
@@ -248,9 +249,11 @@ fn rust_toolchain(read: impl Fn(&str) -> Option<String>) -> Option<(&'static str
                 Err(_) if name == "rust-toolchain" => text.lines().next()?.trim().to_owned(),
                 Err(_) => return None,
             };
+            Some((name, channel))
+        })
+        .filter(|(_, channel)| {
             let known = |c: char| c.is_ascii_alphanumeric() || ".<>=~-".contains(c);
-            (!channel.is_empty() && channel.len() <= 64 && channel.chars().all(known))
-                .then_some((name, channel))
+            !channel.is_empty() && channel.len() <= 64 && channel.chars().all(known)
         })
 }
 
@@ -586,10 +589,15 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
                 match choose(&matches, &foreign, ctx.out.json)?.or(foreign.content_type.clone()) {
                     Some(content_type) => content_type,
                     None => {
-                        return Err(Failure::usage(
-                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock, a Rust project a Cargo.toml. \
+                        let rust = if tree.has(CARGO_MANIFEST) {
+                            ". This server has no type for a Rust project; it may be older than this program"
+                        } else {
+                            ", a Rust project a Cargo.toml"
+                        };
+                        return Err(Failure::usage(format!(
+                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock{rust}. \
                              See the types with `openseat content-types list` and choose one with `openseat init --type <name>`.",
-                        ));
+                        )));
                     }
                 }
             }
@@ -879,5 +887,52 @@ mod tests {
         for text in ["", "[toolchain]\nprofile = \"minimal\"\n", "\u{1b}[2J\n"] {
             assert!(notes(&[("rust-toolchain", text)]).is_empty(), "{text:?}");
         }
+        // The Hub takes the first file that has a channel, and refuses this
+        // one: the other file says nothing about the build.
+        for channel in ["nightly-x86_64-unknown-linux-gnu", ""] {
+            let table = format!("[toolchain]\nchannel = \"{channel}\"\n");
+            assert_eq!(
+                notes(&[
+                    ("rust-toolchain.toml", &table),
+                    ("rust-toolchain", "1.90\n")
+                ]),
+                [""; 0],
+                "{channel}"
+            );
+        }
+        // One without a channel leaves the choice to the other.
+        assert_eq!(
+            notes(&[
+                (
+                    "rust-toolchain.toml",
+                    "[toolchain]\nprofile = \"minimal\"\n"
+                ),
+                ("rust-toolchain", "1.90\n"),
+            ]),
+            ["rust-toolchain: Rust 1.90"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_that_is_a_link_is_not_sent() {
+        use std::os::unix::fs::symlink;
+        let root = "[workspace]\nmembers = [\"a\", \"b\"]\n";
+        let dir = project(&[
+            ("Cargo.toml", root),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("b/real.toml", "[package]\nname = \"b\"\n"),
+            ("real.toml", root),
+        ]);
+        symlink("real.toml", dir.path().join("b/Cargo.toml")).unwrap();
+        assert_eq!(
+            sent(&dir).contents.keys().collect::<Vec<_>>(),
+            ["Cargo.toml", "a/Cargo.toml"]
+        );
+        fs::remove_file(dir.path().join("Cargo.toml")).unwrap();
+        symlink("real.toml", dir.path().join("Cargo.toml")).unwrap();
+        let request = sent(&dir);
+        assert!(request.contents.is_empty(), "{:?}", request.contents);
+        assert!(request.files.iter().any(|f| f.path == "Cargo.toml"));
     }
 }

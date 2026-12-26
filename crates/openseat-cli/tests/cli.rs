@@ -759,6 +759,34 @@ fn init_writes_the_type_the_server_finds_for_a_cargo_project() {
     }
 }
 
+/// A server older than the types for Rust finds nothing in a Cargo project,
+/// which has the manifest already.
+#[test]
+fn init_says_what_is_missing_when_no_type_fits() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/content-types/detect")
+            .then(|| Reply::Json(200, serde_json::json!({"matches": []})))
+    });
+    let home = Home::new();
+    let dir = home.project("hello");
+    let init = || {
+        let ran = run(home.signed_in(&mock).arg("init").current_dir(&dir), "").expect(2);
+        assert!(ran.stderr.contains("no installed content type fits"));
+        assert!(ran.stderr.contains("openseat init --type"), "{ran:#?}");
+        assert!(!dir.join("openseat.toml").exists());
+        ran.stderr
+    };
+    const NEEDS: &str = "a Rust project a Cargo.toml";
+    const NO_TYPE: &str = "This server has no type for a Rust project; it may be older";
+    let stderr = init();
+    assert!(stderr.contains(NEEDS), "{stderr}");
+    assert!(!stderr.contains(NO_TYPE), "{stderr}");
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"hello\"\n").unwrap();
+    let stderr = init();
+    assert!(stderr.contains(NO_TYPE), "{stderr}");
+    assert!(!stderr.contains(NEEDS), "{stderr}");
+}
+
 /// Without the server no type is guessed for a Cargo project.
 #[test]
 fn init_does_not_guess_the_type_of_a_cargo_project() {
