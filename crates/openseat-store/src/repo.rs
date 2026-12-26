@@ -570,12 +570,15 @@ pub trait GroupRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Group>>> + Send;
     /// Makes the user a member of exactly `groups` among the groups whose
     /// source is `source`. Memberships of groups with another source are
-    /// not touched. [`StoreError::Conflict`] if one of `groups` does not
-    /// exist or has another source; then nothing changes.
+    /// not touched. `identity` is the one of the sign-in that says so.
+    /// [`StoreError::Conflict`] if it is no longer the user's at `source`,
+    /// or if one of `groups` does not exist or has another source; then
+    /// nothing changes.
     fn set_groups_of_user_from(
         &self,
         user: UserId,
         source: &str,
+        identity: IdentityId,
         groups: &[GroupId],
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
@@ -591,8 +594,15 @@ pub trait GroupRepo: Send + Sync {
         &self,
         user: UserId,
     ) -> impl Future<Output = StoreResult<Vec<Identity>>> + Send;
-    /// Does nothing if the identity does not exist.
-    fn delete_identity(&self, id: IdentityId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes an identity. When it was the user's last of its provider, the
+    /// user's memberships of the groups whose source is that provider go
+    /// with it, in one step: no later sign-in could correct them. Answers
+    /// the names of the groups left, in order. Does nothing if the identity
+    /// does not exist.
+    fn delete_identity(
+        &self,
+        id: IdentityId,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
 }
 
 /// What is recorded about sign-in providers, and the device codes of the

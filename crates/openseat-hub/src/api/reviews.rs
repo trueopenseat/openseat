@@ -27,12 +27,11 @@ use openseat_auth::Principal;
 use openseat_auth::access as rules;
 use openseat_auth::admin::UserChange;
 use openseat_auth::proof::ReviewProof;
-use openseat_auth::{NewRole, RoleChange};
 use openseat_store::model::Review as Row;
 use openseat_store::model::{RoleRow, ServerRole as StoredRole};
 use openseat_store::repo::{
-    AccessRepo, BackendRepo, DeploymentRepo, GroupRepo, IntegrationRepo, NotifyRepo, ReviewRepo,
-    RoleRepo, SessionRepo, SpaceRepo, UserRepo,
+    AccessRepo, BackendRepo, DeploymentRepo, GalaxyRepo, GroupRepo, IntegrationRepo, NotifyRepo,
+    ReviewRepo, RoleRepo, SessionRepo, SpaceRepo, UserRepo,
 };
 use openseat_types::api::PrincipalKind;
 use openseat_types::api::Timestamp;
@@ -40,6 +39,7 @@ use openseat_types::api::access::AccessRule;
 use openseat_types::api::access::PutAccess;
 use openseat_types::api::addresses::{AddAddress, AddressKind};
 use openseat_types::api::backends::BackendState;
+use openseat_types::api::galaxies::OwnerlessGalaxies;
 use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs, StateChange};
 use openseat_types::api::integrations::{
     CreateIntegration, IntegrationKind, Sensitive, Template, UpdateIntegration,
@@ -480,6 +480,16 @@ pub struct Reach {
     /// they give in every space, by name and key.
     #[serde(default)]
     pub named_by: Vec<(String, String)>,
+    /// The members of galaxies that hold a galaxy role, and in how many
+    /// galaxies.
+    #[serde(default)]
+    pub members: u64,
+    #[serde(default)]
+    pub galaxies: u64,
+    /// The galaxy roles that give a space role in every space of the
+    /// galaxy, by name and key.
+    #[serde(default)]
+    pub given_by: Vec<(String, String)>,
 }
 
 /// A token that follows a role: its id, for the comparison, and what the
@@ -497,8 +507,8 @@ impl Reach {
     /// words.
     fn same_as(&self, other: &Reach) -> bool {
         let ids = |r: &Reach| -> Vec<String> { r.followers.iter().map(|f| f.id.clone()).collect() };
-        let keys = |r: &Reach| -> std::collections::BTreeSet<String> {
-            r.named_by.iter().map(|(_, k)| k.clone()).collect()
+        let keys = |of: &[(String, String)]| -> std::collections::BTreeSet<String> {
+            of.iter().map(|(_, k)| k.clone()).collect()
         };
         (
             self.users,
@@ -513,7 +523,9 @@ impl Reach {
             other.spaces,
             other.tokens,
         ) && ids(self) == ids(other)
-            && keys(self) == keys(other)
+            && (self.members, self.galaxies) == (other.members, other.galaxies)
+            && keys(&self.named_by) == keys(&other.named_by)
+            && keys(&self.given_by) == keys(&other.given_by)
     }
 }
 
@@ -527,6 +539,8 @@ pub struct Shape {
     pub reach: Option<String>,
     #[serde(default)]
     pub every_space: Option<String>,
+    #[serde(default)]
+    pub space_role: Option<String>,
 }
 
 impl Shape {
@@ -549,6 +563,7 @@ impl Shape {
                 .collect(),
             reach: row.reach.as_ref().map(name_of),
             every_space: row.every_space.as_ref().map(name_of),
+            space_role: row.space_role.as_ref().map(name_of),
         })
     }
 }
@@ -1862,6 +1877,9 @@ pub async fn create(
             }
             ReviewChange::AddressAdd { value, domain } => {
                 refuse_twice(&mut named, "address", value)?;
+                if !*domain {
+                    refuse_name_of_a_galaxy(&app, value).await?;
+                }
                 addresses.push(Stored::AddressAdd {
                     value: value.clone(),
                     domain: *domain,
@@ -2319,11 +2337,12 @@ async fn server_role(app: &App, name: &str) -> Result<(StoredRole, NotedRole), E
         })
 }
 
-/// The space roles that a server role names as its reach and as what it
-/// gives in every space, as the store has them.
+/// The space roles that a role names, as the store has them: a server role's
+/// reach and what it gives in every space, and a galaxy role's space role.
 async fn roles_named_by(app: &App, role: &RoleRow) -> Result<Vec<NotedRole>, Error> {
     let mut noted = Vec::new();
-    for key in [&role.reach, &role.every_space].into_iter().flatten() {
+    let named = [&role.reach, &role.every_space, &role.space_role];
+    for key in named.into_iter().flatten() {
         if let Some(row) = app.store.role(RoleKind::Space, key).await? {
             noted.push(NotedRole::of(&row));
         }
@@ -2361,17 +2380,17 @@ async fn reach_of(app: &App, role: &RoleRow) -> Result<Reach, Error> {
     } else {
         None
     };
-    let mut named_by = Vec::new();
+    let (mut named_by, mut given_by) = (Vec::new(), Vec::new());
     for (kind, key) in held.named_by {
-        // GX1: B6 tells of the galaxy roles that give it.
-        if kind != RoleKind::Server {
-            continue;
-        }
         if let Some(row) = app.store.role(kind, &key).await? {
-            named_by.push((row.name, row.key));
+            match kind {
+                RoleKind::Galaxy => given_by.push((row.name, row.key)),
+                _ => named_by.push((row.name, row.key)),
+            }
         }
     }
     named_by.sort();
+    given_by.sort();
     Ok(Reach {
         users: held.users,
         groups: held.groups,
@@ -2381,6 +2400,9 @@ async fn reach_of(app: &App, role: &RoleRow) -> Result<Reach, Error> {
         followers,
         open_spaces,
         named_by,
+        members: held.members,
+        galaxies: held.galaxies,
+        given_by,
     })
 }
 
@@ -2400,25 +2422,16 @@ async fn role_of_group(
         .map(|row| row.name))
 }
 
-fn new_role(role: &CreateRole) -> NewRole {
-    NewRole {
-        kind: role.kind,
-        name: role.name.clone(),
-        description: role.description.clone(),
-        permissions: role.permissions.clone(),
-        reach: role.reach.clone(),
-        every_space: role.every_space.clone(),
+/// Refuses an alias that begins with the name of a galaxy and `--`: the
+/// address would be one of the galaxy's own spaces (galaxies, GX-77). The
+/// store refuses it too, when the review is agreed to.
+async fn refuse_name_of_a_galaxy(app: &App, value: &str) -> Result<(), Error> {
+    if let Some((before, _)) = value.split_once("--")
+        && app.store.galaxy_by_name(before).await?.is_some()
+    {
+        return Err(openseat_store::repo::StoreError::AddressTaken.into());
     }
-}
-
-fn role_change(update: &UpdateRole) -> RoleChange {
-    RoleChange {
-        name: update.name.clone(),
-        description: update.description.clone(),
-        permissions: update.permissions.clone(),
-        reach: update.reach.clone(),
-        every_space: update.every_space.clone(),
-    }
+    Ok(())
 }
 
 /// The members of a group by name, in order, each an existing user, with
@@ -2908,8 +2921,7 @@ async fn create_admin(
             )
         }
         ReviewChange::RoleCreate { role } => {
-            super::roles::refuse_space_role(role.space_role.is_some())?;
-            let row = app.auth.check_role_create(&person, &new_role(role)).await?;
+            let row = super::roles::check_make(app, &person, role).await?;
             let shape = Shape::of(app, &row)?;
             (
                 Stored::RoleCreate {
@@ -2921,7 +2933,7 @@ async fn create_admin(
                         permissions: shape.permissions,
                         reach: shape.reach,
                         every_space: shape.every_space,
-                        space_role: None,
+                        space_role: shape.space_role,
                     },
                 },
                 row.name,
@@ -2934,13 +2946,10 @@ async fn create_admin(
             revision,
             update,
         } => {
-            super::roles::refuse_space_role(update.space_role.is_some())?;
             // The revision is the one the person saw: an old one is refused
             // here, as the route refuses it.
-            let planned = app
-                .auth
-                .check_role_update(&person, *role_kind, name, *revision, &role_change(update))
-                .await?;
+            let role = (*role_kind, name.as_str());
+            let planned = super::roles::check_change(app, &person, role, *revision, update).await?;
             if planned.becomes == planned.was {
                 return Err(bad(format!(
                     "This changes nothing of the role {}.",
@@ -3215,8 +3224,9 @@ async fn perform_admin(
             let user = user_as_noted(app, name, id, *revision)
                 .await
                 .ok_or_else(|| account(name))?;
-            app.auth
-                .update_user(
+            let (_, left) = app
+                .auth
+                .update_user_and_note(
                     &person,
                     user.id,
                     *revision,
@@ -3227,7 +3237,10 @@ async fn perform_admin(
                     },
                 )
                 .await?;
-            Ok(Done::Made)
+            Ok(match super::users::ownerless_out(left) {
+                Some(left) => Done::Ownerless(left),
+                None => Done::Made,
+            })
         }
         Stored::UserResetPassword { name, id, revision } => {
             let user = user_as_noted(app, name, id, *revision)
@@ -3297,8 +3310,7 @@ async fn perform_admin(
                 return Err(role_gone(&role.name));
             }
             names_as_noted(names).await?;
-            app.auth
-                .create_role(&person, new_role(role))
+            super::roles::make(app, &person, role)
                 .await
                 .map_err(|e| match e.code {
                     // Another role has the name now.
@@ -3325,15 +3337,8 @@ async fn perform_admin(
                 .await?
                 .ok_or_else(|| role_gone(&was.name))?;
             names_as_noted(names).await?;
-            app.auth
-                .update_noted_role(
-                    &person,
-                    *role_kind,
-                    &was.name,
-                    key,
-                    *revision,
-                    role_change(update),
-                )
+            let role = (*role_kind, was.name.as_str());
+            super::roles::change(app, &person, role, Some(key), *revision, update)
                 .await
                 .map_err(|e| role_moved(&was.name, e))?;
             Ok(Done::Made)
@@ -4434,8 +4439,16 @@ fn followers_text(reaches: &Reach) -> String {
     text
 }
 
-/// What holds a role: "2 accounts, 0 groups, 3 access rules in 1 space".
-fn held_text(reaches: &Reach) -> String {
+/// What holds a role: "2 accounts, 0 groups, 3 access rules in 1 space", and
+/// for a galaxy role "3 members in 2 galaxies".
+fn held_text(kind: RoleKind, reaches: &Reach) -> String {
+    if kind == RoleKind::Galaxy {
+        let galaxies = match reaches.galaxies {
+            1 => "1 galaxy".to_owned(),
+            n => format!("{n} galaxies"),
+        };
+        return format!("{} in {galaxies}", count(reaches.members, "member"));
+    }
     format!(
         "{}, {}, {} in {}",
         count(reaches.users, "account"),
@@ -4484,6 +4497,15 @@ fn create_role_words(role: &CreateRole) -> Vec<String> {
             None => "It gives no role in every space.".to_owned(),
         });
     }
+    if role.kind == RoleKind::Galaxy {
+        lines.push(match role.space_role.as_deref() {
+            Some(name) => format!(
+                "It gives the space role {} in every space of the galaxy, private ones too.",
+                visible(name)
+            ),
+            None => "It gives no role in the spaces of the galaxy.".to_owned(),
+        });
+    }
     lines
 }
 
@@ -4527,6 +4549,13 @@ fn gains_and_losses(whose: Whose, was: &Shape, becomes: &Shape) -> Vec<String> {
             every_space_text(becomes.every_space.as_deref())
         ));
     }
+    if was.space_role != becomes.space_role {
+        lines.push(format!(
+            "{gives} in every space of the galaxy changes from {} to {}.",
+            every_space_text(was.space_role.as_deref()),
+            every_space_text(becomes.space_role.as_deref())
+        ));
+    }
     lines
 }
 
@@ -4560,16 +4589,37 @@ fn update_role_words(
         ));
     }
     lines.extend(gains_and_losses(Whose::Role, was, becomes));
-    lines.push(format!("It reaches {}.", held_text(reaches)));
-    lines.push(match reaches.tokens {
-        0 => "No token follows it.".to_owned(),
-        1 => format!("1 token follows it: {}.", followers_text(reaches)),
-        n => format!("{n} tokens follow it: {}.", followers_text(reaches)),
-    });
+    lines.push(format!("It reaches {}.", held_text(role_kind, reaches)));
+    // No token follows a galaxy role.
+    if role_kind != RoleKind::Galaxy {
+        lines.push(match reaches.tokens {
+            0 => "No token follows it.".to_owned(),
+            1 => format!("1 token follows it: {}.", followers_text(reaches)),
+            n => format!("{n} tokens follow it: {}.", followers_text(reaches)),
+        });
+    }
     if let Some(who) = named_by_text(reaches) {
         lines.push(format!(
             "{who} it, as the reach or as the role given in every space: this changes what an \
              account with a role of these holds."
+        ));
+    }
+    if !reaches.given_by.is_empty() {
+        let names: Vec<String> = reaches.given_by.iter().map(|(n, _)| visible(n)).collect();
+        lines.push(format!(
+            "The galaxy role{} {} in every space of the galaxy: this changes what the members \
+             with {} hold there.",
+            if names.len() == 1 { "" } else { "s" },
+            if names.len() == 1 {
+                format!("{} gives it", names[0])
+            } else {
+                format!("{} give it", names.join(", "))
+            },
+            if names.len() == 1 {
+                "this role"
+            } else {
+                "one of these"
+            },
         ));
     }
     if let Some(open) = reaches.open_spaces {
@@ -4591,13 +4641,14 @@ fn delete_role_words(
 ) -> Vec<String> {
     let kind = types::roles::kind_word(role_kind);
     let mut lines = vec![format!("The {kind} role {} is deleted.", visible(name))];
-    let held = reaches.users + reaches.groups + reaches.rules > 0;
+    let held = reaches.users + reaches.groups + reaches.rules + reaches.members > 0;
     lines.push(match replacement {
         Some(other) if held => format!(
             "The {kind} role {} takes its place: {} move to it.",
             visible(other),
-            held_text(reaches)
+            held_text(role_kind, reaches)
         ),
+        _ if role_kind == RoleKind::Galaxy => "No member of a galaxy holds it.".to_owned(),
         _ => "No account, group or access rule holds it.".to_owned(),
     });
     // A replacement may widen what the holders have: it is shown (AC-20).
@@ -4611,11 +4662,13 @@ fn delete_role_words(
             );
         }
     }
-    lines.push(match reaches.tokens {
-        0 => "No token follows it, so none is revoked.".to_owned(),
-        1 => format!("This 1 token is revoked: {}.", followers_text(reaches)),
-        n => format!("These {n} tokens are revoked: {}.", followers_text(reaches)),
-    });
+    if role_kind != RoleKind::Galaxy {
+        lines.push(match reaches.tokens {
+            0 => "No token follows it, so none is revoked.".to_owned(),
+            1 => format!("This 1 token is revoked: {}.", followers_text(reaches)),
+            n => format!("These {n} tokens are revoked: {}.", followers_text(reaches)),
+        });
+    }
     lines
 }
 
@@ -5644,6 +5697,8 @@ pub enum Done {
     /// An account was made or its password replaced: the one-time password
     /// is shown once, on the page, and kept nowhere.
     Password { user: String, password: String },
+    /// An account was disabled, and it was the last owner of galaxies.
+    Ownerless(OwnerlessGalaxies),
     /// A change was begun and is being made by the deployer, the replacement
     /// of instances included; the space's page shows how it ends.
     Begun,
@@ -5654,6 +5709,7 @@ impl std::fmt::Debug for Done {
         match self {
             Done::Made => f.write_str("Made"),
             Done::Begun => f.write_str("Begun"),
+            Done::Ownerless(left) => f.debug_tuple("Ownerless").field(left).finish(),
             // The one-time password is not written to a log or a test's output.
             Done::Password { user, .. } => f
                 .debug_struct("Password")
@@ -5939,6 +5995,26 @@ mod tests {
             (
                 "t_hooks::NOTIFY_DELETE",
                 Words::Of(Confirm, &["notify_clear"]),
+            ),
+            (
+                "t_galaxies::CREATE",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::UPDATE",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::DELETE",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::PUT_MEMBER",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::DELETE_MEMBER",
+                none("a galaxy has no page of the dashboard yet"),
             ),
         ]
     }
@@ -6621,6 +6697,7 @@ mod tests {
             permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
             reach: None,
             every_space: None,
+            space_role: None,
         }
     }
 
@@ -6878,6 +6955,95 @@ mod tests {
     }
 
     #[test]
+    fn the_words_of_a_galaxy_role_say_its_space_role_and_its_members() {
+        let role = |space_role: Option<&str>| CreateRole {
+            kind: RoleKind::Galaxy,
+            name: "lead".into(),
+            description: String::new(),
+            permissions: vec!["galaxy.open".into()],
+            reach: None,
+            every_space: None,
+            space_role: space_role.map(str::to_owned),
+        };
+        let holds = format!("It holds {}", permission_text("galaxy.open"));
+        assert_eq!(
+            create_role_words(&role(Some("viewer"))),
+            [
+                "The galaxy role lead is created.",
+                holds.as_str(),
+                "It gives the space role viewer in every space of the galaxy, private ones too.",
+            ]
+        );
+        assert_eq!(
+            create_role_words(&role(None))[2],
+            "It gives no role in the spaces of the galaxy."
+        );
+        let was = shape("lead", &["galaxy.open"]);
+        let mut becomes = shape("lead", &["galaxy.open", "galaxy.events.read"]);
+        becomes.space_role = Some("viewer".into());
+        let reaches = Reach {
+            members: 3,
+            galaxies: 2,
+            ..Reach::default()
+        };
+        let gains = permission_text("galaxy.events.read");
+        let gives = "in every space of the galaxy changes from none to the space role viewer.";
+        assert_eq!(
+            update_role_words(RoleKind::Galaxy, &was, &becomes, &reaches),
+            [
+                "The galaxy role lead changes.".to_owned(),
+                format!("It gains {gains}"),
+                format!("The role it gives {gives}"),
+                "It reaches 3 members in 2 galaxies.".to_owned(),
+            ]
+        );
+        let change = (was, becomes);
+        assert_eq!(
+            delete_role_words(
+                RoleKind::Galaxy,
+                "lead",
+                Some("member"),
+                &reaches,
+                Some(&change)
+            ),
+            [
+                "The galaxy role lead is deleted.".to_owned(),
+                "The galaxy role member takes its place: 3 members in 2 galaxies move to it."
+                    .to_owned(),
+                format!("They gain {gains}"),
+                format!("The role they get {gives}"),
+            ]
+        );
+        assert_eq!(
+            delete_role_words(RoleKind::Galaxy, "lead", None, &Reach::default(), None),
+            [
+                "The galaxy role lead is deleted.",
+                "No member of a galaxy holds it.",
+            ]
+        );
+        // A space role that galaxy roles give.
+        let given = |names: &[&str]| {
+            let reaches = Reach {
+                given_by: names.iter().map(|n| ((*n).into(), (*n).into())).collect(),
+                ..Reach::default()
+            };
+            let viewer = shape("viewer", &["space.open"]);
+            let lines = update_role_words(RoleKind::Space, &viewer, &viewer, &reaches);
+            lines.last().unwrap().clone()
+        };
+        assert_eq!(
+            given(&["lead"]),
+            "The galaxy role lead gives it in every space of the galaxy: this changes what the \
+             members with this role hold there."
+        );
+        assert_eq!(
+            given(&["lead", "owner"]),
+            "The galaxy roles lead, owner give it in every space of the galaxy: this changes \
+             what the members with one of these hold there."
+        );
+    }
+
+    #[test]
     fn the_words_of_a_role_say_what_it_holds_and_whom_it_reaches() {
         let two = |tokens| Reach {
             users: 1,
@@ -6899,6 +7065,7 @@ mod tests {
             ],
             open_spaces: None,
             named_by: vec![("ops".into(), "k9".into())],
+            ..Reach::default()
         };
         let mut was = shape("auditor", &["server.status.read", "server.users.read"]);
         was.reach = Some("viewer".into());
@@ -6975,6 +7142,16 @@ mod tests {
         other.named_by.push(("dev".into(), "k8".into()));
         assert!(!two(2).same_as(&other));
         assert!(!two(2).same_as(&two(3)));
+        // The members of galaxies and the galaxy roles that give it count too.
+        for change in [
+            (|r| r.members = 1) as fn(&mut Reach),
+            |r| r.galaxies = 1,
+            |r| r.given_by.push(("lead".into(), "k7".into())),
+        ] {
+            let mut other = two(2);
+            change(&mut other);
+            assert!(!two(2).same_as(&other));
+        }
         // As many tokens, and one of them another.
         let mut other = two(2);
         other.followers[1].id = "3".into();

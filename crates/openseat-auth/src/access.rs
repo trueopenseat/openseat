@@ -128,12 +128,8 @@ pub fn galaxy_permissions(subject: &Subject, galaxy: GalaxyId) -> PermSet {
 }
 
 /// [`galaxy_permissions`] as they are when the subject's server roles give
-/// it `power`.
-pub(crate) fn galaxy_permissions_with(
-    power: &Power,
-    subject: &Subject,
-    galaxy: GalaxyId,
-) -> PermSet {
+/// it `power`. For a list of galaxies, which asks for the power once.
+pub fn galaxy_permissions_with(power: &Power, subject: &Subject, galaxy: GalaxyId) -> PermSet {
     subject.roles.galaxy_set(power, &subject.galaxies, galaxy)
 }
 

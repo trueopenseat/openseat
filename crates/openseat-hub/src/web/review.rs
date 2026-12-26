@@ -30,7 +30,9 @@ use openseat_auth::proof::{FreshWay, ReviewProof};
 use openseat_store::model::Review;
 use openseat_store::repo::{ReviewRepo, SpaceRepo};
 use openseat_types::api::encode_segment;
+use openseat_types::api::galaxies::OwnerlessGalaxies;
 use openseat_types::api::reviews::Strength;
+use openseat_types::galaxies::GalaxyName;
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -448,7 +450,7 @@ pub async fn decide(
     let outcome = match &result {
         Ok(reviews::Done::Made) => "done".to_owned(),
         Ok(reviews::Done::Begun) => "begun".to_owned(),
-        Ok(reviews::Done::Password { .. }) => "done".to_owned(),
+        Ok(reviews::Done::Password { .. } | reviews::Done::Ownerless(_)) => "done".to_owned(),
         Err(failed) => failed.outcome(),
     };
     if let Err(e) = app.store.finish_review(&row.id, &outcome, app.now()).await {
@@ -471,6 +473,18 @@ pub async fn decide(
                 back_link(&app, &row, "Back to the dashboard")
             ),
         )),
+        // Said on the page: the redirect has no room for it.
+        Ok(reviews::Done::Ownerless(left)) => plain(
+            &app,
+            &ctx,
+            StatusCode::OK,
+            Note::Info("The changes were made."),
+            &format!(
+                "<p>{}</p>{}",
+                escape(&ownerless_words(&left)),
+                back_link(&app, &row, "Back to the dashboard")
+            ),
+        ),
         Ok(_) => match return_target(&app, &row) {
             Some(target) => redirect(StatusCode::SEE_OTHER, &target),
             None => plain(
@@ -493,6 +507,23 @@ pub async fn decide(
             ),
         ),
     }
+}
+
+/// What the page says of galaxies that lost their last owner: the names the
+/// person may read, and how many more there are.
+fn ownerless_words(left: &OwnerlessGalaxies) -> String {
+    let names: Vec<&str> = left.named.iter().map(GalaxyName::as_str).collect();
+    let total = left.named.len() as u64 + left.others;
+    let which = match (names.is_empty(), left.others) {
+        (false, 0) => format!(": {}", names.join(", ")),
+        (false, others) => format!(": {}, and {others} more", names.join(", ")),
+        (true, _) => String::new(),
+    };
+    format!(
+        "{total} {} now {} no owner{which}. An administrator can make another member the owner.",
+        if total == 1 { "galaxy" } else { "galaxies" },
+        if total == 1 { "has" } else { "have" },
+    )
 }
 
 async fn make(

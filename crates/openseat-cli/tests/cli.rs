@@ -55,6 +55,7 @@ fn user() -> User {
         updated_at: ts(),
         one_time_password: None,
         permissions: Vec::new(),
+        ownerless: None,
         number: Some(1),
     }
 }
@@ -6911,6 +6912,136 @@ fn admin_status_names_the_spaces_that_serve_while_switched_off() {
         .expect(0);
         let shown: serde_json::Value = ran.parse();
         assert_eq!(shown.get(part), sent.get(part));
+    }
+}
+
+/// The galaxies without an owner, in the status and after a disable, and who
+/// holds a galaxy role.
+#[test]
+fn a_deleted_account_names_the_galaxies_it_left_without_an_owner() {
+    let left = serde_json::json!({"named": ["analytics"], "others": 2});
+    let answer = left.clone();
+    let mock = Mock::start(move |r| {
+        if r.is("DELETE", "/api/v1/users/alice") {
+            return json(200, &answer);
+        }
+        r.is("DELETE", "/api/v1/users/bob")
+            .then_some(Reply::Empty(204))
+    });
+    let home = Home::new();
+    let delete = |name: &str, more: &[&str]| {
+        let args = ["admin", "users", "delete", name, "-y"];
+        run(home.signed_in(&mock).args(args).args(more), "").expect(0)
+    };
+    assert_eq!(
+        delete("alice", &[]).stdout,
+        "Deleted user alice.\n\
+         galaxies left without an owner: analytics, 2 you may not open\n"
+    );
+    let shown: serde_json::Value = delete("alice", &["--json"]).parse();
+    assert_eq!(
+        shown,
+        serde_json::json!({"deleted": "user alice", "ownerless": left})
+    );
+    // An account that left none behind is deleted as before.
+    assert_eq!(delete("bob", &[]).stdout, "Deleted user bob.\n");
+    let shown: serde_json::Value = delete("bob", &["--json"]).parse();
+    assert_eq!(shown, serde_json::json!({"deleted": "user bob"}));
+}
+
+#[test]
+fn a_deleted_galaxy_role_says_how_many_members_moved() {
+    let mock = Mock::start(|r| {
+        if r.is("DELETE", "/api/v1/roles/galaxy/lead") {
+            let moved = serde_json::json!({"users": 0, "groups": 0, "rules": 0, "members": 3});
+            return json(200, &moved);
+        }
+        let mut lead = a_role("galaxy", "lead", &["galaxy.open"], 1);
+        lead["holders"] = serde_json::json!({"users": 0, "groups": 0, "rules": 0,
+            "spaces": 0, "members": 3, "galaxies": 2});
+        if r.is("GET", "/api/v1/roles/galaxy/lead") {
+            return json(200, &lead);
+        }
+        r.is("GET", "/api/v1/roles")
+            .then(|| json(200, &serde_json::json!({"items": [&lead], "next": null})))
+            .flatten()
+    });
+    let home = Home::new();
+    let args = ["admin", "roles", "delete", "lead", "--kind", "galaxy", "-y"];
+    let ran = run(
+        home.signed_in(&mock)
+            .args(args)
+            .args(["--replace-with", "member"]),
+        "",
+    )
+    .expect(0);
+    assert_eq!(
+        ran.stdout,
+        "The galaxy role `lead` is held by 3 members in 2 galaxies.\n\
+         They move to `member`.\n\
+         Deleted the role `lead`. Moved 3 members to `member`.\n"
+    );
+}
+
+#[test]
+fn what_the_hub_says_of_galaxies_is_printed() {
+    let home = Home::new();
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/admin/status") {
+            return json(
+                200,
+                &serde_json::json!({
+                    "node": {"id": "local", "host": "hub", "platform": "linux"},
+                    "backend": {"name": "main", "kind": "systemd", "protections": [],
+                        "ready": true},
+                    "database": {"kind": "sqlite", "available": true, "schema_version": 1},
+                    "versions": {"hub": "0.1.0", "api": ["v1"], "project_schema": [1],
+                        "plan": 1, "uv": null, "renv": null},
+                    "host_budget": {"instances": 0, "max_instances": 10, "memory": "0B",
+                        "max_memory": null},
+                    "content_mode": "subdomain", "warnings": [], "backends": [],
+                    "ownerless": ["analytics", "finance"],
+                }),
+            );
+        }
+        let changes = r.is("PATCH", "/api/v1/users/alice");
+        if changes || r.is("GET", "/api/v1/users/alice") {
+            let mut alice = serde_json::to_value(user()).unwrap();
+            if changes {
+                alice["ownerless"] = serde_json::json!({"named": ["analytics"], "others": 2});
+            }
+            return json(200, &alice);
+        }
+        if r.is("GET", "/api/v1/permissions") {
+            return json(200, &serde_json::json!({"items": [], "next": null}));
+        }
+        let one = r.is("GET", "/api/v1/roles/galaxy/member");
+        if one || r.is("GET", "/api/v1/roles") {
+            let mut member = a_role("galaxy", "member", &["galaxy.open"], 1);
+            member["holders"] = serde_json::json!({"users": 0, "groups": 0, "rules": 0,
+                "spaces": 0, "members": 3, "galaxies": 1});
+            let listed = serde_json::json!({ "items": [&member], "next": null });
+            return json(200, if one { &member } else { &listed });
+        }
+        None
+    });
+    for (args, line) in [
+        (
+            &["admin", "status"][..],
+            "galaxies: note: no enabled account is an owner of these galaxies, of those you may \
+             open: analytics, finance",
+        ),
+        (
+            &["admin", "users", "update", "alice", "--disable"],
+            "galaxies left without an owner: analytics, 2 you may not open",
+        ),
+        (
+            &["admin", "roles", "show", "member", "--kind", "galaxy"],
+            "holders:     3 members in 1 galaxy",
+        ),
+    ] {
+        let ran = run(home.signed_in(&mock).args(args), "").expect(0);
+        assert!(ran.stdout.lines().any(|l| l == line), "{ran:#?}");
     }
 }
 

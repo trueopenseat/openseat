@@ -796,6 +796,14 @@ pub async fn replacements_of_members_at_once<S: Store + Clone + 'static>(store: 
         from_corp.push(g.id);
     }
     let signed_in = people[0];
+    let by = crate::model::Identity {
+        id: crate::model::IdentityId::new(),
+        created_at: T0,
+        user_id: signed_in,
+        provider: "corp".to_owned(),
+        subject: "person-0".to_owned(),
+    };
+    store.insert_identity(&by).await.unwrap();
     for round in Rounds::short() {
         // Writer `n` writes the pair it is given; the pairs do not meet.
         let members: Vec<Vec<UserId>> = (0..4).map(|n| pair(&people, n, round)).collect();
@@ -808,7 +816,7 @@ pub async fn replacements_of_members_at_once<S: Store + Clone + 'static>(store: 
                     store.set_group_members(team.id, &members[n], T0).await
                 } else {
                     store
-                        .set_groups_of_user_from(signed_in, "corp", &groups[n - 4], T0)
+                        .set_groups_of_user_from(signed_in, "corp", by.id, &groups[n - 4], T0)
                         .await
                 }
             }
