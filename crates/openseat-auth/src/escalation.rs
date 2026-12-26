@@ -15,11 +15,12 @@ use openseat_store::model::{
 };
 use openseat_store::repo::Store;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
+use openseat_types::config::ProviderConfig;
 use openseat_types::id::{GalaxyId, GroupId, SpaceId, SpaceName, UserId};
 use openseat_types::permissions::{Class, Kind, Perm, PermSet};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What [`Auth::plan_group_role`] answers: the key the group holds now and
 /// the row of the role asked for.
@@ -575,7 +576,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// account's groups of the provider, and one may have a server role of a
     /// wider reach than the actor's. Which groups the provider maps and what
     /// they hold may change after the link is made, so all that the
-    /// account's reach holds back counts, whatever they are now.
+    /// account's reach holds back counts, whatever they are now. What the
+    /// groups give now is asked by [`Auth::require_provider_groups`].
     pub(crate) async fn require_link_within(
         &self,
         actor: &Principal,
@@ -587,6 +589,65 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let woken = PermSet::kind(Kind::Space);
         self.require_within(actor, mine, woken, target, name, Act::Identity, what)
             .await
+    }
+
+    /// Linking an identity of the provider to the account: whoever signs in
+    /// with it is put into the groups that the provider's `group_map` names,
+    /// and stays in them until the next sign-in there. Which of them the
+    /// person is in, only the provider knows. So the actor may give what each
+    /// one gives, and what becoming a member of its galaxies wakes, for the
+    /// actor's own account too (AC-18, DL-10, DL-11). What the groups are
+    /// given after the link is the provider's to hand out.
+    pub(crate) async fn require_provider_groups(
+        &self,
+        actor: &Principal,
+        provider: &ProviderConfig,
+        target: UserId,
+        name: &str,
+        what: &str,
+    ) -> Result<()> {
+        // An administrator may give everything, a role that is not known
+        // here yet included.
+        if actor.giving_power().admin {
+            return Ok(());
+        }
+        let store = &self.inner.store;
+        let names: BTreeSet<&String> = provider.group_map.values().collect();
+        let mut groups = Vec::new();
+        for group in names {
+            // A group that is absent is made at a sign-in and gives nothing
+            // then. One of another source gets no member by a sign-in.
+            if let Some(group) = store.group_by_name(group).await.map_err(db)?
+                && group.source == provider.id
+            {
+                groups.push(group);
+            }
+        }
+        let mut galaxies = BTreeSet::new();
+        for group in &groups {
+            let roles = store.galaxy_roles_of_group(group.id).await;
+            galaxies.extend(roles.map_err(db)?.into_iter().map(|(galaxy, _)| galaxy));
+        }
+        let within = async {
+            for group in &groups {
+                self.require_group_grants(actor, group, what, name).await?;
+            }
+            for galaxy in galaxies {
+                self.require_wake_rules(actor, galaxy, &[target], what, name)
+                    .await?;
+            }
+            Ok(())
+        };
+        within.await.map_err(|mut error: Error| {
+            if error.code == ErrorCode::RoleNotHeld {
+                error.message = format!(
+                    "Whoever signs in through `{}` is put into the groups that its `group_map` \
+                     names, so linking an identity needs what those groups give. {}",
+                    provider.id, error.message
+                );
+            }
+            error
+        })
     }
 
     /// The same against the actor's account, whatever its scope: for a
@@ -750,7 +811,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(Self::lockout_error());
         }
-        self.require_group_grants(actor, group, "group.members")
+        self.require_group_grants(actor, group, "group.members", &group.name)
             .await?;
         let joining: Vec<UserId> = members
             .iter()
@@ -796,12 +857,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// The actor may give what the group gives its members: its server
     /// role, the role of each rule that names it, in that space, and its role
-    /// in each galaxy it is a member of (DL-10).
+    /// in each galaxy it is a member of (DL-10). `target` is what the actor
+    /// asked to change.
     async fn require_group_grants(
         &self,
         actor: &Principal,
         group: &Group,
         what: &str,
+        target: &str,
     ) -> Result<()> {
         let store = &self.inner.store;
         let held = store
@@ -812,10 +875,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .find(|(id, _)| *id == group.id)
             .map(|(_, key)| key);
         if let Some(role) = held.as_deref().and_then(ServerRole::parse) {
-            self.require_give_server(actor, role, what, &group.name)?;
+            self.require_give_server(actor, role, what, target)?;
         }
         for (galaxy, role) in store.galaxy_roles_of_group(group.id).await.map_err(db)? {
-            self.require_give_galaxy(actor, galaxy, &role, what, &group.name)?;
+            self.require_give_galaxy(actor, galaxy, &role, what, target)?;
         }
         // The rules that name the group, in their spaces. A galaxy-bound
         // one is checked also where the group has no role in the galaxy: it
@@ -829,7 +892,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                         .get(&space.id)
                         .copied()
                         .unwrap_or(PermSet::EMPTY);
-                    self.require_give_space(actor, here, rule.role, what, &group.name)?;
+                    self.require_give_space(actor, here, rule.role, what, target)?;
                 }
             }
         }
@@ -851,7 +914,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         {
             return Err(Self::lockout_error());
         }
-        self.require_group_grants(actor, group, "group.delete")
+        self.require_group_grants(actor, group, "group.delete", &group.name)
             .await?;
         let store = &self.inner.store;
         for user in store.list_group_members(group.id).await.map_err(db)? {

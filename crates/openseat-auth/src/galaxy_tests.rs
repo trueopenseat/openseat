@@ -1585,10 +1585,331 @@ async fn a_linked_identity_may_wake_more_than_the_actor_gives() {
         assert_eq!(signs_in(&subject).await.id, user.id);
         assert!(held_now(user).await.contains(waking), "{name}");
     }
-    // Nothing is held back from this account.
-    auth.link_identity(&narrow, nothing.id, "corp", "nothing", false)
+    // Nothing is held back from this account. Then what the group gives is
+    // what the actor lacks, until it gives nothing.
+    let link = async || {
+        let linked = auth.link_identity(&narrow, nothing.id, "corp", "nothing", false);
+        linked.await.map(|_| ())
+    };
+    invalid_answer(ErrorCode::RoleNotHeld)(link().await.unwrap_err());
+    let engineers = w.hub.store.group(engineers.id).await.unwrap().unwrap();
+    auth.set_group_role(&adm, engineers.id, engineers.revision, None)
         .await
         .unwrap();
+    link().await.unwrap();
+}
+
+// --------------------- linking an identity, and the provider's groups ----
+
+/// A world whose provider `corp` puts who is in `eng` into `engineers`, and
+/// that group, which gives nothing yet.
+async fn world_with_engineers() -> (World, RulePrincipal) {
+    let map = serde_json::json!({ "eng": "engineers" });
+    let w = world_on(hub_with_provider_groups("viewer", map).await).await;
+    w.hub.auth.prepare_providers().await.unwrap();
+    let group = w.hub.store.group_by_name("engineers").await.unwrap();
+    let engineers = RulePrincipal::Group(group.unwrap().id);
+    (w, engineers)
+}
+
+/// The person with this subject signs in at `corp`, where they are in `eng`.
+async fn signs_in_at_corp(w: &World, subject: &str) -> openseat_types::Result<User> {
+    let auth = &w.hub.auth;
+    let who = ExternalIdentity {
+        provider: "corp".to_owned(),
+        subject: subject.to_owned(),
+        display_name: None,
+        username: Some(subject.to_owned()),
+        email: None,
+        email_verified: false,
+        groups: Some(vec!["eng".to_owned()]),
+        auth_time: None,
+    };
+    let corp = auth.provider("corp").unwrap().clone();
+    auth.account_of(&corp, &who, addr("203.0.113.5")).await
+}
+
+/// What a group of a provider gives its members in these tests.
+#[derive(Clone, Copy, Debug)]
+enum Gives {
+    ServerRole,
+    GalaxyRole,
+    SpaceRule,
+    /// A galaxy role the manager may give, and with it a rule on the
+    /// manager's own account that counts only for members of the galaxy.
+    WokenRule,
+}
+
+impl Gives {
+    fn gained(self) -> Perm {
+        match self {
+            Gives::ServerRole => Perm::ServerStatusRead,
+            Gives::GalaxyRole => Perm::GalaxyMembersManage,
+            Gives::SpaceRule | Gives::WokenRule => Perm::SpaceDelete,
+        }
+    }
+}
+
+async fn make_role(w: &World, kind: RoleKind, name: &str, permissions: &[&str]) -> String {
+    let new = NewRole {
+        kind,
+        name: name.to_owned(),
+        description: String::new(),
+        permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+        reach: (kind == RoleKind::Server).then(|| "*".to_owned()),
+        every_space: None,
+    };
+    let adm = w.hub.principal(&w.adm).await;
+    w.hub.auth.create_role(&adm, new).await.unwrap().key
+}
+
+/// Lets the group give this, and answers the account manager of the case.
+async fn let_give(w: &World, engineers: RulePrincipal, gives: Gives) -> User {
+    let RulePrincipal::Group(id) = engineers else {
+        panic!("a group");
+    };
+    match gives {
+        Gives::ServerRole => {
+            make_role(w, RoleKind::Server, "ops", &["server.status.read"]).await;
+            let group = w.hub.store.group(id).await.unwrap().unwrap();
+            let adm = w.hub.principal(&w.adm).await;
+            let given = w
+                .hub
+                .auth
+                .set_group_role(&adm, id, group.revision, Some("ops"));
+            given.await.unwrap();
+        }
+        Gives::GalaxyRole => w.member(w.analytics, engineers, Some("admin")).await,
+        Gives::SpaceRule => {
+            let sales = w.hub.space("sales", &w.adm, Visibility::Private).await;
+            w.hub.grant(&sales, engineers, SpaceRole::Owner).await;
+        }
+        Gives::WokenRule => {
+            let door = galaxy_row(DOOR, "door", &[Perm::GalaxyOpen], None);
+            w.hub.store.insert_role(&door).await.unwrap();
+            w.hub.auth.load_roles().await.unwrap();
+            w.member(w.analytics, engineers, Some(DOOR)).await;
+            // Opens every galaxy, and is a member of none.
+            let words = ["server.users.manage", "server.galaxies.manage"];
+            let key = make_role(w, RoleKind::Server, "opener", &words).await;
+            let opener = w.hub.user("opener", ServerRole::parse(&key).unwrap());
+            let opener = opener.await;
+            let is = RulePrincipal::User(opener.id);
+            let store = &w.hub.store;
+            let sales = w.hub.space("sales", &w.adm, Visibility::Private).await;
+            w.hub.grant(&sales, is, SpaceRole::Owner).await;
+            testing_galaxies::bind_rule(store, sales.id, is)
+                .await
+                .unwrap();
+            testing_galaxies::give_to_galaxy(store, sales.id, w.analytics)
+                .await
+                .unwrap();
+            return opener;
+        }
+    }
+    w.mgr.clone()
+}
+
+/// Everything the account holds, wherever it holds it.
+async fn holds_anywhere(w: &World, user: &User) -> PermSet {
+    let held = w.hub.auth.holdings(user.id).await.unwrap();
+    let within = held.spaces.values().chain(held.galaxies.values());
+    within.fold(held.power.server, |all, set| all | *set)
+}
+
+/// An account manager links the identity of a person in a group of the
+/// provider, to their own account or to another they manage. The person
+/// signs in once, and the account would be in the group from then on.
+#[tokio::test]
+async fn linking_an_identity_is_no_way_up_through_the_providers_groups() {
+    let mut ways_up = Vec::new();
+    for (gives, own) in [
+        (Gives::ServerRole, true),
+        (Gives::ServerRole, false),
+        (Gives::GalaxyRole, true),
+        (Gives::GalaxyRole, false),
+        (Gives::SpaceRule, true),
+        (Gives::SpaceRule, false),
+        // A rule on another account counts as held by it already
+        // (`role.target_exceeds`).
+        (Gives::WokenRule, true),
+    ] {
+        let case = format!("{gives:?}, own account: {own}");
+        let (w, engineers) = world_with_engineers().await;
+        let manager = let_give(&w, engineers, gives).await;
+        let target = if own {
+            manager.clone()
+        } else {
+            w.hub.user("other", ServerRole::Viewer).await
+        };
+        let before = holds_anywhere(&w, &target).await;
+        assert!(!before.contains(gives.gained()), "{case}");
+        let actor = w.hub.principal(&manager).await;
+        let linked = w
+            .hub
+            .auth
+            .link_identity(&actor, target.id, "corp", "ada", true)
+            .await;
+        let error = match linked {
+            Ok(_) => {
+                let signed_in = signs_in_at_corp(&w, "ada").await.unwrap();
+                assert_eq!(signed_in.id, target.id, "{case}");
+                let gained = holds_anywhere(&w, &target).await.difference(before);
+                ways_up.push(format!("{case}: gained {}", gained.names().join(", ")));
+                continue;
+            }
+            Err(error) => invalid_answer(ErrorCode::RoleNotHeld)(error),
+        };
+        // It says what is missing and why a link asks for it, and does not
+        // name the galaxy or the space.
+        assert!(error.message.contains(gives.gained().name()), "{error}");
+        assert!(error.message.contains("`corp`"), "{error}");
+        for hidden in ["analytics", "sales"] {
+            assert!(!error.message.contains(hidden), "{error}");
+        }
+        let denied = w.hub.events.details("role.denied");
+        assert_eq!(denied.len(), 1, "{case}: {denied:?}");
+        assert_eq!(denied[0]["act"], "user.link_identity", "{case}");
+        assert_eq!(denied[0]["target"], target.name, "{case}");
+        // Nothing was written, the password included.
+        let identities = w.hub.store.list_identities(target.id).await.unwrap();
+        assert!(identities.is_empty(), "{case}");
+        assert!(w.row(&target).await.password_hash.is_some(), "{case}");
+    }
+    assert!(ways_up.is_empty(), "{ways_up:#?}");
+}
+
+/// An administrator may give all of it, by a sign-in and not by a token
+/// that covers less.
+#[tokio::test]
+async fn an_administrator_links_whatever_the_providers_groups_give() {
+    for gives in [
+        Gives::ServerRole,
+        Gives::GalaxyRole,
+        Gives::SpaceRule,
+        Gives::WokenRule,
+    ] {
+        let (w, engineers) = world_with_engineers().await;
+        let_give(&w, engineers, gives).await;
+        let auth = &w.hub.auth;
+        let adm = w.hub.principal(&w.adm).await;
+        let other = w.hub.user("other", ServerRole::Viewer).await;
+        let token = w.token(&adm, "server.users.manage").await;
+        let narrow = auth.authenticate_bearer(&token.value, None).await.unwrap();
+        let refused = auth
+            .link_identity(&narrow, other.id, "corp", "ada", false)
+            .await;
+        invalid_answer(ErrorCode::RoleNotHeld)(refused.map(|_| ()).unwrap_err());
+        for (user, subject) in [(&other, "ada"), (&w.adm, "eve")] {
+            auth.link_identity(&adm, user.id, "corp", subject, false)
+                .await
+                .unwrap();
+            assert_eq!(signs_in_at_corp(&w, subject).await.unwrap().id, user.id);
+        }
+    }
+}
+
+/// Of a role made a moment ago on another node nobody can say what it holds,
+/// so only an administrator links.
+#[tokio::test]
+async fn a_provider_group_with_a_role_not_known_here_is_for_an_administrator() {
+    let (w, engineers) = world_with_engineers().await;
+    let late = w.role_of_another_node().await;
+    w.member(w.analytics, engineers, Some(late)).await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let adm = w.hub.principal(&w.adm).await;
+    let auth = &w.hub.auth;
+    let refused = auth
+        .link_identity(&mgr, w.mgr.id, "corp", "ada", false)
+        .await;
+    invalid_answer(ErrorCode::RoleNotFound)(refused.map(|_| ()).unwrap_err());
+    auth.link_identity(&adm, w.mgr.id, "corp", "ada", false)
+        .await
+        .unwrap();
+}
+
+/// Without a map, or with groups that give nothing, a link asks what it
+/// always did. What a group is given later is the provider's to hand out,
+/// and a link that is there already is not asked for again.
+#[tokio::test]
+async fn a_provider_whose_groups_give_nothing_asks_nothing_more() {
+    // A group of the map's name that is not the provider's: no sign-in puts
+    // anybody into it.
+    let map = serde_json::json!({ "eng": "engineers" });
+    let w = world_on(hub_with_provider_groups("viewer", map).await).await;
+    let local = w.hub.group("engineers", &[]).await;
+    w.member(w.analytics, RulePrincipal::Group(local.id), Some("admin"))
+        .await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let linked = w
+        .hub
+        .auth
+        .link_identity(&mgr, w.mgr.id, "corp", "ada", false);
+    linked.await.unwrap();
+    assert!(signs_in_at_corp(&w, "ada").await.is_err());
+    assert!(w.members(local.id).await.is_empty());
+
+    // Groups that no map names, however much they give.
+    let w = world_on(hub_with_provider_groups("viewer", serde_json::json!({})).await).await;
+    let staff = w.hub.group("staff", &[]).await;
+    w.member(w.analytics, RulePrincipal::Group(staff.id), Some("admin"))
+        .await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let auth = &w.hub.auth;
+    for (user, subject) in [(&w.mgr, "ada"), (&w.plain, "eve")] {
+        auth.link_identity(&mgr, user.id, "corp", subject, false)
+            .await
+            .unwrap();
+    }
+
+    let (w, engineers) = world_with_engineers().await;
+    let mgr = w.hub.principal(&w.mgr).await;
+    let auth = &w.hub.auth;
+    let link = async |user: &User, subject: &str, remove| {
+        let done = auth.link_identity(&mgr, user.id, "corp", subject, remove);
+        done.await.map(|identity| identity.id)
+    };
+    let own = link(&w.mgr, "ada", false).await.unwrap();
+    link(&w.plain, "eve", false).await.unwrap();
+    w.member(w.analytics, engineers, Some("admin")).await;
+    assert_eq!(link(&w.mgr, "ada", true).await.unwrap(), own);
+    assert!(w.row(&w.mgr).await.password_hash.is_none());
+    let more = link(&w.mgr, "bob", false).await.map(|_| ()).unwrap_err();
+    invalid_answer(ErrorCode::RoleNotHeld)(more);
+}
+
+/// A manager who holds what the group gives, in the same places, may link.
+#[tokio::test]
+async fn a_manager_who_holds_what_the_providers_groups_give_links() {
+    let (w, engineers) = world_with_engineers().await;
+    let RulePrincipal::Group(id) = engineers else {
+        panic!("a group");
+    };
+    for gives in [Gives::ServerRole, Gives::GalaxyRole, Gives::SpaceRule] {
+        let_give(&w, engineers, gives).await;
+    }
+    let words = ["server.users.manage", "server.status.read"];
+    let key = make_role(&w, RoleKind::Server, "lead", &words).await;
+    let lead = w.hub.user("lead", ServerRole::parse(&key).unwrap()).await;
+    let is = RulePrincipal::User(lead.id);
+    let sales = w.hub.store.space_by_name("sales").await.unwrap().unwrap();
+    let other = w.hub.user("other", ServerRole::Viewer).await;
+    let auth = &w.hub.auth;
+    let link = async |user: &User, subject: &str| {
+        let actor = w.hub.principal(&lead).await;
+        let done = auth.link_identity(&actor, user.id, "corp", subject, false);
+        done.await.map(|_| ())
+    };
+    // One of the two is not enough.
+    w.member(w.analytics, is, Some("admin")).await;
+    invalid_answer(ErrorCode::RoleNotHeld)(link(&lead, "ada").await.unwrap_err());
+    w.hub.grant(&sales, is, SpaceRole::Owner).await;
+    for (user, subject) in [(&lead, "ada"), (&other, "eve")] {
+        link(user, subject).await.unwrap();
+        let signed_in = signs_in_at_corp(&w, subject).await.unwrap();
+        assert_eq!(signed_in.id, user.id);
+        assert!(w.members(id).await.contains(&user.id));
+    }
 }
 
 /// AC-45 over the acts on an identity: what the target's reach holds back
