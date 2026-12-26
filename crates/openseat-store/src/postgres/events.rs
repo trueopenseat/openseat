@@ -1,6 +1,6 @@
 //! `events`.
 
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql};
 use crate::model::Millis;
 use crate::repo::{EventRepo, StoreResult};
@@ -40,6 +40,23 @@ fn event_from(row: &PgRow) -> StoreResult<Event> {
         detail: serde_json::from_str(&detail).map_err(|_| corrupt("detail"))?,
         source_addr: parsed_opt(row, "source_addr")?,
     })
+}
+
+/// Writes one event in the caller's transaction, once.
+pub(super) async fn insert_in(tx: &mut Tx<'_>, event: &Event) -> TxResult<()> {
+    tx.execute(
+        sql(INSERT_EVENTS)
+            .bind(vec![event.id.to_string()])
+            .bind(vec![event.created_at])
+            .bind(vec![event.space_id.map(|s| s.to_string())])
+            .bind(vec![event.actor_id.map(|a| a.to_string())])
+            .bind(vec![event.kind.clone()])
+            .bind(vec![event.reason.map(|r| r.as_str().to_owned())])
+            .bind(vec![event.detail.to_string()])
+            .bind(vec![event.source_addr.map(|a| a.to_string())]),
+    )
+    .await?;
+    Ok(())
 }
 
 impl EventRepo for PgStore {

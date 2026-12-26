@@ -2063,7 +2063,8 @@ pub async fn a_galaxy_is_not_filled_past_its_bound<S: Store + Clone + 'static>(s
             let (store, made, id) = (store.clone(), spaces[n].clone(), analytics.id);
             async move {
                 if n % 2 == 0 {
-                    let moved = store.move_space(made.id, 1, MoveTo::Galaxy(id), T0);
+                    let events = super::galaxies::move_events(made.id);
+                    let moved = store.move_space(made.id, 1, MoveTo::Galaxy(id), T0, &events);
                     moved.await.map(|_| ())
                 } else {
                     store.insert_space_in_galaxy(&made, ada.id).await
@@ -2106,7 +2107,8 @@ pub async fn a_galaxy_is_not_deleted_under_a_new_space<S: Store + Clone + 'stati
                     0 => store.delete_galaxy(id, 1).await,
                     1 => store.insert_space_in_galaxy(&ingest, ada.id).await,
                     _ => {
-                        let moved = store.move_space(sales, 1, MoveTo::Galaxy(id), T0);
+                        let events = super::galaxies::move_events(sales);
+                        let moved = store.move_space(sales, 1, MoveTo::Galaxy(id), T0, &events);
                         moved.await.map(|_| ())
                     }
                 }
@@ -2167,7 +2169,13 @@ pub async fn an_offer_is_accepted_once<S: Store + Clone + 'static>(store: &S) {
             async move {
                 match n {
                     0 | 1 => match store
-                        .move_space(id, 1, MoveTo::Offered(bob.id), T0 + 1)
+                        .move_space(
+                            id,
+                            1,
+                            MoveTo::Offered(bob.id),
+                            T0 + 1,
+                            &super::galaxies::move_events(id),
+                        )
                         .await
                     {
                         Ok(moved) => {

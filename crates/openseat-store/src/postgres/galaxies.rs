@@ -29,9 +29,9 @@ use super::spaces::{LOCK_SPACE, SPACE, principal_columns, put_rule, space_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, json, parsed, repeated_insert, sql, unmatched};
 use crate::model::{
-    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveTo, MovedSpace, Owner,
-    Principal, Space, SpaceOffer, creators_rule, refuse_first_owner, refuse_more_spaces,
-    refuse_no_galaxy, refuse_offer, refuse_second_offer,
+    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
+    MovedSpace, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
+    refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -512,6 +512,7 @@ impl GalaxyRepo for PgStore {
         revision: i64,
         to: MoveTo,
         now: Millis,
+        events: &MoveEvents,
     ) -> StoreResult<MovedSpace> {
         let id = space.to_string();
         // The account of a move into a galaxy is the space's owner, and is
@@ -591,7 +592,11 @@ impl GalaxyRepo for PgStore {
             tx.execute(sql("DELETE FROM content_sessions WHERE space_id = $1").bind(&id))
                 .await?;
             super::hub_socket::end_approval(tx, &id).await?;
-            super::notify::suspend_for_owner_change(tx, &id, now).await?;
+            let suspended = super::notify::suspend_for_owner_change(tx, &id, now).await?;
+            super::events::insert_in(tx, &events.moved).await?;
+            if suspended {
+                super::events::insert_in(tx, &events.suspended).await?;
+            }
             let mut ended_mounts = Vec::new();
             if into.is_some() {
                 tx.execute(put_rule(&creators_rule(space, account, now)))
@@ -621,6 +626,7 @@ impl GalaxyRepo for PgStore {
                 from: before.owner,
                 ended_grants,
                 ended_mounts,
+                suspended,
             }))
         })
     }

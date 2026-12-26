@@ -353,13 +353,8 @@ pub async fn detach_noting(
 fn part_changed_by(event: &openseat_types::event::Event) -> Option<approval::Part> {
     match event.kind.as_str() {
         "version.activated" => Some(approval::Part::Version),
-        // A move to another backend (stage 4), which names two backends; a
-        // move to another owner has the same kind, and names two owners.
-        "space.moved" => event
-            .detail
-            .get("to")
-            .is_some_and(|to| to.is_string())
-            .then_some(approval::Part::Backend),
+        // A move to another backend (stage 4).
+        "space.moved" => Some(approval::Part::Backend),
         "space.settings_changed" => Some(approval::Part::Settings),
         "change.started" => match event.detail.get("kind").and_then(|k| k.as_str()) {
             Some("secrets") => Some(approval::Part::Secrets),

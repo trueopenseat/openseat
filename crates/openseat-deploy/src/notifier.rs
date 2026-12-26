@@ -768,28 +768,6 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(())
     }
 
-    /// Records `notify.suspended` for a space whose owner changed from
-    /// `from` to `to`, when it has a notification. The store suspended it in
-    /// the change's own transaction (C30); the caller of the change says so
-    /// here once the change is written.
-    pub async fn notify_owner_changed(&self, space: SpaceId, from: Owner, to: Owner) {
-        match self.inner.store.notify(space).await {
-            Ok(Some(row)) if row.suspended.is_some() => self.event(
-                "notify.suspended",
-                space,
-                None,
-                None,
-                json!({
-                    "reason": "owner_changed",
-                    "from": crate::owner_json(&from, None),
-                    "to": crate::owner_json(&to, None),
-                }),
-            ),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(%space, "a notification could not be read: {e}"),
-        }
-    }
-
     /// The call for `row`, as it is sent now: the address and the secret
     /// opened, and a signature made at this moment. `None` when either
     /// cannot be opened.

@@ -2731,6 +2731,7 @@ async fn call(store: &PgStore, method: &str) {
                     1,
                     openseat_store::model::MoveTo::Offered(owner.id),
                     NOW,
+                    &openseat_store::conformance::galaxies::move_events(in_gx.id),
                 )
                 .await
                 .unwrap(),
@@ -6020,11 +6021,29 @@ async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
                     "create" => store.insert_space_in_galaxy(&new, maker.id).await,
                     "move in" => {
                         let to = MoveTo::Galaxy(gx.id);
-                        store.move_space(mine.id, 1, to, NOW).await.map(|_| ())
+                        store
+                            .move_space(
+                                mine.id,
+                                1,
+                                to,
+                                NOW,
+                                &openseat_store::conformance::galaxies::move_events(mine.id),
+                            )
+                            .await
+                            .map(|_| ())
                     }
                     "accept" => {
                         let to = MoveTo::Offered(maker.id);
-                        store.move_space(board.id, 1, to, NOW).await.map(|_| ())
+                        store
+                            .move_space(
+                                board.id,
+                                1,
+                                to,
+                                NOW,
+                                &openseat_store::conformance::galaxies::move_events(board.id),
+                            )
+                            .await
+                            .map(|_| ())
                     }
                     "offer" => store.put_offer(&offer).await,
                     _ => store.delete_offer(board.id).await.map(|_| ()),

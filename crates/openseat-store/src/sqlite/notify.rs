@@ -224,8 +224,8 @@ pub(super) async fn suspend_for_owner_change(
     tx: &mut sqlx::SqliteConnection,
     space: &str,
     now: Millis,
-) -> StoreResult<()> {
-    execute(
+) -> StoreResult<bool> {
+    let suspended = execute(
         sqlx::query(
             "UPDATE space_notify SET suspended = ?, updated_at = ?, revision = revision + 1
              WHERE space_id = ?",
@@ -235,13 +235,14 @@ pub(super) async fn suspend_for_owner_change(
         .bind(space),
         &mut *tx,
     )
-    .await?;
+    .await?
+        > 0;
     execute(
         sqlx::query("DELETE FROM notify_outbox WHERE space_id = ?").bind(space),
         &mut *tx,
     )
     .await?;
-    Ok(())
+    Ok(suspended)
 }
 
 impl NotifyRepo for SqliteStore {

@@ -83,7 +83,7 @@ use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
 use openseat_exec::set::Backends;
 use openseat_secrets::{Sealer, secret_binding};
-use openseat_store::model::{Millis, MoveTo, Owner, Space, Version};
+use openseat_store::model::{Millis, MoveEvents, MoveTo, Owner, Space, Version};
 use openseat_store::repo::Store;
 use openseat_telemetry::Metrics;
 use openseat_types::api::ErrorBody;
@@ -377,6 +377,28 @@ pub fn no_type_yet(space: &Space) -> Error {
 /// that a later release wrote is refused for good (DL-4).
 pub fn owner_runs_here(owner: &Owner) -> bool {
     !matches!(owner, Owner::Unknown)
+}
+
+/// What became of one try to replace the units of a space that moved.
+enum Replaced {
+    Yes,
+    NothingToDo,
+    Busy,
+}
+
+/// Refuses with `conflict.revision` when the space moved to another owner
+/// since `read`: what was asked for under the former one is not done.
+pub(crate) fn same_owner(read: &Space, now: &Space) -> Result<()> {
+    if now.owner == read.owner {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::ConflictRevision,
+        format!(
+            "space `{}` has moved to another owner meanwhile; look at it again",
+            now.name
+        ),
+    ))
 }
 
 /// An owner as an event names it.
@@ -760,13 +782,14 @@ impl<S: Store + 'static> Deployer<S> {
     /// Moves a space to another owner, asked for by the account `by`: into
     /// a galaxy, or out of one to the account that accepts its offer. The
     /// transaction comes first ([`GalaxyRepo::move_space`], which names
-    /// what refuses it and what ends), and then the events `space.moved`
-    /// and, for a space with a notification, `notify.suspended`.
+    /// what refuses it and what ends). The events `space.owner_changed` and,
+    /// for a space with a notification, `notify.suspended` are written in it.
     ///
     /// Refused with `deploy.in_progress` while a deployment, a change or a
     /// move of the backend of the space is under way. The active version
     /// runs on: what runs of it on this node is replaced after the answer,
-    /// by a unit with the variables of the new owner that is ready first.
+    /// by a unit with the variables of the new owner that is ready first
+    /// (`replace_units`).
     /// The other nodes follow, since the space's `wanted` number rose.
     ///
     /// The caller drops what it has cached of the space and its access.
@@ -791,8 +814,42 @@ impl<S: Store + 'static> Deployer<S> {
     async fn moved(&self, id: SpaceId, revision: i64, to: MoveTo, by: UserId) -> Result<Space> {
         use openseat_store::repo::StoreError;
         let store = &self.inner.store;
-        let moved = match store.move_space(id, revision, to, self.now()).await {
-            Ok(moved) => moved,
+        // Of another revision than `revision` the store refuses the move,
+        // and the events with it.
+        let from = self.space(id).await?.owner;
+        let owner = match to {
+            MoveTo::Galaxy(galaxy) => Owner::Galaxy(galaxy),
+            MoveTo::Offered(account) => Owner::User(account),
+        };
+        let mut said = Vec::new();
+        for owner in [from, owner] {
+            let name = match owner {
+                Owner::Galaxy(galaxy) => store.galaxy_name(galaxy).await?,
+                _ => None,
+            };
+            said.push(owner_json(&owner, name.as_deref()));
+        }
+        let [from, to_owner] = [0, 1].map(|at| said[at].clone());
+        let now = self.now();
+        let event = |kind: &str, detail| Event::new(kind, now).space(id).detail(detail);
+        let events = MoveEvents {
+            moved: event(
+                "space.owner_changed",
+                serde_json::json!({ "from": from, "to": to_owner }),
+            )
+            .actor(by, None),
+            suspended: event(
+                "notify.suspended",
+                serde_json::json!({ "reason": "owner_changed", "from": from, "to": to_owner }),
+            ),
+        };
+        let space = match store.move_space(id, revision, to, now, &events).await {
+            Ok(moved) => {
+                if moved.suspended {
+                    self.inner.events.record(events.suspended);
+                }
+                moved.space
+            }
             Err(StoreError::InProgress) => {
                 return Err(Error::new(
                     ErrorCode::DeployInProgress,
@@ -800,58 +857,151 @@ impl<S: Store + 'static> Deployer<S> {
                      wait for it to end, and move the space then",
                 ));
             }
+            // The outcome may be unknown: the space is read again, and its
+            // owner decides.
+            Err(e @ StoreError::Unavailable(_)) => match self.space_after_a_move(id).await {
+                Some(space) if space.revision > revision && space.owner == owner => space,
+                Some(_) => return Err(e.into()),
+                None => {
+                    // Whichever it was, the units follow the database.
+                    self.replace_units(id, owner);
+                    return Err(e.into());
+                }
+            },
             Err(e) => return Err(e.into()),
         };
-        let mut names = Vec::new();
-        for owner in [moved.from, moved.space.owner] {
-            names.push(match owner {
-                Owner::Galaxy(galaxy) => store.galaxy_name(galaxy).await.ok().flatten(),
-                _ => None,
-            });
-        }
-        self.event(
-            "space.moved",
-            id,
-            Some(by),
-            None,
-            serde_json::json!({
-                "from": owner_json(&moved.from, names[0].as_deref()),
-                "to": owner_json(&moved.space.owner, names[1].as_deref()),
-            }),
-        );
-        self.notify_owner_changed(id, moved.from, moved.space.owner)
-            .await;
-        self.replace_units(id);
-        Ok(moved.space)
+        // Written with the move; given to the event writer too, which keeps
+        // it once.
+        self.inner.events.record(events.moved);
+        self.replace_units(id, owner);
+        Ok(space)
     }
 
-    /// Replaces what runs of a space on this node by what the database says
-    /// it runs, in a task of its own. The gate is taken for it: a
-    /// deployment or a change that came first has read the new owner.
-    fn replace_units(&self, space: SpaceId) {
-        const TRIES: usize = 5;
-        // Nothing of it is here; a start reads the space.
-        if self.inner.dispatcher.status(space).is_none() {
-            return;
+    /// The space after a move whose answer was lost, tried for a while.
+    async fn space_after_a_move(&self, id: SpaceId) -> Option<Space> {
+        for again in [true, true, false] {
+            if let Ok(space) = self.inner.store.space(id).await {
+                return space;
+            }
+            if again {
+                self.inner.clock.sleep(util::AFTER_UNAVAILABLE).await;
+            }
         }
+        None
+    }
+
+    /// Replaces what runs of a space on this node after it moved to
+    /// `owner`, in a task of its own, until a unit with that owner's
+    /// variables is ready: one that is not, or has no room, leaves the old
+    /// unit serving. The first tries follow soon after each other; when
+    /// they have all failed the event `space.units_not_replaced` says so,
+    /// and the tries go on at a slow pace. `space.units_replaced` says that
+    /// one succeeded after that.
+    fn replace_units(&self, space: SpaceId, owner: Owner) {
+        use std::time::Duration;
+        const SOON: [Duration; 3] = [
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+            Duration::from_secs(60),
+        ];
+        const SLOWLY: Duration = Duration::from_secs(5 * 60);
         let deployer = self.clone();
         tokio::spawn(async move {
-            let gate = deployer.gate(space);
-            for _ in 0..TRIES {
-                {
-                    let _held = gate.lock().await;
-                    if deployer.resync(space).await {
+            let mut failed = 0;
+            loop {
+                let wait = match deployer.replaced(space, owner).await {
+                    Ok(Replaced::Yes) => {
+                        if failed > SOON.len() {
+                            deployer.event(
+                                "space.units_replaced",
+                                space,
+                                None,
+                                None,
+                                serde_json::json!({ "owner": deployer.said_owner(&owner).await }),
+                            );
+                        }
                         return;
                     }
-                }
-                deployer.inner.clock.sleep(util::AFTER_UNAVAILABLE).await;
+                    Ok(Replaced::NothingToDo) => return,
+                    // A deployment or a change reads the owner itself; it
+                    // is looked at again when it has ended.
+                    Ok(Replaced::Busy) => SOON[0],
+                    Err(why) => {
+                        let wait = SOON.get(failed).copied().unwrap_or(SLOWLY);
+                        if failed == SOON.len() {
+                            deployer.not_replaced(space, &owner, &why).await;
+                        }
+                        failed += 1;
+                        wait
+                    }
+                };
+                deployer.inner.clock.sleep(wait).await;
             }
-            tracing::warn!(
-                %space,
-                "the units of a space that moved keep the variables of its former owner until \
-                 they are next replaced: what the space runs cannot be read"
-            );
         });
+    }
+
+    /// One try of [`Deployer::replace_units`]. The space's gate is held only
+    /// until the spec is handed over.
+    async fn replaced(&self, space: SpaceId, owner: Owner) -> Result<Replaced> {
+        let inner = &self.inner;
+        // Without a unit here a start reads the space. A later move, or a
+        // deletion, has its own way to the units.
+        if inner.dispatcher.is_shut_down() || inner.dispatcher.status(space).is_none() {
+            return Ok(Replaced::NothingToDo);
+        }
+        match inner.store.space(space).await? {
+            Some(now) if now.owner == owner => {}
+            _ => return Ok(Replaced::NothingToDo),
+        }
+        let given = match self.hand_spec(space).await? {
+            retention::Handing::Busy => return Ok(Replaced::Busy),
+            retention::Handing::Nothing => return Ok(Replaced::NothingToDo),
+            retention::Handing::Given(given) => given,
+        };
+        let limit = given.startup + inner.config.timeouts.change_margin;
+        tokio::select! {
+            ended = given.handle.wait() => match ended {
+                Ok(()) => Ok(Replaced::Yes),
+                // A newer change took its place.
+                Err(failure) if failure.code == ErrorCode::DeployCancelled => Ok(Replaced::Busy),
+                Err(failure) => Err(failure.into_error()),
+            },
+            () = inner.clock.sleep(limit) => Err(Error::new(
+                ErrorCode::SettingsNewSpecNotReady,
+                "the instance started with the variables of the new owner did not become ready \
+                 in time",
+            )),
+        }
+    }
+
+    async fn not_replaced(&self, space: SpaceId, owner: &Owner, why: &Error) {
+        tracing::warn!(
+            %space,
+            code = %why.code,
+            "the units of a space that moved still have the variables of its former owner; it is \
+             tried again: {}",
+            why.message
+        );
+        self.event(
+            "space.units_not_replaced",
+            space,
+            None,
+            Some(why.code),
+            serde_json::json!({
+                "owner": self.said_owner(owner).await,
+                "message": why.message,
+            }),
+        );
+    }
+
+    /// An owner as an event names it, by id alone when the name cannot be
+    /// read.
+    async fn said_owner(&self, owner: &Owner) -> serde_json::Value {
+        let name = match owner {
+            Owner::Galaxy(id) => self.inner.store.galaxy_name(*id).await.ok().flatten(),
+            _ => None,
+        };
+        owner_json(owner, name.as_deref())
     }
 
     /// Whether the space is there and this release leaves it to a newer
@@ -1434,8 +1584,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Makes the dispatcher want what the database says, after something
     /// went wrong half-way. An instance that was started for the
-    /// abandoned change is stopped. Answers whether the database said it.
-    pub(crate) async fn resync(&self, space: SpaceId) -> bool {
+    /// abandoned change is stopped.
+    pub(crate) async fn resync(&self, space: SpaceId) {
         match self.wanted_spec(space).await {
             Ok(Some(spec)) => {
                 let _ = self
@@ -1447,8 +1597,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             Ok(None) => self.inner.dispatcher.remove_space(space).await,
             // The space keeps running what it runs.
-            Err(_) => return false,
+            Err(_) => {}
         }
-        true
     }
 }

@@ -45,7 +45,7 @@ use crate::model::{
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
-use crate::model::{MoveTo, MovedSpace, SpaceOffer};
+use crate::model::{MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -3910,7 +3910,9 @@ pub trait GalaxyRepo: Send + Sync {
     /// grants, the owner's approval, and the notification, which is
     /// suspended and loses its waiting rows (GX-17, GX-18). The content
     /// sessions of the space end, so that everyone's access is decided
-    /// again. The space's `wanted` number rises. When it refuses, nothing is written.
+    /// again. The space's `wanted` number rises, and the events are written:
+    /// `events.suspended` for a space with a notification. When it refuses,
+    /// nothing is written.
     ///
     /// Always: [`StoreError::NotFound`] for a space, a galaxy or an account
     /// that does not exist, [`StoreError::Conflict`] when the space changed
@@ -3939,6 +3941,7 @@ pub trait GalaxyRepo: Send + Sync {
         revision: i64,
         to: MoveTo,
         now: Millis,
+        events: &MoveEvents,
     ) -> impl Future<Output = StoreResult<MovedSpace>> + Send;
     /// Stores the offer of a galaxy's space to an account. A space has one:
     /// one that is past its time at `offer.created_at` is replaced, and a

@@ -24,6 +24,28 @@ fn event_from(row: &SqliteRow) -> StoreResult<Event> {
     })
 }
 
+/// Writes one event in the caller's transaction, once.
+pub(super) async fn insert_in(tx: &mut sqlx::SqliteConnection, event: &Event) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason, detail,
+                    source_addr)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(event.id.to_string())
+    .bind(event.created_at)
+    .bind(event.space_id.map(|s| s.to_string()))
+    .bind(event.actor_id.map(|a| a.to_string()))
+    .bind(&event.kind)
+    .bind(event.reason.map(|r| r.as_str()))
+    .bind(event.detail.to_string())
+    .bind(event.source_addr.map(|a| a.to_string()))
+    .execute(&mut *tx)
+    .await
+    .map_err(map_error)?;
+    Ok(())
+}
+
 impl EventRepo for SqliteStore {
     async fn insert_events(&self, events: &[Event]) -> StoreResult<()> {
         if events.is_empty() {
@@ -31,23 +53,7 @@ impl EventRepo for SqliteStore {
         }
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         for event in events {
-            sqlx::query(
-                "INSERT INTO events (id, created_at, space_id, actor_id, kind, reason, detail,
-                    source_addr)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(event.id.to_string())
-            .bind(event.created_at)
-            .bind(event.space_id.map(|s| s.to_string()))
-            .bind(event.actor_id.map(|a| a.to_string()))
-            .bind(&event.kind)
-            .bind(event.reason.map(|r| r.as_str()))
-            .bind(event.detail.to_string())
-            .bind(event.source_addr.map(|a| a.to_string()))
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
+            insert_in(&mut tx, event).await?;
         }
         tx.commit().await.map_err(map_error)
     }

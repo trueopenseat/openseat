@@ -346,7 +346,13 @@ fn move_to_analytics(cluster: &Cluster, space: &str) {
         store.insert_galaxy(&analytics, &owner, 10).await.unwrap();
         let to = MoveTo::Galaxy(analytics.id);
         store
-            .move_space(row.id, row.revision, to, row.updated_at + 1)
+            .move_space(
+                row.id,
+                row.revision,
+                to,
+                row.updated_at + 1,
+                &openseat_store::conformance::galaxies::move_events(row.id),
+            )
             .await
             .unwrap();
     });
@@ -469,7 +475,7 @@ fn two_nodes_leave_a_space_of_an_unknown_owner_to_the_newer() {
     no_node_calls_anything_corrupt(&cluster);
 }
 
-/// GX-18, GX-64: a space that runs on two nodes moves into a galaxy. Each
+/// GX-17, GX-64: a space that runs on two nodes moves into a galaxy. Each
 /// node learns it from the space's number and replaces its instance; the
 /// space is served all the time, and a node started again runs it.
 #[test]

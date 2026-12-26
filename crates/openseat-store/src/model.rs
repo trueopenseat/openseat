@@ -12,6 +12,7 @@ use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
+use openseat_types::event::Event;
 use openseat_types::galaxies::{GalaxyBounds, GalaxyName, GalaxySettings, OwnerKind};
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId,
@@ -692,7 +693,8 @@ impl Grant {
 /// of the space: one hour after it was last written. A change names no node,
 /// so in a cluster one whose node was lost stays unfinished until every node
 /// has stopped, and must not hold the space until then. A change that does
-/// run longer does no harm: it reads the space again before each write.
+/// run longer compares the owner once its instances are ready and before it
+/// writes, and ends as `conflict.revision` when the space has moved.
 pub const CHANGE_RUNS_AT_MOST_MS: Millis = 60 * 60 * 1000;
 
 /// How long the offer of a space lasts: seven days (GX-18).
@@ -784,6 +786,14 @@ pub(crate) fn refuse_second_offer(
     }
 }
 
+/// The events of a move of a space, written with it. `suspended` is written
+/// only when the space has a notification, which the move suspends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveEvents {
+    pub moved: Event,
+    pub suspended: Event,
+}
+
 /// What a move of a space did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MovedSpace {
@@ -794,6 +804,8 @@ pub struct MovedSpace {
     pub ended_grants: u64,
     /// The volumes that were mounted in the space, by id.
     pub ended_mounts: Vec<VolumeId>,
+    /// Whether the space has a notification, which is suspended now.
+    pub suspended: bool,
 }
 
 /// A space.

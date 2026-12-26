@@ -15,9 +15,9 @@ use super::{
     repeated_insert, unmatched,
 };
 use crate::model::{
-    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveTo, MovedSpace, Owner,
-    Principal, Space, SpaceOffer, creators_rule, refuse_first_owner, refuse_more_spaces,
-    refuse_no_galaxy, refuse_offer, refuse_second_offer,
+    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
+    MovedSpace, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
+    refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -444,6 +444,7 @@ impl GalaxyRepo for SqliteStore {
         revision: i64,
         to: MoveTo,
         now: Millis,
+        events: &MoveEvents,
     ) -> StoreResult<MovedSpace> {
         let id = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -523,7 +524,11 @@ impl GalaxyRepo for SqliteStore {
         )
         .await?;
         super::hub_socket::end_approval(&mut tx, &id).await?;
-        super::notify::suspend_for_owner_change(&mut tx, &id, now).await?;
+        let suspended = super::notify::suspend_for_owner_change(&mut tx, &id, now).await?;
+        super::events::insert_in(&mut tx, &events.moved).await?;
+        if suspended {
+            super::events::insert_in(&mut tx, &events.suspended).await?;
+        }
         let mut ended_mounts = Vec::new();
         if let (MoveTo::Galaxy(_), Some(former)) = (to, before.owner.user()) {
             execute(put_rule(&creators_rule(space, former, now)), &mut *tx).await?;
@@ -556,6 +561,7 @@ impl GalaxyRepo for SqliteStore {
             from: before.owner,
             ended_grants,
             ended_mounts,
+            suspended,
         })
     }
 
