@@ -7,8 +7,10 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::admin::UserChange;
+use openseat_auth::galaxies::Ownerless;
 use openseat_store::model::{self, ServerRole as StoredRole};
 use openseat_store::repo::{GroupRepo, StoreError, UserRepo};
+use openseat_types::api::galaxies::OwnerlessGalaxies;
 use openseat_types::api::users::{CreateUser, HeldRole, UpdateUser, User, UserListQuery};
 use openseat_types::api::{ServerRole, Timestamp};
 use std::sync::Arc;
@@ -86,6 +88,7 @@ async fn numbered_user_out(
         updated_at: Timestamp::from_millis(user.updated_at),
         one_time_password: otp,
         permissions: Vec::new(),
+        ownerless: None,
     })
 }
 
@@ -114,6 +117,19 @@ async fn held_roles(
         }
     }
     Ok(held)
+}
+
+/// What an act on an account left behind, for the answer: the names of the
+/// galaxies that the caller may open, and how many more there are. `None`
+/// where no galaxy lost its last owner.
+pub(super) fn ownerless_out(left: Ownerless) -> Option<OwnerlessGalaxies> {
+    let mut named: Vec<_> = left.named.into_iter().map(|(_, name)| name).collect();
+    named.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let out = OwnerlessGalaxies {
+        named,
+        others: left.others as u64,
+    };
+    (!out.is_empty()).then_some(out)
 }
 
 async fn by_name(app: &App, name: &str) -> ApiResult<model::User> {
@@ -202,6 +218,7 @@ pub async fn update(
     if user.revision != revision {
         return Err(StoreError::Conflict.into());
     }
+    let mut left = None;
     if body.email.is_some() || body.role.is_some() || body.disabled.is_some() {
         let change = UserChange {
             email: body.email.clone(),
@@ -212,10 +229,12 @@ pub async fn update(
                 .transpose()?,
             disabled: body.disabled,
         };
-        user = app
+        let note;
+        (user, note) = app
             .auth
-            .update_user(&caller.p, user.id, revision, change)
+            .update_user_and_note(&caller.p, user.id, revision, change)
             .await?;
+        left = ownerless_out(note);
     }
     let mut otp = None;
     if body.reset_password {
@@ -226,7 +245,9 @@ pub async fn update(
         user = reset.user;
         otp = Some(reset.password);
     }
-    Ok(ok(&user_out(&app, user, otp).await?))
+    let mut user = user_out(&app, user, otp).await?;
+    user.ownerless = left;
+    Ok(ok(&user))
 }
 
 pub async fn delete(
@@ -241,9 +262,13 @@ pub async fn delete(
         use openseat_store::repo::IntegrationRepo;
         app.store.list_connections_of_user(user.id).await?
     };
-    app.auth
-        .delete_user(&caller.p, user.id, user.revision)
+    let left = app
+        .auth
+        .delete_user_and_note(&caller.p, user.id, user.revision)
         .await?;
     app.integrations.revoke_deleted(&connections).await;
-    Ok(no_content())
+    Ok(match ownerless_out(left) {
+        Some(note) => ok(&note),
+        None => no_content(),
+    })
 }

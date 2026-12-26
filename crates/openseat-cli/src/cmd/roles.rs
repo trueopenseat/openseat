@@ -117,8 +117,16 @@ fn plural(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// `1 account, 2 groups, 3 rules`: the holders.
+/// `1 account, 2 groups, 3 rules`: the holders, or `2 members in 1 galaxy`
+/// for a galaxy role that somebody holds.
 fn accounts_text(held: &RoleHolders) -> String {
+    if held.members > 0 {
+        return format!(
+            "{} in {}",
+            plural(held.members, "member", "members"),
+            plural(held.galaxies, "galaxy", "galaxies")
+        );
+    }
     format!(
         "{}, {}, {}",
         plural(held.users, "account", "accounts"),
@@ -198,8 +206,12 @@ fn warn_of_tokens(role: &Role, what: &str) {
     }
 }
 
-/// `1 account, 2 groups and 3 rules`.
+/// `1 account, 2 groups and 3 rules`, or `3 members` of galaxies that held a
+/// galaxy role.
 fn moved_text(moved: &Moved) -> String {
+    if moved.members > 0 {
+        return plural(moved.members, "member", "members");
+    }
     format!(
         "{}, {} and {}",
         plural(moved.users, "account", "accounts"),
@@ -534,11 +546,11 @@ fn edit(
         ));
     }
     if let Some(held) = &role.holders {
-        say(&format!(
-            "It reaches {} in {}.",
-            accounts_text(held),
-            plural(held.spaces, "space", "spaces")
-        ));
+        let spaces = match held.members {
+            0 => format!(" in {}", plural(held.spaces, "space", "spaces")),
+            _ => String::new(),
+        };
+        say(&format!("It reaches {}{spaces}.", accounts_text(held)));
     }
     for line in &lines {
         ctx.out.progress(line);

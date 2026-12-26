@@ -15,6 +15,16 @@ pub(crate) const INSERT_EVENTS: &str = "INSERT INTO events (id, created_at, spac
         $6::text[], $7::text[], $8::text[])
     ON CONFLICT (id) DO NOTHING";
 
+/// The whole log from its oldest event, and from an event on. They are two
+/// statements, for a plan that is kept for every value cannot use the index
+/// of the ids where the condition holds without an id too.
+const ALL: &str = "SELECT * FROM events
+    WHERE ($1::bigint IS NULL OR created_at >= $1)
+    ORDER BY id ASC LIMIT $2";
+const ALL_AFTER: &str = "SELECT * FROM events
+    WHERE id > $1 AND ($2::bigint IS NULL OR created_at >= $2)
+    ORDER BY id ASC LIMIT $3";
+
 /// The guard of `insert_end_event` (kind O): the deployment's row.
 pub(crate) const LOCK_DEPLOYMENT_OF_END: &str =
     "SELECT 1 FROM deployments WHERE id = $1 FOR NO KEY UPDATE";
@@ -170,16 +180,12 @@ impl PgStore {
         since: Option<Millis>,
         limit: u32,
     ) -> StoreResult<Vec<Event>> {
-        self.fetch_list(
-            sql("SELECT * FROM events
-                 WHERE ($1::text IS NULL OR id > $1) AND ($2::bigint IS NULL OR created_at >= $2)
-                 ORDER BY id ASC LIMIT $3")
-            .bind(after.map(|a| a.to_string()))
-            .bind(since)
-            .bind(i64::from(limit)),
-            event_from,
-        )
-        .await
+        let query = match after {
+            Some(after) => sql(ALL_AFTER).bind(after.to_string()),
+            None => sql(ALL),
+        };
+        self.fetch_list(query.bind(since).bind(i64::from(limit)), event_from)
+            .await
     }
 
     pub async fn list_events_after(

@@ -19,10 +19,13 @@ pub const CREATE: Route = Route::new(Method::Post, "/api/v1/users");
 pub const GET: Route = Route::new(Method::Get, "/api/v1/users/{name}");
 
 /// `PATCH /users/{name}`. `admin`. Takes `If-Match`. Body [`UpdateUser`];
-/// answers `200` with [`User`].
+/// answers `200` with [`User`], with `ownerless` where the change disabled the
+/// last owner of a galaxy.
 pub const UPDATE: Route = Route::new(Method::Patch, "/api/v1/users/{name}").with_if_match();
 
-/// `DELETE /users/{name}`. `admin`. Answers `204`.
+/// `DELETE /users/{name}`. `admin`. Answers `204`, or `200` with
+/// [`super::galaxies::OwnerlessGalaxies`] where galaxies lost their last owner
+/// with the account.
 pub const DELETE: Route = Route::new(Method::Delete, "/api/v1/users/{name}");
 
 /// The path of one user.
@@ -74,6 +77,11 @@ pub struct User {
     /// answers of a Hub before roles could be changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
+    /// The galaxies that lost their last owner with the change. Present only
+    /// in the answer of the `PATCH` that disabled the account, and only when
+    /// there are such galaxies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownerless: Option<super::galaxies::OwnerlessGalaxies>,
 }
 
 impl std::fmt::Debug for User {
@@ -165,6 +173,7 @@ mod tests {
             updated_at: ts("2026-11-29T12:00:00Z"),
             one_time_password: None,
             permissions: Vec::new(),
+            ownerless: None,
         }
     }
 

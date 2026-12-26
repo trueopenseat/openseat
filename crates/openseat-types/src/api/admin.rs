@@ -4,6 +4,7 @@ use super::meta::ContentMode;
 use super::versions::Program;
 use super::{Method, Route, Timestamp};
 use crate::config::{BackendKind, Protection};
+use crate::galaxies::GalaxyName;
 use crate::id::SpaceName;
 use crate::units::ByteSize;
 use serde::{Deserialize, Serialize};
@@ -119,13 +120,18 @@ pub struct AdminStatus {
     /// may open. They go on running.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uploaded_programs_switched_off: Vec<SpaceName>,
+    /// The galaxies with no enabled account that is an owner itself, by
+    /// name, of those that the caller may open. An administrator gives each
+    /// a new owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ownerless: Vec<GalaxyName>,
     /// The parts of this answer that could not be read: the gate of
     /// `hub.lock` was shut, or the read did not answer in time (C89, C105). Each
     /// is named by its place in the answer (`database`, `versions.uv`,
-    /// `backends`, `warnings`, `uploaded_programs_switched_off`; `backends` also covers the entries the
-    /// database records and the configuration no longer has, which are
-    /// left out); what such a part shows is not
-    /// known, and a warning says why.
+    /// `backends`, `warnings`, `uploaded_programs_switched_off`,
+    /// `ownerless`; `backends` also covers the entries the database records
+    /// and the configuration no longer has, which are left out); what such a
+    /// part shows is not known, and a warning says why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<String>,
 }
@@ -220,6 +226,7 @@ mod tests {
             backends: Vec::new(),
             environments_held: Vec::new(),
             uploaded_programs_switched_off: Vec::new(),
+            ownerless: Vec::new(),
             unknown: Vec::new(),
         };
         round_trip(

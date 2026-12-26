@@ -27,6 +27,10 @@ pub(crate) const LOCK_SESSIONS_OF_USER_TO_DELETE: &str =
     "SELECT id FROM sessions WHERE user_id = $1 ORDER BY id FOR UPDATE";
 /// The guard of a decision that a user owns.
 pub(crate) const LOCK_USER: &str = "SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE";
+/// The guard of `delete_identity`: the user the identity belongs to, who
+/// owns its identities and its memberships.
+pub(crate) const LOCK_USER_OF_IDENTITY: &str = "SELECT 1 FROM users
+    WHERE id = (SELECT user_id FROM identities WHERE id = $1) FOR NO KEY UPDATE";
 /// The guard of `delete_group`.
 pub(crate) const LOCK_GROUP_TO_DELETE: &str = "SELECT 1 FROM groups WHERE id = $1 FOR UPDATE";
 /// The guard of `set_group_members`.
@@ -656,6 +660,7 @@ impl GroupRepo for PgStore {
         &self,
         user: UserId,
         source: &str,
+        identity: IdentityId,
         groups: &[GroupId],
         now: Millis,
     ) -> StoreResult<()> {
@@ -668,6 +673,21 @@ impl GroupRepo for PgStore {
         with_retry!(self, "set_groups_of_user_from", |tx| {
             // The user owns its memberships.
             tx.guard_row(sql(LOCK_USER).bind(&user)).await?;
+            // An identity unlinked since the sign-in read it vouches for
+            // nothing.
+            let linked: i64 = tx
+                .one(
+                    sql("SELECT COUNT(*) AS found FROM identities
+                         WHERE id = $1 AND user_id = $2 AND provider = $3")
+                    .bind(identity.to_string())
+                    .bind(&user)
+                    .bind(source),
+                    |r| get(r, "found"),
+                )
+                .await?;
+            if linked == 0 {
+                return Err(StoreError::Conflict.into());
+            }
             let found: i64 = tx
                 .one(
                     sql("SELECT COUNT(*) AS found FROM groups
@@ -753,11 +773,35 @@ impl GroupRepo for PgStore {
         .await
     }
 
-    async fn delete_identity(&self, id: IdentityId) -> StoreResult<()> {
+    async fn delete_identity(&self, id: IdentityId) -> StoreResult<Vec<String>> {
         with_retry!(self, "delete_identity", |tx| {
-            tx.execute(sql("DELETE FROM identities WHERE id = $1").bind(id.to_string()))
+            // Of two removals at once, the second sees what the first left.
+            tx.guard_row(sql(LOCK_USER_OF_IDENTITY).bind(id.to_string()))
                 .await?;
-            Ok(End::Commit(()))
+            let gone = tx
+                .optional(
+                    sql("DELETE FROM identities WHERE id = $1 RETURNING *").bind(id.to_string()),
+                    identity_from,
+                )
+                .await?;
+            let mut left: Vec<String> = Vec::new();
+            if let Some(gone) = gone {
+                left = tx
+                    .all(
+                        sql("DELETE FROM group_members
+                         WHERE user_id = $1
+                           AND group_id IN (SELECT id FROM groups WHERE source = $2)
+                           AND NOT EXISTS (SELECT 1 FROM identities
+                                           WHERE user_id = $1 AND provider = $2)
+                         RETURNING (SELECT name FROM groups WHERE id = group_id) AS name")
+                        .bind(gone.user_id.to_string())
+                        .bind(&gone.provider),
+                        |r| get(r, "name"),
+                    )
+                    .await?;
+            }
+            left.sort();
+            Ok(End::Commit(left))
         })
     }
 }

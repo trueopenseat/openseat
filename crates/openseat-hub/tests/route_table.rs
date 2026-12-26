@@ -10,12 +10,13 @@ use openseat_hub::api::{self, Ctx, ErrorMark};
 use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_store::model::SpaceRole;
+use openseat_store::repo::{GalaxyRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
     Method, Route, access, addresses, admin, backends, bundles, changes, content_types,
-    deployments, foreign_bundles, groups, hooks, hub_socket, identities, images, instances,
-    integrations, interpreters, logs, mail, nodes, params, rebuilds, roles, runs, schedules,
-    secrets, sources, spaces, tokens, users, variants, versions,
+    deployments, foreign_bundles, galaxies, groups, hooks, hub_socket, identities, images,
+    instances, integrations, interpreters, logs, mail, nodes, params, rebuilds, roles, runs,
+    schedules, secrets, sources, spaces, tokens, users, variants, versions,
 };
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
@@ -282,6 +283,7 @@ fn concrete(template: &str, ids: &Ids) -> String {
         .replace("{secret}", "A_NAME")
         .replace("{value}", "an-alias")
         .replace("{integration}", "nothing-here")
+        .replace("{galaxy}", "analytics")
 }
 
 /// A token of the account that made `token`, with these scopes.
@@ -343,6 +345,7 @@ fn body_for(route: &Route) -> Body {
         (Method::Put, p) if p.ends_with("/access") => r#"{"visibility":"private","rules":[]}"#,
         (Method::Post, p) if p.ends_with("/addresses") => r#"{"value":"app.example.test"}"#,
         (Method::Put, p) if p.ends_with("/notify") => r#"{"url":"https://hooks.example.test/in"}"#,
+        (Method::Put, p) if p.contains("/members/") => r#"{"role":"member"}"#,
         (Method::Put, "/api/v1/users/me/mail") => r#"{"off":true}"#,
         (Method::Post, "/api/v1/admin/mail/test") => r#"{"to":"someone@example.test"}"#,
         _ => "{}",
@@ -688,10 +691,52 @@ async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_wi
     assert_eq!(snapshot(&n.fixture).await, before);
 }
 
+/// The one route of galaxies that needs a server permission.
+const GALAXIES_SERVER_ROUTES: &[Route] = &[galaxies::CREATE];
+
+/// The list, which shows what the caller may open.
+const GALAXIES_ACCOUNT_ROUTES: &[Route] = &[galaxies::LIST];
+
+/// The routes that read one galaxy, and those that change it.
+const GALAXY_READ_ROUTES: &[Route] = &[galaxies::GET, galaxies::MEMBERS, galaxies::EVENTS];
+const GALAXY_WRITE_ROUTES: &[Route] = &[
+    galaxies::UPDATE,
+    galaxies::DELETE,
+    galaxies::PUT_MEMBER,
+    galaxies::DELETE_MEMBER,
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_row_of_the_galaxies_refuses_a_credential_without_its_need() {
+    let n = narrow().await;
+    let app = &n.fixture.app;
+    let auth = &app.auth;
+    let adm = auth
+        .authenticate_bearer(&n.fixture.admin, None)
+        .await
+        .unwrap();
+    let olga = app.store.user_by_name("olga").await.unwrap().unwrap();
+    let new = openseat_auth::galaxies::NewGalaxy {
+        name: "analytics".parse().unwrap(),
+        title: None,
+        description: None,
+        owner: Some(olga.id),
+    };
+    let made = auth.create_galaxy(&adm, new).await.unwrap();
+    all_refuse(&n, &n.admin_read, GALAXIES_SERVER_ROUTES).await;
+    all_refuse(&n, &n.olga_other, GALAXIES_ACCOUNT_ROUTES).await;
+    // The account owns the galaxy; its token gives nothing there.
+    all_refuse(&n, &n.olga_other, GALAXY_READ_ROUTES).await;
+    all_refuse(&n, &n.olga_other, GALAXY_WRITE_ROUTES).await;
+    all_refuse(&n, &n.admin_read, GALAXY_WRITE_ROUTES).await;
+    let left = app.store.galaxy_by_name("analytics").await.unwrap();
+    assert_eq!(left.unwrap(), made);
+}
+
 #[test]
 fn every_space_row_is_in_one_refusal_test() {
     use openseat_hub::api::route_table::{Need, table};
-    let groups: [&[Route]; 9] = [
+    let groups: [&[Route]; 13] = [
         SERVER_ROUTES,
         SERVER_ACCOUNT_ROUTES,
         ACCOUNT_SERVER_ROUTES,
@@ -701,6 +746,10 @@ fn every_space_row_is_in_one_refusal_test() {
         HUB_ROUTES,
         ROLES_SERVER_ROUTES,
         ROLES_ACCOUNT_ROUTES,
+        GALAXIES_SERVER_ROUTES,
+        GALAXIES_ACCOUNT_ROUTES,
+        GALAXY_READ_ROUTES,
+        GALAXY_WRITE_ROUTES,
     ];
     let listed: Vec<&Route> = groups.iter().flat_map(|g| g.iter()).collect();
     for (at, route) in listed.iter().enumerate() {
@@ -719,6 +768,9 @@ fn every_space_row_is_in_one_refusal_test() {
                 Need::Server(_)
                     | Need::Account(_)
                     | Need::Space(_)
+                    | Need::Galaxy(_)
+                    | Need::GalaxySpace(..)
+                    | Need::Offered
                     | Need::OwnerPerson { .. }
                     | Need::OwnerOrServer { .. }
             );

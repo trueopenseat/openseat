@@ -590,12 +590,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .identity_by_subject(provider.id(), &identity.subject)
             .await
             .map_err(db)?;
-        let user = match linked {
-            Some(linked) => store.user(linked.user_id).await.map_err(db)?,
+        let known = match linked {
+            Some(linked) => {
+                let user = store.user(linked.user_id).await.map_err(db)?;
+                user.map(|user| (user, linked.id))
+            }
             None => None,
         };
-        let user = match user {
-            Some(user) if user.disabled => {
+        let (user, by) = match known {
+            Some((user, _)) if user.disabled => {
                 return Err(Error::new(
                     ErrorCode::AuthAccountDisabled,
                     format!(
@@ -604,10 +607,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     ),
                 ));
             }
-            Some(user) => user,
+            Some(known) => known,
             None => self.create_account(provider, identity, client_addr).await?,
         };
-        self.replace_groups(provider, &user, identity, client_addr)
+        self.replace_groups(provider, &user, by, identity, client_addr)
             .await?;
         Ok(user)
     }
@@ -648,7 +651,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         provider: &External,
         identity: &ExternalIdentity,
         client_addr: IpAddr,
-    ) -> Result<User> {
+    ) -> Result<(User, IdentityId)> {
         let allowed = match &provider.config.create_accounts {
             CreateAccounts::Never => false,
             CreateAccounts::Always => true,
@@ -735,16 +738,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "subject": identity.subject,
         });
         self.record(event);
-        Ok(user)
+        Ok((user, link.id))
     }
 
     /// Sets the user's membership of the provider's groups to exactly what
     /// `group_map` yields. Local groups and those of other providers are
-    /// not touched.
+    /// not touched. `by` is the stored identity that signs in: without it,
+    /// unlinked since it was read, the sign-in fails.
     async fn replace_groups(
         &self,
         provider: &External,
         user: &User,
+        by: IdentityId,
         identity: &ExternalIdentity,
         client_addr: IpAddr,
     ) -> Result<()> {
@@ -802,7 +807,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(());
         }
         store
-            .set_groups_of_user_from(user.id, provider.id(), &wanted, now)
+            .set_groups_of_user_from(user.id, provider.id(), by, &wanted, now)
             .await
             .map_err(db)?;
         // Access decided with the old groups must not be served from the
@@ -947,7 +952,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(identity)
     }
 
-    /// Removes a link. Unlinking what is not linked succeeds.
+    /// Removes a link. With the account's last link to a provider, the
+    /// account leaves that provider's groups: nobody vouches for them any
+    /// more. An administrator does not lose `admin` this way by their own act
+    /// (AC-19). Unlinking what is not linked succeeds.
     pub async fn unlink_identity(
         &self,
         actor: &Principal,
@@ -968,14 +976,32 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
         .await?;
         let identities = store.list_identities(user.id).await.map_err(db)?;
-        let Some(found) = identities.into_iter().find(|i| i.id == identity) else {
+        let Some(found) = identities.iter().find(|i| i.id == identity) else {
             return Ok(());
         };
-        store.delete_identity(found.id).await.map_err(db)?;
+        let last = !identities
+            .iter()
+            .any(|i| i.id != found.id && i.provider == found.provider);
+        if last && actor.user.id == user.id && crate::access::holds_admin(&actor.subject()) {
+            let of_provider: Vec<GroupId> = actor
+                .groups
+                .iter()
+                .filter(|g| g.source == found.provider)
+                .map(|g| g.id)
+                .collect();
+            if !self.admin_without(actor, &of_provider) {
+                return Err(Self::lockout_error());
+            }
+        }
+        let left = store.delete_identity(found.id).await.map_err(db)?;
+        // Access decided with those groups must not be served from the
+        // cache.
+        self.inner.cache.invalidate_user(user.id);
         self.record(
             self.event_by("user.identity_unlinked", actor)
                 .detail(json!({
                     "user": user.name, "provider": found.provider, "subject": found.subject,
+                    "groups_left": left,
                 })),
         );
         Ok(())

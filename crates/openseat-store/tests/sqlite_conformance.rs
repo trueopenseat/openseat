@@ -862,6 +862,15 @@ async fn a_backup_holds_the_roles_and_the_access_revision() {
 }
 
 #[tokio::test]
+async fn the_whole_log_is_read_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("hub.db"), 1)
+        .await
+        .unwrap();
+    openseat_store::conformance::crud::all_events_forward(&store.into()).await;
+}
+
+#[tokio::test]
 async fn events_are_read_forward_from_an_id_and_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("hub.db"), 1)

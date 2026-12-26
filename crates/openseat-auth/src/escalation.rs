@@ -736,15 +736,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         ))
     }
 
-    /// Whether the account would still hold `admin` with `group` taken
-    /// away from what it holds (it leaves the group, or the group's role is
+    /// Whether the account would still hold `admin` with `taken` taken
+    /// away from what it holds (it leaves the groups, or a group's role is
     /// not `admin` any more).
-    pub(crate) fn admin_without(&self, actor: &Principal, group: GroupId) -> bool {
+    pub(crate) fn admin_without(&self, actor: &Principal, taken: &[GroupId]) -> bool {
         let groups: Vec<GroupId> = actor
             .groups
             .iter()
             .map(|g| g.id)
-            .filter(|g| *g != group)
+            .filter(|g| !taken.contains(g))
             .collect();
         access::power(&Subject::new(
             actor.user.id,
@@ -757,7 +757,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// DB-37 extended: an account that holds `admin` is not made to leave it
-    /// by its own act (its own role, leaving a group, a group's role).
+    /// by its own act (its own role, leaving a group, a group's role, its last
+    /// identity of a provider whose groups give it).
     pub(crate) fn lockout_error() -> Error {
         Error::new(
             ErrorCode::UserSelfLockout,
@@ -807,7 +808,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // one's own.
         if changed.iter().any(|(id, _)| *id == actor.user.id)
             && crate::access::holds_admin(&actor.subject())
-            && !self.admin_without(actor, group.id)
+            && !self.admin_without(actor, &[group.id])
         {
             return Err(Self::lockout_error());
         }
@@ -910,7 +911,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<()> {
         if crate::access::holds_admin(&actor.subject())
             && actor.groups.iter().any(|g| g.id == group.id)
-            && !self.admin_without(actor, group.id)
+            && !self.admin_without(actor, &[group.id])
         {
             return Err(Self::lockout_error());
         }
@@ -992,7 +993,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             && new.as_ref().is_none_or(|row| row.key != "admin")
             && group.is_some_and(|group| actor.groups.iter().any(|g| g.id == group))
             && crate::access::holds_admin(&actor.subject())
-            && !group.is_some_and(|group| self.admin_without(actor, group));
+            && !group.is_some_and(|group| self.admin_without(actor, &[group]));
         if loses {
             return Err(Self::lockout_error());
         }

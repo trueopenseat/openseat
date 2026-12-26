@@ -359,6 +359,12 @@ macro_rules! cases {
     };
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crud_all_events_forward() {
+    let Some(store) = fresh().await else { return };
+    conformance::crud::all_events_forward(&store.into()).await;
+}
+
 // Cases of `conformance::run`, each on a fresh schema; the two that take
 // an expectation follow, with Postgres's. The list is kept by hand, and
 // some cases of `run` are not in it.
@@ -432,6 +438,8 @@ cases! {
     crud_events => conformance::crud::events,
     crud_groups_and_identities => conformance::crud::groups_and_identities,
     crud_groups_of_a_source => conformance::crud::groups_of_a_source,
+    crud_the_last_identity_takes_its_groups =>
+        conformance::crud::the_last_identity_takes_its_groups,
     crud_provider_records => conformance::crud::provider_records,
     crud_device_codes => conformance::crud::device_codes,
     crud_device_code_starts => conformance::crud::device_code_starts,
@@ -2718,6 +2726,13 @@ async fn call(store: &PgStore, method: &str) {
     if matches!(method, "move_space" | "delete_offer") {
         store.put_offer(&offered).await.unwrap();
     }
+    let by = Identity {
+        provider: LOCAL_SOURCE.to_owned(),
+        ..identity(&owner)
+    };
+    if method == "set_groups_of_user_from" {
+        store.insert_identity(&by).await.unwrap();
+    }
     store.record(true);
     match method {
         "insert_space_in_galaxy" => store
@@ -2804,11 +2819,11 @@ async fn call(store: &PgStore, method: &str) {
             .await
             .unwrap(),
         "set_groups_of_user_from" => store
-            .set_groups_of_user_from(owner.id, LOCAL_SOURCE, &[g.id], NOW)
+            .set_groups_of_user_from(owner.id, LOCAL_SOURCE, by.id, &[g.id], NOW)
             .await
             .unwrap(),
         "insert_identity" => store.insert_identity(&identity(&owner)).await.unwrap(),
-        "delete_identity" => store.delete_identity(IdentityId::new()).await.unwrap(),
+        "delete_identity" => ignore(store.delete_identity(IdentityId::new()).await.unwrap()),
         "insert_token" => store
             .insert_token(&token(&owner, &random_hex()))
             .await
@@ -3359,11 +3374,21 @@ async fn the_group_guards_a_replacement_of_its_members() {
     .await;
 }
 
+/// An identity of the user at `ldap`.
+fn ldap_identity(u: &User) -> Identity {
+    Identity {
+        provider: "ldap".to_owned(),
+        ..identity(u)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_user_guards_its_groups_from_one_source() {
     both_ways(|store, guarded| async move {
         let u = user("u");
         store.insert_user(&u).await.unwrap();
+        let by = ldap_identity(&u);
+        store.insert_identity(&by).await.unwrap();
         let groups: Vec<Group> = ["g1", "g2", "g3"]
             .iter()
             .map(|name| Group {
@@ -3383,8 +3408,14 @@ async fn the_user_guards_its_groups_from_one_source() {
             &store,
             "set_groups_of_user_from",
             Point::BeforeCommit,
-            async move { a.set_groups_of_user_from(u.id, "ldap", &one, NOW).await },
-            async move { b.set_groups_of_user_from(u.id, "ldap", &two, NOW).await },
+            async move {
+                a.set_groups_of_user_from(u.id, "ldap", by.id, &one, NOW)
+                    .await
+            },
+            async move {
+                b.set_groups_of_user_from(u.id, "ldap", by.id, &two, NOW)
+                    .await
+            },
         )
         .await;
         x.unwrap();
@@ -3402,6 +3433,108 @@ async fn the_user_guards_its_groups_from_one_source() {
         } else {
             assert_eq!(of_user.len(), 3);
         }
+    })
+    .await;
+}
+
+/// A sign-in that read its identity, and the unlinking of that identity:
+/// whichever writes first, the account is in none of the groups after both.
+/// Each of the two is let go without its guard while the other is first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_guards_a_sign_in_against_the_removal_of_its_identity() {
+    for unlink_first in [true, false] {
+        both_ways(|store, guarded| async move {
+            let u = user("u");
+            store.insert_user(&u).await.unwrap();
+            let g = Group {
+                source: "ldap".to_owned(),
+                ..group("g")
+            };
+            store.insert_group(&g).await.unwrap();
+            let by = ldap_identity(&u);
+            store.insert_identity(&by).await.unwrap();
+            let (a, b) = (store.clone(), store.clone());
+            let ids = [g.id];
+            let unlink = async move { a.delete_identity(by.id).await.map(drop) };
+            let sign_in = async move {
+                b.set_groups_of_user_from(u.id, "ldap", by.id, &ids, NOW)
+                    .await
+            };
+            let (unlinked, signed_in, waited) = if unlink_first {
+                if !guarded {
+                    store.without_guard("set_groups_of_user_from");
+                }
+                race(
+                    &store,
+                    "delete_identity",
+                    Point::BeforeCommit,
+                    unlink,
+                    sign_in,
+                )
+                .await
+            } else {
+                if !guarded {
+                    store.without_guard("delete_identity");
+                }
+                let method = "set_groups_of_user_from";
+                let (y, x, waited) =
+                    race(&store, method, Point::BeforeCommit, sign_in, unlink).await;
+                (x, y, waited)
+            };
+            unlinked.unwrap();
+            assert_eq!(waited, guarded, "{unlink_first}");
+            let refused = guarded && unlink_first;
+            let answer = if refused {
+                Err(StoreError::Conflict)
+            } else {
+                Ok(())
+            };
+            assert_eq!(signed_in, answer, "{unlink_first} {guarded}");
+            let left = store.list_groups_of_user(u.id).await.unwrap().len();
+            assert_eq!(left, usize::from(!guarded), "{unlink_first}");
+        })
+        .await;
+    }
+}
+
+/// Two identities of one provider removed at once: the second sees that it
+/// is the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_guards_the_removal_of_its_identities() {
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let g = Group {
+            source: "ldap".to_owned(),
+            ..group("g")
+        };
+        store.insert_group(&g).await.unwrap();
+        store.add_group_member(g.id, u.id, NOW).await.unwrap();
+        let identities = [ldap_identity(&u), ldap_identity(&u)];
+        for identity in &identities {
+            store.insert_identity(identity).await.unwrap();
+        }
+        let ids = identities.map(|identity| identity.id);
+        if !guarded {
+            store.without_guard("delete_identity");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (x, y, waited) = race(
+            &store,
+            "delete_identity",
+            Point::BeforeCommit,
+            async move { a.delete_identity(ids[0]).await },
+            async move { b.delete_identity(ids[1]).await },
+        )
+        .await;
+        x.unwrap();
+        y.unwrap();
+        assert!(store.list_identities(u.id).await.unwrap().is_empty());
+        let left = store.list_groups_of_user(u.id).await.unwrap().len();
+        assert_eq!(waited, guarded);
+        // Without the guard each saw the other's identity, and the
+        // membership stayed.
+        assert_eq!(left, usize::from(!guarded));
     })
     .await;
 }

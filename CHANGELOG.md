@@ -210,6 +210,14 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
+- Galaxies have an API: `/galaxies`, their members and their events. Each
+  route needs a permission held in that galaxy; who may not open a galaxy
+  is told that there is none. `GET /roles` lists the galaxy roles after the
+  others, and `POST`, `PATCH` and `DELETE /roles` and the reviews of the
+  dashboard take them. `PATCH` and `DELETE /users/{name}` say which galaxies
+  an account left without an owner (the delete then answers `200` in place
+  of `204`), and `openseat admin status` lists such galaxies. No space and
+  no alias may begin with the name of a galaxy and `--`.
 - A build from before this one never runs beside a newer one, so an
   installation that has such a build stops all its nodes for the upgrade.
   In a cluster with nodes of two releases, the older node answers a space

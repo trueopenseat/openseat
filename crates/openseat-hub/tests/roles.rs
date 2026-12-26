@@ -285,6 +285,10 @@ async fn the_catalogue_and_the_roles_are_read_by_any_account() {
             ("space", "collaborator"),
             ("space", "owner"),
             ("space", "viewer"),
+            ("galaxy", "admin"),
+            ("galaxy", "member"),
+            ("galaxy", "owner"),
+            ("galaxy", "publisher"),
         ]
         .map(|(k, n)| (k.to_owned(), n.to_owned()))
     );
@@ -722,25 +726,25 @@ async fn a_put_that_changes_nothing_is_refused_on_a_stale_revision() {
     );
 }
 
-/// The galaxy roles are stored and not listed yet: a program that knows two
-/// kinds would find `admin` twice. GX1: B6 shows them, and removes this
-/// test.
+/// The galaxy roles come last: a program that knows two kinds and takes the
+/// first `admin` finds the server's, as it always did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_galaxy_role_is_listed_yet() {
+async fn the_galaxy_roles_are_listed_after_the_others() {
     let f = fixture().await;
     let stored = f.app.store.list_roles().await.unwrap();
     let kind = openseat_types::permissions::RoleKind::Galaxy;
     assert_eq!(stored.iter().filter(|r| r.kind == kind).count(), 4);
     let listed = get(&f, "/api/v1/roles", &f.admin).await.json();
     let items = listed["items"].as_array().unwrap();
-    assert_eq!(items.len(), 6, "{listed}");
-    assert!(items.iter().all(|r| r["kind"] != "galaxy"), "{listed}");
+    assert_eq!(items.len(), 10, "{listed}");
+    let first = items.iter().position(|r| r["kind"] == "galaxy");
+    assert_eq!(first, Some(6), "{listed}");
     let asked = get(&f, "/api/v1/roles?kind=galaxy", &f.admin).await;
     assert_eq!(asked.outcome(), (200, None));
-    assert_eq!(asked.json()["items"], serde_json::json!([]));
+    assert_eq!(asked.json()["items"].as_array().unwrap(), &items[6..]);
 }
 
-/// GX1: a galaxy's rule cannot be ended yet, and a space role takes no
+/// GX1: a galaxy's rule cannot be ended yet, and only a galaxy role takes a
 /// `space_role`. Each is refused by name, not passed over, and nothing is
 /// written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
