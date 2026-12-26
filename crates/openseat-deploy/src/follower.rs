@@ -489,7 +489,6 @@ impl<S: Store + 'static> Deployer<S> {
                 tried.space_id,
                 fetched.bundle,
                 tried.set_by,
-                false,
                 Some(DeploymentSource {
                     repository: tried.repository.clone(),
                     git_ref: tried.git_ref.clone(),

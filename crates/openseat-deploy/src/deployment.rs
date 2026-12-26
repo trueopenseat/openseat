@@ -524,14 +524,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// deployment of an upload stops the space's following
     /// (`superseded`). One that following started is created only while
     /// the source is still followed by `user` with this commit as the one
-    /// tried; otherwise `source.changed`. `owner` is the space's when
-    /// `user` was found to be one that may deploy there.
+    /// tried; otherwise `source.changed`. It waits for no other. `owner` is
+    /// the space's when `user` was found to be one that may deploy there.
     pub(crate) async fn create_deployment_with(
         &self,
         space_id: SpaceId,
         bundle_id: BundleId,
         user: UserId,
-        wait: bool,
         source: Option<openseat_store::model::DeploymentSource>,
         trigger: DeploymentTrigger,
         owner: Owner,
@@ -540,7 +539,7 @@ impl<S: Store + 'static> Deployer<S> {
             space_id,
             DeployFrom::Bundle(bundle_id),
             user,
-            wait,
+            false,
             source,
             trigger,
             false,
