@@ -41,9 +41,9 @@ use openseat_store::postgres::{
     Fault, Migrations, Password, PgSettings, PgStore, Point, TlsMode, UNIQUE_KEYS,
 };
 use openseat_store::repo::{
-    DashboardRepo, EnvironmentRepo, EventRepo, GalaxyRepo, GroupRepo, HostAccountRepo, LeaseRepo,
-    ProviderRepo, RemoteRepo, ReviewRepo, RoleRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError,
-    TokenRepo, UserRepo, VariantRepo,
+    BackendRepo, DashboardRepo, EnvironmentRepo, EventRepo, GalaxyRepo, GroupRepo, HostAccountRepo,
+    LeaseRepo, ProviderRepo, RemoteRepo, ReviewRepo, RoleRepo, SamlRepo, SessionRepo, SpaceRepo,
+    StoreError, TokenRepo, UserRepo, VariantRepo, VolumeRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::testing_galaxies::UNDO_ON_POSTGRES;
@@ -421,6 +421,34 @@ cases! {
         conformance::races::a_galaxy_is_not_deleted_under_a_new_space,
     races_an_offer_is_accepted_once =>
         conformance::races::an_offer_is_accepted_once,
+    races_two_writers_at_once_are_one =>
+        conformance::races::two_writers_at_once_are_one,
+    races_a_volume_deleted_while_it_is_mounted =>
+        conformance::races::a_volume_deleted_while_it_is_mounted,
+    races_quotas_together_never_pass_the_bound =>
+        conformance::races::quotas_together_never_pass_the_bound,
+    races_volumes_made_at_once_share_no_group =>
+        conformance::races::volumes_made_at_once_share_no_group,
+    volumes_a_volume_goes_only_through_its_states =>
+        conformance::volumes::a_volume_goes_only_through_its_states,
+    volumes_a_volume_is_held_for_its_time =>
+        conformance::volumes::a_volume_is_held_for_its_time,
+    volumes_a_volume_is_stored_as_it_was_asked =>
+        conformance::volumes::a_volume_is_stored_as_it_was_asked,
+    volumes_bounds_and_room_hold =>
+        conformance::volumes::bounds_and_room_hold,
+    volumes_a_group_and_a_project_are_of_one_volume =>
+        conformance::volumes::a_group_and_a_project_are_of_one_volume,
+    volumes_one_writer_unless_they_are_shared =>
+        conformance::volumes::one_writer_unless_they_are_shared,
+    volumes_a_mount_needs_its_galaxy_and_its_backend =>
+        conformance::volumes::a_mount_needs_its_galaxy_and_its_backend,
+    volumes_a_space_has_eight_mounts_at_paths_of_their_own =>
+        conformance::volumes::a_space_has_eight_mounts_at_paths_of_their_own,
+    volumes_a_volume_in_use_stays =>
+        conformance::volumes::a_volume_in_use_stays,
+    volumes_a_hard_quota_is_never_over =>
+        conformance::volumes::a_hard_quota_is_never_over,
     roles_a_space_s_access_is_written_together =>
         conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
@@ -2394,6 +2422,15 @@ const WRITE_METHODS: &[&str] = &[
     "move_space",
     "put_offer",
     "delete_offer",
+    "insert_volume",
+    "allocate_volume_group",
+    "step_volume",
+    "resize_volume",
+    "set_shared_writers",
+    "delete_volume",
+    "restore_volume",
+    "put_mount",
+    "delete_mount",
     "add_group_member",
     "remove_group_member",
     "set_group_members",
@@ -2657,12 +2694,124 @@ const WRITES_OF_A_GALAXY: &[&str] = &[
     "delete_offer",
 ];
 
+/// The writes of a galaxy's volume, and of its mount in a space.
+const WRITES_OF_A_VOLUME: &[&str] = &[
+    "insert_volume",
+    "allocate_volume_group",
+    "step_volume",
+    "resize_volume",
+    "set_shared_writers",
+    "delete_volume",
+    "restore_volume",
+    "put_mount",
+    "delete_mount",
+];
+
+/// Calls a write of [`WRITES_OF_A_VOLUME`] once, on rows it makes first.
+async fn call_of_a_volume(store: &PgStore, method: &str, owner: &User) {
+    use openseat_store::model::{QuotaMethod, Volume, VolumeMountRow, VolumeState, VolumeStep};
+    let mut gx = conformance::galaxy(&format!("g{}", &random_hex()[..12]));
+    gx.bounds.volume_quota = 100;
+    let gown = conformance::galaxy_member(
+        &gx,
+        openseat_store::model::Principal::User(owner.id),
+        "owner",
+    );
+    store.insert_galaxy(&gx, &gown, 1000).await.unwrap();
+    let volume = Volume {
+        id: openseat_types::id::VolumeId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        galaxy_id: gx.id,
+        name: "data".to_owned(),
+        kind: "podman".to_owned(),
+        backend: Some("gpu".to_owned()),
+        quota_bytes: 10,
+        method: QuotaMethod::Measured,
+        shared_writers: false,
+        state: VolumeState::Creating,
+        group_id: None,
+        project_id: None,
+        used_bytes: None,
+        unshared_files: None,
+        measured_at: None,
+        delete_after: None,
+    };
+    let id = volume.id;
+    let made = VolumeStep::Made {
+        group_id: None,
+        project_id: None,
+    };
+    if method != "insert_volume" {
+        store.insert_volume(&volume, None).await.unwrap();
+    }
+    if !matches!(
+        method,
+        "insert_volume" | "allocate_volume_group" | "step_volume"
+    ) {
+        store
+            .step_volume(id, VolumeState::Creating, made, NOW)
+            .await
+            .unwrap();
+    }
+    if method == "restore_volume" {
+        store.delete_volume(id, 2, NOW + 9, NOW).await.unwrap();
+    }
+    let mut space = conformance::space(&format!("s{}", &random_hex()[..12]), owner);
+    space.owner = openseat_store::model::Owner::Galaxy(gx.id);
+    let mount = VolumeMountRow {
+        volume_id: id,
+        space_id: space.id,
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        path: "/mnt/data".to_owned(),
+        read_only: false,
+    };
+    if matches!(method, "put_mount" | "delete_mount") {
+        store
+            .insert_space_in_galaxy(&space, owner.id)
+            .await
+            .unwrap();
+        let backends = [("gpu".to_owned(), "podman".to_owned())];
+        store.sync_backends(&backends, NOW).await.unwrap();
+        store.record_space_backend(space.id, "gpu").await.unwrap();
+    }
+    if method == "delete_mount" {
+        store.put_mount(&mount, 1).await.unwrap();
+    }
+    store.record(true);
+    match method {
+        "insert_volume" => store.insert_volume(&volume, None).await.unwrap(),
+        "allocate_volume_group" => {
+            ignore(store.allocate_volume_group(id, 70, 79).await.unwrap());
+        }
+        "step_volume" => ignore(
+            store
+                .step_volume(id, VolumeState::Creating, made, NOW)
+                .await
+                .unwrap(),
+        ),
+        "resize_volume" => ignore(store.resize_volume(id, 2, 20, None, NOW).await.unwrap()),
+        "set_shared_writers" => ignore(store.set_shared_writers(id, 2, true, NOW).await.unwrap()),
+        "delete_volume" => ignore(store.delete_volume(id, 2, NOW + 9, NOW).await.unwrap()),
+        "restore_volume" => ignore(store.restore_volume(id, 3, NOW).await.unwrap()),
+        "put_mount" => ignore(store.put_mount(&mount, 1).await.unwrap()),
+        "delete_mount" => ignore(store.delete_mount(id, space.id, 2, NOW).await.unwrap()),
+        other => panic!("no write of a volume: {other}"),
+    }
+}
+
 /// Calls `method` once, on rows it makes first.
 async fn call(store: &PgStore, method: &str) {
     let owner = user(&format!("owner-{}", random_hex()));
     // The fixtures are written with recording off.
     store.record(false);
     store.insert_user(&owner).await.unwrap();
+    if WRITES_OF_A_VOLUME.contains(&method) {
+        return Box::pin(call_of_a_volume(store, method, &owner)).await;
+    }
     let g = group(&format!("group-{}", random_hex()));
     store.insert_group(&g).await.unwrap();
     let s = session(&owner, &random_hex());
@@ -5833,6 +5982,16 @@ async fn a_grant_for_a_galaxys_space_has_its_control_revision() {
     let store = openseat_store::HubStore::from(store);
     Box::pin(conformance::galaxies::a_grant_for_a_galaxys_space_has_its_control_revision(&store))
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_of_a_newer_release_is_left() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::volumes::a_volume_of_a_newer_release_is_left(
+        &store,
+    ))
+    .await;
 }
 
 /// Each of the two changes of an account waits, where it disables the

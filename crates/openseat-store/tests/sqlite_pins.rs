@@ -392,6 +392,11 @@ const PINS: &[(&str, usize, &str)] = &[
         23,
         "431133837a07f0dbedb1336b5c59e190b1eb40cc9b536a985f596a229cb10b2c",
     ),
+    (
+        "src/sqlite/volumes.rs",
+        17,
+        "786e30af7ef2937f6f525f5ca44eabda8725b5bd5961eedfd121228e164d1f32",
+    ),
 ];
 
 /// The words that make a text of the source SQL.

@@ -47,8 +47,9 @@ use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
+use crate::model::{Volume, VolumeMountRow, VolumeStep};
 use openseat_types::api::backends::BackendState;
-use openseat_types::api::galaxies::GalaxyCounts;
+use openseat_types::api::galaxies::{GalaxyCounts, VolumeState};
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
@@ -57,7 +58,7 @@ use openseat_types::galaxies::GalaxyName;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
     ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId,
-    OutputId, RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
+    OutputId, RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId, VolumeId,
 };
 use openseat_types::permissions::RoleKind;
 use openseat_types::{Error, ErrorCode};
@@ -129,6 +130,12 @@ pub enum StoreError {
     OwnerAttachments(Vec<String>),
     /// The offer is past its time (galaxies, GX-18). Nothing is written.
     Expired,
+    /// The quotas of all volumes would be more than the file system that
+    /// holds them (galaxies, GX-67). Nothing is written.
+    NoRoom,
+    /// Another space mounts the volume to write, and its writers are not
+    /// shared (galaxies, GX-24). Nothing is written.
+    WriterTaken,
 }
 
 /// How the text of `Unavailable` begins for a stored value that does not
@@ -207,6 +214,13 @@ impl fmt::Display for StoreError {
                 names.join(", ")
             ),
             StoreError::Expired => f.write_str("the offer has expired; ask for a new one"),
+            StoreError::NoRoom => f.write_str(
+                "the quotas of all volumes together would be more than their file system holds",
+            ),
+            StoreError::WriterTaken => f.write_str(
+                "another space mounts the volume to write; mount it read-only, or let the volume \
+                 have shared writers",
+            ),
         }
     }
 }
@@ -327,6 +341,8 @@ impl From<StoreError> for Error {
             StoreError::AtLimit { .. } => ErrorCode::GalaxyAtLimit,
             StoreError::OwnerAttachments(_) => ErrorCode::GalaxyOwnerAttachment,
             StoreError::Expired => ErrorCode::OfferExpired,
+            StoreError::NoRoom => ErrorCode::VolumeNoRoom,
+            StoreError::WriterTaken => ErrorCode::VolumeWriterTaken,
         };
         Error::new(code, e.to_string())
     }
@@ -3448,7 +3464,9 @@ pub trait BackendRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<String>> + Send;
     /// Moves a space from `from` to `to`. [`StoreError::Conflict`] when its
     /// backend is not `from`, [`StoreError::NotFound`] when it does not
-    /// exist.
+    /// exist, and [`StoreError::Invalid`] when it mounts a volume that `to`
+    /// does not keep: one of another kind, or of another `podman` backend
+    /// (GX-24).
     fn set_space_backend(
         &self,
         space: SpaceId,
@@ -3461,7 +3479,8 @@ pub trait BackendRepo: Send + Sync {
     /// [`StoreError::Conflict`] when the space's backend is not `from`, or
     /// when its revision is not the one given; [`StoreError::NotFound`]
     /// when the space does not exist. The backend is checked first: a
-    /// space on another backend is `Conflict` whatever its revision.
+    /// space on another backend is `Conflict` whatever its revision. A space
+    /// with mounts is refused as in [`BackendRepo::set_space_backend`].
     ///
     /// It never runs beside a deployment's activation of the same space,
     /// another move's, or a delete of the space: each waits for the other
@@ -3961,6 +3980,158 @@ pub trait GalaxyRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<SpaceOffer>>> + Send;
 }
 
+/// The volumes of galaxies, and the spaces that mount them (§5 of the design
+/// of galaxies).
+///
+/// A volume counts in its galaxy, with its quota and its name, for as long as
+/// it has a row, whatever its state. A state that a newer release wrote reads
+/// as unknown, and every change of such a volume is
+/// [`StoreError::Conflict`].
+///
+/// Where a method says that something changed since it was read, or that a
+/// step does not go with the state, the answer is [`StoreError::Conflict`];
+/// for a volume or a space that does not exist it is
+/// [`StoreError::NotFound`].
+pub trait VolumeRepo: Send + Sync {
+    /// Stores a volume in state `creating`; [`StoreError::Invalid`] for a
+    /// row that is not that of a new volume. `room` is the size of the file
+    /// system of all volumes, when it is known.
+    ///
+    /// [`StoreError::NotFound`] without the galaxy, [`StoreError::AtLimit`]
+    /// at its `max_volumes`, or the 100 of GX-68, and above its
+    /// `volume_quota`, [`StoreError::NoRoom`] when the quotas of all volumes
+    /// and this one are more than `room`, and [`StoreError::NameTaken`] for
+    /// the name of another of the galaxy's. Decided under the galaxy's lock
+    /// and one for all volumes.
+    fn insert_volume(
+        &self,
+        volume: &Volume,
+        room: Option<u64>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// For a volume of the kind `podman` that is `creating`: stores and
+    /// answers the lowest id of `first` to `last` that no volume of the same
+    /// backend has; `None` when all are taken. A volume that has a group
+    /// keeps it, and it is the answer, whatever the range.
+    /// [`StoreError::Invalid`] for another kind.
+    fn allocate_volume_group(
+        &self,
+        id: VolumeId,
+        first: u32,
+        last: u32,
+    ) -> impl Future<Output = StoreResult<Option<u32>>> + Send;
+    fn volume(&self, id: VolumeId) -> impl Future<Output = StoreResult<Option<Volume>>> + Send;
+    fn volume_by_name(
+        &self,
+        galaxy: GalaxyId,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<Volume>>> + Send;
+    /// The volumes of a galaxy, by name.
+    fn volumes_of(&self, galaxy: GalaxyId)
+    -> impl Future<Output = StoreResult<Vec<Volume>>> + Send;
+    /// The volumes of every galaxy in one of these states, the oldest first.
+    /// [`VolumeState::Unknown`] finds none.
+    fn volumes_in(
+        &self,
+        states: &[VolumeState],
+    ) -> impl Future<Output = StoreResult<Vec<Volume>>> + Send;
+    /// Takes one step from the state read, and answers the row as stored, or
+    /// as it was when the step removes it. [`StoreError::Conflict`] when the
+    /// volume is in another state, and for a step that the figure of §5 does
+    /// not have; a volume that is `deleting` is removed only once `now` has
+    /// reached its `delete_after`.
+    ///
+    /// The group and the project that a volume was made with are its alone:
+    /// `Made` with the group of another volume of the kind (for `podman`, of
+    /// the backend), with the project of any other volume, or with another
+    /// group than the one allocated is [`StoreError::Conflict`] too, and the
+    /// volume stays `creating`.
+    ///
+    /// A measurement that leaves the state as it was leaves the revision.
+    fn step_volume(
+        &self,
+        id: VolumeId,
+        from: VolumeState,
+        step: VolumeStep,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Volume>> + Send;
+    /// Gives a volume that is `ready` or `over_quota` another quota, a lower
+    /// one only while it is `ready`. A higher one is refused as in
+    /// [`VolumeRepo::insert_volume`], counted with the difference; a lower
+    /// one never is.
+    fn resize_volume(
+        &self,
+        id: VolumeId,
+        revision: i64,
+        quota: u64,
+        room: Option<u64>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Volume>> + Send;
+    /// Lets several spaces mount a volume to write, or one alone:
+    /// [`StoreError::Conflict`] to turn it off while two do.
+    fn set_shared_writers(
+        &self,
+        id: VolumeId,
+        revision: i64,
+        on: bool,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Volume>> + Send;
+    /// Makes a volume `deleting` until `delete_after`; its data stays until
+    /// then. [`StoreError::InUse`] while a space mounts it.
+    fn delete_volume(
+        &self,
+        id: VolumeId,
+        revision: i64,
+        delete_after: Millis,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Volume>> + Send;
+    /// Makes a volume that is `deleting` `ready` again, before its
+    /// `delete_after`.
+    fn restore_volume(
+        &self,
+        id: VolumeId,
+        revision: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Volume>> + Send;
+    /// Mounts a volume in a space, or changes the path and the mode of the
+    /// mount it has, and answers the space with its next revision; its
+    /// `wanted` number rises. `mount.updated_at` is the moment of the write.
+    /// The mount it has already writes nothing. Whether the path is one a
+    /// volume may have is the caller's to ask.
+    ///
+    /// [`StoreError::Conflict`] when the space changed since it was read,
+    /// when the volume is not `ready`, and for one that begins to write
+    /// while it is `over_quota`; [`StoreError::Invalid`] when the space is
+    /// not of the volume's galaxy, or not on its backend;
+    /// [`StoreError::WriterTaken`] when another space writes and the writers
+    /// are not shared; [`StoreError::TooMany`] for a ninth mount of the
+    /// space; [`StoreError::NameTaken`] for the path of another.
+    fn put_mount(
+        &self,
+        mount: &VolumeMountRow,
+        space_revision: i64,
+    ) -> impl Future<Output = StoreResult<Space>> + Send;
+    /// Ends a mount, whatever the state of the volume, and answers the space
+    /// as [`VolumeRepo::put_mount`] does. [`StoreError::NotFound`] when the
+    /// space does not mount the volume.
+    fn delete_mount(
+        &self,
+        volume: VolumeId,
+        space: SpaceId,
+        space_revision: i64,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Space>> + Send;
+    /// The mounts of a space with their volumes, by path.
+    fn mounts_of_space(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<(VolumeMountRow, Volume)>>> + Send;
+    /// The mounts of a volume, by space.
+    fn mounts_of_volume(
+        &self,
+        volume: VolumeId,
+    ) -> impl Future<Output = StoreResult<Vec<VolumeMountRow>>> + Send;
+}
+
 /// Everything a database implementation provides.
 pub trait Store:
     UserRepo
@@ -3996,6 +4167,7 @@ pub trait Store:
     + PlacementRepo
     + RemoteRepo
     + GalaxyRepo
+    + VolumeRepo
 {
 }
 
@@ -4033,6 +4205,7 @@ impl<T> Store for T where
         + PlacementRepo
         + RemoteRepo
         + GalaxyRepo
+        + VolumeRepo
 {
 }
 
@@ -4077,6 +4250,10 @@ mod tests {
         assert!(e.message.contains("github, gitlab"), "{e}");
         let e = Error::from(StoreError::Expired);
         assert_eq!(e.code.as_str(), "offer.expired");
+        let e = Error::from(StoreError::NoRoom);
+        assert_eq!(e.code.as_str(), "volume.no_room");
+        let e = Error::from(StoreError::WriterTaken);
+        assert_eq!(e.code.as_str(), "volume.writer_taken");
     }
 
     #[test]

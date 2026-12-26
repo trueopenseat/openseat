@@ -4,6 +4,7 @@ use crate::repo::StoreError;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::deployments::DeploymentTrigger;
+pub use openseat_types::api::galaxies::{QuotaMethod, VolumeState};
 use openseat_types::api::hooks::{HookKind, NotifyCap, NotifyOn, NotifySuspended};
 use openseat_types::api::hub_socket::AttachedAs;
 pub use openseat_types::api::images::ImageState;
@@ -12,7 +13,9 @@ use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
 use openseat_types::api::tokens::TokenForm;
-use openseat_types::galaxies::{GalaxyBounds, GalaxyName, GalaxySettings, OwnerKind};
+use openseat_types::galaxies::{
+    GalaxyBounds, GalaxyName, GalaxySettings, MAX_GALAXY_VOLUMES, MAX_SPACE_MOUNTS, OwnerKind,
+};
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId,
     ForeignBundleId, GalaxyId, GalaxyMemberId, GrantId, GroupId, HookId, InstanceId, IntegrationId,
@@ -634,16 +637,383 @@ pub struct Volume {
     /// The name of the backend, for the kind `podman`. `None` otherwise.
     pub backend: Option<String>,
     pub quota_bytes: i64,
-    /// How the quota is kept: `hard` or `measured`.
-    pub method: String,
+    /// How the quota is kept.
+    pub method: QuotaMethod,
     pub shared_writers: bool,
-    pub state: String,
+    pub state: VolumeState,
     pub group_id: Option<i64>,
     pub project_id: Option<i64>,
     pub used_bytes: Option<i64>,
     pub unshared_files: Option<i64>,
     pub measured_at: Option<Millis>,
+    /// Until this moment a volume that is `deleting` can be restored.
     pub delete_after: Option<Millis>,
+}
+
+/// One step of a volume that the Hub takes by itself (§5 of the design). The
+/// steps that a person asks for are methods of
+/// [`crate::repo::VolumeRepo`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeStep {
+    /// From `creating` to `ready`: the backend made the tree, with this
+    /// group and this project.
+    Made {
+        group_id: Option<u32>,
+        project_id: Option<u32>,
+    },
+    /// From `creating` to no row: the backend could not make the tree.
+    Failed,
+    /// Between `ready` and `over_quota`: what a scan found. A volume of a
+    /// measured quota is over it when it holds more, and when what it holds
+    /// cannot be measured (`used_bytes` is `None`). A hard one stays `ready`.
+    Measured {
+        used_bytes: Option<u64>,
+        unshared_files: Option<u64>,
+    },
+    /// From `deleting` to `removing`, once the hold is over.
+    Remove,
+    /// From `removing` to no row: the tree is gone.
+    Removed,
+}
+
+/// The text of a volume's state; `None` for one this release does not know.
+pub fn volume_state_text(state: VolumeState) -> Option<&'static str> {
+    match state {
+        VolumeState::Creating => Some("creating"),
+        VolumeState::Ready => Some("ready"),
+        VolumeState::OverQuota => Some("over_quota"),
+        VolumeState::Deleting => Some("deleting"),
+        VolumeState::Removing => Some("removing"),
+        VolumeState::Unknown => None,
+    }
+}
+
+/// The state of a volume, from its text. A text of a newer release is
+/// [`VolumeState::Unknown`], and no write changes such a volume.
+pub(crate) fn volume_state(text: &str) -> Option<VolumeState> {
+    let all = [
+        VolumeState::Creating,
+        VolumeState::Ready,
+        VolumeState::OverQuota,
+        VolumeState::Deleting,
+        VolumeState::Removing,
+    ];
+    let found = all
+        .into_iter()
+        .find(|s| volume_state_text(*s) == Some(text));
+    Some(found.unwrap_or(VolumeState::Unknown))
+}
+
+/// The text of a quota's method; `None` for one this release does not know.
+pub(crate) fn quota_method_text(method: QuotaMethod) -> Option<&'static str> {
+    match method {
+        QuotaMethod::Hard => Some("hard"),
+        QuotaMethod::Measured => Some("measured"),
+        QuotaMethod::Unknown => None,
+    }
+}
+
+/// The method of a quota, from its text, as [`volume_state`] reads a state.
+pub(crate) fn quota_method(text: &str) -> Option<QuotaMethod> {
+    Some(match text {
+        "hard" => QuotaMethod::Hard,
+        "measured" => QuotaMethod::Measured,
+        _ => QuotaMethod::Unknown,
+    })
+}
+
+/// Why a mount is refused in a space that is not of the volume's galaxy.
+pub const VOLUME_OF_ANOTHER_GALAXY: &str =
+    "a volume is mounted only in the spaces of the galaxy that has it";
+/// Why a mount is refused in a space on another backend, and another backend
+/// to a space with mounts (GX-24).
+pub const VOLUME_ON_ANOTHER_BACKEND: &str = "a volume is mounted only in a space on the backend that keeps it: one of the same kind, and \
+     for `podman` the same one";
+/// Why a mount is refused in a space that has no backend yet.
+pub const VOLUME_BEFORE_A_BACKEND: &str =
+    "a volume is mounted only in a space that has a backend, which its first deployment gives it";
+const VOLUME_AS_ASKED: &str = "a new volume is `creating`, of the kind `process`, `systemd` or `podman` (with the name of \
+     its backend, which the others do not have), with a quota above 0 and a method, and nothing \
+     is known of its tree";
+const VOLUME_WITHOUT_ALLOCATION: &str =
+    "only a volume of the kind `podman` gets its group from the store";
+
+/// A number of the database's, which holds none above `i64::MAX`.
+fn stored_number(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// A quota as it is stored.
+fn stored_quota(bytes: u64) -> Result<i64, StoreError> {
+    match i64::try_from(bytes) {
+        Ok(bytes) if bytes > 0 => Ok(bytes),
+        _ => Err(StoreError::Invalid(
+            "the quota of a volume is above 0 and below 8 EiB",
+        )),
+    }
+}
+
+/// What the volumes have now, read under the guard of all volumes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VolumeSums {
+    /// How many volumes the galaxy has, of any state.
+    pub count: i64,
+    /// The quotas of the galaxy's volumes together.
+    pub galaxy: i64,
+    /// The quotas of all volumes together.
+    pub all: i64,
+}
+
+impl VolumeSums {
+    /// Refuses one more volume with `quota` (GX-49, GX-67, GX-68).
+    pub(crate) fn refuse_more(
+        &self,
+        galaxy: &Galaxy,
+        quota: i64,
+        room: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let max = galaxy.bounds.max_volumes.min(MAX_GALAXY_VOLUMES);
+        if self.count >= i64::from(max) {
+            return Err(StoreError::AtLimit {
+                bound: "max_volumes",
+                max: u64::from(max),
+            });
+        }
+        self.refuse_growth(galaxy, quota, room)
+    }
+
+    /// Refuses `more` bytes of quotas in the galaxy and on the disk. The sum
+    /// of all quotas stays a number the database can hold.
+    pub(crate) fn refuse_growth(
+        &self,
+        galaxy: &Galaxy,
+        more: i64,
+        room: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let with = |held: i64| i128::from(held) + i128::from(more);
+        let max = galaxy.bounds.volume_quota;
+        if with(self.galaxy) > i128::from(max) {
+            return Err(StoreError::AtLimit {
+                bound: "volume_quota",
+                max,
+            });
+        }
+        let room = stored_number(room.unwrap_or(u64::MAX));
+        if with(self.all) > i128::from(room) {
+            return Err(StoreError::NoRoom);
+        }
+        Ok(())
+    }
+}
+
+impl Volume {
+    /// Refuses a new row that is not that of a volume to be made.
+    pub(crate) fn refuse_not_new(&self) -> Result<(), StoreError> {
+        let placed = match self.kind.as_str() {
+            "process" | "systemd" => self.backend.is_none(),
+            "podman" => self.backend.is_some(),
+            _ => false,
+        };
+        let bare = self.group_id.is_none()
+            && self.project_id.is_none()
+            && self.used_bytes.is_none()
+            && self.unshared_files.is_none()
+            && self.measured_at.is_none()
+            && self.delete_after.is_none();
+        if placed
+            && bare
+            && self.state == VolumeState::Creating
+            && self.method != QuotaMethod::Unknown
+            && self.quota_bytes > 0
+        {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid(VOLUME_AS_ASKED))
+        }
+    }
+
+    /// The row after a change at `now`.
+    fn changed(mut self, now: Millis) -> Volume {
+        self.updated_at = now;
+        self.revision += 1;
+        self
+    }
+
+    /// Whether spaces can use it.
+    fn in_use_state(&self) -> bool {
+        matches!(self.state, VolumeState::Ready | VolumeState::OverQuota)
+    }
+
+    /// The row after a step from the state `from`, or `None` when the step
+    /// removes it. [`StoreError::Conflict`] for a step that the figure of §5
+    /// does not have.
+    pub(crate) fn stepped(
+        mut self,
+        from: VolumeState,
+        step: VolumeStep,
+        now: Millis,
+    ) -> Result<Option<Volume>, StoreError> {
+        if self.state != from {
+            return Err(StoreError::Conflict);
+        }
+        match (from, step) {
+            (
+                VolumeState::Creating,
+                VolumeStep::Made {
+                    group_id,
+                    project_id,
+                },
+            ) => {
+                // The backend made it with the group that was allocated.
+                let group = group_id.map(i64::from);
+                if self.group_id.is_some() && group.is_some() && self.group_id != group {
+                    return Err(StoreError::Conflict);
+                }
+                self.group_id = self.group_id.or(group);
+                self.project_id = project_id.map(i64::from);
+                self.state = VolumeState::Ready;
+                Ok(Some(self.changed(now)))
+            }
+            (VolumeState::Creating, VolumeStep::Failed)
+            | (VolumeState::Removing, VolumeStep::Removed) => Ok(None),
+            (
+                VolumeState::Ready | VolumeState::OverQuota,
+                VolumeStep::Measured {
+                    used_bytes,
+                    unshared_files,
+                },
+            ) => {
+                self.used_bytes = used_bytes.map(stored_number);
+                self.unshared_files = unshared_files.map(stored_number);
+                self.measured_at = Some(now);
+                let over = self.used_bytes.is_none_or(|used| used > self.quota_bytes);
+                self.state = if self.method != QuotaMethod::Hard && over {
+                    VolumeState::OverQuota
+                } else {
+                    VolumeState::Ready
+                };
+                // A scan that finds the state as it was does not change what
+                // a person read.
+                Ok(Some(if self.state == from {
+                    self
+                } else {
+                    self.changed(now)
+                }))
+            }
+            (VolumeState::Deleting, VolumeStep::Remove) if !self.held(now) => {
+                self.state = VolumeState::Removing;
+                Ok(Some(self.changed(now)))
+            }
+            _ => Err(StoreError::Conflict),
+        }
+    }
+
+    /// Whether a deleted volume can still be restored at `now`.
+    fn held(&self, now: Millis) -> bool {
+        self.delete_after.is_some_and(|until| until > now)
+    }
+
+    /// The row with another quota, and by how many bytes that is more.
+    pub(crate) fn resized(
+        mut self,
+        revision: i64,
+        quota: u64,
+        now: Millis,
+    ) -> Result<(Volume, i64), StoreError> {
+        let quota = stored_quota(quota)?;
+        let more = quota - self.quota_bytes;
+        let lowered_while_over = more < 0 && self.state == VolumeState::OverQuota;
+        if self.revision != revision || !self.in_use_state() || lowered_while_over {
+            return Err(StoreError::Conflict);
+        }
+        self.quota_bytes = quota;
+        Ok((self.changed(now), more))
+    }
+
+    /// The row with `shared_writers` on or off. `writers` is how many spaces
+    /// mount it to write.
+    pub(crate) fn shared(
+        mut self,
+        revision: i64,
+        on: bool,
+        writers: usize,
+        now: Millis,
+    ) -> Result<Volume, StoreError> {
+        if self.revision != revision || !self.in_use_state() || (!on && writers > 1) {
+            return Err(StoreError::Conflict);
+        }
+        self.shared_writers = on;
+        Ok(self.changed(now))
+    }
+
+    /// The row of a volume that is deleted and held until `delete_after`.
+    pub(crate) fn deleted(
+        mut self,
+        revision: i64,
+        mounted: bool,
+        delete_after: Millis,
+        now: Millis,
+    ) -> Result<Volume, StoreError> {
+        if self.revision != revision || !self.in_use_state() {
+            return Err(StoreError::Conflict);
+        }
+        if mounted {
+            return Err(StoreError::InUse);
+        }
+        self.state = VolumeState::Deleting;
+        self.delete_after = Some(delete_after);
+        Ok(self.changed(now))
+    }
+
+    /// The row of a volume that is restored within its hold.
+    pub(crate) fn restored(mut self, revision: i64, now: Millis) -> Result<Volume, StoreError> {
+        if self.revision != revision || self.state != VolumeState::Deleting || !self.held(now) {
+            return Err(StoreError::Conflict);
+        }
+        self.state = VolumeState::Ready;
+        self.delete_after = None;
+        Ok(self.changed(now))
+    }
+
+    /// The group it has already, or `None` when one is to be allocated.
+    pub(crate) fn allocated_group(&self) -> Result<Option<u32>, StoreError> {
+        if self.kind != "podman" {
+            return Err(StoreError::Invalid(VOLUME_WITHOUT_ALLOCATION));
+        }
+        match self.group_id {
+            Some(group) => Ok(u32::try_from(group).ok()),
+            None if self.state == VolumeState::Creating => Ok(None),
+            None => Err(StoreError::Conflict),
+        }
+    }
+
+    /// Refuses a space on the backend `name` of `kind`, or on none.
+    pub(crate) fn refuse_backend(
+        &self,
+        name: Option<&str>,
+        kind: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let Some(name) = name else {
+            return Err(StoreError::Invalid(VOLUME_BEFORE_A_BACKEND));
+        };
+        if kind == Some(self.kind.as_str()) && self.backend.as_deref().is_none_or(|b| b == name) {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid(VOLUME_ON_ANOTHER_BACKEND))
+        }
+    }
+}
+
+/// The lowest number of `first` to `last` that is not in `taken`, which is
+/// in ascending order.
+pub(crate) fn lowest_free(first: u32, last: u32, taken: &[i64]) -> Option<u32> {
+    let mut free = i64::from(first);
+    for held in taken {
+        if *held == free {
+            free += 1;
+        }
+    }
+    u32::try_from(free).ok().filter(|free| *free <= last)
 }
 
 /// The mount of a volume in a space: a row of `volume_mounts`. A volume is
@@ -658,6 +1028,61 @@ pub struct VolumeMountRow {
     /// Unique in the space.
     pub path: String,
     pub read_only: bool,
+}
+
+/// What a mount is decided on, read under the locks of the space and of the
+/// volume.
+pub(crate) struct MountFacts<'a> {
+    pub space: &'a Space,
+    /// The kind of the space's backend.
+    pub kind: Option<&'a str>,
+    pub volume: &'a Volume,
+    pub of_space: &'a [VolumeMountRow],
+    pub of_volume: &'a [VolumeMountRow],
+}
+
+impl MountFacts<'_> {
+    /// Refuses a mount (GX-24). False when the space has it already.
+    pub(crate) fn refuse(
+        &self,
+        mount: &VolumeMountRow,
+        space_revision: i64,
+    ) -> Result<bool, StoreError> {
+        if self.space.revision != space_revision {
+            return Err(StoreError::Conflict);
+        }
+        if self.space.owner != Owner::Galaxy(self.volume.galaxy_id) {
+            return Err(StoreError::Invalid(VOLUME_OF_ANOTHER_GALAXY));
+        }
+        self.volume
+            .refuse_backend(self.space.backend.as_deref(), self.kind)?;
+        let (stored, others): (Vec<_>, Vec<_>) = self
+            .of_space
+            .iter()
+            .partition(|row| row.volume_id == mount.volume_id);
+        let stored = stored.first();
+        if stored.is_some_and(|row| row.path == mount.path && row.read_only == mount.read_only) {
+            return Ok(false);
+        }
+        let writes_already = stored.is_some_and(|row| !row.read_only);
+        let new_writer = !mount.read_only && !writes_already;
+        match self.volume.state {
+            VolumeState::Ready => {}
+            VolumeState::OverQuota if !new_writer => {}
+            _ => return Err(StoreError::Conflict),
+        }
+        if new_writer && !self.volume.shared_writers && self.of_volume.iter().any(|m| !m.read_only)
+        {
+            return Err(StoreError::WriterTaken);
+        }
+        if others.len() >= MAX_SPACE_MOUNTS {
+            return Err(StoreError::TooMany);
+        }
+        if others.iter().any(|row| row.path == mount.path) {
+            return Err(StoreError::NameTaken);
+        }
+        Ok(true)
+    }
 }
 
 /// The offer of a space to another account. A space has one at most.

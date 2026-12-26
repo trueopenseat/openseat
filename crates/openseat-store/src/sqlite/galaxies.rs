@@ -614,7 +614,7 @@ impl GalaxyRepo for SqliteStore {
     }
 }
 
-async fn galaxy_in(conn: &mut SqliteConnection, id: GalaxyId) -> StoreResult<Galaxy> {
+pub(super) async fn galaxy_in(conn: &mut SqliteConnection, id: GalaxyId) -> StoreResult<Galaxy> {
     fetch_opt(
         sqlx::query(GALAXY).bind(id.to_string()),
         &mut *conn,

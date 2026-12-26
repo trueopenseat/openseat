@@ -43,13 +43,14 @@ use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
 use crate::model::{Galaxy, GalaxyMember, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
+use crate::model::{Volume, VolumeMountRow, VolumeStep};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
 use crate::sqlite::{SafeguardFacts, SqliteStore};
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
-use openseat_types::api::galaxies::GalaxyCounts;
+use openseat_types::api::galaxies::{GalaxyCounts, VolumeState};
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
@@ -58,7 +59,7 @@ use openseat_types::galaxies::GalaxyName;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
     ForeignBundleId, GalaxyId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId,
-    OutputId, RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
+    OutputId, RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId, VolumeId,
 };
 use openseat_types::permissions::RoleKind;
 use std::collections::BTreeMap;
@@ -1172,6 +1173,23 @@ forward! {
         fn delete_offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
         fn offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
         fn offers_to(user: UserId, now: Millis) -> StoreResult<Vec<SpaceOffer>>;
+    }
+    VolumeRepo {
+        fn insert_volume(volume: &Volume, room: Option<u64>) -> StoreResult<()>;
+        fn allocate_volume_group(id: VolumeId, first: u32, last: u32) -> StoreResult<Option<u32>>;
+        fn volume(id: VolumeId) -> StoreResult<Option<Volume>>;
+        fn volume_by_name(galaxy: GalaxyId, name: &str) -> StoreResult<Option<Volume>>;
+        fn volumes_of(galaxy: GalaxyId) -> StoreResult<Vec<Volume>>;
+        fn volumes_in(states: &[VolumeState]) -> StoreResult<Vec<Volume>>;
+        fn step_volume(id: VolumeId, from: VolumeState, step: VolumeStep, now: Millis) -> StoreResult<Volume>;
+        fn resize_volume(id: VolumeId, revision: i64, quota: u64, room: Option<u64>, now: Millis) -> StoreResult<Volume>;
+        fn set_shared_writers(id: VolumeId, revision: i64, on: bool, now: Millis) -> StoreResult<Volume>;
+        fn delete_volume(id: VolumeId, revision: i64, delete_after: Millis, now: Millis) -> StoreResult<Volume>;
+        fn restore_volume(id: VolumeId, revision: i64, now: Millis) -> StoreResult<Volume>;
+        fn put_mount(mount: &VolumeMountRow, space_revision: i64) -> StoreResult<Space>;
+        fn delete_mount(volume: VolumeId, space: SpaceId, space_revision: i64, now: Millis) -> StoreResult<Space>;
+        fn mounts_of_space(space: SpaceId) -> StoreResult<Vec<(VolumeMountRow, Volume)>>;
+        fn mounts_of_volume(volume: VolumeId) -> StoreResult<Vec<VolumeMountRow>>;
     }
     HostAccountRepo {
         fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;

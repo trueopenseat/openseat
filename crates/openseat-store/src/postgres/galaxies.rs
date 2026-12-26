@@ -11,6 +11,10 @@
 //! these two alone never wait on each other, since `insert_galaxy` holds the
 //! account's row in a way that goes with theirs.
 //!
+//! The volumes of a galaxy have a guard of their own, `volumes::VOLUMES`, that
+//! comes before the galaxy's row. The row of a volume comes after those of the
+//! galaxy and the space, and before the space's placement row.
+//!
 //! Some writes that are older than galaxies lock the space first: before
 //! `ROLES` in `put_access_rule`, `replace_access_rules` and `write_access`,
 //! and before the row of an account in `put_grant` and `insert_hook`. With
@@ -674,7 +678,7 @@ impl GalaxyRepo for PgStore {
 
 /// Locks a galaxy and reads it under the lock: what is decided over its
 /// members or its spaces stays so until the transaction ends.
-async fn lock_galaxy(tx: &mut Tx<'_>, id: &str) -> TxResult<Galaxy> {
+pub(super) async fn lock_galaxy(tx: &mut Tx<'_>, id: &str) -> TxResult<Galaxy> {
     tx.lock_ids(sql(LOCK_GALAXY).bind(id)).await?;
     Ok(tx
         .optional(sql(GALAXY).bind(id), galaxy_from)

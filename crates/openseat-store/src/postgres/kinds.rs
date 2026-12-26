@@ -8,7 +8,7 @@
 use super::{
     accounts, backends, dashboard, environments, events, galaxies, hooks, images, integrations,
     leases, members, providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules,
-    sessions, spaces,
+    sessions, spaces, volumes,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -124,6 +124,39 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("move_space", Kind::O, Guard::First(galaxies::HOLD_USER)),
     ("put_offer", Kind::O, Guard::First(galaxies::HOLD_USER)),
     ("delete_offer", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    // volumes.rs: the sums of quotas, the groups and the projects are of all
+    // volumes, and no row owns them.
+    (
+        "insert_volume",
+        Kind::K,
+        Guard::Advisory(volumes::VOLUMES.0),
+    ),
+    (
+        "allocate_volume_group",
+        Kind::K,
+        Guard::Advisory(volumes::VOLUMES.0),
+    ),
+    ("step_volume", Kind::K, Guard::Advisory(volumes::VOLUMES.0)),
+    (
+        "resize_volume",
+        Kind::K,
+        Guard::Advisory(volumes::VOLUMES.0),
+    ),
+    (
+        "set_shared_writers",
+        Kind::O,
+        Guard::First(volumes::LOCK_VOLUME),
+    ),
+    ("delete_volume", Kind::O, Guard::First(volumes::LOCK_VOLUME)),
+    (
+        "restore_volume",
+        Kind::O,
+        Guard::First(volumes::LOCK_VOLUME),
+    ),
+    // The space, then the volume, whose row owns the decision over who
+    // writes.
+    ("put_mount", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("delete_mount", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("add_group_member", Kind::R, Guard::None),
     ("remove_group_member", Kind::R, Guard::None),
     (
