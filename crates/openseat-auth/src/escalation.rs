@@ -10,12 +10,13 @@ use crate::permissions::{
 };
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
-    AccessRule, Group, GroupWrite, Millis, RoleRow, ServerRole, SpaceRole,
+    AccessRule, Group, GroupWrite, Millis, Owner, Principal as RulePrincipal, RoleRow, ServerRole,
+    SpaceRole,
 };
 use openseat_store::repo::Store;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
 use openseat_types::id::{GalaxyId, GroupId, SpaceId, SpaceName, UserId};
-use openseat_types::permissions::{Kind, Perm, PermSet};
+use openseat_types::permissions::{Class, Kind, Perm, PermSet};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -91,6 +92,29 @@ impl Principal {
         }
         held & covered
     }
+}
+
+/// The galaxy permissions that a reach can hold back (GX-14) and the scope of
+/// the credential does not cover.
+fn uncovered_changes(actor: &Principal) -> PermSet {
+    let changes = PermSet::kind(Kind::Galaxy).of_class(Class::Change);
+    changes.difference(actor.grant().covers_galaxies())
+}
+
+/// What the account's galaxy roles give it with the power `wider` and not
+/// with `now`, over its galaxies. A role that the snapshot does not have may
+/// hold any change.
+fn woken_in_galaxies(subject: &Subject, now: &Power, wider: &Power) -> PermSet {
+    if now.reach == wider.reach {
+        return PermSet::EMPTY;
+    }
+    if !subject.roles.knows_galaxy_roles(&subject.galaxies) {
+        return PermSet::kind(Kind::Galaxy).of_class(Class::Change);
+    }
+    subject.galaxies.keys().fold(PermSet::EMPTY, |all, galaxy| {
+        let with = |power| access::galaxy_permissions_with(power, subject, *galaxy);
+        all | with(wider).difference(with(now))
+    })
 }
 
 /// What is missing for the event, and what follows it in the message: the
@@ -306,14 +330,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         let allowed = actor.giving_power().reach & actor.grant().covers(None);
         let beyond = entry.reach.difference(allowed);
-        if beyond.is_empty() {
+        let galaxies = uncovered_changes(actor);
+        if beyond.is_empty() && galaxies.is_empty() {
             return Ok(());
         }
         for id in accounts {
             if self.inner.store.user(*id).await.map_err(db)?.is_none() {
                 continue;
             }
-            let missing = beyond.difference(self.holdings(*id).await?.power.reach);
+            let subject = self.subject_of(*id).await?;
+            let now = access::power(&subject);
+            let missing = beyond.difference(now.reach);
             if !missing.is_empty() {
                 return Err(self.denied(
                     actor,
@@ -326,6 +353,129 @@ impl<S: Store + Clone + 'static> Auth<S> {
                          {}, which you do not hold in every space. Ask an administrator.",
                         entry.name,
                         Missing(missing)
+                    ),
+                ));
+            }
+            let wider = Power {
+                reach: now.reach | entry.reach,
+                ..now
+            };
+            let missing = woken_in_galaxies(&subject, &now, &wider) & galaxies;
+            if !missing.is_empty() {
+                return Err(self.not_covered(actor, act, target, &entry.name, missing));
+            }
+        }
+        Ok(())
+    }
+
+    /// DL-11 where a wider reach has many holders, or some nobody can count:
+    /// the scope covers every change a reach may hold back in a galaxy.
+    pub(crate) fn require_galaxies_covered(
+        &self,
+        actor: &Principal,
+        act: &str,
+        role: &str,
+    ) -> Result<()> {
+        let missing = uncovered_changes(actor);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(self.not_covered(actor, act, role, role, missing))
+    }
+
+    fn not_covered(
+        &self,
+        actor: &Principal,
+        act: &str,
+        target: &str,
+        role: &str,
+        missing: PermSet,
+    ) -> Error {
+        let missing = Missing(missing);
+        self.denied(
+            actor,
+            act,
+            target,
+            missing,
+            ErrorCode::RoleNotHeld,
+            format!(
+                "A wider reach by `{role}` may switch on what a member of a galaxy holds there: \
+                 {missing}, which the token you are using does not cover. Sign in with \
+                 `openseat login --admin`."
+            ),
+        )
+    }
+
+    /// Making these accounts members of the galaxy, by themselves or by a
+    /// group: the rules of its spaces that are bound to the galaxy and name
+    /// one of them, or a group of it, start to count (GX-16). The actor
+    /// holds the role of each such rule in its space (DL-11). It is asked
+    /// after the actor was found to hold the role it gives in the galaxy.
+    pub(crate) async fn require_wake_rules(
+        &self,
+        actor: &Principal,
+        galaxy: GalaxyId,
+        joining: &[UserId],
+        act: &str,
+        target: &str,
+    ) -> Result<()> {
+        if joining.is_empty() {
+            return Ok(());
+        }
+        let store = &self.inner.store;
+        let admin = actor.giving_power().admin;
+        let mine = self.holdings_within(actor).await?;
+        // The rules that give more than the actor holds in their space.
+        let mut beyond = Vec::new();
+        for space in store.list_spaces().await.map_err(db)? {
+            if space.owner != Owner::Galaxy(galaxy) {
+                continue;
+            }
+            let here = mine.spaces.get(&space.id).copied().unwrap_or_default();
+            let rules = store.list_access_rules(space.id).await.map_err(db)?;
+            for rule in rules.iter().filter(|rule| rule.galaxy_bound) {
+                let entry = rule.role.key().and_then(|key| actor.roles.space(&key));
+                let gives = match entry {
+                    Some(entry) => entry.perms,
+                    None if admin => continue,
+                    // Nobody can say what a role that is not known here
+                    // gives: it may be all.
+                    None => PermSet::kind(Kind::Space),
+                };
+                let missing = gives.difference(here);
+                if !missing.is_empty() {
+                    beyond.push((rule.principal, missing));
+                }
+            }
+        }
+        if beyond.is_empty() {
+            return Ok(());
+        }
+        for id in joining {
+            let subject = self.subject_of(*id).await?;
+            if subject.roles.is_member(&subject.galaxies, galaxy) {
+                continue;
+            }
+            let missing = beyond
+                .iter()
+                .filter(|(principal, _)| match principal {
+                    RulePrincipal::User(user) => user == id,
+                    RulePrincipal::Group(group) => subject.groups.contains(group),
+                })
+                .fold(PermSet::EMPTY, |all, (_, missing)| all | *missing);
+            if !missing.is_empty() {
+                let missing = Missing(missing);
+                return Err(self.denied(
+                    actor,
+                    act,
+                    target,
+                    missing,
+                    ErrorCode::RoleNotHeld,
+                    format!(
+                        "You cannot make `{target}` part of the galaxy: rules that count only \
+                         for its members would then give {missing}, which you do not hold in \
+                         every space where they do. Ask an owner of the galaxy or an \
+                         administrator."
                     ),
                 ));
             }
@@ -558,8 +708,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// A change of a group's members (AC-18, AC-50, DB-37): each member added
     /// or removed holds nothing the actor does not, the actor may give the
     /// group's role, the set of each rule that names the group in its space
-    /// and the group's role in each of its galaxies, and an administrator does
-    /// not leave `admin` by leaving a group that gives it.
+    /// and the group's role in each of its galaxies, and what becoming a
+    /// member of those wakes, and an administrator does not leave `admin` by
+    /// leaving a group that gives it.
     pub(crate) async fn check_member_change(
         &self,
         actor: &Principal,
@@ -601,6 +752,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         self.require_group_grants(actor, group, "group.members")
             .await?;
+        let joining: Vec<UserId> = members
+            .iter()
+            .copied()
+            .filter(|id| !now.contains(id))
+            .collect();
+        for (galaxy, _) in store.galaxy_roles_of_group(group.id).await.map_err(db)? {
+            self.require_wake_rules(actor, galaxy, &joining, "group.members", &group.name)
+                .await?;
+        }
         let held = store
             .group_server_roles()
             .await
@@ -608,11 +768,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .into_iter()
             .find(|(id, _)| *id == group.id);
         if let Some((_, key)) = held {
-            let joining: Vec<UserId> = members
-                .iter()
-                .copied()
-                .filter(|id| !now.contains(id))
-                .collect();
             self.require_widen_within(actor, &key, &joining, "group.members", &group.name)
                 .await?;
         }
@@ -668,7 +823,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let mine = self.holdings_within(actor).await?;
         for space in store.list_spaces().await.map_err(db)? {
             for rule in store.list_access_rules(space.id).await.map_err(db)? {
-                if rule.principal == openseat_store::model::Principal::Group(group.id) {
+                if rule.principal == RulePrincipal::Group(group.id) {
                     let here = mine
                         .spaces
                         .get(&space.id)

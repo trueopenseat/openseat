@@ -11,8 +11,8 @@ use openseat_store::model::{
     SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::galaxies::OWNER_PREFIX;
-use openseat_types::id::{GroupId, SpaceId, UserId};
+use openseat_types::galaxies::{GalaxyName, OWNER_PREFIX};
+use openseat_types::id::{GalaxyId, GroupId, SpaceId, UserId};
 use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode, Result};
@@ -334,6 +334,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
         revision: i64,
         change: UserChange,
     ) -> Result<User> {
+        let changed = self.update_user_and_note(actor, user, revision, change);
+        Ok(changed.await?.0)
+    }
+
+    /// As [`Auth::update_user`], with the galaxies that the account was the
+    /// last owner of, where the change disables it: they have no owner who
+    /// can sign in (GX-15). The change is made all the same; the answer to
+    /// the actor names them.
+    pub async fn update_user_and_note(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        revision: i64,
+        change: UserChange,
+    ) -> Result<(User, Vec<(GalaxyId, GalaxyName)>)> {
         require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(was) = store.user(user).await.map_err(db)? else {
@@ -354,6 +369,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if user.disabled && !was_disabled {
             self.end_sessions(user.id, None).await?;
         }
+        let ownerless = if user.disabled && !was_disabled {
+            self.left_without_owner(&user).await
+        } else {
+            Vec::new()
+        };
         self.inner.cache.invalidate_user(user.id);
         self.record(self.event_by("user.updated", actor).detail(json!({
             "user": user.name,
@@ -362,7 +382,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "disabled": user.disabled,
             "email_changed": change.email.is_some(),
         })));
-        Ok(user)
+        self.record_ownerless(actor, &user.name, &ownerless);
+        Ok((user, ownerless))
     }
 
     /// Deletes an account with its tokens, sessions and memberships, if
@@ -372,10 +393,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// of the run is kept (`runs_kept`). No one deletes their own account
     /// (`user.self_lockout`).
     pub async fn delete_user(&self, actor: &Principal, user: UserId, revision: i64) -> Result<()> {
+        let deleted = self.delete_user_and_note(actor, user, revision);
+        deleted.await.map(|_| ())
+    }
+
+    /// As [`Auth::delete_user`], with the galaxies that lost their last
+    /// owner with the account, as [`Auth::update_user_and_note`] answers
+    /// them.
+    pub async fn delete_user_and_note(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        revision: i64,
+    ) -> Result<Vec<(GalaxyId, GalaxyName)>> {
         require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         at_revision(user.revision, revision)?;
         if actor.user.id == user.id {
@@ -391,7 +425,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // delete is guarded by the store, where the count and the delete
         // are one step, so two administrators who delete each other at once
         // leave one.
-        store
+        let ownerless = store
             .delete_user_keeping_an_admin(user.id, revision)
             .await
             .map_err(|e| match e {
@@ -414,7 +448,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.event_by("user.deleted", actor)
                 .detail(json!({ "user": user.name })),
         );
-        Ok(())
+        self.record_ownerless(actor, &user.name, &ownerless);
+        Ok(ownerless)
     }
 
     /// Refuses a name for a local group that the `group_map` of a

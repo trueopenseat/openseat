@@ -384,6 +384,13 @@ impl RoleSnapshot {
             .filter_map(|key| self.galaxy.get(key))
     }
 
+    /// Whether an account with these roles counts as a member of the galaxy:
+    /// it has a role there that the snapshot has. The galaxy-bound rules
+    /// that name it, or a group of it, count from then on (GX-16).
+    pub(crate) fn is_member(&self, galaxies: &HeldGalaxies, galaxy: GalaxyId) -> bool {
+        self.roles_in(galaxies, galaxy).next().is_some()
+    }
+
     /// Whether the snapshot has every galaxy role of `galaxies`. One made on
     /// another node a moment ago is not in it, nor is one whose space role
     /// is in no row: nobody can say what it gives.
@@ -481,7 +488,7 @@ impl RoleSnapshot {
         space: &SpaceAccess<'_>,
     ) -> PermSet {
         let member = match space.owner {
-            Owner::Galaxy(galaxy) => self.roles_in(galaxies, galaxy).next().is_some(),
+            Owner::Galaxy(galaxy) => self.is_member(galaxies, galaxy),
             Owner::User(_) | Owner::Unknown => false,
         };
         self.rules_set(user, groups, member, space.rules)

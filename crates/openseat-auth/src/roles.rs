@@ -7,6 +7,7 @@
 //! access revision at their next poll.
 
 use crate::admin::{not_found, require};
+use crate::galaxy_roles::changes;
 use crate::permissions::Missing;
 use crate::token::token_detail;
 use crate::{Auth, Principal, db};
@@ -19,7 +20,7 @@ use openseat_types::api::roles::{MAX_LISTED_TOKENS, RoleFollower};
 use openseat_types::api::roles::{MAX_ROLE_DESCRIPTION, check_role_name};
 use openseat_types::id::UserId;
 use openseat_types::permissions::{Class, Kind, Perm, PermSet, RoleKind};
-use openseat_types::release::{PREBUILT_KINDS_SERIAL, ROLES_SERIAL};
+use openseat_types::release::{GALAXIES_SERIAL, PREBUILT_KINDS_SERIAL, ROLES_SERIAL};
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
 use std::collections::HashMap;
@@ -71,17 +72,20 @@ pub struct Moved {
     pub users: u64,
     pub groups: u64,
     pub rules: u64,
+    /// Members of galaxies, for a galaxy role.
+    pub members: u64,
     /// At most [`MAX_LISTED_TOKENS`] of the revoked tokens.
     pub revoked: Vec<RoleFollower>,
     pub revoked_count: u64,
 }
 
-fn invalid(why: impl Into<String>) -> Error {
+pub(crate) fn invalid(why: impl Into<String>) -> Error {
     Error::new(ErrorCode::RoleInvalid, why)
 }
 
-/// GX1: B5 makes and changes galaxy roles. Each check that differs by kind
-/// refuses them by name until then, so none is taken for a server role.
+/// What makes and changes a galaxy role is in [`crate::galaxy_roles`], by
+/// rules of its own. The functions here refuse one by name, so that none is
+/// taken for a server role. GX1: B6 sends the requests there.
 fn no_galaxy_role() -> Error {
     invalid(
         "This release cannot make or change a galaxy role yet. Use a role of the kind `server` \
@@ -102,7 +106,7 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 }
 
 /// The permissions of a role, as sorted names.
-fn names(set: PermSet) -> Vec<&'static str> {
+pub(crate) fn names(set: PermSet) -> Vec<&'static str> {
     set.names()
 }
 
@@ -133,16 +137,31 @@ fn own_kind(kind: RoleKind) -> Kind {
     }
 }
 
-/// Whether the names hold `space.deploy_binary`.
-fn names_uploads(given: &[String]) -> bool {
-    given
-        .iter()
-        .any(|name| name == Perm::SpaceDeployBinary.name())
+/// The permissions that a release of serial 1 does not know, with the first
+/// serial that does (AC-48). Such a release would drop the name from a role
+/// it reads, and refuse a whole token whose entry names it.
+const NEWER: [(Perm, u32); 3] = [
+    (Perm::SpaceDeployBinary, PREBUILT_KINDS_SERIAL),
+    (Perm::ServerGalaxiesCreate, GALAXIES_SERIAL),
+    (Perm::ServerGalaxiesManage, GALAXIES_SERIAL),
+];
+
+/// The checks of a role's name and description, where they are given.
+pub(crate) fn check_role_texts(name: Option<&str>, description: Option<&str>) -> Result<()> {
+    if let Some(name) = name {
+        check_role_name(name).map_err(|why| invalid(format!("`{name}`: {why}.")))?;
+    }
+    if description.is_some_and(|text| text.chars().count() > MAX_ROLE_DESCRIPTION) {
+        return Err(invalid(format!(
+            "A description has at most {MAX_ROLE_DESCRIPTION} characters."
+        )));
+    }
+    Ok(())
 }
 
 /// Checks 5 of the order: each name is a permission of this release, of the
 /// kind of the role, and not reserved.
-fn parse_permissions(kind: RoleKind, given: &[String]) -> Result<PermSet> {
+pub(crate) fn parse_permissions(kind: RoleKind, given: &[String]) -> Result<PermSet> {
     let mut set = PermSet::EMPTY;
     for name in given {
         let Ok(perm) = name.parse::<Perm>() else {
@@ -178,30 +197,43 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Refuses while a live member runs a release that cannot read roles
     /// made here (AC-27).
     pub(crate) async fn require_roles_readable_everywhere(&self, actor: &Principal) -> Result<()> {
-        self.require_serial_everywhere(actor, ROLES_SERIAL, "roles made here")
-            .await
-    }
-
-    /// Refuses while a live member runs a release that does not know the
-    /// permission `space.deploy_binary` (RS-37): it would drop the name from
-    /// a role it reads, and refuse a whole token whose entry names it.
-    pub(crate) async fn require_uploads_known_everywhere(&self, actor: &Principal) -> Result<()> {
         self.require_serial_everywhere(
             actor,
-            PREBUILT_KINDS_SERIAL,
-            "the permission `space.deploy_binary`",
+            ROLES_SERIAL,
+            "roles made here",
+            ErrorCode::RoleClusterMixed,
         )
         .await
     }
 
-    /// Refuses while a live member runs a release before `serial`, which
-    /// cannot read `what`. The names of the nodes are for who may read the
+    /// Refuses while a live member runs a release that does not know one of
+    /// the permissions that a role or a token's entry would name (AC-48).
+    pub(crate) async fn require_known_everywhere(
+        &self,
+        actor: &Principal,
+        named: impl Fn(Perm) -> bool,
+    ) -> Result<()> {
+        for (perm, serial) in NEWER.into_iter().filter(|(perm, _)| named(*perm)) {
+            self.require_serial_everywhere(
+                actor,
+                serial,
+                &format!("the permission `{perm}`"),
+                ErrorCode::RoleClusterMixed,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Refuses, with `code`, while a live member runs a release before
+    /// `serial`, which cannot read `what`. The names of the nodes are for who may read the
     /// status of the Hub, with the credential in use (AC-55).
     pub(crate) async fn require_serial_everywhere(
         &self,
         actor: &Principal,
         serial: u32,
         what: &str,
+        code: ErrorCode,
     ) -> Result<()> {
         let members = self.inner.store.members().await.map_err(db)?;
         let old: Vec<String> = members
@@ -219,7 +251,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         if require(actor, Perm::ServerStatusRead).is_err() {
             return Err(Error::new(
-                ErrorCode::RoleClusterMixed,
+                code,
                 format!(
                     "A node runs a release that cannot read {what}. Ask an administrator to \
                      finish the upgrade of every node, then try again."
@@ -227,7 +259,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         Err(Error::new(
-            ErrorCode::RoleClusterMixed,
+            code,
             format!(
                 "node {} runs a release that cannot read {what}; finish the upgrade of \
                  every node, then try again",
@@ -237,7 +269,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// The key a space role of this name has, or `role.not_found`.
-    async fn space_role_key(&self, name: &str) -> Result<RoleRow> {
+    pub(crate) async fn space_role_key(&self, name: &str) -> Result<RoleRow> {
         match self
             .inner
             .store
@@ -275,7 +307,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             })
         };
         Ok(match kind {
-            // GX1: B5 adds the space role of a galaxy role.
+            // A galaxy role has sets of its own: `galaxy_sets`.
             RoleKind::Space | RoleKind::Galaxy => RoleSets {
                 permissions,
                 ..RoleSets::default()
@@ -306,7 +338,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             // A role is held in any space: what the actor holds in every
             // space.
             RoleKind::Space => power.every_space,
-            // GX1: B5 decides who may; until then nobody holds one.
+            // Asked by `require_widen_galaxy_role`.
             RoleKind::Galaxy => PermSet::EMPTY,
         };
         let missing = added.permissions.difference(held)
@@ -329,6 +361,60 @@ impl<S: Store + Clone + 'static> Auth<S> {
                  are using does not cover it. Sign in with `openseat login --admin`."
             ),
         ))
+    }
+
+    /// DL-11 for an edit of a server or a space role: what a reach holds
+    /// back in galaxies is not switched on by a credential that does not
+    /// cover it. A wider reach, of a server role itself or of the space role
+    /// that is the reach of one, needs a scope over all of it, for the
+    /// holders are many. A smaller space role that a galaxy role with
+    /// changes gives, or a smaller `collaborator`, is covered by more
+    /// reaches (GX-14): it widens that galaxy role, which is an
+    /// administrator's act.
+    async fn require_galaxies_unmoved(
+        &self,
+        actor: &Principal,
+        old: &RoleRow,
+        before: RoleSets,
+        after: RoleSets,
+    ) -> Result<()> {
+        const ACT: &str = "role.update";
+        let wider = after.without(before);
+        if old.kind == RoleKind::Server {
+            if !wider.reach.is_empty() {
+                self.require_galaxies_covered(actor, ACT, &old.name)?;
+            }
+            return Ok(());
+        }
+        let smaller = !before.without(after).permissions.is_empty();
+        if wider.permissions.is_empty() && !smaller {
+            return Ok(());
+        }
+        let roles = self.inner.store.list_roles().await.map_err(db)?;
+        let key = Some(old.key.as_str());
+        if !wider.permissions.is_empty()
+            && roles
+                .iter()
+                .any(|r| r.kind == RoleKind::Server && r.reach.as_deref() == key)
+        {
+            self.require_galaxies_covered(actor, ACT, &old.name)?;
+        }
+        let holds_back = old.key == "collaborator"
+            || roles.iter().any(|r| {
+                r.kind == RoleKind::Galaxy
+                    && r.space_role.as_deref() == key
+                    && changes(r.permissions.set(RoleKind::Galaxy))
+            });
+        if smaller && holds_back {
+            self.require_admin_for(
+                actor,
+                ACT,
+                &old.name,
+                "What a member of a galaxy may change there waits until the member's server role \
+                 reaches all of this space role, so a smaller one could switch it on",
+            )?;
+        }
+        Ok(())
     }
 
     /// Checks 6 to 8 of the order over what the role will be, and answers
@@ -396,7 +482,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// A name no other role of the kind has: `conflict.name_taken`, as the
     /// store answers when it writes.
-    async fn require_free_name(&self, kind: RoleKind, name: &str) -> Result<()> {
+    pub(crate) async fn require_free_name(&self, kind: RoleKind, name: &str) -> Result<()> {
         match self
             .inner
             .store
@@ -414,20 +500,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// would be, with a key that is not given to anything yet.
     pub async fn check_role_create(&self, actor: &Principal, new: &NewRole) -> Result<RoleRow> {
         require(actor, Perm::ServerRolesManage)?;
-        // GX1: B5 makes them, by the rules of GX-15.
         if new.kind == RoleKind::Galaxy {
             return Err(no_galaxy_role());
         }
-        if names_uploads(&new.permissions) {
-            self.require_uploads_known_everywhere(actor).await?;
-        }
+        self.require_known_everywhere(actor, |perm| {
+            new.permissions.iter().any(|name| name == perm.name())
+        })
+        .await?;
         self.require_roles_readable_everywhere(actor).await?;
-        check_role_name(&new.name).map_err(|why| invalid(format!("`{}`: {why}.", new.name)))?;
-        if new.description.chars().count() > MAX_ROLE_DESCRIPTION {
-            return Err(invalid(format!(
-                "A description has at most {MAX_ROLE_DESCRIPTION} characters."
-            )));
-        }
+        check_role_texts(Some(&new.name), Some(&new.description))?;
         let permissions = parse_permissions(new.kind, &new.permissions)?;
         let (reach, every_space) = self
             .shape_role(
@@ -448,36 +529,61 @@ impl<S: Store + Clone + 'static> Auth<S> {
         self.require_holds_added(actor, "role.create", &new.name, new.kind, shape)?;
         // The store asks both again, in the step that writes.
         self.require_free_name(new.kind, &new.name).await?;
-        let loaded = self.roles()?.count(new.kind);
-        if loaded >= MAX_ROLES_PER_KIND {
+        self.require_room_for(new.kind).await?;
+        Ok(RoleRow {
+            reach,
+            every_space,
+            ..self.new_role_row(new.kind, &new.name, &new.description, permissions)
+        })
+    }
+
+    /// `role.too_many` for a kind with as many roles as it may have.
+    pub(crate) async fn require_room_for(&self, kind: RoleKind) -> Result<()> {
+        if self.roles()?.count(kind) >= MAX_ROLES_PER_KIND {
             // The roles loaded here may be a moment old: a role deleted
             // since makes room.
             let roles = self.inner.store.list_roles().await.map_err(db)?;
-            if roles.iter().filter(|r| r.kind == new.kind).count() >= MAX_ROLES_PER_KIND {
-                return Err(too_many(new.kind));
+            if roles.iter().filter(|r| r.kind == kind).count() >= MAX_ROLES_PER_KIND {
+                return Err(too_many(kind));
             }
         }
+        Ok(())
+    }
+
+    /// The row of a role to make, which names no other role yet.
+    pub(crate) fn new_role_row(
+        &self,
+        kind: RoleKind,
+        name: &str,
+        description: &str,
+        permissions: PermSet,
+    ) -> RoleRow {
         let now = self.now();
-        Ok(RoleRow {
-            kind: new.kind,
+        RoleRow {
+            kind,
             key: uuid::Uuid::now_v7().to_string(),
-            name: new.name.clone(),
-            description: new.description.clone(),
+            name: name.to_owned(),
+            description: description.to_owned(),
             permissions: RolePerms::Set(permissions),
-            reach,
-            every_space,
+            reach: None,
+            every_space: None,
             space_role: None,
             locked: false,
             seeded: false,
             revision: 1,
             created_at: now,
             updated_at: now,
-        })
+        }
     }
 
     /// Makes a role. The actor must hold `server.roles.manage`.
     pub async fn create_role(&self, actor: &Principal, new: NewRole) -> Result<RoleRow> {
         let row = self.check_role_create(actor, &new).await?;
+        self.write_new_role(actor, row).await
+    }
+
+    /// Writes a role that every check let pass, and records it.
+    pub(crate) async fn write_new_role(&self, actor: &Principal, row: RoleRow) -> Result<RoleRow> {
         let written = match self.inner.store.insert_role(&row).await {
             Ok(written) => written,
             Err(StoreError::TooMany) => return Err(too_many(row.kind)),
@@ -486,14 +592,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         // The roles first: nothing between the write and their load may end
         // the call. A load that fails is answered after the event.
         let loaded = self.roles_changed(written.access_revision).await;
-        self.record(self.event_by("role.created", actor).detail(json!({
+        let mut detail = json!({
             "kind": kind_text(row.kind),
             "key": row.key,
             "name": row.name,
             "permissions": names(row.permissions.set(row.kind)),
-            "reach": self.role_name_of(&row.reach).await,
-            "every_space": self.role_name_of(&row.every_space).await,
-        })));
+        });
+        if row.kind == RoleKind::Galaxy {
+            detail["space_role"] = self.role_name_of(&row.space_role).await;
+        } else {
+            detail["reach"] = self.role_name_of(&row.reach).await;
+            detail["every_space"] = self.role_name_of(&row.every_space).await;
+        }
+        self.record(self.event_by("role.created", actor).detail(detail));
         loaded?;
         Ok(RoleRow {
             revision: written.revision,
@@ -502,7 +613,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// The name of the space role a key names, `*` as it is, `null` for none.
-    async fn role_name_of(&self, key: &Option<String>) -> serde_json::Value {
+    pub(crate) async fn role_name_of(&self, key: &Option<String>) -> serde_json::Value {
         match key.as_deref() {
             None => serde_json::Value::Null,
             Some("*") => json!("*"),
@@ -528,17 +639,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let store = &self.inner.store;
         let old = store.role_by_name(kind, name).await.map_err(db)?;
         // What the role will hold: to take the permission away is allowed.
-        let uploads = match &change.permissions {
-            Some(given) => names_uploads(given),
-            None => old.as_ref().is_some_and(|role| {
-                role.permissions
-                    .set(role.kind)
-                    .contains(Perm::SpaceDeployBinary)
-            }),
-        };
-        if uploads {
-            self.require_uploads_known_everywhere(actor).await?;
-        }
+        self.require_known_everywhere(actor, |perm| match &change.permissions {
+            Some(given) => given.iter().any(|name| name == perm.name()),
+            None => old
+                .as_ref()
+                .is_some_and(|role| role.permissions.set(role.kind).contains(perm)),
+        })
+        .await?;
         self.require_roles_readable_everywhere(actor).await?;
         let Some(old) = old else {
             return Err(not_found("role with this name"));
@@ -551,19 +658,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         if old.seeded && renamed.is_some() {
             return Err(seeded(&old, "renamed"));
         }
-        if let Some(new_name) = renamed {
-            check_role_name(new_name).map_err(|why| invalid(format!("`{new_name}`: {why}.")))?;
-        }
-        if let Some(_new) = renamed {
+        check_role_texts(renamed, None)?;
+        if renamed.is_some() {
             self.refuse_while_a_default(&old, "renamed")?;
         }
-        if let Some(text) = &change.description
-            && text.chars().count() > MAX_ROLE_DESCRIPTION
-        {
-            return Err(invalid(format!(
-                "A description has at most {MAX_ROLE_DESCRIPTION} characters."
-            )));
-        }
+        check_role_texts(None, change.description.as_deref())?;
         let old_perms = old.permissions.set(kind);
         let permissions = match &change.permissions {
             Some(given) => parse_permissions(kind, given)?,
@@ -663,6 +762,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .shape_sets(kind, permissions, reach.as_deref(), every_space.as_deref())
             .await?;
         self.require_holds_added(actor, "role.update", &old.name, kind, after.without(before))?;
+        self.require_galaxies_unmoved(actor, &old, before, after)
+            .await?;
         let mut row = old.clone();
         if let Some(new_name) = renamed {
             self.require_free_name(kind, new_name).await?;
@@ -814,7 +915,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         }
         let replacement = match replace_with {
             None => {
-                if held.users + held.groups + held.rules > 0 {
+                if held.users + held.groups + held.rules + held.members > 0 {
                     return Err(self.in_use(&role, &held).await);
                 }
                 None
@@ -863,6 +964,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
                                 kind,
                                 widened,
                             )?;
+                            if !widened.reach.is_empty() {
+                                self.require_galaxies_covered(actor, "role.delete", &role.name)?;
+                            }
                         }
                     }
                     // A space role that takes over rules gives its
@@ -882,7 +986,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
                             )?;
                         }
                     }
-                    RoleKind::Galaxy => return Err(no_galaxy_role()),
+                    RoleKind::Galaxy => {
+                        let becomes = self.galaxy_sets(&other).await?;
+                        let becomes = becomes
+                            .ok_or_else(|| crate::galaxy_roles::lost_space_role(&other.name))?;
+                        // Each member gets the replacement, as by an edit.
+                        if held.members > 0 {
+                            let was = self.galaxy_sets(&role).await?;
+                            self.require_widen_galaxy_role(
+                                actor,
+                                "role.delete",
+                                &role.name,
+                                was,
+                                becomes,
+                            )?;
+                        }
+                    }
                 }
                 Some(other)
             }
@@ -988,13 +1107,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
             moved.users = held.users;
             moved.groups = held.groups;
             moved.rules = held.rules;
+            moved.members = held.members;
         }
+        let moved_event = if kind == RoleKind::Galaxy {
+            json!({ "members": moved.members })
+        } else {
+            json!({ "users": moved.users, "groups": moved.groups, "rules": moved.rules })
+        };
         self.record(self.event_by("role.deleted", actor).detail(json!({
             "kind": kind_text(kind),
             "key": role.key,
             "name": role.name,
             "replacement": replacement.as_ref().map(|r| r.name.clone()),
-            "moved": { "users": moved.users, "groups": moved.groups, "rules": moved.rules },
+            "moved": moved_event,
             "tokens": listed(&deleted.revoked, revoked_count),
         })));
         loaded?;
@@ -1066,6 +1191,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 plural(held.spaces, "space", "spaces")
             ));
         }
+        if held.members > 0 {
+            parts.push(format!(
+                "{} of {}",
+                plural(held.members, "member", "members"),
+                plural(held.galaxies, "galaxy", "galaxies")
+            ));
+        }
         let mut named = Vec::new();
         for (kind, key) in &held.named_by {
             let name = match self.inner.store.role(*kind, key).await {
@@ -1101,7 +1233,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
 }
 
 /// Refuses a role that is not the one with this key.
-fn of_key(role: &RoleRow, key: Option<&str>) -> Result<()> {
+pub(crate) fn of_key(role: &RoleRow, key: Option<&str>) -> Result<()> {
     match key {
         Some(key) if key != role.key => Err(db(StoreError::Conflict)),
         _ => Ok(()),
@@ -1132,7 +1264,7 @@ fn listed(tokens: &[Token], count: u64) -> serde_json::Value {
     json!({ "count": count, "ids": ids })
 }
 
-fn locked(role: &RoleRow) -> Error {
+pub(crate) fn locked(role: &RoleRow) -> Error {
     Error::new(
         ErrorCode::RoleLocked,
         format!(
@@ -1143,7 +1275,7 @@ fn locked(role: &RoleRow) -> Error {
     )
 }
 
-fn seeded(role: &RoleRow, what: &str) -> Error {
+pub(crate) fn seeded(role: &RoleRow, what: &str) -> Error {
     Error::new(
         ErrorCode::RoleSeeded,
         format!(
@@ -1333,7 +1465,7 @@ mod tests {
             .await,
         )
         .await;
-        // GX1: B5 makes them; until then only the seeded ones are stored.
+        // `create_galaxy_role` makes them. GX1: B6 sends requests there.
         refused(
             h,
             a,
@@ -1638,6 +1770,7 @@ mod tests {
                 users: 0,
                 groups: 0,
                 rules: 2,
+                members: 0,
                 revoked: Vec::new(),
                 revoked_count: 0
             }
