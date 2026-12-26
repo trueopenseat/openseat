@@ -2,8 +2,9 @@
 //! `openseat.toml` (core §5).
 
 use super::Ctx;
-use crate::bundle::{self, Kind, Tree};
+use crate::bundle::{self, Entry, Kind, Tree};
 use crate::output::{self, Failure, Result};
+use ignore::overrides::OverrideBuilder;
 use openseat_types::api::Method;
 use openseat_types::api::content_types::{
     self, DetectFile, DetectMatch, DetectRequest, DetectResponse, MAX_DETECT_CONTENT_BYTES,
@@ -50,11 +51,16 @@ const CONTENT_FILES: &[&str] = &[
     "renv.lock",
     "requirements.txt",
     "pyproject.toml",
+    CARGO_MANIFEST,
+    "rust-toolchain.toml",
+    "rust-toolchain",
     "manifest.json",
     "DESCRIPTION",
     ".python-version",
     "_quarto.yml",
 ];
+
+const CARGO_MANIFEST: &str = "Cargo.toml";
 
 /// The lockfiles a Python type accepts.
 const PYTHON_LOCKFILES: &[&str] = &["uv.lock", "pylock.toml"];
@@ -71,6 +77,62 @@ pub const UV_COMPILE: &[&str] = &[
     "--format",
     "pylock.toml",
 ];
+
+/// The manifests of the workspace members that the text of the root's
+/// `Cargo.toml` names, nearest the root first. Patterns the Hub's types do
+/// not follow are left out: `**`, and paths that leave the project.
+fn member_manifests<'a>(root: &str, entries: &[&'a Entry]) -> Vec<&'a Entry> {
+    let root: toml::Table = root.parse().unwrap_or_default();
+    let patterns = root
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str());
+    let mut members = OverrideBuilder::new("");
+    for pattern in patterns {
+        let parts: Vec<&str> = pattern
+            .split('/')
+            .filter(|part| !matches!(*part, "" | "."))
+            .collect();
+        if parts.is_empty() || pattern.contains("**") || parts.contains(&"..") {
+            continue;
+        }
+        // A pattern that is not valid names no member.
+        let _ = members.add(&format!("/{}/{CARGO_MANIFEST}", parts.join("/")));
+    }
+    let Ok(members) = members.build() else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|e| members.matched(&e.rel, false).is_whitelist())
+        .collect();
+    found.sort_by_key(|e| (e.rel.matches('/').count(), &e.rel));
+    found
+}
+
+/// Adds the text of a file to a detect request, if it is small, is UTF-8 and
+/// fits in what is left of the request.
+fn send(entry: &Entry, contents: &mut BTreeMap<String, String>, used: &mut usize) {
+    let Kind::File { size } = entry.kind else {
+        return;
+    };
+    let left = MAX_DETECT_CONTENT_BYTES - *used;
+    if size > MAX_CONTENT_FILE || entry.rel.len() + size as usize > left {
+        return;
+    }
+    if let Ok(text) = std::fs::read_to_string(&entry.path) {
+        let cost = entry.rel.len() + text.len();
+        // The file may have grown since it was listed.
+        if cost <= left {
+            *used += cost;
+            contents.insert(entry.rel.clone(), text);
+        }
+    }
+}
 
 /// Builds the detect request: the file list, nearest the root first when
 /// there are too many, and the text of the small files a type may read.
@@ -93,41 +155,30 @@ pub fn detect_request(tree: &Tree) -> DetectRequest {
         })
         .collect();
 
+    let mut contents = BTreeMap::new();
+    let mut used = 0;
     // Named files first, then source files at the root, which may be entry
-    // points.
+    // points, then the members of a Cargo workspace.
+    for name in CONTENT_FILES {
+        if let Some(entry) = tree.entries.iter().find(|e| e.rel == *name) {
+            send(entry, &mut contents, &mut used);
+        }
+    }
     let is_source = |rel: &str| {
         !rel.contains('/')
             && [".py", ".R", ".r"]
                 .iter()
                 .any(|suffix| rel.ends_with(suffix))
     };
-    let wanted = CONTENT_FILES.iter().copied().map(str::to_owned).chain(
-        tree.entries
-            .iter()
-            .filter(|e| is_source(&e.rel))
-            .map(|e| e.rel.clone()),
-    );
-    let mut contents = BTreeMap::new();
-    let mut used = 0;
-    for rel in wanted {
-        let Some(entry) = tree.entries.iter().find(|e| e.rel == rel) else {
-            continue;
-        };
-        let Kind::File { size } = entry.kind else {
-            continue;
-        };
-        let cost = rel.len() + size as usize;
-        if size > MAX_CONTENT_FILE || used + cost > MAX_DETECT_CONTENT_BYTES {
-            continue;
-        }
-        // A file that is not UTF-8 is not sent.
-        if let Ok(text) = std::fs::read_to_string(&entry.path) {
-            // The file may have grown since it was listed.
-            if used + rel.len() + text.len() <= MAX_DETECT_CONTENT_BYTES {
-                used += rel.len() + text.len();
-                contents.insert(rel, text);
-            }
-        }
+    for entry in tree.entries.iter().filter(|e| is_source(&e.rel)) {
+        send(entry, &mut contents, &mut used);
+    }
+    let members = contents
+        .get(CARGO_MANIFEST)
+        .map(|root| member_manifests(root, &entries))
+        .unwrap_or_default();
+    for entry in members {
+        send(entry, &mut contents, &mut used);
     }
     DetectRequest { files, contents }
 }
@@ -184,8 +235,31 @@ pub fn requirement_names(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Reads `manifest.json`, `renv.lock`, `requirements.txt` and
-/// `.python-version` of a project directory, where they exist.
+/// The toolchain a Cargo project names, and the file that names it. As for
+/// the types `rust` and `script-rust`, the first file that has a channel
+/// decides; one they refuse is not returned.
+fn rust_toolchain(read: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    ["rust-toolchain.toml", "rust-toolchain"]
+        .into_iter()
+        .find_map(|name| {
+            let text = read(name)?;
+            let channel = match text.parse::<toml::Table>() {
+                Ok(table) => table.get("toolchain")?.get("channel")?.as_str()?.to_owned(),
+                // The older form of the file without an extension is one line.
+                Err(_) if name == "rust-toolchain" => text.lines().next()?.trim().to_owned(),
+                Err(_) => return None,
+            };
+            Some((name, channel))
+        })
+        .filter(|(_, channel)| {
+            let known = |c: char| c.is_ascii_alphanumeric() || ".<>=~-".contains(c);
+            !channel.is_empty() && channel.len() <= 64 && channel.chars().all(known)
+        })
+}
+
+/// Reads `manifest.json`, `renv.lock`, `requirements.txt`,
+/// `.python-version` and the toolchain file of a Cargo project in a project
+/// directory, where they exist.
 pub fn read_foreign(dir: &Path) -> Foreign {
     let mut foreign = Foreign::default();
     let read = |name: &str| {
@@ -228,6 +302,9 @@ pub fn read_foreign(dir: &Path) -> Foreign {
             .notes
             .push(format!(".python-version: Python {version}"));
         foreign.python = Some(version);
+    }
+    if let Some((file, channel)) = rust_toolchain(read) {
+        foreign.notes.push(format!("{file}: Rust {channel}"));
     }
     if let Some(requirements) = read("requirements.txt") {
         let names = requirement_names(&requirements);
@@ -512,10 +589,15 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
                 match choose(&matches, &foreign, ctx.out.json)?.or(foreign.content_type.clone()) {
                     Some(content_type) => content_type,
                     None => {
-                        return Err(Failure::usage(
-                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock. \
+                        let rust = if tree.has(CARGO_MANIFEST) {
+                            ". This server has no type for a Rust project; it may be older than this program"
+                        } else {
+                            ", a Rust project a Cargo.toml"
+                        };
+                        return Err(Failure::usage(format!(
+                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock{rust}. \
                              See the types with `openseat content-types list` and choose one with `openseat init --type <name>`.",
-                        ));
+                        )));
                     }
                 }
             }
@@ -573,9 +655,13 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         content_type.as_str(),
         "shiny-r" | "plumber" | "script-r" | "rmarkdown"
     );
+    let is_rust = bundle::is_rust_type(&content_type);
     // A shell script has no environment, and a Quarto document needs one
-    // only if it runs code.
-    let no_lock = matches!(content_type.as_str(), "script-bash" | "quarto" | "static");
+    // only if it runs code. Cargo has a lockfile of its own.
+    let no_lock = is_rust || matches!(content_type.as_str(), "script-bash" | "quarto" | "static");
+    if is_rust && let Some(warning) = bundle::cargo_lock_warning(dir, &tree) {
+        eprintln!("warning: {warning}");
+    }
     // A script is deployed and then run; a document is rendered by its
     // deployment.
     let is_script = content_type.starts_with("script-");
@@ -693,5 +779,160 @@ mod tests {
             ["app.py", "openseat.toml"]
         );
         assert!(request.within_limits());
+    }
+
+    /// Writes the files, each with its directories.
+    fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, text) in files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    fn sent(dir: &tempfile::TempDir) -> DetectRequest {
+        let request = detect_request(&bundle::walk(dir.path()).unwrap());
+        assert!(request.within_limits());
+        request
+    }
+
+    #[test]
+    fn a_cargo_project_sends_its_manifests_for_detection() {
+        let dir = project(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"./web/\", \"crates/*\", \"../out\", \"**\", 7]\n",
+            ),
+            ("Cargo.lock", "version = 4\n"),
+            ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.97\"\n"),
+            ("rust-toolchain", "1.97\n"),
+            ("web/Cargo.toml", "[package]\nname = \"web\"\n"),
+            ("crates/a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            // Neither is a member.
+            ("crates/a/deep/Cargo.toml", "[package]\nname = \"deep\"\n"),
+            ("vendor/serde/Cargo.toml", "[package]\nname = \"serde\"\n"),
+        ]);
+        let request = sent(&dir);
+        assert_eq!(
+            request.contents.keys().collect::<Vec<_>>(),
+            [
+                "Cargo.toml",
+                "crates/a/Cargo.toml",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+                "web/Cargo.toml",
+            ]
+        );
+        // The server is told that there is a lockfile, and no more.
+        assert!(request.files.iter().any(|f| f.path == "Cargo.lock"));
+
+        // Without a manifest of a workspace no other manifest is sent.
+        for root in ["[package]\nname = \"a\"\n", "not TOML ["] {
+            fs::write(dir.path().join("Cargo.toml"), root).unwrap();
+            assert!(!sent(&dir).contents.contains_key("web/Cargo.toml"));
+        }
+    }
+
+    #[test]
+    fn the_manifests_nearest_the_root_are_sent_when_not_all_fit() {
+        let large = format!("#{}\n", "x".repeat(1_000_000));
+        let dir = project(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"a/deep/*\", \"crates/*\", \"web\"]\n",
+            ),
+            ("a/deep/x/Cargo.toml", &large),
+            ("crates/b/Cargo.toml", &large),
+            ("crates/c/Cargo.toml", &large),
+            ("crates/d/Cargo.toml", &large),
+            ("web/Cargo.toml", &large),
+        ]);
+        assert_eq!(
+            sent(&dir).contents.keys().collect::<Vec<_>>(),
+            [
+                "Cargo.toml",
+                "crates/b/Cargo.toml",
+                "crates/c/Cargo.toml",
+                "crates/d/Cargo.toml",
+                "web/Cargo.toml",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_toolchain_a_file_names_is_noted_and_is_no_setting() {
+        let notes = |files: &[(&str, &str)]| {
+            let foreign = read_foreign(project(files).path());
+            assert_eq!(foreign.content_type, None);
+            assert!(runtime_for("rust", &foreign, &Tree::default()).is_empty());
+            foreign.notes
+        };
+        let table = "[toolchain]\nchannel = \"nightly-2026-01-02\"\n";
+        // The order is the one of the Hub's own types.
+        assert_eq!(
+            notes(&[("rust-toolchain.toml", table), ("rust-toolchain", "1.90\n")]),
+            ["rust-toolchain.toml: Rust nightly-2026-01-02"]
+        );
+        assert_eq!(
+            notes(&[("rust-toolchain", "1.90\n")]),
+            ["rust-toolchain: Rust 1.90"]
+        );
+        assert_eq!(
+            notes(&[("rust-toolchain", table)]),
+            ["rust-toolchain: Rust nightly-2026-01-02"]
+        );
+        // A file that names none, or something that is no toolchain.
+        for text in ["", "[toolchain]\nprofile = \"minimal\"\n", "\u{1b}[2J\n"] {
+            assert!(notes(&[("rust-toolchain", text)]).is_empty(), "{text:?}");
+        }
+        // The Hub takes the first file that has a channel, and refuses this
+        // one: the other file says nothing about the build.
+        for channel in ["nightly-x86_64-unknown-linux-gnu", ""] {
+            let table = format!("[toolchain]\nchannel = \"{channel}\"\n");
+            assert_eq!(
+                notes(&[
+                    ("rust-toolchain.toml", &table),
+                    ("rust-toolchain", "1.90\n")
+                ]),
+                [""; 0],
+                "{channel}"
+            );
+        }
+        // One without a channel leaves the choice to the other.
+        assert_eq!(
+            notes(&[
+                (
+                    "rust-toolchain.toml",
+                    "[toolchain]\nprofile = \"minimal\"\n"
+                ),
+                ("rust-toolchain", "1.90\n"),
+            ]),
+            ["rust-toolchain: Rust 1.90"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_that_is_a_link_is_not_sent() {
+        use std::os::unix::fs::symlink;
+        let root = "[workspace]\nmembers = [\"a\", \"b\"]\n";
+        let dir = project(&[
+            ("Cargo.toml", root),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("b/real.toml", "[package]\nname = \"b\"\n"),
+            ("real.toml", root),
+        ]);
+        symlink("real.toml", dir.path().join("b/Cargo.toml")).unwrap();
+        assert_eq!(
+            sent(&dir).contents.keys().collect::<Vec<_>>(),
+            ["Cargo.toml", "a/Cargo.toml"]
+        );
+        fs::remove_file(dir.path().join("Cargo.toml")).unwrap();
+        symlink("real.toml", dir.path().join("Cargo.toml")).unwrap();
+        let request = sent(&dir);
+        assert!(request.contents.is_empty(), "{:?}", request.contents);
+        assert!(request.files.iter().any(|f| f.path == "Cargo.toml"));
     }
 }
