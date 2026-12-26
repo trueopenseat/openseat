@@ -111,7 +111,7 @@ macro_rules! row {
 /// The routes mounted after the release before AC4. They have no earlier
 /// answer, so the oracle has no row for them: a test of their own says what
 /// each needs (`tests/roles.rs`, `tests/route_table.rs`,
-/// `tests/galaxies.rs`).
+/// `tests/galaxies.rs`, `tests/galaxy_spaces.rs`).
 pub(super) const ADDED: &[Route] = &[
     types::roles::PERMISSIONS,
     types::roles::LIST,
@@ -130,6 +130,15 @@ pub(super) const ADDED: &[Route] = &[
     types::galaxies::PUT_MEMBER,
     types::galaxies::DELETE_MEMBER,
     types::galaxies::EVENTS,
+    types::galaxies::PUT_BOUNDS,
+    types::galaxies::SPACES,
+    types::galaxies::CREATE_SPACE,
+    types::galaxies::ADOPT,
+    types::galaxies::PUT_OFFER,
+    types::galaxies::DELETE_OFFER,
+    types::galaxies::OFFERS,
+    types::galaxies::ACCEPT,
+    types::galaxies::DECLINE,
 ];
 
 /// One row per mounted route, and one per case for a route whose check
@@ -814,6 +823,7 @@ fn the_route_table_decides_as_the_oracle_for_every_route_and_case() {
                     grant: ScopeGrant::of_scopes(scopes.as_deref()),
                     is_owner: case.space.owner.is_user(s.user_id),
                     // No route of the old table names a galaxy.
+                    galaxy_owned: false,
                     galaxy: PermSet::EMPTY,
                     offered: false,
                 };

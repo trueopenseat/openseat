@@ -1,8 +1,12 @@
 //! The bodies of galaxies, their members and volumes, and of offers of their
-//! spaces (design `galaxies.md`, part A §7). The routes of volumes, offers and
-//! bounds come with the pieces that serve them.
+//! spaces (design `galaxies.md`, part A §7). The routes of volumes come with
+//! the pieces that serve them.
 
+use super::access::AccessRule;
+use super::hub_socket::Attachment;
 use super::roles::Answered;
+use super::sources::Source;
+use super::spaces::Space;
 use super::{Method, PrincipalKind, Route, Timestamp, path};
 use crate::config::BackendKind;
 use crate::galaxies::{GalaxyBounds, GalaxyName, VolumeName};
@@ -64,6 +68,106 @@ pub const DELETE_MEMBER: Route = Route::new(
 /// may hold fewer events than `limit`, or none, and still have a `next`: the
 /// Hub looks through a bounded number of its events for one answer.
 pub const EVENTS: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/events");
+
+/// `PUT /galaxies/{galaxy}/bounds`. `server.galaxies.manage`. Takes
+/// `If-Match`. Body [`PutBounds`]; answers `200` with [`Galaxy`]. A bound below
+/// what the galaxy has takes nothing away: it refuses what would be new.
+pub const PUT_BOUNDS: Route =
+    Route::new(Method::Put, "/api/v1/galaxies/{galaxy}/bounds").with_if_match();
+
+/// `GET /galaxies/{galaxy}/spaces`. `galaxy.open`. Query
+/// [`super::spaces::SpaceListQuery`] without `galaxy`; answers `200` with a
+/// page of [`super::spaces::SpaceSummary`]: the spaces of the galaxy that the
+/// caller may open.
+pub const SPACES: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/spaces");
+
+/// `POST /galaxies/{galaxy}/spaces`. `galaxy.spaces.create`. Body
+/// [`super::spaces::CreateSpace`]; answers `201` with [`Space`]. The galaxy
+/// owns the space. The caller gets the role `collaborator` in it, by a rule
+/// that counts while the caller is a member of the galaxy. A galaxy that has
+/// as many spaces as it may is `galaxy.at_limit`.
+pub const CREATE_SPACE: Route = Route::new(Method::Post, "/api/v1/galaxies/{galaxy}/spaces");
+
+/// `POST /galaxies/{galaxy}/spaces/{space}/adopt`. `galaxy.spaces.create`, and
+/// `space.delete` in the space. Body [`NoFields`]; answers `200` with
+/// [`Space`]. Moves a personal space into the galaxy: only the account that
+/// owns it, or an administrator, does. That account keeps the role
+/// `collaborator`, by a rule that counts while it is a member of the galaxy.
+/// The owner's approval and the viewers' consent end, and the space's
+/// notification is suspended. A space that does not exist, or that the caller
+/// may not open, is `galaxy.space_not_in`; one that a galaxy owns already is
+/// `space.galaxy_owned`; one with an integration attached as its owner's is
+/// `galaxy.owner_attachment`; one with a deployment or a change under way is
+/// `deploy.in_progress`.
+pub const ADOPT: Route = Route::new(
+    Method::Post,
+    "/api/v1/galaxies/{galaxy}/spaces/{space}/adopt",
+);
+
+/// `PUT /galaxies/{galaxy}/spaces/{space}/offer`. `galaxy.spaces.transfer`, and
+/// every permission in the space. Body [`PutOffer`]; answers `200` with
+/// [`Offer`]. The account may accept within seven days. A space has one offer:
+/// another one while it is live is `conflict.revision`. A space that is not in
+/// the galaxy, or that the caller may not open, is `galaxy.space_not_in`.
+pub const PUT_OFFER: Route = Route::new(
+    Method::Put,
+    "/api/v1/galaxies/{galaxy}/spaces/{space}/offer",
+);
+
+/// `DELETE /galaxies/{galaxy}/spaces/{space}/offer`. `galaxy.spaces.transfer`.
+/// Withdraws the offer, whoever made it. Answers `204`; without an offer
+/// `offer.not_found`.
+pub const DELETE_OFFER: Route = Route::new(
+    Method::Delete,
+    "/api/v1/galaxies/{galaxy}/spaces/{space}/offer",
+);
+
+/// `GET /offers`. `account.read`. Answers `200` with a list of [`Offer`]: the
+/// live offers to the caller, the oldest first.
+pub const OFFERS: Route = Route::new(Method::Get, "/api/v1/offers");
+
+/// `POST /spaces/{name}/accept`. The account that the offer names, with
+/// `server.spaces.create`. Body [`NoFields`]; answers `200` with
+/// [`Accepted`]. The account owns the space from then on. The rules that
+/// count for members of the galaxy and the mounts of its volumes end, and so
+/// do the viewers' consent and the notification. To every other account, and
+/// where the account that made the offer may not make it any more, the answer
+/// is `offer.not_found`; past its time `offer.expired`.
+pub const ACCEPT: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/accept");
+
+/// `POST /spaces/{name}/decline`. As [`ACCEPT`], and ends the offer. Body
+/// [`NoFields`]; answers `204`.
+pub const DECLINE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/decline");
+
+/// The path of the bounds of a galaxy.
+pub fn bounds_path(galaxy: &GalaxyName) -> String {
+    path(&PUT_BOUNDS, &[galaxy.as_str()])
+}
+
+/// The path of the spaces of a galaxy.
+pub fn spaces_path(galaxy: &GalaxyName) -> String {
+    path(&SPACES, &[galaxy.as_str()])
+}
+
+/// The path that moves a space into a galaxy.
+pub fn adopt_path(galaxy: &GalaxyName, space: &SpaceName) -> String {
+    path(&ADOPT, &[galaxy.as_str(), space.as_str()])
+}
+
+/// The path of the offer of a galaxy's space.
+pub fn offer_path(galaxy: &GalaxyName, space: &SpaceName) -> String {
+    path(&PUT_OFFER, &[galaxy.as_str(), space.as_str()])
+}
+
+/// The path that accepts the offer of a space.
+pub fn accept_path(space: &SpaceName) -> String {
+    path(&ACCEPT, &[space.as_str()])
+}
+
+/// The path that declines the offer of a space.
+pub fn decline_path(space: &SpaceName) -> String {
+    path(&DECLINE, &[space.as_str()])
+}
 
 /// The path of one galaxy.
 pub fn galaxy_path(galaxy: &GalaxyName) -> String {
@@ -301,6 +405,8 @@ pub struct PutMount {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     pub space: SpaceName,
+    /// The galaxy that owns the space.
+    pub galaxy: GalaxyName,
     /// The user name of the account that may accept it.
     pub to_user: String,
     /// The user name of the account that made it.
@@ -314,6 +420,40 @@ pub struct Offer {
 pub struct PutOffer {
     /// A user name.
     pub to_user: String,
+}
+
+/// The body `{}` of an act that needs nothing said.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoFields {}
+
+/// The answer to an accepted offer: the space, and what came with it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Accepted {
+    pub space: Space,
+    pub stays: Stays,
+}
+
+/// What stayed with a space that moved out of a galaxy. The new owner looks
+/// through it: people of the galaxy set it up. A list that the caller's
+/// credential may not read is absent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stays {
+    /// How many secrets the space has.
+    pub secret_count: u64,
+    /// The names of the secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Vec<String>>,
+    /// The integrations attached to the space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<Attachment>>,
+    /// Whether the space has a Git source.
+    pub has_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    /// Who opens the space by its own rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<AccessRule>>,
 }
 
 #[cfg(test)]
@@ -335,11 +475,19 @@ mod tests {
         assert_eq!(galaxy_path(&galaxy), "/api/v1/galaxies/analytics");
         assert_eq!(members_path(&galaxy), "/api/v1/galaxies/analytics/members");
         assert_eq!(events_path(&galaxy), "/api/v1/galaxies/analytics/events");
+        assert_eq!(bounds_path(&galaxy), "/api/v1/galaxies/analytics/bounds");
+        assert_eq!(spaces_path(&galaxy), "/api/v1/galaxies/analytics/spaces");
+        let space: SpaceName = "board".parse().unwrap();
+        let one = "/api/v1/galaxies/analytics/spaces/board";
+        assert_eq!(adopt_path(&galaxy, &space), format!("{one}/adopt"));
+        assert_eq!(offer_path(&galaxy, &space), format!("{one}/offer"));
+        assert_eq!(accept_path(&space), "/api/v1/spaces/board/accept");
+        assert_eq!(decline_path(&space), "/api/v1/spaces/board/decline");
         assert_eq!(
             member_path(&galaxy, PrincipalKind::Group, "data team"),
             "/api/v1/galaxies/analytics/members/group/data%20team"
         );
-        for route in [UPDATE, DELETE, PUT_MEMBER, DELETE_MEMBER] {
+        for route in [UPDATE, DELETE, PUT_MEMBER, DELETE_MEMBER, PUT_BOUNDS] {
             assert!(route.if_match, "{}", route.path);
         }
     }
@@ -416,11 +564,12 @@ mod tests {
         round_trip(
             &Offer {
                 space: "board".parse().unwrap(),
+                galaxy: "analytics".parse().unwrap(),
                 to_user: "someone".into(),
                 by_user: "team-lead".into(),
                 expires_at: at(),
             },
-            json!({"space": "board", "to_user": "someone", "by_user": "team-lead", "expires_at": AT}),
+            json!({"space": "board", "galaxy": "analytics", "to_user": "someone", "by_user": "team-lead", "expires_at": AT}),
         );
         round_trip(
             &GalaxyMember {
@@ -497,9 +646,25 @@ mod tests {
         assert_eq!(member.kind, Answered::Unknown("robot".into()));
         assert_eq!(serde_json::to_value(&member).unwrap(), robot);
         let offer: Offer = serde_json::from_value(json!({
-            "space": "board", "to_user": "a", "by_user": "b", "expires_at": AT, "why": "x"
+            "space": "board", "galaxy": "analytics", "to_user": "a", "by_user": "b",
+            "expires_at": AT, "why": "x"
         }))
         .unwrap();
         assert_eq!(offer.to_user, "a");
+        round_trip(&NoFields {}, json!({}));
+        assert!(serde_json::from_value::<NoFields>(json!({"force": true})).is_err());
+        // What the credential may not read is absent, and the numbers stay.
+        let stays = Stays {
+            secret_count: 2,
+            secrets: None,
+            attachments: None,
+            has_source: true,
+            source: None,
+            rules: Some(Vec::new()),
+        };
+        round_trip(
+            &stays,
+            json!({"secret_count": 2, "has_source": true, "rules": []}),
+        );
     }
 }

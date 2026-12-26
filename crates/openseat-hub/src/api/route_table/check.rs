@@ -9,8 +9,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use openseat_auth::Principal;
 use openseat_auth::access::{self, SpaceAccess};
-use openseat_auth::galaxies::galaxy_not_found;
-use openseat_store::model::{AccessRule, Galaxy, Millis, Owner, Space};
+use openseat_auth::galaxies::{galaxy_not_found, no_offer};
+use openseat_store::model::{AccessRule, Galaxy, Millis, Owner, Space, SpaceOffer};
 use openseat_store::repo::{AccessRepo, GalaxyRepo, SpaceRepo};
 use openseat_types::api::Route;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
@@ -31,9 +31,12 @@ pub struct Facts {
     pub grant: ScopeGrant,
     /// Whether the caller owns the space.
     pub is_owner: bool,
+    /// Whether a galaxy owns the space, so that no account does.
+    pub galaxy_owned: bool,
     /// The permissions held in the galaxy, or none with no galaxy.
     pub galaxy: PermSet,
-    /// Whether a live offer of the space names the caller (GX-18).
+    /// Whether an offer of the space names the caller, by an account that
+    /// may still make it (GX-18).
     pub offered: bool,
 }
 
@@ -48,7 +51,7 @@ pub enum Where<'a> {
     Space(&'a SpaceName),
     /// A galaxy that exists.
     Galaxy(&'a GalaxyName),
-    /// A space of a galaxy: the space is in it.
+    /// A galaxy and a space: the space is in it, or is to be moved in.
     GalaxySpace(&'a GalaxyName, &'a SpaceName),
 }
 
@@ -67,6 +70,8 @@ pub enum Refusal {
     Publisher,
     Tokens,
     OwnerOnly,
+    /// An act of the owner in person on a galaxy's space.
+    GalaxyOwned,
     /// There is no such galaxy, or the caller may not open it: one answer.
     GalaxyNotFound,
     NotHeldInGalaxy(Perm),
@@ -115,6 +120,14 @@ impl Refusal {
             Refusal::OwnerOnly => {
                 forbidden(format!("Only the owner of space `{place}` can {what}."))
             }
+            Refusal::GalaxyOwned => Error::new(
+                ErrorCode::SpaceGalaxyOwned,
+                format!(
+                    "You cannot {what}: space `{place}` belongs to a galaxy, and only an account \
+                     that owns a space does that."
+                ),
+            )
+            .into(),
             Refusal::GalaxyNotFound => galaxy_not_found().into(),
             Refusal::NotHeldInGalaxy(perm) => forbidden(format!(
                 "You need the permission `{}` in the galaxy `{place}` to do this. Ask an owner of \
@@ -123,14 +136,10 @@ impl Refusal {
             )),
             Refusal::NotInGalaxy => Error::new(
                 ErrorCode::GalaxySpaceNotIn,
-                "There is no space of this name in the galaxy, or you may not open it.",
+                "There is no such space here, or you may not open it.",
             )
             .into(),
-            Refusal::NoOffer => Error::new(
-                ErrorCode::OfferNotFound,
-                "There is no offer of this space to you.",
-            )
-            .into(),
+            Refusal::NoOffer => no_offer().into(),
         }
     }
 }
@@ -247,6 +256,11 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
                 return Err(Refusal::NotFound);
             };
             opens(facts, at)?;
+            // Only once the case is known: a service integration is attached
+            // to a galaxy's space too.
+            if identity && facts.galaxy_owned {
+                return Err(Refusal::GalaxyOwned);
+            }
             if !facts.grant.covers(name).contains(scope) {
                 return Err(Refusal::Scope(scope));
             }
@@ -264,6 +278,12 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
             let by_server = (facts.server & facts.grant.covers(None)).contains(server);
             if by_owner || by_server {
                 Ok(())
+            } else if facts.galaxy_owned {
+                Err(if facts.server.contains(server) {
+                    Refusal::AdminScope(server)
+                } else {
+                    Refusal::Administrator(server)
+                })
             } else {
                 Err(Refusal::OwnerOnly)
             }
@@ -308,6 +328,17 @@ fn decide_with(need: Need, facts: &Facts, at: Where<'_>, identity: bool) -> Resu
 pub struct Granted {
     pub space: Space,
     pub rules: Vec<AccessRule>,
+}
+
+impl Granted {
+    /// Refuses an act of the owner in person on a galaxy's space, before
+    /// anything else of the act is looked at. `what` finishes "You cannot".
+    pub fn owned_by_an_account(&self, what: &str) -> ApiResult<()> {
+        if matches!(self.space.owner, Owner::Galaxy(_)) {
+            return Err(Refusal::GalaxyOwned.error(self.space.name.as_str(), what));
+        }
+        Ok(())
+    }
 }
 
 /// A galaxy the caller may act on, with the permissions the account holds in
@@ -467,6 +498,7 @@ fn facts_of(p: &Principal, held: PermSet, is_owner: bool) -> Facts {
         server: access::server_permissions(&p.subject()),
         grant: p.grant(),
         is_owner,
+        galaxy_owned: false,
         galaxy: PermSet::EMPTY,
         offered: false,
     }
@@ -515,9 +547,8 @@ pub(crate) fn effective_subject(app: &App, p: &Principal) -> access::Subject {
 /// Whether a request that passed this need may change the space.
 fn changes(need: Need) -> bool {
     match need {
-        Need::Space(p) | Need::Server(p) | Need::Galaxy(p) | Need::GalaxySpace(_, p) => {
-            p.class() == Class::Change
-        }
+        Need::Space(p) | Need::Server(p) | Need::Galaxy(p) => p.class() == Class::Change,
+        Need::GalaxySpace(p, q) => [p, q].iter().any(|p| p.class() == Class::Change),
         // The owner's own acts, and taking a space over.
         Need::OwnerPerson { .. } | Need::OwnerOrServer { .. } | Need::Offered => true,
         Need::Open | Need::Account(_) | Need::DashboardOnly => false,
@@ -566,7 +597,8 @@ async fn check_space(
             ));
         }
     }
-    let facts = facts_of(p, held, space.owner.is_user(subject.user_id));
+    let mut facts = facts_of(p, held, space.owner.is_user(subject.user_id));
+    facts.galaxy_owned = matches!(space.owner, Owner::Galaxy(_));
     let at = Where::Space(&space.name);
     let decided = if full {
         decide(need, &facts, at)
@@ -661,7 +693,10 @@ impl Caller {
         let subject = self.p.subject();
         let held =
             access::space_permissions(&subject, &SpaceAccess::of(&granted.space, &granted.rules));
-        self.facts(held, granted.space.owner.is_user(subject.user_id))
+        Facts {
+            galaxy_owned: matches!(granted.space.owner, Owner::Galaxy(_)),
+            ..self.facts(held, granted.space.owner.is_user(subject.user_id))
+        }
     }
 
     /// The row of the request.
@@ -805,14 +840,11 @@ impl Caller {
 
     /// A check of a space marks the row, but its first step for an
     /// `OwnerPerson` row and for a row whose cases take the place of its need:
-    /// the handler completes those with the owner's act or the case.
+    /// the handler completes those with the owner's act or the case. A case
+    /// that is asked beside the need does not hold it back.
     fn after_space(&self, need: Need, first: bool) {
-        let completed_by_the_handler = matches!(need, Need::OwnerPerson { .. })
-            || self
-                .row
-                .cases
-                .iter()
-                .any(|c| !matches!(c.need, Need::OwnerPerson { .. }));
+        let completed_by_the_handler =
+            matches!(need, Need::OwnerPerson { .. }) || self.row.cases.iter().any(|c| !c.beside);
         if !(first && completed_by_the_handler) {
             self.mark.mark();
         }
@@ -868,16 +900,72 @@ impl Caller {
         Ok(GrantedGalaxy { galaxy, held })
     }
 
+    /// The galaxy with this name, for a row whose need is a server
+    /// permission, which was asked before the handler ran.
+    pub(crate) async fn any_galaxy(&self, app: &App, name: &str) -> ApiResult<GrantedGalaxy> {
+        if !matches!(self.row.need, Need::Server(_)) {
+            return Err(self.no_galaxy_here());
+        }
+        let galaxy = named_galaxy(app, name).await?;
+        let held = access::galaxy_permissions(&effective_subject(app, &self.p), galaxy.id);
+        Ok(GrantedGalaxy { galaxy, held })
+    }
+
     /// The galaxy and its space, if the caller's credential meets the row's
     /// need in both. A space that is not in the galaxy, one that does not
     /// exist and one the caller may not open have the same answer.
-    // The first route with this need comes with the spaces of galaxies.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn galaxy_space(
         &self,
         app: &App,
         galaxy: &str,
         space: &str,
+    ) -> ApiResult<(GrantedGalaxy, Granted)> {
+        self.galaxy_and_space(app, galaxy, space, false).await
+    }
+
+    /// The same for a space that is to be moved into the galaxy, whoever owns
+    /// it now: one that does not exist and one the caller may not open have
+    /// the same answer.
+    pub(crate) async fn space_to_adopt(
+        &self,
+        app: &App,
+        galaxy: &str,
+        space: &str,
+    ) -> ApiResult<(GrantedGalaxy, Granted)> {
+        self.galaxy_and_space(app, galaxy, space, true).await
+    }
+
+    /// The space of the offer to the caller, with the offer. Every other
+    /// account is told that there is none, whether the space exists or not.
+    pub(crate) async fn offered(&self, app: &App, name: &str) -> ApiResult<(SpaceOffer, Space)> {
+        if self.row.need != Need::Offered {
+            return Err(self.no_galaxy_here());
+        }
+        let space = match name.parse::<SpaceName>() {
+            Ok(name) => app.store.space_by_name(name.as_str()).await?,
+            Err(_) => None,
+        };
+        let offer = match &space {
+            Some(space) => app.auth.offer_to(&self.p, space).await?,
+            None => None,
+        };
+        let Some((offer, space)) = offer.zip(space) else {
+            return Err(Refusal::NoOffer.error("", ""));
+        };
+        let mut facts = self.facts(PermSet::EMPTY, false);
+        facts.offered = true;
+        decide(self.row.need, &facts, Where::Space(&space.name))
+            .map_err(|r| r.error(space.name.as_str(), ""))?;
+        self.mark.mark();
+        Ok((offer, space))
+    }
+
+    async fn galaxy_and_space(
+        &self,
+        app: &App,
+        galaxy: &str,
+        space: &str,
+        adopts: bool,
     ) -> ApiResult<(GrantedGalaxy, Granted)> {
         let Need::GalaxySpace(perm, there) = self.row.need else {
             return Err(self.no_galaxy_here());
@@ -897,7 +985,7 @@ impl Caller {
             Ok(name) => app.store.space_by_name(name.as_str()).await?,
             Err(_) => None,
         };
-        let Some(space) = found.filter(|s| s.owner == Owner::Galaxy(galaxy.id)) else {
+        let Some(space) = found.filter(|s| adopts || s.owner == Owner::Galaxy(galaxy.id)) else {
             return Err(refuse(Refusal::NotInGalaxy, space));
         };
         let rules = app.store.list_access_rules(space.id).await?;
@@ -1088,6 +1176,7 @@ mod tests {
             server,
             grant,
             is_owner: false,
+            galaxy_owned: false,
             galaxy: PermSet::EMPTY,
             offered: false,
         };
@@ -1338,6 +1427,7 @@ mod tests {
             server: PermSet::of(&[Perm::ServerSpacesCreate]),
             grant: ScopeGrant::all(),
             is_owner: false,
+            galaxy_owned: true,
             galaxy: PermSet::of(&[Perm::GalaxyOpen, Perm::GalaxySpacesTransfer]),
             offered: true,
         }
@@ -1466,7 +1556,40 @@ mod tests {
         }
     }
 
-    /// `Caller::galaxy_space`, which no route has yet, against a store.
+    /// What only the account that owns a space does is no act on a galaxy's
+    /// space, by whoever; who may not open the space is not told whose it is.
+    #[test]
+    fn an_act_of_the_owner_in_person_is_none_on_a_galaxys_space() {
+        let space: SpaceName = "sales".parse().unwrap();
+        let at = Where::Space(&space);
+        let person = Need::OwnerPerson {
+            scope: Perm::SpaceDeploy,
+        };
+        let facts = galaxy_facts();
+        assert_eq!(decide(person, &facts, at), Err(Refusal::GalaxyOwned));
+        assert_eq!(first_step(person, &facts, at), Ok(()));
+        let hidden = Facts {
+            held: PermSet::EMPTY,
+            ..galaxy_facts()
+        };
+        assert_eq!(decide(person, &hidden, at), Err(Refusal::NotFound));
+        // The server permission alone counts for the other need.
+        let manage = Perm::ServerIntegrationsManage;
+        let either = Need::OwnerOrServer {
+            space: Perm::SpaceDeploy,
+            server: manage,
+        };
+        let refused = decide(either, &facts, at);
+        assert_eq!(refused, Err(Refusal::Administrator(manage)));
+        let mut facts = galaxy_facts();
+        facts.server = PermSet::of(&[manage]);
+        assert_eq!(decide(either, &facts, at), Ok(()));
+        facts.grant = ScopeGrant::of_scopes(Some(&[TokenScope::DEPLOY]));
+        let refused = decide(either, &facts, at);
+        assert_eq!(refused, Err(Refusal::AdminScope(manage)));
+    }
+
+    /// `Caller::galaxy_space` against a store.
     #[tokio::test]
     async fn the_space_of_a_galaxy_is_found_in_that_galaxy_alone() {
         use openseat_store::testing_galaxies as raw;

@@ -1,0 +1,321 @@
+//! A Hub inside the test with the accounts and the two galaxies of the plan,
+//! for the tests of galaxies and of their spaces.
+
+#![allow(dead_code)]
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use openseat_auth::dashboard::challenge_of;
+use openseat_auth::galaxies::NewGalaxy;
+use openseat_hub::api::{self, Ctx, ErrorMark};
+use openseat_hub::startup;
+use openseat_hub::state::App;
+use openseat_store::model::{Principal as Member, Session};
+use openseat_store::repo::{GalaxyRepo, GroupRepo, SessionRepo, UserRepo};
+use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::config::HubConfig;
+use openseat_types::id::{SessionId, UserId};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+pub const PASSWORD: &str = "a password of the test";
+pub const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+pub const MINUTE: i64 = 60_000;
+
+pub const ANALYTICS: &str = "/api/v1/galaxies/analytics";
+
+pub fn config(dir: &std::path::Path, extra: &str) -> HubConfig {
+    let database = openseat_store::testing_postgres::database_table_for(dir);
+    HubConfig::parse(&format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+         [access]\ncache_ttl = \"200ms\"\nmax_stale = \"5s\"\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [dashboard]\nenabled = true\nhost = \"dash.test\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
+         [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+         [safeguards]\nallow_unprotected = true\n{extra}{database}",
+        dir.display(),
+    ))
+    .unwrap()
+}
+
+/// A Hub inside the test, and a token for each account by its name.
+pub struct Hub {
+    _dir: tempfile::TempDir,
+    pub app: Arc<App>,
+    pub router: axum::Router,
+    pub tokens: BTreeMap<String, String>,
+}
+
+pub struct Answer {
+    pub status: StatusCode,
+    pub code: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&self.body)))
+    }
+
+    pub fn message(&self) -> String {
+        self.json()["message"].as_str().unwrap().to_owned()
+    }
+
+    /// The status and the error code.
+    pub fn outcome(&self) -> (u16, Option<&str>) {
+        (self.status.as_u16(), self.code.as_deref())
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+impl Hub {
+    pub async fn start(extra: &str) -> Hub {
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let app = startup::build(config(dir.path(), extra), None)
+            .await
+            .unwrap();
+        startup::recover(&app).await.unwrap();
+        let otp = app.auth.init_admin("adm", None).await.unwrap().password;
+        let mut hub = Hub {
+            router: api::router(Arc::clone(&app)),
+            app,
+            tokens: BTreeMap::new(),
+            _dir: dir,
+        };
+        hub.first_sign_in("adm", &otp, true).await;
+        hub
+    }
+
+    /// Replaces the one-time password and keeps a token of the account.
+    pub async fn first_sign_in(&mut self, name: &str, otp: &str, admin: bool) {
+        let mut request = TokenRequest {
+            username: name.to_owned(),
+            password: otp.to_owned(),
+            label: "test".to_owned(),
+            admin,
+            provider: None,
+        };
+        let auth = &self.app.auth;
+        let refused = auth.exchange_password(&request, HERE).await.unwrap_err();
+        let change: PasswordChangeRequired =
+            serde_json::from_value(refused.detail.unwrap()).unwrap();
+        auth.change_password_with_token(&change.change_token, PASSWORD, Some(HERE))
+            .await
+            .unwrap();
+        request.password = PASSWORD.to_owned();
+        let made = auth.exchange_password(&request, HERE).await.unwrap();
+        self.tokens.insert(name.to_owned(), made.token);
+    }
+
+    pub async fn account(&mut self, name: &str, role: &str) -> UserId {
+        let made = self
+            .post("adm", "/api/v1/users", json!({"name": name, "role": role}))
+            .await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        let otp = made.json()["one_time_password"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // The administrators and the manager of accounts have a token that
+        // covers what their server roles give.
+        let wide = !matches!(role, "publisher" | "viewer");
+        self.first_sign_in(name, &otp, wide).await;
+        self.id_of(name).await
+    }
+
+    pub async fn id_of(&self, name: &str) -> UserId {
+        let found = self.app.store.user_by_name(name).await.unwrap();
+        found.expect("the account").id
+    }
+
+    pub fn token(&self, who: &str) -> &str {
+        &self.tokens[who]
+    }
+
+    pub async fn send(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        revision: Option<i64>,
+        body: Option<Value>,
+    ) -> Answer {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(revision) = revision {
+            request = request.header(header::IF_MATCH, revision.to_string());
+        }
+        let body = body.map_or_else(Body::empty, |v| Body::from(v.to_string()));
+        let mut request = request.body(body).unwrap();
+        request.extensions_mut().insert(Ctx {
+            request_id: "test-request".to_owned(),
+            client: HERE,
+            https: false,
+        });
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        Answer {
+            status: parts.status,
+            code: parts
+                .extensions
+                .get::<ErrorMark>()
+                .map(|mark| mark.0.code.as_str().to_owned()),
+            body: body.collect().await.unwrap().to_bytes().to_vec(),
+        }
+    }
+
+    pub async fn get(&self, who: &str, path: &str) -> Answer {
+        self.send(self.token(who), "GET", path, None, None).await
+    }
+
+    pub async fn post(&self, who: &str, path: &str, body: Value) -> Answer {
+        self.send(self.token(who), "POST", path, None, Some(body))
+            .await
+    }
+
+    pub async fn change(
+        &self,
+        who: &str,
+        method: &str,
+        path: &str,
+        revision: i64,
+        body: Option<Value>,
+    ) -> Answer {
+        self.send(self.token(who), method, path, Some(revision), body)
+            .await
+    }
+
+    /// A galaxy with its owner, written past the routes.
+    pub async fn galaxy(&self, name: &str, owner: &str) {
+        let adm = self.principal("adm").await;
+        let new = NewGalaxy {
+            name: name.parse().unwrap(),
+            title: None,
+            description: None,
+            owner: Some(self.id_of(owner).await),
+        };
+        self.app.auth.create_galaxy(&adm, new).await.unwrap();
+    }
+
+    pub async fn principal(&self, who: &str) -> openseat_auth::Principal {
+        let auth = &self.app.auth;
+        auth.authenticate_bearer(self.token(who), None)
+            .await
+            .unwrap()
+    }
+
+    pub async fn join(&self, galaxy: &str, member: Member, role: &str) {
+        let adm = self.principal("adm").await;
+        let found = self.app.store.galaxy_by_name(galaxy).await.unwrap();
+        let id = found.expect("the galaxy").id;
+        self.app
+            .auth
+            .put_galaxy_member(&adm, id, member, role, 0)
+            .await
+            .unwrap();
+    }
+
+    /// The revision of the member as the route lists it.
+    pub async fn member_revision(&self, kind: &str, name: &str) -> i64 {
+        let listed = self.get("adm", &format!("{ANALYTICS}/members")).await;
+        listed
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["kind"] == kind && m["name"] == name)
+            .unwrap_or_else(|| panic!("no member {name}: {}", listed.json()))["revision"]
+            .as_i64()
+            .unwrap()
+    }
+
+    /// A token of the dashboard for a session of the account that signed in
+    /// by proof `age` ago.
+    pub async fn dashboard(&self, who: &str, age: i64) -> String {
+        let value = format!("{:x>43}", format!("{who}-{age}"));
+        let now = self.app.now();
+        let session = Session {
+            id: SessionId::new(),
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            user_id: self.id_of(who).await,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: now + 3_600_000,
+            last_seen_at: now,
+            signed_in_at: Some(now - age),
+            not_after: None,
+        };
+        self.app.store.insert_session(&session).await.unwrap();
+        let secret = format!("{:0>43}", "secret");
+        let auth = &self.app.auth;
+        let authorized = auth
+            .authorize_dashboard(Some(&value), &challenge_of(&secret))
+            .await
+            .unwrap();
+        let openseat_auth::dashboard::DashboardAuthorized::Code(code) = authorized else {
+            panic!("no code for the session");
+        };
+        auth.exchange_dashboard_code(&code, &secret)
+            .await
+            .unwrap()
+            .value
+    }
+}
+
+/// The accounts and the two galaxies of the plan: `gown`, `gadm`, `gpub` and
+/// `gmem` hold the four galaxy roles in `analytics`, `vwr` is a member there
+/// through the group `team`, and `adm2` owns `finance`.
+pub async fn world_with(extra: &str) -> Hub {
+    let mut hub = Hub::start(extra).await;
+    let role = json!({
+        "kind": "server", "name": "account-manager",
+        "permissions": ["server.users.read", "server.users.manage"],
+    });
+    let made = hub.post("adm", "/api/v1/roles", role).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    hub.account("adm2", "admin").await;
+    hub.account("mgr", "account-manager").await;
+    for name in ["gown", "gadm", "gpub", "gmem", "pub-plain"] {
+        hub.account(name, "publisher").await;
+    }
+    hub.account("vwr", "viewer").await;
+    let body = json!({"name": "team", "members": ["vwr"]});
+    let made = hub.post("adm", "/api/v1/groups", body).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    hub.galaxy("analytics", "gown").await;
+    hub.galaxy("finance", "adm2").await;
+    for (name, role) in [("gadm", "admin"), ("gpub", "publisher"), ("gmem", "member")] {
+        let id = hub.id_of(name).await;
+        hub.join("analytics", Member::User(id), role).await;
+    }
+    let team = hub.app.store.group_by_name("team").await.unwrap().unwrap();
+    hub.join("analytics", Member::Group(team.id), "member")
+        .await;
+    hub
+}
+
+pub async fn world() -> Hub {
+    world_with("").await
+}

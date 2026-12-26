@@ -355,9 +355,12 @@ pub struct SpaceListQuery {
     /// Only spaces of this content type.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    /// Only spaces owned by this user name.
+    /// Only spaces owned by this user name. A galaxy's space is no account's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Only spaces of the galaxy with this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub galaxy: Option<String>,
     /// Only spaces whose name or title contains this text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
@@ -455,6 +458,7 @@ impl SpaceListQuery {
             .opt("after", self.after.as_ref())
             .opt("type", self.content_type.as_ref())
             .opt("owner", self.owner.as_ref())
+            .opt("galaxy", self.galaxy.as_ref())
             .opt("q", self.q.as_ref())
             .opt("name", self.name.as_ref())
             .opt("role", self.role.as_ref())

@@ -290,6 +290,18 @@ mod tests {
         }
     }
 
+    /// Which galaxy a space is in is changed by its own routes alone.
+    #[test]
+    fn a_project_file_names_no_galaxy() {
+        for key in ["galaxy", "owner"] {
+            let text = format!(
+                "schema_version = 1\n[space]\nname = \"a\"\ntype = \"shiny-r\"\n{key} = \"x\"\n"
+            );
+            let refused = ProjectFile::parse(&text).unwrap_err();
+            assert!(refused.to_string().contains(key), "{refused}");
+        }
+    }
+
     const EXAMPLE: &str = r#"
 schema_version = 1
 

@@ -1,7 +1,8 @@
 //! Spaces: create, list, read, change settings, delete.
 
 use super::changes::change_out;
-use super::route_table::check::{effective_subject, principal_holds};
+use super::route_table::check::{Granted, effective_subject, principal_holds};
+use super::route_table::{SELF_ACCESS, SELF_ACCESS_IN_A_GALAXY};
 use super::{
     ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok, owner_out,
 };
@@ -12,10 +13,13 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::access::{self, SpaceAccess};
 use openseat_deploy::change::mixed_with_a_change;
-use openseat_deploy::{SettingsOutcome, WithSettings};
-use openseat_store::model::{self, AccessRule, MemberState, Millis, SpaceRole as StoredRole};
+use openseat_deploy::{NewOwner, SettingsOutcome, WithSettings};
+use openseat_store::model::{
+    self, AccessRule, MemberState, Millis, Owner, SpaceRole as StoredRole,
+};
 use openseat_store::repo::{
-    AccessRepo, DeploymentRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError, UserRepo,
+    AccessRepo, DeploymentRepo, GalaxyRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError,
+    UserRepo,
 };
 use openseat_types::api::spaces::{
     CreateSpace, CurrentOutput, External, LastRun, OWNER_ME, RoleFilter, Space, SpaceKind,
@@ -445,6 +449,12 @@ pub async fn list_for(
         },
         None => None,
     };
+    // A galaxy that does not exist has no space, and one that the caller may
+    // not open is not told from it: only spaces the caller may open are here.
+    let galaxy = match &query.galaxy {
+        Some(name) => Some(app.store.galaxy_by_name(name).await?.map(|g| g.id)),
+        None => None,
+    };
     let sort = query.sort.unwrap_or_default();
     let q = query.q.as_deref().map(str::to_lowercase);
     // An exact name is one space at most: it alone is read.
@@ -465,6 +475,7 @@ pub async fn list_for(
             .as_ref()
             .is_some_and(|t| *t != space.content_type)
             || owner.is_some_and(|o| !space.owner.is_user(o))
+            || galaxy.is_some_and(|g| g.is_none() || space.owner.galaxy() != g)
             || query.id.is_some_and(|id| id != space.id)
         {
             continue;
@@ -565,6 +576,23 @@ pub async fn create(
     Json(body): Json<CreateSpace>,
 ) -> ApiResult<Response> {
     caller.creates(&body.name)?;
+    let owner = NewOwner::User(caller.user_id());
+    let space = made(&app, body, owner).await?;
+    Ok(created(
+        &space_out(
+            &app,
+            space,
+            caller.user_id(),
+            caller.holds(Perm::ServerStatusRead),
+            true,
+        )
+        .await?,
+    ))
+}
+
+/// Makes the space of the body for its owner. Whether the caller may is
+/// checked before.
+pub(super) async fn made(app: &App, body: CreateSpace, owner: NewOwner) -> ApiResult<model::Space> {
     if body.name.is_reserved() {
         return Err(invalid(format!(
             "`{}` is a reserved name; choose another name for the space.",
@@ -585,7 +613,7 @@ pub async fn create(
         )));
     }
     if let Some(visibility) = body.visibility {
-        check_visibility(&app, visibility)?;
+        check_visibility(app, visibility)?;
     }
     if app.store.space_by_name(body.name.as_str()).await?.is_some() {
         return Err(StoreError::NameTaken.into());
@@ -597,7 +625,7 @@ pub async fn create(
             &body.content_type,
             body.title.clone(),
             body.visibility,
-            openseat_deploy::NewOwner::User(caller.user_id()),
+            owner,
             body.external.as_ref().map(|e| e.name.clone()),
         )
         .await?;
@@ -606,16 +634,7 @@ pub async fn create(
         return Err(StoreError::NameTaken.into());
     }
     app.space_changed(&space);
-    Ok(created(
-        &space_out(
-            &app,
-            space,
-            caller.user_id(),
-            caller.holds(Perm::ServerStatusRead),
-            true,
-        )
-        .await?,
-    ))
+    Ok(space)
 }
 
 pub async fn get(
@@ -624,14 +643,21 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = caller.space(&app, &name).await?;
-    let with_nodes = caller.holds_in(&app, &granted, Perm::SpaceLogsRead);
+    Ok(ok(&space_to(&app, &caller, granted).await?))
+}
+
+/// The space as the caller sees it, with what the caller holds there. The
+/// row of the request names `server.status.read` and `space.logs.read` in
+/// `also`.
+pub(super) async fn space_to(app: &App, caller: &Caller, granted: Granted) -> ApiResult<Space> {
+    let with_nodes = caller.holds_in(app, &granted, Perm::SpaceLogsRead);
     // The account's, never the token's scope (D11).
     let mine = permission_names(access::space_permissions(
-        &effective_subject(&app, &caller.p),
+        &effective_subject(app, &caller.p),
         &SpaceAccess::of(&granted.space, &granted.rules),
     ));
     let mut space = space_out(
-        &app,
+        app,
         granted.space,
         caller.user_id(),
         caller.holds(Perm::ServerStatusRead),
@@ -639,7 +665,7 @@ pub async fn get(
     )
     .await?;
     space.my_permissions = mine;
-    Ok(ok(&space))
+    Ok(space)
 }
 
 /// `GET /spaces/{name}/params`: the declarations of the active version.
@@ -692,11 +718,11 @@ pub async fn update(
         check_title(title.as_deref())?;
     }
     if body.self_access.is_some() {
-        caller.case(
-            Some(&granted),
-            "self access",
-            "switch its access to its own state",
-        )?;
+        let case = match space.owner {
+            Owner::Galaxy(_) => SELF_ACCESS_IN_A_GALAXY,
+            Owner::User(_) | Owner::Unknown => SELF_ACCESS,
+        };
+        caller.case(Some(&granted), case, "switch its access to its own state")?;
         caller.p.require_recent_sign_in(app.now())?;
     }
     // All or nothing (L3 of the second review, L5 of the third, M2 of the

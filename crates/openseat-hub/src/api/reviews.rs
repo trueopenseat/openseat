@@ -1275,6 +1275,17 @@ async fn access_stored(
             }
             Some(_) => {}
         }
+        if current
+            .galaxy_bound
+            .iter()
+            .any(|r| r.principal_kind == rule.principal_kind && r.principal == rule.principal)
+        {
+            shown.push(format!(
+                "The rule that {} has as a member of the galaxy ends: the one given here counts \
+                 outside the galaxy too.",
+                visible(&rule.principal)
+            ));
+        }
     }
     for was in &current.rules {
         if !target
@@ -1803,6 +1814,21 @@ pub async fn create(
     let Some(granted) = granted else {
         return Err(invalid("a review holds a change of the space it names"));
     };
+    // Told now, not after the person has read and agreed.
+    for change in &body.changes {
+        match change {
+            ReviewChange::OwnerApprove { .. } => {
+                granted.owned_by_an_account("approve its state")?;
+            }
+            ReviewChange::IntegrationAttach { attached_as, .. }
+                if *attached_as != AttachedAs::Service =>
+            {
+                granted
+                    .owned_by_an_account("attach an integration for its viewers or its owner")?;
+            }
+            _ => {}
+        }
+    }
     let space = granted.space;
     if body
         .changes
@@ -6014,6 +6040,34 @@ mod tests {
             ),
             (
                 "t_galaxies::DELETE_MEMBER",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::PUT_BOUNDS",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::CREATE_SPACE",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::ADOPT",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::PUT_OFFER",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::DELETE_OFFER",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::ACCEPT",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::DECLINE",
                 none("a galaxy has no page of the dashboard yet"),
             ),
         ]

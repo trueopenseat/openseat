@@ -757,6 +757,20 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(())
     }
 
+    /// The offer of the space to the actor's account whose maker may still
+    /// make it, past its time or not.
+    pub async fn offer_to(&self, actor: &Principal, space: &Space) -> Result<Option<SpaceOffer>> {
+        let offer = self.inner.store.offer(space.id).await.map_err(db)?;
+        Ok(match offer {
+            Some(offer)
+                if offer.to_user == actor.user.id && self.offer_stands(&offer, space).await? =>
+            {
+                Some(offer)
+            }
+            _ => None,
+        })
+    }
+
     /// The offers to the actor's account that are live and whose maker may
     /// still make them, the oldest first, each with its space.
     pub async fn offers_to(&self, actor: &Principal) -> Result<Vec<(SpaceOffer, Space)>> {

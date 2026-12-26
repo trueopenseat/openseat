@@ -1348,7 +1348,7 @@ async fn no_change_of_a_space_of_an_unknown_owner_is_taken() {
     assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.error);
 }
 
-/// DL-12: a rule bound to a galaxy gives nothing in this release, and the
+/// DL-12: a rule bound to a galaxy counts for its members alone, and the
 /// access of the space says so: it is no entry of `rules`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_access_list_shows_a_bound_rule_apart() {

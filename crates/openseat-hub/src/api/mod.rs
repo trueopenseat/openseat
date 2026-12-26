@@ -16,6 +16,7 @@ pub mod device;
 pub mod follow;
 pub mod foreign_bundles;
 pub mod galaxies;
+pub mod galaxy_spaces;
 pub mod groups;
 pub mod identities;
 pub mod images;
@@ -638,18 +639,24 @@ pub(crate) async fn owner_out(
     Ok((text, owner.kind(), galaxy))
 }
 
-/// The refusal of a change of a space that no account owns, and of what
-/// needs an account behind it (galaxies, DL-4): this release does neither.
+/// The refusal of a change of a space whose owner this release cannot read
+/// (galaxies, DL-4).
 pub(crate) fn changed_elsewhere(space: &Space) -> Error {
-    Error::new(
-        ErrorCode::NodeSpaceElsewhere,
-        format!(
-            "Space `{}` belongs to a galaxy, or to an owner this node cannot read. A node of a \
-             newer release serves it and changes it. Try again when every node runs that \
-             release.",
+    let message = match space.owner {
+        Owner::Unknown => format!(
+            "Space `{}` has an owner that this node cannot read. A node of a newer release \
+             serves it and changes it. Try again when every node runs that release.",
             space.name
         ),
-    )
+        // Only what the Hub socket and the consent page ask of the account
+        // that owns a space comes here.
+        Owner::Galaxy(_) | Owner::User(_) => format!(
+            "Space `{}` belongs to a galaxy, and this release does not do this for a galaxy's \
+             space.",
+            space.name
+        ),
+    };
+    Error::new(ErrorCode::NodeSpaceElsewhere, message)
 }
 
 fn filter(method: Method) -> MethodFilter {
@@ -806,6 +813,15 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_galaxies::PUT_MEMBER, galaxies::put_member)
         .mount(&t_galaxies::DELETE_MEMBER, galaxies::delete_member)
         .mount(&t_galaxies::EVENTS, galaxies::events)
+        .mount(&t_galaxies::PUT_BOUNDS, galaxy_spaces::put_bounds)
+        .mount(&t_galaxies::SPACES, galaxy_spaces::list)
+        .mount(&t_galaxies::CREATE_SPACE, galaxy_spaces::create)
+        .mount(&t_galaxies::ADOPT, galaxy_spaces::adopt)
+        .mount(&t_galaxies::PUT_OFFER, galaxy_spaces::put_offer)
+        .mount(&t_galaxies::DELETE_OFFER, galaxy_spaces::delete_offer)
+        .mount(&t_galaxies::OFFERS, galaxy_spaces::offers)
+        .mount(&t_galaxies::ACCEPT, galaxy_spaces::accept)
+        .mount(&t_galaxies::DECLINE, galaxy_spaces::decline)
         .mount(&t_roles::PERMISSIONS, roles::permissions)
         .mount(&t_roles::LIST, roles::list)
         .mount(&t_roles::GET, roles::get)

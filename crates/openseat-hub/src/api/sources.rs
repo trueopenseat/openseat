@@ -26,7 +26,7 @@ pub fn deployed_source_out(source: DeploymentSource) -> DeployedSource {
     }
 }
 
-async fn source_out(app: &App, source: &model::Source) -> ApiResult<Source> {
+pub(super) async fn source_out(app: &App, source: &model::Source) -> ApiResult<Source> {
     let integration = app
         .store
         .integration(source.integration_id)
