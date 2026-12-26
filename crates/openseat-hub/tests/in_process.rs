@@ -267,12 +267,17 @@ async fn every_route_of_the_api_is_mounted() {
             route.path
         );
         // A `404` here is a handler saying that the made-up space, user,
-        // deployment or integration does not exist, in the API's own shape.
+        // deployment, integration or offer does not exist, in the API's own shape.
         if answer.status == StatusCode::NOT_FOUND {
             assert!(
                 matches!(
                     answer.error.as_deref(),
-                    Some("request.not_found" | "integration.not_found" | "galaxy.not_found")
+                    Some(
+                        "request.not_found"
+                            | "integration.not_found"
+                            | "galaxy.not_found"
+                            | "offer.not_found"
+                    )
                 ),
                 "{} {}",
                 route.method,
