@@ -567,12 +567,7 @@ impl GalaxyRepo for PgStore {
             // leaves its revision, so only what is read here holds.
             // `insert_change` takes the same lock. The first phase of a move
             // of the backend is stored while its deployment is under way.
-            let working = sql(WORK_UNDER_WAY)
-                .bind(&id)
-                .bind(now - CHANGE_RUNS_AT_MOST_MS);
-            if tx.one(sql(DEPLOYMENT_BUSY).bind(&id), busy_from).await?
-                || tx.one(working, busy_from).await?
-            {
+            if work_under_way(tx, &id, now).await? {
                 return Err(StoreError::InProgress.into());
             }
             super::spaces::refuse_taken_external(tx, &owner, before.external.as_ref()).await?;
@@ -698,6 +693,16 @@ impl GalaxyRepo for PgStore {
         )
         .await
     }
+}
+
+/// Whether a deployment, a change or a move of the backend of a space is
+/// under way at `now`, asked under the space's lock.
+pub(super) async fn work_under_way(tx: &mut Tx<'_>, space: &str, now: Millis) -> TxResult<bool> {
+    let working = sql(WORK_UNDER_WAY)
+        .bind(space)
+        .bind(now - CHANGE_RUNS_AT_MOST_MS);
+    Ok(tx.one(sql(DEPLOYMENT_BUSY).bind(space), busy_from).await?
+        || tx.one(working, busy_from).await?)
 }
 
 /// Locks a galaxy and reads it under the lock: what is decided over its

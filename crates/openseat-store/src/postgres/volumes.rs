@@ -9,7 +9,7 @@
 //! What each change does to a row, and what refuses a mount, is in
 //! [`crate::model`], the same for both databases.
 
-use super::galaxies::lock_galaxy;
+use super::galaxies::{lock_galaxy, work_under_way};
 use super::spaces::{LOCK_SPACE, SPACE, space_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, parsed, repeated_insert, sql, word};
@@ -313,6 +313,7 @@ impl VolumeRepo for PgStore {
             let new = MountFacts {
                 space: &space,
                 kind: kind.as_deref(),
+                busy: work_under_way(tx, &id, mount.updated_at).await?,
                 volume: &volume,
                 of_space: &mounts_in(tx, MOUNTS_OF_SPACE, &id).await?,
                 of_volume: &mounts_in(tx, MOUNTS_OF_VOLUME, &volume.id.to_string()).await?,
@@ -439,7 +440,7 @@ async fn refuse_taken_ids(tx: &mut Tx<'_>, volume: &Volume) -> TxResult<()> {
         )
         .await?;
     if taken.is_some() {
-        Err(StoreError::Conflict.into())
+        Err(StoreError::VolumeIdTaken.into())
     } else {
         Ok(())
     }

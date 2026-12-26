@@ -3,20 +3,27 @@
 
 use super::{T0, galaxy, galaxy_member, space, user};
 use crate::model::{
-    Galaxy, Millis, Owner, Principal, QuotaMethod, Space, User, VOLUME_BEFORE_A_BACKEND,
-    VOLUME_OF_ANOTHER_GALAXY, VOLUME_ON_ANOTHER_BACKEND, Volume, VolumeMountRow, VolumeState,
-    VolumeStep,
+    CHANGE_RUNS_AT_MOST_MS, ChangeKind, ChangeState, Galaxy, Millis, Owner, Principal, QuotaMethod,
+    Space, User, VOLUME_BEFORE_A_BACKEND, VOLUME_OF_ANOTHER_GALAXY, VOLUME_ON_ANOTHER_BACKEND,
+    Volume, VolumeMountRow, VolumeState, VolumeStep,
 };
 use crate::repo::{Store, StoreError, StoreResult};
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::id::{GalaxyId, SpaceId, VolumeId};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// When the hold of a volume that is deleted here is over.
 const HELD: Millis = T0 + 1000;
 
-pub(crate) const MADE: VolumeStep = VolumeStep::Made {
-    group_id: None,
-    project_id: None,
-};
+/// That a tree was made, with a group and a project no volume had before.
+pub(crate) fn made() -> VolumeStep {
+    static NEXT: AtomicU32 = AtomicU32::new(100_000);
+    let id = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+    VolumeStep::Made {
+        group_id: id,
+        project_id: id,
+    }
+}
 
 /// The backends of these cases, by name and kind.
 const BACKENDS: [(&str, &str); 4] = [
@@ -74,7 +81,7 @@ pub(crate) fn volume(of: &Galaxy, name: &str, quota: i64) -> Volume {
 pub(crate) async fn ready<S: Store>(store: &S, new: &Volume) -> Volume {
     store.insert_volume(new, None).await.unwrap();
     store
-        .step_volume(new.id, VolumeState::Creating, MADE, T0)
+        .step_volume(new.id, VolumeState::Creating, made(), T0)
         .await
         .unwrap()
 }
@@ -170,26 +177,26 @@ pub async fn a_volume_goes_only_through_its_states<S: Store>(store: &S) {
     // Each step, with where it leads from each state it has: a state, or no
     // row.
     type Leads = &'static [(VolumeState, Option<VolumeState>)];
-    let steps: [(VolumeStep, Leads); 7] = [
-        (MADE, &[(Creating, Some(Ready))]),
-        (VolumeStep::Failed, &[(Creating, None)]),
-        (
-            measured(Some(10)),
-            &[(Ready, Some(Ready)), (OverQuota, Some(Ready))],
-        ),
-        (
-            measured(Some(11)),
-            &[(Ready, Some(OverQuota)), (OverQuota, Some(OverQuota))],
-        ),
-        (
-            measured(None),
-            &[(Ready, Some(OverQuota)), (OverQuota, Some(OverQuota))],
-        ),
-        (VolumeStep::Remove, &[(Deleting, Some(Removing))]),
-        (VolumeStep::Removed, &[(Removing, None)]),
-    ];
     let mut n = 0;
     for state in states {
+        let steps: [(VolumeStep, Leads); 7] = [
+            (made(), &[(Creating, Some(Ready))]),
+            (VolumeStep::Abandoned, &[(Creating, Some(Removing))]),
+            (
+                measured(Some(10)),
+                &[(Ready, Some(Ready)), (OverQuota, Some(Ready))],
+            ),
+            (
+                measured(Some(11)),
+                &[(Ready, Some(OverQuota)), (OverQuota, Some(OverQuota))],
+            ),
+            (
+                measured(None),
+                &[(Ready, Some(OverQuota)), (OverQuota, Some(OverQuota))],
+            ),
+            (VolumeStep::Remove, &[(Deleting, Some(Removing))]),
+            (VolumeStep::Removed, &[(Removing, None)]),
+        ];
         for (step, leads) in steps {
             n += 1;
             let at = in_state(store, &analytics, &format!("v{n}"), state).await;
@@ -296,7 +303,7 @@ pub async fn a_volume_is_held_for_its_time<S: Store>(store: &S) {
     let nothing = VolumeId::new();
     for answer in [
         store
-            .step_volume(nothing, VolumeState::Creating, MADE, T0)
+            .step_volume(nothing, VolumeState::Creating, made(), T0)
             .await,
         store.resize_volume(nothing, 1, 5, None, T0).await,
         store.set_shared_writers(nothing, 1, true, T0).await,
@@ -550,9 +557,32 @@ pub async fn a_group_and_a_project_are_of_one_volume<S: Store>(store: &S) {
     // It keeps its group, whatever the range is now.
     let again = store.allocate_volume_group(held[0], 20, 30).await;
     assert_eq!(again.unwrap(), Some(7));
-    // One that goes leaves its group.
+    // One that is abandoned has its group until its row is gone, which is
+    // when its tree is, and a creation that reports late changes nothing.
+    let made = |group_id, project_id| VolumeStep::Made {
+        group_id,
+        project_id,
+    };
+    let left = store
+        .step_volume(held[1], VolumeState::Creating, VolumeStep::Abandoned, T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        (left.state, left.group_id, left.delete_after),
+        (VolumeState::Removing, Some(8), None)
+    );
+    for late in [made(Some(8), None), made(None, None)] {
+        assert_eq!(
+            store
+                .step_volume(held[1], VolumeState::Creating, late, T0)
+                .await,
+            Err(StoreError::Conflict)
+        );
+    }
+    let none = store.allocate_volume_group(held[4], 7, 9).await;
+    assert_eq!(none.unwrap(), None);
     store
-        .step_volume(held[1], VolumeState::Creating, VolumeStep::Failed, T0)
+        .step_volume(held[1], VolumeState::Removing, VolumeStep::Removed, T0)
         .await
         .unwrap();
     let freed = store.allocate_volume_group(held[4], 7, 9).await;
@@ -565,20 +595,21 @@ pub async fn a_group_and_a_project_are_of_one_volume<S: Store>(store: &S) {
         None
     );
 
-    let made = |group_id, project_id| VolumeStep::Made {
-        group_id,
-        project_id,
-    };
     let make = |id, step| store.step_volume(id, VolumeState::Creating, step, T0 + 1);
     // Not another group than the one it was given.
-    assert_eq!(
+    assert!(matches!(
         make(held[0], made(Some(8), None)).await,
-        Err(StoreError::Conflict)
-    );
+        Err(StoreError::Invalid(_))
+    ));
     let stored = make(held[0], made(None, Some(100))).await.unwrap();
     assert_eq!((stored.group_id, stored.project_id), (Some(7), Some(100)));
-    // Once made it is allocated nothing.
-    let bare = ready(store, &podman("bare", "gpu")).await;
+    // Once it is abandoned it is allocated none.
+    let bare = podman("bare", "gpu");
+    store.insert_volume(&bare, None).await.unwrap();
+    store
+        .step_volume(bare.id, VolumeState::Creating, VolumeStep::Abandoned, T0)
+        .await
+        .unwrap();
     assert_eq!(
         store.allocate_volume_group(bare.id, 7, 99).await,
         Err(StoreError::Conflict)
@@ -602,7 +633,7 @@ pub async fn a_group_and_a_project_are_of_one_volume<S: Store>(store: &S) {
     ] {
         assert_eq!(
             make(two.id, taken).await,
-            Err(StoreError::Conflict),
+            Err(StoreError::VolumeIdTaken),
             "{taken:?}"
         );
         unchanged(store, &two).await;
@@ -612,6 +643,52 @@ pub async fn a_group_and_a_project_are_of_one_volume<S: Store>(store: &S) {
         store.allocate_volume_group(VolumeId::new(), 7, 9).await,
         Err(StoreError::NotFound)
     );
+}
+
+/// A volume becomes `ready` only with the ids that its kind shares it and
+/// keeps its quota by.
+pub async fn a_volume_is_made_with_the_ids_of_its_kind<S: Store>(store: &S) {
+    let (_, analytics) = storage(store, "analytics", 99, 1000).await;
+    let mut n = 0;
+    for (kind, method, group, project, good) in [
+        ("systemd", QuotaMethod::Measured, None, None, false),
+        ("systemd", QuotaMethod::Measured, None, Some(1), false),
+        ("systemd", QuotaMethod::Measured, Some(1), None, true),
+        ("systemd", QuotaMethod::Hard, Some(2), None, false),
+        ("systemd", QuotaMethod::Hard, None, Some(2), false),
+        ("systemd", QuotaMethod::Hard, Some(2), Some(2), true),
+        ("podman", QuotaMethod::Measured, None, None, false),
+        ("podman", QuotaMethod::Hard, None, Some(3), false),
+        ("podman", QuotaMethod::Measured, Some(3), None, true),
+        ("podman", QuotaMethod::Hard, Some(4), None, true),
+        ("process", QuotaMethod::Measured, None, None, true),
+    ] {
+        n += 1;
+        let new = Volume {
+            kind: kind.to_owned(),
+            backend: (kind == "podman").then(|| "gpu".to_owned()),
+            method,
+            ..volume(&analytics, &format!("v{n}"), 1)
+        };
+        store.insert_volume(&new, None).await.unwrap();
+        let step = VolumeStep::Made {
+            group_id: group,
+            project_id: project,
+        };
+        let answer = store
+            .step_volume(new.id, VolumeState::Creating, step, T0)
+            .await;
+        let what = format!("{kind} {method:?} {step:?}");
+        if good {
+            assert_eq!(answer.unwrap().state, VolumeState::Ready, "{what}");
+        } else {
+            assert!(
+                matches!(answer, Err(StoreError::Invalid(_))),
+                "{what}: {answer:?}"
+            );
+            unchanged(store, &new).await;
+        }
+    }
 }
 
 /// One space writes to a volume, unless its writers are shared; that is not
@@ -770,6 +847,107 @@ pub async fn a_mount_needs_its_galaxy_and_its_backend<S: Store>(store: &S) {
         store.put_mount(&nowhere, 1).await,
         Err(StoreError::NotFound)
     );
+}
+
+/// A space gets no mount while a deployment, a change or a move of its
+/// backend is under way, and gets it once that is over: a mount that came
+/// between the start on another backend and the write of that backend would
+/// hold the move for good.
+pub async fn a_space_with_work_under_way_gets_no_mount<S: Store>(store: &S) {
+    use crate::model::DeploymentState::{
+        Activating, Converting, Planning, Queued, Restoring, Starting, Succeeded,
+    };
+    let (ada, analytics) = storage(store, "analytics", 9, 1000).await;
+    let data = ready(store, &volume(&analytics, "data", 10)).await;
+    let ingest = space_on(store, &analytics, &ada, "ingest", "units").await;
+    let id = ingest.id;
+    // Work on another space holds nothing here.
+    let other = space_on(store, &analytics, &ada, "other", "units").await;
+    let restart = super::change(&other, &ada, ChangeKind::Restart);
+    store.insert_change(&restart).await.unwrap();
+    let at = |now| VolumeMountRow {
+        updated_at: now,
+        ..mount(data.id, id, true)
+    };
+    let refused = |what: &'static str, now: Millis| async move {
+        let before = of_a_mount(store, id).await;
+        assert_eq!(
+            put(store, &at(now)).await,
+            Err(StoreError::InProgress),
+            "{what}"
+        );
+        assert_eq!(of_a_mount(store, id).await, before, "{what}");
+    };
+    let mounted_and_ended = |what: &'static str, now: Millis| async move {
+        let with = put(store, &at(now)).await;
+        let with = with.unwrap_or_else(|e| panic!("{what}: {e}"));
+        store
+            .delete_mount(data.id, id, with.revision, now)
+            .await
+            .unwrap();
+    };
+
+    let files = super::bundle(&ingest, "sha256:ingest");
+    store.insert_bundle(&files).await.unwrap();
+    let mut now = super::deployment(&files, &ada);
+    store.lock_space(&now).await.unwrap();
+    for state in [
+        Queued, Converting, Planning, Restoring, Starting, Activating,
+    ] {
+        let was = std::mem::replace(&mut now.state, state);
+        if was != state {
+            now = store.update_deployment(&now, was).await.unwrap();
+        }
+        refused("a deployment", T0 + 9).await;
+    }
+    now.state = Succeeded;
+    now.finished_at = Some(T0 + 8);
+    store.update_deployment(&now, Activating).await.unwrap();
+    mounted_and_ended("a deployment that is over", T0 + 9).await;
+
+    // A move of the backend, from its first phase until its row ends.
+    let mut to_local = super::backends::rebuild(&ada);
+    to_local.to_backend = Some("local".to_owned());
+    let mut row = super::backends::rebuild_space(&to_local, &ingest, 0);
+    store
+        .insert_rebuild(&to_local, &[row.clone()])
+        .await
+        .unwrap();
+    mounted_and_ended("a move before its turn", T0 + 9).await;
+    row.state = RebuildSpaceState::Deploying;
+    row.phase = Some("stopping".to_owned());
+    store.update_rebuild_space(&row, T0 + 1).await.unwrap();
+    refused("a phase", T0 + 9).await;
+    // So the move can end what it began.
+    store.set_space_backend(id, "units", "local").await.unwrap();
+    refused("a phase on the new backend", T0 + 9).await;
+    store.set_space_backend(id, "local", "units").await.unwrap();
+    store
+        .finish_rebuild(to_local.id, RebuildState::Cancelled, T0 + 2)
+        .await
+        .unwrap();
+    refused("a phase of a rebuild that is over", T0 + 9).await;
+    row.phase = None;
+    row.state = RebuildSpaceState::Failed;
+    store.update_rebuild_space(&row, T0 + 3).await.unwrap();
+    mounted_and_ended("a move that is over", T0 + 9).await;
+
+    // A change, in each state before its end, and one left behind.
+    let mut change = super::change(&ingest, &ada, ChangeKind::Settings);
+    store.insert_change(&change).await.unwrap();
+    for state in [ChangeState::Pending, ChangeState::Applying] {
+        let was = std::mem::replace(&mut change.state, state);
+        if was != state {
+            change = store.update_change(&change, was).await.unwrap();
+        }
+        let until = change.updated_at + CHANGE_RUNS_AT_MOST_MS;
+        refused("a change", until - 1).await;
+        mounted_and_ended("a change left behind", until).await;
+    }
+    let was = std::mem::replace(&mut change.state, ChangeState::Succeeded);
+    change.finished_at = Some(T0 + 8);
+    store.update_change(&change, was).await.unwrap();
+    mounted_and_ended("a change that is over", T0 + 9).await;
 }
 
 /// A mount is written at the space's revision, once for a volume and a path,
@@ -999,8 +1177,8 @@ pub async fn a_volume_of_a_newer_release_is_left(store: &crate::HubStore) {
     assert_eq!(frozen.state, VolumeState::Unknown);
     let no = Err(StoreError::Conflict);
     for step in [
-        MADE,
-        VolumeStep::Failed,
+        made(),
+        VolumeStep::Abandoned,
         VolumeStep::Remove,
         VolumeStep::Removed,
         VolumeStep::Measured {

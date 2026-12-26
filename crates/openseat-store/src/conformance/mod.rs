@@ -122,6 +122,28 @@ where
     .await;
     boxed(volumes::a_volume_in_use_stays, &open().await).await;
     boxed(volumes::a_hard_quota_is_never_over, &open().await).await;
+    boxed(
+        races::sharing_turned_off_under_a_second_writer,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_volume_restored_at_the_end_of_its_hold,
+        &open().await,
+    )
+    .await;
+    boxed(races::a_mount_under_a_move_of_its_space, &open().await).await;
+    boxed(races::a_mount_under_a_change_of_the_backend, &open().await).await;
+    boxed(
+        volumes::a_volume_is_made_with_the_ids_of_its_kind,
+        &open().await,
+    )
+    .await;
+    boxed(
+        volumes::a_space_with_work_under_way_gets_no_mount,
+        &open().await,
+    )
+    .await;
 }
 
 /// Runs every case, each on a store of its own.

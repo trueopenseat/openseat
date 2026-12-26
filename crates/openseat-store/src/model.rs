@@ -662,8 +662,11 @@ pub enum VolumeStep {
         group_id: Option<u32>,
         project_id: Option<u32>,
     },
-    /// From `creating` to no row: the backend could not make the tree.
-    Failed,
+    /// From `creating` to `removing`: the backend could not make the tree, or
+    /// the node that asked for it is gone. Only then is what there is of the
+    /// tree removed: a creation that reports later is refused. Such a row has
+    /// no `delete_after`, which one that a person deleted has.
+    Abandoned,
     /// Between `ready` and `over_quota`: what a scan found. A volume of a
     /// measured quota is over it when it holds more, and when what it holds
     /// cannot be measured (`used_bytes` is `None`). A hard one stays `ready`.
@@ -736,6 +739,9 @@ pub const VOLUME_BEFORE_A_BACKEND: &str =
 const VOLUME_AS_ASKED: &str = "a new volume is `creating`, of the kind `process`, `systemd` or `podman` (with the name of \
      its backend, which the others do not have), with a quota above 0 and a method, and nothing \
      is known of its tree";
+const VOLUME_WITHOUT_IDS: &str = "a volume of the kind `systemd` or `podman` is made with a group, and one of `systemd` with a \
+     hard quota with a project too";
+const VOLUME_OF_ANOTHER_GROUP: &str = "a volume is made with the group that was allocated for it";
 const VOLUME_WITHOUT_ALLOCATION: &str =
     "only a volume of the kind `podman` gets its group from the store";
 
@@ -865,18 +871,21 @@ impl Volume {
                     project_id,
                 },
             ) => {
-                // The backend made it with the group that was allocated.
                 let group = group_id.map(i64::from);
                 if self.group_id.is_some() && group.is_some() && self.group_id != group {
-                    return Err(StoreError::Conflict);
+                    return Err(StoreError::Invalid(VOLUME_OF_ANOTHER_GROUP));
                 }
                 self.group_id = self.group_id.or(group);
                 self.project_id = project_id.map(i64::from);
+                self.refuse_missing_ids()?;
                 self.state = VolumeState::Ready;
                 Ok(Some(self.changed(now)))
             }
-            (VolumeState::Creating, VolumeStep::Failed)
-            | (VolumeState::Removing, VolumeStep::Removed) => Ok(None),
+            (VolumeState::Creating, VolumeStep::Abandoned) => {
+                self.state = VolumeState::Removing;
+                Ok(Some(self.changed(now)))
+            }
+            (VolumeState::Removing, VolumeStep::Removed) => Ok(None),
             (
                 VolumeState::Ready | VolumeState::OverQuota,
                 VolumeStep::Measured {
@@ -906,6 +915,25 @@ impl Volume {
                 Ok(Some(self.changed(now)))
             }
             _ => Err(StoreError::Conflict),
+        }
+    }
+
+    /// Refuses a volume that was made without what its kind shares it and
+    /// keeps its quota by (§5 of the design).
+    fn refuse_missing_ids(&self) -> Result<(), StoreError> {
+        let shared = self.group_id.is_some();
+        let kept = self.project_id.is_some() || self.method != QuotaMethod::Hard;
+        let whole = match self.kind.as_str() {
+            "systemd" => shared && kept,
+            // A hard quota without a project: that of the store that holds
+            // the tree.
+            "podman" => shared,
+            _ => true,
+        };
+        if whole {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid(VOLUME_WITHOUT_IDS))
         }
     }
 
@@ -1037,6 +1065,9 @@ pub(crate) struct MountFacts<'a> {
     pub space: &'a Space,
     /// The kind of the space's backend.
     pub kind: Option<&'a str>,
+    /// Whether a deployment, a change or a move of the space's backend is
+    /// under way.
+    pub busy: bool,
     pub volume: &'a Volume,
     pub of_space: &'a [VolumeMountRow],
     pub of_volume: &'a [VolumeMountRow],
@@ -1051,6 +1082,9 @@ impl MountFacts<'_> {
     ) -> Result<bool, StoreError> {
         if self.space.revision != space_revision {
             return Err(StoreError::Conflict);
+        }
+        if self.busy {
+            return Err(StoreError::InProgress);
         }
         if self.space.owner != Owner::Galaxy(self.volume.galaxy_id) {
             return Err(StoreError::Invalid(VOLUME_OF_ANOTHER_GALAXY));

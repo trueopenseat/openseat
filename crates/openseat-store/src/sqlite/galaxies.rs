@@ -478,23 +478,7 @@ impl GalaxyRepo for SqliteStore {
                 Owner::User(account)
             }
         };
-        let busy = fetch_opt(
-            sqlx::query(&format!(
-                "SELECT 1 WHERE EXISTS (SELECT 1 FROM deployments
-                     WHERE space_id = ?1 AND NOT {DEPLOYMENT_OVER})
-                    OR EXISTS (SELECT 1 FROM changes
-                     WHERE space_id = ?1 AND state NOT IN ('succeeded', 'failed')
-                       AND updated_at > ?2)
-                    OR EXISTS (SELECT 1 FROM rebuild_spaces
-                     WHERE space_id = ?1 AND state = 'deploying' AND phase IS NOT NULL)"
-            ))
-            .bind(&id)
-            .bind(now - CHANGE_RUNS_AT_MOST_MS),
-            &mut *tx,
-            |_| Ok(()),
-        )
-        .await?;
-        if busy.is_some() {
+        if work_under_way(&mut tx, &id, now).await? {
             return Err(StoreError::InProgress);
         }
         super::spaces::refuse_taken_external(&mut tx, &owner, before.external.as_ref()).await?;
@@ -631,6 +615,32 @@ impl GalaxyRepo for SqliteStore {
         )
         .await
     }
+}
+
+/// Whether a deployment, a change or a move of the backend of a space is
+/// under way at `now`.
+pub(super) async fn work_under_way(
+    conn: &mut SqliteConnection,
+    space: &str,
+    now: Millis,
+) -> StoreResult<bool> {
+    let busy = fetch_opt(
+        sqlx::query(&format!(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM deployments
+                     WHERE space_id = ?1 AND NOT {DEPLOYMENT_OVER})
+                    OR EXISTS (SELECT 1 FROM changes
+                     WHERE space_id = ?1 AND state NOT IN ('succeeded', 'failed')
+                       AND updated_at > ?2)
+                    OR EXISTS (SELECT 1 FROM rebuild_spaces
+                     WHERE space_id = ?1 AND state = 'deploying' AND phase IS NOT NULL)"
+        ))
+        .bind(space)
+        .bind(now - CHANGE_RUNS_AT_MOST_MS),
+        &mut *conn,
+        |_| Ok(()),
+    )
+    .await?;
+    Ok(busy.is_some())
 }
 
 pub(super) async fn galaxy_in(conn: &mut SqliteConnection, id: GalaxyId) -> StoreResult<Galaxy> {

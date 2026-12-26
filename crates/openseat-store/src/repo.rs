@@ -136,6 +136,10 @@ pub enum StoreError {
     /// Another space mounts the volume to write, and its writers are not
     /// shared (galaxies, GX-24). Nothing is written.
     WriterTaken,
+    /// Another volume has the group or the project that a backend reports
+    /// for this one (galaxies, §5). Nothing is written, and the volume does
+    /// not become `ready` with these: it is to be abandoned.
+    VolumeIdTaken,
 }
 
 /// How the text of `Unavailable` begins for a stored value that does not
@@ -220,6 +224,9 @@ impl fmt::Display for StoreError {
             StoreError::WriterTaken => f.write_str(
                 "another space mounts the volume to write; mount it read-only, or let the volume \
                  have shared writers",
+            ),
+            StoreError::VolumeIdTaken => f.write_str(
+                "another volume has the group or the project that the backend gave this one",
             ),
         }
     }
@@ -343,6 +350,7 @@ impl From<StoreError> for Error {
             StoreError::Expired => ErrorCode::OfferExpired,
             StoreError::NoRoom => ErrorCode::VolumeNoRoom,
             StoreError::WriterTaken => ErrorCode::VolumeWriterTaken,
+            StoreError::VolumeIdTaken => ErrorCode::VolumeUnsupported,
         };
         Error::new(code, e.to_string())
     }
@@ -4055,11 +4063,15 @@ pub trait VolumeRepo: Send + Sync {
     /// not have; a volume that is `deleting` is removed only once `now` has
     /// reached its `delete_after`.
     ///
-    /// The group and the project that a volume was made with are its alone:
-    /// `Made` with the group of another volume of the kind (for `podman`, of
-    /// the backend), with the project of any other volume, or with another
-    /// group than the one allocated is [`StoreError::Conflict`] too, and the
-    /// volume stays `creating`.
+    /// `Made` answers [`StoreError::Conflict`] only for a volume that is no
+    /// longer `creating`. While it is, and stays so, the answer is
+    /// [`StoreError::Invalid`] without the group that `systemd` and `podman`
+    /// need (for `podman` the one allocated counts), without the project of
+    /// a hard `systemd` volume, and with another group than the one
+    /// allocated. It is [`StoreError::VolumeIdTaken`] with the group of
+    /// another volume of the kind (for `podman`, of the backend), or the
+    /// project of any other volume. After either the caller abandons the
+    /// volume.
     ///
     /// A measurement that leaves the state as it was leaves the revision.
     fn step_volume(
@@ -4113,6 +4125,10 @@ pub trait VolumeRepo: Send + Sync {
     /// The mount it has already writes nothing. Whether the path is one a
     /// volume may have is the caller's to ask.
     ///
+    /// [`StoreError::InProgress`] while a deployment, a change or a move of
+    /// the backend of the space is under way, as in
+    /// [`GalaxyRepo::move_space`]: a change that is to carry the mount out
+    /// is stored after it.
     /// [`StoreError::Conflict`] when the space changed since it was read,
     /// when the volume is not `ready`, and for one that begins to write
     /// while it is `over_quota`; [`StoreError::Invalid`] when the space is
@@ -4269,6 +4285,8 @@ mod tests {
         assert_eq!(e.code.as_str(), "volume.no_room");
         let e = Error::from(StoreError::WriterTaken);
         assert_eq!(e.code.as_str(), "volume.writer_taken");
+        let e = Error::from(StoreError::VolumeIdTaken);
+        assert_eq!(e.code.as_str(), "volume.unsupported");
     }
 
     #[test]

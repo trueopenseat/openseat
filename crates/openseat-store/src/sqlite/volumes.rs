@@ -4,7 +4,7 @@
 //! is what it decides on. What each change does to a row, and what refuses a
 //! mount, is in [`crate::model`], the same for both databases.
 
-use super::galaxies::galaxy_in;
+use super::galaxies::{galaxy_in, work_under_way};
 use super::spaces::{SPACE, refuse_elsewhere, space_from};
 use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, repeated_insert, word,
@@ -308,6 +308,7 @@ impl VolumeRepo for SqliteStore {
         let new = MountFacts {
             space: &space,
             kind: kind.as_deref(),
+            busy: work_under_way(&mut tx, &id, mount.updated_at).await?,
             volume: &volume,
             of_space: &mounts_in(&mut tx, MOUNTS_OF_SPACE, &id).await?,
             of_volume: &mounts_in(&mut tx, MOUNTS_OF_VOLUME, &volume.id.to_string()).await?,
@@ -443,7 +444,7 @@ async fn refuse_taken_ids(conn: &mut SqliteConnection, volume: &Volume) -> Store
     )
     .await?;
     if taken.is_some() {
-        Err(StoreError::Conflict)
+        Err(StoreError::VolumeIdTaken)
     } else {
         Ok(())
     }

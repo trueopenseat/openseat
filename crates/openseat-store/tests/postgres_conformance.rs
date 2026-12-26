@@ -455,6 +455,18 @@ cases! {
         conformance::volumes::a_volume_in_use_stays,
     volumes_a_hard_quota_is_never_over =>
         conformance::volumes::a_hard_quota_is_never_over,
+    races_sharing_turned_off_under_a_second_writer =>
+        conformance::races::sharing_turned_off_under_a_second_writer,
+    races_a_volume_restored_at_the_end_of_its_hold =>
+        conformance::races::a_volume_restored_at_the_end_of_its_hold,
+    races_a_mount_under_a_move_of_its_space =>
+        conformance::races::a_mount_under_a_move_of_its_space,
+    races_a_mount_under_a_change_of_the_backend =>
+        conformance::races::a_mount_under_a_change_of_the_backend,
+    volumes_a_volume_is_made_with_the_ids_of_its_kind =>
+        conformance::volumes::a_volume_is_made_with_the_ids_of_its_kind,
+    volumes_a_space_with_work_under_way_gets_no_mount =>
+        conformance::volumes::a_space_with_work_under_way_gets_no_mount,
     roles_a_space_s_access_is_written_together =>
         conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
@@ -2748,7 +2760,10 @@ async fn call_of_a_volume(store: &PgStore, method: &str, owner: &User) {
     };
     let id = volume.id;
     let made = VolumeStep::Made {
-        group_id: None,
+        // One that no volume of an earlier call has.
+        group_id: u32::from_str_radix(&random_hex()[26..], 16)
+            .ok()
+            .map(|n| n + 100),
         project_id: None,
     };
     if method != "insert_volume" {

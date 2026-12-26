@@ -16,8 +16,8 @@ use super::{
 use crate::model::MAX_ROLES_PER_KIND;
 use crate::model::{
     DeploymentState, DevicePoll, DeviceStart, DeviceStartLimit, MoveTo, OFFER_LASTS_MS, Owner,
-    Principal, SamlCaps, SamlRequest, Source, Space, SpaceKind, SpaceOffer, VolumeState,
-    VolumeStep,
+    Principal, SamlCaps, SamlRequest, Source, Space, SpaceKind, SpaceOffer,
+    VOLUME_ON_ANOTHER_BACKEND, Volume, VolumeState, VolumeStep,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
@@ -2392,11 +2392,16 @@ pub async fn volumes_made_at_once_share_no_group<S: Store + Clone + 'static>(sto
         assert_eq!(given, (61..69).map(Some).collect::<Vec<_>>());
         let one = answers[8..].iter().filter(|answer| answer.is_ok()).count();
         assert_eq!(one, 1, "round {round}: {answers:?}");
+        for answer in answers[8..].iter().filter(|answer| answer.is_err()) {
+            assert_eq!(*answer, Err(StoreError::VolumeIdTaken), "round {round}");
+        }
         for id in made {
             let now = store.volume(id).await.unwrap().unwrap();
             if now.state == VolumeState::Creating {
-                let failed = store.step_volume(id, now.state, VolumeStep::Failed, T0);
+                let failed = store.step_volume(id, now.state, VolumeStep::Abandoned, T0);
                 failed.await.unwrap();
+                let gone = store.step_volume(id, VolumeState::Removing, VolumeStep::Removed, T0);
+                gone.await.unwrap();
             } else {
                 store.delete_volume(id, 2, T0, T0).await.unwrap();
                 for (from, step) in [
@@ -2406,6 +2411,179 @@ pub async fn volumes_made_at_once_share_no_group<S: Store + Clone + 'static>(sto
                     store.step_volume(id, from, step, T0).await.unwrap();
                 }
             }
+        }
+    }
+}
+
+/// Fifty times, sharing is turned off while a second space begins to write:
+/// a volume whose writers are not shared has one (GX-24).
+pub async fn sharing_turned_off_under_a_second_writer<S: Store + Clone + 'static>(store: &S) {
+    let (ada, analytics) = volumes::storage(store, "analytics", 99, 1000).await;
+    let mut spaces = Vec::new();
+    for name in ["ingest", "board"] {
+        spaces.push(volumes::space_on(store, &analytics, &ada, name, "units").await);
+    }
+    for round in 0..50 {
+        let data = Volume {
+            shared_writers: true,
+            ..volumes::volume(&analytics, &format!("v{round}"), 1)
+        };
+        let data = volumes::ready(store, &data).await;
+        let first = volumes::mount(data.id, spaces[0].id, false);
+        spaces[0] = store.put_mount(&first, spaces[0].revision).await.unwrap();
+        let answers = at_once(2, |n| {
+            let (store, id, is) = (store.clone(), data.id, data.revision);
+            let space = spaces[1].clone();
+            async move {
+                if n == 0 {
+                    let off = store.set_shared_writers(id, is, false, T0);
+                    return off.await.map(|_| None);
+                }
+                let second = volumes::mount(id, space.id, false);
+                store.put_mount(&second, space.revision).await.map(Some)
+            }
+        })
+        .await;
+        let shared = store.volume(data.id).await.unwrap().unwrap().shared_writers;
+        let writers = store.mounts_of_volume(data.id).await.unwrap().len();
+        if shared {
+            assert_eq!(answers[0], Err(StoreError::Conflict), "round {round}");
+            assert_eq!(writers, 2, "round {round}: {answers:?}");
+        } else {
+            assert_eq!(answers[1], Err(StoreError::WriterTaken), "round {round}");
+            assert_eq!(writers, 1, "round {round}: {answers:?}");
+        }
+        for space in &mut spaces {
+            let ended = store.delete_mount(data.id, space.id, space.revision + 1, T0);
+            if let Ok(now) = ended.await {
+                *space = now;
+            }
+            let ended = store.delete_mount(data.id, space.id, space.revision, T0);
+            if let Ok(now) = ended.await {
+                *space = now;
+            }
+        }
+        assert_eq!(store.mounts_of_volume(data.id).await.unwrap(), []);
+    }
+}
+
+/// Fifty times, a volume is restored by one node at the last moment of its
+/// hold while another, whose clock is a little ahead, begins to remove it:
+/// one of them does, and a volume that is `ready` is not removed (GX-30).
+pub async fn a_volume_restored_at_the_end_of_its_hold<S: Store + Clone + 'static>(store: &S) {
+    let (_, analytics) = volumes::storage(store, "analytics", 99, 1000).await;
+    let held = T0 + 1000;
+    for round in 0..50 {
+        let data = volumes::volume(&analytics, &format!("v{round}"), 1);
+        let data = volumes::ready(store, &data).await;
+        let data = store
+            .delete_volume(data.id, data.revision, held, T0)
+            .await
+            .unwrap();
+        let answers = at_once(2, |n| {
+            let (store, id, is) = (store.clone(), data.id, data.revision);
+            async move {
+                if n == 0 {
+                    return store.restore_volume(id, is, held - 1).await;
+                }
+                let step = VolumeStep::Remove;
+                let from = VolumeState::Deleting;
+                store.step_volume(id, from, step, held).await
+            }
+        })
+        .await;
+        let state = store.volume(data.id).await.unwrap().unwrap().state;
+        let (done, refused) = match state {
+            VolumeState::Ready => (&answers[0], &answers[1]),
+            VolumeState::Removing => (&answers[1], &answers[0]),
+            other => panic!("round {round}: {other:?}, {answers:?}"),
+        };
+        assert!(done.is_ok(), "round {round}: {answers:?}");
+        assert_eq!(*refused, Err(StoreError::Conflict), "round {round}");
+    }
+}
+
+/// Fifty times, a space leaves its galaxy while it mounts a volume of it: a
+/// space has mounts of its own galaxy's volumes alone (GX-24).
+pub async fn a_mount_under_a_move_of_its_space<S: Store + Clone + 'static>(store: &S) {
+    let (ada, analytics) = volumes::storage(store, "analytics", 99, 1000).await;
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    let data = volumes::volume(&analytics, "data", 1);
+    let data = volumes::ready(store, &data).await;
+    for round in 0..50 {
+        let name = format!("s{round}");
+        let sp = volumes::space_on(store, &analytics, &ada, &name, "units").await;
+        let offer = SpaceOffer {
+            space_id: sp.id,
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            to_user: bob.id,
+            by_user: ada.id,
+            expires_at: T0 + OFFER_LASTS_MS,
+        };
+        store.put_offer(&offer).await.unwrap();
+        let answers = at_once(2, |n| {
+            let (store, sp, to) = (store.clone(), sp.clone(), MoveTo::Offered(bob.id));
+            let mount = volumes::mount(data.id, sp.id, true);
+            async move {
+                if n == 0 {
+                    return store.put_mount(&mount, sp.revision).await.map(|_| ());
+                }
+                let events = super::galaxies::move_events(sp.id);
+                let moved = store.move_space(sp.id, sp.revision, to, T0, &events);
+                moved.await.map(|_| ())
+            }
+        })
+        .await;
+        let owner = store.space(sp.id).await.unwrap().unwrap().owner;
+        let mounts = store.mounts_of_space(sp.id).await.unwrap().len();
+        let no = Err(StoreError::Conflict);
+        if owner == Owner::Galaxy(analytics.id) {
+            assert_eq!(answers, [Ok(()), no], "round {round}");
+            assert_eq!(mounts, 1, "round {round}");
+        } else {
+            assert_eq!(answers, [no, Ok(())], "round {round}");
+            assert_eq!(mounts, 0, "round {round}");
+        }
+    }
+}
+
+/// Fifty times, a space goes to another backend while it mounts a volume: a
+/// space is on the backend that keeps what it mounts (GX-24).
+pub async fn a_mount_under_a_change_of_the_backend<S: Store + Clone + 'static>(store: &S) {
+    let (ada, analytics) = volumes::storage(store, "analytics", 99, 1000).await;
+    let data = volumes::volume(&analytics, "data", 1);
+    let data = volumes::ready(store, &data).await;
+    let sp = volumes::space_on(store, &analytics, &ada, "ingest", "units").await;
+    let mut is = sp.revision;
+    for round in 0..50 {
+        let answers = at_once(2, |n| {
+            let (store, id) = (store.clone(), sp.id);
+            let mount = volumes::mount(data.id, id, true);
+            async move {
+                if n == 0 {
+                    store.put_mount(&mount, is).await.map(|_| ())
+                } else {
+                    store.set_space_backend(id, "units", "local").await
+                }
+            }
+        })
+        .await;
+        let backend = store.space(sp.id).await.unwrap().unwrap().backend;
+        let mounts = store.mounts_of_space(sp.id).await.unwrap().len();
+        let no = Err(StoreError::Invalid(VOLUME_ON_ANOTHER_BACKEND));
+        if backend.as_deref() == Some("units") {
+            assert_eq!(answers, [Ok(()), no], "round {round}");
+            assert_eq!(mounts, 1, "round {round}");
+            let ended = store.delete_mount(data.id, sp.id, is + 1, T0).await;
+            is = ended.unwrap().revision;
+        } else {
+            assert_eq!(answers, [no, Ok(())], "round {round}");
+            assert_eq!(mounts, 0, "round {round}");
+            let back = store.set_space_backend(sp.id, "local", "units");
+            back.await.unwrap();
         }
     }
 }
