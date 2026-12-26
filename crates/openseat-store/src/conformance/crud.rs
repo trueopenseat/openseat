@@ -10,7 +10,7 @@ use crate::model::{
     Group, Identity, IdentityId, LoginAttempt, LoginReservation, Owner, Principal, SecretChange,
     ServerRole, SpaceRole,
 };
-use crate::repo::{Store, StoreError};
+use crate::repo::{EventRepo, Store, StoreError};
 use openseat_types::event::Event;
 use openseat_types::id::{
     BundleId, ChangeId, DeploymentId, EnvironmentId, GalaxyId, GroupId, SessionId, SpaceId,
@@ -310,6 +310,44 @@ pub async fn events<S: Store>(store: &S) {
     assert_eq!(store.delete_events_before(T0 + 3).await.unwrap(), 3);
     assert_eq!(store.list_events(None, None, 100).await.unwrap().len(), 3);
     assert_eq!(store.delete_events_before(T0 + 3).await.unwrap(), 0);
+}
+
+/// The whole log read forward: from an id, from a time, from both.
+pub async fn all_events_forward(store: &crate::HubStore) {
+    let space = SpaceId::new();
+    let mut all = Vec::new();
+    for n in 0..6_i64 {
+        // Ids made in the same millisecond have no order among themselves.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        // The times do not follow the ids: the third event says it is older.
+        let at = if n == 2 { T0 } else { T0 + n };
+        let event = Event::new("instance.crashed", at).detail(serde_json::json!({ "n": n }));
+        all.push(if n % 2 == 0 {
+            event.space(space)
+        } else {
+            event
+        });
+    }
+    store.insert_events(&all).await.unwrap();
+    for after in [None, Some(0), Some(2), Some(5)] {
+        for since in [None, Some(T0), Some(T0 + 1), Some(T0 + 4), Some(T0 + 9)] {
+            for limit in [1, 2, 10] {
+                let want: Vec<Event> = all
+                    .iter()
+                    .skip(after.map_or(0, |at: usize| at + 1))
+                    .filter(|event| since.is_none_or(|since| event.created_at >= since))
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                let id = after.map(|at| all[at].id);
+                let read = store
+                    .list_all_events_after(id, since, u32::try_from(limit).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(read, want, "{after:?} {since:?} {limit}");
+            }
+        }
+    }
 }
 
 pub async fn groups_and_identities<S: Store>(store: &S) {

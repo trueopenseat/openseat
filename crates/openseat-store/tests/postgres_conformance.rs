@@ -359,6 +359,12 @@ macro_rules! cases {
     };
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crud_all_events_forward() {
+    let Some(store) = fresh().await else { return };
+    conformance::crud::all_events_forward(&store.into()).await;
+}
+
 // Cases of `conformance::run`, each on a fresh schema; the two that take
 // an expectation follow, with Postgres's. The list is kept by hand, and
 // some cases of `run` are not in it.

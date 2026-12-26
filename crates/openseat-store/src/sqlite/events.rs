@@ -10,6 +10,16 @@ use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, EventId, SpaceId};
 use sqlx::sqlite::SqliteRow;
 
+/// The whole log from its oldest event, and from an event on. They are two
+/// statements, for a condition that holds without an id too
+/// (`?1 IS NULL OR id > ?1`) reads the log from its oldest event every time.
+const ALL: &str = "SELECT * FROM events
+    WHERE (?1 IS NULL OR created_at >= ?1)
+    ORDER BY id ASC LIMIT ?2";
+const ALL_AFTER: &str = "SELECT * FROM events
+    WHERE id > ?1 AND (?2 IS NULL OR created_at >= ?2)
+    ORDER BY id ASC LIMIT ?3";
+
 fn event_from(row: &SqliteRow) -> StoreResult<Event> {
     let detail: String = get(row, "detail")?;
     Ok(Event {
@@ -141,12 +151,10 @@ impl SqliteStore {
         since: Option<Millis>,
         limit: u32,
     ) -> StoreResult<Vec<Event>> {
-        sqlx::query(
-            "SELECT * FROM events
-             WHERE (?1 IS NULL OR id > ?1) AND (?2 IS NULL OR created_at >= ?2)
-             ORDER BY id ASC LIMIT ?3",
-        )
-        .bind(after.map(|a| a.to_string()))
+        match after {
+            Some(after) => sqlx::query(ALL_AFTER).bind(after.to_string()),
+            None => sqlx::query(ALL),
+        }
         .bind(since)
         .bind(limit)
         .fetch_all(&self.readers)
@@ -180,5 +188,33 @@ impl SqliteStore {
         .iter()
         .map(event_from)
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Row;
+
+    /// The log is read on from an event by a range of the index of the ids,
+    /// not from its oldest event.
+    #[tokio::test]
+    async fn the_log_is_read_on_from_an_id_by_its_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), 0)
+            .await
+            .unwrap();
+        let steps = sqlx::query(&format!("EXPLAIN QUERY PLAN {ALL_AFTER}"))
+            .bind("")
+            .bind(0_i64)
+            .bind(1_i64)
+            .fetch_all(&store.readers)
+            .await
+            .unwrap();
+        let steps: Vec<String> = steps.iter().map(|row| row.get("detail")).collect();
+        assert_eq!(
+            steps,
+            ["SEARCH events USING INDEX sqlite_autoindex_events_1 (id>?)"]
+        );
     }
 }
