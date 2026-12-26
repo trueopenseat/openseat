@@ -701,6 +701,109 @@ fn init_reads_a_connect_manifest() {
     assert_eq!(file.runtime["python"], "3.11");
 }
 
+/// A server that finds the types as the Hub's definitions do: `rust` where a
+/// manifest it was sent names axum, and `script-rust` for any `Cargo.toml`.
+fn cargo_detection() -> Mock {
+    Mock::start(|r| {
+        r.is("POST", "/api/v1/content-types/detect").then(|| {
+            let request: DetectRequest = r.json();
+            assert!(!request.contents.contains_key("Cargo.lock"));
+            let a_match = |name: &str, reason: &str, priority| DetectMatch {
+                content_type: name.into(),
+                reason: reason.into(),
+                priority,
+            };
+            let mut matches = Vec::new();
+            if request.contents.values().any(|t| t.contains("\naxum = ")) {
+                matches.push(a_match("rust", "Cargo.toml names axum", 0));
+            }
+            if request.files.iter().any(|f| f.path == "Cargo.toml") {
+                matches.push(a_match("script-rust", "a Cargo.toml", -10));
+            }
+            Reply::Json(
+                200,
+                serde_json::to_value(DetectResponse { matches }).unwrap(),
+            )
+        })
+    })
+}
+
+#[test]
+fn init_writes_the_type_the_server_finds_for_a_cargo_project() {
+    let mock = cargo_detection();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for (fixture, content_type) in [("rust-axum", "rust"), ("script-rust", "script-rust")] {
+        let home = Home::new();
+        let dir = home.project(fixture);
+        for name in ["Cargo.toml", "Cargo.lock"] {
+            fs::copy(fixtures.join(fixture).join(name), dir.join(name)).unwrap();
+        }
+        fs::write(
+            dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.97\"\n",
+        )
+        .unwrap();
+        // Of a tool the project uses, not of what is deployed.
+        fs::write(dir.join("requirements.txt"), "mkdocs\n").unwrap();
+        let ran = run(home.signed_in(&mock).arg("init").current_dir(&dir), "").expect(0);
+        assert!(
+            ran.stdout.contains("Read rust-toolchain.toml: Rust 1.97"),
+            "{ran:#?}"
+        );
+        assert_eq!(ran.stderr, "", "{fixture}");
+        let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+        let file = ProjectFile::parse(&text).unwrap();
+        assert_eq!(file.space.content_type, content_type);
+        // The type reads the toolchain from the project itself.
+        assert!(file.runtime.is_empty(), "{text}");
+    }
+}
+
+/// Without the server no type is guessed for a Cargo project.
+#[test]
+fn init_does_not_guess_the_type_of_a_cargo_project() {
+    let home = Home::new();
+    let dir = home.project("hello");
+    fs::write(dir.join("Cargo.toml"), "[dependencies]\naxum = \"0.8\"\n").unwrap();
+    let ran = run(home.command().arg("init").current_dir(&dir), "").expect(2);
+    assert!(ran.stderr.contains("--type"), "{ran:#?}");
+    assert!(!dir.join("openseat.toml").exists());
+}
+
+#[test]
+fn init_says_when_cargo_lock_is_missing() {
+    let home = Home::new();
+    let dir = home.project("hello");
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"hello\"\n").unwrap();
+    let init = |content_type: &str| {
+        let ran = run(
+            home.command()
+                .args(["init", "--force", "--type", content_type])
+                .current_dir(&dir),
+            "",
+        )
+        .expect(0);
+        let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+        let file = ProjectFile::parse(&text).unwrap();
+        assert_eq!(file.space.content_type, content_type);
+        ran.stderr
+    };
+    for content_type in ["rust", "script-rust"] {
+        let stderr = init(content_type);
+        assert!(stderr.starts_with("warning: "), "{stderr}");
+        assert!(stderr.contains("cargo generate-lockfile"), "{stderr}");
+    }
+    // A project of another type may have a manifest too.
+    for content_type in ["static", "fastapi", "acme-rust"] {
+        assert_eq!(init(content_type), "", "{content_type}");
+    }
+    fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+    assert_eq!(init("rust"), "");
+    fs::write(dir.join(".gitignore"), "Cargo.lock\n").unwrap();
+    let stderr = init("rust");
+    assert!(stderr.contains("ignore rule"), "{stderr}");
+}
+
 /// Puts a program named `uv` first on the path. It records its arguments
 /// and writes the lockfile, as uv would.
 #[cfg(unix)]
