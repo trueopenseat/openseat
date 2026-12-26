@@ -17,15 +17,16 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_auth::galaxies::NewGalaxy;
 use openseat_auth::{Principal, access, permissions};
+use openseat_store::HubStore;
 use openseat_store::model::{self, Millis, Principal as Member};
-use openseat_store::repo::{GalaxyRepo, GroupRepo, UserRepo};
+use openseat_store::repo::{GalaxyRepo, GroupRepo, StoreResult, UserRepo};
 use openseat_types::api::galaxies::{
     CreateGalaxy, Galaxy, GalaxyCounts, GalaxyMember, PutMember, UpdateGalaxy,
 };
 use openseat_types::api::logs::HubEventsQuery;
 use openseat_types::api::{Page, PageQuery, PrincipalKind, Timestamp, page_limit};
 use openseat_types::event::Event;
-use openseat_types::id::{GalaxyId, GroupId, UserId};
+use openseat_types::id::{EventId, GalaxyId, GroupId, UserId};
 use openseat_types::permissions::{Perm, PermSet};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -298,6 +299,15 @@ const BATCHES: usize = 20;
 /// looked for from this long before it was made.
 const CLOCKS_APART: Millis = 5 * 60 * 1000;
 
+/// The smallest id of an event of this time: ids are UUIDv7 values, which
+/// begin with their milliseconds.
+fn first_id_at(at: Millis) -> Option<EventId> {
+    let (high, low) = (at.max(0) >> 16, at.max(0) & 0xffff);
+    format!("{high:08x}-{low:04x}-7000-8000-000000000000")
+        .parse()
+        .ok()
+}
+
 /// Whether the event is of the galaxy. It is asked of the galaxy's id, which
 /// no other ever has, and not of its name.
 fn is_of(event: &Event, galaxy: &str) -> bool {
@@ -313,37 +323,166 @@ pub async fn events(
     Query(query): Query<HubEventsQuery>,
 ) -> ApiResult<Response> {
     let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &name).await?;
-    let mut after = after_of(&query)?;
+    let after = after_of(&query)?;
     let made = galaxy.created_at - CLOCKS_APART;
     let since = query.since.map_or(made, |s| s.as_millis().max(made));
     let limit = page_limit(query.limit) as usize;
     let id = galaxy.id.to_string();
     // Events on their way to the database are written first.
     app.events.flush().await;
+    let (found, next) = scan(&app.store, &id, after, since, limit, (BATCH, BATCHES)).await?;
+    let items = hub_event_items(&app, found).await?;
+    Ok(ok(&Page {
+        items,
+        next: next.map(|id| id.to_string()),
+    }))
+}
+
+/// Reads the log on from `after` and picks out at most `limit` events of the
+/// galaxy, in at most `batches` reads of `batch` events. The id, if any, is
+/// where the next page goes on: the last event shown, or the last one read
+/// where the reads were used up. Such a page may show nothing.
+async fn scan(
+    store: &HubStore,
+    galaxy: &str,
+    mut after: Option<EventId>,
+    since: Millis,
+    limit: usize,
+    (batch, batches): (u32, usize),
+) -> StoreResult<(Vec<Event>, Option<EventId>)> {
+    // Every event of the time asked for has an id from a little before it
+    // on, so the older part of the log is not read.
+    after = after.max(first_id_at(since - CLOCKS_APART));
     let mut found: Vec<Event> = Vec::new();
-    let mut next = None;
-    for read in 1..=BATCHES {
-        let rows = app
-            .store
-            .list_all_events_after(after, Some(since), BATCH)
+    for _ in 0..batches {
+        let rows = store
+            .list_all_events_after(after, Some(since), batch)
             .await?;
-        let ended = rows.len() < BATCH as usize;
+        let ended = rows.len() < batch as usize;
         let last = rows.last().map(|event| event.id);
-        found.extend(rows.into_iter().filter(|event| is_of(event, &id)));
+        found.extend(rows.into_iter().filter(|event| is_of(event, galaxy)));
         if found.len() > limit {
             found.truncate(limit);
-            next = found.last().map(|event| event.id.to_string());
-            break;
+            let next = found.last().map(|event| event.id);
+            return Ok((found, next));
         }
         if ended {
-            break;
+            return Ok((found, None));
         }
         after = last;
-        if read == BATCHES {
-            // The rest is for the next page, which goes on from here.
-            next = last.map(|id| id.to_string());
+    }
+    // The rest is for the next page.
+    Ok((found, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_store::repo::EventRepo;
+    use openseat_store::sqlite::SqliteStore;
+
+    const START: Millis = 1_790_000_000_000;
+
+    /// A log of 14 events, one a second, of which those at `ours` are of the
+    /// galaxy `g` and the others of another.
+    async fn log(ours: &[Millis]) -> (tempfile::TempDir, HubStore, Vec<Event>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("hub.db"), 1)
+            .await
+            .unwrap();
+        let store = HubStore::from(store);
+        let events: Vec<Event> = (0..14)
+            .map(|n| {
+                let at = START + n * 1000;
+                let galaxy = if ours.contains(&n) { "g" } else { "other" };
+                let detail = serde_json::json!({ "galaxy_id": galaxy, "n": n });
+                let mut event = Event::new("galaxy.updated", at).detail(detail);
+                event.id = first_id_at(at).unwrap();
+                event
+            })
+            .collect();
+        store.insert_events(&events).await.unwrap();
+        (dir, store, events)
+    }
+
+    /// The numbers of the events of each page, and the number `next` names.
+    async fn pages(
+        store: &HubStore,
+        events: &[Event],
+        limit: usize,
+        bounds: (u32, usize),
+    ) -> Vec<(Vec<i64>, Option<usize>)> {
+        let mut pages = Vec::new();
+        let mut after = None;
+        loop {
+            let (found, next) = scan(store, "g", after, START, limit, bounds).await.unwrap();
+            let shown = found.iter().map(|e| e.detail["n"].as_i64().unwrap());
+            let at = next.and_then(|id| events.iter().position(|e| e.id == id));
+            pages.push((shown.collect(), at));
+            assert!(pages.len() < 20, "the pages do not end: {pages:?}");
+            if next.is_none() {
+                return pages;
+            }
+            after = next;
         }
     }
-    let items = hub_event_items(&app, found).await?;
-    Ok(ok(&Page { items, next }))
+
+    #[tokio::test]
+    async fn a_page_ends_after_its_reads_and_the_next_goes_on_from_there() {
+        let (_dir, store, events) = log(&[0, 3, 8, 11, 13]).await;
+        // Two reads of two events a page: the second goes on from the first.
+        // Events 4 to 7 are another galaxy's: that page is empty and not the
+        // last.
+        assert_eq!(
+            pages(&store, &events, 10, (2, 2)).await,
+            [
+                (vec![0, 3], Some(3)),
+                (vec![], Some(7)),
+                (vec![8, 11], Some(11)),
+                (vec![13], None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_event_is_left_out_or_shown_twice_whatever_the_bounds() {
+        let ours = [0, 3, 4, 5, 8, 11, 13];
+        let (_dir, store, events) = log(&ours).await;
+        for limit in 1..=8 {
+            for batch in 1..=15 {
+                for batches in 1..=4 {
+                    let pages = pages(&store, &events, limit, (batch, batches)).await;
+                    assert!(pages.iter().all(|(shown, _)| shown.len() <= limit));
+                    let shown: Vec<i64> = pages.into_iter().flat_map(|(shown, _)| shown).collect();
+                    assert_eq!(shown, ours, "{limit} {batch} {batches}");
+                }
+            }
+        }
+    }
+
+    /// The first read starts at the ids of the time asked for, with the slack
+    /// for clocks, and not at the oldest event of the log.
+    #[tokio::test]
+    async fn the_first_read_starts_at_the_ids_of_its_time() {
+        let made = START + CLOCKS_APART + 5000;
+        let start = first_id_at(made - CLOCKS_APART).unwrap();
+        assert!(first_id_at(made - CLOCKS_APART - 1).unwrap() < start);
+        assert!(EventId::new() > start);
+        // An event whose id is older than that is not read, whatever its
+        // time says.
+        let (_dir, store, mut events) = log(&[]).await;
+        let mut of = |at: Millis| {
+            let mut event = events.remove(0);
+            event.id = format!("{}1", &first_id_at(at).unwrap().to_string()[..35])
+                .parse()
+                .unwrap();
+            event.created_at = made + 1000;
+            event.detail = serde_json::json!({ "galaxy_id": "g", "n": at - START });
+            event
+        };
+        let log = [of(START + 4000), of(START + 6000)];
+        store.insert_events(&log).await.unwrap();
+        let read = scan(&store, "g", None, made, 10, (100, 1)).await.unwrap();
+        assert_eq!(read, (vec![log[1].clone()], None));
+    }
 }

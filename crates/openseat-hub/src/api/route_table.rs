@@ -971,6 +971,22 @@ mod tests {
         // `admin` now; reviews ask the evaluation when they carry it out
         // (the review's own rule for a person's sign-in).
         ("mod.rs", "rules::holds_admin(&p.subject())"),
+        // The list of galaxies leaves out those the caller may not open, and
+        // shows what the caller holds in the others.
+        (
+            "galaxies.rs",
+            "access::galaxy_permissions_with(&power, &subject, galaxy.id)",
+        ),
+        // What the maker of a galaxy holds in it, for the answer.
+        (
+            "galaxies.rs",
+            "access::galaxy_permissions(&p.effective_subject(app.now()), id)",
+        ),
+        // The status leaves out the galaxies its reader may not open.
+        (
+            "admin.rs",
+            "access::galaxy_permissions(&reader.subject, *id)",
+        ),
         // The role asked for an account compared with the one it has: a
         // change that changes nothing.
         ("reviews.rs", "user.role == given"),
@@ -1020,6 +1036,9 @@ mod tests {
         "owner !=",
         "owner.user() ==",
         "owner.user() !=",
+        "galaxy_permissions(",
+        "galaxy_permissions_with(",
+        "holds_in_galaxy(",
     ];
 
     /// Whether the line compares something with the owner of a value,
