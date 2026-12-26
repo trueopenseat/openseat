@@ -113,8 +113,9 @@ async fn sync_in(
 }
 
 /// The spaces of before the upgrade: with a deployment and no backend. A
-/// space of a galaxy never waits: it was made after the upgrade, and with
-/// a backend once it is deployed.
+/// space of a galaxy never waits, one that moved in neither: the step runs
+/// at the start, which is refused while spaces wait, so a deployed space of
+/// an account has its backend before it can move.
 const SPACES_WAITING: &str = "SELECT COUNT(*) AS n FROM spaces
      WHERE backend IS NULL
        AND owner_id IS NOT NULL AND galaxy_id IS NULL

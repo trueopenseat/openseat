@@ -1,20 +1,29 @@
 //! `galaxies`, `galaxy_members` and `space_offers` (migration 40).
 //!
-//! The order of the locks, for every write that takes more than one: the
-//! guard of the roles (`roles::ROLES`), the row of the account or the
-//! group, the rows of the galaxies in the order of their ids, the row of the
-//! space, and what is left to each write after them. A space takes a place
-//! of its galaxy's `max_spaces` only under the galaxy's lock; it leaves one
-//! under its own alone, which can only make room. `GALAXIES` is taken by `insert_galaxy`
-//! before the row of the account, and by the writes of a name after the row
-//! that is their guard; the two never wait on each other in a cycle, since
-//! `insert_galaxy` holds the account's row in a way that goes with theirs.
+//! The order of the locks, for the writes of this file, and for those of an
+//! account and of `insert_space`: the guard of the roles (`roles::ROLES`),
+//! the row of the account or the group, the rows of the galaxies in the
+//! order of their ids, the row of the space, and what is left to each write
+//! after them. A space takes a place of its galaxy's `max_spaces` only under
+//! the galaxy's lock; it leaves one under its own alone, which can only make
+//! room. `GALAXIES` is taken by `insert_galaxy` before the row of the
+//! account, and by the writes of a name after the row that is their guard;
+//! these two alone never wait on each other, since `insert_galaxy` holds the
+//! account's row in a way that goes with theirs.
+//!
+//! Some writes that are older than galaxies lock the space first: before
+//! `ROLES` in `put_access_rule`, `replace_access_rules` and `write_access`,
+//! and before the row of an account in `put_grant` and `insert_hook`. With
+//! three writers at once these can wait on each other in a cycle. That is
+//! rare. The database then ends one of them with `40P01`, having written
+//! nothing of it, and `with_retry!` runs it again.
 //!
 //! A row whose account or group is gone is nobody: every statement that
 //! answers or counts members or owners asks for the principal too. `MEMBER`
 //! does not. It reads the one row that a write is about: the write of a
 //! member holds the principal first, and a removal takes such a row away.
 
+use super::deploys::{DEPLOYMENT_BUSY, busy_from};
 use super::roles::{ROLES, stored_role};
 use super::spaces::{LOCK_SPACE, SPACE, principal_columns, put_rule, space_from};
 use super::tx::{End, Tx, TxResult};
@@ -541,6 +550,11 @@ impl GalaxyRepo for PgStore {
                     Owner::User(account)
                 }
             };
+            // `lock_space` stores a deployment under the space's lock and
+            // leaves its revision, so only what is read here holds.
+            if tx.one(sql(DEPLOYMENT_BUSY).bind(&id), busy_from).await? {
+                return Err(StoreError::InProgress.into());
+            }
             super::spaces::refuse_taken_external(tx, &owner, before.external.as_ref()).await?;
             let (owner_id, galaxy_id) = owner.columns()?;
             tx.execute(

@@ -1052,7 +1052,9 @@ pub trait SpaceRepo: Send + Sync {
     /// Deleting a space that does not exist succeeds, so that the delete is safe to repeat.
     /// [`StoreError::Invalid`], and nothing deleted, when the space holds a
     /// container-side id: such a space is deleted only by
-    /// [`RemainsRepo::delete_space_leaving`] (C132(1)).
+    /// [`RemainsRepo::delete_space_leaving`] (C132(1)). The deployer always
+    /// uses that one; this one answers [`StoreError::InUse`] while a rule of
+    /// the space is left, a bound one too, which no list of rules removes.
     fn delete_space(
         &self,
         id: SpaceId,
@@ -3910,8 +3912,11 @@ pub trait GalaxyRepo: Send + Sync {
     /// Always: [`StoreError::NotFound`] for a space, a galaxy or an account
     /// that does not exist, [`StoreError::Conflict`] when the space changed
     /// since it was read, [`StoreError::SpaceElsewhere`] for an owner this
-    /// release does not know, and [`StoreError::ExternalNameTaken`] when
-    /// the new principal has a space with the same external name.
+    /// release does not know, [`StoreError::InProgress`] while a deployment
+    /// of the space is under way, read under the space's lock, and
+    /// [`StoreError::ExternalNameTaken`] when the new principal has a space
+    /// with the same external name. A principal that does not exist is told
+    /// before a change of the space.
     ///
     /// Into a galaxy: [`StoreError::Invalid`] for a space that a galaxy
     /// owns already, [`StoreError::OwnerAttachments`], and
@@ -3924,8 +3929,8 @@ pub trait GalaxyRepo: Send + Sync {
     /// the offer is past its time. The offer, the space's mounts and its
     /// bound rules are gone afterwards; the volumes stay.
     ///
-    /// Whether a deployment, a change or a move of the backend runs is the
-    /// caller's to ask.
+    /// Whether a change of the settings or a move of the backend runs is
+    /// the caller's to ask.
     fn move_space(
         &self,
         space: SpaceId,

@@ -7,6 +7,7 @@
 //! about: the write of a member asks for the principal first, and a removal
 //! takes such a row away.
 
+use super::deploys::DEPLOYMENT_OVER;
 use super::roles::{scalar, stored_role};
 use super::spaces::{SPACE, principal_columns, put_rule, space_from};
 use super::{
@@ -452,13 +453,17 @@ impl GalaxyRepo for SqliteStore {
         before.owner.refuse_unknown()?;
         let owner = match to {
             MoveTo::Galaxy(galaxy) => {
+                if before.owner.user().is_none() {
+                    return Err(if before.revision == revision {
+                        StoreError::Invalid(IN_A_GALAXY)
+                    } else {
+                        StoreError::Conflict
+                    });
+                }
+                let galaxy = galaxy_in(&mut tx, galaxy).await?;
                 if before.revision != revision {
                     return Err(StoreError::Conflict);
                 }
-                if before.owner.user().is_none() {
-                    return Err(StoreError::Invalid(IN_A_GALAXY));
-                }
-                let galaxy = galaxy_in(&mut tx, galaxy).await?;
                 refuse_owner_attachments(&mut tx, &id).await?;
                 refuse_full(&mut tx, &galaxy).await?;
                 Owner::Galaxy(galaxy.id)
@@ -472,6 +477,18 @@ impl GalaxyRepo for SqliteStore {
                 Owner::User(account)
             }
         };
+        let busy = fetch_opt(
+            sqlx::query(&format!(
+                "SELECT 1 FROM deployments WHERE space_id = ? AND NOT {DEPLOYMENT_OVER}"
+            ))
+            .bind(&id),
+            &mut *tx,
+            |_| Ok(()),
+        )
+        .await?;
+        if busy.is_some() {
+            return Err(StoreError::InProgress);
+        }
         super::spaces::refuse_taken_external(&mut tx, &owner, before.external.as_ref()).await?;
         let (owner_id, galaxy_id) = owner.columns()?;
         execute(

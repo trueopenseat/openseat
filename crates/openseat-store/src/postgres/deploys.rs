@@ -36,7 +36,7 @@ const VERSION: &str = "SELECT * FROM versions WHERE id = $1";
 
 /// Whether the space has a deployment that is not over: one in a state
 /// for which [`DeploymentState::is_terminal`] does not hold.
-const DEPLOYMENT_BUSY: &str = "SELECT EXISTS (SELECT 1 FROM deployments
+pub(super) const DEPLOYMENT_BUSY: &str = "SELECT EXISTS (SELECT 1 FROM deployments
         WHERE space_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')) AS busy";
 
 pub(crate) fn fault_text(fault: Fault) -> &'static str {
@@ -172,7 +172,7 @@ fn serves_uploaded_from(row: &PgRow) -> StoreResult<Option<ServesUploaded>> {
     }))
 }
 
-fn busy_from(row: &PgRow) -> StoreResult<bool> {
+pub(super) fn busy_from(row: &PgRow) -> StoreResult<bool> {
     get(row, "busy")
 }
 

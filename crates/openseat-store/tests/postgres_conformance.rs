@@ -359,8 +359,9 @@ macro_rules! cases {
     };
 }
 
-// Every case of `conformance::run`, each on a fresh schema; the two
-// cases that take an expectation follow, with Postgres's.
+// Cases of `conformance::run`, each on a fresh schema; the two that take
+// an expectation follow, with Postgres's. The list is kept by hand, and
+// some cases of `run` are not in it.
 cases! {
     roles_the_six_seeded_roles_read_as_the_seeded_sets =>
         conformance::roles::the_six_seeded_roles_read_as_the_seeded_sets,
@@ -5788,6 +5789,16 @@ async fn a_galaxys_space_has_no_owners_act() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_under_way_stops_a_move() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_deployment_under_way_stops_a_move(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_ends() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
@@ -5899,7 +5910,9 @@ async fn an_account_is_disabled_after_the_decision_over_its_galaxies() {
 /// chance; this finds it each time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
+    use openseat_store::model::DeploymentState;
     use openseat_store::model::{MoveTo, OFFER_LASTS_MS, Owner, Principal, SpaceOffer};
+    use openseat_store::repo::DeploymentRepo;
     let account = "SELECT id FROM users WHERE name = 'maker' FOR UPDATE";
     let galaxy = "SELECT id FROM galaxies FOR NO KEY UPDATE";
     let board = "SELECT id FROM spaces WHERE name = 'board' FOR NO KEY UPDATE";
@@ -5914,6 +5927,7 @@ async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
         bound: "max_spaces",
         max: 2,
     });
+    let begun = "UPDATE deployments SET state = 'queued'";
     let gone = Err(StoreError::NotFound);
     let cases = [
         // The bound is counted under the galaxy's lock.
@@ -5927,6 +5941,10 @@ async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
             "UPDATE spaces SET revision = revision + 1 WHERE name = 'mine'",
             Err(StoreError::Conflict),
         ),
+        // A deployment that begins under the space's lock leaves the
+        // space's revision as it is.
+        ("move in", mine, vec![], begun, Err(StoreError::InProgress)),
+        ("accept", board, vec![], begun, Err(StoreError::InProgress)),
         // The account is held before both.
         ("create", account, vec![galaxy], left, gone.clone()),
         ("move in", account, vec![galaxy, mine], "SELECT 1", Ok(())),
@@ -5959,6 +5977,15 @@ async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
         store.insert_space_in_galaxy(&board, gown.id).await.unwrap();
         let mine = conformance::space("mine", &maker);
         store.insert_space(&mine).await.unwrap();
+        if does == begun {
+            for (of, by) in [(&mine, &maker), (&board, &gown)] {
+                let files = conformance::bundle(of, "sha256:aaaa");
+                store.insert_bundle(&files).await.unwrap();
+                let mut over = conformance::deployment(&files, by);
+                over.state = DeploymentState::Failed;
+                store.lock_space(&over).await.unwrap();
+            }
+        }
         let beside = conformance::space("beside", &gown);
         store.insert_space(&beside).await.unwrap();
         let offer = SpaceOffer {

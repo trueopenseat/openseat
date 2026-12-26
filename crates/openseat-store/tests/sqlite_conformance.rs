@@ -3536,6 +3536,16 @@ async fn a_galaxys_space_has_no_owners_act() {
 }
 
 #[tokio::test]
+async fn a_deployment_under_way_stops_a_move() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_deployment_under_way_stops_a_move(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test]
 async fn an_offer_ends() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

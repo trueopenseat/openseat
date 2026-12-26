@@ -2979,6 +2979,13 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
             Err(why)
         );
     }
+    // A galaxy that is not there is told before a change of the space.
+    assert_eq!(
+        store
+            .move_space(sales.space.id, is + 1, nowhere, T0 + 9)
+            .await,
+        Err(StoreError::NotFound)
+    );
     let offer = offer_of(&sales.space, bob.id, ada.id, T0);
     assert_eq!(store.put_offer(&offer).await, Err(StoreError::Conflict));
     assert_eq!(of_a_move(store, &sales).await, before);
@@ -3047,6 +3054,58 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
         .move_space(theirs.id, 1, MoveTo::Offered(bob.id), T0 + 9)
         .await
         .unwrap();
+}
+
+/// A space stays where it is while a deployment of it is under way, in
+/// whatever state, and moves once that is over, however it ended.
+pub async fn a_deployment_under_way_stops_a_move(store: &HubStore) {
+    use crate::model::DeploymentState::{
+        Activating, Cancelled, Converting, Failed, Planning, Queued, Restoring, Starting, Succeeded,
+    };
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    let files = store.list_bundles(id).await.unwrap().remove(0);
+    let going = [
+        Queued, Converting, Planning, Restoring, Starting, Activating,
+    ];
+    let moves = [
+        (MoveTo::Galaxy(analytics.id), Succeeded),
+        (MoveTo::Offered(bob.id), Failed),
+        (MoveTo::Galaxy(analytics.id), Cancelled),
+    ];
+    for (to, end) in moves {
+        let is = store.space(id).await.unwrap().unwrap().revision;
+        if to == MoveTo::Offered(bob.id) {
+            let offer = offer_of(&sales.space, bob.id, ada.id, T0);
+            store.put_offer(&offer).await.unwrap();
+        }
+        let mut now = deployment(&files, &ada);
+        store.lock_space(&now).await.unwrap();
+        // The deployment changed nothing of the space's own row.
+        assert_eq!(store.space(id).await.unwrap().unwrap().revision, is);
+        for state in going {
+            let was = std::mem::replace(&mut now.state, state);
+            if was != state {
+                now = store.update_deployment(&now, was).await.unwrap();
+            }
+            let before = of_a_move(store, &sales).await;
+            assert_eq!(
+                store.move_space(id, is, to, T0 + 9).await,
+                Err(StoreError::InProgress),
+                "{to:?} {state:?}"
+            );
+            assert_eq!(of_a_move(store, &sales).await, before);
+        }
+        now.state = end;
+        now.finished_at = Some(T0 + 8);
+        store.update_deployment(&now, Activating).await.unwrap();
+        store.move_space(id, is, to, T0 + 9).await.unwrap();
+    }
 }
 
 /// A space with an integration attached as its owner stays where it is: the
