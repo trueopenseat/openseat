@@ -868,8 +868,8 @@ impl<S: Store + 'static> Deployer<S> {
                     tracing::info!(
                         run = %run.id,
                         space = %run.space_id,
-                        "a run of a space that belongs to no account is left as it is for a \
-                         node of the newer release"
+                        "a run of a space whose owner this release cannot read is left as it \
+                         is for a node of the newer release"
                     );
                     true
                 }
@@ -4350,7 +4350,9 @@ impl<S: Store + 'static> Deployer<S> {
         // Asked here too: the run may have been stored by another node, or
         // before the version was as it is now.
         self.check_uploaded(&context.version).await?;
-        self.space_to_run(context.space.id).await?;
+        // The run may have waited since its context was read: the owner of
+        // now decides the variables.
+        let space = self.space_to_run(context.space.id).await?;
         // On its version's backend: a move's render runs on the target
         // before the space's record names it (C57). Any other run of a
         // version built elsewhere than the space is now would find no data
@@ -4439,6 +4441,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
+        let galaxy = self.galaxy_of(&space).await?;
         let mut spec = run_spec(
             crate::spec_builder::RunInputs {
                 address,
@@ -4446,6 +4449,7 @@ impl<S: Store + 'static> Deployer<S> {
                 instance_id: target.instance_id.clone(),
                 space_id: context.space.id,
                 space_name: context.space.name.to_string(),
+                galaxy,
                 content_type: context.space.content_type.clone(),
                 version_id: context.version.id,
                 version_number: u32::try_from(context.version.number).unwrap_or(u32::MAX),

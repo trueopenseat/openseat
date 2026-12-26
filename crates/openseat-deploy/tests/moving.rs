@@ -3152,7 +3152,7 @@ async fn a_deployer_without_a_check_of_unprotected_backends_refuses_a_move() {
     let space = hub.reload(space.id).await;
     let refused = hub
         .deployer
-        .move_refusal(&space, "b", true)
+        .move_refusal(&space, "b", true, Some(hub.user))
         .await
         .unwrap()
         .expect("refused");
@@ -3247,7 +3247,7 @@ enum Restart {
     StoreUnreadable,
     /// The source's repeated hand-over waits until let go.
     OperationWaits,
-    /// A newer node gave the space to a galaxy.
+    /// A newer node gave the space an owner this release cannot read.
     GivenAway,
 }
 
@@ -3523,8 +3523,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
         let hub = Hub::on_a_and_b(host, config(), &b);
         hub.deployer.recover().await.unwrap();
         if matches!(restart, Restart::GivenAway) {
-            let analytics = hub.newer_galaxy("analytics").await;
-            hub.give(space, analytics).await;
+            hub.give_to_an_unknown_owner(space).await;
             let rows = async || hub.store.rebuild(rebuild).await.unwrap().unwrap().1;
             let (row, calls) = (rows().await, data_calls(&hub.fake, space));
             hub.deployer.resume_rebuild().await.unwrap();
@@ -3861,10 +3860,10 @@ async fn a_move_whose_end_cannot_be_stored_stays_held_and_finishes_later() {
     }
 }
 
-/// GX0: a move skips a space that no account owns, also one given away
+/// DL-4: a move skips a space of an unknown owner, also one given away
 /// after the request, and moves the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_move_skips_a_galaxys_space() {
+async fn a_move_skips_a_space_of_an_unknown_owner() {
     let m = moving().await;
     let mut others = Vec::new();
     for name in ["ingest", "board"] {
@@ -3874,8 +3873,7 @@ async fn a_move_skips_a_galaxys_space() {
             .await;
         others.push(space.id);
     }
-    let analytics = m.hub.newer_galaxy("analytics").await;
-    m.hub.give(others[0], analytics).await;
+    m.hub.give_to_an_unknown_owner(others[0]).await;
     let (stops, starts) = (m.hub.stops().len(), m.b.fake.instance_count());
     // `board` is given away while `sales` is moved.
     m.b.hold_prepare(true);
@@ -3894,7 +3892,7 @@ async fn a_move_skips_a_galaxys_space() {
     m.hub
         .until("the build on `b`", || async { m.b.prepares_begun() == 1 })
         .await;
-    m.hub.give(others[1], analytics).await;
+    m.hub.give_to_an_unknown_owner(others[1]).await;
     m.b.hold_prepare(false);
     let rebuild = ended(&m.hub, started.id).await;
     for row in &rebuild.spaces {
@@ -3904,7 +3902,7 @@ async fn a_move_skips_a_galaxys_space() {
             assert_eq!(row.state, RebuildSpaceState::Skipped, "{row:?}");
             assert_eq!(
                 row.reason.as_deref(),
-                Some(openseat_deploy::rebuild::NO_ACCOUNT_OWNS_IT)
+                Some(openseat_deploy::rebuild::OWNER_NOT_KNOWN)
             );
         }
     }
@@ -3919,18 +3917,18 @@ async fn a_move_skips_a_galaxys_space() {
     }
 }
 
-/// GX0: the move a stopped Hub left of a space a galaxy owns now is left as
+/// DL-4: the move a stopped Hub left of a space whose owner is unknown now is left as
 /// it is, row and data. Once an account owns the space again, the next
 /// start ends the move.
 #[test]
-fn a_start_leaves_the_move_of_a_galaxys_space_as_it_is() {
+fn a_start_leaves_the_move_of_a_space_of_an_unknown_owner_as_it_is() {
     assert!(!stopped_at_with(Stop::HandedOver, Restart::GivenAway));
 }
 
-/// GX0: what a move left of a galaxy's space on a backend nothing here
+/// DL-4: what a move left of a space of an unknown owner on a backend nothing here
 /// names stays: a newer node may know what names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_a_move_left_of_a_galaxys_space_is_not_removed() {
+async fn what_a_move_left_of_a_space_of_an_unknown_owner_is_not_removed() {
     let Moving {
         hub, admin, space, ..
     } = moving().await;
@@ -3948,8 +3946,7 @@ async fn what_a_move_left_of_a_galaxys_space_is_not_removed() {
     ended(&hub, rebuild.id).await;
     hub.fake.set_remove_space_error(None);
     hub.store.delete_version(old.id, hub.now()).await.unwrap();
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(space.id, analytics).await;
+    hub.give_to_an_unknown_owner(space.id).await;
     let before = removals(&hub.fake, space.id);
     let pass = hub.deployer.remains_pass().await.unwrap();
     assert_eq!((pass.removed, pass.waiting.len()), (0, 1), "{pass:?}");
@@ -3960,12 +3957,11 @@ async fn what_a_move_left_of_a_galaxys_space_is_not_removed() {
     assert_eq!(pass.removed, 1, "{pass:?}");
 }
 
-/// GX0: a space given away while its move is built is not stopped where
+/// DL-4: a space given away while its move is built is not stopped where
 /// it is: what stops it and moves its data is the newer node's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_stops_nothing_of_a_space_given_away_during_its_build() {
     let m = moving().await;
-    let analytics = m.hub.newer_galaxy("analytics").await;
     m.b.hold_prepare(true);
     let started = m
         .hub
@@ -3976,7 +3972,7 @@ async fn a_move_stops_nothing_of_a_space_given_away_during_its_build() {
     m.hub
         .until("the build on `b`", || async { m.b.prepares_begun() == 1 })
         .await;
-    m.hub.give(m.space.id, analytics).await;
+    m.hub.give_to_an_unknown_owner(m.space.id).await;
     m.b.hold_prepare(false);
     let rebuild = ended(&m.hub, started.id).await;
     let row = &rebuild.spaces[0];

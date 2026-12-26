@@ -40,7 +40,7 @@ use crate::model::{
     SpaceHook, SpaceNotify,
 };
 use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
-use crate::model::{Galaxy, GalaxyMember, MoveTo, MovedSpace, SpaceOffer};
+use crate::model::{Galaxy, GalaxyMember, MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 #[cfg(feature = "postgres")]
@@ -1167,7 +1167,7 @@ forward! {
         fn galaxy_roles_of_group(group: GroupId) -> StoreResult<Vec<(GalaxyId, String)>>;
         fn ownerless_galaxies() -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
         fn insert_space_in_galaxy(space: &Space, creator: UserId) -> StoreResult<()>;
-        fn move_space(space: SpaceId, revision: i64, to: MoveTo, now: Millis) -> StoreResult<MovedSpace>;
+        fn move_space(space: SpaceId, revision: i64, to: MoveTo, now: Millis, events: &MoveEvents) -> StoreResult<MovedSpace>;
         fn put_offer(offer: &SpaceOffer) -> StoreResult<()>;
         fn delete_offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
         fn offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;

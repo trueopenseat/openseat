@@ -3555,6 +3555,14 @@ async fn a_deployment_under_way_stops_a_move() {
 }
 
 #[tokio::test]
+async fn a_change_or_a_backends_move_under_way_stops_a_move() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::a_change_or_a_backends_move_under_way_stops_a_move(&store))
+        .await;
+}
+
+#[tokio::test]
 async fn an_offer_ends() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

@@ -1771,7 +1771,17 @@ async fn who_may_move_a_space() {
     assert_eq!(adopt(&token, &analytics, &sales).await, Ok(()));
     // A space that has moved.
     let to = MoveTo::Galaxy(w.analytics);
-    let moved = w.hub.store.move_space(sales.id, 1, to, w.hub.now()).await;
+    let moved = w
+        .hub
+        .store
+        .move_space(
+            sales.id,
+            1,
+            to,
+            w.hub.now(),
+            &openseat_store::conformance::galaxies::move_events(sales.id),
+        )
+        .await;
     let sales = moved.unwrap().space;
     let again = auth.may_adopt(&adm, &analytics, &sales).await.unwrap_err();
     assert_eq!(again.code, ErrorCode::SpaceGalaxyOwned);

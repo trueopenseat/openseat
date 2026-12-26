@@ -772,7 +772,7 @@ impl<S: DeploymentRepo + SpaceRepo + 'static> Bundles<S> {
 
     /// Removes a bundle that nothing uses: its record, then its files. A
     /// bundle a version or deployment refers to is left as it is, and so
-    /// is one of a space no account owns, which a newer release cleans up
+    /// is one of a space whose owner is not known, which a newer release cleans up
     /// after.
     pub async fn discard(&self, space: SpaceId, bundle: BundleId) -> Result<()> {
         if let Some(row) = self.store.space(space).await?

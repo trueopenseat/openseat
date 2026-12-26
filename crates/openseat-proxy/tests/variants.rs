@@ -603,7 +603,7 @@ async fn no_spelling_of_the_reserved_path_reaches_an_instance() {
     assert_eq!(upstream.seen().len(), 1);
 }
 
-/// A space that no account owns is served by a node of a newer release:
+/// A space whose owner is not known is served by a node of a newer release:
 /// neither its output nor a variant's is served here, whatever is on the
 /// disk, and only who may open the space is told so.
 #[tokio::test]

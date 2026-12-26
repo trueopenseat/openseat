@@ -1411,17 +1411,16 @@ async fn a_followed_push_makes_its_space_public_only_where_the_hub_allows_it() {
     assert_eq!(space.active_version_id, None);
 }
 
-/// GX0: a space that no account owns goes on following. This release asks
+/// DL-4: a space of an unknown owner goes on following. This release asks
 /// neither whether its source owner may deploy, which could stop it, nor
 /// the Git service, and writes nothing on its source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_galaxys_space_is_not_polled_and_goes_on_following() {
+async fn a_space_of_an_unknown_owner_is_not_polled_and_goes_on_following() {
     let f = following().await;
     f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
     *f.guard.stop.lock().unwrap() = Some(FollowStop::OwnerLostAccess);
     let before = f.source().await;
-    let analytics = f.hub.newer_galaxy("analytics").await;
-    f.hub.give(f.space.id, analytics).await;
+    f.hub.give_to_an_unknown_owner(f.space.id).await;
     for _ in 0..3 {
         let report = f.next_poll().await;
         assert_eq!(report.polled, 0, "{report:?}");
@@ -1455,7 +1454,7 @@ async fn a_galaxys_space_is_not_polled_and_goes_on_following() {
                 f.hub.store.held("list_deployments") == 1
             })
             .await;
-        f.hub.give(f.space.id, analytics).await;
+        f.hub.give_to_an_unknown_owner(f.space.id).await;
         f.hub.store.let_go("list_deployments");
         let report = look.await.unwrap();
         assert!(report.stopped.is_empty(), "{stop:?}: {report:?}");
@@ -1465,7 +1464,7 @@ async fn a_galaxys_space_is_not_polled_and_goes_on_following() {
     assert!(f.hub.events.kinds("source.follow").is_empty());
 }
 
-/// GX0: the space is given away while a commit is fetched, and while it is
+/// DL-4: the space is given away while a commit is fetched, and while it is
 /// built. No deployment is made of the first, and the try does not count;
 /// the second ends as refused. Neither stops following, also when the
 /// source owner may no longer deploy.
@@ -1473,7 +1472,6 @@ async fn a_galaxys_space_is_not_polled_and_goes_on_following() {
 async fn a_commit_of_a_space_given_away_is_not_deployed_and_does_not_stop_following() {
     for built in [false, true] {
         let f = following().await;
-        let analytics = f.hub.newer_galaxy("analytics").await;
         f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
         f.git.hold_fetches(!built);
         f.hub.backend.hold_prepare(built);
@@ -1494,7 +1492,7 @@ async fn a_commit_of_a_space_given_away_is_not_deployed_and_does_not_stop_follow
         };
         *f.guard.stop.lock().unwrap() = Some(FollowStop::OwnerLostAccess);
         let asked = *f.guard.asked.lock().unwrap();
-        f.hub.give(f.space.id, analytics).await;
+        f.hub.give_to_an_unknown_owner(f.space.id).await;
         f.git.hold_fetches(false);
         f.hub.backend.hold_prepare(false);
         let done = f.hub.deployer.follow_work_done().await;

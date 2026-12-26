@@ -606,12 +606,13 @@ fn a_page() -> Vec<u8> {
     archive.into_inner().unwrap().finish().unwrap()
 }
 
-/// GX0: the space of a content item was given to a galaxy by a newer
-/// release. Connect's routes that change it answer what the Hub's own
-/// routes answer, `503 node.space_elsewhere`, and change nothing. It is
-/// still read, and who may not see it still learns nothing.
+/// DL-4: the space of a content item has an owner that this release cannot
+/// read. Connect's routes that change it answer what the Hub's own routes
+/// answer, `503 node.space_elsewhere`, and change nothing. It is still read,
+/// and who may not see it still learns nothing. Once a galaxy owns it, who
+/// has a rule on it changes it like any other content.
 #[test]
-fn content_of_a_galaxy_is_read_and_every_change_of_it_is_refused() {
+fn content_of_an_unknown_owner_is_read_and_every_change_of_it_is_refused() {
     use openseat_store::repo::SpaceRepo;
     use openseat_store::testing_galaxies as newer;
     let w = World::start();
@@ -651,10 +652,7 @@ fn content_of_a_galaxy_is_read_and_every_change_of_it_is_refused() {
     let store = &w.app.store;
     let before = w.runtime.block_on(async {
         newer::add_newer_schema(store).await.unwrap();
-        newer::insert_galaxy(store, galaxy, "analytics")
-            .await
-            .unwrap();
-        newer::give_to_galaxy(store, id, galaxy).await.unwrap();
+        newer::write_owners(store, id, None, None).await.unwrap();
         w.app.auth.cache().invalidate_all();
         store.space(id).await.unwrap().unwrap()
     });
@@ -684,6 +682,22 @@ fn content_of_a_galaxy_is_read_and_every_change_of_it_is_refused() {
         .runtime
         .block_on(async { store.space(id).await.unwrap().unwrap() });
     assert_eq!(after, before);
+
+    w.runtime.block_on(async {
+        newer::insert_galaxy(store, galaxy, "analytics")
+            .await
+            .unwrap();
+        newer::give_to_galaxy(store, id, galaxy).await.unwrap();
+        w.app.auth.cache().invalidate_all();
+    });
+    // The deployment of the bundle of before comes after another upload,
+    // which replaced it: the new one is deployed.
+    for reply in &changes(&bob)[..3] {
+        assert!(reply.status < 300, "{} {}", reply.status, reply.text());
+    }
+    let deploy = json!({"bundle_id": upload(&bob).json()["id"]}).to_string();
+    let reply = w.connect("POST", &format!("{content}/deploy"), &bob, &deploy);
+    assert!(reply.status < 300, "{}", reply.text());
 }
 
 #[test]

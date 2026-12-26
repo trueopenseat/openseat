@@ -153,6 +153,16 @@ and `HOME` are the space's writable data directory, which is kept across
 versions. `OPENSEAT_HUB_SOCKET` is the path of the instance's Hub socket
 ([hub-socket.md](./hub-socket.md)).
 
+A space that a galaxy owns has two more, `OPENSEAT_GALAXY`, the name of the
+galaxy, and `OPENSEAT_GALAXY_ID`. When a space moves into a galaxy or out of
+one, its instances are replaced, each new one ready first, so that they have
+the variables of the new owner. An instance that does not become ready is
+tried again, and the old one serves until then: the event
+`space.units_not_replaced` says so when the first tries have failed, and
+`space.units_replaced` when a later one succeeded. The event of the move is
+`space.owner_changed`. The runs of a job or a document have the same
+variables from their next start.
+
 Do not put a secret in `[launch] env`: the project file is part of the
 bundle. Use `openseat secrets set`. A secret reaches the instance as a
 variable too.
