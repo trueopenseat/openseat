@@ -7,6 +7,7 @@
 //! the feature `testing`.
 
 use super::integrations::{attachment_of, connection, grant_of, integration};
+pub use super::move_events;
 use super::{
     T0, alias, bundle, deployment, domain, galaxy, galaxy_member, group, member_revision, space,
     token, user, version,
@@ -15,9 +16,9 @@ use crate::HubStore;
 use crate::model::{
     AccessRule, Approved, BOUND_NOT_WRITTEN, CHANGE_RUNS_AT_MOST_MS, ChangeKind, ChangeState,
     External, ForeignBundle, Galaxy, GalaxyMember, Grant, HookRotation, Integration, Millis,
-    MoveEvents, MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS, Output, Owner,
-    Principal, RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceOffer,
-    SpaceRole, User, Version, note_unknown_owner,
+    MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS, Output, Owner, Principal,
+    RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceOffer, SpaceRole,
+    User, Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
@@ -379,15 +380,6 @@ async fn every_write(
         store.delete_space_leaving(id, revision, &[], &deleted(&of.space))
     );
     done
-}
-
-/// The events of a move of the space.
-pub fn move_events(space: SpaceId) -> MoveEvents {
-    let of = |kind: &str| Event::new(kind, T0).space(space);
-    MoveEvents {
-        moved: of("space.owner_changed"),
-        suspended: of("notify.suspended"),
-    }
 }
 
 fn deleted(space: &Space) -> Event {

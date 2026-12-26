@@ -9,7 +9,9 @@ use crate::model::{
     AccessRule, GroupWrite, GroupWritten, MAX_ROLES_PER_KIND, Principal, RolePerms, RoleRow,
     RoleUse, SpaceRole, Token, User,
 };
-use crate::repo::{GroupRepo, RoleRepo, Store, StoreError};
+#[cfg(feature = "testing")]
+use crate::repo::{GroupRepo, RoleRepo};
+use crate::repo::{Store, StoreError};
 use openseat_types::id::{GroupId, UserId};
 use openseat_types::permissions::{Perm, PermSet, Reach, RoleKind, SEEDED};
 use openseat_types::project::Visibility;

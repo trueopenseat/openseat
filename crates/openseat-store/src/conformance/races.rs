@@ -2073,7 +2073,7 @@ pub async fn a_galaxy_is_not_filled_past_its_bound<S: Store + Clone + 'static>(s
             let (store, made, id) = (store.clone(), spaces[n].clone(), analytics.id);
             async move {
                 if n % 2 == 0 {
-                    let events = super::galaxies::move_events(made.id);
+                    let events = super::move_events(made.id);
                     let moved = store.move_space(made.id, 1, MoveTo::Galaxy(id), T0, &events);
                     moved.await.map(|_| ())
                 } else {
@@ -2117,7 +2117,7 @@ pub async fn a_galaxy_is_not_deleted_under_a_new_space<S: Store + Clone + 'stati
                     0 => store.delete_galaxy(id, 1).await,
                     1 => store.insert_space_in_galaxy(&ingest, ada.id).await,
                     _ => {
-                        let events = super::galaxies::move_events(sales);
+                        let events = super::move_events(sales);
                         let moved = store.move_space(sales, 1, MoveTo::Galaxy(id), T0, &events);
                         moved.await.map(|_| ())
                     }
@@ -2184,7 +2184,7 @@ pub async fn an_offer_is_accepted_once<S: Store + Clone + 'static>(store: &S) {
                             1,
                             MoveTo::Offered(bob.id),
                             T0 + 1,
-                            &super::galaxies::move_events(id),
+                            &super::move_events(id),
                         )
                         .await
                     {
@@ -2531,7 +2531,7 @@ pub async fn a_mount_under_a_move_of_its_space<S: Store + Clone + 'static>(store
                 if n == 0 {
                     return store.put_mount(&mount, sp.revision).await.map(|_| ());
                 }
-                let events = super::galaxies::move_events(sp.id);
+                let events = super::move_events(sp.id);
                 let moved = store.move_space(sp.id, sp.revision, to, T0, &events);
                 moved.await.map(|_| ())
             }
