@@ -1,30 +1,34 @@
 //! Who the entries of a space's mail lists name, worked out when a mail is
 //! sent (C10), not when the run ended.
 //!
-//! `owner` is the space's owner; for a space that a galaxy owns it names
-//! nobody. `collaborators` and `viewers` are the users the space's access
-//! rules name with that role, directly or through a group, by
+//! `owner` is the space's owner; for a space that a galaxy owns, the accounts
+//! that are owners of the galaxy themselves, not through a group (GX-21).
+//! `collaborators` and `viewers` are the users the space's access rules name
+//! with that role, directly or through a group, by
 //! [`access::named_permissions`]: a galaxy-bound rule names a member of the
-//! galaxy only. Being an `admin`, or a space visible to all users or public,
-//! makes nobody a recipient. Only enabled accounts with a valid address that
-//! have not switched mail off are named, and, when the operator asks for it
-//! (`email.verified_addresses_only`), only at a verified address.
+//! galaxy only. The accounts that are members of the galaxy themselves are
+//! listed by the space role of their galaxy role, as if a rule named them; a
+//! group that is a member puts nobody on a list. Being an `admin`, or a space
+//! visible to all users or public, makes nobody a recipient. Only enabled
+//! accounts with a valid address that have not switched mail off are named,
+//! and, when the operator asks for it (`email.verified_addresses_only`), only
+//! at a verified address.
 //!
 //! The mail about a commit that following gave up on goes to the person
 //! who set up following, while they may still deploy to the space: as an
 //! `admin` too.
 
-use crate::access::{self, SpaceAccess};
+use crate::access::{self, SpaceAccess, Subject};
 use crate::db;
-use crate::permissions::{RoleSnapshot, RoleView};
-use openseat_store::model::{AccessRule, Principal, ServerRole, Space, User};
+use crate::permissions::{RoleSnapshot, RoleView, held_galaxies};
+use openseat_store::model::{AccessRule, Owner, Principal, ServerRole, Space, User};
 use openseat_store::repo::Store;
 use openseat_types::Result;
-use openseat_types::id::{SpaceId, UserId};
+use openseat_types::id::{GroupId, SpaceId, UserId};
 use openseat_types::mail::{Address, MailRole, Recipient};
 use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::ports::{PortFuture, Recipients};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// [`Recipients`] over the Hub's database.
@@ -91,39 +95,65 @@ impl<S: Store> StoreRecipients<S> {
         rules: &[AccessRule],
         role: MailRole,
     ) -> Result<Vec<Recipient>> {
-        if role == MailRole::Owner {
-            let Some(owner) = space.owner.user() else {
-                // No account owns the space, so nobody is `owner`.
-                return Ok(Vec::new());
-            };
-            let owner = self.store.user(owner).await.map_err(db)?;
-            // An owner whose server role this release does not know has no
-            // access here, so it gets no mail as an owner.
-            return Ok(owner
-                .as_ref()
-                .filter(|u| u.role != ServerRole::Unknown)
-                .and_then(|u| self.recipient(u))
-                .into_iter()
-                .collect());
+        // The accounts that are members of the space's galaxy themselves,
+        // each with its role.
+        let mut members: BTreeMap<UserId, String> = BTreeMap::new();
+        let mut owners: BTreeSet<UserId> = BTreeSet::new();
+        match space.owner {
+            Owner::User(owner) => {
+                owners.insert(owner);
+            }
+            Owner::Galaxy(galaxy) => {
+                for member in self.store.galaxy_members(galaxy).await.map_err(db)? {
+                    let Principal::User(id) = member.principal else {
+                        continue;
+                    };
+                    if member.direct_owner {
+                        owners.insert(id);
+                    }
+                    members.insert(id, member.role);
+                }
+            }
+            // Nobody this release knows owns the space.
+            Owner::Unknown => {}
         }
-        // Every user a rule names, with the groups through which it does.
+        let mut found: Vec<(String, Recipient)> = Vec::new();
+        if role == MailRole::Owner {
+            for owner in self.accounts(&owners).await? {
+                // An owner whose server role this release does not know has
+                // no access here, so it gets no mail as an owner.
+                if owner.role != ServerRole::Unknown
+                    && let Some(recipient) = self.recipient(&owner)
+                {
+                    found.push((owner.name, recipient));
+                }
+            }
+            return Ok(by_name(found));
+        }
+        // Every account a rule or the galaxy names, with the groups through
+        // which a rule does.
         let mut named: BTreeMap<UserId, User> = BTreeMap::new();
+        let mut groups: BTreeMap<UserId, Vec<GroupId>> = BTreeMap::new();
+        let mut ids: BTreeSet<UserId> = members.keys().copied().collect();
         for rule in rules {
             match rule.principal {
                 Principal::User(id) => {
-                    if !named.contains_key(&id)
-                        && let Some(user) = self.store.user(id).await.map_err(db)?
-                    {
-                        named.insert(id, user);
-                    }
+                    ids.insert(id);
                 }
                 Principal::Group(group) => {
                     for member in self.store.list_group_members(group).await.map_err(db)? {
-                        named.entry(member.id).or_insert(member);
+                        groups.entry(member.id).or_default().push(group);
+                        named.insert(member.id, member);
                     }
                 }
             }
         }
+        // An owner is the entry `owner`, not one of the others.
+        ids.retain(|id| !named.contains_key(id) && !owners.contains(id));
+        for user in self.accounts(&ids).await? {
+            named.insert(user.id, user);
+        }
+        named.retain(|id, _| !owners.contains(id));
         // The lists split by `space.deploy`: what the rules give an
         // account within its reach decides which list it is on.
         let roles = self.snapshot()?;
@@ -132,25 +162,80 @@ impl<S: Store> StoreRecipients<S> {
             MailRole::Viewers => !held.is_empty() && !held.contains(Perm::SpaceDeploy),
             MailRole::Owner => false,
         };
-        // Every group of the account counts, not only those a rule names: a
-        // server role and its reach come from all of them.
-        let mut found: Vec<(String, Recipient)> = Vec::new();
+        let access = SpaceAccess::of(space, rules);
         for user in named.values() {
-            // The owner is the entry `owner`, not one of the others.
-            if space.owner.is_user(user.id) {
+            let Some(recipient) = self.recipient(user) else {
                 continue;
-            }
-            let subject = crate::subject_of(self.store.as_ref(), user, roles.clone()).await?;
-            if wanted(access::named_permissions(
-                &subject,
-                &SpaceAccess::of(space, rules),
-            )) && let Some(recipient) = self.recipient(user)
-            {
+            };
+            let member = members.get(&user.id);
+            let galaxies = match (space.owner, member) {
+                (Owner::Galaxy(galaxy), Some(key)) => held_galaxies(vec![(galaxy, key.clone())]),
+                _ => Arc::default(),
+            };
+            let groups = groups.remove(&user.id).unwrap_or_default();
+            let known = Subject::new(user.id, user.role, groups, galaxies, roles.clone());
+            let held = self.listed_in(known, user, &access).await?;
+            if wanted(held) {
                 found.push((user.name.clone(), recipient));
             }
         }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(found.into_iter().map(|(_, r)| r).collect())
+        Ok(by_name(found))
+    }
+
+    /// What puts the account on a list of the space: what the rules give it
+    /// by name, and what its own role in the galaxy gives, within its reach.
+    /// `known` is the account with the groups that a rule names and with its
+    /// own role in the galaxy only.
+    ///
+    /// The store is asked for the rest of its groups and galaxy roles only
+    /// where they may change the answer: the reach of its own server role
+    /// does not cover what it is given, or a rule waits for a membership
+    /// that is not its own. A galaxy has up to 1,000 members, and nearly all
+    /// are decided without.
+    async fn listed_in(
+        &self,
+        known: Subject,
+        user: &User,
+        space: &SpaceAccess<'_>,
+    ) -> Result<PermSet> {
+        let own = match space.owner {
+            Owner::Galaxy(galaxy) => known.roles.galaxy_space_set(&known.galaxies, galaxy),
+            Owner::User(_) | Owner::Unknown => PermSet::EMPTY,
+        };
+        let rules_give = |subject: &Subject, member: bool| {
+            subject
+                .roles
+                .rules_set(subject.user_id, &subject.groups, member, space.rules)
+        };
+        // All that the rules can give, were the account a member.
+        let most = rules_give(&known, true) | own;
+        let waits = match space.owner {
+            Owner::Galaxy(galaxy) => {
+                !known.roles.is_member(&known.galaxies, galaxy)
+                    && most != rules_give(&known, false) | own
+            }
+            Owner::User(_) | Owner::Unknown => false,
+        };
+        if !waits && access::power(&known).reach.is_superset(most) {
+            return Ok(access::named_permissions(&known, space) | own);
+        }
+        let full = crate::subject_of(self.store.as_ref(), user, known.roles.clone()).await?;
+        Ok(access::named_permissions(&full, space) | (own & access::power(&full).reach))
+    }
+
+    /// The accounts of these ids that there are, by one question to the
+    /// store.
+    async fn accounts(&self, ids: &BTreeSet<UserId>) -> Result<Vec<User>> {
+        let Some(first) = ids.first() else {
+            return Ok(Vec::new());
+        };
+        if ids.len() == 1 {
+            let user = self.store.user(*first).await.map_err(db)?;
+            return Ok(user.into_iter().collect());
+        }
+        let mut users = self.store.list_users().await.map_err(db)?;
+        users.retain(|user| ids.contains(&user.id));
+        Ok(users)
     }
 
     /// The source owner, if they may still deploy to the space, by the
@@ -185,6 +270,12 @@ impl<S: Store> StoreRecipients<S> {
     }
 }
 
+/// The recipients in the order of the names of their accounts.
+fn by_name(mut found: Vec<(String, Recipient)>) -> Vec<Recipient> {
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.into_iter().map(|(_, recipient)| recipient).collect()
+}
+
 impl<S: Store> Recipients for StoreRecipients<S> {
     fn resolve<'a>(
         &'a self,
@@ -210,11 +301,11 @@ impl<S: Store> Recipients for StoreRecipients<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::{Subject, named_permissions};
+    use crate::access::named_permissions;
     use crate::testing::*;
-    use openseat_store::model::{Owner, Principal as RulePrincipal, ServerRole, SpaceRole};
+    use openseat_store::model::{Principal as RulePrincipal, SpaceRole};
     use openseat_store::repo::{MailRepo, UserRepo};
-    use openseat_types::id::{GalaxyId, GroupId};
+    use openseat_types::id::GalaxyId;
     use openseat_types::project::Visibility;
 
     async fn with_address(hub: &Hub, name: &str, role: ServerRole) -> User {

@@ -8,8 +8,8 @@ use crate::local::{ONE_TIME_PASSWORD_LIFE, OneTimePassword};
 use crate::permissions::Act;
 use crate::{Auth, Principal, db};
 use openseat_store::model::{
-    AccessRule, Group, GroupWrite, LOCAL_SOURCE, Principal as RulePrincipal, ServerRole, Space,
-    SpaceRole, User,
+    AccessRule, Group, GroupWrite, LOCAL_SOURCE, Owner, Principal as RulePrincipal, ServerRole,
+    Space, SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::galaxies::OWNER_PREFIX;
@@ -646,16 +646,19 @@ impl<S: Store + Clone + 'static> Auth<S> {
         space: SpaceId,
         visibility: Visibility,
         rules: &[(RulePrincipal, SpaceRole)],
+        end_bound: &[RulePrincipal],
     ) -> Result<()> {
         let Some(space) = self.inner.store.space(space).await.map_err(db)? else {
             return Err(not_found("space"));
         };
-        self.plan_access(actor, &space, None, visibility, rules)
+        self.plan_access(actor, &space, None, visibility, rules, end_bound)
             .await
+            .map(|_| ())
     }
 
     /// Every refusal of a change of the access of `space`, the row read.
     /// `revision` is compared once the actor is known to manage the access.
+    /// Answers the rules of the space that are bound to its galaxy.
     async fn plan_access(
         &self,
         actor: &Principal,
@@ -663,7 +666,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         revision: Option<i64>,
         visibility: Visibility,
         rules: &[(RulePrincipal, SpaceRole)],
-    ) -> Result<()> {
+        end_bound: &[RulePrincipal],
+    ) -> Result<Vec<AccessRule>> {
         let store = &self.inner.store;
         let current = store.list_access_rules(space.id).await.map_err(db)?;
         let allowed =
@@ -679,22 +683,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "Only an owner of the space may change who has access to it.",
             ));
         }
-        // DL-4: this release would write the rules without what binds them
-        // to a galaxy. The store refuses a space no account owns; a bound
-        // rule on another is refused here alone.
-        if space.owner.user().is_none() {
+        // DL-4: nothing of a space whose owner this release does not know is
+        // changed here.
+        if space.owner == Owner::Unknown {
             return Err(db(StoreError::SpaceElsewhere));
-        }
-        if current.iter().any(|rule| rule.galaxy_bound) {
-            return Err(Error::new(
-                ErrorCode::NodeSpaceElsewhere,
-                format!(
-                    "A rule of the space `{}` is bound to a galaxy, and this release of the Hub \
-                     does not change the access of such a space. Change it when every node runs \
-                     a newer release.",
-                    space.name
-                ),
-            ));
         }
         if let Some(revision) = revision {
             at_revision(space.revision, revision)?;
@@ -708,7 +700,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
             ));
         }
         // AC-18: a rule added or changed gives a role the actor holds in
-        // the space, and a rule changed or removed holds none beyond it.
+        // the space, and a rule changed or removed holds none beyond it. A
+        // rule bound to the galaxy of the space stays when no rule names its
+        // principal and `end_bound` does not (DL-12). When one does, the
+        // rule is changed whatever its role: it counts from then on for who
+        // is no member of the galaxy too.
         let here = actor.giving_in(
             &space.name,
             access::space_permissions(&actor.subject(), &SpaceAccess::of(space, &current)),
@@ -716,13 +712,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let name = space.name.to_string();
         for (principal, role) in rules {
             let was = current.iter().find(|r| r.principal == *principal);
-            if was.map(|r| r.role) != Some(*role) {
+            if was.is_none_or(|was| was.role != *role || was.galaxy_bound) {
                 self.require_give_space(actor, here, *role, "access.set", &name)?;
             }
         }
         for rule in &current {
             let now = rules.iter().find(|(p, _)| *p == rule.principal);
-            if now.map(|(_, role)| *role) != Some(rule.role) {
+            let stays = match now {
+                Some((_, role)) => *role == rule.role,
+                None => rule.galaxy_bound && !end_bound.contains(&rule.principal),
+            };
+            if !stays {
                 self.require_give_space(actor, here, rule.role, "access.set", &name)?;
             }
         }
@@ -751,12 +751,18 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ));
             }
         }
-        Ok(())
+        Ok(current.into_iter().filter(|r| r.galaxy_bound).collect())
     }
 
     /// Replaces a space's visibility and rules, if `revision` is the
     /// space's stored one. Only an owner may. Every content session of the
     /// space ends, so that everyone's access is decided again.
+    ///
+    /// A rule that is bound to the galaxy of the space stays as it is, but
+    /// for the principals of `end_bound`, whose bound rule ends, and for
+    /// those that `rules` names: theirs is the one named, which is not bound
+    /// (DL-12). A principal of `end_bound` without such a rule is passed
+    /// over.
     pub async fn set_access(
         &self,
         actor: &Principal,
@@ -764,12 +770,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         revision: i64,
         visibility: Visibility,
         rules: &[(RulePrincipal, SpaceRole)],
+        end_bound: &[RulePrincipal],
     ) -> Result<Space> {
         let store = &self.inner.store;
         let Some(mut space) = store.space(space).await.map_err(db)? else {
             return Err(not_found("space"));
         };
-        self.plan_access(actor, &space, Some(revision), visibility, rules)
+        let bound = self
+            .plan_access(actor, &space, Some(revision), visibility, rules, end_bound)
             .await?;
         let now = self.now();
         let rows: Vec<AccessRule> = rules
@@ -786,28 +794,43 @@ impl<S: Store + Clone + 'static> Auth<S> {
         space.updated_at = now;
         // The space's row, its rules and the end of its content sessions in
         // one transaction: a failure changes none of them.
-        let space = store.write_access(&space, &rows, &[]).await.map_err(db)?;
+        let space = store
+            .write_access(&space, &rows, end_bound)
+            .await
+            .map_err(db)?;
         self.inner.cache.invalidate(space.id);
-        let listed: Vec<_> = rows
-            .iter()
-            .map(|rule| {
-                let key = rule.role.as_str();
-                let name = actor.roles.space(&key).map(|r| &r.name);
-                match rule.principal {
-                    RulePrincipal::User(id) => {
-                        json!({ "user_id": id.to_string(), "role": key, "role_name": name })
-                    }
-                    RulePrincipal::Group(id) => {
-                        json!({ "group_id": id.to_string(), "role": key, "role_name": name })
-                    }
+        let named = |rule: &AccessRule| {
+            let key = rule.role.as_str();
+            let name = actor.roles.space(&key).map(|r| &r.name);
+            match rule.principal {
+                RulePrincipal::User(id) => {
+                    json!({ "user_id": id.to_string(), "role": key, "role_name": name })
                 }
-            })
-            .collect();
-        let visibility_text = serde_json::to_value(visibility).unwrap_or_default();
+                RulePrincipal::Group(id) => {
+                    json!({ "group_id": id.to_string(), "role": key, "role_name": name })
+                }
+            }
+        };
+        let listed: Vec<_> = rows.iter().map(named).collect();
+        let mut detail = json!({
+            "visibility": serde_json::to_value(visibility).unwrap_or_default(),
+            "rules": listed,
+        });
+        // Of the rules bound to the galaxy, those that ended, one that
+        // became a rule of the list included, and those that stayed.
+        let (ended, kept): (Vec<_>, Vec<_>) = bound.iter().partition(|rule| {
+            end_bound.contains(&rule.principal)
+                || rules.iter().any(|(named, _)| *named == rule.principal)
+        });
+        for (key, those) in [("end_bound", ended), ("galaxy_bound", kept)] {
+            if !those.is_empty() {
+                detail[key] = those.into_iter().map(named).collect();
+            }
+        }
         self.record(
             self.event_by("access.changed", actor)
                 .space(space.id)
-                .detail(json!({ "visibility": visibility_text, "rules": listed })),
+                .detail(detail),
         );
         Ok(space)
     }

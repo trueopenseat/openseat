@@ -482,6 +482,7 @@ async fn a_rule_beyond_the_actors_own_is_neither_given_nor_changed() {
             revision().await,
             private,
             &[(Rule::User(member), SpaceRole::Collaborator), own],
+            &[],
         )
         .await
         .unwrap_err();
@@ -493,6 +494,7 @@ async fn a_rule_beyond_the_actors_own_is_neither_given_nor_changed() {
         revision().await,
         private,
         &[(Rule::User(member), SpaceRole::parse(&key).unwrap()), own],
+        &[],
     )
     .await
     .unwrap();
@@ -503,6 +505,7 @@ async fn a_rule_beyond_the_actors_own_is_neither_given_nor_changed() {
         revision().await,
         private,
         &[(Rule::User(other), SpaceRole::Owner), own],
+        &[],
     )
     .await
     .unwrap();
@@ -514,6 +517,7 @@ async fn a_rule_beyond_the_actors_own_is_neither_given_nor_changed() {
             revision().await,
             private,
             &[(Rule::User(other), SpaceRole::Viewer), own],
+            &[],
         )
         .await
         .unwrap_err();
