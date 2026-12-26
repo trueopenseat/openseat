@@ -206,8 +206,12 @@ fn warn_of_tokens(role: &Role, what: &str) {
     }
 }
 
-/// `1 account, 2 groups and 3 rules`.
+/// `1 account, 2 groups and 3 rules`, or `3 members` of galaxies that held a
+/// galaxy role.
 fn moved_text(moved: &Moved) -> String {
+    if moved.members > 0 {
+        return plural(moved.members, "member", "members");
+    }
     format!(
         "{}, {} and {}",
         plural(moved.users, "account", "accounts"),

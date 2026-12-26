@@ -7,6 +7,7 @@ use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::admin::{self, AdminStatus, UploadedProgram};
 use openseat_types::api::backends::{self, BackendInfo, BackendState, SetBackendState};
+use openseat_types::api::galaxies::OwnerlessGalaxies;
 use openseat_types::api::groups::{self, Group, GroupBody, group_path};
 use openseat_types::api::identities::{Identity, LinkIdentity, identities_path, identity_path};
 use openseat_types::api::images::{ImageIdInfo, ImageInfo};
@@ -414,6 +415,37 @@ fn delete(ctx: &Ctx, client: &Client, path: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes an account. The Hub answers with the galaxies it left without an
+/// owner, or with nothing.
+fn delete_user(ctx: &Ctx, client: &Client, name: &str) -> Result<()> {
+    let path = user_path(name);
+    let reply = client.send(Method::Delete, &path, Payload::Empty, None, Auth::Token)?;
+    // The account is gone by now, also where this program cannot read the
+    // note of a newer Hub.
+    let left = reply.parse::<OwnerlessGalaxies>().ok();
+    let left = left.filter(|left| !left.is_empty());
+    let mut shown = serde_json::json!({ "deleted": format!("user {name}") });
+    if let Some(left) = &left {
+        shown["ownerless"] = serde_json::json!(left);
+    }
+    ctx.out.emit(&shown, || {
+        println!("Deleted user {name}.");
+        if let Some(left) = &left {
+            print_ownerless(left);
+        }
+    });
+    Ok(())
+}
+
+/// The galaxies that lost their last owner with a change of an account.
+fn print_ownerless(left: &OwnerlessGalaxies) {
+    let mut names: Vec<_> = left.named.iter().map(|n| n.as_str().to_owned()).collect();
+    if left.others > 0 {
+        names.push(format!("{} you may not open", left.others));
+    }
+    println!("galaxies left without an owner: {}", names.join(", "));
+}
+
 fn print_user(user: &User) {
     println!("user:     {}", output::clean(&user.name));
     println!("role:     {}", output::clean(&user.role));
@@ -421,11 +453,7 @@ fn print_user(user: &User) {
     println!("disabled: {}", user.disabled);
     println!("groups:   {}", output::clean(&user.groups.join(", ")));
     if let Some(left) = &user.ownerless {
-        let mut names: Vec<_> = left.named.iter().map(|n| n.as_str().to_owned()).collect();
-        if left.others > 0 {
-            names.push(format!("{} you may not open", left.others));
-        }
-        println!("galaxies left without an owner: {}", names.join(", "));
+        print_ownerless(left);
     }
     if user.must_change_password {
         println!("The user must replace a one-time password at the next sign-in.");
@@ -520,7 +548,7 @@ fn users(ctx: &Ctx, command: UsersCommand) -> Result<()> {
         }
         UsersCommand::Delete { name, yes } => {
             confirm_delete(&format!("the user `{name}`"), yes)?;
-            return delete(ctx, &client, &user_path(&name), &format!("user {name}"));
+            return delete_user(ctx, &client, &name);
         }
         UsersCommand::Link {
             name,
