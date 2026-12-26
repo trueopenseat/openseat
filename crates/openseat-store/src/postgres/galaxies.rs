@@ -31,10 +31,10 @@ use super::deploys::{DEPLOYMENT_BUSY, busy_from};
 use super::roles::{ROLES, stored_role};
 use super::spaces::{LOCK_SPACE, SPACE, principal_columns, put_rule, space_from};
 use super::tx::{End, Tx, TxResult};
-use super::{PgStore, corrupt, get, json, parsed, repeated_insert, sql, unmatched};
+use super::{PgStore, Query, corrupt, get, json, parsed, repeated_insert, sql, unmatched};
 use crate::model::{
     CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
-    MovedSpace, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
+    MovedSpace, OfferEnd, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
     refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, SpaceRepo, StoreError, StoreResult};
@@ -79,6 +79,13 @@ const WORK_UNDER_WAY: &str = "SELECT EXISTS (SELECT 1 FROM changes
 const GALAXY: &str = "SELECT * FROM galaxies WHERE id = $1";
 const OFFER: &str = "SELECT * FROM space_offers WHERE space_id = $1";
 const DELETE_OFFER: &str = "DELETE FROM space_offers WHERE space_id = $1";
+/// The offers that an account made of the spaces of a galaxy, taken away.
+const OFFERS_OF_MAKER: &str = "DELETE FROM space_offers
+     WHERE by_user = $1 AND space_id IN (SELECT id FROM spaces WHERE galaxy_id = $2)
+     RETURNING *, (SELECT s.galaxy_id FROM spaces s WHERE s.id = space_id) AS galaxy_id";
+/// The offers that an account made, or that were made to it, taken away.
+const OFFERS_OF_ACCOUNT: &str = "DELETE FROM space_offers WHERE by_user = $1 OR to_user = $1
+     RETURNING *, (SELECT s.galaxy_id FROM spaces s WHERE s.id = space_id) AS galaxy_id";
 const MEMBER: &str = "SELECT * FROM galaxy_members
      WHERE galaxy_id = $1 AND principal_kind = $2 AND principal_id = $3";
 /// Who controls the galaxy changed (GX-62).
@@ -436,6 +443,10 @@ impl GalaxyRepo for PgStore {
             refuse_last_owner(tx, &id, &member).await?;
             tx.execute(sql("DELETE FROM galaxy_members WHERE id = $1").bind(member.id.to_string()))
                 .await?;
+            if kind == "user" {
+                let made = sql(OFFERS_OF_MAKER).bind(&principal).bind(&id);
+                end_offers(tx, made, OfferEnd::MakerRemoved, now).await?;
+            }
             tx.execute(sql(RAISE_CONTROL).bind(now).bind(&id)).await?;
             Ok(End::Commit(true))
         })
@@ -665,12 +676,19 @@ impl GalaxyRepo for PgStore {
         })
     }
 
-    async fn delete_offer(&self, space: SpaceId) -> StoreResult<Option<SpaceOffer>> {
+    async fn delete_offer(
+        &self,
+        space: SpaceId,
+        read: Option<&SpaceOffer>,
+    ) -> StoreResult<Option<SpaceOffer>> {
         let id = space.to_string();
         with_retry!(self, "delete_offer", |tx| {
             // An acceptance holds this guard from its read of the offer on.
             tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             let stored = tx.optional(sql(OFFER).bind(&id), offer_from).await?;
+            if read.is_some_and(|read| stored.as_ref() != Some(read)) {
+                return Ok(End::Rollback(None));
+            }
             tx.execute(sql(DELETE_OFFER).bind(&id)).await?;
             Ok(End::Commit(stored))
         })
@@ -828,6 +846,29 @@ pub(super) async fn lock_galaxies_of(
             .bind(id.to_owned()),
     )
     .await?;
+    Ok(())
+}
+
+/// The offers that an account made, or that were made to it, end with it. An
+/// offer to it is stored under `KEY SHARE` of its row, one that it made is
+/// not: that one is refused where it is accepted.
+pub(super) async fn end_offers_of(tx: &mut Tx<'_>, account: &str) -> TxResult<()> {
+    let now = crate::sqlite::now_ms();
+    let theirs = sql(OFFERS_OF_ACCOUNT).bind(account.to_owned());
+    end_offers(tx, theirs, OfferEnd::AccountDeleted, now).await
+}
+
+/// Takes the offers away that `taken` answers, and writes the event of each.
+async fn end_offers(tx: &mut Tx<'_>, taken: Query<'_>, why: OfferEnd, now: Millis) -> TxResult<()> {
+    let ended = tx
+        .all(taken, |row| {
+            let galaxy: Option<String> = get(row, "galaxy_id")?;
+            Ok((offer_from(row)?, galaxy.and_then(|id| id.parse().ok())))
+        })
+        .await?;
+    for (offer, galaxy) in ended {
+        super::events::insert_in(tx, &offer.event(galaxy, Some(why), now)).await?;
+    }
     Ok(())
 }
 

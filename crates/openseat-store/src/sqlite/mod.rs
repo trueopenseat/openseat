@@ -39,9 +39,10 @@ mod variants;
 mod volumes;
 
 pub use events::EventWriter;
+#[cfg(feature = "testing")]
+pub(crate) use members::now_ms;
 pub use remote::RemoteFacts;
 pub use safeguards::SafeguardFacts;
-#[cfg(feature = "testing")]
 pub(crate) use schema::describe;
 
 use crate::model::Millis;

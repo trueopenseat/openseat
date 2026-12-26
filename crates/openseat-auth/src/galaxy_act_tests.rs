@@ -1812,8 +1812,9 @@ async fn who_may_move_a_space() {
         by_user: w.gadm.id,
         expires_at: now + 1000,
     };
-    let accept =
-        async |actor: &Principal, offer: &SpaceOffer| code(auth.may_accept(actor, offer).await);
+    let accept = async |actor: &Principal, offer: &SpaceOffer| {
+        code(auth.may_accept(actor, offer, &sales).await)
+    };
     assert_eq!(accept(&plain, &to(&w.plain)).await, Ok(()));
     let vwr_too = w.hub.principal(&vwr).await;
     assert_eq!(accept(&vwr_too, &to(&vwr)).await, forbidden);
@@ -1832,6 +1833,176 @@ async fn who_may_move_a_space() {
     w.hub.clock.advance(1);
     assert_eq!(accept(&plain, &offered).await, Err(ErrorCode::OfferExpired));
     assert_eq!(accept(&adm, &offered).await, unknown);
+}
+
+/// GX-18: an offer does not outlive the power it was made with. The maker is
+/// asked again where it is listed and where it is accepted, and the answer
+/// is that of no offer.
+#[tokio::test]
+async fn an_offer_stands_while_its_maker_may_make_it() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let g = w.analytics;
+    let team = w.hub.group("team", &[&w.gmem]).await;
+    let adm = w.hub.principal(&w.adm).await;
+    let gown = w.hub.principal(&w.gown).await;
+    let plain = w.hub.principal(&w.plain).await;
+    let space = async || w.space_now(w.ingest.id).await;
+    let to_plain = SpaceOffer {
+        space_id: w.ingest.id,
+        created_at: 1,
+        updated_at: 1,
+        revision: 1,
+        to_user: w.plain.id,
+        by_user: w.gown.id,
+        expires_at: w.hub.now() + 1000,
+    };
+    let none = auth.may_accept(&adm, &to_plain, &w.ingest).await;
+    let none = none.unwrap_err();
+    assert_eq!(none.code, ErrorCode::OfferNotFound);
+    // Offered by `who`, it stands until `end` is done.
+    let stands = async |offer: &SpaceOffer| {
+        let answer = auth.may_accept(&plain, offer, &space().await).await;
+        let listed = auth.offers_to(&plain).await.unwrap();
+        match answer {
+            Ok(()) => {
+                assert_eq!(listed, [(offer.clone(), space().await)]);
+                true
+            }
+            Err(error) => {
+                assert_eq!(error, none);
+                assert_eq!(listed, []);
+                false
+            }
+        }
+    };
+    let ends = || w.hub.events.details("space.offer_ended");
+
+    // An administrator of the galaxy who becomes a member of it.
+    let gadm = w.hub.principal(&w.gadm).await;
+    let offer = auth.offer_space(&gadm, &space().await, &w.plain).await;
+    let offer = offer.unwrap();
+    assert!(stands(&offer).await);
+    // A live one is not replaced, by whoever.
+    let second = auth.offer_space(&gown, &space().await, &w.gmem).await;
+    assert_eq!(code(second), Err(ErrorCode::ConflictRevision));
+    assert_eq!(ends().len(), 0);
+    w.member(g, user(&w.gadm), Some("member")).await;
+    assert!(!stands(&offer).await);
+
+    // A dead one is, by an account that may offer through a group.
+    w.member(g, RulePrincipal::Group(team.id), Some("admin"))
+        .await;
+    let by_team = w.hub.principal(&w.gmem).await;
+    let offer = auth.offer_space(&by_team, &space().await, &w.plain).await;
+    let offer = offer.unwrap();
+    assert_eq!(ends().len(), 1);
+    assert_eq!(ends()[0]["reason"], "maker_may_not");
+    assert_eq!(ends()[0]["by_user_id"], w.gadm.id.to_string());
+    assert!(stands(&offer).await);
+    w.set_members(&adm, &team, &[]).await.unwrap();
+    assert!(!stands(&offer).await);
+
+    // Who still may offer spaces, and no longer holds everything in one.
+    let role = ["galaxy.open", "galaxy.spaces.transfer"];
+    let mover = galaxy_role("mover", &role, Some("viewer"));
+    auth.create_galaxy_role(&adm, mover).await.unwrap();
+    // The other way round.
+    let holder = galaxy_role("holder", &role[..1], Some("owner"));
+    auth.create_galaxy_role(&adm, holder).await.unwrap();
+    for less in ["mover", "holder"] {
+        w.put(&adm, g, user(&w.gadm), "admin").await.unwrap();
+        let gadm = w.hub.principal(&w.gadm).await;
+        let offer = auth.offer_space(&gadm, &space().await, &w.plain).await;
+        let offer = offer.unwrap();
+        assert!(stands(&offer).await);
+        w.put(&adm, g, user(&w.gadm), less).await.unwrap();
+        assert!(!stands(&offer).await, "{less}");
+        auth.withdraw_offer(&gown, &space().await).await.unwrap();
+    }
+
+    // Disabled, and enabled again.
+    let offer = auth.offer_space(&gown, &space().await, &w.plain).await;
+    let offer = offer.unwrap();
+    for (disabled, want) in [(true, false), (false, true)] {
+        let mut row = w.row(&w.gown).await;
+        row.disabled = disabled;
+        w.hub.store.update_user(&row).await.unwrap();
+        assert_eq!(stands(&offer).await, want, "disabled: {disabled}");
+    }
+    // An account that is no more, and an offer of another space.
+    let gone = SpaceOffer {
+        by_user: UserId::new(),
+        ..offer.clone()
+    };
+    let other = SpaceOffer {
+        space_id: SpaceId::new(),
+        ..offer.clone()
+    };
+    for dead in [gone, other] {
+        let answer = auth.may_accept(&plain, &dead, &space().await).await;
+        assert_eq!(answer, Err(none.clone()));
+    }
+    // The space is a person's by now.
+    let own = w.hub.space("own", &w.gown, Visibility::Private).await;
+    let of_own = SpaceOffer {
+        space_id: own.id,
+        ..offer.clone()
+    };
+    let answer = auth.may_accept(&plain, &of_own, &own).await;
+    assert_eq!(answer, Err(none.clone()));
+
+    // Past its time it may be made again.
+    w.hub.clock.advance(offer.expires_at - w.hub.now());
+    assert_eq!(auth.offers_to(&plain).await.unwrap(), []);
+    let again = auth.offer_space(&gown, &space().await, &w.plain).await;
+    assert!(stands(&again.unwrap()).await);
+    assert_eq!(ends().pop().unwrap()["reason"], "expired");
+}
+
+/// Whoever may offer the galaxy's spaces withdraws an offer, and the account
+/// it is made to declines it, the very one it read.
+#[tokio::test]
+async fn who_ends_an_offer() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let gown = w.hub.principal(&w.gown).await;
+    let gadm = w.hub.principal(&w.gadm).await;
+    let gmem = w.hub.principal(&w.gmem).await;
+    let plain = w.hub.principal(&w.plain).await;
+    let space = &w.ingest;
+    let offer = auth.offer_space(&gown, space, &w.plain).await.unwrap();
+    let stored = async || w.hub.store.offer(space.id).await.unwrap();
+
+    let withdrawn = auth.withdraw_offer(&gmem, space).await;
+    assert_eq!(code(withdrawn), Err(ErrorCode::AuthForbidden));
+    let withdrawn = auth.withdraw_offer(&plain, space).await;
+    assert_eq!(code(withdrawn), Err(ErrorCode::RequestNotFound));
+    for other in [&gown, &gadm, &gmem] {
+        let declined = auth.decline_offer(other, &offer, space).await;
+        assert_eq!(code(declined), Err(ErrorCode::OfferNotFound));
+    }
+    assert_eq!(stored().await, Some(offer.clone()));
+    auth.withdraw_offer(&gadm, space).await.unwrap();
+    assert_eq!(stored().await, None);
+    let again = auth.withdraw_offer(&gadm, space).await;
+    assert_eq!(code(again), Err(ErrorCode::OfferNotFound));
+
+    // The offer that was read is gone, and another stands.
+    w.hub.clock.advance(1);
+    let later = auth.offer_space(&gown, space, &w.plain).await.unwrap();
+    let declined = auth.decline_offer(&plain, &offer, space).await;
+    assert_eq!(code(declined), Err(ErrorCode::OfferNotFound));
+    assert_eq!(stored().await, Some(later.clone()));
+    auth.decline_offer(&plain, &later, space).await.unwrap();
+    assert_eq!(stored().await, None);
+
+    assert_eq!(w.hub.events.count("space.offered"), 2);
+    let ends = w.hub.events.details("space.offer_ended");
+    let whys: Vec<_> = ends.iter().map(|d| d["reason"].clone()).collect();
+    assert_eq!(whys, ["withdrawn", "declined"]);
+    assert_eq!(ends[1]["galaxy_id"], w.analytics.to_string());
+    assert_eq!(ends[1]["to_user_id"], w.plain.id.to_string());
 }
 
 /// AC-18 for the moves: a galaxy's owners hold everything in its spaces, and

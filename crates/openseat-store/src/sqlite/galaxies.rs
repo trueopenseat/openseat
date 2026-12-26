@@ -11,12 +11,12 @@ use super::deploys::DEPLOYMENT_OVER;
 use super::roles::{scalar, stored_role};
 use super::spaces::{SPACE, principal_columns, put_rule, space_from};
 use super::{
-    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
+    Query, SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
     repeated_insert, unmatched,
 };
 use crate::model::{
     CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
-    MovedSpace, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
+    MovedSpace, OfferEnd, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
     refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, StoreError, StoreResult};
@@ -30,6 +30,13 @@ use sqlx::sqlite::SqliteRow;
 const GALAXY: &str = "SELECT * FROM galaxies WHERE id = ?";
 const OFFER: &str = "SELECT * FROM space_offers WHERE space_id = ?";
 const DELETE_OFFER: &str = "DELETE FROM space_offers WHERE space_id = ?";
+/// The offers that an account made of the spaces of a galaxy, taken away.
+const OFFERS_OF_MAKER: &str = "DELETE FROM space_offers
+     WHERE by_user = ?1 AND space_id IN (SELECT id FROM spaces WHERE galaxy_id = ?2)
+     RETURNING *, (SELECT s.galaxy_id FROM spaces s WHERE s.id = space_id) AS galaxy_id";
+/// The offers that an account made, or that were made to it, taken away.
+const OFFERS_OF_ACCOUNT: &str = "DELETE FROM space_offers WHERE by_user = ?1 OR to_user = ?1
+     RETURNING *, (SELECT s.galaxy_id FROM spaces s WHERE s.id = space_id) AS galaxy_id";
 const MEMBER: &str = "SELECT * FROM galaxy_members
      WHERE galaxy_id = ? AND principal_kind = ? AND principal_id = ?";
 /// Who controls the galaxy changed (GX-62).
@@ -364,6 +371,12 @@ impl GalaxyRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
+        if let Principal::User(maker) = principal {
+            let made = sqlx::query(OFFERS_OF_MAKER)
+                .bind(maker.to_string())
+                .bind(&id);
+            end_offers(&mut tx, made, OfferEnd::MakerRemoved, now).await?;
+        }
         execute(sqlx::query(RAISE_CONTROL).bind(now).bind(&id), &mut *tx).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(true)
@@ -583,11 +596,18 @@ impl GalaxyRepo for SqliteStore {
         tx.commit().await.map_err(map_error)
     }
 
-    async fn delete_offer(&self, space: SpaceId) -> StoreResult<Option<SpaceOffer>> {
+    async fn delete_offer(
+        &self,
+        space: SpaceId,
+        read: Option<&SpaceOffer>,
+    ) -> StoreResult<Option<SpaceOffer>> {
         let id = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         super::spaces::refuse_elsewhere(&mut tx, &id).await?;
         let stored = fetch_opt(sqlx::query(OFFER).bind(&id), &mut *tx, offer_from).await?;
+        if read.is_some_and(|read| stored.as_ref() != Some(read)) {
+            return Ok(None);
+        }
         execute(sqlx::query(DELETE_OFFER).bind(&id), &mut *tx).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(stored)
@@ -769,6 +789,31 @@ async fn refuse_last_owner(
     .await?;
     if last > 0 {
         return Err(StoreError::LastOwner);
+    }
+    Ok(())
+}
+
+/// The offers that an account made, or that were made to it, end with it.
+pub(super) async fn end_offers_of(conn: &mut SqliteConnection, account: &str) -> StoreResult<()> {
+    let now = super::members::now_ms();
+    let theirs = sqlx::query(OFFERS_OF_ACCOUNT).bind(account);
+    end_offers(conn, theirs, OfferEnd::AccountDeleted, now).await
+}
+
+/// Takes the offers away that `taken` answers, and writes the event of each.
+async fn end_offers(
+    conn: &mut SqliteConnection,
+    taken: Query<'_>,
+    why: OfferEnd,
+    now: Millis,
+) -> StoreResult<()> {
+    let ended = fetch_list(taken, &mut *conn, |row| {
+        let galaxy: Option<String> = get(row, "galaxy_id")?;
+        Ok((offer_from(row)?, galaxy.and_then(|id| id.parse().ok())))
+    })
+    .await?;
+    for (offer, galaxy) in ended {
+        super::events::insert_in(conn, &offer.event(galaxy, Some(why), now)).await?;
     }
     Ok(())
 }

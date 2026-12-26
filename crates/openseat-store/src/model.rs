@@ -524,6 +524,14 @@ impl Owner {
         }
     }
 
+    /// The galaxy, for a galaxy's space.
+    pub fn galaxy(&self) -> Option<GalaxyId> {
+        match self {
+            Owner::Galaxy(id) => Some(*id),
+            Owner::User(_) | Owner::Unknown => None,
+        }
+    }
+
     /// Whether this account is the owner as a person. False for every
     /// account when a galaxy owns.
     pub fn is_user(&self, user: UserId) -> bool {
@@ -1131,6 +1139,57 @@ pub struct SpaceOffer {
     pub by_user: UserId,
     /// From this moment on it is not accepted, and may be replaced.
     pub expires_at: Millis,
+}
+
+/// Why an offer ended without being accepted, as its event says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferEnd {
+    /// By who may offer spaces of the galaxy.
+    Withdrawn,
+    /// By the account it was made to.
+    Declined,
+    /// Past its time, when another one took its place.
+    Expired,
+    /// Its maker may no longer offer the space, when another one took its
+    /// place.
+    MakerMayNot,
+    /// Its maker was removed from the members of the galaxy.
+    MakerRemoved,
+    /// The account that made it, or the one it was made to, was deleted.
+    AccountDeleted,
+}
+
+impl OfferEnd {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OfferEnd::Withdrawn => "withdrawn",
+            OfferEnd::Declined => "declined",
+            OfferEnd::Expired => "expired",
+            OfferEnd::MakerMayNot => "maker_may_not",
+            OfferEnd::MakerRemoved => "maker_removed",
+            OfferEnd::AccountDeleted => "account_deleted",
+        }
+    }
+}
+
+impl SpaceOffer {
+    /// The event of this offer of a space of the galaxy: `space.offered`,
+    /// or `space.offer_ended` with why.
+    pub fn event(&self, galaxy: Option<GalaxyId>, ended: Option<OfferEnd>, now: Millis) -> Event {
+        let mut detail = serde_json::json!({
+            "galaxy_id": galaxy.map(|id| id.to_string()),
+            "to_user_id": self.to_user.to_string(),
+            "by_user_id": self.by_user.to_string(),
+        });
+        let kind = match ended {
+            Some(why) => {
+                detail["reason"] = why.as_str().into();
+                "space.offer_ended"
+            }
+            None => "space.offered",
+        };
+        Event::new(kind, now).space(self.space_id).detail(detail)
+    }
 }
 
 impl Grant {

@@ -419,6 +419,9 @@ pub trait UserRepo: Send + Sync {
     /// their control revisions. The answer names, by name, the galaxies of
     /// which it was the last enabled account that held `owner` directly:
     /// they have no owner now (galaxies, GX-15).
+    ///
+    /// The offers of spaces that it made, and those made to it, end with it,
+    /// each with its event.
     fn delete_user(
         &self,
         id: UserId,
@@ -3901,6 +3904,10 @@ pub trait GalaxyRepo: Send + Sync {
     /// Removes a member; false when there is none. [`StoreError::Conflict`]
     /// when its revision is not `expected`, and [`StoreError::LastOwner`]
     /// for the last enabled account that holds `owner` directly.
+    ///
+    /// The offers of the galaxy's spaces that the account made end in the
+    /// same transaction, each with its event. One that is being stored at
+    /// the same moment may stay: whoever accepts asks for its maker again.
     fn delete_galaxy_member(
         &self,
         galaxy: GalaxyId,
@@ -3987,10 +3994,12 @@ pub trait GalaxyRepo: Send + Sync {
     /// the space or the account does not exist.
     fn put_offer(&self, offer: &SpaceOffer) -> impl Future<Output = StoreResult<()>> + Send;
     /// Withdraws or declines the offer of a space, and answers the one that
-    /// was there.
+    /// was there. With `read`, only that one: another that took its place
+    /// stays, and the answer is `None`.
     fn delete_offer(
         &self,
         space: SpaceId,
+        read: Option<&SpaceOffer>,
     ) -> impl Future<Output = StoreResult<Option<SpaceOffer>>> + Send;
     /// The offer of a space, one past its time too.
     fn offer(&self, space: SpaceId)

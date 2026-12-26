@@ -2916,7 +2916,7 @@ async fn call(store: &PgStore, method: &str) {
                 .unwrap(),
         ),
         "put_offer" => store.put_offer(&offered).await.unwrap(),
-        "delete_offer" => ignore(store.delete_offer(in_gx.id).await.unwrap()),
+        "delete_offer" => ignore(store.delete_offer(in_gx.id, None).await.unwrap()),
         "insert_user" => store.insert_user(&user(&random_hex())).await.unwrap(),
         "update_user" => ignore(store.update_user(&owner).await.unwrap()),
         "update_user_keeping_an_admin" => {
@@ -6112,6 +6112,13 @@ async fn an_offer_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_ends_with_its_maker() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::an_offer_ends_with_its_maker(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offers_and_mounts_go_with_their_account_or_space() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
@@ -6353,7 +6360,7 @@ async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
                             .map(|_| ())
                     }
                     "offer" => store.put_offer(&offer).await,
-                    _ => store.delete_offer(board.id).await.map(|_| ()),
+                    _ => store.delete_offer(board.id, None).await.map(|_| ()),
                 }
             }
         });

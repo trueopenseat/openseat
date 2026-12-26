@@ -2195,7 +2195,7 @@ pub async fn an_offer_is_accepted_once<S: Store + Clone + 'static>(store: &S) {
                         Err(StoreError::NotFound | StoreError::Conflict) => false,
                         Err(other) => panic!("{other:?}"),
                     },
-                    2 => store.delete_offer(id).await.unwrap().is_some(),
+                    2 => store.delete_offer(id, None).await.unwrap().is_some(),
                     _ => match store.delete_space_cascade(id, 1).await {
                         Ok(()) => true,
                         Err(StoreError::Conflict) => false,

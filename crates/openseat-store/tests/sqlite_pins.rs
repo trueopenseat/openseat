@@ -214,8 +214,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/accounts.rs",
-        67,
-        "10f89f7c4b715cdfed5132bf0d5f62066cda0a62de3d4be45219cc5b7f1e1a8c",
+        66,
+        "f431c017be4927ddd5a9ded36d10f540152a0baa8987dfc97ae32d74987ede2d",
     ),
     (
         "src/sqlite/addresses.rs",
@@ -259,8 +259,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/galaxies.rs",
-        41,
-        "8ebac50906e362025ff8cac3178c0f4b787f488a2f52c466525d876ace430ae5",
+        43,
+        "5640272762af0cfd7691d4078c7c41162e29402cc6f23b622d45189ab7462ab7",
     ),
     (
         "src/sqlite/hooks.rs",

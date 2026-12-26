@@ -8,10 +8,11 @@
 use crate::access::SpaceAccess;
 use crate::admin::{at_revision, not_found, require};
 use crate::galaxy_roles::GalaxySets;
+use crate::permissions::may_give_space;
 use crate::{Auth, Principal, access, db};
 use openseat_store::model::{
-    Galaxy, GalaxyMember, Owner, Principal as RulePrincipal, RoleRow, Space, SpaceOffer, SpaceRole,
-    User,
+    Galaxy, GalaxyMember, OFFER_LASTS_MS, OfferEnd, Owner, Principal as RulePrincipal, RoleRow,
+    Space, SpaceOffer, SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::galaxies::PutBounds;
@@ -666,16 +667,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     pub async fn may_offer(&self, actor: &Principal, space: &Space) -> Result<()> {
         self.require_fresh_power(actor)?;
         let here = self.held_in_opened(actor, space).await?;
-        let galaxy = match space.owner {
-            Owner::Galaxy(galaxy) => galaxy,
-            Owner::User(_) => {
-                return Err(Error::new(
-                    ErrorCode::GalaxySpaceNotIn,
-                    format!("The space `{}` belongs to no galaxy.", space.name),
-                ));
-            }
-            Owner::Unknown => return Err(db(StoreError::SpaceElsewhere)),
-        };
+        let galaxy = galaxy_of_space(space)?;
         self.galaxy_to_change(actor, galaxy, Perm::GalaxySpacesTransfer)
             .await?;
         self.require_give_space(
@@ -687,25 +679,175 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
     }
 
-    /// Whether the actor may accept the offer of a space (GX-18): it is made
-    /// to the actor's account, the account may own a space, by this
-    /// credential too, and the offer is live. To everybody else the answer
-    /// is the same as without an offer.
+    /// Whether the maker of an offer may still make it: the account exists
+    /// and is enabled, holds `galaxy.spaces.transfer` in the galaxy that owns
+    /// the space now, and holds everything in the space. It is read afresh:
+    /// an offer does not outlive the power it was made with.
+    async fn offer_stands(&self, offer: &SpaceOffer, space: &Space) -> Result<bool> {
+        let Owner::Galaxy(galaxy) = space.owner else {
+            return Ok(false);
+        };
+        let store = &self.inner.store;
+        let maker = store.user(offer.by_user).await.map_err(db)?;
+        let Some(maker) = maker.filter(|maker| !maker.disabled) else {
+            return Ok(false);
+        };
+        let maker = crate::subject_of(store, &maker, self.roles()?).await?;
+        if !access::galaxy_permissions(&maker, galaxy).contains(Perm::GalaxySpacesTransfer) {
+            return Ok(false);
+        }
+        let rules = store.list_access_rules(space.id).await.map_err(db)?;
+        let held = access::space_permissions(&maker, &SpaceAccess::of(space, &rules));
+        let everything = maker.roles.set_of_rule_role(SpaceRole::Owner);
+        Ok(offer.space_id == space.id && may_give_space(held, everything).is_ok())
+    }
+
+    /// Whether the actor may accept the offer of `space`, the row read
+    /// (GX-18): it is made to the actor's account, its maker may still make
+    /// it, the account may own a space, by this credential too, and it is
+    /// not past its time. To everybody else, and for an offer whose maker
+    /// may not make it any more, the answer is the same as without an offer.
     ///
     /// The store's move reads the offer again: it may be withdrawn, or be
-    /// past its time, between this and the write.
-    pub async fn may_accept(&self, actor: &Principal, offer: &SpaceOffer) -> Result<()> {
-        if offer.to_user != actor.user.id {
-            return Err(Error::new(
-                ErrorCode::OfferNotFound,
-                "There is no offer of this space to you.",
-            ));
+    /// past its time, between this and the write. It is given the revision
+    /// of `space`, so that the galaxy is the one asked about here.
+    pub async fn may_accept(
+        &self,
+        actor: &Principal,
+        offer: &SpaceOffer,
+        space: &Space,
+    ) -> Result<()> {
+        if offer.to_user != actor.user.id || !self.offer_stands(offer, space).await? {
+            return Err(no_offer());
         }
         require(actor, Perm::ServerSpacesCreate)?;
         if offer.expires_at <= self.now() {
             return Err(db(StoreError::Expired));
         }
         Ok(())
+    }
+
+    /// The offers to the actor's account that are live and whose maker may
+    /// still make them, the oldest first, each with its space.
+    pub async fn offers_to(&self, actor: &Principal) -> Result<Vec<(SpaceOffer, Space)>> {
+        let store = &self.inner.store;
+        let mut standing = Vec::new();
+        for offer in store
+            .offers_to(actor.user.id, self.now())
+            .await
+            .map_err(db)?
+        {
+            let space = store.space(offer.space_id).await.map_err(db)?;
+            if let Some(space) = space
+                && self.offer_stands(&offer, &space).await?
+            {
+                standing.push((offer, space));
+            }
+        }
+        Ok(standing)
+    }
+
+    /// Offers the galaxy's space, the row read, to an account for seven days
+    /// (GX-18, [`Auth::may_offer`]). A space has one offer: a live one is
+    /// withdrawn first. One that is past its time, or whose maker may not
+    /// make it any more, does not stand in the way.
+    pub async fn offer_space(
+        &self,
+        actor: &Principal,
+        space: &Space,
+        to: &User,
+    ) -> Result<SpaceOffer> {
+        self.may_offer(actor, space).await?;
+        let store = &self.inner.store;
+        let now = self.now();
+        let galaxy = space.owner.galaxy();
+        if let Some(there) = store.offer(space.id).await.map_err(db)? {
+            let why = if there.expires_at <= now {
+                OfferEnd::Expired
+            } else if self.offer_stands(&there, space).await? {
+                return Err(offered_already(space));
+            } else {
+                OfferEnd::MakerMayNot
+            };
+            let ended = store.delete_offer(space.id, Some(&there)).await;
+            if ended.map_err(db)?.is_some() {
+                self.record_offer(actor, &there, galaxy, Some(why));
+            }
+        }
+        let offer = SpaceOffer {
+            space_id: space.id,
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            to_user: to.id,
+            by_user: actor.user.id,
+            expires_at: now + OFFER_LASTS_MS,
+        };
+        store.put_offer(&offer).await.map_err(|e| match e {
+            // The space left the galaxy, or another offer was made meanwhile.
+            StoreError::Conflict => offered_already(space),
+            StoreError::NotFound => not_found("user or space"),
+            e => db(e),
+        })?;
+        self.record_offer(actor, &offer, galaxy, None);
+        Ok(offer)
+    }
+
+    /// Withdraws the offer of the galaxy's space, whoever made it: whoever
+    /// may offer the galaxy's spaces may.
+    pub async fn withdraw_offer(&self, actor: &Principal, space: &Space) -> Result<()> {
+        self.held_in_opened(actor, space).await?;
+        let galaxy = galaxy_of_space(space)?;
+        self.galaxy_to_change(actor, galaxy, Perm::GalaxySpacesTransfer)
+            .await?;
+        self.end_offer(actor, space, None, OfferEnd::Withdrawn)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::OfferNotFound,
+                    format!("The space `{}` is offered to nobody.", space.name),
+                )
+            })
+    }
+
+    /// Declines an offer of the space to the actor's account
+    /// ([`Auth::may_accept`]).
+    pub async fn decline_offer(
+        &self,
+        actor: &Principal,
+        offer: &SpaceOffer,
+        space: &Space,
+    ) -> Result<()> {
+        self.may_accept(actor, offer, space).await?;
+        self.end_offer(actor, space, Some(offer), OfferEnd::Declined)
+            .await?
+            .ok_or_else(no_offer)
+    }
+
+    async fn end_offer(
+        &self,
+        actor: &Principal,
+        space: &Space,
+        read: Option<&SpaceOffer>,
+        why: OfferEnd,
+    ) -> Result<Option<()>> {
+        let ended = self.inner.store.delete_offer(space.id, read).await;
+        let Some(ended) = ended.map_err(db)? else {
+            return Ok(None);
+        };
+        self.record_offer(actor, &ended, space.owner.galaxy(), Some(why));
+        Ok(Some(()))
+    }
+
+    fn record_offer(
+        &self,
+        actor: &Principal,
+        offer: &SpaceOffer,
+        galaxy: Option<GalaxyId>,
+        ended: Option<OfferEnd>,
+    ) {
+        let event = offer.event(galaxy, ended, self.now());
+        self.record(event.actor(actor.user.id, actor.source_addr));
     }
 
     /// The galaxies that have no owner now that this account, an owner of
@@ -753,6 +895,38 @@ impl<S: Store + Clone + 'static> Auth<S> {
             named,
         }
     }
+}
+
+/// The galaxy that owns the space.
+fn galaxy_of_space(space: &Space) -> Result<GalaxyId> {
+    match space.owner {
+        Owner::Galaxy(galaxy) => Ok(galaxy),
+        Owner::User(_) => Err(Error::new(
+            ErrorCode::GalaxySpaceNotIn,
+            format!("The space `{}` belongs to no galaxy.", space.name),
+        )),
+        Owner::Unknown => Err(db(StoreError::SpaceElsewhere)),
+    }
+}
+
+/// The answer to every account that no live offer of a space names, whether
+/// there is such a space, or an offer of it to another, or not.
+pub fn no_offer() -> Error {
+    Error::new(
+        ErrorCode::OfferNotFound,
+        "There is no offer of this space to you.",
+    )
+}
+
+fn offered_already(space: &Space) -> Error {
+    Error::new(
+        ErrorCode::ConflictRevision,
+        format!(
+            "The space `{}` is offered to an account already, or left the galaxy. Look at it \
+             again, and withdraw the offer before you make another.",
+            space.name
+        ),
+    )
 }
 
 fn last_owner(galaxy: &Galaxy) -> Error {
