@@ -382,7 +382,15 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     // Everything that can be checked here is checked before the upload.
     let file = read_project(&args.dir)?;
     check_locally(&file)?;
-    let tree = bundle::walk(&args.dir)?;
+    let binary = file.runtime.get("binary").map(String::as_str);
+    let tree = bundle::walk_with(&args.dir, binary)?;
+    if tree.cargo_target {
+        let except = binary
+            .filter(|b| b.starts_with("target/") && tree.has(b))
+            .map(|b| format!(", except {b}"))
+            .unwrap_or_default();
+        eprintln!("Left out target/{except}: Cargo builds there.");
+    }
     for path in &tree.secrets {
         eprintln!(
             "Left out {path}: its name says it holds secrets. Set them with `openseat secrets set`."
@@ -393,6 +401,12 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             "Left out {path}: it is larger than {}.",
             human_size(bundle::MAX_FILE_SIZE)
         );
+    }
+    // A project that brings its program is not built.
+    if binary.is_none()
+        && let Some(warning) = bundle::cargo_lock_warning(&args.dir, &tree)
+    {
+        eprintln!("warning: {warning}");
     }
     let archive = bundle::build(&tree)?;
     let summary = format!(

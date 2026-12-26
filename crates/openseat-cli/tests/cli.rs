@@ -901,6 +901,126 @@ fn a_link_out_of_the_project_is_refused_and_one_inside_is_kept() {
     }
 }
 
+/// A Cargo project with its `target/`, whose file has `runtime` as its
+/// `[runtime]`.
+fn cargo_project(home: &Home, runtime: &str) -> std::path::PathBuf {
+    let dir = home.project("demo");
+    fs::write(
+        dir.join("openseat.toml"),
+        format!(
+            "schema_version = 1\n\n[space]\nname = \"demo\"\ntype = \"rust\"\n\n[runtime]\n{runtime}"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"hello\"\n").unwrap();
+    fs::create_dir_all(dir.join("target/release/deps")).unwrap();
+    fs::write(dir.join("target/release/hello"), "program").unwrap();
+    fs::write(dir.join("target/release/deps/hello-1"), "x").unwrap();
+    dir
+}
+
+const NAMES_PROGRAM: &str = "binary = \"target/release/hello\"\n";
+
+/// RS-30: the one file `[runtime] binary` names goes into the archive,
+/// though it is in `target/`, an ignore rule names it and it is larger than
+/// what is sent otherwise.
+#[cfg(unix)]
+#[test]
+fn a_program_of_120_mib_is_in_the_bundle_and_the_rest_of_target_is_not() {
+    use std::os::unix::fs::PermissionsExt;
+    const SIZE: u64 = 120 * 1024 * 1024;
+    let home = Home::new();
+    let dir = cargo_project(&home, NAMES_PROGRAM);
+    fs::write(dir.join(".gitignore"), "/target\n").unwrap();
+    // Sparse: it takes no space on the disk.
+    let program = fs::File::create(dir.join("target/release/hello")).unwrap();
+    program.set_len(SIZE).unwrap();
+    program
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .unwrap();
+
+    let (ran, bytes) = bundle_to(&home, &dir, "one.tar.gz");
+    let ran = ran.expect(0);
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+    let sent: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let path = e.path().unwrap().to_string_lossy().into_owned();
+            (path, e.size(), e.header().mode().unwrap())
+        })
+        .collect();
+    let names: Vec<_> = sent.iter().map(|(path, ..)| path.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            ".gitignore",
+            "Cargo.toml",
+            "openseat.toml",
+            "target/release/hello"
+        ]
+    );
+    assert_eq!((sent[3].1, sent[3].2), (SIZE, 0o755));
+    assert!(!ran.stderr.contains("larger than"), "{ran:#?}");
+    assert!(
+        ran.stderr
+            .contains("Left out target/, except target/release/hello"),
+        "{ran:#?}"
+    );
+}
+
+#[test]
+fn a_named_program_that_is_missing_stops_the_deploy_before_anything_is_sent() {
+    let mock = Mock::start(|_| None);
+    let home = Home::new();
+    let dir = cargo_project(&home, NAMES_PROGRAM);
+    fs::remove_file(dir.join("target/release/hello")).unwrap();
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(2);
+    assert!(ran.stderr.contains("`target/release/hello`"), "{ran:#?}");
+    assert!(ran.stderr.contains("[runtime] binary"), "{ran:#?}");
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn a_cargo_project_without_its_lockfile_is_warned_before_the_upload() {
+    let end = succeeded();
+    let result = end.clone();
+    let mock = deploy_mock(true, end, move |_, _| {
+        Reply::Sse(frames(&[DeploymentLogEvent::Result(result.clone())], false))
+    });
+    let home = Home::new();
+    // The rule looks at the files alone, so any type of the space will do.
+    let dir = fastapi_project(&home);
+    fs::write(dir.join("Cargo.toml"), "").unwrap();
+    // It is a warning: the deployment goes on. With `--json` the progress is
+    // on the same stream, which shows the order.
+    let mut command = home.signed_in(&mock);
+    let ran = run(command.args(["deploy", "--json"]).current_dir(&dir), "").expect(0);
+    let warning = ran.stderr.find("warning: ").expect("no warning");
+    assert!(
+        ran.stderr[warning..].contains("cargo generate-lockfile"),
+        "{ran:#?}"
+    );
+    assert!(warning < ran.stderr.find("upload ").unwrap(), "{ran:#?}");
+
+    fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+    fs::write(dir.join(".gitignore"), "Cargo.lock\n").unwrap();
+    let (ran, _) = bundle_to(&home, &dir, "ignored.tar.gz");
+    let ran = ran.expect(0);
+    assert!(ran.stderr.contains("warning: "), "{ran:#?}");
+    assert!(ran.stderr.contains("ignore rule"), "{ran:#?}");
+
+    // A finished program is not built, so it needs no lockfile.
+    for (runtime, warned) in [(NAMES_PROGRAM, false), ("", true)] {
+        let home = Home::new();
+        let dir = cargo_project(&home, runtime);
+        let (ran, _) = bundle_to(&home, &dir, "program.tar.gz");
+        let ran = ran.expect(0);
+        assert_eq!(ran.stderr.contains("warning: "), warned, "{ran:#?}");
+    }
+}
+
 #[test]
 fn deploy_checks_the_project_file_before_anything_is_sent() {
     let mock = Mock::start(|_| None);
