@@ -750,7 +750,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         space.updated_at = now;
         // The space's row, its rules and the end of its content sessions in
         // one transaction: a failure changes none of them.
-        let space = store.write_access(&space, &rows).await.map_err(db)?;
+        let space = store.write_access(&space, &rows, &[]).await.map_err(db)?;
         self.inner.cache.invalidate(space.id);
         let listed: Vec<_> = rows
             .iter()

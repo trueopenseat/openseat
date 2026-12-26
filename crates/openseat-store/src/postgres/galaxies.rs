@@ -1,9 +1,11 @@
-//! `galaxies` and `galaxy_members` (migration 40).
+//! `galaxies`, `galaxy_members` and `space_offers` (migration 40).
 //!
 //! The order of the locks, for every write that takes more than one: the
 //! guard of the roles (`roles::ROLES`), the row of the account or the
-//! group, the rows of the galaxies in the order of their ids, and what is
-//! left to each write after them. `GALAXIES` is taken by `insert_galaxy`
+//! group, the rows of the galaxies in the order of their ids, the row of the
+//! space, and what is left to each write after them. A space takes a place
+//! of its galaxy's `max_spaces` only under the galaxy's lock; it leaves one
+//! under its own alone, which can only make room. `GALAXIES` is taken by `insert_galaxy`
 //! before the row of the account, and by the writes of a name after the row
 //! that is their guard; the two never wait on each other in a cycle, since
 //! `insert_galaxy` holds the account's row in a way that goes with theirs.
@@ -14,14 +16,18 @@
 //! member holds the principal first, and a removal takes such a row away.
 
 use super::roles::{ROLES, stored_role};
-use super::spaces::principal_columns;
+use super::spaces::{LOCK_SPACE, SPACE, principal_columns, put_rule, space_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, json, parsed, repeated_insert, sql, unmatched};
-use crate::model::{Galaxy, GalaxyMember, Millis, Principal, refuse_first_owner};
-use crate::repo::{GalaxyRepo, StoreError, StoreResult};
+use crate::model::{
+    Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveTo, MovedSpace, Owner, Principal, Space,
+    SpaceOffer, creators_rule, refuse_first_owner, refuse_more_spaces, refuse_no_galaxy,
+    refuse_offer, refuse_second_offer,
+};
+use crate::repo::{GalaxyRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
 use openseat_types::galaxies::{GalaxyName, MAX_GALAXY_MEMBERS, reserved_prefix};
-use openseat_types::id::{GalaxyId, GroupId, UserId};
+use openseat_types::id::{GalaxyId, GroupId, SpaceId, UserId};
 use sqlx::postgres::PgRow;
 
 /// The scope of the advisory guard of `insert_galaxy` (kind K): the set of
@@ -34,8 +40,10 @@ pub(crate) const LOCK_GALAXY: &str = "SELECT id FROM galaxies WHERE id = $1 FOR 
 /// The guard of `delete_galaxy` (kind P): `FOR UPDATE` also holds back
 /// every new row that would refer to it.
 pub(crate) const LOCK_GALAXY_TO_DELETE: &str = "SELECT id FROM galaxies WHERE id = $1 FOR UPDATE";
-/// The account or the group made a member: it stays until this commits.
-const HOLD_USER: &str = "SELECT id FROM users WHERE id = $1 FOR KEY SHARE";
+/// The account or the group that a write names: it stays until this commits.
+/// The guard of the writes that name an account and go on to a galaxy or a
+/// space (kind O).
+pub(crate) const HOLD_USER: &str = "SELECT id FROM users WHERE id = $1 FOR KEY SHARE";
 const HOLD_GROUP: &str = "SELECT id FROM groups WHERE id = $1 FOR KEY SHARE";
 /// The galaxies a principal is a member of, in the order of their ids.
 const LOCK_GALAXIES_OF_PRINCIPAL: &str = "SELECT id FROM galaxies
@@ -48,6 +56,8 @@ const LOCK_GALAXIES_OF_ROLE: &str = "SELECT id FROM galaxies
      ORDER BY id FOR NO KEY UPDATE";
 
 const GALAXY: &str = "SELECT * FROM galaxies WHERE id = $1";
+const OFFER: &str = "SELECT * FROM space_offers WHERE space_id = $1";
+const DELETE_OFFER: &str = "DELETE FROM space_offers WHERE space_id = $1";
 const MEMBER: &str = "SELECT * FROM galaxy_members
      WHERE galaxy_id = $1 AND principal_kind = $2 AND principal_id = $3";
 /// Who controls the galaxy changed (GX-62).
@@ -92,6 +102,18 @@ fn member_from(row: &PgRow) -> StoreResult<GalaxyMember> {
 
 fn named_from(row: &PgRow) -> StoreResult<(GalaxyId, GalaxyName)> {
     Ok((parsed(row, "id")?, parsed(row, "name")?))
+}
+
+fn offer_from(row: &PgRow) -> StoreResult<SpaceOffer> {
+    Ok(SpaceOffer {
+        space_id: parsed(row, "space_id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        to_user: parsed(row, "to_user")?,
+        by_user: parsed(row, "by_user")?,
+        expires_at: get(row, "expires_at")?,
+    })
 }
 
 fn number(row: &PgRow) -> StoreResult<i64> {
@@ -435,6 +457,245 @@ impl GalaxyRepo for PgStore {
             named_from,
         )
         .await
+    }
+
+    async fn insert_space_in_galaxy(&self, space: &Space, creator: UserId) -> StoreResult<()> {
+        // A version refers to its space, so none can be stored before it.
+        if space.active_version_id.is_some() {
+            return Err(StoreError::NotFound);
+        }
+        let galaxy = refuse_no_galaxy(space)?.to_string();
+        with_retry!(self, "insert_space_in_galaxy", |tx| {
+            // The creator is a principal of a rule, which refers to nothing:
+            // its delete waits, and then removes the rule.
+            if !hold_principal(tx, Principal::User(creator)).await? {
+                return Err(StoreError::NotFound.into());
+            }
+            let galaxy = lock_galaxy(tx, &galaxy).await?;
+            if let Some(answer) = super::spaces::inserted_before(tx, space).await? {
+                return Ok(End::Rollback(answer));
+            }
+            refuse_full(tx, &galaxy).await?;
+            let done = super::spaces::insert_in(tx, space).await?;
+            if matches!(done, End::Commit(Ok(()))) {
+                tx.execute(put_rule(&creators_rule(
+                    space.id,
+                    creator,
+                    space.created_at,
+                )))
+                .await?;
+            }
+            Ok(done)
+        })?
+    }
+
+    async fn move_space(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        to: MoveTo,
+        now: Millis,
+    ) -> StoreResult<MovedSpace> {
+        let id = space.to_string();
+        // The account of a move into a galaxy is the space's owner, and is
+        // locked before the space. At this revision the owner is this one;
+        // it is read again under the space's lock.
+        let read = self.space(space).await?.ok_or(StoreError::NotFound)?;
+        read.owner.refuse_unknown()?;
+        let account = match (to, read.owner) {
+            (MoveTo::Offered(user), _) => user,
+            (MoveTo::Galaxy(_), Owner::User(owner)) => owner,
+            (MoveTo::Galaxy(_), _) if read.revision != revision => {
+                return Err(StoreError::Conflict);
+            }
+            (MoveTo::Galaxy(_), _) => return Err(StoreError::Invalid(IN_A_GALAXY)),
+        };
+        with_retry!(self, "move_space", |tx| {
+            if !hold_principal(tx, Principal::User(account)).await? {
+                return Err(StoreError::NotFound.into());
+            }
+            let into = match to {
+                MoveTo::Galaxy(galaxy) => Some(lock_galaxy(tx, &galaxy.to_string()).await?),
+                MoveTo::Offered(_) => None,
+            };
+            tx.lock_known(sql(LOCK_SPACE).bind(&id)).await?;
+            let before = tx
+                .optional(sql(SPACE).bind(&id), space_from)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            let owner = match &into {
+                Some(galaxy) => {
+                    if before.revision != revision || before.owner != Owner::User(account) {
+                        return Err(StoreError::Conflict.into());
+                    }
+                    refuse_owner_attachments(tx, &id).await?;
+                    refuse_full(tx, galaxy).await?;
+                    Owner::Galaxy(galaxy.id)
+                }
+                None => {
+                    let offer = tx.optional(sql(OFFER).bind(&id), offer_from).await?;
+                    refuse_offer(offer.as_ref(), &before.owner, account, now)?;
+                    if before.revision != revision {
+                        return Err(StoreError::Conflict.into());
+                    }
+                    Owner::User(account)
+                }
+            };
+            super::spaces::refuse_taken_external(tx, &owner, before.external.as_ref()).await?;
+            let (owner_id, galaxy_id) = owner.columns()?;
+            tx.execute(
+                sql(
+                    "UPDATE spaces SET owner_id = $1, galaxy_id = $2, updated_at = $3,
+                        revision = revision + 1
+                     WHERE id = $4",
+                )
+                .bind(owner_id)
+                .bind(galaxy_id)
+                .bind(now)
+                .bind(&id),
+            )
+            .await?;
+            let ended_grants = tx
+                .execute(sql("DELETE FROM grants WHERE space_id = $1").bind(&id))
+                .await?;
+            super::hub_socket::end_approval(tx, &id).await?;
+            super::notify::suspend_for_owner_change(tx, &id, now).await?;
+            let mut ended_mounts = Vec::new();
+            if into.is_some() {
+                tx.execute(put_rule(&creators_rule(space, account, now)))
+                    .await?;
+            } else {
+                ended_mounts = tx
+                    .all(
+                        sql("SELECT volume_id FROM volume_mounts WHERE space_id = $1
+                             ORDER BY volume_id")
+                        .bind(&id),
+                        |row| parsed(row, "volume_id"),
+                    )
+                    .await?;
+                for text in [
+                    "DELETE FROM volume_mounts WHERE space_id = $1",
+                    "DELETE FROM access_rules WHERE space_id = $1 AND galaxy_bound",
+                    DELETE_OFFER,
+                ] {
+                    tx.execute(sql(text).bind(&id)).await?;
+                }
+            }
+            // A spec is built from the owner too (GX-64).
+            super::placement::raise_in(tx, &id).await?;
+            let stored = tx.one(sql(SPACE).bind(&id), space_from).await?;
+            Ok(End::Commit(MovedSpace {
+                space: stored,
+                from: before.owner,
+                ended_grants,
+                ended_mounts,
+            }))
+        })
+    }
+
+    async fn put_offer(&self, offer: &SpaceOffer) -> StoreResult<()> {
+        let id = offer.space_id.to_string();
+        with_retry!(self, "put_offer", |tx| {
+            if !hold_principal(tx, Principal::User(offer.to_user)).await? {
+                return Err(StoreError::NotFound.into());
+            }
+            tx.lock_known(sql(LOCK_SPACE).bind(&id)).await?;
+            let space = tx
+                .optional(sql(SPACE).bind(&id), space_from)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            let stored = tx.optional(sql(OFFER).bind(&id), offer_from).await?;
+            if !refuse_second_offer(&space.owner, stored.as_ref(), offer)? {
+                return Ok(End::Rollback(()));
+            }
+            tx.execute(sql(DELETE_OFFER).bind(&id)).await?;
+            tx.execute(
+                sql(
+                    "INSERT INTO space_offers (space_id, created_at, updated_at, revision,
+                        to_user, by_user, expires_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                )
+                .bind(&id)
+                .bind(offer.created_at)
+                .bind(offer.updated_at)
+                .bind(offer.revision)
+                .bind(offer.to_user.to_string())
+                .bind(offer.by_user.to_string())
+                .bind(offer.expires_at),
+            )
+            .await?;
+            Ok(End::Commit(()))
+        })
+    }
+
+    async fn delete_offer(&self, space: SpaceId) -> StoreResult<Option<SpaceOffer>> {
+        let id = space.to_string();
+        with_retry!(self, "delete_offer", |tx| {
+            // An acceptance holds this guard from its read of the offer on.
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
+            let stored = tx.optional(sql(OFFER).bind(&id), offer_from).await?;
+            tx.execute(sql(DELETE_OFFER).bind(&id)).await?;
+            Ok(End::Commit(stored))
+        })
+    }
+
+    async fn offer(&self, space: SpaceId) -> StoreResult<Option<SpaceOffer>> {
+        self.fetch_opt(sql(OFFER).bind(space.to_string()), offer_from)
+            .await
+    }
+
+    async fn offers_to(&self, user: UserId, now: Millis) -> StoreResult<Vec<SpaceOffer>> {
+        self.fetch_list(
+            sql(
+                "SELECT * FROM space_offers WHERE to_user = $1 AND expires_at > $2
+                 ORDER BY created_at, space_id",
+            )
+            .bind(user.to_string())
+            .bind(now),
+            offer_from,
+        )
+        .await
+    }
+}
+
+/// Locks a galaxy and reads it under the lock: what is decided over its
+/// members or its spaces stays so until the transaction ends.
+async fn lock_galaxy(tx: &mut Tx<'_>, id: &str) -> TxResult<Galaxy> {
+    tx.lock_ids(sql(LOCK_GALAXY).bind(id)).await?;
+    Ok(tx
+        .optional(sql(GALAXY).bind(id), galaxy_from)
+        .await?
+        .ok_or(StoreError::NotFound)?)
+}
+
+/// Refuses one more space in a galaxy whose row is locked (GX-49).
+async fn refuse_full(tx: &mut Tx<'_>, galaxy: &Galaxy) -> TxResult<()> {
+    let held = tx
+        .one(
+            sql("SELECT COUNT(*) AS n FROM spaces WHERE galaxy_id = $1")
+                .bind(galaxy.id.to_string()),
+            number,
+        )
+        .await?;
+    Ok(refuse_more_spaces(galaxy, held)?)
+}
+
+/// Refuses to give a galaxy a space with integrations attached as its owner,
+/// and names them (GX-17).
+async fn refuse_owner_attachments(tx: &mut Tx<'_>, space: &str) -> TxResult<()> {
+    let names: Vec<String> = tx
+        .all(
+            sql("SELECT i.name FROM space_integrations a
+                 JOIN integrations i ON i.id = a.integration_id
+                 WHERE a.space_id = $1 AND a.attached_as = 'owner' ORDER BY i.name")
+            .bind(space),
+            |row| get(row, "name"),
+        )
+        .await?;
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(StoreError::OwnerAttachments(names).into())
     }
 }
 

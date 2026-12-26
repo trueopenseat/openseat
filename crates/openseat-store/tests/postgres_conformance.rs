@@ -414,11 +414,17 @@ cases! {
         conformance::races::an_owner_who_leaves_while_the_other_is_deleted_is_noticed,
     races_a_galaxy_and_the_delete_of_its_owner_are_in_one_order =>
         conformance::races::a_galaxy_and_the_delete_of_its_owner_are_in_one_order,
+    races_a_galaxy_is_not_filled_past_its_bound =>
+        conformance::races::a_galaxy_is_not_filled_past_its_bound,
+    races_a_galaxy_is_not_deleted_under_a_new_space =>
+        conformance::races::a_galaxy_is_not_deleted_under_a_new_space,
+    races_an_offer_is_accepted_once =>
+        conformance::races::an_offer_is_accepted_once,
     roles_a_space_s_access_is_written_together =>
         conformance::roles::a_space_s_access_is_written_together,
     crud_users => conformance::crud::users,
     crud_spaces => conformance::crud::spaces,
-    crud_owner_that_is_no_user => conformance::crud::an_owner_that_is_no_user_is_not_stored_by_this_release,
+    crud_a_write_gives_no_space_to_a_galaxy => conformance::crud::a_write_of_a_space_gives_it_to_no_galaxy,
     crud_addresses => conformance::crud::addresses,
     crud_content_sessions_of_addresses => conformance::crud::content_sessions_of_addresses,
     crud_leases => conformance::crud::leases,
@@ -766,6 +772,61 @@ cases! {
         conformance::claims::a_cleaned_member_lets_go_of_its_claims,
     claims_a_claim_of_a_living_member_is_not_let_go_by_another =>
         conformance::claims::a_claim_of_a_living_member_is_not_let_go_by_another,
+}
+
+// Run hooks and notifications, whose guards and caps are statements of
+// their own on each database.
+cases! {
+    hooks_hooks_are_made_within_their_limits =>
+        conformance::hooks::hooks_are_made_within_their_limits,
+    hooks_a_hook_is_rotated_by_its_kind =>
+        conformance::hooks::a_hook_is_rotated_by_its_kind,
+    hooks_calls_are_counted_by_the_hour =>
+        conformance::hooks::calls_are_counted_by_the_hour,
+    hooks_the_poll_mark_is_outside_the_sources_revision =>
+        conformance::hooks::the_poll_mark_is_outside_the_sources_revision,
+    hooks_credentials_of_a_user_go_together =>
+        conformance::hooks::credentials_of_a_user_go_together,
+    hooks_a_run_keeps_the_hook_it_came_through =>
+        conformance::hooks::a_run_keeps_the_hook_it_came_through,
+    notify_a_notification_is_set_and_cleared =>
+        conformance::notify::a_notification_is_set_and_cleared,
+    notify_the_outbox_keeps_its_caps =>
+        conformance::notify::the_outbox_keeps_its_caps,
+    notify_the_notifications_cap_counts_per_galaxy =>
+        conformance::notify::the_notifications_cap_counts_per_galaxy,
+    notify_rows_are_delivered_retried_and_given_up =>
+        conformance::notify::rows_are_delivered_retried_and_given_up,
+    notify_a_change_of_owner_suspends_the_notification =>
+        conformance::notify::a_change_of_owner_suspends_the_notification,
+    notify_the_rows_of_a_space_go_with_it =>
+        conformance::notify::the_rows_of_a_space_go_with_it,
+    notify_sealed_values_are_sealed_again =>
+        conformance::notify::sealed_values_are_sealed_again,
+    notify_a_late_record_does_not_touch_a_new_receiver =>
+        conformance::notify::a_late_record_does_not_touch_a_new_receiver,
+    notify_a_notification_is_written_for_the_spaces_owner =>
+        conformance::notify::a_notification_is_written_for_the_spaces_owner,
+    notify_an_activation_that_changes_the_owner_suspends_the_notification =>
+        conformance::notify::an_activation_that_changes_the_owner_suspends_the_notification,
+    notify_a_run_s_end_writes_its_notification_row =>
+        conformance::notify::a_run_s_end_writes_its_notification_row,
+    notify_an_end_that_is_not_written_writes_no_row =>
+        conformance::notify::an_end_that_is_not_written_writes_no_row,
+    notify_an_end_makes_room_by_dropping_the_oldest_row =>
+        conformance::notify::an_end_makes_room_by_dropping_the_oldest_row,
+    notify_a_deployment_s_end_writes_its_notification_row =>
+        conformance::notify::a_deployment_s_end_writes_its_notification_row,
+    notify_an_end_written_by_a_sweep_is_told_once =>
+        conformance::notify::an_end_written_by_a_sweep_is_told_once,
+    notify_a_test_row_is_written_for_a_notification_that_can_be_sent =>
+        conformance::notify::a_test_row_is_written_for_a_notification_that_can_be_sent,
+    notify_an_event_is_told_once_per_space_kind_and_hour =>
+        conformance::notify::an_event_is_told_once_per_space_kind_and_hour,
+    notify_an_event_is_told_once_under_many_callers =>
+        conformance::notify::an_event_is_told_once_under_many_callers,
+    hooks_counting_calls_at_once =>
+        conformance::hooks::counting_calls_at_once,
 }
 
 /// A trigger that refuses to delete the record of a gone variant of the
@@ -2328,6 +2389,10 @@ const WRITE_METHODS: &[&str] = &[
     "delete_galaxy",
     "put_galaxy_member",
     "delete_galaxy_member",
+    "insert_space_in_galaxy",
+    "move_space",
+    "put_offer",
+    "delete_offer",
     "add_group_member",
     "remove_group_member",
     "set_group_members",
@@ -2585,6 +2650,10 @@ const WRITES_OF_A_GALAXY: &[&str] = &[
     "delete_galaxy",
     "put_galaxy_member",
     "delete_galaxy_member",
+    "insert_space_in_galaxy",
+    "move_space",
+    "put_offer",
+    "delete_offer",
 ];
 
 /// Calls `method` once, on rows it makes first.
@@ -2628,8 +2697,45 @@ async fn call(store: &PgStore, method: &str) {
     if method == "delete_galaxy_member" {
         store.put_galaxy_member(&gmem, 0, 1).await.unwrap();
     }
+    let mut in_gx = conformance::space(&format!("s{}", &random_hex()[..12]), &owner);
+    in_gx.owner = openseat_store::model::Owner::Galaxy(gx.id);
+    let offered = openseat_store::model::SpaceOffer {
+        space_id: in_gx.id,
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        to_user: owner.id,
+        by_user: owner.id,
+        expires_at: NOW + openseat_store::model::OFFER_LASTS_MS,
+    };
+    if matches!(method, "move_space" | "put_offer" | "delete_offer") {
+        store
+            .insert_space_in_galaxy(&in_gx, owner.id)
+            .await
+            .unwrap();
+    }
+    if matches!(method, "move_space" | "delete_offer") {
+        store.put_offer(&offered).await.unwrap();
+    }
     store.record(true);
     match method {
+        "insert_space_in_galaxy" => store
+            .insert_space_in_galaxy(&in_gx, owner.id)
+            .await
+            .unwrap(),
+        "move_space" => ignore(
+            store
+                .move_space(
+                    in_gx.id,
+                    1,
+                    openseat_store::model::MoveTo::Offered(owner.id),
+                    NOW,
+                )
+                .await
+                .unwrap(),
+        ),
+        "put_offer" => store.put_offer(&offered).await.unwrap(),
+        "delete_offer" => ignore(store.delete_offer(in_gx.id).await.unwrap()),
         "insert_user" => store.insert_user(&user(&random_hex())).await.unwrap(),
         "update_user" => ignore(store.update_user(&owner).await.unwrap()),
         "update_user_keeping_an_admin" => {
@@ -5409,10 +5515,10 @@ async fn a_handle_open_before_the_change_reads_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn this_release_writes_no_row_of_a_galaxys_space() {
+async fn no_write_changes_a_space_of_an_unknown_owner() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
-    Box::pin(conformance::galaxies::this_release_writes_no_row_of_a_galaxys_space(&store)).await;
+    Box::pin(conformance::galaxies::no_write_changes_a_space_of_an_unknown_owner(&store)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5423,21 +5529,18 @@ async fn hub_wide_deletes_reach_a_galaxys_space() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_value_of_a_newer_release_is_refused_and_not_dropped() {
+async fn a_bond_or_a_control_revision_out_of_place_is_refused() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
-    Box::pin(conformance::galaxies::a_value_of_a_newer_release_is_refused_and_not_dropped(&store))
+    Box::pin(conformance::galaxies::a_bond_or_a_control_revision_out_of_place_is_refused(&store))
         .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_clean_up_leaves_a_galaxys_space() {
+async fn the_clean_up_leaves_a_space_of_an_unknown_owner() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
-    Box::pin(conformance::galaxies::the_clean_up_leaves_a_galaxys_space(
-        &store,
-    ))
-    .await;
+    Box::pin(conformance::galaxies::the_clean_up_leaves_a_space_of_an_unknown_owner(&store)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5460,11 +5563,11 @@ async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_notification_recorded_for_another_owner_is_not_written() {
+async fn a_notification_recorded_for_an_unknown_owner_is_not_written() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
     Box::pin(
-        conformance::galaxies::a_notification_recorded_for_another_owner_is_not_written(&store),
+        conformance::galaxies::a_notification_recorded_for_an_unknown_owner_is_not_written(&store),
     )
     .await;
 }
@@ -5640,6 +5743,87 @@ async fn a_member_changes_at_the_revision_read() {
     Box::pin(conformance::galaxies::a_member_changes_at_the_revision_read(&store)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_is_made_in_a_galaxy() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_space_is_made_in_a_galaxy(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_moves_in_and_out() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_space_moves_in_and_out(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_that_cannot_be_is_refused() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_move_that_cannot_be_is_refused(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_attachment_stops_a_move_in() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::an_owner_attachment_stops_a_move_in(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_galaxys_space_has_no_owners_act() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_galaxys_space_has_no_owners_act(
+        &store,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_ends() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::an_offer_ends(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_and_mounts_go_with_their_account_or_space() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::offers_and_mounts_go_with_their_account_or_space(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_spaces_holds() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::max_spaces_holds(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_rule_is_kept_by_a_write_of_the_access_list() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_bound_rule_is_kept_by_a_write_of_the_access_list(&store))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_for_a_galaxys_space_has_its_control_revision() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_grant_for_a_galaxys_space_has_its_control_revision(&store))
+        .await;
+}
+
 /// Each of the two changes of an account waits, where it disables the
 /// account, for a write that decides over the owners of a galaxy the
 /// account is a member of, and no other change does. The race
@@ -5705,5 +5889,139 @@ async fn an_account_is_disabled_after_the_decision_over_its_galaxies() {
         assert!(waits, "keeping an administrator: {keeping_an_admin}");
         sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
         assert!(disabling.await.unwrap().unwrap().disabled);
+    }
+}
+
+/// Every writer that names an account, a galaxy and a space takes its locks
+/// in that order, and decides under them: it waits for the row that `held`
+/// locks while it holds none of the rows of `free`, and answers by what the
+/// other transaction (`does`) committed. The races find most of this by
+/// chance; this finds it each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
+    use openseat_store::model::{MoveTo, OFFER_LASTS_MS, Owner, Principal, SpaceOffer};
+    let account = "SELECT id FROM users WHERE name = 'maker' FOR UPDATE";
+    let galaxy = "SELECT id FROM galaxies FOR NO KEY UPDATE";
+    let board = "SELECT id FROM spaces WHERE name = 'board' FOR NO KEY UPDATE";
+    let mine = "SELECT id FROM spaces WHERE name = 'mine' FOR NO KEY UPDATE";
+    let filled = "UPDATE spaces SET owner_id = NULL, galaxy_id = (SELECT id FROM galaxies)
+         WHERE name = 'beside'";
+    let left = "DELETE FROM space_offers;
+         DELETE FROM addresses WHERE value = 'mine';
+         DELETE FROM spaces WHERE owner_id = (SELECT id FROM users WHERE name = 'maker');
+         DELETE FROM users WHERE name = 'maker'";
+    let full = Err(StoreError::AtLimit {
+        bound: "max_spaces",
+        max: 2,
+    });
+    let gone = Err(StoreError::NotFound);
+    let cases = [
+        // The bound is counted under the galaxy's lock.
+        ("create", galaxy, vec![], filled, full.clone()),
+        ("move in", galaxy, vec![mine], filled, full),
+        // Whose space it is, is read under the space's.
+        (
+            "move in",
+            mine,
+            vec![],
+            "UPDATE spaces SET revision = revision + 1 WHERE name = 'mine'",
+            Err(StoreError::Conflict),
+        ),
+        // The account is held before both.
+        ("create", account, vec![galaxy], left, gone.clone()),
+        ("move in", account, vec![galaxy, mine], "SELECT 1", Ok(())),
+        ("offer", account, vec![board], left, gone.clone()),
+        ("accept", account, vec![board], left, gone.clone()),
+        // An offer is withdrawn, made and accepted one at a time.
+        ("accept", board, vec![], "DELETE FROM space_offers", gone),
+        ("offer", board, vec![], "SELECT 1", Ok(())),
+        ("withdraw", board, vec![], "SELECT 1", Ok(())),
+    ];
+    for (write, held, free, does, answer) in cases {
+        let name = format!("{write}, held by {held}, which does {does}");
+        let Some(case) = case().await else { return };
+        let store = case.open().await;
+        let (gown, maker) = (user("gown"), user("maker"));
+        store.insert_user(&gown).await.unwrap();
+        store.insert_user(&maker).await.unwrap();
+        let gx = conformance::galaxy("analytics");
+        let owner = conformance::galaxy_member(&gx, Principal::User(gown.id), "owner");
+        store.insert_galaxy(&gx, &owner, 9).await.unwrap();
+        let mut gx = store.galaxy(gx.id).await.unwrap().unwrap();
+        gx.bounds.max_spaces = 2;
+        store.update_galaxy(&gx).await.unwrap();
+        let in_gx = |name: &str| {
+            let mut space = conformance::space(name, &gown);
+            space.owner = Owner::Galaxy(gx.id);
+            space
+        };
+        let (board, new) = (in_gx("board"), in_gx("new"));
+        store.insert_space_in_galaxy(&board, gown.id).await.unwrap();
+        let mine = conformance::space("mine", &maker);
+        store.insert_space(&mine).await.unwrap();
+        let beside = conformance::space("beside", &gown);
+        store.insert_space(&beside).await.unwrap();
+        let offer = SpaceOffer {
+            space_id: board.id,
+            created_at: NOW,
+            updated_at: NOW,
+            revision: 1,
+            to_user: maker.id,
+            by_user: gown.id,
+            expires_at: NOW + OFFER_LASTS_MS,
+        };
+        if matches!(write, "accept" | "withdraw") {
+            store.put_offer(&offer).await.unwrap();
+        }
+        let (mut holder, mut watcher) = (case.admin().await, case.admin().await);
+        sqlx::raw_sql(&format!("BEGIN; {held}"))
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let writing = tokio::spawn({
+            let store = store.clone();
+            async move {
+                match write {
+                    "create" => store.insert_space_in_galaxy(&new, maker.id).await,
+                    "move in" => {
+                        let to = MoveTo::Galaxy(gx.id);
+                        store.move_space(mine.id, 1, to, NOW).await.map(|_| ())
+                    }
+                    "accept" => {
+                        let to = MoveTo::Offered(maker.id);
+                        store.move_space(board.id, 1, to, NOW).await.map(|_| ())
+                    }
+                    "offer" => store.put_offer(&offer).await,
+                    _ => store.delete_offer(board.id).await.map(|_| ()),
+                }
+            }
+        });
+        let mut waits = false;
+        for _ in 0..1000 {
+            waits = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE usename = $1 AND wait_event_type = 'Lock')",
+            )
+            .bind(&case.role)
+            .fetch_one(&mut watcher)
+            .await
+            .unwrap();
+            if waits || writing.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(waits, "{name}: does not wait");
+        for row in free {
+            let taken = sqlx::raw_sql(&format!("BEGIN; {row} NOWAIT; ROLLBACK"))
+                .execute(&mut watcher)
+                .await;
+            assert!(taken.is_ok(), "{name}: holds {row}: {taken:?}");
+        }
+        sqlx::raw_sql(&format!("{does}; COMMIT"))
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        assert_eq!(writing.await.unwrap(), answer, "{name}");
     }
 }

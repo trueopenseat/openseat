@@ -45,6 +45,7 @@ use crate::model::{
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
+use crate::model::{MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -109,9 +110,8 @@ pub enum StoreError {
     /// The Hub holds as many records of this kind as it allows (§11 of the
     /// design of roles). Nothing is written.
     TooMany,
-    /// The space is owned by no account: by a galaxy, or in a way this
-    /// release does not know. Only a newer release changes it (galaxies,
-    /// DL-4). Nothing is written.
+    /// The space is owned in a way this release does not know. Only a newer
+    /// release changes it (galaxies, DL-4). Nothing is written.
     SpaceElsewhere,
     /// The change would leave the galaxy without an enabled account that
     /// holds `owner` directly (galaxies, GX-15). Nothing is written.
@@ -120,6 +120,15 @@ pub enum StoreError {
     /// use begins with the new galaxy's name and `--` (galaxies, GX-77).
     /// Nothing is written.
     AddressTaken,
+    /// The galaxy is at this bound of its own (galaxies, GX-49). Nothing is
+    /// written.
+    AtLimit { bound: &'static str, max: u64 },
+    /// The integrations of these names are attached to the space as its
+    /// owner, and a galaxy has no account they could act for (galaxies,
+    /// GX-17). Nothing is written.
+    OwnerAttachments(Vec<String>),
+    /// The offer is past its time (galaxies, GX-18). Nothing is written.
+    Expired,
 }
 
 /// How the text of `Unavailable` begins for a stored value that does not
@@ -178,8 +187,8 @@ impl fmt::Display for StoreError {
                 f.write_str("there are as many records of this kind as the Hub allows")
             }
             StoreError::SpaceElsewhere => f.write_str(
-                "the space belongs to no account, and this release of the Hub does not change \
-                 such a space; a newer release does",
+                "the space belongs to no account that this release of the Hub knows, and it does \
+                 not change such a space; a newer release does",
             ),
             StoreError::LastOwner => f.write_str(
                 "the change would leave the galaxy without an enabled account that is its owner",
@@ -188,6 +197,16 @@ impl fmt::Display for StoreError {
                 "a name may not begin with the name of a galaxy followed by `--`: the addresses \
                  of that galaxy's spaces do",
             ),
+            StoreError::AtLimit { bound, max } => {
+                write!(f, "the galaxy is at its bound `{bound}`, which is {max}")
+            }
+            StoreError::OwnerAttachments(names) => write!(
+                f,
+                "integrations are attached to the space as its owner: {}; a galaxy has no account \
+                 they could act for, so detach them first",
+                names.join(", ")
+            ),
+            StoreError::Expired => f.write_str("the offer has expired; ask for a new one"),
         }
     }
 }
@@ -305,6 +324,9 @@ impl From<StoreError> for Error {
             StoreError::SpaceElsewhere => ErrorCode::NodeSpaceElsewhere,
             StoreError::LastOwner => ErrorCode::GalaxyLastOwner,
             StoreError::AddressTaken => ErrorCode::ConflictAddressTaken,
+            StoreError::AtLimit { .. } => ErrorCode::GalaxyAtLimit,
+            StoreError::OwnerAttachments(_) => ErrorCode::GalaxyOwnerAttachment,
+            StoreError::Expired => ErrorCode::OfferExpired,
         };
         Error::new(code, e.to_string())
     }
@@ -1010,6 +1032,8 @@ pub trait SpaceRepo: Send + Sync {
     /// the same non-empty external name. A space inserted with an active
     /// version is refused with [`StoreError::NotFound`], and nothing is
     /// stored: a version refers to its space, so it cannot be stored yet.
+    /// The owner is an account ([`StoreError::Invalid`] otherwise): a space
+    /// of a galaxy is made with [`GalaxyRepo::insert_space_in_galaxy`].
     fn insert_space(&self, space: &Space) -> impl Future<Output = StoreResult<()>> + Send;
     fn space(&self, id: SpaceId) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
     fn space_by_name(&self, name: &str) -> impl Future<Output = StoreResult<Option<Space>>> + Send;
@@ -1140,10 +1164,16 @@ pub trait AccessRepo: Send + Sync {
     /// revision read; the answer is the row as stored. Every rule must be
     /// of the space ([`StoreError::Conflict`]), and the space role it names
     /// must exist ([`StoreError::NotFound`]).
+    ///
+    /// A rule that is bound to a galaxy stays, but for the principals of
+    /// `end_bound`, and but for a principal that `rules` names: its rule is
+    /// the one named then, which is not bound (galaxies, DL-12). A rule in
+    /// `rules` that is bound itself is refused ([`StoreError::Invalid`]).
     fn write_access(
         &self,
         space: &Space,
         rules: &[AccessRule],
+        end_bound: &[Principal],
     ) -> impl Future<Output = StoreResult<Space>> + Send;
     /// The rules of a space: users first, then groups, each by id.
     fn list_access_rules(
@@ -1157,7 +1187,8 @@ pub trait AccessRepo: Send + Sync {
         user: UserId,
     ) -> impl Future<Output = StoreResult<Vec<AccessRule>>> + Send;
     /// Gives the rule's principal the rule's role in its space, replacing
-    /// the role the principal had.
+    /// the role the principal had. A rule that was bound to a galaxy is not
+    /// bound afterwards.
     fn put_access_rule(&self, rule: &AccessRule) -> impl Future<Output = StoreResult<()>> + Send;
     /// Does nothing if the principal has no rule in the space.
     fn delete_access_rule(
@@ -1364,7 +1395,7 @@ pub trait DeploymentRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Deployment>> + Send;
     /// Deletes a version, and clears it from the deployments that produced
     /// it. [`StoreError::InUse`] if it is the active version of its space,
-    /// or if the space is owned by no account: whoever clears up keeps the
+    /// or if the owner of the space is not known: whoever clears up keeps the
     /// version then, as an active one, and tries again without an error.
     /// Does nothing if it does not exist.
     fn delete_version(
@@ -2174,7 +2205,7 @@ pub trait RunRepo: Send + Sync {
     /// Deletes the finished runs of a space beyond the newest `keep`
     /// runs, except those that produced an output that is still stored.
     /// Returns the ids of the deleted runs, whose logs can go: none for a
-    /// space owned by no account.
+    /// space whose owner is not known.
     fn prune_runs(
         &self,
         space: SpaceId,
@@ -2353,7 +2384,7 @@ pub trait RunRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Activated>> + Send;
 
     /// Deletes an output that is not current. `InUse` if it is, or if its
-    /// space is owned by no account: the caller keeps the files then.
+    /// space's owner is not known: the caller keeps the files then.
     fn delete_output(&self, id: OutputId) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Records a unit that may still be running though its run is over,
@@ -2606,8 +2637,12 @@ pub trait IntegrationRepo: Send + Sync {
     /// integration, if what it was given for still holds, checked in the
     /// same transaction: the integration is attached to the space for
     /// viewers, the space's owner is the grant's, and the user has a
-    /// connection in state `ok` with the grant's account and scopes.
-    /// Otherwise [`StoreError::Conflict`] and nothing is stored.
+    /// connection in state `ok` with the grant's account and scopes. For a
+    /// galaxy's space, `control_revision` is the one the viewer was shown
+    /// and is the galaxy's now (galaxies, GX-62). Otherwise
+    /// [`StoreError::Conflict`] and nothing is stored. A grant for a galaxy
+    /// without a control revision, or for an account with one, is
+    /// [`StoreError::Invalid`].
     fn put_grant(&self, grant: &Grant) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes a grant. Returns it, if it existed.
     fn delete_grant(&self, id: GrantId) -> impl Future<Output = StoreResult<Option<Grant>>> + Send;
@@ -3301,7 +3336,7 @@ pub trait VariantRepo: Send + Sync {
     /// purges one space at a time returns what it purged even when a
     /// later space fails, and gives the error only when nothing was
     /// purged; the space that failed is purged at a later call. A space
-    /// owned by no account is left as it is.
+    /// whose owner is not known is left as it is.
     fn purge_gone_variants(
         &self,
         now: Millis,
@@ -3849,6 +3884,76 @@ pub trait GalaxyRepo: Send + Sync {
     fn ownerless_galaxies(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, GalaxyName)>>> + Send;
+    /// Inserts a space that a galaxy owns, as [`SpaceRepo::insert_space`]
+    /// does, with a `collaborator` rule of its creator that is bound to the
+    /// galaxy, in one transaction. `space.owner` is the galaxy
+    /// ([`StoreError::Invalid`] otherwise).
+    ///
+    /// [`StoreError::NotFound`] for a galaxy or an account that does not
+    /// exist, and [`StoreError::AtLimit`] when the galaxy has its
+    /// `max_spaces`, counted under the galaxy's lock. The external name is
+    /// one of the galaxy's: another galaxy or an account may have the same.
+    /// A name that begins with a galaxy's and `--` is refused in that galaxy
+    /// too.
+    fn insert_space_in_galaxy(
+        &self,
+        space: &Space,
+        creator: UserId,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Moves a space to another owning principal, if `revision` is its
+    /// stored one, in one transaction: the row's owner, and the end of what
+    /// was given or approved under the former one, which is the viewers'
+    /// grants, the owner's approval, and the notification, which is
+    /// suspended and loses its waiting rows (GX-17, GX-18). The space's
+    /// `wanted` number rises. When it refuses, nothing is written.
+    ///
+    /// Always: [`StoreError::NotFound`] for a space, a galaxy or an account
+    /// that does not exist, [`StoreError::Conflict`] when the space changed
+    /// since it was read, [`StoreError::SpaceElsewhere`] for an owner this
+    /// release does not know, and [`StoreError::ExternalNameTaken`] when
+    /// the new principal has a space with the same external name.
+    ///
+    /// Into a galaxy: [`StoreError::Invalid`] for a space that a galaxy
+    /// owns already, [`StoreError::OwnerAttachments`], and
+    /// [`StoreError::AtLimit`] at the galaxy's `max_spaces`. The former
+    /// owner has a bound `collaborator` rule afterwards, in place of any
+    /// other it had.
+    ///
+    /// To an account: [`StoreError::NotFound`] without an offer of the
+    /// space to it, whoever else has one, and [`StoreError::Expired`] when
+    /// the offer is past its time. The offer, the space's mounts and its
+    /// bound rules are gone afterwards; the volumes stay.
+    ///
+    /// Whether a deployment, a change or a move of the backend runs is the
+    /// caller's to ask.
+    fn move_space(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        to: MoveTo,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<MovedSpace>> + Send;
+    /// Stores the offer of a galaxy's space to an account. A space has one:
+    /// one that is past its time at `offer.created_at` is replaced, and a
+    /// live one is [`StoreError::Conflict`], as is a space that no galaxy
+    /// owns. The same offer again succeeds. [`StoreError::NotFound`] when
+    /// the space or the account does not exist.
+    fn put_offer(&self, offer: &SpaceOffer) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Withdraws or declines the offer of a space, and answers the one that
+    /// was there.
+    fn delete_offer(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<SpaceOffer>>> + Send;
+    /// The offer of a space, one past its time too.
+    fn offer(&self, space: SpaceId)
+    -> impl Future<Output = StoreResult<Option<SpaceOffer>>> + Send;
+    /// The offers to an account that are live at `now`, the oldest first.
+    fn offers_to(
+        &self,
+        user: UserId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<SpaceOffer>>> + Send;
 }
 
 /// Everything a database implementation provides.
@@ -3941,7 +4046,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_on_a_space_no_account_owns_is_elsewhere_and_no_bad_request() {
+    fn a_write_on_a_space_of_an_unknown_owner_is_elsewhere_and_no_bad_request() {
         let e = Error::from(StoreError::SpaceElsewhere);
         assert_eq!(e.code, ErrorCode::NodeSpaceElsewhere);
         assert_eq!(e.code.http_status(), Some(503));
@@ -3953,6 +4058,20 @@ mod tests {
         assert_eq!(e.code.as_str(), "galaxy.last_owner");
         let e = Error::from(StoreError::AddressTaken);
         assert_eq!(e.code.as_str(), "conflict.address_taken");
+        let e = Error::from(StoreError::AtLimit {
+            bound: "max_spaces",
+            max: 100,
+        });
+        assert_eq!(e.code.as_str(), "galaxy.at_limit");
+        assert!(e.message.contains("`max_spaces`, which is 100"), "{e}");
+        let e = Error::from(StoreError::OwnerAttachments(vec![
+            "github".to_owned(),
+            "gitlab".to_owned(),
+        ]));
+        assert_eq!(e.code.as_str(), "galaxy.owner_attachment");
+        assert!(e.message.contains("github, gitlab"), "{e}");
+        let e = Error::from(StoreError::Expired);
+        assert_eq!(e.code.as_str(), "offer.expired");
     }
 
     #[test]

@@ -130,7 +130,7 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
             .await
             .unwrap(),
         "replace_access_rules" => store.replace_access_rules(sp.id, &[]).await.unwrap(),
-        "write_access" => ignore(store.write_access(&sp, &[]).await.unwrap()),
+        "write_access" => ignore(store.write_access(&sp, &[], &[]).await.unwrap()),
         "change_secret" => ignore(
             store
                 .change_secret(

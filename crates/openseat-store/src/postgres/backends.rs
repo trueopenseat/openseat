@@ -113,7 +113,8 @@ async fn sync_in(
 }
 
 /// The spaces of before the upgrade: with a deployment and no backend. A
-/// space that no account owns is not placed by this release.
+/// space of a galaxy never waits: it was made after the upgrade, and with
+/// a backend once it is deployed.
 const SPACES_WAITING: &str = "SELECT COUNT(*) AS n FROM spaces
      WHERE backend IS NULL
        AND owner_id IS NOT NULL AND galaxy_id IS NULL
@@ -426,7 +427,7 @@ impl BackendRepo for PgStore {
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2). The row decides after it: the first
             // backend recorded stays.
-            tx.guard_personal(sql(super::spaces::LOCK_SPACE).bind(&space))
+            tx.guard_known(sql(super::spaces::LOCK_SPACE).bind(&space))
                 .await?;
             let written = tx
                 .execute(
@@ -460,7 +461,7 @@ impl BackendRepo for PgStore {
             // The space's guard first, as every transaction that writes
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2).
-            tx.guard_personal(sql(super::spaces::LOCK_SPACE).bind(&space))
+            tx.guard_known(sql(super::spaces::LOCK_SPACE).bind(&space))
                 .await?;
             let changed = tx
                 .execute(
@@ -491,7 +492,7 @@ impl BackendRepo for PgStore {
             // space's settings takes it: a deployment's activation, a
             // second move and a delete of the space (which locks the row
             // `FOR UPDATE`) wait for this move, or it for them.
-            tx.guard_personal(sql(super::spaces::LOCK_SPACE).bind(&id))
+            tx.guard_known(sql(super::spaces::LOCK_SPACE).bind(&id))
                 .await?;
             let changed = tx
                 .execute(

@@ -56,6 +56,26 @@ fn space_hub_from(row: &SqliteRow) -> StoreResult<SpaceHub> {
     })
 }
 
+/// The approval of a space's owner ends with its ownership.
+pub(super) async fn end_approval(
+    conn: &mut sqlx::SqliteConnection,
+    space: &str,
+) -> StoreResult<()> {
+    execute(
+        sqlx::query(
+            "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
+            approved_secrets_revision = NULL, approved_by = NULL, approved_version_at = NULL,
+            approved_settings_at = NULL, approved_secrets_at = NULL, approved_backend = NULL,
+            revision = revision + 1
+         WHERE space_id = ?",
+        )
+        .bind(space.to_owned()),
+        &mut *conn,
+    )
+    .await?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub(super) async fn hub_attachments(&self, space: SpaceId) -> StoreResult<Vec<Attachment>> {
         fetch_list(
@@ -88,6 +108,7 @@ impl SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         super::spaces::refuse_elsewhere(&mut tx, &a.space_id.to_string()).await?;
         if a.attached_as == AttachedAs::Owner {
+            super::spaces::refuse_of_a_galaxy(&mut tx, &a.space_id.to_string()).await?;
             // Following and the owner's token do not go together (C14).
             let followed = fetch_opt(
                 sqlx::query("SELECT 1 FROM sources WHERE space_id = ? AND follow = 1")
@@ -186,18 +207,7 @@ impl SqliteStore {
             &mut *tx,
         )
         .await?;
-        execute(
-            sqlx::query(
-                "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
-                approved_secrets_revision = NULL, approved_by = NULL, approved_version_at = NULL,
-                approved_settings_at = NULL, approved_secrets_at = NULL, approved_backend = NULL,
-                revision = revision + 1
-             WHERE space_id = ?",
-            )
-            .bind(space.to_string()),
-            &mut *tx,
-        )
-        .await?;
+        end_approval(&mut tx, &space.to_string()).await?;
         if removed > 0 {
             // The owner's attachments are gone: an attachment changed
             // (stage 5, piece 5.2c2).
@@ -245,29 +255,34 @@ impl SqliteStore {
     }
 
     pub(super) async fn hub_put_grant(&self, g: &Grant) -> StoreResult<()> {
-        let owner = g.owner.stored()?;
-        if g.control_revision.is_some() {
-            return Err(StoreError::Invalid(crate::model::NEWER_VALUE_NOT_WRITTEN));
-        }
+        g.refuse_misplaced_control()?;
+        let (owner, galaxy) = g.owner.columns()?;
+        let (owner_kind, owner_id) = g.owner.recorded()?;
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         super::spaces::refuse_elsewhere(&mut tx, &g.space_id.to_string()).await?;
         // What the viewer agreed to must still hold, in the same
         // transaction: a detach, a disconnect or another account that
-        // came in between leaves no grant behind (B10).
+        // came in between leaves no grant behind (B10), and neither does a
+        // change of who controls the galaxy (GX-62).
         let holds: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM space_integrations si
              JOIN spaces s ON s.id = si.space_id
              JOIN connections c ON c.integration_id = si.integration_id
              WHERE si.space_id = ? AND si.integration_id = ? AND si.attached_as = 'viewer'
-               AND s.owner_id = ? AND c.user_id = ? AND c.state = 'ok'
-               AND c.account_id = ? AND c.granted_scopes = ?",
+               AND c.user_id = ? AND c.state = 'ok'
+               AND c.account_id = ? AND c.granted_scopes = ?
+               AND (s.owner_id = ?
+                    OR EXISTS (SELECT 1 FROM galaxies g
+                        WHERE g.id = s.galaxy_id AND g.id = ? AND g.control_revision = ?))",
         )
         .bind(g.space_id.to_string())
         .bind(g.integration_id.to_string())
-        .bind(&owner)
         .bind(g.user_id.to_string())
         .bind(&g.account_id)
         .bind(serde_json::to_string(&g.granted_scopes).expect("texts serialise"))
+        .bind(owner)
+        .bind(galaxy)
+        .bind(g.control_revision)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_error)?;
@@ -287,9 +302,9 @@ impl SqliteStore {
         execute(
             sqlx::query(
                 "INSERT INTO grants (id, created_at, updated_at, revision, user_id, space_id,
-                    integration_id, account_id, granted_scopes, owner_id, granted_at,
-                    last_used_at)
-                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    integration_id, account_id, granted_scopes, owner_kind, owner_id,
+                    control_revision, granted_at, last_used_at)
+                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(g.id.to_string())
             .bind(g.created_at)
@@ -299,7 +314,9 @@ impl SqliteStore {
             .bind(g.integration_id.to_string())
             .bind(&g.account_id)
             .bind(serde_json::to_string(&g.granted_scopes).expect("texts serialise"))
-            .bind(&owner)
+            .bind(owner_kind)
+            .bind(owner_id)
+            .bind(g.control_revision)
             .bind(g.granted_at)
             .bind(g.last_used_at),
             &mut *tx,
@@ -436,7 +453,9 @@ impl SqliteStore {
         a: &Approved,
         now: Millis,
     ) -> StoreResult<()> {
-        self.refuse_elsewhere(space).await?;
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
+        super::spaces::refuse_of_a_galaxy(&mut tx, &space.to_string()).await?;
         execute(
             sqlx::query(
                 "INSERT INTO space_hub (space_id, updated_at, revision, approved_version_id,
@@ -465,9 +484,9 @@ impl SqliteStore {
             .bind(a.settings_at)
             .bind(a.secrets_at)
             .bind(&a.backend),
-            &self.writer,
+            &mut *tx,
         )
         .await?;
-        Ok(())
+        tx.commit().await.map_err(map_error)
     }
 }

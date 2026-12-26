@@ -7,7 +7,7 @@ use crate::model::{Grant, Owner, Principal};
 use crate::repo::{StoreError, StoreResult};
 use crate::testing_roles::{failed, writing};
 use crate::{DatabaseKind, HubStore};
-use openseat_types::id::{GalaxyId, GalaxyMemberId, GrantId, SpaceId, UserId};
+use openseat_types::id::{GalaxyId, GalaxyMemberId, GrantId, SpaceId, UserId, VolumeId};
 use sqlx::Row;
 use sqlx::error::ErrorKind;
 use std::collections::BTreeMap;
@@ -717,15 +717,16 @@ pub async fn count_raw_members(store: &HubStore, principal: Principal) -> StoreR
     }
 }
 
-/// Stores a volume of the galaxy as raw SQL.
+/// Stores a volume of the galaxy as raw SQL, and answers its id.
 pub async fn insert_raw_volume(
     store: &HubStore,
     galaxy: GalaxyId,
     name: &str,
     state: &str,
     quota: i64,
-) -> StoreResult<()> {
-    let row = openseat_types::id::VolumeId::new().to_string();
+) -> StoreResult<VolumeId> {
+    let id = VolumeId::new();
+    let row = id.to_string();
     match store.pinned() {
         HubStore::Sqlite(s) => sqlx::query(
             "INSERT INTO galaxy_volumes (id, created_at, updated_at, revision, galaxy_id, name,
@@ -757,5 +758,64 @@ pub async fn insert_raw_volume(
         .map(|_| ()),
         HubStore::Following(_) => return Err(PINNED),
     }
+    .map_err(failed)?;
+    Ok(id)
+}
+
+/// Mounts a volume in a space as raw SQL.
+pub async fn insert_raw_mount(
+    store: &HubStore,
+    volume: VolumeId,
+    space: SpaceId,
+    path: &str,
+) -> StoreResult<()> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query(
+            "INSERT INTO volume_mounts (volume_id, space_id, created_at, updated_at, revision,
+                path, read_only)
+             VALUES (?, ?, 0, 0, 1, ?, 0)",
+        )
+        .bind(volume.to_string())
+        .bind(space.to_string())
+        .bind(path)
+        .execute(s.writer_pool())
+        .await
+        .map(|_| ()),
+        HubStore::Postgres(s) => writing(
+            s.pool_for_tests(),
+            sqlx::query(
+                "INSERT INTO volume_mounts (volume_id, space_id, created_at, updated_at,
+                    revision, path, read_only)
+                 VALUES ($1, $2, 0, 0, 1, $3, false)",
+            )
+            .bind(volume.to_string())
+            .bind(space.to_string())
+            .bind(path),
+        )
+        .await
+        .map(|_| ()),
+        HubStore::Following(_) => return Err(PINNED),
+    }
     .map_err(failed)
+}
+
+/// The paths of the mounts that name a space, whether or not it exists.
+pub async fn raw_mounts(store: &HubStore, space: SpaceId) -> StoreResult<Vec<String>> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query_scalar("SELECT path FROM volume_mounts WHERE space_id = ? ORDER BY path")
+                .bind(space.to_string())
+                .fetch_all(s.writer_pool())
+                .await
+                .map_err(failed)
+        }
+        HubStore::Postgres(s) => {
+            sqlx::query_scalar("SELECT path FROM volume_mounts WHERE space_id = $1 ORDER BY path")
+                .bind(space.to_string())
+                .fetch_all(s.pool_for_tests())
+                .await
+                .map_err(failed)
+        }
+        HubStore::Following(_) => Err(PINNED),
+    }
 }

@@ -308,6 +308,7 @@ impl SqliteStore {
             "DELETE FROM grants WHERE user_id = ?",
             "DELETE FROM connections WHERE user_id = ?",
             "DELETE FROM sources WHERE set_by = ?",
+            "DELETE FROM space_offers WHERE to_user = ?",
         ] {
             execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
         }

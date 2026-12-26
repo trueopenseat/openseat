@@ -355,7 +355,7 @@ impl DeploymentRepo for PgStore {
     async fn insert_bundle(&self, bundle: &Bundle) -> StoreResult<()> {
         let space = bundle.space_id.to_string();
         with_retry!(self, "insert_bundle", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             let changed = tx
                 .execute(
                     sql(
@@ -423,7 +423,7 @@ impl DeploymentRepo for PgStore {
         with_retry!(self, "lock_space", |tx| {
             // Of two deployments at once, the second waits here and then
             // sees the first (CR-1: a `NOT EXISTS` alone let both in).
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             let stored = tx
                 .optional(
                     sql(DEPLOYMENT).bind(deployment.id.to_string()),
@@ -796,7 +796,7 @@ impl DeploymentRepo for PgStore {
         with_retry!(self, "insert_version", |tx| {
             // The number is a decision over the space's versions: of two
             // inserts at once, the second waits here and reads the first's.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             if let Some(stored) = tx
                 .optional(sql(VERSION).bind(version.id.to_string()), version_from)
                 .await?
@@ -912,7 +912,7 @@ impl DeploymentRepo for PgStore {
         with_retry!(self, "delete_version", |tx| {
             // Every activation holds this guard, so none can make the
             // version active between the check below and the delete.
-            if !tx.guard_if_personal(sql(LOCK_SPACE).bind(&space)).await? {
+            if !tx.guard_if_known(sql(LOCK_SPACE).bind(&space)).await? {
                 // Kept, as one in use: the clean-up goes on without it.
                 return Err(StoreError::InUse.into());
             }
