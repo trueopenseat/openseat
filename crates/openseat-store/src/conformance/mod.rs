@@ -28,6 +28,7 @@ pub mod saml;
 pub mod schedules;
 pub mod schema;
 pub mod types;
+pub mod volumes;
 
 use crate::model::{
     Address, AuthCode, AuthCodeId, Bundle, Change, ChangeKind, ChangeState, ContentSession,
@@ -80,6 +81,69 @@ where
     Fut: Future<Output = ()> + 'a,
 {
     Box::pin(case(store))
+}
+
+/// The cases of volumes and mounts, for [`run`]. They have a function of
+/// their own, because `run`'s frame grows with every case it names and has
+/// little left of a test thread's stack.
+async fn run_volumes<S, F, Fut>(open: &F)
+where
+    S: Store + Clone + 'static,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    boxed(races::two_writers_at_once_are_one, &open().await).await;
+    boxed(races::a_volume_deleted_while_it_is_mounted, &open().await).await;
+    boxed(races::quotas_together_never_pass_the_bound, &open().await).await;
+    boxed(races::volumes_made_at_once_share_no_group, &open().await).await;
+    boxed(
+        volumes::a_volume_goes_only_through_its_states,
+        &open().await,
+    )
+    .await;
+    boxed(volumes::a_volume_is_held_for_its_time, &open().await).await;
+    boxed(volumes::a_volume_is_stored_as_it_was_asked, &open().await).await;
+    boxed(volumes::bounds_and_room_hold, &open().await).await;
+    boxed(
+        volumes::a_group_and_a_project_are_of_one_volume,
+        &open().await,
+    )
+    .await;
+    boxed(volumes::one_writer_unless_they_are_shared, &open().await).await;
+    boxed(
+        volumes::a_mount_needs_its_galaxy_and_its_backend,
+        &open().await,
+    )
+    .await;
+    boxed(
+        volumes::a_space_has_eight_mounts_at_paths_of_their_own,
+        &open().await,
+    )
+    .await;
+    boxed(volumes::a_volume_in_use_stays, &open().await).await;
+    boxed(volumes::a_hard_quota_is_never_over, &open().await).await;
+    boxed(
+        races::sharing_turned_off_under_a_second_writer,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_volume_restored_at_the_end_of_its_hold,
+        &open().await,
+    )
+    .await;
+    boxed(races::a_mount_under_a_move_of_its_space, &open().await).await;
+    boxed(races::a_mount_under_a_change_of_the_backend, &open().await).await;
+    boxed(
+        volumes::a_volume_is_made_with_the_ids_of_its_kind,
+        &open().await,
+    )
+    .await;
+    boxed(
+        volumes::a_space_with_work_under_way_gets_no_mount,
+        &open().await,
+    )
+    .await;
 }
 
 /// Runs every case, each on a store of its own.
@@ -236,6 +300,7 @@ where
     )
     .await;
     boxed(races::an_offer_is_accepted_once, &open().await).await;
+    Box::pin(run_volumes(&open)).await;
     boxed(roles::a_space_s_access_is_written_together, &open().await).await;
     boxed(crud::groups_and_identities, &open().await).await;
     boxed(crud::groups_of_a_source, &open().await).await;

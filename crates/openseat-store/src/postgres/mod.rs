@@ -53,6 +53,7 @@ mod schema;
 mod sessions;
 mod spaces;
 mod variants;
+mod volumes;
 
 pub use copy::PgImport;
 pub use leases::{

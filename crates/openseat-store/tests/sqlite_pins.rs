@@ -260,7 +260,7 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "src/sqlite/galaxies.rs",
         41,
-        "ee04c77ca533e7d58bd9be84a158b5d43422964dbf6064146839a640fc77bb77",
+        "8ebac50906e362025ff8cac3178c0f4b787f488a2f52c466525d876ace430ae5",
     ),
     (
         "src/sqlite/hooks.rs",
@@ -391,6 +391,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/variants.rs",
         23,
         "431133837a07f0dbedb1336b5c59e190b1eb40cc9b536a985f596a229cb10b2c",
+    ),
+    (
+        "src/sqlite/volumes.rs",
+        17,
+        "786e30af7ef2937f6f525f5ca44eabda8725b5bd5961eedfd121228e164d1f32",
     ),
 ];
 
