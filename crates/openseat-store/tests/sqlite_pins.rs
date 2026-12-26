@@ -214,8 +214,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/accounts.rs",
-        64,
-        "e1d9d8f276e37adb7c5a29c61967cbaab6ad1592264b7a492a758ac1d9a5bcf7",
+        65,
+        "93f67041fd424b6a35ec09d50337ac7c4bebcc3d86410e88f828330ada7e39f7",
     ),
     (
         "src/sqlite/addresses.rs",
@@ -259,8 +259,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/galaxies.rs",
-        28,
-        "88214d0bcc94fcd1dabebee728d5570cd92727a3a707097258d8f61a60d2bcea",
+        40,
+        "efac8dcf940594b86f7cadc9b72ac18959ced927b86ef280db38e41a0fe1a5fd",
     ),
     (
         "src/sqlite/hooks.rs",
@@ -275,7 +275,7 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "src/sqlite/hub_socket.rs",
         26,
-        "c30bc937b6ac29333ba86ef9f70152017fa7aac233d4a48dbdd384119a4e7afe",
+        "df5263710900b4e3371ece34c5006b492a64757bced727ffcae4b10ed60085b8",
     ),
     (
         "src/sqlite/images.rs",
@@ -314,8 +314,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/notify.rs",
-        35,
-        "28ed05aed84ed4a3851e4ba4e923213f88559c6a1f04eef1bf0d0a334b1ef719",
+        34,
+        "9f35f43bccdfec161fb8fd20af8f8c6284c313a11380560abff3dd4a37ee947a",
     ),
     (
         "src/sqlite/placement.rs",
@@ -384,8 +384,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        91,
-        "436d4809c3e5d970b4cc14371fdfcdd17db90e894efbf246a978dfd988214b43",
+        96,
+        "82323a1dc883f84047ab86291dac209ba18b4f2193e7051f09ac8c1b032f052a",
     ),
     (
         "src/sqlite/variants.rs",

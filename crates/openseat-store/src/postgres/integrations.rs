@@ -570,7 +570,7 @@ impl IntegrationRepo for PgStore {
         with_retry!(self, "put_source", |tx| {
             // Following excludes an owner attachment (stage 2b C14): both
             // are decided under the space's guard.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             if s.follow {
                 let owner = tx
                     .optional(
@@ -785,7 +785,7 @@ impl IntegrationRepo for PgStore {
 
     async fn delete_source(&self, space: SpaceId) -> StoreResult<bool> {
         with_retry!(self, "delete_source", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(space.to_string()))
+            tx.guard_known(sql(LOCK_SPACE).bind(space.to_string()))
                 .await?;
             let changed = tx
                 .execute(sql("DELETE FROM sources WHERE space_id = $1").bind(space.to_string()))

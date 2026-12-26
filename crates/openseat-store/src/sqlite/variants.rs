@@ -383,8 +383,8 @@ impl VariantRepo for SqliteStore {
                 super::spaces::space_from,
             )
             .await?
-                // This release clears up no galaxy's space.
-                && row.owner.user().is_some()
+                // Nothing of a space whose owner is not known is cleared up.
+                && row.owner != crate::model::Owner::Unknown
             {
                 record_unrecorded(&mut tx, &row, now).await?;
             }
@@ -409,7 +409,7 @@ impl VariantRepo for SqliteStore {
                 forget(&mut tx, &space, &variant).await?;
                 continue;
             };
-            if row.owner.user().is_none() {
+            if row.owner == crate::model::Owner::Unknown {
                 continue;
             }
             // Back in the settings: what is kept is the variant's again,

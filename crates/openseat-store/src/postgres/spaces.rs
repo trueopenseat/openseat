@@ -15,14 +15,14 @@ use sqlx::postgres::PgRow;
 
 /// The guard of every transaction that reads or writes what a space owns
 /// (kind S): its row, `FOR NO KEY UPDATE`, which does not hold back rows
-/// that refer to it. It answers whether an account owns the space, for the
-/// writes that refuse any other owner (`Tx::guard_personal`).
-pub(crate) const LOCK_SPACE: &str = "SELECT owner_id IS NOT NULL AND galaxy_id IS NULL AS personal
+/// that refer to it. It answers whether an account or a galaxy owns the
+/// space, for the writes that refuse any other owner (`Tx::guard_known`).
+pub(crate) const LOCK_SPACE: &str = "SELECT (owner_id IS NULL) <> (galaxy_id IS NULL) AS known
      FROM spaces WHERE id = $1 FOR NO KEY UPDATE";
 /// The guard of a space deleted (kind P): `FOR UPDATE` also holds back
 /// every new row that would refer to it.
 pub(crate) const LOCK_SPACE_TO_DELETE: &str =
-    "SELECT owner_id IS NOT NULL AND galaxy_id IS NULL AS personal
+    "SELECT (owner_id IS NULL) <> (galaxy_id IS NULL) AS known
      FROM spaces WHERE id = $1 FOR UPDATE";
 /// The compare-and-set of a change of secrets: it raises the space's
 /// revisions and locks its row, which the transaction's guard holds
@@ -69,15 +69,16 @@ const VERSION_OF_SPACE: &str = "SELECT id FROM versions WHERE id = $1 AND space_
 
 /// Every column a space's own row holds, with the pointer to its output.
 const UPDATE_SPACE_AND_OUTPUT: &str = "UPDATE spaces SET updated_at = $1, revision = revision + 1,
-        name = $2, type = $3, kind = $4, title = $5, owner_id = $6, visibility = $7,
-        settings = $8, active_version_id = $9, secrets_revision = $10, node_id = $11,
-        current_output_id = $12
-     WHERE id = $13 AND revision = $14";
+        name = $2, type = $3, kind = $4, title = $5, owner_id = $6, galaxy_id = $7,
+        visibility = $8, settings = $9, active_version_id = $10, secrets_revision = $11,
+        node_id = $12, current_output_id = $13
+     WHERE id = $14 AND revision = $15";
 
 const UPDATE_SPACE: &str = "UPDATE spaces SET updated_at = $1, revision = revision + 1,
-        name = $2, type = $3, kind = $4, title = $5, owner_id = $6, visibility = $7,
-        settings = $8, active_version_id = $9, secrets_revision = $10, node_id = $11
-     WHERE id = $12 AND revision = $13";
+        name = $2, type = $3, kind = $4, title = $5, owner_id = $6, galaxy_id = $7,
+        visibility = $8, settings = $9, active_version_id = $10, secrets_revision = $11,
+        node_id = $12
+     WHERE id = $13 AND revision = $14";
 
 fn visibility_text(v: Visibility) -> &'static str {
     match v {
@@ -206,13 +207,14 @@ pub(super) async fn kept_columns(tx: &mut Tx<'_>, id: SpaceId) -> TxResult<Kept>
 }
 
 /// The compare-and-set of a space's own row and its output pointer, as
-/// an activation writes it. The caller checks the row count.
+/// an activation writes it. The caller checks the row count, and has
+/// refused a move ([`Owner::refuse_move`]).
 pub(super) async fn update_with_output(
     tx: &mut Tx<'_>,
     space: &Space,
     output: Option<String>,
 ) -> TxResult<u64> {
-    let owner = space.owner.stored()?;
+    let (owner, galaxy) = space.owner.columns()?;
     let old = stored_settings(tx, &space.id.to_string()).await?;
     tx.execute(
         sql(UPDATE_SPACE_AND_OUTPUT)
@@ -222,6 +224,7 @@ pub(super) async fn update_with_output(
             .bind(kind_text(space))
             .bind(space.title.clone())
             .bind(owner)
+            .bind(galaxy)
             .bind(visibility_text(space.visibility))
             .bind(settings_json(space, old.as_deref()))
             .bind(space.active_version_id.map(|v| v.to_string()))
@@ -306,12 +309,13 @@ async fn revision_to_delete(tx: &mut Tx<'_>, id: &str, revision: i64) -> TxResul
 /// `update_space_moved`, as SQLite's `update_space_on`.
 pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<Space> {
     let id = space.id.to_string();
-    let owner = space.owner.stored()?;
+    let (owner, galaxy) = space.owner.columns()?;
     // The space as it was, for the variants that leave its settings.
     let before = tx.optional(sql(SPACE).bind(&id), space_from).await?;
     if let Some(before) = &before
         && before.revision == space.revision
     {
+        before.owner.refuse_move(&space.owner)?;
         check_active_version(tx, space, before.active_version_id).await?;
     }
     let old = stored_settings(tx, &id).await?;
@@ -324,6 +328,7 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
                 .bind(kind_text(space))
                 .bind(&space.title)
                 .bind(&owner)
+                .bind(&galaxy)
                 .bind(visibility_text(space.visibility))
                 .bind(settings_json(space, old.as_deref()))
                 .bind(space.active_version_id.map(|v| v.to_string()))
@@ -363,106 +368,144 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
     })
 }
 
+/// What a repeated insert of a space answers, `None` when there is no space
+/// of its id: read after the guard.
+pub(super) async fn inserted_before(
+    tx: &mut Tx<'_>,
+    space: &Space,
+) -> TxResult<Option<StoreResult<()>>> {
+    let id = space.id.to_string();
+    let Some(stored) = tx.optional(sql(SPACE).bind(&id), space_from).await? else {
+        return Ok(None);
+    };
+    // The external number is the store's; a repeat cannot know it.
+    let mut given = space.clone();
+    if let (Some(given), Some(stored)) = (given.external.as_mut(), stored.external.as_ref()) {
+        given.id = stored.id;
+    }
+    Ok(Some(repeated_insert(Some(stored), &given)))
+}
+
+/// Whether the owner has a space with this external name, read under the
+/// owner's guard. A name that is empty is never taken.
+pub(super) async fn refuse_taken_external(
+    tx: &mut Tx<'_>,
+    owner: &Owner,
+    external: Option<&External>,
+) -> TxResult<()> {
+    let Some(external) = external.filter(|external| !external.name.is_empty()) else {
+        return Ok(());
+    };
+    let (owner, galaxy) = owner.columns()?;
+    let taken = tx
+        .optional(
+            sql("SELECT id FROM spaces
+                 WHERE (owner_id = $1 OR galaxy_id = $2) AND external_name = $3")
+            .bind(owner)
+            .bind(galaxy)
+            .bind(external.name.clone()),
+            |_| Ok(()),
+        )
+        .await?;
+    if taken.is_some() {
+        return Err(StoreError::ExternalNameTaken.into());
+    }
+    Ok(())
+}
+
+/// Inserts a space with its generated address, under the guard of its
+/// owner and after [`inserted_before`]. The caller commits, or adds what
+/// belongs to the space first.
+pub(super) async fn insert_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<End<StoreResult<()>>> {
+    let id = space.id.to_string();
+    let (owner, galaxy) = space.owner.columns()?;
+    super::galaxies::refuse_reserved(tx, space.name.as_str()).await?;
+    refuse_taken_external(tx, &space.owner, space.external.as_ref()).await?;
+    let external = match &space.external {
+        None => None,
+        Some(external) => {
+            let number: i64 = tx
+                .one(
+                    sql("UPDATE external_ids SET last = last + 1 WHERE \"only\" = 1
+                         RETURNING last"),
+                    |r| get(r, "last"),
+                )
+                .await?;
+            Some((external.name.clone(), number))
+        }
+    };
+    let changed = tx
+        .execute(
+            sql(
+                "INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind,
+                    title, owner_id, galaxy_id, visibility, settings, active_version_id,
+                    secrets_revision, node_id, external_name, external_id, backend)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, $13, $14, $15,
+                    $16, $17)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(&id)
+            .bind(space.created_at)
+            .bind(space.updated_at)
+            .bind(space.revision)
+            .bind(space.name.as_str())
+            .bind(&space.content_type)
+            .bind(kind_text(space))
+            .bind(&space.title)
+            .bind(owner)
+            .bind(galaxy)
+            .bind(visibility_text(space.visibility))
+            .bind(settings_json(space, None))
+            .bind(space.secrets_revision)
+            .bind(&space.node_id)
+            .bind(external.as_ref().map(|(name, _)| name.clone()))
+            .bind(external.as_ref().map(|(_, number)| *number))
+            .bind(&space.backend),
+        )
+        .await?;
+    if changed == 0 {
+        // Stored by another writer since it was read.
+        let stored = tx.optional(sql(SPACE).bind(&id), space_from).await?;
+        return Ok(End::Rollback(repeated_insert(stored, space)));
+    }
+    // The address made from the name. Its value is unique over all
+    // addresses, so a name that is an alias of another space fails here, and
+    // the space is not inserted either.
+    tx.execute(
+        sql(
+            "INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind, value,
+                is_primary)
+             VALUES ($1, $2, $2, 1, $3, 'generated', $4, true)",
+        )
+        .bind(AddressId::new().to_string())
+        .bind(space.created_at)
+        .bind(&id)
+        .bind(space.name.as_str()),
+    )
+    .await?;
+    super::schedules::sync_schedule(tx, space).await?;
+    Ok(End::Commit(Ok(())))
+}
+
 impl SpaceRepo for PgStore {
     async fn insert_space(&self, space: &Space) -> StoreResult<()> {
         // A version refers to its space, so none can be stored before it.
         if space.active_version_id.is_some() {
             return Err(StoreError::NotFound);
         }
-        let id = space.id.to_string();
-        let owner = space.owner.stored()?;
+        space.owner.columns()?;
+        let Some(owner) = space.owner.user() else {
+            return Err(StoreError::Invalid(crate::model::MOVED_BY_A_MOVE));
+        };
+        let owner = owner.to_string();
         with_retry!(self, "insert_space", |tx| {
             // The owner owns its external names: of two spaces claiming one
             // at once, the second finds the first's (and takes no number).
             tx.guard_row(sql(LOCK_USER).bind(&owner)).await?;
-            if let Some(stored) = tx.optional(sql(SPACE).bind(&id), space_from).await? {
-                // The external number is the store's; a repeat cannot know it.
-                let mut given = space.clone();
-                if let (Some(given), Some(stored)) =
-                    (given.external.as_mut(), stored.external.as_ref())
-                {
-                    given.id = stored.id;
-                }
-                return Ok(End::Rollback(repeated_insert(Some(stored), &given)));
+            if let Some(answer) = inserted_before(tx, space).await? {
+                return Ok(End::Rollback(answer));
             }
-            super::galaxies::refuse_reserved(tx, space.name.as_str()).await?;
-            let external = match &space.external {
-                None => None,
-                Some(external) => {
-                    if !external.name.is_empty() {
-                        let taken = tx
-                            .optional(
-                                sql("SELECT id FROM spaces WHERE owner_id = $1
-                                     AND external_name = $2")
-                                .bind(&owner)
-                                .bind(&external.name),
-                                |_| Ok(()),
-                            )
-                            .await?;
-                        if taken.is_some() {
-                            return Err(StoreError::ExternalNameTaken.into());
-                        }
-                    }
-                    let number: i64 = tx
-                        .one(
-                            sql("UPDATE external_ids SET last = last + 1 WHERE \"only\" = 1
-                                 RETURNING last"),
-                            |r| get(r, "last"),
-                        )
-                        .await?;
-                    Some((external.name.clone(), number))
-                }
-            };
-            let changed = tx
-                .execute(
-                    sql(
-                        "INSERT INTO spaces (id, created_at, updated_at, revision, name, type,
-                            kind, title, owner_id, visibility, settings, active_version_id,
-                            secrets_revision, node_id, external_name, external_id, backend)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13,
-                            $14, $15, $16)
-                         ON CONFLICT (id) DO NOTHING",
-                    )
-                    .bind(&id)
-                    .bind(space.created_at)
-                    .bind(space.updated_at)
-                    .bind(space.revision)
-                    .bind(space.name.as_str())
-                    .bind(&space.content_type)
-                    .bind(kind_text(space))
-                    .bind(&space.title)
-                    .bind(&owner)
-                    .bind(visibility_text(space.visibility))
-                    .bind(settings_json(space, None))
-                    .bind(space.secrets_revision)
-                    .bind(&space.node_id)
-                    .bind(external.as_ref().map(|(name, _)| name.clone()))
-                    .bind(external.as_ref().map(|(_, number)| *number))
-                    .bind(&space.backend),
-                )
-                .await?;
-            if changed == 0 {
-                // Stored by another writer since it was read above.
-                let stored = tx.optional(sql(SPACE).bind(&id), space_from).await?;
-                return Ok(End::Rollback(repeated_insert(stored, space)));
-            }
-            // The address made from the name. Its value is unique over all
-            // addresses, so a name that is an alias of another space fails
-            // here, and the space is not inserted either.
-            tx.execute(
-                sql(
-                    "INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind,
-                        value, is_primary)
-                     VALUES ($1, $2, $2, 1, $3, 'generated', $4, true)",
-                )
-                .bind(AddressId::new().to_string())
-                .bind(space.created_at)
-                .bind(&id)
-                .bind(space.name.as_str()),
-            )
-            .await?;
-            super::schedules::sync_schedule(tx, space).await?;
-            Ok(End::Commit(Ok(())))
+            insert_in(tx, space).await
         })?
     }
 
@@ -489,7 +532,7 @@ impl SpaceRepo for PgStore {
         with_retry!(self, "update_space", |tx| {
             // Every write of the active version is under the space's guard,
             // so that the version checked here is not deleted meanwhile.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             let stored = update_space_in(tx, space).await?;
             // The row is written from what a spec is built: an activation,
             // a change of settings, a new name or type. Its number moves
@@ -512,8 +555,7 @@ impl SpaceRepo for PgStore {
         with_retry!(self, "delete_space", |tx| {
             // The space locked to be deleted: no row that refers to it can
             // be inserted meanwhile.
-            tx.guard_personal(sql(LOCK_SPACE_TO_DELETE).bind(&id))
-                .await?;
+            tx.guard_known(sql(LOCK_SPACE_TO_DELETE).bind(&id)).await?;
             if revision_to_delete(tx, &id, revision).await?.is_none() {
                 return Ok(End::Rollback(()));
             }
@@ -538,6 +580,8 @@ impl SpaceRepo for PgStore {
                 "DELETE FROM foreign_bundles WHERE space_id = $1",
                 "DELETE FROM variant_outputs WHERE space_id = $1",
                 "DELETE FROM variants_gone WHERE space_id = $1",
+                "DELETE FROM space_offers WHERE space_id = $1",
+                "DELETE FROM volume_mounts WHERE space_id = $1",
                 "DELETE FROM spaces WHERE id = $1",
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
@@ -678,11 +722,18 @@ pub(super) fn secret_from(row: &PgRow) -> StoreResult<Secret> {
 }
 
 const PUT_RULE: &str = "INSERT INTO access_rules (id, created_at, space_id, principal_kind,
-        principal_id, role)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     ON CONFLICT (space_id, principal_kind, principal_id) DO UPDATE SET role = EXCLUDED.role";
+        principal_id, role, galaxy_bound)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (space_id, principal_kind, principal_id) DO UPDATE
+        SET role = EXCLUDED.role, galaxy_bound = EXCLUDED.galaxy_bound";
+/// The rules that a list of rules replaces: a bound one stays, and is
+/// replaced only by one that names its principal (DL-12).
+const DELETE_UNBOUND_RULES: &str =
+    "DELETE FROM access_rules WHERE space_id = $1 AND NOT galaxy_bound";
+const DELETE_BOUND_RULE: &str = "DELETE FROM access_rules
+     WHERE space_id = $1 AND principal_kind = $2 AND principal_id = $3 AND galaxy_bound";
 
-fn put_rule(rule: &AccessRule) -> super::Query<'static> {
+pub(super) fn put_rule(rule: &AccessRule) -> super::Query<'static> {
     let (kind, principal) = principal_columns(rule.principal);
     sql(PUT_RULE)
         // Any unique text serves as the row's id; a rule is found by its
@@ -693,6 +744,7 @@ fn put_rule(rule: &AccessRule) -> super::Query<'static> {
         .bind(kind)
         .bind(principal)
         .bind(rule.role.key().map(std::borrow::Cow::into_owned))
+        .bind(rule.galaxy_bound)
 }
 
 /// The keys of the roles an administrator made among these rules.
@@ -709,12 +761,12 @@ fn custom_keys(rules: &[AccessRule]) -> Vec<String> {
     keys
 }
 
-/// A rule whose role this release does not know, or that is bound to a
-/// galaxy, is never written: the second would be stored as unbound, which
-/// gives more.
+/// A rule whose role this release does not know is never written, and one
+/// that is bound to a galaxy not in a list of rules: the store alone binds a
+/// rule, when a space is made in a galaxy or moves into one.
 fn refuse_unknown_rules(rules: &[AccessRule]) -> StoreResult<()> {
     if rules.iter().any(|rule| rule.galaxy_bound) {
-        return Err(StoreError::Invalid(crate::model::NEWER_VALUE_NOT_WRITTEN));
+        return Err(StoreError::Invalid(crate::model::BOUND_NOT_WRITTEN));
     }
     if rules.iter().any(|rule| rule.role == SpaceRole::Unknown) {
         return Err(StoreError::Invalid(crate::model::UNKNOWN_NOT_WRITTEN));
@@ -752,7 +804,7 @@ impl AccessRepo for PgStore {
         with_retry!(self, "put_access_rule", |tx| {
             // The space's guard first, as every write of its rules takes it
             // before the one of the roles.
-            tx.lock_personal(sql(LOCK_SPACE).bind(rule.space_id.to_string()))
+            tx.lock_known(sql(LOCK_SPACE).bind(rule.space_id.to_string()))
                 .await?;
             tx.guard_keys_shared(&[super::roles::ROLES]).await?;
             super::roles::require_custom_role(tx, "space", &custom).await?;
@@ -764,7 +816,7 @@ impl AccessRepo for PgStore {
     async fn delete_access_rule(&self, space: SpaceId, principal: Principal) -> StoreResult<()> {
         let (kind, principal) = principal_columns(principal);
         with_retry!(self, "delete_access_rule", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(space.to_string()))
+            tx.guard_known(sql(LOCK_SPACE).bind(space.to_string()))
                 .await?;
             tx.execute(
                 sql("DELETE FROM access_rules
@@ -788,11 +840,10 @@ impl AccessRepo for PgStore {
         with_retry!(self, "replace_access_rules", |tx| {
             // Two replacements at once end as one of them, never as a
             // mixture.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             tx.lock_keys_shared(&[super::roles::ROLES]).await?;
             super::roles::require_custom_role(tx, "space", &custom).await?;
-            tx.execute(sql("DELETE FROM access_rules WHERE space_id = $1").bind(&id))
-                .await?;
+            tx.execute(sql(DELETE_UNBOUND_RULES).bind(&id)).await?;
             for rule in rules {
                 tx.execute(put_rule(rule)).await?;
             }
@@ -800,7 +851,12 @@ impl AccessRepo for PgStore {
         })
     }
 
-    async fn write_access(&self, space: &Space, rules: &[AccessRule]) -> StoreResult<Space> {
+    async fn write_access(
+        &self,
+        space: &Space,
+        rules: &[AccessRule],
+        end_bound: &[Principal],
+    ) -> StoreResult<Space> {
         refuse_unknown_rules(rules)?;
         if rules.iter().any(|rule| rule.space_id != space.id) {
             return Err(StoreError::Conflict);
@@ -808,12 +864,16 @@ impl AccessRepo for PgStore {
         let id = space.id.to_string();
         let custom = custom_keys(rules);
         with_retry!(self, "write_access", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             tx.lock_keys_shared(&[super::roles::ROLES]).await?;
             super::roles::require_custom_role(tx, "space", &custom).await?;
             let stored = update_space_in(tx, space).await?;
-            tx.execute(sql("DELETE FROM access_rules WHERE space_id = $1").bind(&id))
-                .await?;
+            tx.execute(sql(DELETE_UNBOUND_RULES).bind(&id)).await?;
+            for principal in end_bound {
+                let (kind, principal) = principal_columns(*principal);
+                tx.execute(sql(DELETE_BOUND_RULE).bind(&id).bind(kind).bind(principal))
+                    .await?;
+            }
             for rule in rules {
                 tx.execute(put_rule(rule)).await?;
             }
@@ -905,7 +965,7 @@ impl PgStore {
             // The space's guard first, as every transaction that writes
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2).
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             // The space's own revision rises too, so that a writer holding
             // the space as it was cannot store the old `secrets_revision`
             // again.
@@ -994,6 +1054,22 @@ pub(super) async fn space_exists(tx: &mut Tx<'_>, id: &str) -> TxResult<bool> {
         .is_some())
 }
 
+/// Refuses an act of a space's owner as a person on a space that a galaxy
+/// owns (galaxies, GX-19), under the space's guard. The caller read the
+/// space before it moved.
+pub(super) async fn refuse_of_a_galaxy(tx: &mut Tx<'_>, id: &str) -> TxResult<()> {
+    let owned = tx
+        .optional(
+            sql("SELECT id FROM spaces WHERE id = $1 AND galaxy_id IS NOT NULL").bind(id),
+            |_| Ok(()),
+        )
+        .await?;
+    if owned.is_some() {
+        return Err(StoreError::Conflict.into());
+    }
+    Ok(())
+}
+
 /// Refuses the plain deletion of a space that holds a container-side id
 /// (C132(1)): only a deletion that leaves rows of remains may delete it.
 /// The space's row is held `FOR UPDATE`, and an id is given only under a
@@ -1023,8 +1099,7 @@ pub(crate) async fn delete_cascade_in(
     revision: i64,
     leaving: Option<super::remains::Leaving>,
 ) -> TxResult<bool> {
-    tx.guard_personal(sql(LOCK_SPACE_TO_DELETE).bind(id))
-        .await?;
+    tx.guard_known(sql(LOCK_SPACE_TO_DELETE).bind(id)).await?;
     if revision_to_delete(tx, id, revision).await?.is_none() {
         return Ok(false);
     }
@@ -1066,6 +1141,8 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM versions WHERE space_id = $1",
         "DELETE FROM bundles WHERE space_id = $1",
         "DELETE FROM environments WHERE private_space_id = $1",
+        "DELETE FROM space_offers WHERE space_id = $1",
+        "DELETE FROM volume_mounts WHERE space_id = $1",
         RELEASING,
         "DELETE FROM spaces WHERE id = $1",
     ] {

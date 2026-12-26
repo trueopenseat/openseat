@@ -775,6 +775,7 @@ impl RunRepo for SqliteStore {
         )
         .await?
         .ok_or(StoreError::NotFound)?;
+        before.owner.refuse_move(&space.owner)?;
         super::spaces::check_active_version(&mut tx, space, before.active_version_id).await?;
         if let Some(output) = &output {
             let of_space: Option<i64> =

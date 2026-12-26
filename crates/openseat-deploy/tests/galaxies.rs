@@ -809,13 +809,12 @@ async fn a_firing_stays_due_when_the_space_is_given_away_during_the_look() {
     assert!(hub.events.kinds("schedule.firing").is_empty());
 }
 
-/// A deployment of a space given away before its work began builds
-/// nothing.
+/// A deployment of a space whose owner is no longer known when its work
+/// begins builds nothing: the store refuses the first write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deployment_builds_nothing_when_the_space_is_given_away_before_it() {
+async fn a_deployment_builds_nothing_when_the_owner_is_unknown_before_it() {
     let hub = Hub::new().await;
     let ingest = hub.space("ingest").await;
-    let analytics = hub.newer_galaxy("analytics").await;
     hub.store.hold("update_deployment", 1);
     let begun = hub
         .begin(ingest.id, &fastapi_files(&project("ingest", ""), MAIN_PY))
@@ -824,7 +823,7 @@ async fn a_deployment_builds_nothing_when_the_space_is_given_away_before_it() {
         hub.store.held("update_deployment") == 1
     })
     .await;
-    hub.give(ingest.id, analytics).await;
+    hub.give_to_an_unknown_owner(ingest.id).await;
     hub.store.let_go("update_deployment");
     let ended = hub.finish(begun.id).await;
     assert_eq!(ended.error_code, Some(ErrorCode::NodeSpaceElsewhere));

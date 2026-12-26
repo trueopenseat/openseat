@@ -60,7 +60,7 @@ impl AddressRepo for PgStore {
         with_retry!(self, "insert_address", |tx| {
             // The count against the limit is a decision over the space's
             // addresses.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             let stored = tx
                 .optional(sql(ADDRESS).bind(alias.id.to_string()), address_from)
                 .await?;
@@ -125,7 +125,7 @@ impl AddressRepo for PgStore {
         let space = space.to_string();
         with_retry!(self, "delete_address", |tx| {
             // Which address is primary is a decision over the space's.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             let Some(alias) = tx
                 .optional(
                     sql("SELECT * FROM addresses WHERE space_id = $1 AND value = $2
@@ -172,7 +172,7 @@ impl AddressRepo for PgStore {
     ) -> StoreResult<Option<Address>> {
         let space = space.to_string();
         with_retry!(self, "set_primary_address", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             let Some(address) = tx
                 .optional(
                     sql("SELECT * FROM addresses WHERE space_id = $1 AND value = $2")

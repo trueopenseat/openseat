@@ -179,7 +179,7 @@ impl ScheduleRepo for PgStore {
     ) -> StoreResult<Option<ScheduleRow>> {
         let space = space.to_string();
         with_retry!(self, "set_schedule_paused", |tx| {
-            tx.guard_personal(sql(super::spaces::LOCK_SPACE).bind(&space))
+            tx.guard_known(sql(super::spaces::LOCK_SPACE).bind(&space))
                 .await?;
             tx.execute(
                 sql(

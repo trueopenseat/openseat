@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hooks::{NotifyCap, NotifyOn, NotifySuspended};
-use openseat_types::id::{DeliveryId, SpaceId};
+use openseat_types::id::{DeliveryId, GalaxyId, SpaceId};
 
 /// A notification of `space`, as it is first set by its owner.
 pub fn notify_of(space: &Space, by: &User) -> SpaceNotify {
@@ -1454,4 +1454,73 @@ pub async fn an_end_written_by_a_sweep_is_told_once<S: Store>(store: &S) {
     a.unwrap();
     b.unwrap();
     assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 2);
+}
+
+/// The spaces of one galaxy share the owner's cap, as those of one account
+/// do; another owner's rows do not count, not even those of an owner of
+/// another kind with the same id.
+pub async fn the_notifications_cap_counts_per_galaxy<S: Store>(store: &S) {
+    use super::{galaxy, galaxy_member};
+    use crate::model::Principal;
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    // The id of the account and of the galaxy are the same text.
+    let mut analytics = galaxy("analytics");
+    analytics.id = GalaxyId::from_uuid(ada.id.as_uuid());
+    let finance = galaxy("finance");
+    for made in [&analytics, &finance] {
+        let first = galaxy_member(made, Principal::User(ada.id), "owner");
+        store.insert_galaxy(made, &first, 9).await.unwrap();
+    }
+    let mut spaces = Vec::new();
+    for (name, owner) in [
+        ("g1", Owner::Galaxy(analytics.id)),
+        ("g2", Owner::Galaxy(analytics.id)),
+        ("f1", Owner::Galaxy(finance.id)),
+        ("a1", Owner::User(ada.id)),
+    ] {
+        let made = Space {
+            owner,
+            ..space(name, &ada)
+        };
+        match owner {
+            Owner::User(_) => store.insert_space(&made).await.unwrap(),
+            _ => store.insert_space_in_galaxy(&made, ada.id).await.unwrap(),
+        }
+        let put = store
+            .put_notify(&notify_of(&made, &ada), 0, NotifyWait::Keep)
+            .await
+            .unwrap();
+        assert_eq!(put.owner, owner);
+        assert_eq!(store.notify(made.id).await.unwrap(), Some(put));
+        spaces.push(made.id);
+    }
+    let caps = NotifyCaps {
+        space: 10,
+        dead_space: 1,
+        owner: 3,
+        hub: 100,
+    };
+    let mut at = T0;
+    let mut write = async |space| {
+        at += 1;
+        let out = store
+            .enqueue_notify(space, "run.ended", "{}", at, &caps)
+            .await
+            .unwrap();
+        assert!(out.written);
+        out.dropped
+    };
+    let [g1, g2, f1, a1] = spaces[..] else {
+        panic!("four spaces")
+    };
+    for space in [g1, g1, g2, f1, f1, f1, a1, a1, a1] {
+        assert_eq!(write(space).await, []);
+    }
+    assert_eq!(write(g2).await, [(g1, NotifyCap::Owner)]);
+    assert_eq!(write(a1).await, [(a1, NotifyCap::Owner)]);
+    assert_eq!(write(f1).await, [(f1, NotifyCap::Owner)]);
+    for (space, rows) in [(g1, 1), (g2, 2), (f1, 3), (a1, 3)] {
+        assert_eq!(store.notify_rows(space).await.unwrap().len(), rows);
+    }
 }

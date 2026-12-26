@@ -14,6 +14,8 @@ use openseat_types::project::Visibility;
 use openseat_types::settings::SpaceSettings;
 use sqlx::sqlite::SqliteRow;
 
+pub(super) const SPACE: &str = "SELECT * FROM spaces WHERE id = ?";
+
 fn visibility_text(v: Visibility) -> &'static str {
     match v {
         Visibility::Private => "private",
@@ -111,7 +113,7 @@ pub(super) async fn kept_columns(
     })
 }
 
-/// Refuses a write on a space whose stored owner is no account (galaxies,
+/// Refuses a write on a space whose stored owner is not known (galaxies,
 /// DL-4), in the write's own transaction. A space that is not there is the
 /// write's to answer.
 pub(super) async fn refuse_elsewhere(
@@ -125,8 +127,8 @@ pub(super) async fn refuse_elsewhere(
     }
 }
 
-/// Whether a space's stored owner is no account; false for a space that is
-/// not there.
+/// Whether a space's stored owner is neither an account nor a galaxy, or
+/// both; false for a space that is not there.
 pub(super) async fn owned_elsewhere(
     conn: &mut sqlx::SqliteConnection,
     space: &str,
@@ -137,7 +139,7 @@ pub(super) async fn owned_elsewhere(
         owner_from,
     )
     .await?;
-    Ok(owner.is_some_and(|owner| owner.user().is_none()))
+    Ok(owner == Some(Owner::Unknown))
 }
 
 /// The settings to store for `space`: its own, and the fields of the
@@ -160,12 +162,13 @@ pub(super) async fn stored_settings(
 }
 
 /// The update of every column a space's own row holds, with the pointer
-/// to its output: the caller binds the output, the id and the revision.
+/// to its output: the caller binds the output, the id and the revision, and
+/// has refused a move ([`Owner::refuse_move`]).
 pub(super) fn update_query(space: &Space, settings: String) -> StoreResult<super::Query<'static>> {
-    let owner = space.owner.stored()?;
+    let (owner, galaxy) = space.owner.columns()?;
     Ok(sqlx::query(
         "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
-            kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
+            kind = ?, title = ?, owner_id = ?, galaxy_id = ?, visibility = ?, settings = ?,
             active_version_id = ?, secrets_revision = ?, node_id = ?, current_output_id = ?
          WHERE id = ? AND revision = ?",
     )
@@ -175,6 +178,7 @@ pub(super) fn update_query(space: &Space, settings: String) -> StoreResult<super
     .bind(kind_text(space))
     .bind(space.title.clone())
     .bind(owner)
+    .bind(galaxy)
     .bind(visibility_text(space.visibility))
     .bind(settings)
     .bind(space.active_version_id.map(|v| v.to_string()))
@@ -220,7 +224,7 @@ impl SqliteStore {
         tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
         space: &Space,
     ) -> StoreResult<Space> {
-        let owner = space.owner.stored()?;
+        let (owner, galaxy) = space.owner.columns()?;
         // The space as it was, for the variants that leave its settings.
         let before = fetch_opt(
             sqlx::query("SELECT * FROM spaces WHERE id = ?").bind(space.id.to_string()),
@@ -231,12 +235,13 @@ impl SqliteStore {
         if let Some(before) = &before
             && before.revision == space.revision
         {
+            before.owner.refuse_move(&space.owner)?;
             check_active_version(tx, space, before.active_version_id).await?;
         }
         let old = stored_settings(tx, &space.id.to_string()).await?;
         let done = sqlx::query(
             "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
-                kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
+                kind = ?, title = ?, owner_id = ?, galaxy_id = ?, visibility = ?, settings = ?,
                 active_version_id = ?, secrets_revision = ?, node_id = ?
              WHERE id = ? AND revision = ?",
         )
@@ -246,6 +251,7 @@ impl SqliteStore {
         .bind(kind_text(space))
         .bind(&space.title)
         .bind(owner)
+        .bind(galaxy)
         .bind(visibility_text(space.visibility))
         .bind(settings_json(space, old.as_deref()))
         .bind(space.active_version_id.map(|v| v.to_string()))
@@ -291,64 +297,79 @@ impl SqliteStore {
     }
 }
 
-impl SpaceRepo for SqliteStore {
-    async fn insert_space(&self, space: &Space) -> StoreResult<()> {
-        // A version refers to its space, so none can be stored before it.
-        if space.active_version_id.is_some() {
-            return Err(StoreError::NotFound);
-        }
-        let owner = space.owner.stored()?;
-        let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM spaces WHERE id = ?")
-            .bind(space.id.to_string())
-            .fetch_optional(&mut *tx)
+/// What a repeated insert of a space answers, `None` when there is no space
+/// of its id: read in the transaction of the insert.
+pub(super) async fn inserted_before(
+    conn: &mut sqlx::SqliteConnection,
+    space: &Space,
+) -> StoreResult<Option<StoreResult<()>>> {
+    let stored = fetch_opt(
+        sqlx::query(SPACE).bind(space.id.to_string()),
+        &mut *conn,
+        space_from,
+    )
+    .await?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    // The external number is the store's; a repeat cannot know it.
+    let mut given = space.clone();
+    if let (Some(given), Some(stored)) = (given.external.as_mut(), stored.external.as_ref()) {
+        given.id = stored.id;
+    }
+    Ok(Some(repeated_insert(Some(stored), &given)))
+}
+
+/// Whether the owner has a space with this external name. A name that is
+/// empty is never taken.
+pub(super) async fn refuse_taken_external(
+    conn: &mut sqlx::SqliteConnection,
+    owner: &Owner,
+    external: Option<&External>,
+) -> StoreResult<()> {
+    let Some(external) = external.filter(|external| !external.name.is_empty()) else {
+        return Ok(());
+    };
+    let (owner, galaxy) = owner.columns()?;
+    let taken: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM spaces WHERE (owner_id = ? OR galaxy_id = ?) AND external_name = ?",
+    )
+    .bind(owner)
+    .bind(galaxy)
+    .bind(&external.name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_error)?;
+    match taken {
+        Some(_) => Err(StoreError::ExternalNameTaken),
+        None => Ok(()),
+    }
+}
+
+/// Inserts a space with its generated address, after [`inserted_before`].
+/// The caller commits, or adds what belongs to the space first.
+pub(super) async fn insert_on(conn: &mut sqlx::SqliteConnection, space: &Space) -> StoreResult<()> {
+    let (owner, galaxy) = space.owner.columns()?;
+    super::galaxies::refuse_reserved(&mut *conn, space.name.as_str()).await?;
+    refuse_taken_external(&mut *conn, &space.owner, space.external.as_ref()).await?;
+    let external = match &space.external {
+        None => None,
+        Some(external) => {
+            let id: i64 = sqlx::query_scalar(
+                "UPDATE external_ids SET last = last + 1 WHERE only = 1 RETURNING last",
+            )
+            .fetch_one(&mut *conn)
             .await
             .map_err(map_error)?;
-        if stored.is_some() {
-            drop(tx);
-            let stored = self.space_on(&self.writer, space.id).await?;
-            // The external number is the store's; a repeat cannot know it.
-            let mut given = space.clone();
-            if let (Some(given), Some(stored)) = (
-                given.external.as_mut(),
-                stored.as_ref().and_then(|s| s.external.as_ref()),
-            ) {
-                given.id = stored.id;
-            }
-            return repeated_insert(stored, &given);
+            Some((external.name.clone(), id))
         }
-        super::galaxies::refuse_reserved(&mut tx, space.name.as_str()).await?;
-        let external = match &space.external {
-            None => None,
-            Some(external) => {
-                if !external.name.is_empty() {
-                    let taken: Option<i64> = sqlx::query_scalar(
-                        "SELECT 1 FROM spaces WHERE owner_id = ? AND external_name = ?",
-                    )
-                    .bind(&owner)
-                    .bind(&external.name)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(map_error)?;
-                    if taken.is_some() {
-                        return Err(StoreError::ExternalNameTaken);
-                    }
-                }
-                let id: i64 = sqlx::query_scalar(
-                    "UPDATE external_ids SET last = last + 1 WHERE only = 1 RETURNING last",
-                )
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(map_error)?;
-                Some((external.name.clone(), id))
-            }
-        };
-        let done = sqlx::query(
+    };
+    execute(
+        sqlx::query(
             "INSERT INTO spaces (id, created_at, updated_at, revision, name, type, kind, title,
-                owner_id, visibility, settings, active_version_id, secrets_revision, node_id,
-                external_name, external_id, backend)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (id) DO NOTHING",
+                owner_id, galaxy_id, visibility, settings, active_version_id, secrets_revision,
+                node_id, external_name, external_id, backend)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(space.id.to_string())
         .bind(space.created_at)
@@ -358,7 +379,8 @@ impl SpaceRepo for SqliteStore {
         .bind(&space.content_type)
         .bind(kind_text(space))
         .bind(&space.title)
-        .bind(&owner)
+        .bind(owner)
+        .bind(galaxy)
         .bind(visibility_text(space.visibility))
         .bind(settings_json(space, None))
         .bind(space.active_version_id.map(|v| v.to_string()))
@@ -366,32 +388,45 @@ impl SpaceRepo for SqliteStore {
         .bind(&space.node_id)
         .bind(external.as_ref().map(|(name, _)| name.clone()))
         .bind(external.as_ref().map(|(_, id)| *id))
-        .bind(&space.backend)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_error)?;
-        if done.rows_affected() == 0 {
-            drop(tx);
-            return repeated_insert(self.space_on(&self.writer, space.id).await?, space);
-        }
-        // The address made from the name. Its value is unique over all
-        // addresses, so a name that is an alias of another space fails
-        // here, and the space is not inserted either.
-        execute(
-            sqlx::query(
-                "INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind,
-                    value, is_primary)
-                 VALUES (?, ?, ?, 1, ?, 'generated', ?, 1)",
-            )
-            .bind(AddressId::new().to_string())
-            .bind(space.created_at)
-            .bind(space.created_at)
-            .bind(space.id.to_string())
-            .bind(space.name.as_str()),
-            &mut *tx,
+        .bind(&space.backend),
+        &mut *conn,
+    )
+    .await?;
+    // The address made from the name. Its value is unique over all
+    // addresses, so a name that is an alias of another space fails here, and
+    // the space is not inserted either.
+    execute(
+        sqlx::query(
+            "INSERT INTO addresses (id, created_at, updated_at, revision, space_id, kind,
+                value, is_primary)
+             VALUES (?, ?, ?, 1, ?, 'generated', ?, 1)",
         )
-        .await?;
-        super::schedules::sync_schedule(&mut tx, space).await?;
+        .bind(AddressId::new().to_string())
+        .bind(space.created_at)
+        .bind(space.created_at)
+        .bind(space.id.to_string())
+        .bind(space.name.as_str()),
+        &mut *conn,
+    )
+    .await?;
+    super::schedules::sync_schedule(conn, space).await
+}
+
+impl SpaceRepo for SqliteStore {
+    async fn insert_space(&self, space: &Space) -> StoreResult<()> {
+        // A version refers to its space, so none can be stored before it.
+        if space.active_version_id.is_some() {
+            return Err(StoreError::NotFound);
+        }
+        space.owner.columns()?;
+        if space.owner.user().is_none() {
+            return Err(StoreError::Invalid(crate::model::MOVED_BY_A_MOVE));
+        }
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if let Some(answer) = inserted_before(&mut tx, space).await? {
+            return answer;
+        }
+        insert_on(&mut tx, space).await?;
         tx.commit().await.map_err(map_error)
     }
 
@@ -475,6 +510,8 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM foreign_bundles WHERE space_id = ?",
             "DELETE FROM variant_outputs WHERE space_id = ?",
             "DELETE FROM variants_gone WHERE space_id = ?",
+            "DELETE FROM space_offers WHERE space_id = ?",
+            "DELETE FROM volume_mounts WHERE space_id = ?",
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -674,6 +711,25 @@ async fn space_exists(conn: &mut sqlx::SqliteConnection, space: SpaceId) -> Stor
     Ok(found.is_some())
 }
 
+/// Refuses an act of a space's owner as a person on a space that a galaxy
+/// owns (galaxies, GX-19), in the act's transaction. The caller read the
+/// space before it moved.
+pub(super) async fn refuse_of_a_galaxy(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> StoreResult<()> {
+    let owned: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM spaces WHERE id = ? AND galaxy_id IS NOT NULL")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_error)?;
+    match owned {
+        Some(_) => Err(StoreError::Conflict),
+        None => Ok(()),
+    }
+}
+
 /// Refuses the plain deletion of a space that holds a container-side id
 /// (C132(1)): only a deletion that leaves rows of remains may delete it.
 async fn refuse_held_uid(conn: &mut sqlx::SqliteConnection, space: &str) -> StoreResult<()> {
@@ -754,11 +810,18 @@ fn secret_from(row: &SqliteRow) -> StoreResult<Secret> {
 }
 
 const PUT_RULE: &str = "INSERT INTO access_rules (id, created_at, space_id, principal_kind,
-        principal_id, role)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT (space_id, principal_kind, principal_id) DO UPDATE SET role = excluded.role";
+        principal_id, role, galaxy_bound)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (space_id, principal_kind, principal_id) DO UPDATE
+        SET role = excluded.role, galaxy_bound = excluded.galaxy_bound";
+/// The rules that a list of rules replaces: a bound one stays, and is
+/// replaced only by one that names its principal (DL-12).
+const DELETE_UNBOUND_RULES: &str =
+    "DELETE FROM access_rules WHERE space_id = ? AND galaxy_bound = 0";
+const DELETE_BOUND_RULE: &str = "DELETE FROM access_rules
+     WHERE space_id = ? AND principal_kind = ? AND principal_id = ? AND galaxy_bound = 1";
 
-fn put_rule(rule: &AccessRule) -> super::Query<'static> {
+pub(super) fn put_rule(rule: &AccessRule) -> super::Query<'static> {
     let (kind, principal) = principal_columns(rule.principal);
     sqlx::query(PUT_RULE)
         // Any unique text serves as the row's id; a rule is found by its
@@ -769,6 +832,7 @@ fn put_rule(rule: &AccessRule) -> super::Query<'static> {
         .bind(kind)
         .bind(principal)
         .bind(rule.role.key().map(std::borrow::Cow::into_owned))
+        .bind(rule.galaxy_bound)
 }
 
 /// The keys of the roles an administrator made among these rules.
@@ -785,12 +849,12 @@ fn custom_keys(rules: &[AccessRule]) -> Vec<String> {
     keys
 }
 
-/// A rule whose role this release does not know, or that is bound to a
-/// galaxy, is never written: the second would be stored as unbound, which
-/// gives more.
+/// A rule whose role this release does not know is never written, and one
+/// that is bound to a galaxy not in a list of rules: the store alone binds a
+/// rule, when a space is made in a galaxy or moves into one.
 fn refuse_unknown_rules(rules: &[AccessRule]) -> StoreResult<()> {
     if rules.iter().any(|rule| rule.galaxy_bound) {
-        return Err(StoreError::Invalid(crate::model::NEWER_VALUE_NOT_WRITTEN));
+        return Err(StoreError::Invalid(crate::model::BOUND_NOT_WRITTEN));
     }
     if rules.iter().any(|rule| rule.role == SpaceRole::Unknown) {
         return Err(StoreError::Invalid(crate::model::UNKNOWN_NOT_WRITTEN));
@@ -865,7 +929,7 @@ impl AccessRepo for SqliteStore {
         refuse_elsewhere(&mut tx, &space.to_string()).await?;
         super::roles::require_custom_role(&mut tx, "space", &custom).await?;
         execute(
-            sqlx::query("DELETE FROM access_rules WHERE space_id = ?").bind(space.to_string()),
+            sqlx::query(DELETE_UNBOUND_RULES).bind(space.to_string()),
             &mut *tx,
         )
         .await?;
@@ -875,7 +939,12 @@ impl AccessRepo for SqliteStore {
         tx.commit().await.map_err(map_error)
     }
 
-    async fn write_access(&self, space: &Space, rules: &[AccessRule]) -> StoreResult<Space> {
+    async fn write_access(
+        &self,
+        space: &Space,
+        rules: &[AccessRule],
+        end_bound: &[Principal],
+    ) -> StoreResult<Space> {
         refuse_unknown_rules(rules)?;
         if rules.iter().any(|rule| rule.space_id != space.id) {
             return Err(StoreError::Conflict);
@@ -886,11 +955,18 @@ impl AccessRepo for SqliteStore {
         refuse_elsewhere(&mut tx, &id).await?;
         super::roles::require_custom_role(&mut tx, "space", &custom).await?;
         let stored = self.update_space_on(&mut tx, space).await?;
-        execute(
-            sqlx::query("DELETE FROM access_rules WHERE space_id = ?").bind(&id),
-            &mut *tx,
-        )
-        .await?;
+        execute(sqlx::query(DELETE_UNBOUND_RULES).bind(&id), &mut *tx).await?;
+        for principal in end_bound {
+            let (kind, principal) = principal_columns(*principal);
+            execute(
+                sqlx::query(DELETE_BOUND_RULE)
+                    .bind(&id)
+                    .bind(kind)
+                    .bind(principal),
+                &mut *tx,
+            )
+            .await?;
+        }
         for rule in rules {
             execute(put_rule(rule), &mut *tx).await?;
         }
@@ -964,8 +1040,8 @@ impl AccessRepo for SqliteStore {
 
 impl SqliteStore {
     /// [`refuse_elsewhere`] for a write that is one statement on the
-    /// writer. One process has the file, and it gives no space to a galaxy,
-    /// so nothing changes the owner between the two.
+    /// writer. One process has the file, and it makes no owner unknown, so
+    /// what is asked here holds for the write after it.
     pub(super) async fn refuse_elsewhere(&self, space: SpaceId) -> StoreResult<()> {
         let mut conn = self.writer.acquire().await.map_err(map_error)?;
         refuse_elsewhere(&mut conn, &space.to_string()).await
@@ -1168,6 +1244,8 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM versions WHERE space_id = ?",
         "DELETE FROM bundles WHERE space_id = ?",
         "DELETE FROM environments WHERE private_space_id = ?",
+        "DELETE FROM space_offers WHERE space_id = ?",
+        "DELETE FROM volume_mounts WHERE space_id = ?",
         RELEASING,
         "DELETE FROM spaces WHERE id = ?",
     ] {

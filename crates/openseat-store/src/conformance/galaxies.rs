@@ -1,7 +1,7 @@
 //! The schema of galaxies (§11 of the design of galaxies): the upgrade to
 //! it, what the store reads of a galaxy's rows, and that it writes nothing
-//! yet of a space whose owner is no account; and the galaxies, their
-//! members and their roles.
+//! of a space whose owner it does not know; the galaxies, their members and
+//! their roles; and the spaces that a galaxy owns, their moves and offers.
 //!
 //! The cases write rows by raw SQL, so they take a [`HubStore`] and need
 //! the feature `testing`.
@@ -13,19 +13,21 @@ use super::{
 };
 use crate::HubStore;
 use crate::model::{
-    AccessRule, Approved, External, ForeignBundle, Galaxy, GalaxyMember, Grant, HookRotation,
-    Integration, NEWER_VALUE_NOT_WRITTEN, NotifyCaps, NotifyWait, Output, Owner, Principal,
-    RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceRole, User,
-    Version, note_unknown_owner,
+    AccessRule, Approved, BOUND_NOT_WRITTEN, External, ForeignBundle, Galaxy, GalaxyMember, Grant,
+    HookRotation, Integration, Millis, MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS,
+    Output, Owner, Principal, RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook,
+    SpaceKind, SpaceOffer, SpaceRole, User, Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
 use crate::testing_roles;
 use openseat_types::api::galaxies::GalaxyCounts;
+use openseat_types::api::hooks::NotifySuspended;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::event::Event;
-use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, UserId};
+use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, SpaceId, UserId};
 use openseat_types::permissions::{Perm, PermSet, RoleKind};
+use openseat_types::project::Visibility;
 use sqlx::error::ErrorKind;
 
 const ELSEWHERE: StoreError = StoreError::SpaceElsewhere;
@@ -128,6 +130,8 @@ fn secret() -> SecretChange {
 /// Everything the writes below could change of a space, as text.
 async fn everything(store: &HubStore, of: &Full) -> String {
     let id = of.space.id;
+    let mut grants = store.grants_of_user(of.owner.id).await.unwrap();
+    grants.retain(|grant| grant.space_id == id);
     format!(
         "{:#?}",
         (
@@ -136,7 +140,7 @@ async fn everything(store: &HubStore, of: &Full) -> String {
             store.list_secrets(id).await.unwrap(),
             store.space_hub(id).await.unwrap(),
             store.attachments(id).await.unwrap(),
-            store.grants_of_user(of.owner.id).await.unwrap(),
+            grants,
             store.addresses_of_space(id).await.unwrap(),
             store.source(id).await.unwrap(),
             store.notify(id).await.unwrap(),
@@ -161,16 +165,20 @@ fn refusal<T>(answer: StoreResult<T>) -> Option<StoreError> {
     answer.err()
 }
 
-/// Every write that refuses a space whose owner is no account, called on
-/// `of` as a caller that takes `ada` for its owner would: the store decides
-/// by the row. The deletions come last.
-async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<StoreError>)> {
+/// Every write that refuses a space whose owner this release does not know,
+/// called on `of` as a caller that takes `owner` for its owner would: the
+/// store decides by the row. The deletions come last.
+async fn every_write(
+    store: &HubStore,
+    of: &Full,
+    owner: Owner,
+) -> Vec<(&'static str, Option<StoreError>)> {
     let id = of.space.id;
     let ada = &of.owner;
-    // As it was before it was given away, at the revision it has now.
+    // As the caller knows it, at the revision it has now.
     let fresh = || async {
         let mut now = store.space(id).await.unwrap().unwrap();
-        now.owner = Owner::User(ada.id);
+        now.owner = owner;
         now.updated_at = T0 + 50;
         now
     };
@@ -186,7 +194,7 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
     write!("update_space", store.update_space(&now));
     write!(
         "write_access",
-        store.write_access(&fresh().await, std::slice::from_ref(&to_ada))
+        store.write_access(&fresh().await, std::slice::from_ref(&to_ada), &[])
     );
     write!(
         "replace_access_rules",
@@ -219,14 +227,12 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
     write!("set_approved", store.set_approved(id, &approved, T0 + 3));
     write!(
         "put_grant",
-        store.put_grant(&grant_of(
-            ada,
-            &Space {
-                owner: Owner::User(ada.id),
-                ..of.space.clone()
-            },
-            &of.integration
-        ))
+        store.put_grant(&Grant {
+            // A galaxy that raw SQL made is at control revision 1.
+            control_revision: matches!(owner, Owner::Galaxy(_)).then_some(1),
+            owner,
+            ..grant_of(ada, &of.space, &of.integration)
+        })
     );
     write!(
         "put_attachment",
@@ -338,7 +344,7 @@ async fn every_write(store: &HubStore, of: &Full) -> Vec<(&'static str, Option<S
         store.put_mail_settings(&super::mail::settings(id, ada.id, &["owner"], &[]), 0)
     );
     let mut notify = super::notify::notify_of(&of.space, ada);
-    notify.owner = Owner::User(ada.id);
+    notify.owner = owner;
     write!("put_notify", store.put_notify(&notify, 1, NotifyWait::Keep));
     write!(
         "enqueue_notify_test",
@@ -661,10 +667,10 @@ pub async fn a_handle_open_before_the_change_reads_after_it(store: &HubStore) {
     assert_eq!((after.1, after.2, after.3), (before.1, before.2, before.3));
 }
 
-/// No write of this release changes a space whose stored owner is no
-/// account (DL-4), whatever owner the caller believes in: a galaxy's, or
-/// one it does not know. A personal space beside it is written as ever.
-pub async fn this_release_writes_no_row_of_a_galaxys_space(store: &HubStore) {
+/// No write changes a space whose stored owner this release does not know
+/// (DL-4), whatever owner the caller believes in. A galaxy's space is
+/// written as a personal one is, but for the acts of an owner as a person.
+pub async fn no_write_changes_a_space_of_an_unknown_owner(store: &HubStore) {
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
     let ingest = full(store, &ada, "ingest").await;
@@ -683,21 +689,72 @@ pub async fn this_release_writes_no_row_of_a_galaxys_space(store: &HubStore) {
     testing_galaxies::write_owners(store, odd.space.id, None, None)
         .await
         .unwrap();
-    for given in [&ingest, &odd] {
-        let before = everything(store, given).await;
+    let mover = [
+        "move_space into a galaxy",
+        "move_space by an offer",
+        "put_offer",
+        "delete_offer",
+    ];
+    let (of_ada, of_analytics) = (Owner::User(ada.id), Owner::Galaxy(analytics));
+    for believed in [of_ada, of_analytics] {
+        let before = everything(store, &odd).await;
         let mut let_through = Vec::new();
-        for (name, refused) in every_write(store, given).await {
+        for (name, refused) in every_write(store, &odd, believed).await {
             if refused != Some(ELSEWHERE) {
                 let_through.push((name, refused));
             }
         }
-        assert_eq!(let_through, [], "written on {}", given.space.name);
-        assert_eq!(everything(store, given).await, before);
+        let is = store.space(odd.space.id).await.unwrap().unwrap().revision;
+        for (name, refused) in [
+            (
+                mover[0],
+                refusal(
+                    store
+                        .move_space(odd.space.id, is, MoveTo::Galaxy(analytics), T0)
+                        .await,
+                ),
+            ),
+            (
+                mover[1],
+                refusal(
+                    store
+                        .move_space(odd.space.id, is, MoveTo::Offered(ada.id), T0)
+                        .await,
+                ),
+            ),
+            (
+                mover[2],
+                refusal(
+                    store
+                        .put_offer(&offer_of(&odd.space, ada.id, ada.id, T0))
+                        .await,
+                ),
+            ),
+            (mover[3], refusal(store.delete_offer(odd.space.id).await)),
+        ] {
+            if refused != Some(ELSEWHERE) {
+                let_through.push((name, refused));
+            }
+        }
+        assert_eq!(let_through, [], "written for {believed:?}");
+        assert_eq!(everything(store, &odd).await, before);
     }
-    let written = every_write(store, &sales).await;
-    for (name, refused) in &written {
-        assert_ne!(refused, &Some(ELSEWHERE), "{name} on a personal space");
+    let mut written = every_write(store, &sales, of_ada).await;
+    let of_a_galaxy = every_write(store, &ingest, of_analytics).await;
+    let mut differ = Vec::new();
+    for ((name, personal), (_, galaxys)) in written.iter().zip(&of_a_galaxy) {
+        assert_ne!(personal, &Some(ELSEWHERE), "{name} on a personal space");
+        if personal != galaxys {
+            differ.push((*name, personal.clone(), galaxys.clone()));
+        }
     }
+    let refused = |name| (name, None, Some(StoreError::Conflict));
+    assert_eq!(differ, [refused("set_approved"), refused("put_attachment")]);
+    written.extend([
+        ("move_space", None),
+        ("put_offer", None),
+        ("delete_offer", None),
+    ]);
     let called: Vec<&str> = written.iter().map(|(name, _)| *name).collect();
     every_write_method_is_decided_on(&called);
 }
@@ -761,7 +818,7 @@ pub async fn hub_wide_deletes_reach_a_galaxys_space(store: &HubStore) {
 const NOT_REFUSED: &[(&str, &[&str])] = &[
     (
         "leaves such a space as it is and answers no error: tested by \
-         `the_clean_up_leaves_a_galaxys_space`",
+         `the_clean_up_leaves_a_space_of_an_unknown_owner`",
         &[
             "purge_gone_variants",
             "prune_runs",
@@ -778,7 +835,10 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "record_backends_at_start",
         ],
     ),
-    ("makes a personal space only", &["insert_space"]),
+    (
+        "makes a space, and knows its owner",
+        &["insert_space", "insert_space_in_galaxy"],
+    ),
     (
         "the store does not ask who owns the space; the deployer does, and does not call it \
          for such a space: tested by openseat-deploy's `tests/galaxies.rs`, \
@@ -1072,17 +1132,18 @@ async fn given_away(store: &HubStore, space: &Space) -> GalaxyId {
     analytics
 }
 
-/// The hourly clean-up takes nothing of a space no account owns, and meets
-/// no error that it would report each time; it goes on with the others.
-pub async fn the_clean_up_leaves_a_galaxys_space(store: &HubStore) {
+/// The hourly clean-up takes nothing of a space whose owner is not known, and
+/// meets no error that it would report each time; it goes on with the others,
+/// those of a galaxy too.
+pub async fn the_clean_up_leaves_a_space_of_an_unknown_owner(store: &HubStore) {
     use crate::model::VARIANT_KEPT_MS;
     use openseat_types::api::runs::RunState;
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
-    // `ingest` and `sales` have a variant that is recorded as gone; `odd`
-    // has one that a Hub before the seven days left, with no record.
+    // All but `odd` have a variant that is recorded as gone; `odd` has one
+    // that a Hub before the seven days left, with no record.
     let mut spaces = Vec::new();
-    for name in ["ingest", "sales", "odd"] {
+    for name in ["ingest", "sales", "board", "odd"] {
         let of = full(store, &ada, name).await;
         // A version without a run, and a run without an output.
         let files = bundle(&of.space, &format!("sha256:2-{name}"));
@@ -1114,25 +1175,31 @@ pub async fn the_clean_up_leaves_a_galaxys_space(store: &HubStore) {
         of_variants.push((output, mail));
     }
     for (n, (output, mail)) in of_variants.iter().enumerate() {
-        if n < 2 {
+        if n < 3 {
             store.insert_output(output).await.unwrap();
             store.put_mail_settings(mail, 0).await.unwrap();
         }
     }
     let gone_at = T0 + 10;
     assert_eq!(store.purge_gone_variants(gone_at).await.unwrap(), []);
-    store.insert_output(&of_variants[2].0).await.unwrap();
-    store.put_mail_settings(&of_variants[2].1, 0).await.unwrap();
+    store.insert_output(&of_variants[3].0).await.unwrap();
+    store.put_mail_settings(&of_variants[3].1, 0).await.unwrap();
 
-    let (ingest, sales, odd) = (&spaces[0], &spaces[1], &spaces[2]);
-    given_away(store, &ingest.0.space).await;
+    let [ingest, sales, board, odd] = &spaces[..] else {
+        panic!("four spaces")
+    };
+    // `ingest` has both owners, `odd` has none, and `board` is a galaxy's.
+    let analytics = given_away(store, &board.0.space).await;
+    testing_galaxies::write_owners(store, ingest.0.space.id, Some(ada.id), Some(analytics))
+        .await
+        .unwrap();
     testing_galaxies::write_owners(store, odd.0.space.id, None, None)
         .await
         .unwrap();
     for (of, _, _) in [ingest, odd] {
-        assert_ne!(
+        assert_eq!(
             store.space(of.space.id).await.unwrap().unwrap().owner,
-            Owner::User(ada.id)
+            Owner::Unknown
         );
     }
     let kept = || async {
@@ -1153,9 +1220,11 @@ pub async fn the_clean_up_leaves_a_galaxys_space(store: &HubStore) {
         .purge_gone_variants(gone_at + VARIANT_KEPT_MS)
         .await
         .unwrap();
-    assert_eq!(purged.len(), 1);
-    assert_eq!(purged[0].space_id, sales.0.space.id);
-    assert_eq!(purged[0].outputs, [of_variants[1].0.id]);
+    assert_eq!(purged.len(), 2);
+    for (n, of) in [(1, &sales.0), (2, &board.0)] {
+        let one = purged.iter().find(|p| p.space_id == of.space.id).unwrap();
+        assert_eq!(one.outputs, [of_variants[n].0.id]);
+    }
     for (of, spare, _) in [ingest, odd] {
         // As one in use, which the clean-up goes past: `Ok` would have it
         // remove the files.
@@ -1171,13 +1240,14 @@ pub async fn the_clean_up_leaves_a_galaxys_space(store: &HubStore) {
     }
     assert_eq!(kept().await, before);
 
-    let (of, spare, bare) = sales;
-    store.delete_version(spare.id, T0 + 20).await.unwrap();
-    assert_eq!(store.version(spare.id).await.unwrap(), None);
-    store.delete_output(of.output.id).await.unwrap();
-    assert_eq!(store.output(of.output.id).await.unwrap(), None);
-    let pruned = store.prune_runs(of.space.id, 0, T0 + 20).await.unwrap();
-    assert!(pruned.contains(&bare.id));
+    for (of, spare, bare) in [sales, board] {
+        store.delete_version(spare.id, T0 + 20).await.unwrap();
+        assert_eq!(store.version(spare.id).await.unwrap(), None);
+        store.delete_output(of.output.id).await.unwrap();
+        assert_eq!(store.output(of.output.id).await.unwrap(), None);
+        let pruned = store.prune_runs(of.space.id, 0, T0 + 20).await.unwrap();
+        assert!(pruned.contains(&bare.id));
+    }
 }
 
 /// What gives the rows of before the upgrade a backend neither counts nor
@@ -1337,41 +1407,44 @@ pub async fn a_role_a_galaxy_names_is_in_use_and_a_replaced_one_keeps_the_bond(s
     );
 }
 
-/// The notification of a personal space whose recorded owner is another
-/// kind is not written over: this release would record an account.
-pub async fn a_notification_recorded_for_another_owner_is_not_written(store: &HubStore) {
+/// The notification of a space whose recorded owner is of an unknown kind is
+/// not written over: what that kind means for it is not known.
+pub async fn a_notification_recorded_for_an_unknown_owner_is_not_written(store: &HubStore) {
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
     let sales = full(store, &ada, "sales").await;
     let id = sales.space.id;
     let mut wanted = super::notify::notify_of(&sales.space, &ada);
-    for kind in ["galaxy", UNKNOWN_KIND] {
-        testing_galaxies::write_owner_kind(store, OwnerKindAt::Notify(id), kind)
-            .await
-            .unwrap();
-        let before = store.notify(id).await.unwrap().unwrap();
-        wanted.revision = before.revision;
-        assert_eq!(
-            store
-                .put_notify(&wanted, before.revision, NotifyWait::Keep)
-                .await,
-            Err(ELSEWHERE)
-        );
-        assert_eq!(store.notify(id).await.unwrap(), Some(before));
-    }
-    testing_galaxies::write_owner_kind(store, OwnerKindAt::Notify(id), "user")
+    testing_galaxies::write_owner_kind(store, OwnerKindAt::Notify(id), UNKNOWN_KIND)
         .await
         .unwrap();
-    store
+    let before = store.notify(id).await.unwrap().unwrap();
+    wanted.revision = before.revision;
+    assert_eq!(
+        store
+            .put_notify(&wanted, before.revision, NotifyWait::Keep)
+            .await,
+        Err(ELSEWHERE)
+    );
+    assert_eq!(store.notify(id).await.unwrap(), Some(before));
+    // A galaxy that had the space is a former owner, as an account is: the
+    // whole owner is written over.
+    testing_galaxies::write_owner_kind(store, OwnerKindAt::Notify(id), "galaxy")
+        .await
+        .unwrap();
+    let put = store
         .put_notify(&wanted, wanted.revision, NotifyWait::Keep)
         .await
         .unwrap();
+    assert_eq!(put.owner, Owner::User(ada.id));
+    assert_eq!(store.notify(id).await.unwrap(), Some(put));
 }
 
-/// A value this release does not write is refused, not dropped: a rule that
-/// lost its bond would give more than was meant (review of A1).
-pub async fn a_value_of_a_newer_release_is_refused_and_not_dropped<S: Store>(store: &S) {
-    let refused = StoreError::Invalid(NEWER_VALUE_NOT_WRITTEN);
+/// A bound rule in a list of rules, and a control revision for a grant of an
+/// account's space, are refused, not dropped: a rule that lost its bond would
+/// give more than was meant (review of A1).
+pub async fn a_bond_or_a_control_revision_out_of_place_is_refused<S: Store>(store: &S) {
+    let refused = StoreError::Invalid(BOUND_NOT_WRITTEN);
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
     let sales = space("sales", &ada);
@@ -1393,7 +1466,7 @@ pub async fn a_value_of_a_newer_release_is_refused_and_not_dropped<S: Store>(sto
         Err(refused.clone())
     );
     assert_eq!(
-        store.write_access(&sales, &both).await,
+        store.write_access(&sales, &both, &[]).await,
         Err(refused.clone())
     );
     assert_eq!(store.list_access_rules(sales.id).await.unwrap(), [kept]);
@@ -1414,7 +1487,8 @@ pub async fn a_value_of_a_newer_release_is_refused_and_not_dropped<S: Store>(sto
         control_revision: Some(1),
         ..plain.clone()
     };
-    assert_eq!(store.put_grant(&numbered).await, Err(refused));
+    let answer = store.put_grant(&numbered).await;
+    assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
     assert_eq!(store.grants_of_user(ada.id).await.unwrap(), []);
     store.put_grant(&plain).await.unwrap();
 }
@@ -2552,4 +2626,901 @@ pub async fn a_member_changes_at_the_revision_read(store: &HubStore) {
     }
     assert_eq!(remove(last).await, Ok(true));
     assert!(put("member", 0).await.unwrap() > last);
+}
+
+/// A space of the galaxy, not stored.
+fn space_in(of: &Galaxy, name: &str) -> Space {
+    Space {
+        owner: Owner::Galaxy(of.id),
+        ..space(name, &user("nobody"))
+    }
+}
+
+/// The galaxy `analytics` with this first owner and this `max_spaces`.
+async fn bounded(store: &HubStore, owner: UserId, max: u32) -> Galaxy {
+    let made = galaxy_of(store, "analytics", Principal::User(owner)).await;
+    let mut to = made.clone();
+    to.bounds.max_spaces = max;
+    store.update_galaxy(&to).await.unwrap()
+}
+
+fn offer_of(space: &Space, to: UserId, by: UserId, at: Millis) -> SpaceOffer {
+    SpaceOffer {
+        space_id: space.id,
+        created_at: at,
+        updated_at: at,
+        revision: 1,
+        to_user: to,
+        by_user: by,
+        expires_at: at + OFFER_LASTS_MS,
+    }
+}
+
+fn bound_rule(space: &Space, user: UserId, at: Millis) -> AccessRule {
+    AccessRule {
+        created_at: at,
+        galaxy_bound: true,
+        ..rule(space, Principal::User(user), SpaceRole::Collaborator)
+    }
+}
+
+fn item(name: &str) -> Option<External> {
+    Some(External {
+        name: name.to_owned(),
+        id: 0,
+    })
+}
+
+/// A space made in a galaxy is stored with its address and its creator's
+/// bound rule, or nothing of it is.
+pub async fn a_space_is_made_in_a_galaxy(store: &HubStore) {
+    let (gown, gpub) = (user("gown"), user("gpub"));
+    for u in [&gown, &gpub] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = bounded(store, gown.id, 2).await;
+    let finance = galaxy_of(store, "finance", Principal::User(gown.id)).await;
+    let ingest = Space {
+        external: item("Report"),
+        ..space_in(&analytics, "ingest")
+    };
+    // Twice: the second is the first again, and is not refused at the bound.
+    let other = space_in(&analytics, "board");
+    store.insert_space_in_galaxy(&other, gown.id).await.unwrap();
+    for _ in 0..2 {
+        store
+            .insert_space_in_galaxy(&ingest, gpub.id)
+            .await
+            .unwrap();
+    }
+    let stored = store.space(ingest.id).await.unwrap().unwrap();
+    let number = stored.external.as_ref().unwrap().id;
+    assert!(number > 0);
+    assert_eq!(
+        stored,
+        Space {
+            external: Some(External {
+                name: "Report".to_owned(),
+                id: number
+            }),
+            ..ingest.clone()
+        }
+    );
+    assert_eq!(
+        store.list_access_rules(ingest.id).await.unwrap(),
+        [bound_rule(&ingest, gpub.id, T0)]
+    );
+    let addresses = store.addresses_of_space(ingest.id).await.unwrap();
+    assert_eq!(addresses.len(), 1);
+    assert_eq!(addresses[0].value, "ingest");
+    assert_eq!(store.galaxy_counts(analytics.id).await.unwrap().spaces, 2);
+
+    // Each refusal, and nothing stored for it.
+    let gone = galaxy("gone");
+    let personal = space("mine", &gpub);
+    let unknown = Space {
+        owner: Owner::Unknown,
+        ..space("odd", &gpub)
+    };
+    let twice = Space {
+        external: item("Report"),
+        ..space_in(&finance, "one")
+    };
+    // A Connect name is one owner's: finance and an account have theirs.
+    store.insert_space_in_galaxy(&twice, gpub.id).await.unwrap();
+    let of_gpub = Space {
+        external: item("Report"),
+        ..space("two", &gpub)
+    };
+    store.insert_space(&of_gpub).await.unwrap();
+    let again = Space {
+        external: item("Report"),
+        ..space_in(&finance, "three")
+    };
+    let nobody = UserId::new();
+    for (refused, creator, why) in [
+        (space_in(&gone, "a"), gpub.id, StoreError::NotFound),
+        (space_in(&finance, "b"), nobody, StoreError::NotFound),
+        (again, gpub.id, StoreError::ExternalNameTaken),
+        (space_in(&finance, "ingest"), gpub.id, StoreError::NameTaken),
+        // The addresses of a galaxy's spaces begin so, in its own too.
+        (
+            space_in(&finance, "finance--c"),
+            gpub.id,
+            StoreError::AddressTaken,
+        ),
+        (
+            space_in(&finance, "analytics--c"),
+            gpub.id,
+            StoreError::AddressTaken,
+        ),
+    ] {
+        let name = refused.name.clone();
+        let answer = store.insert_space_in_galaxy(&refused, creator).await;
+        assert_eq!(answer, Err(why), "{name}");
+        assert_eq!(store.space(refused.id).await.unwrap(), None, "{name}");
+        assert_eq!(store.list_access_rules(refused.id).await.unwrap(), []);
+    }
+    for refused in [personal, unknown] {
+        let answer = store.insert_space_in_galaxy(&refused, gpub.id).await;
+        assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+        assert_eq!(store.space(refused.id).await.unwrap(), None);
+    }
+    assert_eq!(store.galaxy_counts(finance.id).await.unwrap().spaces, 1);
+}
+
+/// What the move test looks at beside [`everything`].
+async fn of_a_move(store: &HubStore, of: &Full) -> String {
+    let id = of.space.id;
+    format!(
+        "{}\n{:?}",
+        everything(store, of).await,
+        (
+            store.notify_rows(id).await.unwrap(),
+            store.offer(id).await.unwrap(),
+            testing_galaxies::raw_mounts(store, id).await.unwrap(),
+        )
+    )
+}
+
+/// The approval of its owner, and a message that waits, for a space made by
+/// [`full`], and what is approved.
+async fn approved_and_waiting(store: &HubStore, of: &Full, by: UserId) {
+    let id = of.space.id;
+    let approved = Approved {
+        settings: Some("digest".to_owned()),
+        by: Some(by),
+        backend: Some("containers".to_owned()),
+        ..Approved::default()
+    };
+    store.set_approved(id, &approved, T0).await.unwrap();
+    waiting(store, id).await;
+}
+
+async fn waiting(store: &HubStore, space: SpaceId) {
+    let put = store
+        .enqueue_notify(space, "run.ended", "{}", T0, &NotifyCaps::STANDARD)
+        .await
+        .unwrap();
+    assert!(put.written);
+}
+
+async fn wanted(store: &HubStore, space: SpaceId) -> i64 {
+    store.wanted_of(&[space]).await.unwrap()[0].1
+}
+
+/// A space moves into a galaxy and out by an offer: what was given or
+/// approved under the former owner ends, in one transaction with the owner.
+pub async fn a_space_moves_in_and_out(store: &HubStore) {
+    let (ada, gown, bob) = (user("ada"), user("gown"), user("bob"));
+    for u in [&ada, &gown, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(gown.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let beside = full(store, &ada, "beside").await;
+    let id = sales.space.id;
+    approved_and_waiting(store, &sales, ada.id).await;
+    let kept = rule(&sales.space, Principal::User(bob.id), SpaceRole::Viewer);
+    store.put_access_rule(&kept).await.unwrap();
+    let (is, others) = (sales.space.revision, everything(store, &beside).await);
+
+    let before = of_a_move(store, &sales).await;
+    let into = MoveTo::Galaxy(analytics.id);
+    for wrong in [is - 1, is + 1] {
+        assert_eq!(
+            store.move_space(id, wrong, into, T0 + 9).await,
+            Err(StoreError::Conflict)
+        );
+    }
+    assert_eq!(of_a_move(store, &sales).await, before);
+
+    // In. The former owner had a rule of its own, which gives less.
+    let was_wanted = wanted(store, id).await;
+    let moved = store.move_space(id, is, into, T0 + 9).await.unwrap();
+    let now = Space {
+        owner: Owner::Galaxy(analytics.id),
+        revision: is + 1,
+        updated_at: T0 + 9,
+        ..sales.space.clone()
+    };
+    assert_eq!(
+        moved,
+        MovedSpace {
+            space: now.clone(),
+            from: Owner::User(ada.id),
+            ended_grants: 1,
+            ended_mounts: Vec::new(),
+        }
+    );
+    assert_eq!(store.space(id).await.unwrap(), Some(now.clone()));
+    let mut rules = store.list_access_rules(id).await.unwrap();
+    rules.sort_by_key(|r| r.galaxy_bound);
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0], kept);
+    assert_eq!(
+        (rules[1].principal, rules[1].role, rules[1].galaxy_bound),
+        (Principal::User(ada.id), SpaceRole::Collaborator, true)
+    );
+    let ended = |space| {
+        let store = &store;
+        async move {
+            let hub = store.space_hub(space).await.unwrap();
+            assert_eq!(hub.approved, Approved::default());
+            let notify = store.notify(space).await.unwrap().unwrap();
+            assert_eq!(notify.suspended, Some(NotifySuspended::OwnerChanged));
+            assert_eq!(store.notify_rows(space).await.unwrap(), []);
+        }
+    };
+    ended(id).await;
+    let left = store.grants_of_user(ada.id).await.unwrap();
+    assert_eq!(left.len(), 1, "the grant for the other space stays");
+    assert_eq!(left[0].space_id, beside.space.id);
+    assert!(wanted(store, id).await > was_wanted);
+    assert_eq!(store.attachments(id).await.unwrap().len(), 1);
+
+    // It is the galaxy's now: a volume, a notification and a consent of its
+    // own.
+    let data = testing_galaxies::insert_raw_volume(store, analytics.id, "data", "ready", 40)
+        .await
+        .unwrap();
+    testing_galaxies::insert_raw_mount(store, data, id, "/data")
+        .await
+        .unwrap();
+    let set = store.notify(id).await.unwrap().unwrap();
+    let again = super::notify::notify_of(&now, &gown);
+    store
+        .put_notify(&again, set.revision, NotifyWait::Reset)
+        .await
+        .unwrap();
+    waiting(store, id).await;
+    let grant = Grant {
+        control_revision: Some(control(store, &analytics).await),
+        ..grant_of(&ada, &now, &sales.integration)
+    };
+    store.put_grant(&grant).await.unwrap();
+
+    // Out, by an offer.
+    let offered = offer_of(&now, bob.id, gown.id, T0 + 20);
+    store.put_offer(&offered).await.unwrap();
+    let before = of_a_move(store, &sales).await;
+    let out = MoveTo::Offered(bob.id);
+    assert_eq!(
+        store.move_space(id, now.revision + 1, out, T0 + 30).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(of_a_move(store, &sales).await, before);
+    let was_wanted = wanted(store, id).await;
+    let moved = store
+        .move_space(id, now.revision, out, T0 + 30)
+        .await
+        .unwrap();
+    let then = Space {
+        owner: Owner::User(bob.id),
+        revision: now.revision + 1,
+        updated_at: T0 + 30,
+        ..now.clone()
+    };
+    assert_eq!(
+        moved,
+        MovedSpace {
+            space: then.clone(),
+            from: Owner::Galaxy(analytics.id),
+            ended_grants: 1,
+            ended_mounts: vec![data],
+        }
+    );
+    assert_eq!(store.space(id).await.unwrap(), Some(then));
+    assert_eq!(store.list_access_rules(id).await.unwrap(), [kept]);
+    ended(id).await;
+    assert_eq!(store.grants_of_user(ada.id).await.unwrap(), left);
+    assert_eq!(store.offer(id).await.unwrap(), None);
+    let mounts = testing_galaxies::raw_mounts(store, id).await.unwrap();
+    assert!(mounts.is_empty(), "{mounts:?}");
+    let counts = store.galaxy_counts(analytics.id).await.unwrap();
+    assert_eq!((counts.spaces, counts.volumes), (0, 1));
+    assert!(wanted(store, id).await > was_wanted);
+    // Accepted once: the offer went with the move.
+    assert_eq!(
+        store
+            .move_space(id, now.revision + 1, out, T0 + 31)
+            .await
+            .unwrap_err(),
+        StoreError::NotFound
+    );
+    assert_eq!(everything(store, &beside).await, others);
+}
+
+/// What else refuses a move, each with every row as it was.
+pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let finance = galaxy_of(store, "finance", Principal::User(ada.id)).await;
+    let (sales, odd) = (
+        full(store, &ada, "sales").await,
+        full(store, &ada, "odd").await,
+    );
+    let read = |id| async move { store.space(id).await.unwrap().unwrap() };
+    let nowhere = MoveTo::Galaxy(GalaxyId::new());
+    let into = MoveTo::Galaxy(analytics.id);
+    let is = sales.space.revision;
+    let before = of_a_move(store, &sales).await;
+    // Nobody offers what an account owns: whoever asks finds no offer.
+    for (to, why) in [
+        (nowhere, StoreError::NotFound),
+        (MoveTo::Offered(bob.id), StoreError::NotFound),
+        (MoveTo::Offered(ada.id), StoreError::NotFound),
+    ] {
+        assert_eq!(
+            store.move_space(sales.space.id, is, to, T0 + 9).await,
+            Err(why)
+        );
+    }
+    // A galaxy that is not there is told before a change of the space.
+    assert_eq!(
+        store
+            .move_space(sales.space.id, is + 1, nowhere, T0 + 9)
+            .await,
+        Err(StoreError::NotFound)
+    );
+    let offer = offer_of(&sales.space, bob.id, ada.id, T0);
+    assert_eq!(store.put_offer(&offer).await, Err(StoreError::Conflict));
+    assert_eq!(of_a_move(store, &sales).await, before);
+    assert_eq!(
+        store.move_space(SpaceId::new(), 1, into, T0).await,
+        Err(StoreError::NotFound)
+    );
+    testing_galaxies::write_owners(store, odd.space.id, None, None)
+        .await
+        .unwrap();
+    let before = of_a_move(store, &odd).await;
+    for to in [into, MoveTo::Offered(ada.id)] {
+        assert_eq!(
+            store
+                .move_space(odd.space.id, odd.space.revision, to, T0 + 9)
+                .await,
+            Err(ELSEWHERE)
+        );
+    }
+    let offer = offer_of(&odd.space, bob.id, ada.id, T0);
+    assert_eq!(store.put_offer(&offer).await, Err(ELSEWHERE));
+    assert_eq!(of_a_move(store, &odd).await, before);
+
+    // From one galaxy to another it goes by an account.
+    let ingest = space_in(&analytics, "ingest");
+    store.insert_space_in_galaxy(&ingest, ada.id).await.unwrap();
+    for to in [analytics.id, finance.id] {
+        let answer = store
+            .move_space(ingest.id, 1, MoveTo::Galaxy(to), T0 + 9)
+            .await;
+        assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+    }
+    assert_eq!(read(ingest.id).await, ingest);
+
+    // The Connect name is taken in the galaxy, then by the account.
+    let named = |name: &str, owner| Space {
+        external: item("Report"),
+        owner,
+        ..space(name, &ada)
+    };
+    let theirs = named("theirs", Owner::Galaxy(analytics.id));
+    let mine = named("mine", Owner::User(bob.id));
+    store.insert_space_in_galaxy(&theirs, ada.id).await.unwrap();
+    store.insert_space(&mine).await.unwrap();
+    assert_eq!(
+        store.move_space(mine.id, 1, into, T0 + 9).await,
+        Err(StoreError::ExternalNameTaken)
+    );
+    assert_eq!(read(mine.id).await.owner, Owner::User(bob.id));
+    let offer = offer_of(&theirs, bob.id, ada.id, T0);
+    store.put_offer(&offer).await.unwrap();
+    assert_eq!(
+        store
+            .move_space(theirs.id, 1, MoveTo::Offered(bob.id), T0 + 9)
+            .await,
+        Err(StoreError::ExternalNameTaken)
+    );
+    assert_eq!(read(theirs.id).await.owner, Owner::Galaxy(analytics.id));
+    assert_eq!(store.offer(theirs.id).await.unwrap(), Some(offer));
+    // Another galaxy has no such name.
+    store
+        .move_space(mine.id, 1, MoveTo::Galaxy(finance.id), T0 + 9)
+        .await
+        .unwrap();
+    store
+        .move_space(theirs.id, 1, MoveTo::Offered(bob.id), T0 + 9)
+        .await
+        .unwrap();
+}
+
+/// A space stays where it is while a deployment of it is under way, in
+/// whatever state, and moves once that is over, however it ended.
+pub async fn a_deployment_under_way_stops_a_move(store: &HubStore) {
+    use crate::model::DeploymentState::{
+        Activating, Cancelled, Converting, Failed, Planning, Queued, Restoring, Starting, Succeeded,
+    };
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    let files = store.list_bundles(id).await.unwrap().remove(0);
+    let going = [
+        Queued, Converting, Planning, Restoring, Starting, Activating,
+    ];
+    let moves = [
+        (MoveTo::Galaxy(analytics.id), Succeeded),
+        (MoveTo::Offered(bob.id), Failed),
+        (MoveTo::Galaxy(analytics.id), Cancelled),
+    ];
+    for (to, end) in moves {
+        let is = store.space(id).await.unwrap().unwrap().revision;
+        if to == MoveTo::Offered(bob.id) {
+            let offer = offer_of(&sales.space, bob.id, ada.id, T0);
+            store.put_offer(&offer).await.unwrap();
+        }
+        let mut now = deployment(&files, &ada);
+        store.lock_space(&now).await.unwrap();
+        // The deployment changed nothing of the space's own row.
+        assert_eq!(store.space(id).await.unwrap().unwrap().revision, is);
+        for state in going {
+            let was = std::mem::replace(&mut now.state, state);
+            if was != state {
+                now = store.update_deployment(&now, was).await.unwrap();
+            }
+            let before = of_a_move(store, &sales).await;
+            assert_eq!(
+                store.move_space(id, is, to, T0 + 9).await,
+                Err(StoreError::InProgress),
+                "{to:?} {state:?}"
+            );
+            assert_eq!(of_a_move(store, &sales).await, before);
+        }
+        now.state = end;
+        now.finished_at = Some(T0 + 8);
+        store.update_deployment(&now, Activating).await.unwrap();
+        store.move_space(id, is, to, T0 + 9).await.unwrap();
+    }
+}
+
+/// A space with an integration attached as its owner stays where it is: the
+/// refusal names each by its name, and nothing changes.
+pub async fn an_owner_attachment_stops_a_move_in(store: &HubStore) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    let into = MoveTo::Galaxy(analytics.id);
+    let mut attached = Vec::new();
+    for name in ["gitlab", "github"] {
+        let service = integration(name);
+        store.insert_integration(&service).await.unwrap();
+        store
+            .put_attachment(&attachment_of(
+                &sales.space,
+                &service,
+                AttachedAs::Owner,
+                &ada,
+            ))
+            .await
+            .unwrap();
+        attached.push((service.id, name));
+    }
+    let before = of_a_move(store, &sales).await;
+    for names in [&["github", "gitlab"][..], &["github"]] {
+        let names = names.iter().map(|name| (*name).to_owned()).collect();
+        let is = store.space(id).await.unwrap().unwrap().revision;
+        assert_eq!(
+            store.move_space(id, is, into, T0 + 9).await,
+            Err(StoreError::OwnerAttachments(names))
+        );
+        if attached.len() == 2 {
+            assert_eq!(of_a_move(store, &sales).await, before);
+        }
+        let (gone, _) = attached.remove(0);
+        store.delete_attachment(id, gone).await.unwrap();
+    }
+    let is = store.space(id).await.unwrap().unwrap().revision;
+    store.move_space(id, is, into, T0 + 9).await.unwrap();
+}
+
+/// What only an account does is not stored for a space of a galaxy: an
+/// integration attached as the owner, and the owner's approval (GX-19). A
+/// caller who read the space before it moved is told that it changed.
+pub async fn a_galaxys_space_has_no_owners_act(store: &HubStore) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    store
+        .move_space(
+            id,
+            sales.space.revision,
+            MoveTo::Galaxy(analytics.id),
+            T0 + 9,
+        )
+        .await
+        .unwrap();
+    let before = of_a_move(store, &sales).await;
+    let approved = Approved {
+        by: Some(ada.id),
+        ..Approved::default()
+    };
+    assert_eq!(
+        store.set_approved(id, &approved, T0 + 10).await,
+        Err(StoreError::Conflict)
+    );
+    let attached = |way| attachment_of(&sales.space, &sales.integration, way, &ada);
+    assert_eq!(
+        store.put_attachment(&attached(AttachedAs::Owner)).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(of_a_move(store, &sales).await, before);
+    store
+        .put_attachment(&attached(AttachedAs::Viewer))
+        .await
+        .unwrap();
+}
+
+/// An offer is for one account, once and for seven days.
+pub async fn an_offer_ends(store: &HubStore) {
+    let (gown, bob, eve) = (user("gown"), user("bob"), user("eve"));
+    for u in [&gown, &bob, &eve] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(gown.id)).await;
+    let ingest = space_in(&analytics, "ingest");
+    store
+        .insert_space_in_galaxy(&ingest, gown.id)
+        .await
+        .unwrap();
+    let id = ingest.id;
+    let accept = |by: UserId, at| store.move_space(id, 1, MoveTo::Offered(by), at);
+    assert_eq!(store.offer(id).await.unwrap(), None);
+    assert_eq!(store.delete_offer(id).await.unwrap(), None);
+    assert_eq!(accept(bob.id, T0).await, Err(StoreError::NotFound));
+
+    let first = offer_of(&ingest, bob.id, gown.id, T0);
+    assert_eq!(first.expires_at, T0 + 7 * 24 * 60 * 60 * 1000);
+    for _ in 0..2 {
+        store.put_offer(&first).await.unwrap();
+    }
+    assert_eq!(store.offer(id).await.unwrap(), Some(first.clone()));
+    let last = first.expires_at - 1;
+    // Live, for one account.
+    for to in [&bob, &eve] {
+        let second = offer_of(&ingest, to.id, gown.id, last);
+        assert_eq!(store.put_offer(&second).await, Err(StoreError::Conflict));
+    }
+    assert_eq!(accept(eve.id, T0 + 1).await, Err(StoreError::NotFound));
+    let of = |user: &User, now| {
+        let id = user.id;
+        async move { store.offers_to(id, now).await.unwrap() }
+    };
+    assert_eq!(of(&bob, last).await, std::slice::from_ref(&first));
+    assert_eq!(of(&eve, last).await, []);
+    // Past its time: for its account alone, and it is there to be shown.
+    for now in [first.expires_at, first.expires_at + 5] {
+        assert_eq!(accept(bob.id, now).await, Err(StoreError::Expired));
+        assert_eq!(accept(eve.id, now).await, Err(StoreError::NotFound));
+        assert_eq!(of(&bob, now).await, []);
+    }
+    assert_eq!(store.offer(id).await.unwrap(), Some(first.clone()));
+    let read = store.space(id).await.unwrap();
+    assert_eq!(read, Some(ingest.clone()));
+    // Then another takes its place.
+    let second = offer_of(&ingest, eve.id, gown.id, first.expires_at);
+    store.put_offer(&second).await.unwrap();
+    assert_eq!(store.offer(id).await.unwrap(), Some(second.clone()));
+    assert_eq!(store.delete_offer(id).await.unwrap(), Some(second.clone()));
+    assert_eq!(store.offer(id).await.unwrap(), None);
+    assert_eq!(
+        accept(eve.id, second.created_at).await,
+        Err(StoreError::NotFound)
+    );
+
+    // Two offers to one account, the oldest first.
+    let board = space_in(&analytics, "board");
+    store.insert_space_in_galaxy(&board, gown.id).await.unwrap();
+    let later = offer_of(&ingest, bob.id, gown.id, T0 + 8);
+    let earlier = offer_of(&board, bob.id, gown.id, T0 + 7);
+    for offer in [&later, &earlier] {
+        store.put_offer(offer).await.unwrap();
+    }
+    assert_eq!(of(&bob, T0 + 9).await, [earlier.clone(), later]);
+    // To nobody, and of nothing.
+    store.delete_offer(board.id).await.unwrap();
+    for wrong in [
+        SpaceOffer {
+            to_user: UserId::new(),
+            ..earlier.clone()
+        },
+        SpaceOffer {
+            space_id: SpaceId::new(),
+            ..earlier
+        },
+    ] {
+        assert_eq!(store.put_offer(&wrong).await, Err(StoreError::NotFound));
+    }
+}
+
+/// An account that is deleted loses the offers to it, and a space that is
+/// deleted its offer and its mounts; the volume stays.
+pub async fn offers_and_mounts_go_with_their_account_or_space(store: &HubStore) {
+    let (gown, bob) = (user("gown"), user("bob"));
+    for u in [&gown, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(gown.id)).await;
+    let data = testing_galaxies::insert_raw_volume(store, analytics.id, "data", "ready", 40)
+        .await
+        .unwrap();
+    for (n, name) in ["plain", "cascade", "leaving"].into_iter().enumerate() {
+        let made = space_in(&analytics, name);
+        store.insert_space_in_galaxy(&made, gown.id).await.unwrap();
+        testing_galaxies::insert_raw_mount(store, data, made.id, "/data")
+            .await
+            .unwrap();
+        store
+            .put_offer(&offer_of(&made, bob.id, gown.id, T0))
+            .await
+            .unwrap();
+        match n {
+            0 => {
+                // It is refused for a space that anyone has access to.
+                let gown = Principal::User(gown.id);
+                store.delete_access_rule(made.id, gown).await.unwrap();
+                store.delete_space(made.id, 1).await.unwrap();
+            }
+            1 => store.delete_space_cascade(made.id, 1).await.unwrap(),
+            _ => {
+                store
+                    .delete_space_leaving(made.id, 1, &[], &deleted(&made))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.space(made.id).await.unwrap(), None, "{name}");
+        assert_eq!(store.offer(made.id).await.unwrap(), None, "{name}");
+        let mounts = testing_galaxies::raw_mounts(store, made.id).await.unwrap();
+        assert!(mounts.is_empty(), "{name}: {mounts:?}");
+    }
+    assert_eq!(store.galaxy_counts(analytics.id).await.unwrap().volumes, 1);
+
+    let kept = space_in(&analytics, "kept");
+    store.insert_space_in_galaxy(&kept, gown.id).await.unwrap();
+    store
+        .put_offer(&offer_of(&kept, bob.id, gown.id, T0))
+        .await
+        .unwrap();
+    store.delete_user(bob.id, 1).await.unwrap();
+    assert_eq!(store.offer(kept.id).await.unwrap(), None);
+    assert_eq!(store.space(kept.id).await.unwrap(), Some(kept));
+}
+
+/// `max_spaces` counts what was created and what moved in. Lowered below
+/// that count it takes no new space, and takes none away.
+pub async fn max_spaces_holds(store: &HubStore) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let mut analytics = bounded(store, ada.id, 2).await;
+    let at = |max| StoreError::AtLimit {
+        bound: "max_spaces",
+        max,
+    };
+    let (sales, extra) = (space("sales", &ada), space("extra", &ada));
+    for made in [&sales, &extra] {
+        store.insert_space(made).await.unwrap();
+    }
+    let into = MoveTo::Galaxy(analytics.id);
+    let ingest = space_in(&analytics, "ingest");
+    store.insert_space_in_galaxy(&ingest, ada.id).await.unwrap();
+    store.move_space(sales.id, 1, into, T0 + 1).await.unwrap();
+    let first = analytics.clone();
+    let neither = async |max| {
+        let refused = space_in(&first, "refused");
+        assert_eq!(
+            store.insert_space_in_galaxy(&refused, ada.id).await,
+            Err(at(max))
+        );
+        assert_eq!(store.space(refused.id).await.unwrap(), None);
+        assert_eq!(
+            store.move_space(extra.id, 1, into, T0 + 2).await,
+            Err(at(max))
+        );
+        assert_eq!(store.space(extra.id).await.unwrap(), Some(extra.clone()));
+        assert_eq!(store.list_access_rules(extra.id).await.unwrap(), []);
+        assert_eq!(store.galaxy_counts(first.id).await.unwrap().spaces, 2);
+    };
+    neither(2).await;
+    analytics.bounds.max_spaces = 1;
+    analytics = store.update_galaxy(&analytics).await.unwrap();
+    neither(1).await;
+    analytics.bounds.max_spaces = 3;
+    store.update_galaxy(&analytics).await.unwrap();
+    store.move_space(extra.id, 1, into, T0 + 2).await.unwrap();
+}
+
+/// A write of the access list keeps the rules that are bound, but for the
+/// principals whose bound rules it ends and those it names (DL-12).
+pub async fn a_bound_rule_is_kept_by_a_write_of_the_access_list(store: &HubStore) {
+    let (gown, gpub, bob) = (user("gown"), user("gpub"), user("bob"));
+    for u in [&gown, &gpub, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(gown.id)).await;
+    let ingest = space_in(&analytics, "ingest");
+    store
+        .insert_space_in_galaxy(&ingest, gpub.id)
+        .await
+        .unwrap();
+    let bound = bound_rule(&ingest, gpub.id, T0);
+    let of = |id| Principal::User(id);
+    let plain = rule(&ingest, of(bob.id), SpaceRole::Viewer);
+    let rules = || async {
+        let mut found = store.list_access_rules(ingest.id).await.unwrap();
+        found.sort_by_key(|r| r.principal != of(gpub.id));
+        found
+    };
+    let read = || async { store.space(ingest.id).await.unwrap().unwrap() };
+
+    let mut to = read().await;
+    to.visibility = Visibility::AllUsers;
+    let stored = store
+        .write_access(&to, std::slice::from_ref(&plain), &[])
+        .await
+        .unwrap();
+    assert_eq!(stored, read().await);
+    assert_eq!(stored.visibility, Visibility::AllUsers);
+    assert_eq!(rules().await, [bound.clone(), plain.clone()]);
+    // An unbound rule is dropped by a list without it; ending the bound
+    // rule of an account that has none, or an unbound one, does nothing.
+    store
+        .write_access(&read().await, &[], &[of(gown.id)])
+        .await
+        .unwrap();
+    assert_eq!(rules().await, std::slice::from_ref(&bound));
+    store
+        .replace_access_rules(ingest.id, std::slice::from_ref(&plain))
+        .await
+        .unwrap();
+    assert_eq!(rules().await, [bound.clone(), plain.clone()]);
+    store
+        .write_access(
+            &read().await,
+            std::slice::from_ref(&plain),
+            &[of(bob.id), of(gpub.id)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rules().await, std::slice::from_ref(&plain));
+
+    // Named, the rule is the one named, and is not bound: by a list, by a
+    // list that ends it too, by the whole list and by itself.
+    for way in 0..4 {
+        store
+            .delete_access_rule(ingest.id, of(gpub.id))
+            .await
+            .unwrap();
+        let first = rule(&ingest, of(gpub.id), SpaceRole::Viewer);
+        store.put_access_rule(&first).await.unwrap();
+        testing_galaxies::bind_rule(store, ingest.id, of(gpub.id))
+            .await
+            .unwrap();
+        let named = rule(&ingest, of(gpub.id), SpaceRole::Collaborator);
+        let list = std::slice::from_ref(&named);
+        match way {
+            0 => store
+                .write_access(&read().await, list, &[])
+                .await
+                .map(|_| ()),
+            1 => {
+                let end = [of(gpub.id)];
+                store
+                    .write_access(&read().await, list, &end)
+                    .await
+                    .map(|_| ())
+            }
+            2 => store.replace_access_rules(ingest.id, list).await,
+            _ => store.put_access_rule(&named).await,
+        }
+        .unwrap();
+        let now = rules().await;
+        assert_eq!(
+            (now[0].role, now[0].galaxy_bound),
+            (SpaceRole::Collaborator, false),
+            "way {way}"
+        );
+    }
+}
+
+/// A consent for a galaxy's space holds for the control revision that the
+/// viewer was shown (GX-62).
+pub async fn a_grant_for_a_galaxys_space_has_its_control_revision(store: &HubStore) {
+    let (gown, vwr) = (user("gown"), user("vwr"));
+    for u in [&gown, &vwr] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(gown.id)).await;
+    let finance = galaxy_of(store, "finance", Principal::User(gown.id)).await;
+    let board = space_in(&analytics, "board");
+    store.insert_space_in_galaxy(&board, gown.id).await.unwrap();
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    store
+        .put_connection(&connection(&vwr, &github))
+        .await
+        .unwrap();
+    store
+        .put_attachment(&attachment_of(&board, &github, AttachedAs::Viewer, &gown))
+        .await
+        .unwrap();
+    let shown = control(store, &analytics).await;
+    let of = |control_revision, owner| Grant {
+        control_revision,
+        owner,
+        ..grant_of(&vwr, &board, &github)
+    };
+    let owner = Owner::Galaxy(analytics.id);
+    let grant = of(Some(shown), owner);
+    store.put_grant(&grant).await.unwrap();
+    let read = store.grant(vwr.id, board.id, github.id).await.unwrap();
+    assert_eq!(read, Some(grant));
+
+    // Another member: what was shown before is not what holds now.
+    give(store, &analytics, Principal::User(vwr.id), "member")
+        .await
+        .unwrap();
+    for (stale, of_owner) in [
+        (shown, owner),
+        (shown + 2, owner),
+        (shown + 1, Owner::Galaxy(finance.id)),
+    ] {
+        assert_eq!(
+            store.put_grant(&of(Some(stale), of_owner)).await,
+            Err(StoreError::Conflict)
+        );
+    }
+    for (number, of_owner) in [
+        (None, owner),
+        (Some(shown + 1), Owner::User(gown.id)),
+        (Some(shown + 1), Owner::Unknown),
+    ] {
+        let answer = store.put_grant(&of(number, of_owner)).await;
+        assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
+    }
+    assert_eq!(
+        store.put_grant(&of(None, Owner::User(gown.id))).await,
+        Err(StoreError::Conflict)
+    );
+    let again = of(Some(shown + 1), owner);
+    store.put_grant(&again).await.unwrap();
+    assert_eq!(store.grants_of_user(vwr.id).await.unwrap(), [again]);
 }
