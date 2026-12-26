@@ -12,6 +12,7 @@
 //! forced change is written first and replaces the instances at once.
 
 use crate::config::PrimaryAddress;
+use crate::same_owner;
 use crate::{Asked, Deployer, KnownChange, locked};
 use openseat_dispatch::{ChangeHandle, Gate};
 use openseat_secrets::secret_binding;
@@ -464,7 +465,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // `made`.
                 let settings = patch.apply(&space.settings)?;
                 let Some(version) = version else {
-                    let stored = self.store_patch(space.id, &patch).await?;
+                    let stored = self.store_patch(&space, &patch).await?;
                     self.settings_stored(change, &made, &stored).await;
                     return Ok(());
                 };
@@ -474,7 +475,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?;
                 let startup = spec.settings.startup_timeout.as_std();
                 if force {
-                    let stored = self.store_patch(space.id, &patch).await?;
+                    let stored = self.store_patch(&space, &patch).await?;
                     self.settings_stored(change, &made, &stored).await;
                     let handle = inner.dispatcher.set_spec(space.id, spec, Gate::Force);
                     self.rollout(space.id, handle, startup).await?;
@@ -488,7 +489,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await?;
-                let stored = match self.store_patch(space.id, &patch).await {
+                let stored = match self.store_patch(&space, &patch).await {
                     Ok(stored) => stored,
                     Err(error) => {
                         self.resync(space.id).await;
@@ -511,16 +512,14 @@ impl<S: Store + 'static> Deployer<S> {
                 expect,
             } => {
                 let Some(version) = version else {
-                    self.store_secrets(space.id, &changes, batch, expect)
-                        .await?;
+                    self.store_secrets(&space, &changes, batch, expect).await?;
                     return Ok(());
                 };
                 let startup = self.startup_timeout(&space.settings, &version)?;
                 if force {
                     // Revoking a leaked secret: the stored value changes
                     // whatever becomes of the instances.
-                    self.store_secrets(space.id, &changes, batch, expect)
-                        .await?;
+                    self.store_secrets(&space, &changes, batch, expect).await?;
                     let wanted = self.wanted_spec(space.id).await.map_err(|mut e| {
                         // Whoever revokes a leaked secret must know that the
                         // old one may still be used: the dispatcher keeps
@@ -555,7 +554,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .await?;
                 let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
                 self.rollout(space.id, handle, startup).await?;
-                let stored = self.store_secrets(space.id, &changes, batch, expect).await;
+                let stored = self.store_secrets(&space, &changes, batch, expect).await;
                 match stored {
                     Ok(revision) if revision == next_revision => Ok(()),
                     // Stored under another revision than the instances
@@ -627,7 +626,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // key another person stored during the rollout stays
                 // (DB-31 (2)). The version's own settings replace them.
                 let stored = match self
-                    .activate_in_store(space.id, &target, !keep_settings)
+                    .activate_in_store(&space, &target, !keep_settings)
                     .await
                 {
                     Err(e) if e.code == ErrorCode::RequestNotFound => {
@@ -678,7 +677,7 @@ impl<S: Store + 'static> Deployer<S> {
             Work::Settings { patch, made, .. } => {
                 // Checked as it stands now, as the path of a service does.
                 patch.apply(&space.settings)?;
-                let stored = self.store_patch(space.id, &patch).await?;
+                let stored = self.store_patch(space, &patch).await?;
                 self.settings_stored(change, &made, &stored).await;
                 Ok(())
             }
@@ -688,8 +687,7 @@ impl<S: Store + 'static> Deployer<S> {
                 expect,
                 ..
             } => {
-                self.store_secrets(space.id, &changes, batch, expect)
-                    .await?;
+                self.store_secrets(space, &changes, batch, expect).await?;
                 Ok(())
             }
             // The next run is told the new address.
@@ -749,6 +747,7 @@ impl<S: Store + 'static> Deployer<S> {
                 let mut stored = Err(Error::from(StoreError::Conflict));
                 for _ in 0..CAS_ATTEMPTS {
                     let mut next = self.space(space.id).await?;
+                    same_owner(space, &next)?;
                     next.active_version_id = Some(target.id);
                     if keep_settings {
                         // As stored now, with a key another person stored
@@ -873,7 +872,7 @@ impl<S: Store + 'static> Deployer<S> {
             // Never whole settings: the keys that differ are laid on the
             // settings as they stand (DB-29 (1)).
             return self
-                .store_patch(read.id, &SettingsPatch::between(&read.settings, settings))
+                .store_patch(read, &SettingsPatch::between(&read.settings, settings))
                 .await;
         };
         let mut next = read.clone();
@@ -908,12 +907,13 @@ impl<S: Store + 'static> Deployer<S> {
     /// version's plan before anything is stored (DB-29 (3)).
     async fn activate_in_store(
         &self,
-        id: SpaceId,
+        read: &Space,
         target: &Version,
         own_settings: bool,
     ) -> Result<Space> {
         for _ in 0..CAS_ATTEMPTS {
-            let mut space = self.space(id).await?;
+            let mut space = self.space(read.id).await?;
+            same_owner(read, &space)?;
             space.active_version_id = Some(target.id);
             if own_settings {
                 space.settings = target.settings.clone();
@@ -937,9 +937,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// checked as a whole before they are stored, against the plan of the
     /// active version or its stand-in; a merge that is not valid is
     /// refused as a conflict and nothing is stored (DB-29 (3)).
-    async fn store_patch(&self, id: SpaceId, patch: &SettingsPatch) -> Result<Space> {
+    async fn store_patch(&self, read: &Space, patch: &SettingsPatch) -> Result<Space> {
         for _ in 0..CAS_ATTEMPTS {
-            let mut space = self.space(id).await?;
+            let mut space = self.space(read.id).await?;
+            same_owner(read, &space)?;
             space.settings = patch.apply(&space.settings)?;
             self.check_merged(&space).await?;
             space.updated_at = self.now();
@@ -1385,12 +1386,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// removing a secret that is not set is no error.
     async fn store_secrets(
         &self,
-        space: SpaceId,
+        read: &Space,
         changes: &[(SecretChange, Option<String>)],
         batch: bool,
         expect: Option<bool>,
     ) -> std::result::Result<i64, StoreError> {
         let store = &self.inner.store;
+        let space = read.id;
+        let now = store.space(space).await?.ok_or(StoreError::NotFound)?;
+        if now.owner != read.owner {
+            return Err(StoreError::Conflict);
+        }
         match changes {
             [(change, _)] if !batch => match expect {
                 Some(present) => {
@@ -1686,6 +1692,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn store_primary(&self, space: &Space, value: &str) -> Result<Address> {
+        same_owner(space, &self.space(space.id).await?)?;
         let stored = self
             .inner
             .store

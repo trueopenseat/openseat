@@ -343,6 +343,7 @@ async fn a_change_of_access_on_a_revision_ahead_is_refused() {
             space.revision + 1,
             Visibility::AllUsers,
             &[],
+            &[],
         ),
         async {
             let mut row = space.clone();
@@ -624,6 +625,7 @@ async fn a_failure_at_the_rules_write_leaves_the_access_of_a_space_unchanged() {
             space.revision,
             Visibility::AllUsers,
             &rules,
+            &[],
         )
         .await
         .unwrap_err();
@@ -788,10 +790,11 @@ async fn a_group_of_a_bound_rule_is_changed_only_by_who_may_give_the_rule() {
     );
 }
 
-/// DL-4: the access of a space is not written here when no account owns the
-/// space, or when one of its rules is bound to a galaxy.
+/// DL-4: the access of a space is not written here when this release does not
+/// know its owner. That of a galaxy's space is, and a rule that is bound to
+/// a galaxy stays as it is (DL-12).
 #[tokio::test]
-async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
+async fn set_access_leaves_a_space_of_an_unknown_owner_to_a_newer_release() {
     let cast = cast().await;
     let hub = &cast.hub;
     let owner = hub.user("pub-owner", ServerRole::Publisher).await;
@@ -799,9 +802,28 @@ async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
     let principal = RulePrincipal::User(member.id);
     let set = async |actor: &Principal, space: &Space, revision: i64| {
         hub.auth
-            .set_access(actor, space.id, revision, Visibility::Public, &[])
+            .set_access(actor, space.id, revision, Visibility::Public, &[], &[])
             .await
     };
+    // No owner at all, and no rule.
+    let odd = hub.space("odd", &owner, Visibility::Private).await;
+    testing_galaxies::write_owners(&hub.store, odd.id, None, None)
+        .await
+        .unwrap();
+    let before = hub.store.space(odd.id).await.unwrap().unwrap();
+    // Whatever the revision: the answer is not one to try again on.
+    for revision in [before.revision, before.revision + 1] {
+        let error = set(&cast.admin, &odd, revision).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::NodeSpaceElsewhere, "{error}");
+        assert!(error.message.contains("belongs to no account"));
+    }
+    // Who may not change the access learns nothing of the owner.
+    let error = set(&cast.manager, &odd, before.revision).await;
+    assert_eq!(error.unwrap_err().code, ErrorCode::AuthForbidden);
+    let after = hub.store.space(odd.id).await.unwrap().unwrap();
+    assert_eq!(after, before);
+    assert_eq!(hub.events.count("access.changed"), 0);
+
     let ingest = hub.space("ingest", &owner, Visibility::Private).await;
     hub.grant(&ingest, principal, SpaceRole::Viewer).await;
     to_a_galaxy(hub, &ingest, principal).await;
@@ -811,39 +833,16 @@ async fn set_access_leaves_a_galaxys_space_to_a_newer_release() {
     testing_galaxies::bind_rule(&hub.store, sales.id, principal)
         .await
         .unwrap();
-    // No owner at all, and no rule.
-    let odd = hub.space("odd", &owner, Visibility::Private).await;
-    testing_galaxies::write_owners(&hub.store, odd.id, None, None)
-        .await
-        .unwrap();
-    for space in [&ingest, &sales, &odd] {
-        let before = hub.store.space(space.id).await.unwrap().unwrap();
+    for space in [&ingest, &sales] {
         let rules = hub.store.list_access_rules(space.id).await.unwrap();
-        // Whatever the revision: the answer is not one to try again on.
-        for revision in [before.revision, before.revision + 1] {
-            let error = set(&cast.admin, space, revision).await.unwrap_err();
-            assert_eq!(error.code, ErrorCode::NodeSpaceElsewhere, "{error}");
-            // The message is true of the space: `sales` has an owner here.
-            let of_the_rule = space.id == sales.id;
-            assert_eq!(
-                error.message.contains("belongs to no account"),
-                !of_the_rule
-            );
-            assert_eq!(error.message.contains("bound to a galaxy"), of_the_rule);
-        }
-        // Who may not change the access learns nothing of the owner.
-        let error = set(&cast.manager, space, before.revision)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::AuthForbidden, "{error}");
-        let after = hub.store.space(space.id).await.unwrap().unwrap();
-        assert_eq!(after, before);
+        assert!(rules[0].galaxy_bound);
+        let before = hub.store.space(space.id).await.unwrap().unwrap();
+        let error = set(&cast.manager, space, before.revision).await;
+        assert_eq!(error.unwrap_err().code, ErrorCode::AuthForbidden);
+        let after = set(&cast.admin, space, before.revision).await.unwrap();
+        assert_eq!(after.visibility, Visibility::Public);
         assert_eq!(hub.store.list_access_rules(space.id).await.unwrap(), rules);
     }
-    assert_eq!(hub.events.count("access.changed"), 0);
-    // Without a bound rule and with an owner it is written.
-    let plain = hub.space("plain", &owner, Visibility::Private).await;
-    set(&cast.admin, &plain, plain.revision).await.unwrap();
 }
 
 /// GX-16: a stored rule that is bound to a galaxy gives nothing to an account

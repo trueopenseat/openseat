@@ -1943,6 +1943,7 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
             space.revision,
             Visibility::Public,
             &rules,
+            &[],
         )
         .await
         .unwrap_err();
@@ -1957,6 +1958,7 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
             space.revision,
             Visibility::Private,
             &rules,
+            &[],
         )
         .await
         .unwrap();
@@ -1973,7 +1975,14 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
     // Take it away: the content session ends and the viewer is denied.
     let space = hub
         .auth
-        .set_access(&owner, space.id, space.revision, Visibility::Private, &[])
+        .set_access(
+            &owner,
+            space.id,
+            space.revision,
+            Visibility::Private,
+            &[],
+            &[],
+        )
         .await
         .unwrap();
     assert!(decider.session(&content).await.is_none());
@@ -1987,7 +1996,14 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
     // Public: anybody.
     let public = hub
         .auth
-        .set_access(&owner, space.id, space.revision, Visibility::Public, &[])
+        .set_access(
+            &owner,
+            space.id,
+            space.revision,
+            Visibility::Public,
+            &[],
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -2008,14 +2024,28 @@ async fn a_change_of_access_applies_at_once_and_ends_the_spaces_content_sessions
     )];
     let err = hub
         .auth
-        .set_access(&owner, space.id, space.revision, Visibility::Private, &[])
+        .set_access(
+            &owner,
+            space.id,
+            space.revision,
+            Visibility::Private,
+            &[],
+            &[],
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ConflictRevision);
     for bad in [&twice[..], &ghost[..]] {
         let err = hub
             .auth
-            .set_access(&owner, space.id, public.revision, Visibility::Private, bad)
+            .set_access(
+                &owner,
+                space.id,
+                public.revision,
+                Visibility::Private,
+                bad,
+                &[],
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::RequestInvalid);
@@ -3944,6 +3974,7 @@ async fn in_host_mode_one_content_session_serves_the_host_and_access_is_decided_
             open_to_bob.revision,
             Visibility::Private,
             &[],
+            &[],
         )
         .await
         .unwrap();
@@ -5039,7 +5070,14 @@ async fn set_access_refuses_a_role_this_release_does_not_know_before_it_writes_a
     ];
     let err = hub
         .auth
-        .set_access(&owner, space.id, space.revision, Visibility::Public, &rules)
+        .set_access(
+            &owner,
+            space.id,
+            space.revision,
+            Visibility::Public,
+            &rules,
+            &[],
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::RoleNotFound);
@@ -5988,6 +6026,7 @@ async fn only_who_holds_the_new_permission_gives_it() {
             space.revision,
             Visibility::Private,
             &[mine, (RulePrincipal::User(s.plain.id), role)],
+            &[],
         )
         .await
     };
@@ -6506,13 +6545,13 @@ async fn a_check_of_the_access_refuses_what_setting_it_refuses() {
         ),
     ] {
         let checked = auth
-            .check_access(&actor, s.sales.id, Visibility::Private, &rules)
+            .check_access(&actor, s.sales.id, Visibility::Private, &rules, &[])
             .await;
         assert_eq!(checked.is_ok(), allowed, "{what}: {checked:?}");
         if let Err(e) = checked {
             assert_eq!(e.code, ErrorCode::RoleNotHeld, "{what}: {e}");
             let w = auth
-                .set_access(&actor, s.sales.id, 1, Visibility::Private, &rules)
+                .set_access(&actor, s.sales.id, 1, Visibility::Private, &rules, &[])
                 .await
                 .unwrap_err();
             assert_eq!(w, e, "{what}");

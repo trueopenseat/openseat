@@ -10,12 +10,13 @@ use openseat_hub::api::{self, Ctx, ErrorMark};
 use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_store::model::SpaceRole;
+use openseat_store::repo::{GalaxyRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
     Method, Route, access, addresses, admin, backends, bundles, changes, content_types,
-    deployments, foreign_bundles, groups, hooks, hub_socket, identities, images, instances,
-    integrations, interpreters, logs, mail, nodes, params, rebuilds, roles, runs, schedules,
-    secrets, sources, spaces, tokens, users, variants, versions,
+    deployments, foreign_bundles, galaxies, groups, hooks, hub_socket, identities, images,
+    instances, integrations, interpreters, logs, mail, nodes, params, rebuilds, roles, runs,
+    schedules, secrets, sources, spaces, tokens, users, variants, versions,
 };
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
@@ -282,6 +283,7 @@ fn concrete(template: &str, ids: &Ids) -> String {
         .replace("{secret}", "A_NAME")
         .replace("{value}", "an-alias")
         .replace("{integration}", "nothing-here")
+        .replace("{galaxy}", "analytics")
 }
 
 /// A token of the account that made `token`, with these scopes.
@@ -343,6 +345,7 @@ fn body_for(route: &Route) -> Body {
         (Method::Put, p) if p.ends_with("/access") => r#"{"visibility":"private","rules":[]}"#,
         (Method::Post, p) if p.ends_with("/addresses") => r#"{"value":"app.example.test"}"#,
         (Method::Put, p) if p.ends_with("/notify") => r#"{"url":"https://hooks.example.test/in"}"#,
+        (Method::Put, p) if p.contains("/members/") => r#"{"role":"member"}"#,
         (Method::Put, "/api/v1/users/me/mail") => r#"{"off":true}"#,
         (Method::Post, "/api/v1/admin/mail/test") => r#"{"to":"someone@example.test"}"#,
         _ => "{}",
@@ -688,10 +691,52 @@ async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_wi
     assert_eq!(snapshot(&n.fixture).await, before);
 }
 
+/// The one route of galaxies that needs a server permission.
+const GALAXIES_SERVER_ROUTES: &[Route] = &[galaxies::CREATE];
+
+/// The list, which shows what the caller may open.
+const GALAXIES_ACCOUNT_ROUTES: &[Route] = &[galaxies::LIST];
+
+/// The routes that read one galaxy, and those that change it.
+const GALAXY_READ_ROUTES: &[Route] = &[galaxies::GET, galaxies::MEMBERS, galaxies::EVENTS];
+const GALAXY_WRITE_ROUTES: &[Route] = &[
+    galaxies::UPDATE,
+    galaxies::DELETE,
+    galaxies::PUT_MEMBER,
+    galaxies::DELETE_MEMBER,
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_row_of_the_galaxies_refuses_a_credential_without_its_need() {
+    let n = narrow().await;
+    let app = &n.fixture.app;
+    let auth = &app.auth;
+    let adm = auth
+        .authenticate_bearer(&n.fixture.admin, None)
+        .await
+        .unwrap();
+    let olga = app.store.user_by_name("olga").await.unwrap().unwrap();
+    let new = openseat_auth::galaxies::NewGalaxy {
+        name: "analytics".parse().unwrap(),
+        title: None,
+        description: None,
+        owner: Some(olga.id),
+    };
+    let made = auth.create_galaxy(&adm, new).await.unwrap();
+    all_refuse(&n, &n.admin_read, GALAXIES_SERVER_ROUTES).await;
+    all_refuse(&n, &n.olga_other, GALAXIES_ACCOUNT_ROUTES).await;
+    // The account owns the galaxy; its token gives nothing there.
+    all_refuse(&n, &n.olga_other, GALAXY_READ_ROUTES).await;
+    all_refuse(&n, &n.olga_other, GALAXY_WRITE_ROUTES).await;
+    all_refuse(&n, &n.admin_read, GALAXY_WRITE_ROUTES).await;
+    let left = app.store.galaxy_by_name("analytics").await.unwrap();
+    assert_eq!(left.unwrap(), made);
+}
+
 #[test]
 fn every_space_row_is_in_one_refusal_test() {
     use openseat_hub::api::route_table::{Need, table};
-    let groups: [&[Route]; 9] = [
+    let groups: [&[Route]; 13] = [
         SERVER_ROUTES,
         SERVER_ACCOUNT_ROUTES,
         ACCOUNT_SERVER_ROUTES,
@@ -701,6 +746,10 @@ fn every_space_row_is_in_one_refusal_test() {
         HUB_ROUTES,
         ROLES_SERVER_ROUTES,
         ROLES_ACCOUNT_ROUTES,
+        GALAXIES_SERVER_ROUTES,
+        GALAXIES_ACCOUNT_ROUTES,
+        GALAXY_READ_ROUTES,
+        GALAXY_WRITE_ROUTES,
     ];
     let listed: Vec<&Route> = groups.iter().flat_map(|g| g.iter()).collect();
     for (at, route) in listed.iter().enumerate() {
@@ -719,6 +768,9 @@ fn every_space_row_is_in_one_refusal_test() {
                 Need::Server(_)
                     | Need::Account(_)
                     | Need::Space(_)
+                    | Need::Galaxy(_)
+                    | Need::GalaxySpace(..)
+                    | Need::Offered
                     | Need::OwnerPerson { .. }
                     | Need::OwnerOrServer { .. }
             );
@@ -1213,12 +1265,12 @@ async fn set_access_needs_access_manage_in_the_scope() {
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.error);
 }
 
-/// No change of a space that no account owns is taken: every route that is
-/// no `GET` and names a space answers `503` to an administrator, after the
-/// check of the permission, so that who may not open the space learns
-/// nothing of it (galaxies, DL-4).
+/// No change of a space whose owner this release cannot read is taken: every
+/// route that is no `GET` and names a space answers `503` to an
+/// administrator, after the check of the permission, so that who may not
+/// open the space learns nothing of it (galaxies, DL-4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_change_of_a_galaxys_space_is_taken() {
+async fn no_change_of_a_space_of_an_unknown_owner_is_taken() {
     use openseat_hub::api::route_table::table;
     use openseat_store::repo::SpaceRepo;
     use openseat_store::testing_galaxies as newer;
@@ -1228,78 +1280,72 @@ async fn no_change_of_a_galaxys_space_is_taken() {
     let stranger = account(fixture, "pub-plain", "publisher").await;
     let space = store.space_by_name("sales").await.unwrap().unwrap();
     newer::add_newer_schema(store).await.unwrap();
-    let galaxy = openseat_types::id::GalaxyId::new();
-    newer::insert_galaxy(store, galaxy, "analytics")
+    newer::write_owners(store, space.id, None, None)
         .await
         .unwrap();
-    for galaxy in [Some(galaxy), None] {
-        newer::write_owners(store, space.id, None, galaxy)
-            .await
-            .unwrap();
-        fixture.app.auth.cache().invalidate_all();
-        let before = store.space(space.id).await.unwrap().unwrap();
-        let mut asked = 0;
-        for row in table() {
-            let route = &row.route;
-            let named = ["/spaces/{name}", "/deployments/{id}", "/runs/{id}"]
-                .iter()
-                .any(|part| route.path.contains(part));
-            if !named || route.method == Method::Get {
-                continue;
-            }
-            asked += 1;
-            let mut path = concrete(route.path, &n.ids);
-            if route.path.ends_with("/foreign-bundles") {
-                path.push_str("?format=zip");
-            }
-            let revision = before.revision.to_string();
-            let mut headers = vec![("content-type", "application/json")];
-            if route.if_match {
-                headers.push(("if-match", &revision));
-            }
-            let call = async |token: &str| {
-                let method = route.method.as_str();
-                send(
-                    fixture,
-                    method,
-                    &path,
-                    Some(token),
-                    &headers,
-                    body_for(route),
-                )
-                .await
-            };
-            let answer = call(&fixture.admin).await;
-            assert_eq!(
-                (answer.status, answer.error.as_deref()),
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Some("node.space_elsewhere")
-                ),
-                "{} {}: {}",
-                route.method,
-                route.path,
-                String::from_utf8_lossy(&answer.body)
-            );
-            let answer = call(&stranger).await;
-            assert_eq!(
-                answer.status,
-                StatusCode::NOT_FOUND,
-                "{} {} by who may not open the space: {:?}",
-                route.method,
-                route.path,
-                answer.error
-            );
+    fixture.app.auth.cache().invalidate_all();
+    let before = store.space(space.id).await.unwrap().unwrap();
+    let mut asked = 0;
+    for row in table() {
+        let route = &row.route;
+        let named = ["/spaces/{name}", "/deployments/{id}", "/runs/{id}"]
+            .iter()
+            .any(|part| route.path.contains(part));
+        if !named || route.method == Method::Get {
+            continue;
         }
-        assert!(asked >= 30, "only {asked} routes were asked");
-        assert_eq!(store.space(space.id).await.unwrap().unwrap(), before);
-        // Who may open the space and not change it is refused as ever.
-        let answer = malformed(fixture, "DELETE", "/api/v1/spaces/sales", &n.viewer).await;
-        assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
-        // It is read.
-        let shown = get(fixture, &fixture.admin, "/api/v1/spaces/sales").await;
-        assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.error);
+        asked += 1;
+        let mut path = concrete(route.path, &n.ids);
+        if route.path.ends_with("/foreign-bundles") {
+            path.push_str("?format=zip");
+        }
+        let revision = before.revision.to_string();
+        let mut headers = vec![("content-type", "application/json")];
+        if route.if_match {
+            headers.push(("if-match", &revision));
+        }
+        let call = async |token: &str| {
+            let method = route.method.as_str();
+            send(
+                fixture,
+                method,
+                &path,
+                Some(token),
+                &headers,
+                body_for(route),
+            )
+            .await
+        };
+        let answer = call(&fixture.admin).await;
+        assert_eq!(
+            (answer.status, answer.error.as_deref()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("node.space_elsewhere")
+            ),
+            "{} {}: {}",
+            route.method,
+            route.path,
+            String::from_utf8_lossy(&answer.body)
+        );
+        let answer = call(&stranger).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{} {} by who may not open the space: {:?}",
+            route.method,
+            route.path,
+            answer.error
+        );
     }
+    assert!(asked >= 30, "only {asked} routes were asked");
+    assert_eq!(store.space(space.id).await.unwrap().unwrap(), before);
+    // Who may open the space and not change it is refused as ever.
+    let answer = malformed(fixture, "DELETE", "/api/v1/spaces/sales", &n.viewer).await;
+    assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
+    // It is read.
+    let shown = get(fixture, &fixture.admin, "/api/v1/spaces/sales").await;
+    assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.error);
 }
 
 /// DL-12: a rule bound to a galaxy gives nothing in this release, and the

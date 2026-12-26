@@ -316,6 +316,17 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(report)
     }
 
+    /// Deals with a firing that starts no run; false when another scheduler
+    /// did. The space is read again: a firing of one given since to an owner
+    /// this release cannot read stays due, for a newer node.
+    async fn pass_firing(&self, space: SpaceId, firing: &Firing, now: Millis) -> Result<bool> {
+        if self.left_to_newer(space).await? {
+            return Ok(false);
+        }
+        let store = &self.inner.store;
+        Ok(store.fire_schedule(space, firing, None, now).await?)
+    }
+
     async fn tick_one(&self, row: ScheduleRow, report: &mut TickReport) -> Result<()> {
         let inner = &self.inner;
         let now = self.now();
@@ -406,29 +417,18 @@ impl<S: Store + 'static> Deployer<S> {
         };
         if row.paused {
             // Firings while paused do not happen, and leave no event.
-            inner
-                .store
-                .fire_schedule(space.id, &firing, None, now)
-                .await?;
+            self.pass_firing(space.id, &firing, now).await?;
             return Ok(());
         }
         if version.is_none() {
-            if inner
-                .store
-                .fire_schedule(space.id, &firing, None, now)
-                .await?
-            {
+            if self.pass_firing(space.id, &firing, now).await? {
                 missed(due.count, "no_version", report);
             }
             return Ok(());
         }
         let on_time = now.saturating_sub(newest) <= ON_TIME;
         if !on_time && missed_rule == Missed::Skip {
-            if inner
-                .store
-                .fire_schedule(space.id, &firing, None, now)
-                .await?
-            {
+            if self.pass_firing(space.id, &firing, now).await? {
                 missed(due.count, "late", report);
             }
             return Ok(());
@@ -462,11 +462,7 @@ impl<S: Store + 'static> Deployer<S> {
                 // `concurrency` or a limit refused the run, or the space
                 // has no version to run. The firing is dealt with all the
                 // same: an event, not a run record.
-                if inner
-                    .store
-                    .fire_schedule(space.id, &firing, None, now)
-                    .await?
-                {
+                if self.pass_firing(space.id, &firing, now).await? {
                     report.refused += 1;
                     self.event(
                         "schedule.firing_refused",

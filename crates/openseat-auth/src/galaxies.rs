@@ -1,14 +1,18 @@
 //! Acts on galaxies (galaxies design, part A §7): making, changing and
-//! deleting one, its bounds and its members, and what an account that is
-//! disabled or deleted leaves behind.
+//! deleting one, its bounds and its members, who may move a space in or out,
+//! and what an account that is disabled or deleted leaves behind.
 //!
 //! Every refusal comes before the write. Who may not open a galaxy is told
 //! what is told of a galaxy that does not exist.
 
+use crate::access::SpaceAccess;
 use crate::admin::{at_revision, not_found, require};
 use crate::galaxy_roles::GalaxySets;
 use crate::{Auth, Principal, access, db};
-use openseat_store::model::{Galaxy, GalaxyMember, Principal as RulePrincipal, RoleRow, User};
+use openseat_store::model::{
+    Galaxy, GalaxyMember, Owner, Principal as RulePrincipal, RoleRow, Space, SpaceOffer, SpaceRole,
+    User,
+};
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::galaxies::PutBounds;
 use openseat_types::galaxies::{
@@ -16,7 +20,7 @@ use openseat_types::galaxies::{
     MAX_GALAXY_TITLE, MAX_GALAXY_VOLUMES, reserved_prefix,
 };
 use openseat_types::id::{GalaxyId, GalaxyMemberId, UserId};
-use openseat_types::permissions::{Perm, RoleKind};
+use openseat_types::permissions::{Perm, PermSet, RoleKind};
 use openseat_types::release::GALAXIES_SERIAL;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::{Value, json};
@@ -590,6 +594,118 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "role_new": new.map(|r| json!({ "key": r.key, "name": r.name })),
             }),
         )));
+    }
+
+    /// What the actor holds in the space, which is all it may give there
+    /// within its scope. An account that may not open the space is told that
+    /// there is none.
+    async fn held_in_opened(&self, actor: &Principal, space: &Space) -> Result<PermSet> {
+        let rules = self.inner.store.list_access_rules(space.id).await;
+        let rules = rules.map_err(db)?;
+        let held = access::space_permissions(&actor.subject(), &SpaceAccess::of(space, &rules));
+        if !held.contains(Perm::SpaceOpen) {
+            return Err(not_found("space"));
+        }
+        Ok(actor.giving_in(&space.name, held))
+    }
+
+    /// Whether the actor may move the account's space into the galaxy
+    /// (GX-17): `galaxy.spaces.create` there and `space.delete` here. The
+    /// owners of the galaxy hold everything in the space from then on, so
+    /// the actor holds everything in it too (AC-18): a role that deletes a
+    /// space and does no more in it would otherwise become a way to read
+    /// and change it.
+    ///
+    /// The store's move asks what may have changed since: the revision, the
+    /// bound of the galaxy, attachments and a deployment that runs.
+    pub async fn may_adopt(&self, actor: &Principal, galaxy: &Galaxy, space: &Space) -> Result<()> {
+        let galaxy = self
+            .galaxy_to_change(actor, galaxy.id, Perm::GalaxySpacesCreate)
+            .await?;
+        let here = self.held_in_opened(actor, space).await?;
+        match space.owner {
+            Owner::User(_) => {}
+            Owner::Galaxy(_) => {
+                return Err(Error::new(
+                    ErrorCode::SpaceGalaxyOwned,
+                    format!(
+                        "The space `{}` belongs to a galaxy already. It is moved out \
+                         of it first, by an offer to an account.",
+                        space.name
+                    ),
+                ));
+            }
+            Owner::Unknown => return Err(db(StoreError::SpaceElsewhere)),
+        }
+        if !here.contains(Perm::SpaceDelete) {
+            return Err(Error::new(
+                ErrorCode::AuthForbidden,
+                format!(
+                    "You need the permission `{}` in the space `{}` to move it into the galaxy \
+                     `{}`, with a token whose scope covers it. Ask its owner.",
+                    Perm::SpaceDelete,
+                    space.name,
+                    galaxy.name
+                ),
+            ));
+        }
+        self.require_give_space(
+            actor,
+            here,
+            SpaceRole::Owner,
+            "space.move",
+            &space.name.to_string(),
+        )?;
+        self.require_galaxies_everywhere(actor).await
+    }
+
+    /// Whether the actor may offer the galaxy's space to an account (GX-18):
+    /// `galaxy.spaces.transfer` in its galaxy. The account that accepts
+    /// holds everything in the space, and may be the actor's own, so the
+    /// actor holds everything in it too (AC-18).
+    pub async fn may_offer(&self, actor: &Principal, space: &Space) -> Result<()> {
+        self.require_fresh_power(actor)?;
+        let here = self.held_in_opened(actor, space).await?;
+        let galaxy = match space.owner {
+            Owner::Galaxy(galaxy) => galaxy,
+            Owner::User(_) => {
+                return Err(Error::new(
+                    ErrorCode::GalaxySpaceNotIn,
+                    format!("The space `{}` belongs to no galaxy.", space.name),
+                ));
+            }
+            Owner::Unknown => return Err(db(StoreError::SpaceElsewhere)),
+        };
+        self.galaxy_to_change(actor, galaxy, Perm::GalaxySpacesTransfer)
+            .await?;
+        self.require_give_space(
+            actor,
+            here,
+            SpaceRole::Owner,
+            "space.offer",
+            &space.name.to_string(),
+        )
+    }
+
+    /// Whether the actor may accept the offer of a space (GX-18): it is made
+    /// to the actor's account, the account may own a space, by this
+    /// credential too, and the offer is live. To everybody else the answer
+    /// is the same as without an offer.
+    ///
+    /// The store's move reads the offer again: it may be withdrawn, or be
+    /// past its time, between this and the write.
+    pub async fn may_accept(&self, actor: &Principal, offer: &SpaceOffer) -> Result<()> {
+        if offer.to_user != actor.user.id {
+            return Err(Error::new(
+                ErrorCode::OfferNotFound,
+                "There is no offer of this space to you.",
+            ));
+        }
+        require(actor, Perm::ServerSpacesCreate)?;
+        if offer.expires_at <= self.now() {
+            return Err(db(StoreError::Expired));
+        }
+        Ok(())
     }
 
     /// The galaxies that have no owner now that this account, an owner of

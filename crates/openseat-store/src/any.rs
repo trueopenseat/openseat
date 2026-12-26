@@ -40,7 +40,7 @@ use crate::model::{
     SpaceHook, SpaceNotify,
 };
 use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
-use crate::model::{Galaxy, GalaxyMember, MoveTo, MovedSpace, SpaceOffer};
+use crate::model::{Galaxy, GalaxyMember, MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{Volume, VolumeMountRow, VolumeStep};
@@ -806,11 +806,11 @@ forward! {
         fn set_group_members(group: GroupId, users: &[UserId], now: Millis) -> StoreResult<()>;
         fn list_group_members(group: GroupId) -> StoreResult<Vec<User>>;
         fn list_groups_of_user(user: UserId) -> StoreResult<Vec<Group>>;
-        fn set_groups_of_user_from(user: UserId, source: &str, groups: &[GroupId], now: Millis) -> StoreResult<()>;
+        fn set_groups_of_user_from(user: UserId, source: &str, identity: IdentityId, groups: &[GroupId], now: Millis) -> StoreResult<()>;
         fn insert_identity(identity: &Identity) -> StoreResult<()>;
         fn identity_by_subject(provider: &str, subject: &str) -> StoreResult<Option<Identity>>;
         fn list_identities(user: UserId) -> StoreResult<Vec<Identity>>;
-        fn delete_identity(id: IdentityId) -> StoreResult<()>;
+        fn delete_identity(id: IdentityId) -> StoreResult<Vec<String>>;
     }
     ProviderRepo {
         fn provider_record(provider_id: &str) -> StoreResult<Option<ProviderRecord>>;
@@ -1168,7 +1168,7 @@ forward! {
         fn galaxy_roles_of_group(group: GroupId) -> StoreResult<Vec<(GalaxyId, String)>>;
         fn ownerless_galaxies() -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
         fn insert_space_in_galaxy(space: &Space, creator: UserId) -> StoreResult<()>;
-        fn move_space(space: SpaceId, revision: i64, to: MoveTo, now: Millis) -> StoreResult<MovedSpace>;
+        fn move_space(space: SpaceId, revision: i64, to: MoveTo, now: Millis, events: &MoveEvents) -> StoreResult<MovedSpace>;
         fn put_offer(offer: &SpaceOffer) -> StoreResult<()>;
         fn delete_offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
         fn offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;

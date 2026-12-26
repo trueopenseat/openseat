@@ -28,7 +28,8 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
 use openseat_types::id::OutputId;
 use openseat_types::id::{
-    BundleId, DeploymentId, EnvironmentId, ForeignBundleId, SpaceId, SpaceName, UserId, VersionId,
+    BundleId, DeploymentId, EnvironmentId, ForeignBundleId, GalaxyId, SpaceId, SpaceName, UserId,
+    VersionId,
 };
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::{EnvironmentPlan, PLAN_VERSION, VersionPlan};
@@ -319,6 +320,25 @@ struct Started {
     settings: SpaceSettings,
 }
 
+/// Who owns a space that is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewOwner {
+    /// A person: the space is personal.
+    User(UserId),
+    /// A galaxy. `creator` gets a bound rule that gives `collaborator`
+    /// (GX-16).
+    Galaxy { galaxy: GalaxyId, creator: UserId },
+}
+
+impl NewOwner {
+    /// The account that makes the space.
+    const fn maker(self) -> UserId {
+        match self {
+            NewOwner::User(user) | NewOwner::Galaxy { creator: user, .. } => user,
+        }
+    }
+}
+
 impl<S: Store + 'static> Deployer<S> {
     /// The space with this name, created if the name is free. The caller
     /// becomes the owner of a space that is created. A space that exists
@@ -334,6 +354,7 @@ impl<S: Store + 'static> Deployer<S> {
         visibility: Option<Visibility>,
         owner: UserId,
     ) -> Result<(Space, bool)> {
+        let owner = NewOwner::User(owner);
         self.ensure_space_with(name, content_type, title, visibility, owner, None)
             .await
     }
@@ -343,13 +364,17 @@ impl<S: Store + 'static> Deployer<S> {
     /// one; a space without a type that exists is taken whatever type is
     /// asked for. `external` gives a new space an external name, and the
     /// store gives it an external number.
+    ///
+    /// A space that exists is answered whoever owns it. In a galaxy also:
+    /// `request.not_found` for a galaxy or an account that is gone, and
+    /// `galaxy.at_limit` when the galaxy has its `max_spaces`.
     pub async fn ensure_space_with(
         &self,
         name: &SpaceName,
         content_type: &str,
         title: Option<String>,
         visibility: Option<Visibility>,
-        owner: UserId,
+        owner: NewOwner,
         external: Option<String>,
     ) -> Result<(Space, bool)> {
         let store = &self.inner.store;
@@ -407,7 +432,10 @@ impl<S: Store + 'static> Deployer<S> {
                         // The store gives the number.
                         id: 0,
                     }),
-                owner: Owner::User(owner),
+                owner: match owner {
+                    NewOwner::User(user) => Owner::User(user),
+                    NewOwner::Galaxy { galaxy, .. } => Owner::Galaxy(galaxy),
+                },
                 // Private unless the creator says otherwise.
                 visibility: visibility.unwrap_or(Visibility::Private),
                 settings: Default::default(),
@@ -416,12 +444,18 @@ impl<S: Store + 'static> Deployer<S> {
                 node_id: self.node_id(),
                 backend: None,
             };
-            match store.insert_space(&space).await {
+            let inserted = match owner {
+                NewOwner::User(_) => store.insert_space(&space).await,
+                NewOwner::Galaxy { creator, .. } => {
+                    store.insert_space_in_galaxy(&space, creator).await
+                }
+            };
+            match inserted {
                 Ok(()) => {
                     self.event(
                         "space.created",
                         space.id,
-                        Some(owner),
+                        Some(owner.maker()),
                         None,
                         json!({ "name": name.as_str(), "type": content_type }),
                     );
@@ -1316,8 +1350,8 @@ impl<S: Store + 'static> Deployer<S> {
                 run.row.trigger == DeploymentTrigger::Rebuild,
                 // The backend admits the user who started the deployment,
                 // the follower for one that following started, and for a
-                // rebuild the space's owner (C29). A space no account owns
-                // was refused above.
+                // rebuild the space's owner (C29). A galaxy has no account:
+                // there it is the administrator who started the rebuild.
                 match space.owner.user() {
                     Some(owner) if run.row.trigger == DeploymentTrigger::Rebuild => owner,
                     _ => run.row.user_id,

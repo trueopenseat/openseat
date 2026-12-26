@@ -31,6 +31,6 @@ pub mod upgrade;
 pub use forward::{BoxError, ProxyBody};
 pub use framing::{FramingWatch, Guarded};
 pub use resolve::{Resolved, SpaceResolver, SpaceRoute};
-pub use service::{ConnInfo, NO_ACCOUNT_OWNS_IT, ProxyConfig, ProxyService};
+pub use service::{ConnInfo, OWNER_NOT_KNOWN, ProxyConfig, ProxyService};
 pub use slots::{BoxIo, Connector, DispatcherSlots, Grant, Io, Slot, Slots};
 pub use upgrade::{OpenAddresses, WebSocketOptions};

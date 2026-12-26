@@ -289,12 +289,15 @@ impl<S: Store + 'static> Deployer<S> {
     /// operations of a move ("moves need a kind that supports them");
     /// `backend.unknown` or `backend.missing`, `backend.stopped`,
     /// `backend.closed` and `backend.not_allowed` for the target or the
-    /// source; `backend.weaker` unless `allow_weaker`.
+    /// source; `backend.weaker` unless `allow_weaker`. `by` asked for the
+    /// move: the target's `publishers` must admit that account for a
+    /// galaxy's space, and the owner for a personal one.
     pub async fn move_refusal(
         &self,
         space: &Space,
         to: &str,
         allow_weaker: bool,
+        by: Option<UserId>,
     ) -> Result<Option<Error>> {
         let backends = &self.inner.backends;
         let Some(from) = self.inner.store.space_backend(space.id).await? else {
@@ -376,22 +379,20 @@ impl<S: Store + 'static> Deployer<S> {
                 ));
             }
         }
-        let Some(owner) = space.owner.user() else {
-            // GX0: C3 lets a galaxy's space through
-            // ([`crate::owner_runs_here`]) and asks about its publishers
-            // here. Not reached from a rebuild, which skips the space
-            // before it asks this.
+        // The owner's work runs there from now on (C29). A galaxy has no
+        // account: whoever asked for the move is asked about.
+        self.runs_here(space)?;
+        let Some(publisher) = space.owner.user().or(by) else {
             return Ok(Some(Error::new(
-                ErrorCode::NodeSpaceElsewhere,
+                ErrorCode::BackendNotAllowed,
                 format!(
-                    "space `{}` has an owner this release does not know; a node of a newer \
-                     release moves it",
+                    "space `{}` belongs to a galaxy, and the account that asked for its move is \
+                     gone; ask for the move again",
                     space.name
                 ),
             )));
         };
-        // The owner's work runs there from now on (C29).
-        if let Err(refused) = self.check_publishers(to, owner).await {
+        if let Err(refused) = self.check_publishers(to, publisher).await {
             return Ok(Some(refused));
         }
         // The safeguards apply to a move as to a start, whatever
@@ -855,7 +856,10 @@ impl<S: Store + 'static> Deployer<S> {
             .space(space.id)
             .await?
             .ok_or_else(|| Error::new(ErrorCode::RequestNotFound, "the space was deleted"))?;
-        if let Some(refused) = self.move_refusal(&current, to, moving.allow_weaker).await? {
+        if let Some(refused) = self
+            .move_refusal(&current, to, moving.allow_weaker, moving.by)
+            .await?
+        {
             return Err(refused);
         }
         go_on()?;

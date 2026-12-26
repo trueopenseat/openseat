@@ -694,7 +694,12 @@ impl DeploymentRepo for PgStore {
     }
 
     async fn insert_change(&self, change: &Change) -> StoreResult<()> {
+        let space = change.space_id.to_string();
         with_retry!(self, "insert_change", |tx| {
+            // A move of the space to another owner asks for its changes
+            // under the same lock.
+            tx.guard_known(sql(super::spaces::LOCK_SPACE).bind(&space))
+                .await?;
             let changed = tx
                 .execute(
                     sql(

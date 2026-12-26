@@ -676,6 +676,8 @@ impl DeploymentRepo for SqliteStore {
     }
 
     async fn insert_change(&self, change: &Change) -> StoreResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &change.space_id.to_string()).await?;
         let changed = execute(
             sqlx::query(
                 "INSERT INTO changes (id, created_at, updated_at, revision, space_id, user_id,
@@ -694,13 +696,14 @@ impl DeploymentRepo for SqliteStore {
             .bind(change.error_code.map(|c| c.as_str()))
             .bind(change.finished_at)
             .bind(change.note.as_deref()),
-            &self.writer,
+            &mut *tx,
         )
         .await?;
         if changed == 0 {
+            drop(tx);
             return repeated_insert(self.change_on(&self.writer, change.id).await?, change);
         }
-        Ok(())
+        tx.commit().await.map_err(map_error)
     }
 
     async fn change(&self, id: ChangeId) -> StoreResult<Option<Change>> {

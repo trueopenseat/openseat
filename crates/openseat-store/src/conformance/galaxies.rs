@@ -13,10 +13,11 @@ use super::{
 };
 use crate::HubStore;
 use crate::model::{
-    AccessRule, Approved, BOUND_NOT_WRITTEN, External, ForeignBundle, Galaxy, GalaxyMember, Grant,
-    HookRotation, Integration, Millis, MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS,
-    Output, Owner, Principal, RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook,
-    SpaceKind, SpaceOffer, SpaceRole, User, Version, note_unknown_owner,
+    AccessRule, Approved, BOUND_NOT_WRITTEN, CHANGE_RUNS_AT_MOST_MS, ChangeKind, ChangeState,
+    External, ForeignBundle, Galaxy, GalaxyMember, Grant, HookRotation, Integration, Millis,
+    MoveEvents, MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS, Output, Owner,
+    Principal, RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceOffer,
+    SpaceRole, User, Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
@@ -24,6 +25,7 @@ use crate::testing_roles;
 use openseat_types::api::galaxies::GalaxyCounts;
 use openseat_types::api::hooks::NotifySuspended;
 use openseat_types::api::hub_socket::AttachedAs;
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, SpaceId, UserId, VolumeId};
 use openseat_types::permissions::{Perm, PermSet, RoleKind};
@@ -293,6 +295,10 @@ async fn every_write(
     write!("insert_version", store.insert_version(&version(&files)));
     write!("lock_space", store.lock_space(&deployment(&files, ada)));
     write!(
+        "insert_change",
+        store.insert_change(&super::change(&of.space, ada, ChangeKind::Settings))
+    );
+    write!(
         "put_foreign_bundle",
         store.put_foreign_bundle(
             &ForeignBundle {
@@ -373,6 +379,15 @@ async fn every_write(
         store.delete_space_leaving(id, revision, &[], &deleted(&of.space))
     );
     done
+}
+
+/// The events of a move of the space.
+pub fn move_events(space: SpaceId) -> MoveEvents {
+    let of = |kind: &str| Event::new(kind, T0).space(space);
+    MoveEvents {
+        moved: of("space.owner_changed"),
+        suspended: of("notify.suspended"),
+    }
 }
 
 fn deleted(space: &Space) -> Event {
@@ -719,7 +734,13 @@ pub async fn no_write_changes_a_space_of_an_unknown_owner(store: &HubStore) {
                 mover[0],
                 refusal(
                     store
-                        .move_space(odd.space.id, is, MoveTo::Galaxy(analytics), T0)
+                        .move_space(
+                            odd.space.id,
+                            is,
+                            MoveTo::Galaxy(analytics),
+                            T0,
+                            &move_events(odd.space.id),
+                        )
                         .await,
                 ),
             ),
@@ -727,7 +748,13 @@ pub async fn no_write_changes_a_space_of_an_unknown_owner(store: &HubStore) {
                 mover[1],
                 refusal(
                     store
-                        .move_space(odd.space.id, is, MoveTo::Offered(ada.id), T0)
+                        .move_space(
+                            odd.space.id,
+                            is,
+                            MoveTo::Offered(ada.id),
+                            T0,
+                            &move_events(odd.space.id),
+                        )
                         .await,
                 ),
             ),
@@ -899,7 +926,6 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "end_deployment_proving",
             "update_deployment_proving",
             "set_deployment_source",
-            "insert_change",
             "update_change",
             "insert_end_event",
             "insert_remote_instance",
@@ -2827,6 +2853,11 @@ async fn waiting(store: &HubStore, space: SpaceId) {
     assert!(put.written);
 }
 
+/// Whether the content session with this hash is there.
+async fn open(store: &HubStore, hash: &str) -> bool {
+    store.content_session_by_hash(hash).await.unwrap().is_some()
+}
+
 async fn wanted(store: &HubStore, space: SpaceId) -> i64 {
     store.wanted_of(&[space]).await.unwrap()[0].1
 }
@@ -2846,20 +2877,38 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     let kept = rule(&sales.space, Principal::User(bob.id), SpaceRole::Viewer);
     store.put_access_rule(&kept).await.unwrap();
     let (is, others) = (sales.space.revision, everything(store, &beside).await);
+    let signed_in = super::session(&bob, "bobs");
+    store.insert_session(&signed_in).await.unwrap();
+    for (of, hash) in [(&sales, "in"), (&beside, "beside")] {
+        let content = super::content_session(store, &signed_in, &of.space, hash).await;
+        store.insert_content_session(&content).await.unwrap();
+    }
 
     let before = of_a_move(store, &sales).await;
     let into = MoveTo::Galaxy(analytics.id);
     for wrong in [is - 1, is + 1] {
         assert_eq!(
-            store.move_space(id, wrong, into, T0 + 9).await,
+            store
+                .move_space(id, wrong, into, T0 + 9, &move_events(id))
+                .await,
             Err(StoreError::Conflict)
         );
     }
     assert_eq!(of_a_move(store, &sales).await, before);
 
+    // The events are written with the move, and only then.
+    let said = |space, kind: &'static str| async move {
+        let events = store.list_events(Some(space), None, 100).await.unwrap();
+        events.iter().filter(|event| event.kind == kind).count()
+    };
+    assert_eq!(said(id, "space.owner_changed").await, 0);
+
     // In. The former owner had a rule of its own, which gives less.
     let was_wanted = wanted(store, id).await;
-    let moved = store.move_space(id, is, into, T0 + 9).await.unwrap();
+    let moved = store
+        .move_space(id, is, into, T0 + 9, &move_events(id))
+        .await
+        .unwrap();
     let now = Space {
         owner: Owner::Galaxy(analytics.id),
         revision: is + 1,
@@ -2873,9 +2922,23 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
             from: Owner::User(ada.id),
             ended_grants: 1,
             ended_mounts: Vec::new(),
+            suspended: true,
         }
     );
     assert_eq!(store.space(id).await.unwrap(), Some(now.clone()));
+    for kind in ["space.owner_changed", "notify.suspended"] {
+        assert_eq!(said(id, kind).await, 1, "{kind}");
+    }
+    let quiet = space("quiet", &ada);
+    store.insert_space(&quiet).await.unwrap();
+    let events = move_events(quiet.id);
+    let gone = store.move_space(quiet.id, 1, into, T0 + 9, &events).await;
+    assert!(!gone.unwrap().suspended);
+    let counts = (
+        said(quiet.id, "space.owner_changed").await,
+        said(quiet.id, "notify.suspended").await,
+    );
+    assert_eq!(counts, (1, 0), "a space without a notification");
     let mut rules = store.list_access_rules(id).await.unwrap();
     rules.sort_by_key(|r| r.galaxy_bound);
     assert_eq!(rules.len(), 2);
@@ -2900,6 +2963,10 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     assert_eq!(left[0].space_id, beside.space.id);
     assert!(wanted(store, id).await > was_wanted);
     assert_eq!(store.attachments(id).await.unwrap().len(), 1);
+    // Everyone's access is decided again.
+    assert!(!open(store, "in").await);
+    let content = super::content_session(store, &signed_in, &now, "out").await;
+    store.insert_content_session(&content).await.unwrap();
 
     // It is the galaxy's now: a volume, a notification and a consent of its
     // own.
@@ -2928,13 +2995,15 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     let before = of_a_move(store, &sales).await;
     let out = MoveTo::Offered(bob.id);
     assert_eq!(
-        store.move_space(id, now.revision + 1, out, T0 + 30).await,
+        store
+            .move_space(id, now.revision + 1, out, T0 + 30, &move_events(id))
+            .await,
         Err(StoreError::Conflict)
     );
     assert_eq!(of_a_move(store, &sales).await, before);
     let was_wanted = wanted(store, id).await;
     let moved = store
-        .move_space(id, now.revision, out, T0 + 30)
+        .move_space(id, now.revision, out, T0 + 30, &move_events(id))
         .await
         .unwrap();
     let then = Space {
@@ -2950,6 +3019,7 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
             from: Owner::Galaxy(analytics.id),
             ended_grants: 1,
             ended_mounts: vec![data],
+            suspended: true,
         }
     );
     assert_eq!(store.space(id).await.unwrap(), Some(then));
@@ -2960,12 +3030,15 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     let mounts = testing_galaxies::raw_mounts(store, id).await.unwrap();
     assert!(mounts.is_empty(), "{mounts:?}");
     let counts = store.galaxy_counts(analytics.id).await.unwrap();
-    assert_eq!((counts.spaces, counts.volumes), (0, 1));
+    assert_eq!((counts.spaces, counts.volumes), (1, 1));
+    assert_eq!(said(id, "space.owner_changed").await, 2);
     assert!(wanted(store, id).await > was_wanted);
+    assert!(!open(store, "out").await);
+    assert!(open(store, "beside").await);
     // Accepted once: the offer went with the move.
     assert_eq!(
         store
-            .move_space(id, now.revision + 1, out, T0 + 31)
+            .move_space(id, now.revision + 1, out, T0 + 31, &move_events(id))
             .await
             .unwrap_err(),
         StoreError::NotFound
@@ -2997,14 +3070,22 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
         (MoveTo::Offered(ada.id), StoreError::NotFound),
     ] {
         assert_eq!(
-            store.move_space(sales.space.id, is, to, T0 + 9).await,
+            store
+                .move_space(sales.space.id, is, to, T0 + 9, &move_events(sales.space.id))
+                .await,
             Err(why)
         );
     }
     // A galaxy that is not there is told before a change of the space.
     assert_eq!(
         store
-            .move_space(sales.space.id, is + 1, nowhere, T0 + 9)
+            .move_space(
+                sales.space.id,
+                is + 1,
+                nowhere,
+                T0 + 9,
+                &move_events(sales.space.id)
+            )
             .await,
         Err(StoreError::NotFound)
     );
@@ -3012,7 +3093,9 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     assert_eq!(store.put_offer(&offer).await, Err(StoreError::Conflict));
     assert_eq!(of_a_move(store, &sales).await, before);
     assert_eq!(
-        store.move_space(SpaceId::new(), 1, into, T0).await,
+        store
+            .move_space(SpaceId::new(), 1, into, T0, &move_events(SpaceId::new()))
+            .await,
         Err(StoreError::NotFound)
     );
     testing_galaxies::write_owners(store, odd.space.id, None, None)
@@ -3022,7 +3105,13 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     for to in [into, MoveTo::Offered(ada.id)] {
         assert_eq!(
             store
-                .move_space(odd.space.id, odd.space.revision, to, T0 + 9)
+                .move_space(
+                    odd.space.id,
+                    odd.space.revision,
+                    to,
+                    T0 + 9,
+                    &move_events(odd.space.id)
+                )
                 .await,
             Err(ELSEWHERE)
         );
@@ -3036,7 +3125,13 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     store.insert_space_in_galaxy(&ingest, ada.id).await.unwrap();
     for to in [analytics.id, finance.id] {
         let answer = store
-            .move_space(ingest.id, 1, MoveTo::Galaxy(to), T0 + 9)
+            .move_space(
+                ingest.id,
+                1,
+                MoveTo::Galaxy(to),
+                T0 + 9,
+                &move_events(ingest.id),
+            )
             .await;
         assert!(matches!(answer, Err(StoreError::Invalid(_))), "{answer:?}");
     }
@@ -3053,7 +3148,9 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     store.insert_space_in_galaxy(&theirs, ada.id).await.unwrap();
     store.insert_space(&mine).await.unwrap();
     assert_eq!(
-        store.move_space(mine.id, 1, into, T0 + 9).await,
+        store
+            .move_space(mine.id, 1, into, T0 + 9, &move_events(mine.id))
+            .await,
         Err(StoreError::ExternalNameTaken)
     );
     assert_eq!(read(mine.id).await.owner, Owner::User(bob.id));
@@ -3061,7 +3158,13 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     store.put_offer(&offer).await.unwrap();
     assert_eq!(
         store
-            .move_space(theirs.id, 1, MoveTo::Offered(bob.id), T0 + 9)
+            .move_space(
+                theirs.id,
+                1,
+                MoveTo::Offered(bob.id),
+                T0 + 9,
+                &move_events(theirs.id)
+            )
             .await,
         Err(StoreError::ExternalNameTaken)
     );
@@ -3069,11 +3172,23 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     assert_eq!(store.offer(theirs.id).await.unwrap(), Some(offer));
     // Another galaxy has no such name.
     store
-        .move_space(mine.id, 1, MoveTo::Galaxy(finance.id), T0 + 9)
+        .move_space(
+            mine.id,
+            1,
+            MoveTo::Galaxy(finance.id),
+            T0 + 9,
+            &move_events(mine.id),
+        )
         .await
         .unwrap();
     store
-        .move_space(theirs.id, 1, MoveTo::Offered(bob.id), T0 + 9)
+        .move_space(
+            theirs.id,
+            1,
+            MoveTo::Offered(bob.id),
+            T0 + 9,
+            &move_events(theirs.id),
+        )
         .await
         .unwrap();
 }
@@ -3117,7 +3232,7 @@ pub async fn a_deployment_under_way_stops_a_move(store: &HubStore) {
             }
             let before = of_a_move(store, &sales).await;
             assert_eq!(
-                store.move_space(id, is, to, T0 + 9).await,
+                store.move_space(id, is, to, T0 + 9, &move_events(id)).await,
                 Err(StoreError::InProgress),
                 "{to:?} {state:?}"
             );
@@ -3126,7 +3241,97 @@ pub async fn a_deployment_under_way_stops_a_move(store: &HubStore) {
         now.state = end;
         now.finished_at = Some(T0 + 8);
         store.update_deployment(&now, Activating).await.unwrap();
-        store.move_space(id, is, to, T0 + 9).await.unwrap();
+        store
+            .move_space(id, is, to, T0 + 9, &move_events(id))
+            .await
+            .unwrap();
+    }
+}
+
+/// A space stays where it is while a change of it, or a move of its backend,
+/// is under way, and moves once that is over. A change that its node left
+/// unfinished does not hold the space for good.
+pub async fn a_change_or_a_backends_move_under_way_stops_a_move(store: &HubStore) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    // Those of another space hold nothing here.
+    let other = space("other", &ada);
+    store.insert_space(&other).await.unwrap();
+    store
+        .insert_change(&super::change(&other, &ada, ChangeKind::Restart))
+        .await
+        .unwrap();
+    for (to, late) in [
+        (MoveTo::Galaxy(analytics.id), false),
+        (MoveTo::Offered(bob.id), false),
+        (MoveTo::Galaxy(analytics.id), true),
+    ] {
+        if to == MoveTo::Offered(bob.id) {
+            let offer = offer_of(&sales.space, bob.id, ada.id, T0);
+            store.put_offer(&offer).await.unwrap();
+        }
+        let is = store.space(id).await.unwrap().unwrap().revision;
+        let refused = |what: &'static str, at: Millis| {
+            let sales = &sales;
+            async move {
+                let before = of_a_move(store, sales).await;
+                assert_eq!(
+                    store.move_space(id, is, to, at, &move_events(id)).await,
+                    Err(StoreError::InProgress),
+                    "{to:?} {what}"
+                );
+                assert_eq!(of_a_move(store, sales).await, before);
+            }
+        };
+
+        // A move of the backend, from its first phase until its row ends;
+        // the row before its turn holds nothing.
+        let mut to_b = super::backends::rebuild(&ada);
+        to_b.to_backend = Some("b".to_owned());
+        let mut row = super::backends::rebuild_space(&to_b, &sales.space, 0);
+        store.insert_rebuild(&to_b, &[row.clone()]).await.unwrap();
+        row.state = RebuildSpaceState::Deploying;
+        row.phase = Some("stopping".to_owned());
+        store.update_rebuild_space(&row, T0 + 1).await.unwrap();
+        refused("a phase", T0 + 9).await;
+        // The rebuild may be over before the move is.
+        store
+            .finish_rebuild(to_b.id, RebuildState::Cancelled, T0 + 2)
+            .await
+            .unwrap();
+        refused("a phase of a rebuild that is over", T0 + 9).await;
+        row.phase = None;
+        row.state = RebuildSpaceState::Failed;
+        store.update_rebuild_space(&row, T0 + 3).await.unwrap();
+
+        // A change, in each state it has before its end.
+        let mut change = super::change(&sales.space, &ada, ChangeKind::Settings);
+        store.insert_change(&change).await.unwrap();
+        for state in [ChangeState::Pending, ChangeState::Applying] {
+            let was = std::mem::replace(&mut change.state, state);
+            if was != state {
+                change = store.update_change(&change, was).await.unwrap();
+            }
+            let until = change.updated_at + CHANGE_RUNS_AT_MOST_MS;
+            refused("a change", until - 1).await;
+        }
+        let mut at = T0 + 9;
+        if late {
+            at = change.updated_at + CHANGE_RUNS_AT_MOST_MS;
+        } else {
+            let was = std::mem::replace(&mut change.state, ChangeState::Succeeded);
+            change.finished_at = Some(T0 + 8);
+            store.update_change(&change, was).await.unwrap();
+        }
+        store
+            .move_space(id, is, to, at, &move_events(id))
+            .await
+            .unwrap();
     }
 }
 
@@ -3159,7 +3364,9 @@ pub async fn an_owner_attachment_stops_a_move_in(store: &HubStore) {
         let names = names.iter().map(|name| (*name).to_owned()).collect();
         let is = store.space(id).await.unwrap().unwrap().revision;
         assert_eq!(
-            store.move_space(id, is, into, T0 + 9).await,
+            store
+                .move_space(id, is, into, T0 + 9, &move_events(id))
+                .await,
             Err(StoreError::OwnerAttachments(names))
         );
         if attached.len() == 2 {
@@ -3169,7 +3376,10 @@ pub async fn an_owner_attachment_stops_a_move_in(store: &HubStore) {
         store.delete_attachment(id, gone).await.unwrap();
     }
     let is = store.space(id).await.unwrap().unwrap().revision;
-    store.move_space(id, is, into, T0 + 9).await.unwrap();
+    store
+        .move_space(id, is, into, T0 + 9, &move_events(id))
+        .await
+        .unwrap();
 }
 
 /// What only an account does is not stored for a space of a galaxy: an
@@ -3187,6 +3397,7 @@ pub async fn a_galaxys_space_has_no_owners_act(store: &HubStore) {
             sales.space.revision,
             MoveTo::Galaxy(analytics.id),
             T0 + 9,
+            &move_events(id),
         )
         .await
         .unwrap();
@@ -3224,7 +3435,8 @@ pub async fn an_offer_ends(store: &HubStore) {
         .await
         .unwrap();
     let id = ingest.id;
-    let accept = |by: UserId, at| store.move_space(id, 1, MoveTo::Offered(by), at);
+    let events = move_events(id);
+    let accept = |by: UserId, at| store.move_space(id, 1, MoveTo::Offered(by), at, &events);
     assert_eq!(store.offer(id).await.unwrap(), None);
     assert_eq!(store.delete_offer(id).await.unwrap(), None);
     assert_eq!(accept(bob.id, T0).await, Err(StoreError::NotFound));
@@ -3364,7 +3576,10 @@ pub async fn max_spaces_holds(store: &HubStore) {
     let into = MoveTo::Galaxy(analytics.id);
     let ingest = space_in(&analytics, "ingest");
     store.insert_space_in_galaxy(&ingest, ada.id).await.unwrap();
-    store.move_space(sales.id, 1, into, T0 + 1).await.unwrap();
+    store
+        .move_space(sales.id, 1, into, T0 + 1, &move_events(sales.id))
+        .await
+        .unwrap();
     let first = analytics.clone();
     let neither = async |max| {
         let refused = space_in(&first, "refused");
@@ -3374,7 +3589,9 @@ pub async fn max_spaces_holds(store: &HubStore) {
         );
         assert_eq!(store.space(refused.id).await.unwrap(), None);
         assert_eq!(
-            store.move_space(extra.id, 1, into, T0 + 2).await,
+            store
+                .move_space(extra.id, 1, into, T0 + 2, &move_events(extra.id))
+                .await,
             Err(at(max))
         );
         assert_eq!(store.space(extra.id).await.unwrap(), Some(extra.clone()));
@@ -3387,7 +3604,10 @@ pub async fn max_spaces_holds(store: &HubStore) {
     neither(1).await;
     analytics.bounds.max_spaces = 3;
     store.update_galaxy(&analytics).await.unwrap();
-    store.move_space(extra.id, 1, into, T0 + 2).await.unwrap();
+    store
+        .move_space(extra.id, 1, into, T0 + 2, &move_events(extra.id))
+        .await
+        .unwrap();
 }
 
 /// A write of the access list keeps the rules that are bound, but for the

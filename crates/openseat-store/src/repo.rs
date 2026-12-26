@@ -45,7 +45,7 @@ use crate::model::{
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
-use crate::model::{MoveTo, MovedSpace, SpaceOffer};
+use crate::model::{MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
 use crate::model::{Volume, VolumeMountRow, VolumeStep};
 use openseat_types::api::backends::BackendState;
@@ -586,12 +586,15 @@ pub trait GroupRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Group>>> + Send;
     /// Makes the user a member of exactly `groups` among the groups whose
     /// source is `source`. Memberships of groups with another source are
-    /// not touched. [`StoreError::Conflict`] if one of `groups` does not
-    /// exist or has another source; then nothing changes.
+    /// not touched. `identity` is the one of the sign-in that says so.
+    /// [`StoreError::Conflict`] if it is no longer the user's at `source`,
+    /// or if one of `groups` does not exist or has another source; then
+    /// nothing changes.
     fn set_groups_of_user_from(
         &self,
         user: UserId,
         source: &str,
+        identity: IdentityId,
         groups: &[GroupId],
         now: Millis,
     ) -> impl Future<Output = StoreResult<()>> + Send;
@@ -607,8 +610,15 @@ pub trait GroupRepo: Send + Sync {
         &self,
         user: UserId,
     ) -> impl Future<Output = StoreResult<Vec<Identity>>> + Send;
-    /// Does nothing if the identity does not exist.
-    fn delete_identity(&self, id: IdentityId) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes an identity. When it was the user's last of its provider, the
+    /// user's memberships of the groups whose source is that provider go
+    /// with it, in one step: no later sign-in could correct them. Answers
+    /// the names of the groups left, in order. Does nothing if the identity
+    /// does not exist.
+    fn delete_identity(
+        &self,
+        id: IdentityId,
+    ) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
 }
 
 /// What is recorded about sign-in providers, and the device codes of the
@@ -1345,6 +1355,8 @@ pub trait DeploymentRepo: Send + Sync {
         notify: &NotifyFacts,
     ) -> impl Future<Output = StoreResult<DeploymentEnd>> + Send;
 
+    /// Under the space's lock, so that a move of the space to another owner
+    /// sees the change or comes before it.
     fn insert_change(&self, change: &Change) -> impl Future<Output = StoreResult<()>> + Send;
     fn change(&self, id: ChangeId) -> impl Future<Output = StoreResult<Option<Change>>> + Send;
     /// Changes of a space, newest first, older than `before`, at most
@@ -3925,14 +3937,19 @@ pub trait GalaxyRepo: Send + Sync {
     /// stored one, in one transaction: the row's owner, and the end of what
     /// was given or approved under the former one, which is the viewers'
     /// grants, the owner's approval, and the notification, which is
-    /// suspended and loses its waiting rows (GX-17, GX-18). The space's
-    /// `wanted` number rises. When it refuses, nothing is written.
+    /// suspended and loses its waiting rows (GX-17, GX-18). The content
+    /// sessions of the space end, so that everyone's access is decided
+    /// again. The space's `wanted` number rises, and the events are written:
+    /// `events.suspended` for a space with a notification. When it refuses,
+    /// nothing is written.
     ///
     /// Always: [`StoreError::NotFound`] for a space, a galaxy or an account
     /// that does not exist, [`StoreError::Conflict`] when the space changed
     /// since it was read, [`StoreError::SpaceElsewhere`] for an owner this
-    /// release does not know, [`StoreError::InProgress`] while a deployment
-    /// of the space is under way, read under the space's lock, and
+    /// release does not know, [`StoreError::InProgress`] while a deployment,
+    /// a change or a move of the backend of the space is under way, read
+    /// under the space's lock (a change that nothing has written for
+    /// [`crate::model::CHANGE_RUNS_AT_MOST_MS`] counts as left behind), and
     /// [`StoreError::ExternalNameTaken`] when the new principal has a space
     /// with the same external name. A principal that does not exist is told
     /// before a change of the space.
@@ -3947,15 +3964,13 @@ pub trait GalaxyRepo: Send + Sync {
     /// space to it, whoever else has one, and [`StoreError::Expired`] when
     /// the offer is past its time. The offer, the space's mounts and its
     /// bound rules are gone afterwards; the volumes stay.
-    ///
-    /// Whether a change of the settings or a move of the backend runs is
-    /// the caller's to ask.
     fn move_space(
         &self,
         space: SpaceId,
         revision: i64,
         to: MoveTo,
         now: Millis,
+        events: &MoveEvents,
     ) -> impl Future<Output = StoreResult<MovedSpace>> + Send;
     /// Stores the offer of a galaxy's space to an account. A space has one:
     /// one that is past its time at `offer.created_at` is replaced, and a

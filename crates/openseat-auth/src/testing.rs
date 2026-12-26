@@ -131,6 +131,11 @@ pub async fn hub_with_provider(default_role: &str) -> Hub {
 
 /// [`hub_with_provider`], with this `group_map`.
 pub async fn hub_with_provider_groups(default_role: &str, map: serde_json::Value) -> Hub {
+    hub_with(config_with_provider(default_role, map)).await
+}
+
+/// [`config`], with the provider `corp` and this `group_map`.
+pub fn config_with_provider(default_role: &str, map: serde_json::Value) -> AuthConfig {
     let config: openseat_types::config::ProviderConfig =
         serde_json::from_value(serde_json::json!({
             "id": "corp", "name": "Example Corp", "type": "oidc",
@@ -146,7 +151,7 @@ pub async fn hub_with_provider_groups(default_role: &str, map: serde_json::Value
         client_secret: Ok("secret".to_owned()),
         metadata: None,
     });
-    hub_with(auth).await
+    auth
 }
 
 pub async fn hub_with(config: AuthConfig) -> Hub {
@@ -209,6 +214,11 @@ impl Hub {
     /// Another `Auth` over the same database through a store whose calls
     /// can be held and whose answers can be lost.
     pub async fn faulty(&self) -> (Auth<Faulty>, Faulty) {
+        self.faulty_with(config()).await
+    }
+
+    /// [`Hub::faulty`], with this configuration.
+    pub async fn faulty_with(&self, config: AuthConfig) -> (Auth<Faulty>, Faulty) {
         let keys = Keys::load_or_create(&self.dir.path().join("keys")).unwrap();
         let store = Faulty::new(self.store.clone());
         let auth = Auth::new(
@@ -217,7 +227,7 @@ impl Hub {
             keys.sealer(),
             self.events.clone(),
             self.clock.clone(),
-            config(),
+            config,
         )
         .unwrap();
         auth.load_roles().await.unwrap();

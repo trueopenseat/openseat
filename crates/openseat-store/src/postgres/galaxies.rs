@@ -33,9 +33,9 @@ use super::spaces::{LOCK_SPACE, SPACE, principal_columns, put_rule, space_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, json, parsed, repeated_insert, sql, unmatched};
 use crate::model::{
-    Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveTo, MovedSpace, Owner, Principal, Space,
-    SpaceOffer, creators_rule, refuse_first_owner, refuse_more_spaces, refuse_no_galaxy,
-    refuse_offer, refuse_second_offer,
+    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
+    MovedSpace, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
+    refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -67,6 +67,14 @@ const LOCK_GALAXIES_OF_PRINCIPAL: &str = "SELECT id FROM galaxies
 const LOCK_GALAXIES_OF_ROLE: &str = "SELECT id FROM galaxies
      WHERE id IN (SELECT galaxy_id FROM galaxy_members WHERE role = $1)
      ORDER BY id FOR NO KEY UPDATE";
+
+/// Whether a change of a space or a move of its backend is under way: a
+/// change written after `$2` that has not ended, and a move that has a phase
+/// stored, which is so until its data is in one place again.
+const WORK_UNDER_WAY: &str = "SELECT EXISTS (SELECT 1 FROM changes
+         WHERE space_id = $1 AND state NOT IN ('succeeded', 'failed') AND updated_at > $2)
+     OR EXISTS (SELECT 1 FROM rebuild_spaces
+         WHERE space_id = $1 AND state = 'deploying' AND phase IS NOT NULL) AS busy";
 
 const GALAXY: &str = "SELECT * FROM galaxies WHERE id = $1";
 const OFFER: &str = "SELECT * FROM space_offers WHERE space_id = $1";
@@ -508,6 +516,7 @@ impl GalaxyRepo for PgStore {
         revision: i64,
         to: MoveTo,
         now: Millis,
+        events: &MoveEvents,
     ) -> StoreResult<MovedSpace> {
         let id = space.to_string();
         // The account of a move into a galaxy is the space's owner, and is
@@ -556,7 +565,14 @@ impl GalaxyRepo for PgStore {
             };
             // `lock_space` stores a deployment under the space's lock and
             // leaves its revision, so only what is read here holds.
-            if tx.one(sql(DEPLOYMENT_BUSY).bind(&id), busy_from).await? {
+            // `insert_change` takes the same lock. The first phase of a move
+            // of the backend is stored while its deployment is under way.
+            let working = sql(WORK_UNDER_WAY)
+                .bind(&id)
+                .bind(now - CHANGE_RUNS_AT_MOST_MS);
+            if tx.one(sql(DEPLOYMENT_BUSY).bind(&id), busy_from).await?
+                || tx.one(working, busy_from).await?
+            {
                 return Err(StoreError::InProgress.into());
             }
             super::spaces::refuse_taken_external(tx, &owner, before.external.as_ref()).await?;
@@ -576,8 +592,15 @@ impl GalaxyRepo for PgStore {
             let ended_grants = tx
                 .execute(sql("DELETE FROM grants WHERE space_id = $1").bind(&id))
                 .await?;
+            // Everyone's access is decided again, as after `write_access`.
+            tx.execute(sql("DELETE FROM content_sessions WHERE space_id = $1").bind(&id))
+                .await?;
             super::hub_socket::end_approval(tx, &id).await?;
-            super::notify::suspend_for_owner_change(tx, &id, now).await?;
+            let suspended = super::notify::suspend_for_owner_change(tx, &id, now).await?;
+            super::events::insert_in(tx, &events.moved).await?;
+            if suspended {
+                super::events::insert_in(tx, &events.suspended).await?;
+            }
             let mut ended_mounts = Vec::new();
             if into.is_some() {
                 tx.execute(put_rule(&creators_rule(space, account, now)))
@@ -607,6 +630,7 @@ impl GalaxyRepo for PgStore {
                 from: before.owner,
                 ended_grants,
                 ended_mounts,
+                suspended,
             }))
         })
     }

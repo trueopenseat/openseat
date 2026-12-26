@@ -170,7 +170,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(accounts::LOCK_USER),
     ),
     ("insert_identity", Kind::R, Guard::None),
-    ("delete_identity", Kind::R, Guard::None),
+    (
+        "delete_identity",
+        Kind::O,
+        Guard::First(accounts::LOCK_USER_OF_IDENTITY),
+    ),
     (
         "insert_token",
         Kind::R,
@@ -452,7 +456,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::O,
         Guard::First(environments::LOCK_ENVIRONMENT),
     ),
-    ("insert_change", Kind::R, Guard::None),
+    ("insert_change", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("update_change", Kind::R, Guard::None),
     ("insert_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),

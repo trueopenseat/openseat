@@ -7,7 +7,8 @@ use crate::util::{internal, io_error};
 use openseat_content::{ENV_SCRIPT_DIR, RUNTIME_SCRIPTS};
 use openseat_dispatch::{SpecTemplate, WantedSpec};
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{InstanceId, RunId, SpaceId, VersionId};
+use openseat_types::galaxies::GalaxyName;
+use openseat_types::id::{GalaxyId, InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::params::{self, ParamValues};
 use openseat_types::paths::Layout;
 use openseat_types::plan::{
@@ -72,6 +73,8 @@ impl EnvSources {
 pub struct SpecInputs {
     pub space_id: SpaceId,
     pub space_name: String,
+    /// The galaxy that owns the space; `None` for a personal space.
+    pub galaxy: Option<(GalaxyId, GalaxyName)>,
     /// The space's primary address.
     pub address: PrimaryAddress,
     pub content_type: String,
@@ -147,6 +150,16 @@ fn r_bin(interpreter: &Path) -> Option<String> {
         .filter(|dir| !dir.is_empty())
 }
 
+/// The variables that name the galaxy of a space. A personal space gets
+/// none, so that its specs and their hashes are what they were before there
+/// were galaxies (GX-64).
+fn galaxy_env(env: &mut Env, galaxy: Option<&(GalaxyId, GalaxyName)>) {
+    if let Some((id, name)) = galaxy {
+        env.insert("OPENSEAT_GALAXY".into(), name.to_string());
+        env.insert("OPENSEAT_GALAXY_ID".into(), id.to_string());
+    }
+}
+
 /// The variables the Hub provides that are the same for every instance of
 /// the space.
 fn provided_env(inputs: &SpecInputs, address: &SpaceAddress) -> Env {
@@ -154,6 +167,7 @@ fn provided_env(inputs: &SpecInputs, address: &SpaceAddress) -> Env {
     let mut env = Env::new();
     env.insert("OPENSEAT_SPACE".into(), inputs.space_name.clone());
     env.insert("OPENSEAT_SPACE_ID".into(), inputs.space_id.to_string());
+    galaxy_env(&mut env, inputs.galaxy.as_ref());
     env.insert("OPENSEAT_CONTENT_TYPE".into(), inputs.content_type.clone());
     env.insert("OPENSEAT_VERSION".into(), inputs.version_number.to_string());
     env.insert("OPENSEAT_URL".into(), address.url.clone());
@@ -412,6 +426,8 @@ pub struct RunInputs {
     pub instance_id: InstanceId,
     pub space_id: SpaceId,
     pub space_name: String,
+    /// The galaxy that owns the space; `None` for a personal space.
+    pub galaxy: Option<(GalaxyId, GalaxyName)>,
     /// The space's primary address.
     pub address: PrimaryAddress,
     pub content_type: String,
@@ -546,6 +562,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
     let mut provided = Env::new();
     provided.insert("OPENSEAT_SPACE".into(), inputs.space_name.clone());
     provided.insert("OPENSEAT_SPACE_ID".into(), inputs.space_id.to_string());
+    galaxy_env(&mut provided, inputs.galaxy.as_ref());
     provided.insert("OPENSEAT_CONTENT_TYPE".into(), inputs.content_type.clone());
     provided.insert("OPENSEAT_VERSION".into(), inputs.version_number.to_string());
     provided.insert("OPENSEAT_URL".into(), address.url);
@@ -760,6 +777,7 @@ mod tests {
         SpecInputs {
             space_id: SpaceId::new(),
             space_name: "api".into(),
+            galaxy: None,
             address: PrimaryAddress::generated("api"),
             content_type: "fastapi".into(),
             settings: SpaceSettings::default(),
@@ -1165,6 +1183,7 @@ mod tests {
                 instance_id: InstanceId::new(),
                 space_id: SpaceId::new(),
                 space_name: "report".into(),
+                galaxy: None,
                 address: PrimaryAddress::generated("report"),
                 content_type: "script-bash".into(),
                 version_id: VersionId::new(),
@@ -1278,6 +1297,33 @@ mod tests {
         }
     }
 
+    /// A move into another galaxy or out of one is a new hash, so that the
+    /// running units are replaced.
+    #[test]
+    fn the_galaxy_of_a_space_is_part_of_its_spec() {
+        let personal = inputs(fastapi_plan());
+        let (one, other) = (GalaxyId::new(), GalaxyId::new());
+        let of = |galaxy: Option<(GalaxyId, &str)>| {
+            let mut inputs = personal.clone();
+            inputs.galaxy = galaxy.map(|(id, name)| (id, name.parse().unwrap()));
+            let spec = build(inputs, &config(), &layout()).unwrap();
+            let env = spec.template.instance_spec(&InstanceId::new()).unwrap().env;
+            let given = ["OPENSEAT_GALAXY", "OPENSEAT_GALAXY_ID"].map(|v| env.get(v).cloned());
+            (spec.spec_hash, given)
+        };
+        let made = [
+            of(None),
+            of(Some((one, "analytics"))),
+            of(Some((other, "finance"))),
+        ];
+        assert_eq!(made[0].1, [None, None]);
+        assert_eq!(made[1].1, [Some("analytics".into()), Some(one.to_string())]);
+        assert_eq!(made[2].1, [Some("finance".into()), Some(other.to_string())]);
+        assert_ne!(made[0].0, made[1].0);
+        assert_ne!(made[1].0, made[2].0);
+        assert_ne!(made[0].0, made[2].0);
+    }
+
     #[test]
     fn a_rust_instance_and_run_get_the_program_on_the_path_and_no_toolchain() {
         let toolchain = "/usr/lib/rust-toolchains/1.97.0/bin/cargo";
@@ -1334,6 +1380,7 @@ mod tests {
                 instance_id: instance,
                 space_id: SpaceId::new(),
                 space_name: "report".into(),
+                galaxy: None,
                 address: PrimaryAddress::generated("report"),
                 content_type: "quarto".into(),
                 version_id: VersionId::new(),

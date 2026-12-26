@@ -110,7 +110,8 @@ macro_rules! row {
 
 /// The routes mounted after the release before AC4. They have no earlier
 /// answer, so the oracle has no row for them: a test of their own says what
-/// each needs (`tests/roles.rs`, `tests/route_table.rs`).
+/// each needs (`tests/roles.rs`, `tests/route_table.rs`,
+/// `tests/galaxies.rs`).
 pub(super) const ADDED: &[Route] = &[
     types::roles::PERMISSIONS,
     types::roles::LIST,
@@ -120,6 +121,15 @@ pub(super) const ADDED: &[Route] = &[
     types::roles::DELETE,
     types::tokens::GET,
     types::admin::BINARIES,
+    types::galaxies::LIST,
+    types::galaxies::CREATE,
+    types::galaxies::GET,
+    types::galaxies::UPDATE,
+    types::galaxies::DELETE,
+    types::galaxies::MEMBERS,
+    types::galaxies::PUT_MEMBER,
+    types::galaxies::DELETE_MEMBER,
+    types::galaxies::EVENTS,
 ];
 
 /// One row per mounted route, and one per case for a route whose check
@@ -803,6 +813,9 @@ fn the_route_table_decides_as_the_oracle_for_every_route_and_case() {
                     server,
                     grant: ScopeGrant::of_scopes(scopes.as_deref()),
                     is_owner: case.space.owner.is_user(s.user_id),
+                    // No route of the old table names a galaxy.
+                    galaxy: PermSet::EMPTY,
+                    offered: false,
                 };
                 for (row, need) in rows.iter().zip(&needs) {
                     let at = match row.old {

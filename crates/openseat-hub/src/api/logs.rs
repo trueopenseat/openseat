@@ -256,36 +256,21 @@ fn without_addresses(detail: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// `GET /events`: the events of every space and the Hub's own, for an
-/// administrator, with the filters of a space's events but `follow`.
-pub async fn hub_events(
-    State(app): State<Arc<App>>,
-    _caller: Caller,
-    Query(query): Query<HubEventsQuery>,
-) -> ApiResult<Response> {
-    let after = query
+/// The event a page of the server-wide log goes on after.
+pub(super) fn after_of(query: &HubEventsQuery) -> ApiResult<Option<EventId>> {
+    query
         .after
         .as_deref()
         .map(|id| {
             id.parse::<EventId>()
                 .map_err(|_| invalid("`after` is not the id of an event of this list."))
         })
-        .transpose()?;
-    let since = query.since.map(Timestamp::as_millis);
-    let limit = page_limit(query.limit);
-    // Events on their way to the database are written first.
-    app.events.flush().await;
-    let mut rows = app
-        .store
-        .list_all_events_after(after, since, limit + 1)
-        .await?;
-    let more = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
-    let next = if more {
-        rows.last().map(|e| e.id.to_string())
-    } else {
-        None
-    };
+        .transpose()
+}
+
+/// Events as the server-wide log shows them: with the name of the space of
+/// each.
+pub(super) async fn hub_event_items(app: &App, rows: Vec<Event>) -> ApiResult<Vec<HubEvent>> {
     let mut view = EventView {
         names: HashMap::new(),
     };
@@ -303,7 +288,7 @@ pub async fn hub_events(
             None => None,
         };
         let space_gone = row.space_id.is_some() && space.is_none();
-        let event = view.out(&app, row).await;
+        let event = view.out(app, row).await;
         items.push(HubEvent {
             id: event.id,
             at: event.at,
@@ -315,6 +300,33 @@ pub async fn hub_events(
             detail: event.detail,
         });
     }
+    Ok(items)
+}
+
+/// `GET /events`: the events of every space and the Hub's own, for an
+/// administrator, with the filters of a space's events but `follow`.
+pub async fn hub_events(
+    State(app): State<Arc<App>>,
+    _caller: Caller,
+    Query(query): Query<HubEventsQuery>,
+) -> ApiResult<Response> {
+    let after = after_of(&query)?;
+    let since = query.since.map(Timestamp::as_millis);
+    let limit = page_limit(query.limit);
+    // Events on their way to the database are written first.
+    app.events.flush().await;
+    let mut rows = app
+        .store
+        .list_all_events_after(after, since, limit + 1)
+        .await?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = if more {
+        rows.last().map(|e| e.id.to_string())
+    } else {
+        None
+    };
+    let items = hub_event_items(&app, rows).await?;
     Ok(ok(&Page { items, next }))
 }
 

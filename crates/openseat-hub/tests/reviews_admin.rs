@@ -2697,7 +2697,7 @@ fn what_the_role_routes_refuse_is_refused_when_the_review_is_prepared() {
             400,
             "role.invalid",
         ),
-        // What only a galaxy role has, and a galaxy role: not in this release.
+        // What only a galaxy role has, and what a galaxy role has not.
         (
             json!({ "kind": "role_create", "role": {
                 "kind": "space", "name": "orbit", "permissions": ["space.open"],
@@ -2717,14 +2717,19 @@ fn what_the_role_routes_refuse_is_refused_when_the_review_is_prepared() {
             "role.invalid",
         ),
         (
-            role("galaxy", "orbit", &["galaxy.open"], None),
+            role("galaxy", "orbit", &["galaxy.open"], Some("viewer")),
             400,
             "role.invalid",
         ),
         (
-            update("galaxy", "member", 1, json!({ "description": "x" })),
+            update("galaxy", "member", 1, json!({ "every_space": "viewer" })),
             400,
             "role.invalid",
+        ),
+        (
+            update("galaxy", "member", 1, json!({ "name": "orbiter" })),
+            409,
+            "role.seeded",
         ),
         // A revision that is not the role's, and a role that is not there.
         (
@@ -3543,4 +3548,159 @@ fn the_delete_of_an_integration_counts_the_spaces_the_person_cannot_open() {
     let done = agree(&w.hub, &cookie, &id, PASSWORD, "corp-git");
     assert_eq!(done.status, 303, "{}", done.text());
     assert!(w.integration("corp-git").is_none());
+}
+
+/// Makes the galaxy with this account as its owner.
+fn galaxy_of(w: &World, name: &str, owner: &str) {
+    let owner = w.user(owner).expect("the owner").id;
+    let auth = &w.hub.app.auth;
+    w.hub.runtime.block_on(async {
+        let adm = auth.authenticate_bearer(&w.hub.admin, None).await.unwrap();
+        let new = openseat_auth::galaxies::NewGalaxy {
+            name: name.parse().unwrap(),
+            title: None,
+            description: None,
+            owner: Some(owner),
+        };
+        auth.create_galaxy(&adm, new).await.unwrap();
+    });
+}
+
+#[test]
+fn a_galaxy_role_is_created_changed_and_deleted_by_reviews() {
+    let w = world();
+    let _ = w.hub.person("erin", "publisher");
+    let _ = w.hub.person("pub-plain", "publisher");
+    let id = w.prepared(json!({ "kind": "role_create", "role": {
+        "kind": "galaxy", "name": "lead", "description": "Leads.",
+        "permissions": ["galaxy.open"], "space_role": "viewer",
+    } }));
+    let text = w.page(&id).text();
+    for words in [
+        "The galaxy role lead is created.",
+        "It holds galaxy.open: ",
+        "It gives the space role viewer in every space of the galaxy, private ones too.",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    let done = w.agree(&id, "lead");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let made = w.role("galaxy", "lead");
+    assert_eq!(made["space_role"], "viewer", "{made}");
+
+    // Someone holds it in a galaxy: the page says how many it reaches.
+    galaxy_of(&w, "analytics", "erin");
+    let path = "/api/v1/galaxies/analytics/members/user/pub-plain";
+    let bearer = format!("Bearer {}", w.hub.admin);
+    let put = common::http(
+        w.hub.port,
+        "PUT",
+        &w.hub.host(),
+        path,
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+            ("If-Match", "0"),
+        ],
+        Some(br#"{"role":"lead"}"#),
+    );
+    assert_eq!(put.status, 200, "{}", put.text());
+    let change = |revision: &Value| {
+        json!({
+            "kind": "role_update", "role_kind": "galaxy", "name": "lead",
+            "revision": revision,
+            "update": { "permissions": ["galaxy.open", "galaxy.events.read"],
+                        "space_role": null }
+        })
+    };
+    let id = w.prepared(change(&made["revision"]));
+    let text = w.page(&id).text();
+    for words in [
+        "It gains galaxy.events.read: ",
+        "The role it gives in every space of the galaxy changes from the space role viewer to \
+         none.",
+        "It reaches 1 member in 1 galaxy.",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    let done = w.agree(&id, "lead");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let changed = w.role("galaxy", "lead");
+    assert_eq!(changed["space_role"], Value::Null, "{changed}");
+    // The revision the person saw is the one that is changed.
+    let old = w.prepare(change(&made["revision"]));
+    assert_eq!(
+        (old.status, code_of(&old).as_str()),
+        (409, "conflict.revision")
+    );
+
+    let id = w.prepared(json!({
+        "kind": "role_delete", "role_kind": "galaxy", "name": "lead", "replace_with": "member"
+    }));
+    let text = w.page(&id).text();
+    let words = "The galaxy role member takes its place: 1 member in 1 galaxy move to it.";
+    assert!(text.contains(words), "{text}");
+    let done = w.agree(&id, "lead");
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.role("galaxy", "lead"), Value::Null);
+}
+
+#[test]
+fn a_member_who_comes_after_the_review_is_not_moved_by_it() {
+    let w = world();
+    let _ = w.hub.person("erin", "publisher");
+    let _ = w.hub.person("pub-plain", "publisher");
+    let role = json!({ "kind": "galaxy", "name": "lead", "permissions": ["galaxy.open"] });
+    let made = w.admin_api("POST", "/api/v1/roles", Some(&role.to_string()));
+    assert_eq!(made.status, 201, "{}", made.text());
+    galaxy_of(&w, "analytics", "erin");
+    let id = w.prepared(json!({
+        "kind": "role_delete", "role_kind": "galaxy", "name": "lead", "replace_with": "member"
+    }));
+    assert!(
+        w.page(&id)
+            .text()
+            .contains("No member of a galaxy holds it.")
+    );
+    let plain = w.user("pub-plain").unwrap().id;
+    let app = &w.hub.app;
+    w.hub.runtime.block_on(async {
+        use openseat_store::repo::GalaxyRepo;
+        let auth = &app.auth;
+        let adm = auth.authenticate_bearer(&w.hub.admin, None).await.unwrap();
+        let galaxy = app
+            .store
+            .galaxy_by_name("analytics")
+            .await
+            .unwrap()
+            .unwrap();
+        let member = openseat_store::model::Principal::User(plain);
+        auth.put_galaxy_member(&adm, galaxy.id, member, "lead", 0)
+            .await
+            .unwrap();
+    });
+    let refused = w.agree(&id, "lead");
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(w.role("galaxy", "lead")["name"], "lead");
+}
+
+#[test]
+fn a_disable_that_leaves_a_galaxy_without_an_owner_says_so() {
+    let w = world();
+    let _ = w.hub.person("erin", "publisher");
+    galaxy_of(&w, "analytics", "erin");
+    let id = w.prepared(json!({ "kind": "user_disable", "name": "erin" }));
+    let done = w.agree(&id, "erin");
+    assert_eq!(done.status, 200, "{}", done.text());
+    let text = done.text();
+    assert!(text.contains("The changes were made."), "{text}");
+    assert!(
+        text.contains("1 galaxy now has no owner: analytics."),
+        "{text}"
+    );
+    assert!(w.user("erin").unwrap().disabled);
+    assert_eq!(w.row(&id).outcome.as_deref(), Some("done"));
+    // An account that leaves none behind goes back to the dashboard.
+    let id = w.prepared(json!({ "kind": "user_enable", "name": "erin" }));
+    assert_eq!(w.agree(&id, "erin").status, 303);
 }

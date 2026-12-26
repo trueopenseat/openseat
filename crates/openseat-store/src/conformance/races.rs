@@ -798,6 +798,14 @@ pub async fn replacements_of_members_at_once<S: Store + Clone + 'static>(store: 
         from_corp.push(g.id);
     }
     let signed_in = people[0];
+    let by = crate::model::Identity {
+        id: crate::model::IdentityId::new(),
+        created_at: T0,
+        user_id: signed_in,
+        provider: "corp".to_owned(),
+        subject: "person-0".to_owned(),
+    };
+    store.insert_identity(&by).await.unwrap();
     for round in Rounds::short() {
         // Writer `n` writes the pair it is given; the pairs do not meet.
         let members: Vec<Vec<UserId>> = (0..4).map(|n| pair(&people, n, round)).collect();
@@ -810,7 +818,7 @@ pub async fn replacements_of_members_at_once<S: Store + Clone + 'static>(store: 
                     store.set_group_members(team.id, &members[n], T0).await
                 } else {
                     store
-                        .set_groups_of_user_from(signed_in, "corp", &groups[n - 4], T0)
+                        .set_groups_of_user_from(signed_in, "corp", by.id, &groups[n - 4], T0)
                         .await
                 }
             }
@@ -2065,7 +2073,8 @@ pub async fn a_galaxy_is_not_filled_past_its_bound<S: Store + Clone + 'static>(s
             let (store, made, id) = (store.clone(), spaces[n].clone(), analytics.id);
             async move {
                 if n % 2 == 0 {
-                    let moved = store.move_space(made.id, 1, MoveTo::Galaxy(id), T0);
+                    let events = super::galaxies::move_events(made.id);
+                    let moved = store.move_space(made.id, 1, MoveTo::Galaxy(id), T0, &events);
                     moved.await.map(|_| ())
                 } else {
                     store.insert_space_in_galaxy(&made, ada.id).await
@@ -2108,7 +2117,8 @@ pub async fn a_galaxy_is_not_deleted_under_a_new_space<S: Store + Clone + 'stati
                     0 => store.delete_galaxy(id, 1).await,
                     1 => store.insert_space_in_galaxy(&ingest, ada.id).await,
                     _ => {
-                        let moved = store.move_space(sales, 1, MoveTo::Galaxy(id), T0);
+                        let events = super::galaxies::move_events(sales);
+                        let moved = store.move_space(sales, 1, MoveTo::Galaxy(id), T0, &events);
                         moved.await.map(|_| ())
                     }
                 }
@@ -2169,7 +2179,13 @@ pub async fn an_offer_is_accepted_once<S: Store + Clone + 'static>(store: &S) {
             async move {
                 match n {
                     0 | 1 => match store
-                        .move_space(id, 1, MoveTo::Offered(bob.id), T0 + 1)
+                        .move_space(
+                            id,
+                            1,
+                            MoveTo::Offered(bob.id),
+                            T0 + 1,
+                            &super::galaxies::move_events(id),
+                        )
                         .await
                     {
                         Ok(moved) => {

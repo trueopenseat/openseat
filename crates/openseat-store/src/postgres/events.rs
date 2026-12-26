@@ -1,6 +1,6 @@
 //! `events`.
 
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, sql};
 use crate::model::Millis;
 use crate::repo::{EventRepo, StoreResult};
@@ -14,6 +14,16 @@ pub(crate) const INSERT_EVENTS: &str = "INSERT INTO events (id, created_at, spac
     SELECT * FROM UNNEST($1::text[], $2::bigint[], $3::text[], $4::text[], $5::text[],
         $6::text[], $7::text[], $8::text[])
     ON CONFLICT (id) DO NOTHING";
+
+/// The whole log from its oldest event, and from an event on. They are two
+/// statements, for a plan that is kept for every value cannot use the index
+/// of the ids where the condition holds without an id too.
+const ALL: &str = "SELECT * FROM events
+    WHERE ($1::bigint IS NULL OR created_at >= $1)
+    ORDER BY id ASC LIMIT $2";
+const ALL_AFTER: &str = "SELECT * FROM events
+    WHERE id > $1 AND ($2::bigint IS NULL OR created_at >= $2)
+    ORDER BY id ASC LIMIT $3";
 
 /// The guard of `insert_end_event` (kind O): the deployment's row.
 pub(crate) const LOCK_DEPLOYMENT_OF_END: &str =
@@ -40,6 +50,23 @@ fn event_from(row: &PgRow) -> StoreResult<Event> {
         detail: serde_json::from_str(&detail).map_err(|_| corrupt("detail"))?,
         source_addr: parsed_opt(row, "source_addr")?,
     })
+}
+
+/// Writes one event in the caller's transaction, once.
+pub(super) async fn insert_in(tx: &mut Tx<'_>, event: &Event) -> TxResult<()> {
+    tx.execute(
+        sql(INSERT_EVENTS)
+            .bind(vec![event.id.to_string()])
+            .bind(vec![event.created_at])
+            .bind(vec![event.space_id.map(|s| s.to_string())])
+            .bind(vec![event.actor_id.map(|a| a.to_string())])
+            .bind(vec![event.kind.clone()])
+            .bind(vec![event.reason.map(|r| r.as_str().to_owned())])
+            .bind(vec![event.detail.to_string()])
+            .bind(vec![event.source_addr.map(|a| a.to_string())]),
+    )
+    .await?;
+    Ok(())
 }
 
 impl EventRepo for PgStore {
@@ -170,16 +197,12 @@ impl PgStore {
         since: Option<Millis>,
         limit: u32,
     ) -> StoreResult<Vec<Event>> {
-        self.fetch_list(
-            sql("SELECT * FROM events
-                 WHERE ($1::text IS NULL OR id > $1) AND ($2::bigint IS NULL OR created_at >= $2)
-                 ORDER BY id ASC LIMIT $3")
-            .bind(after.map(|a| a.to_string()))
-            .bind(since)
-            .bind(i64::from(limit)),
-            event_from,
-        )
-        .await
+        let query = match after {
+            Some(after) => sql(ALL_AFTER).bind(after.to_string()),
+            None => sql(ALL),
+        };
+        self.fetch_list(query.bind(since).bind(i64::from(limit)), event_from)
+            .await
     }
 
     pub async fn list_events_after(

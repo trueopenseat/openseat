@@ -1029,8 +1029,8 @@ fn a_draining_node_takes_no_run_or_build_and_cancels_its_runs_at_the_deadline() 
     std::fs::remove_file(&hold).unwrap();
 }
 
-/// GX0: a run this node left as it was at its start, since no account owns
-/// its space, is a newer node's: a drain does not wait for it, and its
+/// DL-4: a run this node left as it was at its start, since it cannot read
+/// its space's owner, is a newer node's: a drain does not wait for it, and its
 /// deadline does not cancel it.
 #[test]
 fn a_draining_node_is_empty_beside_a_run_it_left_for_a_newer_node() {
@@ -1055,11 +1055,11 @@ fn a_draining_node_is_empty_beside_a_run_it_left_for_a_newer_node() {
         .iter()
         .position(|node| node.name() == name)
         .unwrap();
-    // The run goes on without its Hub; no account owns the space when the
-    // node starts again.
+    // The run goes on without its Hub; the space has an unknown owner when
+    // the node starts again.
     cluster.node(index).stop_clean();
     let database = cluster.database();
-    database.sql("ALTER TABLE spaces ALTER COLUMN owner_id DROP NOT NULL");
+    database.sql("ALTER TABLE spaces DROP CONSTRAINT spaces_one_owner");
     database.sql("UPDATE spaces SET owner_id = NULL WHERE name = 'steady'");
     cluster.node(index).start();
     let row = || {

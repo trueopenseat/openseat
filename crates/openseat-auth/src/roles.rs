@@ -85,11 +85,11 @@ pub(crate) fn invalid(why: impl Into<String>) -> Error {
 
 /// What makes and changes a galaxy role is in [`crate::galaxy_roles`], by
 /// rules of its own. The functions here refuse one by name, so that none is
-/// taken for a server role. GX1: B6 sends the requests there.
+/// taken for a server role.
 fn no_galaxy_role() -> Error {
     invalid(
-        "This release cannot make or change a galaxy role yet. Use a role of the kind `server` \
-         or `space`.",
+        "A galaxy role is made and changed by rules of its own, not as a role of the kind \
+         `server` or `space`.",
     )
 }
 
@@ -1474,7 +1474,7 @@ mod tests {
             .await,
         )
         .await;
-        // `create_galaxy_role` makes them. GX1: B6 sends requests there.
+        // `create_galaxy_role` makes them.
         refused(
             h,
             a,
@@ -1891,7 +1891,7 @@ mod tests {
         for visibility in [Visibility::AllUsers, Visibility::Public] {
             let error = hub
                 .auth
-                .set_access(&actor, space.id, space.revision, visibility, &current)
+                .set_access(&actor, space.id, space.revision, visibility, &current, &[])
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::RoleNotHeld, "{visibility:?}");
@@ -1906,6 +1906,7 @@ mod tests {
                 space.revision,
                 Visibility::AllUsers,
                 &current,
+                &[],
             )
             .await
             .unwrap();
@@ -1918,6 +1919,7 @@ mod tests {
                 opened.revision,
                 Visibility::Private,
                 &current,
+                &[],
             )
             .await
             .unwrap();
@@ -2021,8 +2023,14 @@ mod tests {
         .await;
         let actor = hub.principal(&alice).await;
         let refuse = || {
-            hub.auth
-                .set_access(&actor, space.id, space.revision, Visibility::Public, &[])
+            hub.auth.set_access(
+                &actor,
+                space.id,
+                space.revision,
+                Visibility::Public,
+                &[],
+                &[],
+            )
         };
         for _ in 0..3 {
             refuse().await.unwrap_err();

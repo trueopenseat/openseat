@@ -124,14 +124,15 @@ async fn a_hub_on_sqlite_has_no_placement() {
     assert!(none.is_none());
 }
 
-/// GX0: the Hub claims no place for a space that no account owns. The
-/// store would give one, to a newer node that runs such a space.
+/// DL-4: the Hub claims no place for a space whose owner it cannot read,
+/// though the store would give one, and it claims one for a galaxy's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_place_is_claimed_for_a_galaxys_space() {
+async fn no_place_is_claimed_for_a_space_of_an_unknown_owner() {
     use openseat_store::testing_galaxies as newer;
     use openseat_types::error::ErrorCode;
     use openseat_types::id::GalaxyId;
-    let Some(server) = pg::server_or_skip("no_place_is_claimed_for_a_galaxys_space") else {
+    let Some(server) = pg::server_or_skip("no_place_is_claimed_for_a_space_of_an_unknown_owner")
+    else {
         return;
     };
     let db = server.fresh().await;
@@ -170,12 +171,17 @@ async fn no_place_is_claimed_for_a_galaxys_space() {
     };
     for (space, wanted) in [&galaxys, &unknown].into_iter().zip(numbers) {
         for reason in [ClaimReason::Demand, ClaimReason::Candidate] {
-            let refused = port
+            let claimed = port
                 .claim(space.id, VersionId::new(), wanted, limits, reason, None)
-                .await
-                .unwrap_err();
+                .await;
+            if space.id == galaxys.id {
+                assert_eq!(claimed.unwrap(), Claimed::Yes);
+                continue;
+            }
+            let refused = claimed.unwrap_err();
             assert_eq!(refused.code, ErrorCode::NodeSpaceElsewhere, "{refused:?}");
         }
-        assert!(base.entries_of(space.id).await.unwrap().is_empty());
+        let places = base.entries_of(space.id).await.unwrap();
+        assert_eq!(places.is_empty(), space.id == unknown.id, "{places:?}");
     }
 }

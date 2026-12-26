@@ -1,24 +1,28 @@
-//! Spaces that no account owns (GX0): a node of a newer release gave them
-//! to a galaxy, or wrote an owner this release cannot read. This release
-//! starts nothing of such a space, changes nothing of it and removes
-//! nothing that belongs to it; what waits is left for the newer node.
+//! Spaces that a galaxy owns (GX2): they are made, run, rebuilt and tidied
+//! as a personal space is, and a move to another owner gives their units
+//! the new owner's variables. And spaces whose owner this release cannot
+//! read: it starts nothing of such a space, changes nothing of it and
+//! removes nothing that belongs to it; what waits is left for the node of
+//! the newer release that wrote the owner.
 //!
 //! Following is tested in `follow.rs`, held archives in `foreign.rs`, mail
-//! in `mail.rs` and notifications in `notify.rs`, beside their fakes.
+//! in `mail.rs`, moves of a backend in `moving.rs` and notifications in
+//! `notify.rs`, beside their fakes.
 
 mod common;
 
 use common::*;
-use openseat_deploy::TakeOver;
 use openseat_deploy::approval::{self, Part};
-use openseat_deploy::rebuild::NO_ACCOUNT_OWNS_IT;
-use openseat_exec::fake::RunBehaviour;
+use openseat_deploy::rebuild::OWNER_NOT_KNOWN;
+use openseat_deploy::{NewOwner, TakeOver};
+use openseat_dispatch::InstanceState;
+use openseat_exec::fake::{Behaviour, RunBehaviour};
 use openseat_store::model::{
     ChangeState, Deployment, DeploymentState, Environment, EnvironmentKind, EnvironmentState,
-    NodeId, Owner, Run, Space,
+    MoveTo, NodeId, Owner, Principal, Run, Space, SpaceRole,
 };
 use openseat_store::repo::{
-    BackendRepo, DeploymentRepo, EnvironmentRepo, IntegrationRepo, MemberRepo, RunRepo,
+    AccessRepo, BackendRepo, DeploymentRepo, EnvironmentRepo, IntegrationRepo, MemberRepo, RunRepo,
     ScheduleRepo, SpaceRepo,
 };
 use openseat_types::api::Timestamp;
@@ -26,10 +30,12 @@ use openseat_types::api::backends::BackendState;
 use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{BundleId, SpaceId, UserId, VersionId};
+use openseat_types::id::{BundleId, InstanceId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{
     ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, Restamped, RunningPlaces,
 };
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -176,6 +182,841 @@ impl Placement for Places {
     }
 }
 
+/// The two variables of a galaxy's space.
+fn galaxy_variables(env: &std::collections::BTreeMap<String, String>) -> [Option<&str>; 2] {
+    ["OPENSEAT_GALAXY", "OPENSEAT_GALAXY_ID"].map(|name| env.get(name).map(String::as_str))
+}
+
+/// The one ready instance of the space, if it has just one.
+fn ready(hub: &Hub, space: SpaceId) -> Option<InstanceId> {
+    match hub.instances(space, InstanceState::Ready).as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// `sales` runs while it goes into a galaxy and out again to another
+/// account: each time a new instance takes over with the variables of the
+/// new owner, no request is lost, and the schedule of a job that moves the
+/// same way goes on firing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_replaces_the_units() {
+    let hub = Hub::new().await;
+    hub.clock.move_wall(ms("2026-12-01T06:50:00Z") - hub.now());
+    let gown = hub.user("gown").await;
+    let plain = hub.user("pub-plain").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let sales = service(&hub, "sales").await;
+    let other = job(&hub, "other", "[job]\nschedule = \"0 7 * * *\"\n").await;
+    hub.deployer.start_runner();
+    let id = analytics.to_string();
+    let named = [Some("analytics"), Some(id.as_str())];
+    let ways = [
+        (MoveTo::Galaxy(analytics), hub.user, named),
+        (MoveTo::Offered(plain), plain, [None, None]),
+    ];
+    let mut runs = 0;
+    for (to, by, variables) in ways {
+        // After a night without a request it has none.
+        hub.served_by(sales.id).await;
+        let old = ready(&hub, sales.id).unwrap();
+        if to == MoveTo::Offered(plain) {
+            for space in [&sales, &other] {
+                hub.offer(space.id, plain, gown).await;
+            }
+        }
+        let was = hub.reload(sales.id).await.owner;
+        let moved = AtomicBool::new(false);
+        let requests = async {
+            let mut answered = 0;
+            while !moved.load(Ordering::SeqCst) {
+                hub.served_by(sales.id).await;
+                answered += 1;
+                hub.breathe().await;
+            }
+            answered
+        };
+        let moving = async {
+            let after = hub.move_space(sales.id, to, by).await.unwrap();
+            assert_eq!(after, hub.reload(sales.id).await);
+            hub.until("the new instance to take over", || async {
+                ready(&hub, sales.id).is_some_and(|now| now != old) && hub.stops().contains(&old)
+            })
+            .await;
+            moved.store(true, Ordering::SeqCst);
+            after
+        };
+        let (answered, after) = tokio::join!(requests, moving);
+        assert!(answered > 0);
+        let now = ready(&hub, sales.id).unwrap();
+        assert_eq!(
+            galaxy_variables(&hub.spec_of(&now).env),
+            variables,
+            "{to:?}"
+        );
+        hub.served_by(sales.id).await;
+        assert_eq!(after.active_version_id, sales.active_version_id);
+        assert!(
+            hub.store
+                .list_unfinished_deployments()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // The event names both owners.
+        let said = hub.events.last("space.owner_changed").unwrap();
+        assert_eq!((said.space_id, said.actor_id), (Some(sales.id), Some(by)));
+        let of = |owner: Owner| match owner {
+            Owner::User(id) => serde_json::json!({ "kind": "user", "id": id.to_string() }),
+            _ => serde_json::json!({ "kind": "galaxy", "id": id, "name": "analytics" }),
+        };
+        assert_eq!(
+            said.detail,
+            serde_json::json!({ "from": of(was), "to": of(after.owner) })
+        );
+
+        // The schedule fires after the move, and the run has the variables.
+        hub.move_space(other.id, to, by).await.unwrap();
+        // To half a minute after the next 07:00.
+        let seven = 7 * 3_600_000 + 30_000;
+        let left = DAY - (hub.now() - seven).rem_euclid(DAY);
+        hub.clock
+            .advance(Duration::from_millis(u64::try_from(left).unwrap()));
+        let tick = hub.deployer.tick_schedules().await.unwrap();
+        assert_eq!(tick.started.len(), 1, "{tick:?}");
+        runs += 1;
+        let run = hub.run_ended(tick.started[0]).await;
+        assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+        assert_eq!(run.requested_by, None);
+        let specs = hub.fake.run_specs();
+        assert_eq!(specs.len(), runs);
+        assert_eq!(galaxy_variables(&specs[runs - 1].env), variables, "{to:?}");
+    }
+}
+
+/// What a personal space's instance and run are given is what they were
+/// given before there were galaxies. The hashes are pinned beside the
+/// builder of the specs (`the_spec_hash_of_each_older_kind_is_pinned`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_space_has_no_new_variable() {
+    let hub = Hub::new().await;
+    let sales = service(&hub, "sales").await;
+    let hash = hub.dispatcher.status(sales.id).unwrap().spec_hash;
+    let instance = ready(&hub, sales.id).unwrap();
+    let given = |env: &std::collections::BTreeMap<String, String>| -> Vec<String> {
+        env.keys()
+            .filter(|name| name.starts_with("OPENSEAT_"))
+            .cloned()
+            .collect()
+    };
+    let shared = [
+        "OPENSEAT_BASE_PATH",
+        "OPENSEAT_CONTENT_TYPE",
+        "OPENSEAT_DATA_DIR",
+    ];
+    assert_eq!(
+        given(&hub.spec_of(&instance).env),
+        [
+            &shared[..],
+            &[
+                "OPENSEAT_INSTANCE",
+                "OPENSEAT_SOCKET",
+                "OPENSEAT_SPACE",
+                "OPENSEAT_SPACE_ID",
+                "OPENSEAT_URL",
+                "OPENSEAT_VERSION",
+            ],
+        ]
+        .concat()
+    );
+    let other = job(&hub, "other", "").await;
+    hub.deployer.start_runner();
+    let run = hub
+        .deployer
+        .request_run(other.id, Some(hub.user))
+        .await
+        .unwrap();
+    hub.run_ended(run.id).await;
+    assert_eq!(
+        given(&hub.fake.run_specs()[0].env),
+        [
+            &shared[..],
+            &[
+                "OPENSEAT_RUN",
+                "OPENSEAT_SPACE",
+                "OPENSEAT_SPACE_ID",
+                "OPENSEAT_URL",
+                "OPENSEAT_VARIANT",
+                "OPENSEAT_VERSION",
+            ],
+        ]
+        .concat()
+    );
+    // In and out again, to the same account: the same hash as before.
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let wanted = async || {
+        let spec = hub.deployer.wanted_spec(sales.id).await.unwrap().unwrap();
+        Some(spec.spec_hash)
+    };
+    assert_eq!(wanted().await, hash);
+    hub.move_space(sales.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    assert_ne!(wanted().await, hash);
+    hub.offer(sales.id, hub.user, gown).await;
+    hub.move_space(sales.id, MoveTo::Offered(hub.user), hub.user)
+        .await
+        .unwrap();
+    assert_eq!(wanted().await, hash);
+}
+
+/// A move of a space is refused while a deployment, a change or a move of
+/// its backend is under way, and changes nothing. Once that is over the
+/// space moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_waits_for_nothing_that_runs() {
+    let (hub, b) = Hub::with_backends_a_and_b().await;
+    hub.fake.share_moving_with(&b.fake);
+    let admin = hub.administrator("adm").await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let sales = service(&hub, "sales").await;
+    let into = MoveTo::Galaxy(analytics);
+    let refused = async |what: &str| {
+        let before = hub.reload(sales.id).await;
+        let seen = (hub.starts(), hub.stops(), hub.events.kinds("space.").len());
+        let refusal = hub.move_space(sales.id, into, hub.user).await.unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::DeployInProgress, "{what}");
+        assert!(refusal.message.contains("a change"), "{}", refusal.message);
+        assert_eq!(hub.reload(sales.id).await, before, "{what}");
+        let now = (hub.starts(), hub.stops(), hub.events.kinds("space.").len());
+        assert_eq!(now, seen, "{what}");
+    };
+
+    hub.backend.hold_prepare(true);
+    let changed = format!("{UV_LOCK}\n# another\n");
+    let project = project("sales", "");
+    let files = [
+        ("openseat.toml", project.as_str()),
+        ("main.py", MAIN_PY),
+        ("uv.lock", changed.as_str()),
+    ];
+    let begun = hub.begin(sales.id, &files).await;
+    refused("a deployment").await;
+    hub.backend.hold_prepare(false);
+    assert_eq!(hub.finish(begun.id).await.state, DeploymentState::Succeeded);
+
+    hub.store.hold("update_change", 1);
+    let change = hub.deployer.restart(sales.id, hub.user).await.unwrap();
+    refused("a change").await;
+    hub.store.let_go("update_change");
+    hub.succeeded(&change).await;
+
+    hub.fake.write_space_file(sales.id, "notes.txt", "kept");
+    b.fake.pause_move_operation("take_space", sales.id, true);
+    let request = RebuildRequest {
+        spaces: vec![sales.name.clone()],
+        to_backend: Some("b".into()),
+        ..RebuildRequest::default()
+    };
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, request, &|_| true, &|_| true, &|_| true)
+        .await
+        .unwrap();
+    hub.until("the backend's move to wait", || async {
+        b.fake.waits_in("take_space", sales.id)
+    })
+    .await;
+    refused("a move of the backend").await;
+    b.fake.pause_move_operation("take_space", sales.id, false);
+    assert_eq!(
+        rebuilt(&hub, rebuild.id).await,
+        RebuildSpaceState::Succeeded
+    );
+
+    let moved = hub.move_space(sales.id, into, hub.user).await.unwrap();
+    assert_eq!(moved.owner, Owner::Galaxy(analytics));
+    assert_eq!(moved.backend.as_deref(), Some("b"));
+}
+
+/// How the one space of a rebuild ended.
+async fn rebuilt(hub: &Hub, id: openseat_types::id::RebuildId) -> RebuildSpaceState {
+    let read = async || hub.deployer.rebuild(id).await.unwrap().unwrap();
+    hub.until("the rebuild to end", || async {
+        read().await.state != RebuildState::Running
+    })
+    .await;
+    read().await.spaces[0].state
+}
+
+/// A rebuild and a move of the backend of a galaxy's space ask whether the
+/// administrator who started them is among the backend's `publishers`: the
+/// galaxy has no account of its own. Of a personal space they ask for its
+/// owner, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_of_a_galaxys_space_goes_by_its_administrator() {
+    let mut config = config();
+    for backend in ["a", "b"] {
+        config
+            .publishers
+            .insert(backend.into(), vec!["team".into()]);
+    }
+    let (hub, b) = Hub::with_backends_a_and_b_and(config).await;
+    hub.fake.share_moving_with(&b.fake);
+    let listed = hub.administrator("adm").await;
+    let unlisted = hub.administrator("adm2").await;
+    hub.group("team", &[listed, hub.user]).await;
+    let analytics = hub.galaxy("analytics", unlisted).await;
+    service(&hub, "ingest").await;
+    let ingest = hub.store.space_by_name("ingest").await.unwrap().unwrap();
+    hub.move_space(ingest.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    let start = async |space: &str, by: UserId, to: Option<&str>| {
+        let request = RebuildRequest {
+            spaces: vec![space.parse().unwrap()],
+            to_backend: to.map(str::to_owned),
+            ..RebuildRequest::default()
+        };
+        hub.deployer
+            .start_rebuild(by, request, &|_| true, &|_| true, &|_| true)
+            .await
+    };
+    let id = start("ingest", unlisted, None).await.unwrap().id;
+    assert_eq!(rebuilt(&hub, id).await, RebuildSpaceState::Failed);
+    let made = hub
+        .store
+        .list_deployments(ingest.id, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(made[0].error_code, Some(ErrorCode::BackendNotAllowed));
+    assert_eq!(made[0].user_id, unlisted);
+    let refused = start("ingest", unlisted, Some("b")).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::BackendNotAllowed);
+    assert_eq!(hub.reload(ingest.id).await.backend.as_deref(), Some("a"));
+
+    let version = hub.reload(ingest.id).await.active_version_id;
+    let id = start("ingest", listed, None).await.unwrap().id;
+    assert_eq!(rebuilt(&hub, id).await, RebuildSpaceState::Succeeded);
+    let now = hub.reload(ingest.id).await;
+    assert_ne!(now.active_version_id, version);
+    let id = start("ingest", listed, Some("b")).await.unwrap().id;
+    assert_eq!(rebuilt(&hub, id).await, RebuildSpaceState::Succeeded);
+    assert_eq!(hub.reload(ingest.id).await.backend.as_deref(), Some("b"));
+    // Nothing of it was approved by anyone.
+    let approved = hub.store.space_hub(ingest.id).await.unwrap().approved;
+    assert_eq!(approved, Default::default());
+
+    // The owner of `sales` is in the group; the administrator is not asked.
+    service(&hub, "sales").await;
+    for to in [None, Some("b")] {
+        let id = start("sales", unlisted, to).await.unwrap().id;
+        assert_eq!(rebuilt(&hub, id).await, RebuildSpaceState::Succeeded);
+    }
+}
+
+/// A space made in a galaxy belongs to it from the start: who made it has a
+/// bound rule, its first deployment starts it, and nobody approves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_is_made_in_a_galaxy() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let make = async |name: &str, galaxy| {
+        let owner = NewOwner::Galaxy {
+            galaxy,
+            creator: hub.user,
+        };
+        hub.deployer
+            .ensure_space_with(&name.parse().unwrap(), "fastapi", None, None, owner, None)
+            .await
+    };
+    let (ingest, made) = make("ingest", analytics).await.unwrap();
+    assert!(made);
+    assert_eq!(ingest.owner, Owner::Galaxy(analytics));
+    let said = hub.events.last("space.created").unwrap();
+    assert_eq!(
+        (said.space_id, said.actor_id),
+        (Some(ingest.id), Some(hub.user))
+    );
+    let rules = hub.store.list_access_rules(ingest.id).await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].principal, Principal::User(hub.user));
+    assert_eq!(
+        (rules[0].role, rules[0].galaxy_bound),
+        (SpaceRole::Collaborator, true)
+    );
+    let again = make("ingest", analytics).await.unwrap();
+    assert_eq!(again, (ingest.clone(), false));
+    let nowhere = make("board", openseat_types::id::GalaxyId::new()).await;
+    assert_eq!(nowhere.unwrap_err().code, ErrorCode::RequestNotFound);
+    assert!(hub.store.space_by_name("board").await.unwrap().is_none());
+
+    hub.deploy(ingest.id, &fastapi_files(&project("ingest", ""), MAIN_PY))
+        .await;
+    let version = hub.active_version(ingest.id).await;
+    hub.assert_serving(ingest.id, &version).await;
+    let instance = ready(&hub, ingest.id).unwrap();
+    let env = hub.spec_of(&instance).env;
+    assert_eq!(galaxy_variables(&env)[0], Some("analytics"));
+    let approved = hub.store.space_hub(ingest.id).await.unwrap().approved;
+    assert_eq!(approved, Default::default());
+}
+
+/// A space comes to a galaxy while a deployment of it is built, as an
+/// upload stored before is deployed after: neither is held up, and what
+/// starts has the variables of the galaxy. The store refuses such a move;
+/// one that got in between, or that another release made, breaks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_goes_on_when_its_space_comes_to_a_galaxy_meanwhile() {
+    let hub = Hub::new().await;
+    let ingest = service(&hub, "ingest").await;
+    let analytics = hub.newer_galaxy("analytics").await;
+    let uploaded = hub
+        .upload(
+            ingest.id,
+            &fastapi_files(&project("ingest", ""), "# three\n"),
+        )
+        .await;
+    hub.backend.hold_prepare(true);
+    let changed = format!("{UV_LOCK}\n# another\n");
+    let project = project("ingest", "");
+    let files = [
+        ("openseat.toml", project.as_str()),
+        ("main.py", "# two\n"),
+        ("uv.lock", changed.as_str()),
+    ];
+    let before = hub.backend.prepares_begun();
+    let begun = hub.begin(ingest.id, &files).await;
+    hub.until("the build", || async {
+        hub.backend.prepares_begun() > before
+    })
+    .await;
+    hub.give(ingest.id, analytics).await;
+    hub.backend.hold_prepare(false);
+    let mut deployment = begun;
+    for next in [Some(uploaded), None] {
+        let ended = hub.finish(deployment.id).await;
+        assert_eq!(ended.state, DeploymentState::Succeeded, "{ended:?}");
+        let version = hub.active_version(ingest.id).await;
+        assert_eq!(ended.version_id, Some(version.id));
+        hub.assert_serving(ingest.id, &version).await;
+        hub.until("one instance", || async {
+            ready(&hub, ingest.id).is_some()
+        })
+        .await;
+        let env = hub.spec_of(&ready(&hub, ingest.id).unwrap()).env;
+        assert_eq!(galaxy_variables(&env)[0], Some("analytics"));
+        let Some(bundle) = next else { break };
+        deployment = hub
+            .deployer
+            .create_deployment(ingest.id, bundle, hub.user, false)
+            .await
+            .unwrap();
+    }
+}
+
+/// The notification of a space that moves is suspended, and the event says
+/// from whom to whom.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_says_that_the_notification_is_suspended() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let sales = hub.space("sales").await;
+    let other = hub.space("other").await;
+    hub.notify_always(sales.id).await;
+    for space in [other.id, sales.id] {
+        hub.move_space(space, MoveTo::Galaxy(analytics), hub.user)
+            .await
+            .unwrap();
+    }
+    assert_eq!(hub.events.kinds("notify.suspended").len(), 1);
+    let said = hub.events.last("notify.suspended").unwrap();
+    assert_eq!(said.space_id, Some(sales.id));
+    assert_eq!(
+        said.detail,
+        serde_json::json!({
+            "reason": "owner_changed",
+            "from": { "kind": "user", "id": hub.user.to_string() },
+            "to": { "kind": "galaxy", "id": analytics.to_string(), "name": "analytics" },
+        })
+    );
+}
+
+/// Lets ten minutes of the clock and more pass, in steps, while the space
+/// is asked for, so that its instance does not end for want of requests.
+async fn ten_minutes_of_requests(hub: &Hub, space: SpaceId) {
+    for second in 0..700 {
+        hub.clock.advance(Duration::from_secs(1));
+        hub.breathe().await;
+        if second % 10 == 0 {
+            hub.served_by(space).await;
+        }
+    }
+}
+
+/// Waits, while time passes, until the one ready instance of the space is
+/// another than `old`, and returns its variables that name the galaxy.
+async fn taken_over(hub: &Hub, space: SpaceId, old: &InstanceId) -> Option<String> {
+    hub.until("a new instance to take over", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        ready(hub, space).is_some_and(|now| now != *old)
+    })
+    .await;
+    let env = hub.spec_of(&ready(hub, space).unwrap()).env;
+    galaxy_variables(&env)[0].map(str::to_owned)
+}
+
+/// The first new instance after a move does not become ready: the old one
+/// serves on, and another is tried after a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn units_that_were_not_replaced_after_a_move_are_tried_again() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let sales = service(&hub, "sales").await;
+    let old = ready(&hub, sales.id).unwrap();
+    hub.fake.push_behaviour(Behaviour::NeverReady);
+    hub.move_space(sales.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    hub.until("the candidate", || async {
+        !hub.instances(sales.id, InstanceState::Starting).is_empty()
+    })
+    .await;
+    hub.served_by(sales.id).await;
+    let named = taken_over(&hub, sales.id, &old).await;
+    assert_eq!(named.as_deref(), Some("analytics"));
+    assert_eq!(hub.events.kinds("space.units_"), Vec::<String>::new());
+}
+
+/// No new instance becomes ready after a move: an event that stays says so,
+/// once, the old instance serves, and the tries go on. When one succeeds,
+/// that is said too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn units_that_cannot_be_replaced_after_a_move_are_said_and_tried_on() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let sales = service(&hub, "sales").await;
+    let old = ready(&hub, sales.id).unwrap();
+    hub.fake.set_behaviour(Behaviour::ExitsAtStart { code: 2 });
+    let starts = hub.starts();
+    hub.move_space(sales.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    hub.until("the event", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        hub.events.last("space.units_not_replaced").is_some()
+    })
+    .await;
+    let said = hub.events.last("space.units_not_replaced").unwrap();
+    assert_eq!(said.space_id, Some(sales.id));
+    assert_eq!(said.reason, Some(ErrorCode::SettingsNewSpecNotReady));
+    assert_eq!(said.detail["owner"]["name"], "analytics", "{}", said.detail);
+    let tried = hub.starts();
+    assert!(tried > starts + 1, "{tried} starts");
+    // It is tried on, and said once.
+    ten_minutes_of_requests(&hub, sales.id).await;
+    assert!(hub.starts() > tried);
+    assert_eq!(hub.events.kinds("space.units_").len(), 1);
+    assert_eq!(ready(&hub, sales.id).as_ref(), Some(&old));
+    hub.served_by(sales.id).await;
+
+    hub.fake.set_behaviour(Behaviour::ReadyAfterProbes(0));
+    let named = taken_over(&hub, sales.id, &old).await;
+    assert_eq!(named.as_deref(), Some("analytics"));
+    hub.until("the end to be said", || async {
+        hub.events.kinds("space.units_").len() == 2
+    })
+    .await;
+    assert!(hub.events.last("space.units_replaced").is_some());
+}
+
+/// The answer of a move's commit is lost: the space is read again, and the
+/// move goes on as one that was answered. Its events were written with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_whose_answer_is_lost_goes_on() {
+    use openseat_store::repo::EventRepo;
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let sales = service(&hub, "sales").await;
+    hub.notify_always(sales.id).await;
+    let old = ready(&hub, sales.id).unwrap();
+    hub.store.arm("move_space", 1);
+    let moved = hub
+        .move_space(sales.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    assert_eq!(hub.store.fired("move_space"), 1);
+    assert_eq!(moved, hub.reload(sales.id).await);
+    assert_eq!(moved.owner, Owner::Galaxy(analytics));
+    let stored = hub
+        .store
+        .list_events(Some(sales.id), None, 100)
+        .await
+        .unwrap();
+    for kind in ["space.owner_changed", "notify.suspended"] {
+        let of_kind = stored.iter().filter(|event| event.kind == kind);
+        assert_eq!(of_kind.count(), 1, "{kind}");
+    }
+    assert_eq!(hub.events.kinds("space.owner_changed").len(), 1);
+    let named = taken_over(&hub, sales.id, &old).await;
+    assert_eq!(named.as_deref(), Some("analytics"));
+}
+
+/// A run whose space moves after the runner took it up, and before its unit
+/// is made, has the variables of the new owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_taken_up_before_a_move_starts_with_the_new_owners_variables() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let board = job(&hub, "board", "").await;
+    let run = hub.deployer.request_run(board.id, Some(hub.user)).await;
+    // The look whether it was cancelled, after its space was read.
+    hub.store.hold("run", 1);
+    hub.deployer.start_runner();
+    hub.until("the run to be taken up", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        hub.store.held("run") == 1
+    })
+    .await;
+    hub.move_space(board.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    hub.store.let_go("run");
+    let ended = hub.run_ended(run.unwrap().id).await;
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let specs = hub.fake.run_specs();
+    assert_eq!(galaxy_variables(&specs[0].env)[0], Some("analytics"));
+}
+
+/// While a move's new instance starts, the space is free for a change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_does_not_wait_for_the_units_of_a_move() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let sales = service(&hub, "sales").await;
+    hub.fake.push_behaviour(Behaviour::NeverReady);
+    hub.move_space(sales.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    hub.until("the candidate", || async {
+        !hub.instances(sales.id, InstanceState::Starting).is_empty()
+    })
+    .await;
+    let mut settings = hub.reload(sales.id).await.settings;
+    settings.capacity.max_instances = Some(3);
+    let changing = hub
+        .deployer
+        .change_settings(sales.id, hub.user, settings.clone(), None, false);
+    // The clock stands still, so the candidate cannot end meanwhile.
+    tokio::time::timeout(Duration::from_secs(10), changing)
+        .await
+        .expect("the change waits for the candidate")
+        .unwrap();
+    assert_eq!(hub.reload(sales.id).await.settings, settings);
+}
+
+/// A change that is under way for so long that the space could move leaves
+/// what it was asked for under the former owner undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_ends_when_its_space_moves_while_it_rolls_out() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    for what in ["settings", "secret", "address", "rollback"] {
+        let ingest = service(&hub, &format!("in-{what}")).await;
+        let (by, id) = (hub.user, ingest.id);
+        if what == "address" {
+            let alias = "shop".parse().unwrap();
+            hub.deployer.add_alias(id, by, &alias).await.unwrap();
+        }
+        if what == "rollback" {
+            let project = project("in-rollback", "");
+            hub.deploy(id, &fastapi_files(&project, "# two\n")).await;
+        }
+        let (before, old) = (hub.reload(id).await, ready(&hub, id).unwrap());
+        // The candidate becomes ready only after some time of the clock.
+        hub.fake.push_behaviour(Behaviour::ReadyAfterProbes(3));
+        let change = match what {
+            "settings" => {
+                let mut settings = before.settings.clone();
+                settings.launch.env = [("LEVEL".to_owned(), "1".to_owned())].into();
+                let asked = hub
+                    .deployer
+                    .change_settings(id, by, settings, None, false)
+                    .await;
+                let openseat_deploy::SettingsOutcome::Change(change) = asked.unwrap() else {
+                    panic!("a launch setting is a change to follow");
+                };
+                change
+            }
+            "secret" => {
+                let set = hub.deployer.set_secret(id, by, "KEY", "value", false);
+                set.await.unwrap()
+            }
+            "address" => {
+                let set = hub.deployer.set_primary_address(id, by, "shop");
+                set.await.unwrap()
+            }
+            _ => {
+                let asked = openseat_deploy::Asked::by_the_hub();
+                let set = hub.deployer.activate_version(id, by, 1, false, asked);
+                set.await.unwrap()
+            }
+        };
+        hub.until("the candidate", || async {
+            !hub.instances(id, InstanceState::Starting).is_empty()
+        })
+        .await;
+        // The store lets a space with such an old change go.
+        hub.clock.move_wall(2 * 3_600_000);
+        let moved = hub
+            .move_space(id, MoveTo::Galaxy(analytics), by)
+            .await
+            .unwrap();
+        hub.until("the change to end", || async {
+            hub.clock.advance(Duration::from_millis(500));
+            let row = hub.store.change(change.id).await.unwrap().unwrap();
+            row.state.is_terminal()
+        })
+        .await;
+        let ended = hub.deployer.wait_change(change.id).await.unwrap();
+        assert_eq!(
+            (ended.state, ended.error_code),
+            (ChangeState::Failed, Some(ErrorCode::ConflictRevision)),
+            "{what}"
+        );
+        assert_eq!(hub.reload(id).await, moved, "{what}");
+        assert!(hub.store.list_secrets(id).await.unwrap().is_empty());
+        let url = hub.deployer.primary_url(&moved).await.unwrap();
+        assert!(!url.contains("shop"), "{url}");
+        // What runs is what is stored, with the variables of the galaxy.
+        hub.until("the galaxy's variables", || async {
+            hub.clock.advance(Duration::from_millis(500));
+            ready(&hub, id).is_some_and(|now| {
+                let env = hub.spec_of(&now).env;
+                now != old
+                    && galaxy_variables(&env)[0] == Some("analytics")
+                    && !env.contains_key("LEVEL")
+            })
+        })
+        .await;
+    }
+}
+
+/// So does a rollback of a job, which has no instances to replace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_of_a_job_ends_when_its_space_moves_before_it_is_stored() {
+    const WRITE: &str = "activate_job_version_with";
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let board = job(&hub, "board", "").await;
+    let project = job_project("board", "script-bash", "");
+    let files = [("openseat.toml", project.as_str()), ("main.sh", "echo 2\n")];
+    hub.deploy(board.id, &files).await;
+    hub.store.hold(WRITE, 1);
+    let change = hub
+        .deployer
+        .activate_version(
+            board.id,
+            hub.user,
+            1,
+            false,
+            openseat_deploy::Asked::by_the_hub(),
+        )
+        .await
+        .unwrap();
+    hub.until("the write", || async { hub.store.held(WRITE) == 1 })
+        .await;
+    hub.clock.move_wall(2 * 3_600_000);
+    let moved = hub
+        .move_space(board.id, MoveTo::Galaxy(analytics), hub.user)
+        .await
+        .unwrap();
+    hub.store.let_go(WRITE);
+    let ended = hub.finish_change(&change).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::ConflictRevision));
+    assert_eq!(hub.reload(board.id).await, moved);
+}
+
+/// A deletion by who could delete the space as it was read, and not as it
+/// is now, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_of_a_space_read_before_its_move_is_refused() {
+    let hub = Hub::new().await;
+    let gown = hub.user("gown").await;
+    let analytics = hub.galaxy("analytics", gown).await;
+    let read = service(&hub, "sales").await;
+    let into = MoveTo::Galaxy(analytics);
+    let moved = hub.move_space(read.id, into, hub.user).await.unwrap();
+    let deleting = hub.deployer.delete_space_as_read(read, Some(hub.user));
+    let refused = deleting.await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ConflictRevision);
+    let deleting = hub.deployer.delete_space_as_read(moved, Some(gown));
+    deleting.await.unwrap();
+}
+
+/// A deletion that the former owner began deletes nothing of a space that
+/// has moved meanwhile, into a galaxy or out of one: nothing of it ends
+/// when the move comes before the deletion's last read, and the space and
+/// its data stay when it comes before the deletion's write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_begun_under_the_former_owner_deletes_nothing() {
+    for (out, held) in [
+        (false, "remains_of"),
+        (true, "remains_of"),
+        (false, "delete_space_leaving"),
+        (true, "delete_space_leaving"),
+    ] {
+        let hub = Hub::new().await;
+        let gown = hub.user("gown").await;
+        let analytics = hub.galaxy("analytics", gown).await;
+        let board = job(&hub, "board", "").await;
+        let mut to = (MoveTo::Galaxy(analytics), hub.user);
+        if out {
+            hub.move_space(board.id, to.0, to.1).await.unwrap();
+            hub.offer(board.id, hub.user, gown).await;
+            to = (MoveTo::Offered(hub.user), hub.user);
+        }
+        hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+        hub.deployer.start_runner();
+        let run = going_run(&hub, board.id).await;
+        hub.store.hold(held, 1);
+        let by = if out { gown } else { hub.user };
+        let deployer = hub.deployer.clone();
+        let deleting = tokio::spawn(async move { deployer.delete_space(board.id, Some(by)).await });
+        hub.until("the deletion to be held", || async {
+            hub.clock.advance(Duration::from_millis(500));
+            hub.store.held(held) == 1
+        })
+        .await;
+        let moved = hub.move_space(board.id, to.0, to.1).await.unwrap();
+        hub.store.let_go(held);
+        hub.until("the deletion to answer", || async {
+            hub.clock.advance(Duration::from_millis(500));
+            deleting.is_finished()
+        })
+        .await;
+        let refused = deleting.await.unwrap().unwrap_err();
+        assert_eq!(refused.code, ErrorCode::ConflictRevision, "{out} {held}");
+        assert_eq!(hub.reload(board.id).await, moved, "{out} {held}");
+        assert!(hub.events.last("space.deleted").is_none());
+        let state = hub.deployer.run(run.id).await.unwrap().state;
+        let ended = held == "delete_space_leaving";
+        assert_eq!(state == RunState::Cancelled, ended, "{out} {held}");
+    }
+}
+
 /// Every way to a unit, for a service and a job whose schedule is due.
 async fn nothing_starts(hub: &Hub, ingest: &Space, board: &Space) {
     let admin = hub.administrator("operator").await;
@@ -295,7 +1136,7 @@ async fn nothing_starts(hub: &Hub, ingest: &Space, board: &Space) {
                 assert_eq!(row.state, RebuildSpaceState::Succeeded, "{row:?}");
             } else {
                 assert_eq!(row.state, RebuildSpaceState::Skipped, "a rebuild: {row:?}");
-                assert_eq!(row.reason.as_deref(), Some(NO_ACCOUNT_OWNS_IT));
+                assert_eq!(row.reason.as_deref(), Some(OWNER_NOT_KNOWN));
             }
         }
         assert_eq!(rebuild.spaces.len(), if all { 3 } else { 2 });
@@ -322,24 +1163,10 @@ async fn nothing_starts(hub: &Hub, ingest: &Space, board: &Space) {
     }
 }
 
+/// An owner that a later release wrote and this one cannot read: this
+/// release never runs such a space, whatever it learns to run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_galaxys_space_is_never_started_by_this_release() {
-    let hub = Hub::new().await;
-    hub.clock.move_wall(ms("2026-12-01T06:50:00Z") - hub.now());
-    let ingest = service(&hub, "ingest").await;
-    let board = job(&hub, "board", "[job]\nschedule = \"0 7 * * *\"\n").await;
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(ingest.id, analytics).await;
-    hub.give(board.id, analytics).await;
-    assert_eq!(hub.reload(ingest.id).await.owner, Owner::Galaxy(analytics));
-    hub.clock.advance(Duration::from_secs(11 * 60));
-    nothing_starts(&hub, &ingest, &board).await;
-}
-
-/// The same for an owner this release cannot read, which a later release
-/// that runs galaxies refuses too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_space_with_an_unknown_owner_is_never_started() {
+async fn a_space_of_an_unknown_kind_of_owner_is_still_never_started() {
     let hub = Hub::new().await;
     hub.clock.move_wall(ms("2026-12-01T06:50:00Z") - hub.now());
     let ingest = service(&hub, "ingest").await;
@@ -357,9 +1184,8 @@ async fn what_runs_of_a_space_given_away_is_stopped_at_the_next_look() {
     let hub = Hub::new().await;
     let ingest = service(&hub, "ingest").await;
     let other = service(&hub, "other").await;
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(ingest.id, analytics).await;
-    hub.give(other.id, analytics).await;
+    hub.give_to_an_unknown_owner(ingest.id).await;
+    hub.give_to_an_unknown_owner(other.id).await;
     let starts = hub.starts();
     assert!(hub.stops().is_empty());
     hub.deployer.respec(ingest.id).await;
@@ -419,9 +1245,8 @@ async fn what_is_waiting_is_left_for_a_newer_node() {
             .started
             .is_empty()
     );
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(board.id, analytics).await;
-    hub.give(ingest.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
+    hub.give_to_an_unknown_owner(ingest.id).await;
     let row = |id| {
         let store = Arc::clone(&hub.store);
         async move { store.run(id).await.unwrap().unwrap() }
@@ -479,9 +1304,9 @@ async fn what_is_waiting_is_left_for_a_newer_node() {
 }
 
 /// A node that joins as the successor of a newer member is given that
-/// member's runs: of a galaxy's space it takes none.
+/// member's runs: of a space of an unknown owner it takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_newer_members_run_of_a_galaxys_space_is_not_taken_over() {
+async fn a_newer_members_run_of_a_space_of_an_unknown_owner_is_not_taken_over() {
     let hub = Hub::new().await;
     let board = job(&hub, "board", "").await;
     let sales = job(&hub, "sales", "").await;
@@ -500,8 +1325,7 @@ async fn a_newer_members_run_of_a_galaxys_space_is_not_taken_over() {
         .await;
         going.push(hub.deployer.run(run.id).await.unwrap());
     }
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
 
     // The process is another member now, as after a rejoin.
     assert!(
@@ -527,7 +1351,7 @@ async fn a_newer_members_run_of_a_galaxys_space_is_not_taken_over() {
     assert_eq!(
         hub.deployer.run(going[0].id).await.unwrap(),
         going[0],
-        "the run of the galaxy's space, {report:?}"
+        "the run of the space of an unknown owner, {report:?}"
     );
     assert_eq!(
         report.kept,
@@ -556,7 +1380,6 @@ async fn a_newer_members_run_of_a_galaxys_space_is_not_taken_over() {
 async fn a_run_is_refused_when_the_space_is_given_away_during_the_request() {
     let hub = Hub::new().await;
     let board = job(&hub, "board", "").await;
-    let analytics = hub.newer_galaxy("analytics").await;
     hub.store.hold("version", 1);
     let asked = {
         let (deployer, user) = (hub.deployer.clone(), hub.user);
@@ -566,7 +1389,7 @@ async fn a_run_is_refused_when_the_space_is_given_away_during_the_request() {
         hub.store.held("version") == 1
     })
     .await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
     hub.store.let_go("version");
     assert_elsewhere("the request", asked.await.unwrap());
     assert!(
@@ -585,7 +1408,6 @@ async fn a_run_waits_when_the_space_is_given_away_during_a_pass() {
     for held in ["version", "take_run"] {
         let hub = Hub::new().await;
         let board = job(&hub, "board", "").await;
-        let analytics = hub.newer_galaxy("analytics").await;
         let queued = hub
             .deployer
             .request_run(board.id, Some(hub.user))
@@ -598,7 +1420,7 @@ async fn a_run_waits_when_the_space_is_given_away_during_a_pass() {
             hub.store.held(held) == 1
         })
         .await;
-        hub.give(board.id, analytics).await;
+        hub.give_to_an_unknown_owner(board.id).await;
         hub.store.let_go(held);
         hub.until("the run to wait", || async {
             hub.clock.advance(Duration::from_millis(500));
@@ -623,7 +1445,6 @@ async fn a_deployment_stops_when_the_space_is_given_away_while_it_is_built() {
     let hub = Hub::new().await;
     let ingest = service(&hub, "ingest").await;
     let before = started(&hub);
-    let analytics = hub.newer_galaxy("analytics").await;
     hub.backend.hold_prepare(true);
     let changed = format!("{UV_LOCK}\n# another\n");
     let project = project("ingest", "");
@@ -642,7 +1463,7 @@ async fn a_deployment_stops_when_the_space_is_given_away_while_it_is_built() {
         hub.backend.prepares_begun() > building || building > 1
     })
     .await;
-    hub.give(ingest.id, analytics).await;
+    hub.give_to_an_unknown_owner(ingest.id).await;
     hub.backend.hold_prepare(false);
     let ended: Deployment = hub.finish(begun.id).await;
     assert_eq!(ended.state, DeploymentState::Failed);
@@ -664,7 +1485,6 @@ async fn a_deployment_stops_when_the_space_is_given_away_while_it_is_built() {
 async fn a_render_is_not_queued_when_the_space_is_given_away_before_it() {
     let hub = Hub::new().await;
     let board = document(&hub, "board").await;
-    let analytics = hub.newer_galaxy("analytics").await;
     let runs = hub.store.calls("insert_run");
     hub.store.hold("holder_of", 1);
     let project = job_project("board", "quarto", "");
@@ -678,7 +1498,7 @@ async fn a_render_is_not_queued_when_the_space_is_given_away_before_it() {
         hub.store.held("holder_of") == 1
     })
     .await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
     hub.store.let_go("holder_of");
     let ended = hub.finish(begun.id).await;
     assert_eq!(ended.error_code, Some(ErrorCode::NodeSpaceElsewhere));
@@ -691,7 +1511,6 @@ async fn a_render_is_not_queued_when_the_space_is_given_away_before_it() {
 async fn a_change_stops_when_the_space_is_given_away_before_it_is_made() {
     let hub = Hub::new().await;
     let ingest = service(&hub, "ingest").await;
-    let analytics = hub.newer_galaxy("analytics").await;
     let starts = hub.starts();
     hub.store.hold("update_change", 1);
     let change = hub.deployer.restart(ingest.id, hub.user).await.unwrap();
@@ -699,7 +1518,7 @@ async fn a_change_stops_when_the_space_is_given_away_before_it_is_made() {
         hub.store.held("update_change") == 1
     })
     .await;
-    hub.give(ingest.id, analytics).await;
+    hub.give_to_an_unknown_owner(ingest.id).await;
     hub.store.let_go("update_change");
     let ended = hub.finish_change(&change).await;
     assert_eq!(ended.state, ChangeState::Failed);
@@ -709,9 +1528,9 @@ async fn a_change_stops_when_the_space_is_given_away_before_it_is_made() {
 }
 
 /// Stopping a backend cancels the runs that wait for it, but for those of
-/// a galaxy's space.
+/// a space of an unknown owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stopping_a_backend_leaves_the_waiting_runs_of_a_galaxys_space() {
+async fn stopping_a_backend_leaves_the_waiting_runs_of_a_space_of_an_unknown_owner() {
     let hub = Hub::new().await;
     let board = job(&hub, "board", "").await;
     let sales = job(&hub, "sales", "").await;
@@ -724,8 +1543,7 @@ async fn stopping_a_backend_leaves_the_waiting_runs_of_a_galaxys_space() {
                 .unwrap(),
         );
     }
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
     hub.store
         .sync_backends(&[(DEFAULT.to_owned(), "process".to_owned())], hub.now())
         .await
@@ -751,14 +1569,13 @@ async fn stopping_a_backend_leaves_the_waiting_runs_of_a_galaxys_space() {
 }
 
 /// A start says which spaces do not run because their backend is stopped.
-/// A galaxy's space is not among them: a newer node says it.
+/// A space of an unknown owner is not among them: a newer node says it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_start_reports_nothing_about_a_galaxys_space() {
+async fn a_start_reports_nothing_about_a_space_of_an_unknown_owner() {
     let hub = Hub::new().await;
     let ingest = service(&hub, "ingest").await;
     let sales = service(&hub, "sales").await;
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(ingest.id, analytics).await;
+    hub.give_to_an_unknown_owner(ingest.id).await;
     hub.store
         .sync_backends(&[(DEFAULT.to_owned(), "process".to_owned())], hub.now())
         .await
@@ -785,7 +1602,6 @@ async fn a_firing_stays_due_when_the_space_is_given_away_during_the_look() {
         "[job]\nschedule = \"0 7 * * *\"\nmissed = \"run_once\"\n",
     )
     .await;
-    let analytics = hub.newer_galaxy("analytics").await;
     hub.deployer.tick_schedules().await.unwrap();
     let due = hub.store.schedule(board.id).await.unwrap().unwrap();
     // An hour late: a refusal of `concurrency` or a limit would be the end
@@ -800,13 +1616,62 @@ async fn a_firing_stays_due_when_the_space_is_given_away_during_the_look() {
         hub.store.held("version") == 1
     })
     .await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
     hub.store.let_go("version");
     let report = tick.await.unwrap().unwrap();
     assert!(report.started.is_empty(), "{report:?}");
     assert_eq!((report.refused, report.missed), (0, 0), "{report:?}");
     assert_eq!(hub.store.schedule(board.id).await.unwrap().unwrap(), due);
     assert!(hub.events.kinds("schedule.firing").is_empty());
+}
+
+/// The same for a firing that starts no run: of a schedule that is paused,
+/// of a job with no version, and one that is late and not made up for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_firing_that_starts_no_run_stays_due_when_the_space_is_given_away() {
+    for why in ["paused", "no_version", "late"] {
+        let hub = Hub::new().await;
+        hub.clock.move_wall(ms("2026-12-01T06:50:00Z") - hub.now());
+        let board = job(
+            &hub,
+            "board",
+            "[job]\nschedule = \"0 7 * * *\"\nmissed = \"skip\"\n",
+        )
+        .await;
+        match why {
+            "paused" => {
+                hub.deployer
+                    .pause_schedule(board.id, hub.user, true)
+                    .await
+                    .unwrap();
+            }
+            "no_version" => {
+                hub.on_the_database("UPDATE spaces SET active_version_id = NULL")
+                    .await;
+            }
+            _ => {}
+        }
+        hub.store.forget_schedule_nexts().await.unwrap();
+        let due = hub.store.schedule(board.id).await.unwrap().unwrap();
+        hub.clock.advance(Duration::from_secs(70 * 60));
+        hub.store.hold("set_schedule_next", 1);
+        let tick = {
+            let deployer = hub.deployer.clone();
+            tokio::spawn(async move { deployer.tick_schedules().await })
+        };
+        hub.until("the look to be held", || async {
+            hub.store.held("set_schedule_next") == 1
+        })
+        .await;
+        hub.give_to_an_unknown_owner(board.id).await;
+        hub.store.let_go("set_schedule_next");
+        let report = tick.await.unwrap().unwrap();
+        assert!(report.started.is_empty(), "{why}: {report:?}");
+        assert_eq!((report.refused, report.missed), (0, 0), "{why}: {report:?}");
+        let after = hub.store.schedule(board.id).await.unwrap().unwrap();
+        assert_eq!(after.mark, due.mark, "{why}");
+        assert!(hub.events.kinds("schedule.firing").is_empty(), "{why}");
+    }
 }
 
 /// A deployment of a space whose owner is no longer known when its work
@@ -976,18 +1841,21 @@ impl Old {
     }
 }
 
-/// A month later the clean-up takes from the personal spaces what it may,
-/// and from a galaxy's spaces nothing.
+/// A month later the clean-up takes from a galaxy's spaces what it may, as
+/// from a personal one's, and nothing from those of an unknown owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_of_a_galaxys_space_is_swept() {
+async fn nothing_of_a_space_of_an_unknown_owner_is_swept() {
     let hub = Hub::new().await;
     let theirs = Old::make(&hub, ["ingest", "board", "ingest-job"], "a").await;
     let ours = Old::make(&hub, ["sales", "other", "sales-job"], "b").await;
     let before = theirs.left(&hub).await;
     assert_eq!(before, ours.left(&hub).await, "both begin with the same");
     let analytics = hub.newer_galaxy("analytics").await;
-    for space in [&theirs.service, &theirs.document, &theirs.job] {
+    for space in [&ours.service, &ours.document, &ours.job] {
         hub.give(space.id, analytics).await;
+    }
+    for space in [&theirs.service, &theirs.document, &theirs.job] {
+        hub.give_to_an_unknown_owner(space.id).await;
     }
     // An upload that turned out to be of no use is not taken back either.
     for (old, there) in [(&theirs, true), (&ours, false)] {
@@ -1006,9 +1874,13 @@ async fn nothing_of_a_galaxys_space_is_swept() {
         let report = hub.deployer.run_once(hub.now()).await;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
-    assert_eq!(theirs.left(&hub).await, before, "a galaxy's spaces");
+    assert_eq!(
+        theirs.left(&hub).await,
+        before,
+        "a space of an unknown owners"
+    );
     let (versions, bundles, outputs, output_files, runs, environment) = ours.left(&hub).await;
-    // The same clean-up took the same things of the personal spaces.
+    // The same clean-up took the same things of the galaxy's spaces.
     assert!(versions < before.0, "versions");
     assert!(bundles < before.1, "bundles");
     assert!(outputs < before.2, "outputs");
@@ -1146,22 +2018,21 @@ async fn going_run(hub: &Hub, space: SpaceId) -> Run {
     hub.deployer.run(run.id).await.unwrap()
 }
 
-/// The deletion of a galaxy's space is refused before a run of it, which
+/// The deletion of a space of an unknown owner is refused before a run of it, which
 /// may be a newer node's, is cancelled: also when the space is given away
 /// at the deletion's last read, after it waited for the gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deletion_of_a_galaxys_space_ends_none_of_its_runs() {
+async fn a_deletion_of_a_space_of_an_unknown_owner_ends_none_of_its_runs() {
     for meanwhile in [false, true] {
         let hub = Hub::new().await;
         let board = job(&hub, "board", "").await;
         hub.fake.set_run_behaviour(RunBehaviour::Hangs);
         hub.deployer.start_runner();
         let run = going_run(&hub, board.id).await;
-        let analytics = hub.newer_galaxy("analytics").await;
         if meanwhile {
             hub.store.hold("remains_of", 1);
         } else {
-            hub.give(board.id, analytics).await;
+            hub.give_to_an_unknown_owner(board.id).await;
         }
         let deleting = {
             let (deployer, user) = (hub.deployer.clone(), hub.user);
@@ -1172,7 +2043,7 @@ async fn a_deletion_of_a_galaxys_space_ends_none_of_its_runs() {
                 hub.store.held("remains_of") == 1
             })
             .await;
-            hub.give(board.id, analytics).await;
+            hub.give_to_an_unknown_owner(board.id).await;
             hub.store.let_go("remains_of");
         }
         hub.until("the deletion to answer", || async {
@@ -1208,8 +2079,7 @@ async fn the_runs_left_for_a_newer_node_take_no_room_and_are_not_stopped() {
         left.push(going_run(&hub, board.id).await);
     }
     hub.deployer.release_runs();
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
 
     let next = Hub::on(hub.host.clone(), limits);
     let report = next.deployer.resume_runs().await.unwrap();
@@ -1251,13 +2121,12 @@ async fn a_render_that_waits_ends_when_its_space_is_given_away() {
         .await;
     let render = render().await.unwrap();
     assert_eq!(render.state, RunState::Queued);
-    let analytics = hub.newer_galaxy("analytics").await;
     hub.unreadable(board.id).await;
     work(&hub).await;
     assert_eq!(hub.deployer.run(render.id).await.unwrap(), render);
     hub.readable(board.id).await;
 
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
     let ended = hub.finish_as_time_passes(begun.id).await;
     assert_eq!(ended.state, DeploymentState::Failed);
     assert_eq!(ended.error_code, Some(ErrorCode::NodeSpaceElsewhere));
@@ -1467,8 +2336,7 @@ async fn the_render_of_a_space_given_away_ends_after_a_rejoin() {
     })
     .await;
     let render = hub.fake.running_runs()[0];
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
     assert!(
         hub.store
             .leave_member(&NodeId("node-1".to_owned()), true)

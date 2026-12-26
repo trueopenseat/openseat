@@ -15,9 +15,9 @@ use super::{
     repeated_insert, unmatched,
 };
 use crate::model::{
-    Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveTo, MovedSpace, Owner, Principal, Space,
-    SpaceOffer, creators_rule, refuse_first_owner, refuse_more_spaces, refuse_no_galaxy,
-    refuse_offer, refuse_second_offer,
+    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
+    MovedSpace, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
+    refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -444,6 +444,7 @@ impl GalaxyRepo for SqliteStore {
         revision: i64,
         to: MoveTo,
         now: Millis,
+        events: &MoveEvents,
     ) -> StoreResult<MovedSpace> {
         let id = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -479,9 +480,16 @@ impl GalaxyRepo for SqliteStore {
         };
         let busy = fetch_opt(
             sqlx::query(&format!(
-                "SELECT 1 FROM deployments WHERE space_id = ? AND NOT {DEPLOYMENT_OVER}"
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM deployments
+                     WHERE space_id = ?1 AND NOT {DEPLOYMENT_OVER})
+                    OR EXISTS (SELECT 1 FROM changes
+                     WHERE space_id = ?1 AND state NOT IN ('succeeded', 'failed')
+                       AND updated_at > ?2)
+                    OR EXISTS (SELECT 1 FROM rebuild_spaces
+                     WHERE space_id = ?1 AND state = 'deploying' AND phase IS NOT NULL)"
             ))
-            .bind(&id),
+            .bind(&id)
+            .bind(now - CHANGE_RUNS_AT_MOST_MS),
             &mut *tx,
             |_| Ok(()),
         )
@@ -509,8 +517,18 @@ impl GalaxyRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
+        // Everyone's access is decided again, as after `write_access`.
+        execute(
+            sqlx::query("DELETE FROM content_sessions WHERE space_id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
         super::hub_socket::end_approval(&mut tx, &id).await?;
-        super::notify::suspend_for_owner_change(&mut tx, &id, now).await?;
+        let suspended = super::notify::suspend_for_owner_change(&mut tx, &id, now).await?;
+        super::events::insert_in(&mut tx, &events.moved).await?;
+        if suspended {
+            super::events::insert_in(&mut tx, &events.suspended).await?;
+        }
         let mut ended_mounts = Vec::new();
         if let (MoveTo::Galaxy(_), Some(former)) = (to, before.owner.user()) {
             execute(put_rule(&creators_rule(space, former, now)), &mut *tx).await?;
@@ -543,6 +561,7 @@ impl GalaxyRepo for SqliteStore {
             from: before.owner,
             ended_grants,
             ended_mounts,
+            suspended,
         })
     }
 
