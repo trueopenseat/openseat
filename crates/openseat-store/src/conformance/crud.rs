@@ -502,11 +502,23 @@ pub async fn groups_and_identities<S: Store>(store: &S) {
     assert_eq!(store.list_identities(ada.id).await.unwrap(), [second]);
 }
 
+fn identity(owner: &User, provider: &str, subject: &str) -> Identity {
+    Identity {
+        id: IdentityId::new(),
+        created_at: T0,
+        user_id: owner.id,
+        provider: provider.to_owned(),
+        subject: subject.to_owned(),
+    }
+}
+
 /// A user's memberships among the groups of one source are replaced in one
 /// step; those of other sources stay.
 pub async fn groups_of_a_source<S: Store>(store: &S) {
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
+    let by = identity(&ada, "corp", "ada-1");
+    store.insert_identity(&by).await.unwrap();
     let local = group("local-team");
     let from = |name: &str, source: &str| Group {
         source: source.to_owned(),
@@ -531,6 +543,7 @@ pub async fn groups_of_a_source<S: Store>(store: &S) {
         .set_groups_of_user_from(
             ada.id,
             "corp",
+            by.id,
             &[analysts.id, traders.id, analysts.id],
             T0 + 1,
         )
@@ -541,7 +554,7 @@ pub async fn groups_of_a_source<S: Store>(store: &S) {
         ["analysts", "local-team", "partners", "traders"]
     );
     store
-        .set_groups_of_user_from(ada.id, "corp", &[traders.id], T0 + 2)
+        .set_groups_of_user_from(ada.id, "corp", by.id, &[traders.id], T0 + 2)
         .await
         .unwrap();
     assert_eq!(
@@ -554,7 +567,7 @@ pub async fn groups_of_a_source<S: Store>(store: &S) {
     for wrong in [local.id, other.id, GroupId::new()] {
         assert_eq!(
             store
-                .set_groups_of_user_from(ada.id, "corp", &[analysts.id, wrong], T0 + 3)
+                .set_groups_of_user_from(ada.id, "corp", by.id, &[analysts.id, wrong], T0 + 3)
                 .await,
             Err(StoreError::Conflict)
         );
@@ -566,9 +579,31 @@ pub async fn groups_of_a_source<S: Store>(store: &S) {
 
     // The empty list removes every membership of the source, and no other.
     store
-        .set_groups_of_user_from(ada.id, "corp", &[], T0 + 4)
+        .set_groups_of_user_from(ada.id, "corp", by.id, &[], T0 + 4)
         .await
         .unwrap();
+    assert_eq!(
+        names(store.list_groups_of_user(ada.id).await.unwrap()),
+        ["local-team", "partners"]
+    );
+
+    // Nor is anything written for an identity that is gone, that is another
+    // user's, or that is of another provider.
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    let of_bob = identity(&bob, "corp", "bob-1");
+    let elsewhere = identity(&ada, "other", "ada-1");
+    let gone = identity(&ada, "corp", "ada-2");
+    for i in [&of_bob, &elsewhere, &gone] {
+        store.insert_identity(i).await.unwrap();
+    }
+    store.delete_identity(gone.id).await.unwrap();
+    for wrong in [gone.id, of_bob.id, elsewhere.id] {
+        for wanted in [vec![traders.id], vec![]] {
+            let set = store.set_groups_of_user_from(ada.id, "corp", wrong, &wanted, T0 + 5);
+            assert_eq!(set.await, Err(StoreError::Conflict), "{wanted:?}");
+        }
+    }
     assert_eq!(
         names(store.list_groups_of_user(ada.id).await.unwrap()),
         ["local-team", "partners"]
@@ -612,13 +647,7 @@ pub async fn the_last_identity_takes_its_groups<S: Store>(store: &S) {
         (&ada, "other", "ada-1"),
         (&bob, "corp", "bob-1"),
     ] {
-        let identity = Identity {
-            id: IdentityId::new(),
-            created_at: T0,
-            user_id: owner.id,
-            provider: provider.to_owned(),
-            subject: subject.to_owned(),
-        };
+        let identity = identity(owner, provider, subject);
         store.insert_identity(&identity).await.unwrap();
         identities.push(identity.id);
     }
@@ -634,16 +663,17 @@ pub async fn the_last_identity_takes_its_groups<S: Store>(store: &S) {
     const ALL: [&str; 4] = ["analysts", "local-team", "partners", "traders"];
 
     // An identity that does not exist takes nothing, and neither does one
-    // beside which the provider has another.
-    store.delete_identity(IdentityId::new()).await.unwrap();
-    store.delete_identity(identities[0]).await.unwrap();
+    // beside which the provider has another. The answer names what goes.
+    let remove = async |id| store.delete_identity(id).await.unwrap();
+    assert!(remove(IdentityId::new()).await.is_empty());
+    assert!(remove(identities[0]).await.is_empty());
     assert_eq!(names(&ada).await, ALL);
     // The last one does, although another provider's is left and somebody
     // else has one of this provider.
-    store.delete_identity(identities[1]).await.unwrap();
+    assert_eq!(remove(identities[1]).await, ["analysts", "traders"]);
     assert_eq!(names(&ada).await, ["local-team", "partners"]);
-    store.delete_identity(identities[1]).await.unwrap();
-    store.delete_identity(identities[2]).await.unwrap();
+    assert!(remove(identities[1]).await.is_empty());
+    assert_eq!(remove(identities[2]).await, ["partners"]);
     assert_eq!(names(&ada).await, ["local-team"]);
     assert!(store.list_identities(ada.id).await.unwrap().is_empty());
     assert_eq!(names(&bob).await, ALL);

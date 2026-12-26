@@ -556,7 +556,9 @@ what changed and ask again.
 
 HTTP 409. Fault: caller.
 
-An administrator tried to disable, demote or delete their own account. This
+An administrator tried to disable, demote or delete their own account, or to
+give up the role `admin` that they hold through a group, for example by
+unlinking their own last identity of the provider the group belongs to. This
 is refused whoever else is an administrator, by the API, the command line
 (`openseat admin users update` and `delete`) and the dashboard's reviews, and
 a review that would do it is refused when it is prepared and again when it is

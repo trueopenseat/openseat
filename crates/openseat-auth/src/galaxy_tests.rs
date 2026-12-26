@@ -18,7 +18,9 @@ use crate::provider::ExternalIdentity;
 use crate::recipients::StoreRecipients;
 use crate::roles::NewRole;
 use crate::session::Authorized;
-use crate::testing::{Flaky, Hub, addr, config, hub, hub_with, hub_with_provider_groups};
+use crate::testing::{
+    Flaky, Hub, addr, config, config_with_provider, hub, hub_with, hub_with_provider_groups,
+};
 use crate::token::{IssuedToken, NewToken};
 use crate::{AuthConfig, Principal};
 use openseat_store::model::{
@@ -1615,7 +1617,14 @@ async fn world_with_engineers() -> (World, RulePrincipal) {
 /// The person with this subject signs in at `corp`, where they are in `eng`.
 async fn signs_in_at_corp(w: &World, subject: &str) -> openseat_types::Result<User> {
     let auth = &w.hub.auth;
-    let who = ExternalIdentity {
+    let corp = auth.provider("corp").unwrap().clone();
+    let who = in_eng(subject);
+    auth.account_of(&corp, &who, addr("203.0.113.5")).await
+}
+
+/// What `corp` reports about the person with this subject.
+fn in_eng(subject: &str) -> ExternalIdentity {
+    ExternalIdentity {
         provider: "corp".to_owned(),
         subject: subject.to_owned(),
         display_name: None,
@@ -1624,9 +1633,7 @@ async fn signs_in_at_corp(w: &World, subject: &str) -> openseat_types::Result<Us
         email_verified: false,
         groups: Some(vec!["eng".to_owned()]),
         auth_time: None,
-    };
-    let corp = auth.provider("corp").unwrap().clone();
-    auth.account_of(&corp, &who, addr("203.0.113.5")).await
+    }
 }
 
 /// What a group of a provider gives its members in these tests.
@@ -1882,6 +1889,107 @@ async fn an_unlinked_account_leaves_the_providers_groups() {
     let_give(&w, engineers, Gives::ServerRole).await;
     let held = auth.holdings(w.plain.id).await.unwrap();
     assert!(!held.power.server.contains(Gives::ServerRole.gained()));
+}
+
+/// A sign-in that has read its identity when the identity is unlinked fails,
+/// and does not put the account back into the provider's groups.
+#[tokio::test]
+async fn a_sign_in_whose_identity_is_unlinked_meanwhile_fails() {
+    let (w, engineers) = world_with_engineers().await;
+    let RulePrincipal::Group(id) = engineers else {
+        panic!("a group");
+    };
+    let adm = w.hub.principal(&w.adm).await;
+    let auth = &w.hub.auth;
+    let link = auth.link_identity(&adm, w.plain.id, "corp", "eve", false);
+    let linked = link.await.unwrap();
+    let map = serde_json::json!({ "eng": "engineers" });
+    let config = config_with_provider("viewer", map);
+    let (slow, store) = w.hub.faulty_with(config).await;
+    store.hold("set_groups_of_user_from", 1);
+    let corp = slow.provider("corp").unwrap().clone();
+    let who = in_eng("eve");
+    let (signed_in, ()) = tokio::join!(slow.account_of(&corp, &who, addr("203.0.113.5")), async {
+        while store.held("set_groups_of_user_from") == 0 {
+            tokio::task::yield_now().await;
+        }
+        auth.unlink_identity(&adm, w.plain.id, linked.id)
+            .await
+            .unwrap();
+        store.let_go("set_groups_of_user_from");
+    });
+    assert_eq!(w.members(id).await, []);
+    assert!(signed_in.is_err());
+    assert_eq!(w.hub.events.count("user.groups_replaced"), 0);
+}
+
+/// AC-19: who is an administrator only through a provider's group does not
+/// leave `admin` by unlinking their own last identity there.
+#[tokio::test]
+async fn an_administrator_does_not_unlink_the_admin_role_from_themselves() {
+    let map = serde_json::json!({ "eng": "engineers", "ops": "operators" });
+    let hub = hub_with(AuthConfig {
+        groups_may_hold_admin: true,
+        ..config_with_provider("viewer", map)
+    });
+    let w = world_on(hub.await).await;
+    let auth = &w.hub.auth;
+    auth.prepare_providers().await.unwrap();
+    let adm = w.hub.principal(&w.adm).await;
+    // Both groups of the provider give it: without one, the other still
+    // would, but both go.
+    for name in ["engineers", "operators"] {
+        let group = w.hub.store.group_by_name(name).await.unwrap().unwrap();
+        auth.set_group_role(&adm, group.id, group.revision, Some("admin"))
+            .await
+            .unwrap();
+    }
+    let corp = auth.provider("corp").unwrap().clone();
+    let mut linked = Vec::new();
+    for (user, subject) in [
+        (&w.plain, "eve"),
+        (&w.plain, "eve-too"),
+        (&w.adm, "ada"),
+        (&w.gmem, "bob"),
+    ] {
+        let link = auth.link_identity(&adm, user.id, "corp", subject, false);
+        linked.push(link.await.unwrap().id);
+        let who = ExternalIdentity {
+            groups: Some(vec!["eng".to_owned(), "ops".to_owned()]),
+            ..in_eng(subject)
+        };
+        let signed_in = auth.account_of(&corp, &who, addr("203.0.113.5"));
+        assert_eq!(signed_in.await.unwrap().id, user.id);
+    }
+    let admin_of = async |user: &User| {
+        let row = w.row(user).await;
+        auth.user_holds_admin(&row).await.unwrap()
+    };
+    let eve = w.hub.principal(&w.plain).await;
+    // One of two identities takes nothing.
+    auth.unlink_identity(&eve, w.plain.id, linked[0])
+        .await
+        .unwrap();
+    let last = auth.unlink_identity(&eve, w.plain.id, linked[1]).await;
+    assert!(admin_of(&w.plain).await);
+    assert_eq!(last.unwrap_err().code, ErrorCode::UserSelfLockout);
+    let left = w.hub.store.list_identities(w.plain.id).await.unwrap();
+    assert_eq!(left.len(), 1);
+    // Somebody else's, and one's own beside a role of one's own.
+    auth.unlink_identity(&eve, w.gmem.id, linked[3])
+        .await
+        .unwrap();
+    assert!(!admin_of(&w.gmem).await);
+    let adm = w.hub.principal(&w.adm).await;
+    auth.unlink_identity(&adm, w.adm.id, linked[2])
+        .await
+        .unwrap();
+    assert!(admin_of(&w.adm).await);
+    // Another administrator may take it.
+    auth.unlink_identity(&adm, w.plain.id, linked[1])
+        .await
+        .unwrap();
+    assert!(!admin_of(&w.plain).await);
 }
 
 /// Without a map, or with groups that give nothing, a link asks what it

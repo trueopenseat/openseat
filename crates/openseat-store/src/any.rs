@@ -805,11 +805,11 @@ forward! {
         fn set_group_members(group: GroupId, users: &[UserId], now: Millis) -> StoreResult<()>;
         fn list_group_members(group: GroupId) -> StoreResult<Vec<User>>;
         fn list_groups_of_user(user: UserId) -> StoreResult<Vec<Group>>;
-        fn set_groups_of_user_from(user: UserId, source: &str, groups: &[GroupId], now: Millis) -> StoreResult<()>;
+        fn set_groups_of_user_from(user: UserId, source: &str, identity: IdentityId, groups: &[GroupId], now: Millis) -> StoreResult<()>;
         fn insert_identity(identity: &Identity) -> StoreResult<()>;
         fn identity_by_subject(provider: &str, subject: &str) -> StoreResult<Option<Identity>>;
         fn list_identities(user: UserId) -> StoreResult<Vec<Identity>>;
-        fn delete_identity(id: IdentityId) -> StoreResult<()>;
+        fn delete_identity(id: IdentityId) -> StoreResult<Vec<String>>;
     }
     ProviderRepo {
         fn provider_record(provider_id: &str) -> StoreResult<Option<ProviderRecord>>;
