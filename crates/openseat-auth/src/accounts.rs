@@ -857,7 +857,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// Links an identity of a configured provider to an account, so that
     /// whoever the provider reports under `subject` signs in as it. With
-    /// `remove_password` the account's local password is removed.
+    /// `remove_password` the account's local password is removed. Whoever
+    /// links must be able to give what the groups of the provider give.
     pub async fn link_identity(
         &self,
         actor: &Principal,
@@ -873,7 +874,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         self.require_link_within(actor, user.id, &user.name, "user.link_identity")
             .await?;
-        if provider == LOCAL_PROVIDER || !self.inner.providers.iter().any(|p| p.id() == provider) {
+        let configured = self.inner.providers.iter().find(|p| p.id() == provider);
+        let Some(configured) = configured.filter(|p| p.id() != LOCAL_PROVIDER) else {
             let known: Vec<&str> = self.inner.providers.iter().map(|p| p.id()).collect();
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
@@ -887,7 +889,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                     }
                 ),
             ));
-        }
+        };
         if subject.is_empty()
             || subject.len() > MAX_SUBJECT_BYTES
             || subject.chars().any(char::is_control)
@@ -907,6 +909,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
             Some(existing) if existing.user_id == user.id => existing,
             Some(_) => return Err(linked_elsewhere()),
             None => {
+                self.require_provider_groups(
+                    actor,
+                    &configured.config,
+                    user.id,
+                    &user.name,
+                    "user.link_identity",
+                )
+                .await?;
                 let identity = Identity {
                     id: IdentityId::new(),
                     created_at: now,
