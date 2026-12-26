@@ -1,4 +1,4 @@
-//! `galaxies` and `galaxy_members` (migration 40).
+//! `galaxies`, `galaxy_members` and `space_offers` (migration 40).
 //!
 //! Every write runs in one transaction of the one writer, so what it reads
 //! is what it decides on. A row whose account or group is gone is nobody:
@@ -7,22 +7,29 @@
 //! about: the write of a member asks for the principal first, and a removal
 //! takes such a row away.
 
+use super::deploys::DEPLOYMENT_OVER;
 use super::roles::{scalar, stored_role};
-use super::spaces::principal_columns;
+use super::spaces::{SPACE, principal_columns, put_rule, space_from};
 use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
     repeated_insert, unmatched,
 };
-use crate::model::{Galaxy, GalaxyMember, Millis, Principal, refuse_first_owner};
+use crate::model::{
+    Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveTo, MovedSpace, Owner, Principal, Space,
+    SpaceOffer, creators_rule, refuse_first_owner, refuse_more_spaces, refuse_no_galaxy,
+    refuse_offer, refuse_second_offer,
+};
 use crate::repo::{GalaxyRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
 use openseat_types::galaxies::{GalaxyName, MAX_GALAXY_MEMBERS, reserved_prefix};
-use openseat_types::id::{GalaxyId, GroupId, UserId};
+use openseat_types::id::{GalaxyId, GroupId, SpaceId, UserId};
 use openseat_types::permissions::RoleKind;
 use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteRow;
 
 const GALAXY: &str = "SELECT * FROM galaxies WHERE id = ?";
+const OFFER: &str = "SELECT * FROM space_offers WHERE space_id = ?";
+const DELETE_OFFER: &str = "DELETE FROM space_offers WHERE space_id = ?";
 const MEMBER: &str = "SELECT * FROM galaxy_members
      WHERE galaxy_id = ? AND principal_kind = ? AND principal_id = ?";
 /// Who controls the galaxy changed (GX-62).
@@ -64,6 +71,18 @@ fn member_from(row: &SqliteRow) -> StoreResult<GalaxyMember> {
 
 fn named_from(row: &SqliteRow) -> StoreResult<(GalaxyId, GalaxyName)> {
     Ok((parsed(row, "id")?, parsed(row, "name")?))
+}
+
+fn offer_from(row: &SqliteRow) -> StoreResult<SpaceOffer> {
+    Ok(SpaceOffer {
+        space_id: parsed(row, "space_id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        revision: get(row, "revision")?,
+        to_user: parsed(row, "to_user")?,
+        by_user: parsed(row, "by_user")?,
+        expires_at: get(row, "expires_at")?,
+    })
 }
 
 impl GalaxyRepo for SqliteStore {
@@ -396,6 +415,242 @@ impl GalaxyRepo for SqliteStore {
             named_from,
         )
         .await
+    }
+
+    async fn insert_space_in_galaxy(&self, space: &Space, creator: UserId) -> StoreResult<()> {
+        // A version refers to its space, so none can be stored before it.
+        if space.active_version_id.is_some() {
+            return Err(StoreError::NotFound);
+        }
+        let galaxy = refuse_no_galaxy(space)?;
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if !principal_exists(&mut tx, Principal::User(creator)).await? {
+            return Err(StoreError::NotFound);
+        }
+        let galaxy = galaxy_in(&mut tx, galaxy).await?;
+        if let Some(answer) = super::spaces::inserted_before(&mut tx, space).await? {
+            return answer;
+        }
+        refuse_full(&mut tx, &galaxy).await?;
+        super::spaces::insert_on(&mut tx, space).await?;
+        let rule = creators_rule(space.id, creator, space.created_at);
+        execute(put_rule(&rule), &mut *tx).await?;
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn move_space(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        to: MoveTo,
+        now: Millis,
+    ) -> StoreResult<MovedSpace> {
+        let id = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let before = fetch_opt(sqlx::query(SPACE).bind(&id), &mut *tx, space_from)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        before.owner.refuse_unknown()?;
+        let owner = match to {
+            MoveTo::Galaxy(galaxy) => {
+                if before.owner.user().is_none() {
+                    return Err(if before.revision == revision {
+                        StoreError::Invalid(IN_A_GALAXY)
+                    } else {
+                        StoreError::Conflict
+                    });
+                }
+                let galaxy = galaxy_in(&mut tx, galaxy).await?;
+                if before.revision != revision {
+                    return Err(StoreError::Conflict);
+                }
+                refuse_owner_attachments(&mut tx, &id).await?;
+                refuse_full(&mut tx, &galaxy).await?;
+                Owner::Galaxy(galaxy.id)
+            }
+            MoveTo::Offered(account) => {
+                let offer = fetch_opt(sqlx::query(OFFER).bind(&id), &mut *tx, offer_from).await?;
+                refuse_offer(offer.as_ref(), &before.owner, account, now)?;
+                if before.revision != revision {
+                    return Err(StoreError::Conflict);
+                }
+                Owner::User(account)
+            }
+        };
+        let busy = fetch_opt(
+            sqlx::query(&format!(
+                "SELECT 1 FROM deployments WHERE space_id = ? AND NOT {DEPLOYMENT_OVER}"
+            ))
+            .bind(&id),
+            &mut *tx,
+            |_| Ok(()),
+        )
+        .await?;
+        if busy.is_some() {
+            return Err(StoreError::InProgress);
+        }
+        super::spaces::refuse_taken_external(&mut tx, &owner, before.external.as_ref()).await?;
+        let (owner_id, galaxy_id) = owner.columns()?;
+        execute(
+            sqlx::query(
+                "UPDATE spaces SET owner_id = ?, galaxy_id = ?, updated_at = ?,
+                    revision = revision + 1
+                 WHERE id = ?",
+            )
+            .bind(owner_id)
+            .bind(galaxy_id)
+            .bind(now)
+            .bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        let ended_grants = execute(
+            sqlx::query("DELETE FROM grants WHERE space_id = ?").bind(&id),
+            &mut *tx,
+        )
+        .await?;
+        super::hub_socket::end_approval(&mut tx, &id).await?;
+        super::notify::suspend_for_owner_change(&mut tx, &id, now).await?;
+        let mut ended_mounts = Vec::new();
+        if let (MoveTo::Galaxy(_), Some(former)) = (to, before.owner.user()) {
+            execute(put_rule(&creators_rule(space, former, now)), &mut *tx).await?;
+        } else {
+            ended_mounts = fetch_list(
+                sqlx::query(
+                    "SELECT volume_id FROM volume_mounts WHERE space_id = ? ORDER BY volume_id",
+                )
+                .bind(&id),
+                &mut *tx,
+                |row| parsed(row, "volume_id"),
+            )
+            .await?;
+            for sql in [
+                "DELETE FROM volume_mounts WHERE space_id = ?",
+                "DELETE FROM access_rules WHERE space_id = ? AND galaxy_bound = 1",
+                DELETE_OFFER,
+            ] {
+                execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
+            }
+        }
+        // A spec is built from the owner too (GX-64).
+        super::placement::raise_in(&mut tx, &id).await?;
+        let stored = fetch_opt(sqlx::query(SPACE).bind(&id), &mut *tx, space_from)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(MovedSpace {
+            space: stored,
+            from: before.owner,
+            ended_grants,
+            ended_mounts,
+        })
+    }
+
+    async fn put_offer(&self, offer: &SpaceOffer) -> StoreResult<()> {
+        let id = offer.space_id.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        if !principal_exists(&mut tx, Principal::User(offer.to_user)).await? {
+            return Err(StoreError::NotFound);
+        }
+        let space = fetch_opt(sqlx::query(SPACE).bind(&id), &mut *tx, space_from)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        space.owner.refuse_unknown()?;
+        let stored = fetch_opt(sqlx::query(OFFER).bind(&id), &mut *tx, offer_from).await?;
+        if !refuse_second_offer(&space.owner, stored.as_ref(), offer)? {
+            return Ok(());
+        }
+        execute(sqlx::query(DELETE_OFFER).bind(&id), &mut *tx).await?;
+        execute(
+            sqlx::query(
+                "INSERT INTO space_offers (space_id, created_at, updated_at, revision, to_user,
+                    by_user, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(offer.created_at)
+            .bind(offer.updated_at)
+            .bind(offer.revision)
+            .bind(offer.to_user.to_string())
+            .bind(offer.by_user.to_string())
+            .bind(offer.expires_at),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)
+    }
+
+    async fn delete_offer(&self, space: SpaceId) -> StoreResult<Option<SpaceOffer>> {
+        let id = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        super::spaces::refuse_elsewhere(&mut tx, &id).await?;
+        let stored = fetch_opt(sqlx::query(OFFER).bind(&id), &mut *tx, offer_from).await?;
+        execute(sqlx::query(DELETE_OFFER).bind(&id), &mut *tx).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(stored)
+    }
+
+    async fn offer(&self, space: SpaceId) -> StoreResult<Option<SpaceOffer>> {
+        fetch_opt(
+            sqlx::query(OFFER).bind(space.to_string()),
+            &self.readers,
+            offer_from,
+        )
+        .await
+    }
+
+    async fn offers_to(&self, user: UserId, now: Millis) -> StoreResult<Vec<SpaceOffer>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM space_offers WHERE to_user = ? AND expires_at > ?
+                 ORDER BY created_at, space_id",
+            )
+            .bind(user.to_string())
+            .bind(now),
+            &self.readers,
+            offer_from,
+        )
+        .await
+    }
+}
+
+async fn galaxy_in(conn: &mut SqliteConnection, id: GalaxyId) -> StoreResult<Galaxy> {
+    fetch_opt(
+        sqlx::query(GALAXY).bind(id.to_string()),
+        &mut *conn,
+        galaxy_from,
+    )
+    .await?
+    .ok_or(StoreError::NotFound)
+}
+
+/// Refuses one more space in the galaxy (GX-49).
+async fn refuse_full(conn: &mut SqliteConnection, galaxy: &Galaxy) -> StoreResult<()> {
+    let held = scalar(
+        conn,
+        sqlx::query("SELECT COUNT(*) AS n FROM spaces WHERE galaxy_id = ?")
+            .bind(galaxy.id.to_string()),
+    )
+    .await?;
+    refuse_more_spaces(galaxy, held)
+}
+
+/// Refuses to give a galaxy a space with integrations attached as its owner,
+/// and names them (GX-17).
+async fn refuse_owner_attachments(conn: &mut SqliteConnection, space: &str) -> StoreResult<()> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT i.name FROM space_integrations a
+         JOIN integrations i ON i.id = a.integration_id
+         WHERE a.space_id = ? AND a.attached_as = 'owner' ORDER BY i.name",
+    )
+    .bind(space)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_error)?;
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(StoreError::OwnerAttachments(names))
     }
 }
 

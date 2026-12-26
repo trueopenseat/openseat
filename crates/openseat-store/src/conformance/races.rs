@@ -14,8 +14,8 @@ use super::{
 };
 use crate::model::MAX_ROLES_PER_KIND;
 use crate::model::{
-    DeploymentState, DevicePoll, DeviceStart, DeviceStartLimit, Principal, SamlCaps, SamlRequest,
-    Source, SpaceKind,
+    DeploymentState, DevicePoll, DeviceStart, DeviceStartLimit, MoveTo, OFFER_LASTS_MS, Owner,
+    Principal, SamlCaps, SamlRequest, Source, Space, SpaceKind, SpaceOffer,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
@@ -2035,5 +2035,171 @@ pub async fn a_galaxy_and_the_delete_of_its_owner_are_in_one_order<S: Store + Cl
             Vec::new()
         };
         assert_eq!(answers[1], Ok(want), "round {round}");
+    }
+}
+
+/// Twenty writers at once take a space each into a galaxy with room for
+/// three, half of them by making it there and half by moving it in: three
+/// are in it, round after round.
+pub async fn a_galaxy_is_not_filled_past_its_bound<S: Store + Clone + 'static>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    for round in 0..10 {
+        let mut analytics = galaxy(&format!("analytics{round}"));
+        analytics.bounds.max_spaces = 3;
+        let owner = galaxy_member(&analytics, Principal::User(ada.id), "owner");
+        store.insert_galaxy(&analytics, &owner, 99).await.unwrap();
+        let mut spaces = Vec::new();
+        for n in 0..20 {
+            let mut made = space(&format!("s{round}-{n}"), &ada);
+            if n % 2 == 0 {
+                store.insert_space(&made).await.unwrap();
+            } else {
+                made.owner = Owner::Galaxy(analytics.id);
+            }
+            spaces.push(made);
+        }
+        let answers = at_once(20, |n| {
+            let (store, made, id) = (store.clone(), spaces[n].clone(), analytics.id);
+            async move {
+                if n % 2 == 0 {
+                    let moved = store.move_space(made.id, 1, MoveTo::Galaxy(id), T0);
+                    moved.await.map(|_| ())
+                } else {
+                    store.insert_space_in_galaxy(&made, ada.id).await
+                }
+            }
+        })
+        .await;
+        let full = StoreError::AtLimit {
+            bound: "max_spaces",
+            max: 3,
+        };
+        let refused: Vec<_> = answers.into_iter().filter_map(Result::err).collect();
+        assert_eq!(refused, vec![full; 17], "round {round}");
+        let counts = store.galaxy_counts(analytics.id).await.unwrap();
+        assert_eq!(counts.spaces, 3, "round {round}");
+    }
+}
+
+/// Fifty times, a galaxy is deleted while a space is made in it and another
+/// moves into it: either the galaxy is there with what is in it, or none of
+/// them is in it.
+pub async fn a_galaxy_is_not_deleted_under_a_new_space<S: Store + Clone + 'static>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    for round in 0..50 {
+        let analytics = galaxy(&format!("analytics{round}"));
+        let owner = galaxy_member(&analytics, Principal::User(ada.id), "owner");
+        store.insert_galaxy(&analytics, &owner, 99).await.unwrap();
+        let sales = space(&format!("sales{round}"), &ada);
+        store.insert_space(&sales).await.unwrap();
+        let ingest = Space {
+            owner: Owner::Galaxy(analytics.id),
+            ..space(&format!("ingest{round}"), &ada)
+        };
+        let answers = at_once(3, |n| {
+            let store = store.clone();
+            let (sales, ingest, id) = (sales.id, ingest.clone(), analytics.id);
+            async move {
+                match n {
+                    0 => store.delete_galaxy(id, 1).await,
+                    1 => store.insert_space_in_galaxy(&ingest, ada.id).await,
+                    _ => {
+                        let moved = store.move_space(sales, 1, MoveTo::Galaxy(id), T0);
+                        moved.await.map(|_| ())
+                    }
+                }
+            }
+        })
+        .await;
+        let there = store.galaxy(analytics.id).await.unwrap().is_some();
+        let made = store.space(ingest.id).await.unwrap().is_some();
+        let sales = store.space(sales.id).await.unwrap().unwrap();
+        let moved = sales.owner == Owner::Galaxy(analytics.id);
+        let none = Err(StoreError::NotFound);
+        assert_eq!((made, moved), (answers[1].is_ok(), answers[2].is_ok()));
+        if there {
+            assert_eq!(answers[0], Err(StoreError::InUse), "round {round}");
+            assert!(made || moved, "round {round}");
+            for answer in &answers[1..] {
+                assert!(*answer == Ok(()) || *answer == none, "round {round}");
+            }
+        } else {
+            assert_eq!(answers, [Ok(()), none.clone(), none], "round {round}");
+            assert_eq!(sales.owner, Owner::User(ada.id));
+        }
+    }
+}
+
+/// Fifty times, an offer is accepted twice, withdrawn, and its space deleted
+/// at once: one of them wins, and the rows agree with it.
+pub async fn an_offer_is_accepted_once<S: Store + Clone + 'static>(store: &S) {
+    let (gown, bob) = (user("gown"), user("bob"));
+    for u in [&gown, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy("analytics");
+    let owner = galaxy_member(&analytics, Principal::User(gown.id), "owner");
+    store.insert_galaxy(&analytics, &owner, 9).await.unwrap();
+    for round in 0..50 {
+        let ingest = Space {
+            owner: Owner::Galaxy(analytics.id),
+            ..space(&format!("ingest{round}"), &gown)
+        };
+        let id = ingest.id;
+        store
+            .insert_space_in_galaxy(&ingest, gown.id)
+            .await
+            .unwrap();
+        let offer = SpaceOffer {
+            space_id: id,
+            created_at: T0,
+            updated_at: T0,
+            revision: 1,
+            to_user: bob.id,
+            by_user: gown.id,
+            expires_at: T0 + OFFER_LASTS_MS,
+        };
+        store.put_offer(&offer).await.unwrap();
+        let won = at_once(4, |n| {
+            let store = store.clone();
+            async move {
+                match n {
+                    0 | 1 => match store
+                        .move_space(id, 1, MoveTo::Offered(bob.id), T0 + 1)
+                        .await
+                    {
+                        Ok(moved) => {
+                            assert_eq!(moved.space.owner, Owner::User(bob.id));
+                            true
+                        }
+                        Err(StoreError::NotFound | StoreError::Conflict) => false,
+                        Err(other) => panic!("{other:?}"),
+                    },
+                    2 => store.delete_offer(id).await.unwrap().is_some(),
+                    _ => match store.delete_space_cascade(id, 1).await {
+                        Ok(()) => true,
+                        Err(StoreError::Conflict) => false,
+                        Err(other) => panic!("{other:?}"),
+                    },
+                }
+            }
+        })
+        .await;
+        let accepted = usize::from(won[0]) + usize::from(won[1]);
+        assert!(accepted <= 1, "round {round}: {won:?}");
+        // The offer went one way: with the space, by a withdrawal, or by
+        // the one acceptance.
+        assert_eq!(accepted == 1, !won[2] && !won[3], "round {round}: {won:?}");
+        assert_eq!(store.offer(id).await.unwrap(), None, "round {round}");
+        let read = store.space(id).await.unwrap();
+        assert_eq!(read.is_none(), won[3], "round {round}: {won:?}");
+        if let Some(read) = read {
+            assert_eq!(accepted, 1);
+            assert_eq!(read.owner, Owner::User(bob.id));
+            assert_eq!(read.revision, 2);
+            assert_eq!(store.list_access_rules(id).await.unwrap(), []);
+        }
     }
 }

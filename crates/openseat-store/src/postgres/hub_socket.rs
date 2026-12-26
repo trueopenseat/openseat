@@ -5,7 +5,7 @@
 
 use super::accounts::LOCK_USER;
 use super::spaces::LOCK_SPACE;
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, json, parsed, parsed_opt, sql};
 use crate::model::{Approved, Attachment, Grant, Millis, Space, SpaceHub};
 use crate::repo::{StoreError, StoreResult};
@@ -72,6 +72,23 @@ fn space_hub_from(row: &PgRow) -> StoreResult<SpaceHub> {
     })
 }
 
+/// The approval of a space's owner ends with its ownership.
+pub(super) async fn end_approval(tx: &mut Tx<'_>, space: &str) -> TxResult<()> {
+    tx.execute(
+        sql(
+            "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
+            approved_secrets_revision = NULL, approved_by = NULL,
+            approved_version_at = NULL, approved_settings_at = NULL,
+            approved_secrets_at = NULL, approved_backend = NULL,
+            revision = revision + 1
+         WHERE space_id = $1",
+        )
+        .bind(space.to_owned()),
+    )
+    .await?;
+    Ok(())
+}
+
 impl PgStore {
     pub(super) async fn hub_attachments(&self, space: SpaceId) -> StoreResult<Vec<Attachment>> {
         self.fetch_list(
@@ -103,8 +120,9 @@ impl PgStore {
         with_retry!(self, "put_attachment", |tx| {
             // An owner attachment excludes following (stage 2b C14), and a
             // change of role drops the grants: both under the space's guard.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             if a.attached_as == AttachedAs::Owner {
+                super::spaces::refuse_of_a_galaxy(tx, &space).await?;
                 let followed = tx
                     .optional(
                         sql("SELECT space_id FROM sources WHERE space_id = $1 AND follow = true")
@@ -162,7 +180,7 @@ impl PgStore {
         with_retry!(self, "delete_attachment", |tx| {
             // A grant being put for this attachment waits, and then finds
             // it gone.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             tx.execute(
                 sql("DELETE FROM grants WHERE space_id = $1 AND integration_id = $2")
                     .bind(&space)
@@ -188,7 +206,7 @@ impl PgStore {
     pub(super) async fn hub_owner_changed(&self, space: SpaceId) -> StoreResult<()> {
         let space = space.to_string();
         with_retry!(self, "owner_changed", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             tx.execute(sql("DELETE FROM grants WHERE space_id = $1").bind(&space))
                 .await?;
             let removed = tx
@@ -198,18 +216,7 @@ impl PgStore {
                     .bind(&space),
                 )
                 .await?;
-            tx.execute(
-                sql(
-                    "UPDATE space_hub SET approved_version_id = NULL, approved_settings = NULL,
-                    approved_secrets_revision = NULL, approved_by = NULL,
-                    approved_version_at = NULL, approved_settings_at = NULL,
-                    approved_secrets_at = NULL, approved_backend = NULL,
-                    revision = revision + 1
-                 WHERE space_id = $1",
-                )
-                .bind(&space),
-            )
-            .await?;
+            end_approval(tx, &space).await?;
             if removed > 0 {
                 // The owner's attachments are gone: an attachment changed
                 // (stage 5, piece 5.2c2).
@@ -251,10 +258,9 @@ impl PgStore {
     }
 
     pub(super) async fn hub_put_grant(&self, g: &Grant) -> StoreResult<()> {
-        let owner = g.owner.stored()?;
-        if g.control_revision.is_some() {
-            return Err(StoreError::Invalid(crate::model::NEWER_VALUE_NOT_WRITTEN));
-        }
+        g.refuse_misplaced_control()?;
+        let (owner, galaxy) = g.owner.columns()?;
+        let (owner_kind, owner_id) = g.owner.recorded()?;
         let space = g.space_id.to_string();
         let user = g.user_id.to_string();
         let integration = g.integration_id.to_string();
@@ -263,9 +269,11 @@ impl PgStore {
             // The attachment and the owner are the space's; the connection
             // is the user's. A detach, an owner change, a disconnect or
             // another account waits for this grant, or this grant for it.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             tx.guard_row(sql(LOCK_USER).bind(&user)).await?;
-            // What the viewer agreed to must still hold (B10).
+            // What the viewer agreed to must still hold (B10). The control
+            // revision is the galaxy's now; one that moves after this read
+            // makes the grant one that gives no token (GX-62).
             let holds = tx
                 .one(
                     sql("SELECT EXISTS (SELECT 1 FROM space_integrations si
@@ -273,14 +281,20 @@ impl PgStore {
                          JOIN connections c ON c.integration_id = si.integration_id
                          WHERE si.space_id = $1 AND si.integration_id = $2
                            AND si.attached_as = 'viewer'
-                           AND s.owner_id = $3 AND c.user_id = $4 AND c.state = 'ok'
-                           AND c.account_id = $5 AND c.granted_scopes = $6) AS holds")
+                           AND c.user_id = $3 AND c.state = 'ok'
+                           AND c.account_id = $4 AND c.granted_scopes = $5
+                           AND (s.owner_id = $6
+                                OR EXISTS (SELECT 1 FROM galaxies g
+                                    WHERE g.id = s.galaxy_id AND g.id = $7
+                                      AND g.control_revision = $8))) AS holds")
                     .bind(&space)
                     .bind(&integration)
-                    .bind(&owner)
                     .bind(&user)
                     .bind(&g.account_id)
-                    .bind(&scopes),
+                    .bind(&scopes)
+                    .bind(&owner)
+                    .bind(&galaxy)
+                    .bind(g.control_revision),
                     |r| get::<bool, _>(r, "holds"),
                 )
                 .await?;
@@ -298,9 +312,9 @@ impl PgStore {
             tx.execute(
                 sql(
                     "INSERT INTO grants (id, created_at, updated_at, revision, user_id, space_id,
-                        integration_id, account_id, granted_scopes, owner_id, granted_at,
-                        last_used_at)
-                     VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11)",
+                        integration_id, account_id, granted_scopes, owner_kind, owner_id,
+                        control_revision, granted_at, last_used_at)
+                     VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                 )
                 .bind(g.id.to_string())
                 .bind(g.created_at)
@@ -310,7 +324,9 @@ impl PgStore {
                 .bind(&integration)
                 .bind(&g.account_id)
                 .bind(&scopes)
-                .bind(&owner)
+                .bind(owner_kind)
+                .bind(&owner_id)
+                .bind(g.control_revision)
                 .bind(g.granted_at)
                 .bind(g.last_used_at),
             )
@@ -360,7 +376,7 @@ impl PgStore {
         now: Millis,
     ) -> StoreResult<()> {
         with_retry!(self, "set_self_access", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(space.to_string()))
+            tx.guard_known(sql(LOCK_SPACE).bind(space.to_string()))
                 .await?;
             tx.execute(
                 sql(PUT_SELF_ACCESS)
@@ -383,7 +399,7 @@ impl PgStore {
             // The space's guard first, as every transaction that writes
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2).
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             let old = super::spaces::stored_settings(tx, &id).await?;
             let changed = tx
                 .execute(
@@ -432,8 +448,9 @@ impl PgStore {
         now: Millis,
     ) -> StoreResult<()> {
         with_retry!(self, "set_approved", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(space.to_string()))
+            tx.guard_known(sql(LOCK_SPACE).bind(space.to_string()))
                 .await?;
+            super::spaces::refuse_of_a_galaxy(tx, &space.to_string()).await?;
             tx.execute(
                 sql(
                     "INSERT INTO space_hub (space_id, updated_at, revision, approved_version_id,

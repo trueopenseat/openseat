@@ -830,7 +830,7 @@ pub async fn a_space_s_access_is_written_together<S: Store>(store: &S) {
         (&open, gone, StoreError::NotFound),
     ] {
         assert_eq!(
-            store.write_access(space, &[rules]).await,
+            store.write_access(space, &[rules], &[]).await,
             Err(refused.clone()),
             "{refused:?}"
         );
@@ -851,12 +851,12 @@ pub async fn a_space_s_access_is_written_together<S: Store>(store: &S) {
     let mut other = rule(SpaceRole::Owner);
     other.space_id = openseat_types::id::SpaceId::new();
     assert_eq!(
-        store.write_access(&open, &[other]).await,
+        store.write_access(&open, &[other], &[]).await,
         Err(StoreError::Conflict)
     );
 
     let stored = store
-        .write_access(&open, &[rule(SpaceRole::Owner)])
+        .write_access(&open, &[rule(SpaceRole::Owner)], &[])
         .await
         .unwrap();
     assert_eq!(

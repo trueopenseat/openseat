@@ -114,6 +114,16 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::O,
         Guard::First(galaxies::LOCK_GALAXY),
     ),
+    // The account, then the galaxy, whose row owns the decision over its
+    // bound, then the space.
+    (
+        "insert_space_in_galaxy",
+        Kind::O,
+        Guard::First(galaxies::HOLD_USER),
+    ),
+    ("move_space", Kind::O, Guard::First(galaxies::HOLD_USER)),
+    ("put_offer", Kind::O, Guard::First(galaxies::HOLD_USER)),
+    ("delete_offer", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("add_group_member", Kind::R, Guard::None),
     ("remove_group_member", Kind::R, Guard::None),
     (

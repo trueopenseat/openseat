@@ -85,14 +85,18 @@ async fn drop_oldest(tx: &mut Tx<'_>, space: &str) -> TxResult<bool> {
 }
 
 /// The space that holds the most waiting rows, among the owner's (`owner`
-/// given) or the Hub's, the one whose oldest row is the oldest first.
-async fn fullest(tx: &mut Tx<'_>, owner: Option<&str>) -> TxResult<Option<String>> {
+/// given: its kind and its id) or the Hub's, the one whose oldest row is the oldest first.
+async fn fullest(
+    tx: &mut Tx<'_>,
+    owner: Option<&(&'static str, String)>,
+) -> TxResult<Option<String>> {
     tx.optional(
         sql("SELECT o.space_id FROM notify_outbox o
              JOIN space_notify n ON n.space_id = o.space_id
-             WHERE $1::text IS NULL OR n.owner_id = $1
+             WHERE $1::text IS NULL OR (n.owner_kind = $1 AND n.owner_id = $2)
              GROUP BY o.space_id ORDER BY count(*) DESC, min(o.created_at), o.space_id LIMIT 1")
-        .bind(owner.map(str::to_owned)),
+        .bind(owner.map(|(kind, _)| *kind))
+        .bind(owner.map(|(_, id)| id.clone())),
         |row| get::<String, _>(row, "space_id"),
     )
     .await
@@ -157,11 +161,11 @@ pub(super) async fn enqueue_made_in(
         }
         dropped.push((space, cause));
     }
-    // GX0: A2. What no account owns has no owner's cap yet: the space's own
-    // cap and the Hub's hold.
-    let owner = notify.owner.user().map(|user| user.to_string());
+    // A space whose owner is not known has no owner's cap: its own cap and
+    // the Hub's hold.
+    let owner = notify.owner.recorded().ok();
     for (limit, cause, scope) in [
-        (caps.owner, NotifyCap::Owner, owner.as_deref()),
+        (caps.owner, NotifyCap::Owner, owner.as_ref()),
         (caps.hub, NotifyCap::Hub, None),
     ] {
         if cause == NotifyCap::Owner && scope.is_none() {
@@ -172,8 +176,9 @@ pub(super) async fn enqueue_made_in(
                 .one(
                     sql("SELECT count(*) AS n FROM notify_outbox o
                          JOIN space_notify n ON n.space_id = o.space_id
-                         WHERE $1::text IS NULL OR n.owner_id = $1")
-                    .bind(scope.map(str::to_owned)),
+                         WHERE $1::text IS NULL OR (n.owner_kind = $1 AND n.owner_id = $2)")
+                    .bind(scope.map(|(kind, _)| *kind))
+                    .bind(scope.map(|(_, id)| id.clone())),
                     |row| get::<i64, _>(row, "n"),
                 )
                 .await?;
@@ -244,15 +249,15 @@ impl NotifyRepo for PgStore {
         wait: NotifyWait,
     ) -> StoreResult<SpaceNotify> {
         let id = notify.space_id.to_string();
-        let given = notify.owner.stored()?;
+        let (owner_kind, owner_id) = notify.owner.recorded()?;
         with_retry!(self, "put_notify", |tx| {
             // The revision compared is that of a row that may not exist:
             // two first writes at once would both see none.
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             let Some(owner) = tx
                 .optional(
-                    sql("SELECT owner_id FROM spaces WHERE id = $1").bind(&id),
-                    |row| get::<String, _>(row, "owner_id"),
+                    sql("SELECT owner_id, galaxy_id FROM spaces WHERE id = $1").bind(&id),
+                    super::spaces::owner_from,
                 )
                 .await?
             else {
@@ -260,14 +265,14 @@ impl NotifyRepo for PgStore {
             };
             // The owner the row is written for is the space's, under the
             // guard: a transfer made meanwhile is a conflict (C30).
-            if owner != given {
+            if owner != notify.owner {
                 return Err(StoreError::Conflict.into());
             }
             let current = tx.optional(sql(NOTIFY).bind(&id), notify_from).await?;
-            // This release cannot write another kind of owner over the one
-            // the row holds.
+            // What a row of an unknown kind of owner means is not known, so
+            // it is not written over.
             if let Some(row) = &current {
-                row.owner.refuse_elsewhere()?;
+                row.owner.refuse_unknown()?;
             }
             let current = current.map(|row| row.revision);
             if current.unwrap_or(0) != expected {
@@ -278,8 +283,8 @@ impl NotifyRepo for PgStore {
                     sql(
                         "INSERT INTO space_notify (space_id, created_at, updated_at, revision,
                             host, url_key_id, url_ciphertext, secret_key_id, secret_ciphertext,
-                            on_what, set_by, owner_id, suspended)
-                         VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                            on_what, set_by, owner_kind, owner_id, suspended)
+                         VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                          RETURNING *",
                     )
                     .bind(&id)
@@ -292,7 +297,8 @@ impl NotifyRepo for PgStore {
                     .bind(&notify.secret_ciphertext)
                     .bind(notify.on.as_str())
                     .bind(notify.set_by.map(|u| u.to_string()))
-                    .bind(&given)
+                    .bind(owner_kind)
+                    .bind(&owner_id)
                     .bind(notify.suspended.map(|s| s.as_str())),
                     notify_from,
                 )
@@ -304,12 +310,12 @@ impl NotifyRepo for PgStore {
                         "UPDATE space_notify SET updated_at = $1, revision = revision + 1,
                             host = $2, url_key_id = $3, url_ciphertext = $4,
                             secret_key_id = $5, secret_ciphertext = $6, on_what = $7,
-                            set_by = $8, owner_id = $9, suspended = $10,
-                            failures = CASE WHEN $11 THEN 0 ELSE failures END,
-                            next_attempt_at = CASE WHEN $11 THEN 0 ELSE next_attempt_at END,
-                            dead = CASE WHEN $11 THEN 0 ELSE dead END,
-                            delivered_once = CASE WHEN $11 THEN 0 ELSE delivered_once END
-                         WHERE space_id = $12
+                            set_by = $8, owner_kind = $9, owner_id = $10, suspended = $11,
+                            failures = CASE WHEN $12 THEN 0 ELSE failures END,
+                            next_attempt_at = CASE WHEN $12 THEN 0 ELSE next_attempt_at END,
+                            dead = CASE WHEN $12 THEN 0 ELSE dead END,
+                            delivered_once = CASE WHEN $12 THEN 0 ELSE delivered_once END
+                         WHERE space_id = $13
                          RETURNING *",
                     )
                     .bind(notify.updated_at)
@@ -320,7 +326,8 @@ impl NotifyRepo for PgStore {
                     .bind(&notify.secret_ciphertext)
                     .bind(notify.on.as_str())
                     .bind(notify.set_by.map(|u| u.to_string()))
-                    .bind(&given)
+                    .bind(owner_kind)
+                    .bind(&owner_id)
                     .bind(notify.suspended.map(|s| s.as_str()))
                     .bind(reset)
                     .bind(&id),
@@ -339,7 +346,7 @@ impl NotifyRepo for PgStore {
     ) -> StoreResult<bool> {
         let id = space.to_string();
         with_retry!(self, "clear_notify", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             let current = tx
                 .optional(sql(NOTIFY).bind(&id), notify_from)
                 .await?
@@ -381,7 +388,7 @@ impl NotifyRepo for PgStore {
     ) -> StoreResult<NotifyEnqueued> {
         let id = space.to_string();
         with_retry!(self, "enqueue_notify_test", |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             let enqueued = enqueue_made_in(
                 tx,
                 space,

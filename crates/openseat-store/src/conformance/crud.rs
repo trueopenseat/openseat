@@ -136,9 +136,10 @@ pub async fn spaces<S: Store>(store: &S) {
     store.insert_space(&space("sales", &owner)).await.unwrap();
 }
 
-/// Only an account can own what this release stores: a write with another
-/// owner is refused, and the row stays as it was.
-pub async fn an_owner_that_is_no_user_is_not_stored_by_this_release<S: Store>(store: &S) {
+/// A write of a space's own row does not give the space to a galaxy, or to an
+/// owner this release does not know: only a move does the first. It is
+/// refused, and the row stays as it was.
+pub async fn a_write_of_a_space_gives_it_to_no_galaxy<S: Store>(store: &S) {
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
     let sales = space("sales", &ada);
@@ -168,7 +169,7 @@ pub async fn an_owner_that_is_no_user_is_not_stored_by_this_release<S: Store>(st
         );
         assert!(
             matches!(
-                store.write_access(&given, &[]).await,
+                store.write_access(&given, &[], &[]).await,
                 Err(StoreError::Invalid(_))
             ),
             "{owner:?}"
@@ -2283,8 +2284,12 @@ pub async fn serving_uploaded<S: Store>(store: &S) {
     };
     service.launch.command = vec!["prebuilt_binary".to_owned()];
     let mut served = Vec::new();
+    let team = super::galaxy("team");
+    let first = super::galaxy_member(&team, crate::model::Principal::User(ada.id), "owner");
+    store.insert_galaxy(&team, &first, 9).await.unwrap();
     for (name, plans) in [
         ("b-serves", vec![&python, &uploaded]),
+        // A galaxy's space is listed as an account's is.
         ("a-serves", vec![&uploaded]),
         ("c-served", vec![&uploaded, &python]),
         ("d-unchecked", vec![&unchecked]),
@@ -2292,7 +2297,12 @@ pub async fn serving_uploaded<S: Store>(store: &S) {
         ("f-empty", vec![]),
     ] {
         let mut space = space(name, &ada);
-        store.insert_space(&space).await.unwrap();
+        if name == "a-serves" {
+            space.owner = Owner::Galaxy(team.id);
+            store.insert_space_in_galaxy(&space, ada.id).await.unwrap();
+        } else {
+            store.insert_space(&space).await.unwrap();
+        }
         let files = bundle(&space, "sha256:aaaa");
         store.insert_bundle(&files).await.unwrap();
         for plan in plans {

@@ -97,7 +97,7 @@ where
     boxed(crud::users, &open().await).await;
     boxed(crud::spaces, &open().await).await;
     boxed(
-        crud::an_owner_that_is_no_user_is_not_stored_by_this_release,
+        crud::a_write_of_a_space_gives_it_to_no_galaxy,
         &open().await,
     )
     .await;
@@ -229,6 +229,13 @@ where
         &open().await,
     )
     .await;
+    boxed(races::a_galaxy_is_not_filled_past_its_bound, &open().await).await;
+    boxed(
+        races::a_galaxy_is_not_deleted_under_a_new_space,
+        &open().await,
+    )
+    .await;
+    boxed(races::an_offer_is_accepted_once, &open().await).await;
     boxed(roles::a_space_s_access_is_written_together, &open().await).await;
     boxed(crud::groups_and_identities, &open().await).await;
     boxed(crud::groups_of_a_source, &open().await).await;
@@ -332,6 +339,11 @@ where
     boxed(hooks::a_run_keeps_the_hook_it_came_through, &open().await).await;
     boxed(notify::a_notification_is_set_and_cleared, &open().await).await;
     boxed(notify::the_outbox_keeps_its_caps, &open().await).await;
+    boxed(
+        notify::the_notifications_cap_counts_per_galaxy,
+        &open().await,
+    )
+    .await;
     boxed(
         notify::rows_are_delivered_retried_and_given_up,
         &open().await,

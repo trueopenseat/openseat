@@ -426,6 +426,8 @@ async fn delete_user_in(
         "DELETE FROM grants WHERE user_id = $1",
         "DELETE FROM connections WHERE user_id = $1",
         "DELETE FROM sources WHERE set_by = $1",
+        // An offer is stored under `KEY SHARE` of the row of its account.
+        "DELETE FROM space_offers WHERE to_user = $1",
     ] {
         tx.execute(sql(text).bind(id)).await?;
     }

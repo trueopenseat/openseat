@@ -21,7 +21,7 @@ use sqlx::sqlite::SqliteRow;
 
 /// The condition on `deployments` that selects those that are over. It
 /// lists the states for which [`DeploymentState::is_terminal`] holds.
-const DEPLOYMENT_OVER: &str = "state IN ('succeeded', 'failed', 'cancelled')";
+pub(super) const DEPLOYMENT_OVER: &str = "state IN ('succeeded', 'failed', 'cancelled')";
 
 /// The same for `changes` and [`ChangeState::is_terminal`].
 const CHANGE_OVER: &str = "state IN ('succeeded', 'failed')";
