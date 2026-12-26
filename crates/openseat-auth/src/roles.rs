@@ -1891,7 +1891,7 @@ mod tests {
         for visibility in [Visibility::AllUsers, Visibility::Public] {
             let error = hub
                 .auth
-                .set_access(&actor, space.id, space.revision, visibility, &current)
+                .set_access(&actor, space.id, space.revision, visibility, &current, &[])
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::RoleNotHeld, "{visibility:?}");
@@ -1906,6 +1906,7 @@ mod tests {
                 space.revision,
                 Visibility::AllUsers,
                 &current,
+                &[],
             )
             .await
             .unwrap();
@@ -1918,6 +1919,7 @@ mod tests {
                 opened.revision,
                 Visibility::Private,
                 &current,
+                &[],
             )
             .await
             .unwrap();
@@ -2021,8 +2023,14 @@ mod tests {
         .await;
         let actor = hub.principal(&alice).await;
         let refuse = || {
-            hub.auth
-                .set_access(&actor, space.id, space.revision, Visibility::Public, &[])
+            hub.auth.set_access(
+                &actor,
+                space.id,
+                space.revision,
+                Visibility::Public,
+                &[],
+                &[],
+            )
         };
         for _ in 0..3 {
             refuse().await.unwrap_err();
