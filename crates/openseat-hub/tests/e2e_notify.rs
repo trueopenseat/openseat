@@ -966,7 +966,7 @@ fn g3_a_change_of_owner_suspends_the_notification_until_the_new_owner_sets_it() 
         let moved = w
             .app
             .deployer
-            .move_space(space.id, space.revision, into, from)
+            .move_space(space.id, space.revision, into, from, None)
             .await
             .unwrap();
         let now = real_ms();
@@ -983,7 +983,7 @@ fn g3_a_change_of_owner_suspends_the_notification_until_the_new_owner_sets_it() 
         let moved = w
             .app
             .deployer
-            .move_space(space.id, moved.revision, MoveTo::Offered(to), to)
+            .move_space(space.id, moved.revision, MoveTo::Offered(to), to, None)
             .await
             .unwrap();
         w.app.space_changed(&moved);

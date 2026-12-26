@@ -826,7 +826,8 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(Some((id, name)))
     }
 
-    /// Moves a space to another owner, asked for by the account `by`: into
+    /// Moves a space to another owner, asked for by the account `by` from
+    /// the address `client`: into
     /// a galaxy, or out of one to the account that accepts its offer. The
     /// transaction comes first ([`GalaxyRepo::move_space`], which names
     /// what refuses it and what ends). The events `space.owner_changed` and,
@@ -848,17 +849,26 @@ impl<S: Store + 'static> Deployer<S> {
         revision: i64,
         to: MoveTo,
         by: UserId,
+        client: Option<std::net::IpAddr>,
     ) -> Result<Space> {
         let deployer = self.clone();
         // A task of its own: a caller that goes away in between leaves no
         // moved space without its event and with its old units.
-        let moving = tokio::spawn(async move { deployer.moved(space, revision, to, by).await });
+        let moving =
+            tokio::spawn(async move { deployer.moved(space, revision, to, by, client).await });
         moving
             .await
             .map_err(|e| util::internal(format!("the move of the space stopped: {e}")))?
     }
 
-    async fn moved(&self, id: SpaceId, revision: i64, to: MoveTo, by: UserId) -> Result<Space> {
+    async fn moved(
+        &self,
+        id: SpaceId,
+        revision: i64,
+        to: MoveTo,
+        by: UserId,
+        client: Option<std::net::IpAddr>,
+    ) -> Result<Space> {
         use openseat_store::repo::StoreError;
         let store = &self.inner.store;
         // Of another revision than `revision` the store refuses the move,
@@ -884,7 +894,7 @@ impl<S: Store + 'static> Deployer<S> {
                 "space.owner_changed",
                 serde_json::json!({ "from": from, "to": to_owner }),
             )
-            .actor(by, None),
+            .actor(by, client),
             suspended: event(
                 "notify.suspended",
                 serde_json::json!({ "reason": "owner_changed", "from": from, "to": to_owner }),

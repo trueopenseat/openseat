@@ -100,6 +100,10 @@ pub const SELF_ACCESS: &str = "self access";
 /// The same for a galaxy's space, by who manages its access (GX-72).
 pub const SELF_ACCESS_IN_A_GALAXY: &str = "self access of a galaxy's space";
 
+/// A new space of a galaxy that is not `private`, by who will manage its
+/// access.
+pub const OPEN_IN_A_GALAXY: &str = "a new space that is not private";
+
 #[derive(Debug)]
 pub struct Row {
     /// The name in the router's source, for the test that every mounted
@@ -264,7 +268,7 @@ pub fn table() -> &'static [Row] {
             Need::Galaxy(Perm::GalaxyOpen),
             Dash::Read
         ),
-        row!(t_galaxies::CREATE_SPACE, Need::Galaxy(Perm::GalaxySpacesCreate), Dash::Review, also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_galaxies::CREATE_SPACE, Need::Galaxy(Perm::GalaxySpacesCreate), Dash::Review, cases: &[Case::beside(OPEN_IN_A_GALAXY, Need::Space(Perm::SpaceAccessManage))], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         // The space is not in the galaxy yet: `Caller::space_to_adopt`.
         row!(t_galaxies::ADOPT, Need::GalaxySpace(Perm::GalaxySpacesCreate, Perm::SpaceDelete), Dash::Review, also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(
@@ -899,13 +903,62 @@ mod tests {
             .iter()
             .filter(|r| !r.cases.is_empty() && oracle::ADDED.contains(&r.route))
             .collect();
-        assert_eq!(added.len(), 1);
-        let [case] = added[0].cases else {
-            panic!("{} has {} cases", added[0].name, added[0].cases.len());
-        };
-        assert_eq!(added[0].route, openseat_types::api::tokens::GET);
-        assert_eq!(case.name, "another account's");
-        assert!(matches!(case.need, Need::Server(Perm::ServerTokensManage)));
+        let added: Vec<(Route, &str, Need)> = added
+            .iter()
+            .flat_map(|row| row.cases.iter().map(|case| (row.route, case)))
+            .map(|(route, case)| (route, case.name, case.need))
+            .collect();
+        let want = [
+            (
+                types::tokens::GET,
+                "another account's",
+                Need::Server(Perm::ServerTokensManage),
+            ),
+            (
+                types::galaxies::CREATE_SPACE,
+                OPEN_IN_A_GALAXY,
+                Need::Space(Perm::SpaceAccessManage),
+            ),
+        ];
+        assert_eq!(added.len(), want.len());
+        for case in want {
+            assert!(added.contains(&case), "{case:?}");
+        }
+    }
+
+    /// The cases that are asked beside the need of their row. Every other
+    /// case takes the row's place: one that lost its `beside` would open the
+    /// route to who meets the case and not the row.
+    #[test]
+    fn the_cases_beside_their_row_are_these() {
+        let beside: Vec<(Route, &str, Need)> = table()
+            .iter()
+            .flat_map(|row| row.cases.iter().map(move |case| (row.route, case)))
+            .filter(|(_, case)| case.beside)
+            .map(|(route, case)| (route, case.name, case.need))
+            .collect();
+        assert_eq!(
+            beside,
+            [
+                (
+                    types::galaxies::CREATE_SPACE,
+                    OPEN_IN_A_GALAXY,
+                    Need::Space(Perm::SpaceAccessManage)
+                ),
+                (
+                    types::spaces::UPDATE,
+                    SELF_ACCESS,
+                    Need::OwnerPerson {
+                        scope: Perm::SpaceDeploy
+                    }
+                ),
+                (
+                    types::spaces::UPDATE,
+                    SELF_ACCESS_IN_A_GALAXY,
+                    Need::Space(Perm::SpaceAccessManage)
+                ),
+            ]
+        );
     }
 
     #[test]

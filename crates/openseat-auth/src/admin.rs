@@ -656,6 +656,24 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .map(|_| ())
     }
 
+    /// Whether the actor may give a space that is about to be made the
+    /// visibility `to`: what [`Auth::set_access`] asks of a private space
+    /// with the owner and the rules of `made`, and refuses, once the actor is
+    /// known to manage its access.
+    pub fn check_new_visibility(
+        &self,
+        actor: &Principal,
+        name: &openseat_types::id::SpaceName,
+        made: &SpaceAccess<'_>,
+        to: Visibility,
+    ) -> Result<()> {
+        if !crate::permissions::visibility_moves_open(Visibility::Private, to) {
+            return Ok(());
+        }
+        let here = actor.giving_in(name, access::space_permissions(&actor.subject(), made));
+        self.require_give_space(actor, here, SpaceRole::Viewer, "access.set", name.as_str())
+    }
+
     /// Every refusal of a change of the access of `space`, the row read.
     /// `revision` is compared once the actor is known to manage the access.
     /// Answers the rules of the space that are bound to its galaxy.

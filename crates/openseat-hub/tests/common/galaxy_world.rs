@@ -52,6 +52,7 @@ pub struct Hub {
     pub tokens: BTreeMap<String, String>,
 }
 
+#[derive(Debug)]
 pub struct Answer {
     pub status: StatusCode,
     pub code: Option<String>,
@@ -85,13 +86,18 @@ impl Answer {
 
 impl Hub {
     pub async fn start(extra: &str) -> Hub {
+        Hub::start_with(extra, |_| ()).await
+    }
+
+    /// [`Hub::start`] with a configuration that `change` alters.
+    pub async fn start_with(extra: &str, change: impl FnOnce(&mut HubConfig)) -> Hub {
         let dir = tempfile::Builder::new()
             .prefix("osh")
             .tempdir_in("/tmp")
             .unwrap();
-        let app = startup::build(config(dir.path(), extra), None)
-            .await
-            .unwrap();
+        let mut config = config(dir.path(), extra);
+        change(&mut config);
+        let app = startup::build(config, None).await.unwrap();
         startup::recover(&app).await.unwrap();
         let otp = app.auth.init_admin("adm", None).await.unwrap().password;
         let mut hub = Hub {
@@ -288,7 +294,11 @@ impl Hub {
 /// `gmem` hold the four galaxy roles in `analytics`, `vwr` is a member there
 /// through the group `team`, and `adm2` owns `finance`.
 pub async fn world_with(extra: &str) -> Hub {
-    let mut hub = Hub::start(extra).await;
+    world_on(Hub::start(extra).await).await
+}
+
+/// The world on this Hub.
+pub async fn world_on(mut hub: Hub) -> Hub {
     let role = json!({
         "kind": "server", "name": "account-manager",
         "permissions": ["server.users.read", "server.users.manage"],

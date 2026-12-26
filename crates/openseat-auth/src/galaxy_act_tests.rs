@@ -2357,3 +2357,25 @@ async fn a_mail_list_asks_the_store_as_often_for_many_as_for_few() {
     assert_eq!(list.unwrap().len(), 8);
     assert_eq!(asked().await, few);
 }
+
+/// Who makes a space may show it to others only what it holds in it itself,
+/// as [`Auth::set_access`] asks.
+#[tokio::test]
+async fn a_new_space_is_opened_by_who_holds_what_that_gives() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let plain = w.hub.principal(&w.plain).await;
+    let name = "board".parse().unwrap();
+    let made = |rules| SpaceAccess {
+        owner: Owner::Galaxy(w.analytics),
+        visibility: Visibility::Private,
+        rules,
+    };
+    let rule = openseat_store::model::creators_rule(SpaceId::new(), w.plain.id, 0);
+    let ask = |rules, to| code(auth.check_new_visibility(&plain, &name, &made(rules), to));
+    for to in [Visibility::AllUsers, Visibility::Public] {
+        assert_eq!(ask(&[], to), Err(ErrorCode::RoleNotHeld), "{to:?}");
+        assert_eq!(ask(std::slice::from_ref(&rule), to), Ok(()), "{to:?}");
+    }
+    assert_eq!(ask(&[], Visibility::Private), Ok(()));
+}

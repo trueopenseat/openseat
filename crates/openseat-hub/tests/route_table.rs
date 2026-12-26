@@ -770,7 +770,7 @@ async fn every_row_of_the_galaxies_refuses_a_credential_without_its_need() {
     let to = openseat_store::model::MoveTo::Galaxy(made.id);
     let loaned = app
         .deployer
-        .move_space(loaned.id, loaned.revision, to, olga.id)
+        .move_space(loaned.id, loaned.revision, to, olga.id, None)
         .await
         .unwrap();
     app.space_changed(&loaned);

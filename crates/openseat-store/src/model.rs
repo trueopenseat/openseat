@@ -1245,7 +1245,7 @@ pub(crate) fn refuse_no_galaxy(space: &Space) -> Result<GalaxyId, StoreError> {
 
 /// The rule of the account that made a space in a galaxy or gave it one
 /// (GX-16, GX-17).
-pub(crate) fn creators_rule(space_id: SpaceId, creator: UserId, now: Millis) -> AccessRule {
+pub fn creators_rule(space_id: SpaceId, creator: UserId, now: Millis) -> AccessRule {
     AccessRule {
         created_at: now,
         space_id,

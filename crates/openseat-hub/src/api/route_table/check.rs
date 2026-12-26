@@ -690,12 +690,15 @@ impl Caller {
     }
 
     fn facts_in(&self, granted: &Granted) -> Facts {
+        self.facts_at(&SpaceAccess::of(&granted.space, &granted.rules))
+    }
+
+    fn facts_at(&self, space: &SpaceAccess<'_>) -> Facts {
         let subject = self.p.subject();
-        let held =
-            access::space_permissions(&subject, &SpaceAccess::of(&granted.space, &granted.rules));
+        let held = access::space_permissions(&subject, space);
         Facts {
-            galaxy_owned: matches!(granted.space.owner, Owner::Galaxy(_)),
-            ..self.facts(held, granted.space.owner.is_user(subject.user_id))
+            galaxy_owned: matches!(space.owner, Owner::Galaxy(_)),
+            ..self.facts(held, space.owner.is_user(subject.user_id))
         }
     }
 
@@ -870,6 +873,20 @@ impl Caller {
         self.decide_in(need, granted, what)?;
         self.mark.mark();
         Ok(())
+    }
+
+    /// The check of a case of the row in a space that the request is about to
+    /// make, with the owner and the rules it will have: refused as the same
+    /// need is in a space that is there.
+    pub(crate) fn case_in_a_new_space(
+        &self,
+        name: &SpaceName,
+        made: &SpaceAccess<'_>,
+        case: &'static str,
+    ) -> ApiResult<()> {
+        let need = self.case_need(case)?;
+        decide(need, &self.facts_at(made), Where::Space(name))
+            .map_err(|r| r.error(name.as_str(), ""))
     }
 
     fn decide_in(&self, need: Need, granted: Option<&Granted>, what: &str) -> ApiResult<()> {

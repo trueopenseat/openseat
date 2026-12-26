@@ -712,7 +712,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Whether the maker of an offer may still make it: the account exists
     /// and is enabled, holds `galaxy.spaces.transfer` in the galaxy that owns
     /// the space now, and holds everything in the space. It is read afresh:
-    /// an offer does not outlive the power it was made with.
+    /// nobody accepts an offer while its maker lacks the power it was made
+    /// with.
+    ///
+    /// Such an offer sleeps and is not ended by this: it is as if there were
+    /// none, and it is valid again, within its seven days, when its maker has
+    /// the power again. The removal of the maker from the galaxy ends it, and
+    /// so do its withdrawal, its time and a new offer of the space.
     async fn offer_stands(&self, offer: &SpaceOffer, space: &Space) -> Result<bool> {
         let Owner::Galaxy(galaxy) = space.owner else {
             return Ok(false);

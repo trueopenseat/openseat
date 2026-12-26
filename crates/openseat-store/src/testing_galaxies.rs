@@ -819,3 +819,42 @@ pub async fn raw_mounts(store: &HubStore, space: SpaceId) -> StoreResult<Vec<Str
         HubStore::Following(_) => Err(PINNED),
     }
 }
+
+/// Runs a statement that changes rows on the database of the store.
+pub async fn run_sql(store: &HubStore, statement: &'static str) -> StoreResult<u64> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query(statement)
+            .execute(s.writer_pool())
+            .await
+            .map(|d| d.rows_affected()),
+        HubStore::Postgres(s) => writing(s.pool_for_tests(), sqlx::query(statement)).await,
+        HubStore::Following(_) => return Err(PINNED),
+    }
+    .map_err(failed)
+}
+
+/// The row of a space held by another writer, until it is dropped.
+pub struct HeldSpace {
+    _tx: Box<dyn Send>,
+}
+
+/// Holds the row of the space, so that every other write of it waits. On
+/// SQLite every write waits. Reads go on.
+pub async fn hold_space(store: &HubStore, space: SpaceId) -> StoreResult<HeldSpace> {
+    let tx: Box<dyn Send> = match store.pinned() {
+        HubStore::Sqlite(s) => Box::new(s.writer_pool().begin().await.map_err(failed)?),
+        HubStore::Postgres(s) => {
+            let begin = crate::postgres::tx::BEGIN_WRITING;
+            let begun = s.pool_for_tests().begin_with(begin).await;
+            let mut tx = begun.map_err(failed)?;
+            sqlx::query("SELECT id FROM spaces WHERE id = $1 FOR UPDATE")
+                .bind(space.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+            Box::new(tx)
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    };
+    Ok(HeldSpace { _tx: tx })
+}

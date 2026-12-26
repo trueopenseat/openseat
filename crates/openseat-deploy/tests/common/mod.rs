@@ -1785,7 +1785,9 @@ impl Hub {
         by: UserId,
     ) -> openseat_types::error::Result<Space> {
         let revision = self.reload(space).await.revision;
-        self.deployer.move_space(space, revision, to, by).await
+        self.deployer
+            .move_space(space, revision, to, by, None)
+            .await
     }
 
     /// The galaxy `name` without a member, as a test writes it beside the

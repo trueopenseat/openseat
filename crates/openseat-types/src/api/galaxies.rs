@@ -412,6 +412,22 @@ pub struct Offer {
     /// The user name of the account that made it.
     pub by_user: String,
     pub expires_at: Timestamp,
+    /// How many secrets come with the space. This and the three that follow
+    /// are told to the account the space is offered to, in the list of its
+    /// offers, so that it can ask before it accepts; what they are, it is
+    /// told when it has accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_count: Option<u64>,
+    /// How many integrations are attached to the space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_count: Option<u64>,
+    /// How many rules of access the space keeps. Those that are bound to the
+    /// galaxy end with the move and are not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<u64>,
+    /// Whether the space has a Git source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_source: Option<bool>,
 }
 
 /// The body that offers a space.
@@ -427,20 +443,24 @@ pub struct PutOffer {
 #[serde(deny_unknown_fields)]
 pub struct NoFields {}
 
-/// The answer to an accepted offer: the space, and what came with it.
+/// The answer to an accepted offer: the space, and what came with it. The
+/// caller owns the space then, whatever is absent here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Accepted {
-    pub space: Space,
+    /// Absent when the space could not be read after it moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<Space>,
     pub stays: Stays,
 }
 
 /// What stayed with a space that moved out of a galaxy. The new owner looks
-/// through it: people of the galaxy set it up. A list that the caller's
-/// credential may not read is absent.
+/// through it: people of the galaxy set it up. What the caller's credential
+/// may not read is absent, and so is what could not be read after the move.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stays {
     /// How many secrets the space has.
-    pub secret_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_count: Option<u64>,
     /// The names of the secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Vec<String>>,
@@ -448,7 +468,8 @@ pub struct Stays {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<Attachment>>,
     /// Whether the space has a Git source.
-    pub has_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_source: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
     /// Who opens the space by its own rules.
@@ -561,16 +582,29 @@ mod tests {
                 "mounts": [{"space": "ingest", "path": "/mnt/shared", "read_only": false}]
             }),
         );
-        round_trip(
-            &Offer {
-                space: "board".parse().unwrap(),
-                galaxy: "analytics".parse().unwrap(),
-                to_user: "someone".into(),
-                by_user: "team-lead".into(),
-                expires_at: at(),
-            },
-            json!({"space": "board", "galaxy": "analytics", "to_user": "someone", "by_user": "team-lead", "expires_at": AT}),
-        );
+        let mut offer = Offer {
+            space: "board".parse().unwrap(),
+            galaxy: "analytics".parse().unwrap(),
+            to_user: "someone".into(),
+            by_user: "team-lead".into(),
+            expires_at: at(),
+            secret_count: None,
+            attachment_count: None,
+            rule_count: None,
+            has_source: None,
+        };
+        let mut said = json!({"space": "board", "galaxy": "analytics", "to_user": "someone", "by_user": "team-lead", "expires_at": AT});
+        round_trip(&offer, said.clone());
+        // To the account it is made to.
+        offer.secret_count = Some(2);
+        offer.attachment_count = Some(1);
+        offer.rule_count = Some(0);
+        offer.has_source = Some(true);
+        said["secret_count"] = json!(2);
+        said["attachment_count"] = json!(1);
+        said["rule_count"] = json!(0);
+        said["has_source"] = json!(true);
+        round_trip(&offer, said);
         round_trip(
             &GalaxyMember {
                 kind: PrincipalKind::Group.into(),
@@ -654,17 +688,24 @@ mod tests {
         round_trip(&NoFields {}, json!({}));
         assert!(serde_json::from_value::<NoFields>(json!({"force": true})).is_err());
         // What the credential may not read is absent, and the numbers stay.
-        let stays = Stays {
-            secret_count: 2,
+        let mut stays = Stays {
+            secret_count: Some(2),
             secrets: None,
             attachments: None,
-            has_source: true,
+            has_source: Some(true),
             source: None,
             rules: Some(Vec::new()),
         };
         round_trip(
             &stays,
             json!({"secret_count": 2, "has_source": true, "rules": []}),
+        );
+        stays.secret_count = None;
+        stays.has_source = None;
+        round_trip(&stays, json!({"rules": []}));
+        round_trip(
+            &Accepted { space: None, stays },
+            json!({"stays": {"rules": []}}),
         );
     }
 }

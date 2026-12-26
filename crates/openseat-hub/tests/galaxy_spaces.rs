@@ -5,19 +5,23 @@
 #[path = "common/galaxy_world.rs"]
 mod galaxy_world;
 
-use galaxy_world::{ANALYTICS, Answer, Hub, MINUTE, world};
+use galaxy_world::{ANALYTICS, Answer, HERE, Hub, MINUTE, world};
 use openseat_hub::api::route_table::table;
 use openseat_store::conformance::integrations::integration;
 use openseat_store::model::{
-    Attachment, HostMark, JoinRule, NewMember, NodeId, Principal as Member, Release, SecretChange,
-    Source, Space,
+    Attachment, Deployment, DeploymentState, HostMark, JoinRule, NewMember, NodeId,
+    Principal as Member, Release, SecretChange, Source, Space,
 };
 use openseat_store::repo::{
-    AccessRepo, GalaxyRepo, IntegrationRepo, MemberRepo, ReviewRepo, SpaceRepo, UserRepo,
+    AccessRepo, DeploymentRepo, EventRepo, GalaxyRepo, IntegrationRepo, MemberRepo, ReviewRepo,
+    SpaceRepo, UserRepo,
 };
+use openseat_store::testing_galaxies;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::IntegrationKind;
+use openseat_types::id::{BundleId, DeploymentId};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const SPACES: &str = "/api/v1/galaxies/analytics/spaces";
 const BOARD: &str = "/api/v1/spaces/board";
@@ -531,16 +535,36 @@ async fn a_bound_rule_ends_by_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_is_seen_by_its_account_alone() {
     let hub = with_board().await;
+    let secret = SecretChange::Set {
+        name: "API_KEY".to_owned(),
+        key_id: "1".to_owned(),
+        ciphertext: vec![1],
+    };
+    let board = stored(&hub, "board").await;
+    let changed = hub
+        .app
+        .store
+        .change_secret(board.id, &secret, hub.app.now());
+    changed.await.unwrap();
     let made = offer(&hub, "gown", "pub-plain").await;
     assert_eq!(made.outcome(), (200, None), "{}", made.json());
-    let listed = hub.get("pub-plain", "/api/v1/offers").await.json();
+    // Its account is told how much comes with the space; the galaxy's side
+    // knows, and is not.
+    let mut listed = hub.get("pub-plain", "/api/v1/offers").await.json();
+    let shown = listed[0].as_object_mut().unwrap();
+    for (count, want) in [
+        ("secret_count", json!(1)),
+        ("attachment_count", json!(0)),
+        // The rule of its maker is bound to the galaxy and ends.
+        ("rule_count", json!(0)),
+        ("has_source", json!(false)),
+    ] {
+        assert_eq!(shown.remove(count), Some(want), "{count}");
+    }
     assert_eq!(listed, json!([made.json()]));
     let shown = listed[0].as_object().unwrap();
-    let keys: Vec<&str> = shown.keys().map(String::as_str).collect();
-    let mut want = ["space", "galaxy", "to_user", "by_user", "expires_at"];
-    want.sort_unstable();
-    let mut keys = keys;
-    keys.sort_unstable();
+    let keys: Vec<&String> = shown.keys().collect();
+    let want = ["by_user", "expires_at", "galaxy", "space", "to_user"];
     assert_eq!(keys, want);
     assert_eq!(shown["space"], "board");
     assert_eq!(shown["galaxy"], "analytics");
@@ -664,6 +688,10 @@ async fn who_accepts_a_space_is_told_what_stays() {
     assert_eq!(put.outcome(), (200, None), "{}", put.json());
 
     assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+    let listed = hub.get("pub-plain", "/api/v1/offers").await.json();
+    let counts = ["secret_count", "attachment_count", "rule_count"];
+    assert_eq!(counts.map(|count| listed[0][count].clone()), [1, 1, 1]);
+    assert_eq!(listed[0]["has_source"], true);
     let accepted = hub.post("pub-plain", ACCEPT, json!({})).await;
     assert_eq!(accepted.outcome(), (200, None), "{}", accepted.json());
     let accepted = accepted.json();
@@ -683,6 +711,504 @@ async fn who_accepts_a_space_is_told_what_stays() {
     }
     assert!(store.offer(board.id).await.unwrap().is_none());
     assert_eq!(galaxy_events(&hub).await[0].0, "space.owner_changed");
+}
+
+/// Who opens the space, as the proxy decides it for a token of the account.
+async fn opens(hub: &Hub, who: &str, space: &Space) -> bool {
+    use openseat_store::repo::AddressRepo;
+    use openseat_types::ports::{AccessDecision, Place, TokenValue, Visitor};
+    let addresses = hub.app.store.addresses_of_space(space.id).await.unwrap();
+    let at = Place {
+        space_id: space.id,
+        address_id: addresses[0].id,
+    };
+    let decider = hub.app.auth.decider();
+    let token = TokenValue::new(hub.token(who));
+    let viewer = decider.token(&token).await.expect("the token is known");
+    match decider.may_open(Visitor::Viewer(&viewer), at).await {
+        AccessDecision::Allow => true,
+        AccessDecision::Deny => false,
+        AccessDecision::Unavailable => panic!("no decision for {who}"),
+    }
+}
+
+/// [`with_board`] on a Hub whose cache of who opens a space forgets nothing
+/// by itself during the test.
+async fn with_board_and_a_slow_cache() -> Hub {
+    let hub = Hub::start_with("", |config| {
+        config.access.cache_ttl = openseat_types::units::Duration::from_secs(3600);
+        config.access.max_stale = config.access.cache_ttl;
+    })
+    .await;
+    let hub = galaxy_world::world_on(hub).await;
+    let made = hub.post("gpub", SPACES, json!({"name": "board"})).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    hub
+}
+
+/// The proxy decides on the new owner from the moment a move is answered,
+/// in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_proxy_decides_on_the_new_owner_after_a_move() {
+    let hub = with_board_and_a_slow_cache().await;
+    let board = stored(&hub, "board").await;
+    assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+    let who = ["gmem", "pub-plain"];
+    let decided = async |space: &Space| {
+        let mut all = Vec::new();
+        for who in who {
+            all.push(opens(&hub, who, space).await);
+        }
+        all
+    };
+    assert_eq!(decided(&board).await, [true, false]);
+    let accepted = hub.post("pub-plain", ACCEPT, json!({})).await;
+    assert_eq!(accepted.outcome(), (200, None), "{}", accepted.json());
+    assert_eq!(decided(&board).await, [false, true]);
+
+    personal(&hub, "gpub", "desk").await;
+    let desk = stored(&hub, "desk").await;
+    assert_eq!(decided(&desk).await, [false, false]);
+    let adopt = format!("{SPACES}/desk/adopt");
+    let adopted = hub.post("gpub", &adopt, json!({})).await;
+    assert_eq!(adopted.outcome(), (200, None), "{}", adopted.json());
+    assert_eq!(decided(&desk).await, [true, false]);
+}
+
+/// The client goes away while the move waits for the database. The move goes
+/// on, and the proxy decides on the new owner all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_proxy_decides_on_the_new_owner_when_the_client_went_away() {
+    use std::time::Duration;
+    let hub = Arc::new(with_board_and_a_slow_cache().await);
+    let board = stored(&hub, "board").await;
+    assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+    let moved = async || stored(&hub, "board").await.owner.user().is_some();
+    // A request that did not come as far as the move is made again, with
+    // more time.
+    for wait in [300, 1_000, 3_000, 10_000] {
+        let store = &hub.app.store;
+        let held = testing_galaxies::hold_space(store, board.id).await.unwrap();
+        let request = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move { hub.post("pub-plain", ACCEPT, json!({})).await }
+        });
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        assert!(opens(&hub, "gmem", &board).await);
+        assert!(!request.is_finished(), "the move did not wait");
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        drop(held);
+        for _ in 0..100 {
+            if moved().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if moved().await {
+            break;
+        }
+    }
+    assert!(moved().await, "the move ended with its request");
+    for _ in 0..100 {
+        if !opens(&hub, "gmem", &board).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the proxy still decides on the galaxy");
+}
+
+/// A deployment of the space in progress, as another node drives it.
+async fn deploying(hub: &Hub, space: &Space, bundle: Option<BundleId>) -> Deployment {
+    let now = hub.app.now();
+    let row = Deployment {
+        id: DeploymentId::new(),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        space_id: space.id,
+        bundle_id: bundle,
+        foreign_bundle_id: None,
+        keep_settings: false,
+        user_id: hub.id_of("gown").await,
+        state: DeploymentState::Restoring,
+        error_code: None,
+        fault: None,
+        version_id: None,
+        finished_at: None,
+        node_id: hub.app.deployer.config().node_id.clone(),
+        run_id: None,
+        source: None,
+        trigger: Default::default(),
+    };
+    hub.app.store.lock_space(&row).await.unwrap();
+    row
+}
+
+/// The Hub does not know what a move that answers an error left: what it
+/// kept of the space is read again also then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_that_answers_an_error_leaves_nothing_cached() {
+    let hub = with_board_and_a_slow_cache().await;
+    let board = stored(&hub, "board").await;
+    let access = format!("{BOARD}/access");
+    let body = json!({
+        "visibility": "private",
+        "rules": [{"principal_kind": "user", "principal": "pub-plain", "role": "viewer"}],
+    });
+    let put = hub
+        .change("gown", "PUT", &access, board.revision, Some(body))
+        .await;
+    assert_eq!(put.outcome(), (200, None), "{}", put.json());
+    assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+    deploying(&hub, &board, None).await;
+    assert!(opens(&hub, "pub-plain", &board).await);
+    // Another writer took the rule away.
+    let store = &hub.app.store;
+    let gone = "DELETE FROM access_rules WHERE role = 'viewer'";
+    assert_eq!(testing_galaxies::run_sql(store, gone).await.unwrap(), 1);
+    assert!(opens(&hub, "pub-plain", &board).await, "it is cached");
+    let refused = hub.post("pub-plain", ACCEPT, json!({})).await;
+    assert_eq!(refused.outcome(), (409, Some("deploy.in_progress")));
+    assert!(!opens(&hub, "pub-plain", &board).await);
+}
+
+/// The event of a move says where the request came from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_event_of_a_move_has_the_address_of_the_request() {
+    let hub = with_board().await;
+    assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+    let accepted = hub.post("pub-plain", ACCEPT, json!({})).await;
+    assert_eq!(accepted.outcome(), (200, None), "{}", accepted.json());
+    let adopt = format!("{SPACES}/board/adopt");
+    let team = json!({"role": "publisher"});
+    let path = format!("{ANALYTICS}/members/user/pub-plain");
+    let joined = hub.change("gown", "PUT", &path, 0, Some(team)).await;
+    assert!(joined.status.is_success(), "{}", joined.json());
+    let adopted = hub.post("pub-plain", &adopt, json!({})).await;
+    assert_eq!(adopted.outcome(), (200, None), "{}", adopted.json());
+    let board = stored(&hub, "board").await;
+    let store = &hub.app.store;
+    let events = store.list_events(Some(board.id), None, 100).await.unwrap();
+    let from: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "space.owner_changed")
+        .map(|e| e.source_addr)
+        .collect();
+    assert_eq!(from, [Some(HERE), Some(HERE)]);
+}
+
+/// A token of the account that covers these permissions alone.
+async fn narrow(hub: &Hub, who: &str, entries: &[&str]) -> String {
+    let body = json!({"label": "narrow", "scopes": entries});
+    let made = hub.post(who, "/api/v1/tokens", body).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+/// Who gives a new space of a galaxy a visibility other than `private` is
+/// who could change it afterwards, and is refused as `PUT /access` refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_space_is_open_only_by_who_manages_its_access() {
+    let hub = world().await;
+    let body = |name: &str, to: &str| Some(json!({"name": name, "visibility": to}));
+    for to in ["all_users", "public"] {
+        let refused = hub.post("gpub", SPACES, body("desk", to).unwrap()).await;
+        assert_eq!(refused.outcome(), (403, Some("auth.forbidden")), "{to}");
+        let found = hub.app.store.space_by_name("desk").await.unwrap();
+        assert!(found.is_none(), "{to}");
+        let made = hub
+            .post("gpub", SPACES, body("desk", "private").unwrap())
+            .await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        let put = json!({"visibility": to, "rules": []});
+        let path = "/api/v1/spaces/desk/access";
+        let after = hub.change("gpub", "PUT", path, 1, Some(put)).await;
+        same(&refused, &after, to);
+        let revision = stored(&hub, "desk").await.revision;
+        let path = "/api/v1/spaces/desk?confirm=desk";
+        let gone = hub.change("gown", "DELETE", path, revision, None).await;
+        assert!(gone.status.is_success(), "{}", gone.message());
+    }
+    for who in ["gown", "gadm"] {
+        let name = format!("open-{who}");
+        let made = hub
+            .post(who, SPACES, body(&name, "all_users").unwrap())
+            .await;
+        assert_eq!(made.outcome(), (201, None), "{who}: {}", made.json());
+        assert_eq!(made.json()["visibility"], "all_users", "{who}");
+    }
+    // No entry of a token gives the making of a galaxy's space without the
+    // management of its access: the word `deploy` gives both, of an account
+    // that holds both.
+    for (who, want) in [
+        ("gown", (201, None)),
+        ("gpub", (403, Some("auth.forbidden"))),
+    ] {
+        let token = narrow(&hub, who, &["deploy"]).await;
+        let sent = body("narrow", "all_users");
+        let sent = hub.send(&token, "POST", SPACES, None, sent).await;
+        assert_eq!(sent.outcome(), want, "{who}: {}", sent.json());
+    }
+}
+
+/// Beside who asks, a space of a galaxy is made `public` only where the Hub
+/// offers it at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_space_is_public_only_where_the_hub_offers_it() {
+    if openseat_store::testing_postgres::server().is_some() {
+        // A Hub on PostgreSQL does not start here with its safeguards.
+        return;
+    }
+    let hub = Hub::start_with("", |config| config.safeguards.allow_unprotected = false).await;
+    let hub = galaxy_world::world_on(hub).await;
+    let body = json!({"name": "shown", "visibility": "public"});
+    let refused = hub.post("gown", SPACES, body.clone()).await;
+    assert_eq!(
+        refused.code.as_deref(),
+        Some("isolation.protection_missing")
+    );
+    // Who may not is told so first.
+    let refused = hub.post("gpub", SPACES, body).await;
+    assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+}
+
+/// A bundle of a service that nothing starts here.
+fn archive() -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(gz);
+    let project = "schema_version = 1\n\n[space]\nname = \"desk\"\ntype = \"fastapi\"\n";
+    for (path, text) in [("openseat.toml", project), ("main.py", "app = 1\n")] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let bytes = text.as_bytes();
+        builder.append_data(&mut header, path, bytes).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// A deployment that waits is asked for again once it has the space's lock:
+/// under another owner it ends, and without the right to deploy too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_waited_is_checked_again() {
+    use std::time::Duration;
+    for moves in [true, false] {
+        let hub = with_board().await;
+        personal(&hub, "gpub", "desk").await;
+        let desk = stored(&hub, "desk").await;
+        let access = "/api/v1/spaces/desk/access";
+        let body = json!({
+            "visibility": "private",
+            "rules": [{"principal_kind": "user", "principal": "gown", "role": "collaborator"}],
+        });
+        let put = hub
+            .change("gpub", "PUT", access, desk.revision, Some(body))
+            .await;
+        assert_eq!(put.outcome(), (200, None), "{}", put.json());
+        let now = hub.app.now();
+        let bundles = hub.app.deployer.bundles();
+        let bundle = bundles.store_archive(desk.id, &archive(), now).await;
+        let bundle = bundle.unwrap().bundle.id;
+        let going = deploying(&hub, &desk, Some(bundle)).await;
+        let hub = Arc::new(hub);
+        let waiting = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            let body = json!({"bundle_id": bundle, "wait": true});
+            async move {
+                hub.post("gown", "/api/v1/spaces/desk/deployments", body)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(!waiting.is_finished());
+        let store = &hub.app.store;
+        let want = if moves {
+            let analytics = stored(&hub, "board").await.owner.galaxy().unwrap();
+            // As a member of this Hub that this one does not hear.
+            testing_galaxies::give_to_galaxy(store, desk.id, analytics)
+                .await
+                .unwrap();
+            (409, Some("conflict.revision"))
+        } else {
+            let revision = stored(&hub, "desk").await.revision;
+            let body = json!({"visibility": "private", "rules": []});
+            let put = hub
+                .change("gpub", "PUT", access, revision, Some(body))
+                .await;
+            assert_eq!(put.outcome(), (200, None), "{}", put.json());
+            (403, Some("auth.forbidden"))
+        };
+        let mut over = store.deployment(going.id).await.unwrap().unwrap();
+        over.state = DeploymentState::Cancelled;
+        over.finished_at = Some(now);
+        store
+            .update_deployment(&over, DeploymentState::Restoring)
+            .await
+            .unwrap();
+        let answer = waiting.await.unwrap();
+        assert_eq!(answer.outcome(), want, "{}", answer.json());
+        let rows = store.list_deployments(desk.id, None, 10).await.unwrap();
+        assert!(rows.iter().all(|row| row.finished_at.is_some()), "{rows:?}");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(stored(&hub, "desk").await.active_version_id, None);
+    }
+}
+
+/// What came with a space is told to a token that reads it, and the counts
+/// follow the same rule: one that accepts and reads no settings gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_reads_no_settings_accepts_and_is_told_none() {
+    let all = [
+        "attachments",
+        "has_source",
+        "rules",
+        "secret_count",
+        "secrets",
+    ];
+    let accepts = "server.spaces.create";
+    let cases: [(&[&str], &[&str]); 4] = [
+        (&[accepts], &[]),
+        (&[accepts, "space.open", "space.settings.read"], &all),
+        (&[accepts, "space.open", "space.access.read"], &["rules"]),
+        (&[accepts, "space.settings.read"], &all),
+    ];
+    for (entries, want) in cases {
+        let hub = with_board().await;
+        let board = stored(&hub, "board").await;
+        let secret = SecretChange::Set {
+            name: "API_KEY".to_owned(),
+            key_id: "1".to_owned(),
+            ciphertext: vec![1],
+        };
+        let store = &hub.app.store;
+        store
+            .change_secret(board.id, &secret, hub.app.now())
+            .await
+            .unwrap();
+        assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+        // A token is given only what its maker holds somewhere.
+        personal(&hub, "pub-plain", "mine").await;
+        let token = narrow(&hub, "pub-plain", entries).await;
+        let accepted = hub
+            .send(&token, "POST", ACCEPT, None, Some(json!({})))
+            .await;
+        assert_eq!(accepted.outcome(), (200, None), "{}", accepted.json());
+        let stays = accepted.json()["stays"].clone();
+        let told: Vec<&String> = stays.as_object().unwrap().keys().collect();
+        let mut want: Vec<&str> = want.to_vec();
+        if entries.contains(&"space.settings.read") {
+            want.retain(|key| *key != "rules");
+        }
+        assert_eq!(told, want, "{entries:?}");
+        assert!(!accepted.json().to_string().contains("API_KEY") || want.contains(&"secrets"));
+        assert_eq!(accepted.json()["space"]["owner"], "pub-plain");
+    }
+}
+
+/// A space that was moved is answered as moved: what could not be read
+/// afterwards is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_cannot_be_read_after_a_move_is_left_out() {
+    let hub = with_board().await;
+    let store = &hub.app.store;
+    let mut chat = integration("chat");
+    chat.kind = IntegrationKind::Service;
+    store.insert_integration(&chat).await.unwrap();
+    let board = stored(&hub, "board").await;
+    let attachment = Attachment {
+        space_id: board.id,
+        integration_id: chat.id,
+        attached_as: AttachedAs::Service,
+        attached_by: hub.id_of("gown").await,
+        attached_at: hub.app.now(),
+    };
+    store.put_attachment(&attachment).await.unwrap();
+    assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+    let broken = "UPDATE space_integrations SET attached_by = 'nobody'";
+    assert_eq!(testing_galaxies::run_sql(store, broken).await.unwrap(), 1);
+    let accepted = hub.post("pub-plain", ACCEPT, json!({})).await;
+    assert_eq!(accepted.outcome(), (200, None), "{}", accepted.json());
+    let stays = accepted.json()["stays"].clone();
+    let told: Vec<&String> = stays.as_object().unwrap().keys().collect();
+    assert_eq!(told, ["has_source", "rules", "secret_count", "secrets"]);
+    assert_eq!(accepted.json()["space"]["owner"], "pub-plain");
+    assert_eq!(
+        stored(&hub, "board").await.owner.user(),
+        Some(hub.id_of("pub-plain").await)
+    );
+}
+
+/// The maker of an offer is removed from the galaxy at the moment the offer
+/// is stored, and at the moment it is accepted. Whichever came first, no
+/// offer of an account that was removed can be accepted afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_maker_is_removed_while_the_offer_is_stored_or_accepted() {
+    let hub = world().await;
+    let member = format!("{ANALYTICS}/members/user/gadm");
+    let mut ends = std::collections::BTreeSet::new();
+    for round in 0..24 {
+        let accepts = round % 2 == 1;
+        let name = format!("board-{round}");
+        let made = hub.post("gpub", SPACES, json!({"name": name})).await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        let path = format!("{SPACES}/{name}/offer");
+        let accept = format!("/api/v1/spaces/{name}/accept");
+        let to = json!({"to_user": "pub-plain"});
+        let offers = async || {
+            hub.send(hub.token("gadm"), "PUT", &path, None, Some(to.clone()))
+                .await
+        };
+        let revision = hub.member_revision("user", "gadm").await;
+        // Now the removal is sent first, now the other, further and further
+        // apart.
+        let ahead = std::time::Duration::from_millis(round / 4 * 3);
+        let (first, second) = match round % 4 < 2 {
+            true => (ahead, std::time::Duration::ZERO),
+            false => (std::time::Duration::ZERO, ahead),
+        };
+        let removes = async || {
+            tokio::time::sleep(first).await;
+            hub.change("gown", "DELETE", &member, revision, None).await
+        };
+        let removed = if accepts {
+            assert_eq!(offers().await.status, 200);
+            let accepting = async {
+                tokio::time::sleep(second).await;
+                hub.post("pub-plain", &accept, json!({})).await
+            };
+            let (accepted, removed) = tokio::join!(accepting, removes());
+            let went = stored(&hub, &name).await.owner.user().is_some();
+            assert_eq!(accepted.status == 200, went, "{:?}", accepted.outcome());
+            if !went {
+                assert_eq!(accepted.outcome(), (404, Some("offer.not_found")));
+            }
+            ends.insert((accepts, went));
+            removed
+        } else {
+            let offers = async {
+                tokio::time::sleep(second).await;
+                offers().await
+            };
+            let (offered, removed) = tokio::join!(offers, removes());
+            ends.insert((accepts, offered.status == 200));
+            removed
+        };
+        assert!(removed.status.is_success(), "{}", removed.message());
+        let listed = hub.get("pub-plain", "/api/v1/offers").await;
+        assert_eq!(listed.json(), json!([]), "round {round}");
+        let late = hub.post("pub-plain", &accept, json!({})).await;
+        assert_eq!(late.outcome(), (404, Some("offer.not_found")), "{round}");
+        let gadm = Member::User(hub.id_of("gadm").await);
+        // An offer that was stored after the removal sleeps; it does not
+        // reach the next round.
+        let gone = hub.send(hub.token("gown"), "DELETE", &path, None, None);
+        gone.await;
+        hub.join("analytics", gadm, "admin").await;
+    }
+    eprintln!("outcomes seen: {ends:?}");
 }
 
 /// The offer ends with the right of who made it, and in time.
