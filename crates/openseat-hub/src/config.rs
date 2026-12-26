@@ -173,6 +173,7 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
     auth.token_max_lifetime = config.auth.token_max_lifetime.as_std();
     auth.connect_tokens = config.extensions.connect.enabled;
     auth.groups_may_hold_admin = config.auth.groups_may_hold_admin;
+    auth.galaxies = config.galaxies.clone();
     auth.providers = config.auth.providers.iter().map(provider_setup).collect();
     auth
 }
@@ -618,6 +619,14 @@ mod tests {
              path = \"/usr/bin/python3\"\n"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn the_table_of_galaxies_reaches_the_authentication() {
+        let set = config("[galaxies]\nmax = 7\nreserved_names = [\"orbit\"]\n");
+        assert_eq!(auth_config(&set).galaxies, set.galaxies);
+        assert_eq!(auth_config(&set).galaxies.max, 7);
+        assert_eq!(auth_config(&set).galaxies.reserved_names, ["orbit"]);
     }
 
     #[test]

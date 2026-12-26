@@ -6,7 +6,9 @@ use super::{ApiResult, Caller, IfMatch, Json, Query, created, not_found, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_auth::{NewRole, RoleChange};
+use openseat_auth::{
+    GalaxyRoleChange, NewGalaxyRole, NewRole, PlannedChange, Principal, RoleChange,
+};
 use openseat_store::model::{RoleRow, RoleUse};
 use openseat_store::repo::RoleRepo;
 use openseat_types::api::Page;
@@ -23,12 +25,14 @@ fn kind_of(text: &str) -> ApiResult<RoleKind> {
     match text {
         "server" => Ok(RoleKind::Server),
         "space" => Ok(RoleKind::Space),
+        "galaxy" => Ok(RoleKind::Galaxy),
         _ => Err(not_found("role of this kind")),
     }
 }
 
 /// The role as the API shows it. `names` maps the keys of space roles to
-/// their names, for a server role's reach and every-space role.
+/// their names, for a server role's reach and every-space role and a galaxy
+/// role's space role.
 fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUse, u64)>) -> Role {
     let name_of = |key: String| -> String {
         if key == "*" {
@@ -50,9 +54,8 @@ fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUs
         description: row.description,
         permissions,
         reach: row.reach.map(&name_of),
-        every_space: row.every_space.map(name_of),
-        // GX1: B6 shows the space role of a galaxy role.
-        space_role: None,
+        every_space: row.every_space.map(&name_of),
+        space_role: row.space_role.map(&name_of),
         locked: row.locked,
         seeded: row.seeded,
         revision: row.revision,
@@ -62,21 +65,157 @@ fn role_out(row: RoleRow, names: &BTreeMap<String, String>, held: Option<(RoleUs
             rules: h.rules,
             spaces: h.spaces,
             tokens,
+            members: h.members,
+            galaxies: h.galaxies,
         }),
         followers: None,
     }
 }
 
-/// Refuses a `space_role`, which only a galaxy role has. GX1: B6 takes it.
-pub(super) fn refuse_space_role(given: bool) -> ApiResult<()> {
-    if given {
-        return Err(Error::new(
-            ErrorCode::RoleInvalid,
-            "Only a galaxy role has a space role. Leave `space_role` out.",
-        )
-        .into());
+/// Refuses, by name, what a role of this kind does not have: a reach and an
+/// every-space role are a server role's, and a space role is a galaxy role's.
+/// The first of a server role's on a space role is refused by the rules of
+/// the roles, in words of their own.
+fn refuse_what_the_kind_has_not(
+    kind: RoleKind,
+    reach: bool,
+    every_space: bool,
+    space_role: bool,
+) -> Result<(), Error> {
+    let why = match kind {
+        RoleKind::Server | RoleKind::Space if space_role => {
+            "Only a galaxy role has a space role. Leave `space_role` out."
+        }
+        RoleKind::Galaxy if reach => "Only a server role has a reach. Leave `reach` out.",
+        RoleKind::Galaxy if every_space => {
+            "Only a server role gives a role in every space. Leave `every_space` out; what a \
+             galaxy role gives in the spaces of its galaxy is `space_role`."
+        }
+        _ => return Ok(()),
+    };
+    Err(Error::new(ErrorCode::RoleInvalid, why))
+}
+
+/// A role to make, by the functions of its kind.
+enum New {
+    Role(NewRole),
+    Galaxy(NewGalaxyRole),
+}
+
+fn new_role(role: &CreateRole) -> Result<New, Error> {
+    let (reach, every) = (role.reach.is_some(), role.every_space.is_some());
+    refuse_what_the_kind_has_not(role.kind, reach, every, role.space_role.is_some())?;
+    let role = role.clone();
+    Ok(match role.kind {
+        RoleKind::Galaxy => New::Galaxy(NewGalaxyRole {
+            name: role.name,
+            description: role.description,
+            permissions: role.permissions,
+            space_role: role.space_role,
+        }),
+        kind => New::Role(NewRole {
+            kind,
+            name: role.name,
+            description: role.description,
+            permissions: role.permissions,
+            reach: role.reach,
+            every_space: role.every_space,
+        }),
+    })
+}
+
+/// A change of a role, by the functions of its kind.
+enum Change {
+    Role(RoleChange),
+    Galaxy(GalaxyRoleChange),
+}
+
+fn role_change(kind: RoleKind, update: &UpdateRole) -> Result<Change, Error> {
+    let (reach, every) = (update.reach.is_some(), update.every_space.is_some());
+    refuse_what_the_kind_has_not(kind, reach, every, update.space_role.is_some())?;
+    let update = update.clone();
+    Ok(match kind {
+        RoleKind::Galaxy => Change::Galaxy(GalaxyRoleChange {
+            name: update.name,
+            description: update.description,
+            permissions: update.permissions,
+            space_role: update.space_role,
+        }),
+        _ => Change::Role(RoleChange {
+            name: update.name,
+            description: update.description,
+            permissions: update.permissions,
+            reach: update.reach,
+            every_space: update.every_space,
+        }),
+    })
+}
+
+/// Makes the role, whatever its kind: for the route and for a review.
+pub(super) async fn make(app: &App, p: &Principal, role: &CreateRole) -> Result<RoleRow, Error> {
+    match new_role(role)? {
+        New::Role(new) => app.auth.create_role(p, new).await,
+        New::Galaxy(new) => app.auth.create_galaxy_role(p, new).await,
     }
-    Ok(())
+}
+
+/// Every refusal of [`make`], and nothing written.
+pub(super) async fn check_make(
+    app: &App,
+    p: &Principal,
+    role: &CreateRole,
+) -> Result<RoleRow, Error> {
+    match new_role(role)? {
+        New::Role(new) => app.auth.check_role_create(p, &new).await,
+        New::Galaxy(new) => app.auth.check_galaxy_role_create(p, &new).await,
+    }
+}
+
+/// Changes the role at `revision`, whatever its kind; `key`, where it was
+/// read too, says which role of that name it was.
+pub(super) async fn change(
+    app: &App,
+    p: &Principal,
+    (kind, name): (RoleKind, &str),
+    key: Option<&str>,
+    revision: i64,
+    update: &UpdateRole,
+) -> Result<RoleRow, Error> {
+    match (role_change(kind, update)?, key) {
+        (Change::Role(change), None) => app.auth.update_role(p, kind, name, revision, change).await,
+        (Change::Role(change), Some(key)) => {
+            app.auth
+                .update_noted_role(p, kind, name, key, revision, change)
+                .await
+        }
+        (Change::Galaxy(change), key) => {
+            app.auth
+                .update_galaxy_role(p, name, key, revision, change)
+                .await
+        }
+    }
+}
+
+/// Every refusal of [`change`], and nothing written.
+pub(super) async fn check_change(
+    app: &App,
+    p: &Principal,
+    (kind, name): (RoleKind, &str),
+    revision: i64,
+    update: &UpdateRole,
+) -> Result<PlannedChange, Error> {
+    match role_change(kind, update)? {
+        Change::Role(change) => {
+            app.auth
+                .check_role_update(p, kind, name, revision, &change)
+                .await
+        }
+        Change::Galaxy(change) => {
+            app.auth
+                .check_galaxy_role_update(p, name, revision, &change)
+                .await
+        }
+    }
 }
 
 async fn space_names(app: &App) -> ApiResult<BTreeMap<String, String>> {
@@ -110,13 +249,16 @@ pub async fn list(
 ) -> ApiResult<Response> {
     let names = space_names(&app).await?;
     let with_holders = caller.holds(Perm::ServerUsersRead);
+    let mut rows = app.store.list_roles().await?;
+    // The galaxy roles last: a program that knows no such kind and takes the
+    // first role of a name finds the one it always found.
+    rows.sort_by_key(|row| match row.kind {
+        RoleKind::Server => 0,
+        RoleKind::Space => 1,
+        RoleKind::Galaxy => 2,
+    });
     let mut items = Vec::new();
-    for row in app.store.list_roles().await? {
-        // GX1: B6 shows the galaxy roles. The programs of today know two
-        // kinds and would find `admin` twice.
-        if row.kind == RoleKind::Galaxy {
-            continue;
-        }
+    for row in rows {
         if query.kind.is_some_and(|kind| kind != row.kind) {
             continue;
         }
@@ -172,21 +314,7 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<CreateRole>,
 ) -> ApiResult<Response> {
-    refuse_space_role(body.space_role.is_some())?;
-    let row = app
-        .auth
-        .create_role(
-            &caller.p,
-            NewRole {
-                kind: body.kind,
-                name: body.name,
-                description: body.description,
-                permissions: body.permissions,
-                reach: body.reach,
-                every_space: body.every_space,
-            },
-        )
-        .await?;
+    let row = make(&app, &caller.p, &body).await?;
     let names = space_names(&app).await?;
     Ok(created(&role_out(row, &names, None)))
 }
@@ -198,24 +326,8 @@ pub async fn update(
     IfMatch(revision): IfMatch,
     Json(body): Json<UpdateRole>,
 ) -> ApiResult<Response> {
-    refuse_space_role(body.space_role.is_some())?;
     let kind = kind_of(&kind)?;
-    let row = app
-        .auth
-        .update_role(
-            &caller.p,
-            kind,
-            &name,
-            revision,
-            RoleChange {
-                name: body.name,
-                description: body.description,
-                permissions: body.permissions,
-                reach: body.reach,
-                every_space: body.every_space,
-            },
-        )
-        .await?;
+    let row = change(&app, &caller.p, (kind, &name), None, revision, &body).await?;
     let names = space_names(&app).await?;
     Ok(ok(&role_out(row, &names, None)))
 }
@@ -240,6 +352,7 @@ pub async fn delete(
         users: moved.users,
         groups: moved.groups,
         rules: moved.rules,
+        members: moved.members,
         revoked: moved.revoked,
         revoked_count: moved.revoked_count,
     }))

@@ -215,4 +215,18 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | --- | --- | --- |
 | GET | `/api/v1/interpreters` |  |
 
+## galaxies
+
+| Method | Path | If-Match |
+| --- | --- | --- |
+| GET | `/api/v1/galaxies` |  |
+| POST | `/api/v1/galaxies` |  |
+| GET | `/api/v1/galaxies/{galaxy}` |  |
+| PATCH | `/api/v1/galaxies/{galaxy}` | yes |
+| DELETE | `/api/v1/galaxies/{galaxy}` | yes |
+| GET | `/api/v1/galaxies/{galaxy}/members` |  |
+| PUT | `/api/v1/galaxies/{galaxy}/members/{kind}/{name}` | yes |
+| DELETE | `/api/v1/galaxies/{galaxy}/members/{kind}/{name}` | yes |
+| GET | `/api/v1/galaxies/{galaxy}/events` |  |
+
 The request and response types of these routes are in [the source](../../crates/openseat-types/src/api/). On the documentation website they are also in the Rust API page, made by rustdoc.

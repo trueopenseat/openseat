@@ -19,9 +19,9 @@ dashboard's token, and no review can be made for it.
 | `settings` of the first strength | "The setting *key* changes from *old* to *new*" | Confirm |
 | `user_create`, `user_role`, `user_disable`, `user_enable`, `user_reset_password` | "The account *name* is created with the role *role*" (any server role, by its name; and that the Hub shows its one-time password once), "changes from *old* to *new*", "is disabled: it cannot sign in, and its sessions end", "is enabled", "is replaced by a one-time password ... its sessions end and its API tokens are revoked" | Strong |
 | `group_create`, `group_members`, `group_delete` | "The group *name* is created with the members ...", "gains *x*", "loses *y*", "is deleted, with its memberships and the access rules of spaces that name it" | Strong |
-| `role_create` | "The space role *name* is created." (or "The server role"), its description, "It holds *permission*: *what it lets one do*" for each, and for a server role its reach and the role it gives in every space, or that it gives none | Strong |
-| `role_update` | "The space role *name* changes.", then only what differs: the name and the description as old and new, "It gains *permission*: ...", "It loses *permission*: ...", the reach and the every-space role as old and new. Then whom it reaches: "It reaches *a* accounts, *g* groups, *r* access rules in *s* spaces.", and "*t* tokens follow it: *label* of *account*, ...". For the space role `viewer` also how many spaces are open to all users or to everyone, which give it, and the server roles that name the space role as their reach or as what they give in every space | Strong |
-| `role_delete` | "The space role *name* is deleted.", the role that takes its place and how many accounts, groups and rules move to it, then what they gain and lose by it ("They gain *permission*: ...", "They lose *permission*: ...", the reach and the every-space role as old and new, and for `admin` that they become administrators), or that nothing holds it, and "These *t* tokens are revoked: ..." | Strong |
+| `role_create` | "The space role *name* is created." (or "The server role", "The galaxy role"), its description, "It holds *permission*: *what it lets one do*" for each, and for a server role its reach and the role it gives in every space, or that it gives none; for a galaxy role the space role it gives in every space of the galaxy, or that it gives none | Strong |
+| `role_update` | "The space role *name* changes.", then only what differs: the name and the description as old and new, "It gains *permission*: ...", "It loses *permission*: ...", the reach and the every-space role as old and new. Then whom it reaches: "It reaches *a* accounts, *g* groups, *r* access rules in *s* spaces.", and "*t* tokens follow it: *label* of *account*, ...". For the space role `viewer` also how many spaces are open to all users or to everyone, which give it, the server roles that name the space role as their reach or as what they give in every space, and the galaxy roles that give it. For a galaxy role: "It reaches *m* members in *n* galaxies.", with no line on tokens, for none follows one | Strong |
+| `role_delete` | "The space role *name* is deleted.", the role that takes its place and how many accounts, groups and rules move to it, then what they gain and lose by it ("They gain *permission*: ...", "They lose *permission*: ...", the reach and the every-space role as old and new, and for `admin` that they become administrators), or that nothing holds it, and "These *t* tokens are revoked: ...". For a galaxy role, how many members in how many galaxies move | Strong |
 | `group_role` | "The group *name* gets the server role *role*", "changes from *old* to *new*" or "loses the server role *old*", and "Its *m* members hold it at once". For `admin`: "Every member becomes an administrator." | Strong |
 | `integration_create`, `integration_update`, `integration_delete` | "The integration *name* is registered (template, kind, scopes; its client secret is sealed and never shown)", "changes: display name from *old* to *new*, scopes ..., the client secret is replaced", "is deleted, with its *n* connection(s), the attachments of spaces to it and the Git sources of spaces through it" | Strong |
 | `backend_state` | "The backend *name* changes from *old* to *new*" and what it holds: whether it is the default, and that its instances and runs are stopped | Strong |
@@ -259,23 +259,28 @@ the same calls as the route (`openseat-auth`'s `create_user`, `update_user`,
 `set_group_role`, `create_role`, `update_role`, `delete_role`), as the person.
 A new account's or a reset's one-time password is made when the review is agreed to and shown **once**, on the Hub's page (`Cache-Control:
 no-store`), with the link back to the dashboard; it is not stored, not in the
-redirect, not in the review's outcome and not in the log. Changing an email
+redirect, not in the review's outcome and not in the log. When a
+`user_disable` leaves galaxies without an owner, the page says so in place of
+the redirect: it names those the person may open and counts the others. Changing an email
 and deleting an account have no words: they remain with the command line.
 
 **Roles.** The change in the review is the body of the role's own route:
 
 - `{"kind": "role_create", "role": {"kind", "name", "description",
-  "permissions", "reach", "every_space"}}`
+  "permissions", "reach", "every_space", "space_role"}}`. The kind is `server`,
+  `space` or `galaxy`; `reach` and `every_space` are for a server role and
+  `space_role` is for a galaxy role.
 - `{"kind": "role_update", "role_kind": "space", "name": ..., "revision": ...,
   "update": {...}}`. A field that is absent from `update` is kept, and
-  `"every_space": null` clears it. `revision` is the one the person saw: with
+  `"every_space": null` or `"space_role": null` clears it. `revision` is the one the person saw: with
   an old one the preparation answers `conflict.revision`. An update that
   changes nothing is refused (`request.invalid`).
 - `{"kind": "role_delete", "role_kind": "space", "name": ...,
   "replace_with": ...}`. A role that something holds is refused without
   `replace_with` (`role.in_use`). A space role that a server role names as its
-  reach or as what it gives in every space is refused with `replace_with` too:
-  change or delete the server roles that name it first.
+  reach or as what it gives in every space, or that a galaxy role gives, is
+  refused with `replace_with` too: change or delete the roles that name it
+  first.
 - `{"kind": "group_role", "name": ..., "role": ...}`. `null`, or no `role`,
   takes the role away. A group of a sign-in provider may get a role too.
 
@@ -286,11 +291,11 @@ the name of the group. A role is noted by its key, as an account is by its id.
 At the agreement the Hub refuses the review (`review.object_changed`) and makes
 nothing when a role is another one than was noted (it was changed, or deleted
 and made again under its name), when the name of a new role is taken, and, for a
-delete, when the accounts, groups and rules that hold the role, the server
-roles that name it or the tokens that follow it are no longer the ones the page
+delete, when the accounts, groups, rules and members of galaxies that hold the
+role, the roles that name it or the tokens that follow it are no longer the ones the page
 counted. The same holds for the role that `user_create`, `user_role` and
 `group_role` give, for the role that takes the place of a deleted one, and for
-the space roles that a server role names: each is noted by its key and its
+the space roles that a server or galaxy role names: each is noted by its key and its
 revision. A `group_role` is refused too when the members of the group are other
 people than when it was prepared. The page
 lists at most 100 tokens and says how many more there are.

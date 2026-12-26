@@ -55,6 +55,7 @@ fn user() -> User {
         updated_at: ts(),
         one_time_password: None,
         permissions: Vec::new(),
+        ownerless: None,
         number: Some(1),
     }
 }
@@ -6780,6 +6781,70 @@ fn admin_status_names_the_spaces_that_serve_while_switched_off() {
         .expect(0);
         let shown: serde_json::Value = ran.parse();
         assert_eq!(shown.get(part), sent.get(part));
+    }
+}
+
+/// The galaxies without an owner, in the status and after a disable, and who
+/// holds a galaxy role.
+#[test]
+fn what_the_hub_says_of_galaxies_is_printed() {
+    let home = Home::new();
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/admin/status") {
+            return json(
+                200,
+                &serde_json::json!({
+                    "node": {"id": "local", "host": "hub", "platform": "linux"},
+                    "backend": {"name": "main", "kind": "systemd", "protections": [],
+                        "ready": true},
+                    "database": {"kind": "sqlite", "available": true, "schema_version": 1},
+                    "versions": {"hub": "0.1.0", "api": ["v1"], "project_schema": [1],
+                        "plan": 1, "uv": null, "renv": null},
+                    "host_budget": {"instances": 0, "max_instances": 10, "memory": "0B",
+                        "max_memory": null},
+                    "content_mode": "subdomain", "warnings": [], "backends": [],
+                    "ownerless": ["analytics", "finance"],
+                }),
+            );
+        }
+        let changes = r.is("PATCH", "/api/v1/users/alice");
+        if changes || r.is("GET", "/api/v1/users/alice") {
+            let mut alice = serde_json::to_value(user()).unwrap();
+            if changes {
+                alice["ownerless"] = serde_json::json!({"named": ["analytics"], "others": 2});
+            }
+            return json(200, &alice);
+        }
+        if r.is("GET", "/api/v1/permissions") {
+            return json(200, &serde_json::json!({"items": [], "next": null}));
+        }
+        let one = r.is("GET", "/api/v1/roles/galaxy/member");
+        if one || r.is("GET", "/api/v1/roles") {
+            let mut member = a_role("galaxy", "member", &["galaxy.open"], 1);
+            member["holders"] = serde_json::json!({"users": 0, "groups": 0, "rules": 0,
+                "spaces": 0, "members": 3, "galaxies": 1});
+            let listed = serde_json::json!({ "items": [&member], "next": null });
+            return json(200, if one { &member } else { &listed });
+        }
+        None
+    });
+    for (args, line) in [
+        (
+            &["admin", "status"][..],
+            "galaxies: note: no enabled account is an owner of these galaxies, of those you may \
+             open: analytics, finance",
+        ),
+        (
+            &["admin", "users", "update", "alice", "--disable"],
+            "galaxies left without an owner: analytics, 2 you may not open",
+        ),
+        (
+            &["admin", "roles", "show", "member", "--kind", "galaxy"],
+            "holders:     3 members in 1 galaxy",
+        ),
+    ] {
+        let ran = run(home.signed_in(&mock).args(args), "").expect(0);
+        assert!(ran.stdout.lines().any(|l| l == line), "{ran:#?}");
     }
 }
 

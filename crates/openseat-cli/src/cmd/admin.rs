@@ -420,6 +420,13 @@ fn print_user(user: &User) {
     println!("email:    {}", output::clean(&opt(user.email.as_ref())));
     println!("disabled: {}", user.disabled);
     println!("groups:   {}", output::clean(&user.groups.join(", ")));
+    if let Some(left) = &user.ownerless {
+        let mut names: Vec<_> = left.named.iter().map(|n| n.as_str().to_owned()).collect();
+        if left.others > 0 {
+            names.push(format!("{} you may not open", left.others));
+        }
+        println!("galaxies left without an owner: {}", names.join(", "));
+    }
     if user.must_change_password {
         println!("The user must replace a one-time password at the next sign-in.");
     }
@@ -1041,6 +1048,17 @@ fn status(ctx: &Ctx) -> Result<()> {
                 "programs: note: `rust.allow_binary` is off, and these spaces, of those you may \
                  open, serve an uploaded program: {}. They go on, and may be restarted and configured. They cannot be \
                  deployed with such a program, rolled back to one, rebuilt or moved until it is on",
+                names.join(", ")
+            );
+        }
+        if unread("ownerless") {
+            println!("galaxies: UNKNOWN (which galaxies have no owner was not read)");
+        }
+        if !s.ownerless.is_empty() {
+            let names: Vec<_> = s.ownerless.iter().map(|name| name.as_str()).collect();
+            println!(
+                "galaxies: note: no enabled account is an owner of these galaxies, of those you \
+                 may open: {}",
                 names.join(", ")
             );
         }

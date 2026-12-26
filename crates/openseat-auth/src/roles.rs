@@ -85,11 +85,11 @@ pub(crate) fn invalid(why: impl Into<String>) -> Error {
 
 /// What makes and changes a galaxy role is in [`crate::galaxy_roles`], by
 /// rules of its own. The functions here refuse one by name, so that none is
-/// taken for a server role. GX1: B6 sends the requests there.
+/// taken for a server role.
 fn no_galaxy_role() -> Error {
     invalid(
-        "This release cannot make or change a galaxy role yet. Use a role of the kind `server` \
-         or `space`.",
+        "A galaxy role is made and changed by rules of its own, not as a role of the kind \
+         `server` or `space`.",
     )
 }
 
@@ -1474,7 +1474,7 @@ mod tests {
             .await,
         )
         .await;
-        // `create_galaxy_role` makes them. GX1: B6 sends requests there.
+        // `create_galaxy_role` makes them.
         refused(
             h,
             a,

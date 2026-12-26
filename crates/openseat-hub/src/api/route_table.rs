@@ -40,6 +40,14 @@ pub enum Need {
     OwnerPerson { scope: Perm },
     /// The owner of the space, or a server permission.
     OwnerOrServer { space: Perm, server: Perm },
+    /// A permission in the galaxy the route names (galaxies, GX-56).
+    Galaxy(Perm),
+    /// A permission in the galaxy the route names, and one in the space it
+    /// names, which is in that galaxy.
+    GalaxySpace(Perm, Perm),
+    /// The account that a live offer of the space names, if it may create
+    /// spaces.
+    Offered,
     /// Only the dashboard's token reaches it, and the handler asks the
     /// permission itself (`Caller::space_with`).
     DashboardOnly,
@@ -127,12 +135,12 @@ pub fn table() -> &'static [Row] {
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
         bundles as t_bundles, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
-        groups as t_groups, hooks as t_hooks, hub_socket as t_hub, identities as t_identities,
-        instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
-        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, roles as t_roles,
-        runs as t_runs, schedules as t_schedules, secrets as t_secrets, sources as t_sources,
-        spaces as t_spaces, tokens as t_tokens, users as t_users, variants as t_variants,
-        versions as t_versions,
+        galaxies as t_galaxies, groups as t_groups, hooks as t_hooks, hub_socket as t_hub,
+        identities as t_identities, instances as t_instances, integrations as t_integrations,
+        interpreters as t_interpreters, logs as t_logs, mail as t_mail, meta as t_meta,
+        params as t_params, roles as t_roles, runs as t_runs, schedules as t_schedules,
+        secrets as t_secrets, sources as t_sources, spaces as t_spaces, tokens as t_tokens,
+        users as t_users, variants as t_variants, versions as t_versions,
     };
     &[
         row!(t_meta::GET, Need::Open, Dash::Open),
@@ -176,6 +184,47 @@ pub fn table() -> &'static [Row] {
         row!(
             t_hub::MY_GRANTS,
             Need::Account(Perm::AccountRead),
+            Dash::Read
+        ),
+        row!(
+            t_galaxies::LIST,
+            Need::Account(Perm::AccountRead),
+            Dash::Read
+        ),
+        row!(
+            t_galaxies::CREATE,
+            Need::Server(Perm::ServerGalaxiesCreate),
+            Dash::Review
+        ),
+        row!(t_galaxies::GET, Need::Galaxy(Perm::GalaxyOpen), Dash::Read),
+        row!(
+            t_galaxies::UPDATE,
+            Need::Galaxy(Perm::GalaxySettingsEdit),
+            Dash::Review
+        ),
+        row!(
+            t_galaxies::DELETE,
+            Need::Galaxy(Perm::GalaxyDelete),
+            Dash::Review
+        ),
+        row!(
+            t_galaxies::MEMBERS,
+            Need::Galaxy(Perm::GalaxyOpen),
+            Dash::Read
+        ),
+        row!(
+            t_galaxies::PUT_MEMBER,
+            Need::Galaxy(Perm::GalaxyMembersManage),
+            Dash::Review
+        ),
+        row!(
+            t_galaxies::DELETE_MEMBER,
+            Need::Galaxy(Perm::GalaxyMembersManage),
+            Dash::Review
+        ),
+        row!(
+            t_galaxies::EVENTS,
+            Need::Galaxy(Perm::GalaxyEventsRead),
             Dash::Read
         ),
         row!(t_mail::ME, Need::Account(Perm::AccountEdit), Dash::Review),
@@ -642,7 +691,9 @@ mod tests {
     fn perms_of(need: Need) -> Vec<Perm> {
         match need {
             Need::Open | Need::DashboardOnly => vec![],
-            Need::Account(p) | Need::Server(p) | Need::Space(p) => vec![p],
+            Need::Account(p) | Need::Server(p) | Need::Space(p) | Need::Galaxy(p) => vec![p],
+            Need::GalaxySpace(p, q) => vec![p, q],
+            Need::Offered => vec![Perm::ServerSpacesCreate],
             Need::OwnerPerson { scope } => vec![scope],
             Need::OwnerOrServer { space, server } => vec![space, server],
         }
@@ -894,18 +945,6 @@ mod tests {
     /// person is now, when it is carried out). A line that is not here fails
     /// the scan: it is a check by hand, or it is named here with its reason.
     const NOT_A_CHECK: &[(&str, &str)] = &[
-        // A field of the answer that lists the server roles reaching a
-        // space; nothing is decided by it.
-        ("access.rs", "every_space_roles"),
-        // The field of a role that names a galaxy role's space role, and
-        // its refusal; nothing is decided by a caller's role here.
-        ("roles.rs", "space_role: None"),
-        ("roles.rs", "refuse_space_role("),
-        ("roles.rs", "a `space_role`, which only a galaxy role has"),
-        ("roles.rs", "Leave `space_role` out."),
-        // The same refusal for the review of a role.
-        ("reviews.rs", "refuse_space_role("),
-        ("reviews.rs", "space_role: None"),
         ("spaces.rs", "space.owner.is_user(viewer)"),
         ("spaces.rs", "!space.owner.is_user(o)"),
         ("reviews.rs", "space.owner.is_user(caller.user_id())"),
@@ -967,7 +1006,8 @@ mod tests {
         ".allows(Needed::",
         "may_administer",
         "may_open",
-        "space_role",
+        // The function; the field of a role that names one decides nothing.
+        "space_role(",
         "ServerRole::Admin",
         ".role ==",
         ".role !=",

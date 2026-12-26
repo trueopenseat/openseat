@@ -7,17 +7,19 @@ use super::{ApiResult, Caller, Query, ok, page};
 use crate::state::{App, has_protection};
 use axum::extract::State;
 use axum::response::Response;
+use openseat_auth::access;
 use openseat_exec::env::Platform;
 use openseat_exec::{Capabilities, Established};
 use openseat_store::HubStore;
 use openseat_store::model::ServesUploaded;
-use openseat_store::repo::{DeploymentRepo, UserRepo};
+use openseat_store::repo::{DeploymentRepo, GalaxyRepo, UserRepo};
 use openseat_types::api::admin::{
     AdminStatus, BackendStatus, DatabaseStatus, HeldEnvironment, HostBudget, NodeStatus,
     ProtectionStatus, UploadedProgram, VersionsStatus,
 };
 use openseat_types::api::{Page, PageQuery, Timestamp};
 use openseat_types::config::Protection;
+use openseat_types::galaxies::GalaxyName;
 use openseat_types::id::{SpaceName, UserId, VersionId};
 use openseat_types::permissions::{Perm, ScopeGrant};
 use openseat_types::plan::PLAN_VERSION;
@@ -271,12 +273,16 @@ async fn status_for(app: &Arc<App>, probe: &Probe, reader: Option<Reader>) -> Ad
             })
             .collect(),
         uploaded_programs_switched_off: db.programs.take().unwrap_or_default(),
+        ownerless: db.ownerless.take().unwrap_or_default(),
         unknown: reads.unknown(),
     }
 }
 
 /// The part of the answer that names the spaces with an uploaded program.
 const PROGRAMS: &str = "uploaded_programs_switched_off";
+
+/// The part of the answer that names the galaxies without an owner.
+const OWNERLESS: &str = "ownerless";
 
 /// What `admin status` reads from the database: each part is put as its
 /// read ends.
@@ -286,6 +292,7 @@ struct Db {
     held: Slot<Vec<String>>,
     facts: Slot<super::backends::StoreFacts>,
     programs: Slot<Vec<SpaceName>>,
+    ownerless: Slot<Vec<GalaxyName>>,
 }
 
 impl Db {
@@ -296,6 +303,7 @@ impl Db {
             held: Slot::new("warnings"),
             facts: Slot::new("backends"),
             programs: Slot::new(PROGRAMS),
+            ownerless: Slot::new(OWNERLESS),
         }
     }
 }
@@ -308,6 +316,7 @@ impl Staging for Db {
             self.held.waiting(),
             self.facts.waiting(),
             self.programs.waiting(),
+            self.ownerless.waiting(),
         ]
         .into_iter()
         .flatten()
@@ -354,6 +363,12 @@ async fn read_db(app: Arc<App>, db: Arc<Db>, slow: Option<Slow>, reader: Option<
                 db.programs.put(names);
             }
         },
+        async {
+            wait(OWNERLESS).await;
+            if let Some(names) = without_owner(&app, reader.as_ref()).await {
+                db.ownerless.put(names);
+            }
+        },
     );
 }
 
@@ -378,7 +393,7 @@ async fn held_warnings(app: &App) -> Vec<String> {
 }
 
 pub async fn status(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    let reader = Reader::of(&caller);
+    let reader = Reader::of(&app, &caller);
     Ok(ok(&status_for(&app, &Probe::of(&app), Some(reader)).await))
 }
 
@@ -390,7 +405,7 @@ pub async fn binaries(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
     let serve = app.store.list_serving_uploaded().await?;
-    let serve = Reader::of(&caller).opens(&app, serve).await?;
+    let serve = Reader::of(&app, &caller).opens(&app, serve).await?;
     let found = page(
         serve,
         |s| s.space.to_string(),
@@ -431,13 +446,16 @@ async fn deployed_by(app: &App, version: VersionId) -> ApiResult<Option<String>>
 struct Reader {
     user: UserId,
     grant: ScopeGrant,
+    /// What the account holds, as this request was authenticated.
+    subject: access::Subject,
 }
 
 impl Reader {
-    fn of(caller: &Caller) -> Reader {
+    fn of(app: &App, caller: &Caller) -> Reader {
         Reader {
             user: caller.user_id(),
             grant: caller.p.grant(),
+            subject: caller.p.effective_subject(app.now()),
         }
     }
 
@@ -464,6 +482,20 @@ impl Reader {
             .map(|(serves, _)| serves)
             .collect())
     }
+}
+
+/// The galaxies with no enabled account that is an owner itself, by name: all
+/// for the operator, for a reader those it may open. `None` when they could
+/// not be read.
+async fn without_owner(app: &App, reader: Option<&Reader>) -> Option<Vec<GalaxyName>> {
+    let mut left = app.store.background().ownerless_galaxies().await.ok()?;
+    if let Some(reader) = reader {
+        let covered = reader.grant.covers_galaxies().contains(Perm::GalaxyOpen);
+        left.retain(|(id, _)| {
+            covered && access::galaxy_permissions(&reader.subject, *id).contains(Perm::GalaxyOpen)
+        });
+    }
+    Some(left.into_iter().map(|(_, name)| name).collect())
 }
 
 /// The names of the spaces that serve an uploaded program while the switch
