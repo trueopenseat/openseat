@@ -47,9 +47,9 @@ use tracing::Instrument;
 /// `Authorization` may hold and still be passed to the application.
 const MAX_CHECKED_KEYS: usize = 4;
 
-/// What a request is told of a space that no account owns, with
+/// What a request is told of a space whose owner this release cannot read, with
 /// [`ErrorCode::NodeSpaceElsewhere`]: this release does not serve it.
-pub const NO_ACCOUNT_OWNS_IT: &str = "This space belongs to a galaxy, or to an owner this node cannot read. A node of a newer release serves it. Try again in a moment, or when every node of the Hub runs that release.";
+pub const OWNER_NOT_KNOWN: &str = "This space has an owner this node cannot read. A node of a newer release serves it. Try again in a moment, or when every node of the Hub runs that release.";
 
 /// What the listener knows about the connection a request came on.
 #[derive(Clone, Debug)]
@@ -856,7 +856,7 @@ impl ProxyService {
             }
         }
 
-        // A space that no account owns is served by a node of a newer
+        // A space of an unknown owner is served by a node of a newer
         // release (galaxies, DL-4): its files and its instances. No node
         // is known to send the browser to.
         if route.elsewhere {
@@ -865,7 +865,7 @@ impl ProxyService {
                     rq,
                     Page::Error,
                     ErrorCode::NodeSpaceElsewhere,
-                    NO_ACCOUNT_OWNS_IT,
+                    OWNER_NOT_KNOWN,
                 )
                 .into();
         }

@@ -13,10 +13,11 @@ use super::{
 };
 use crate::HubStore;
 use crate::model::{
-    AccessRule, Approved, BOUND_NOT_WRITTEN, External, ForeignBundle, Galaxy, GalaxyMember, Grant,
-    HookRotation, Integration, Millis, MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS,
-    Output, Owner, Principal, RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook,
-    SpaceKind, SpaceOffer, SpaceRole, User, Version, note_unknown_owner,
+    AccessRule, Approved, BOUND_NOT_WRITTEN, CHANGE_RUNS_AT_MOST_MS, ChangeKind, ChangeState,
+    External, ForeignBundle, Galaxy, GalaxyMember, Grant, HookRotation, Integration, Millis,
+    MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS, Output, Owner, Principal,
+    RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceOffer, SpaceRole,
+    User, Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
@@ -24,6 +25,7 @@ use crate::testing_roles;
 use openseat_types::api::galaxies::GalaxyCounts;
 use openseat_types::api::hooks::NotifySuspended;
 use openseat_types::api::hub_socket::AttachedAs;
+use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, SpaceId, UserId};
 use openseat_types::permissions::{Perm, PermSet, RoleKind};
@@ -283,6 +285,10 @@ async fn every_write(
     write!("insert_bundle", store.insert_bundle(&files));
     write!("insert_version", store.insert_version(&version(&files)));
     write!("lock_space", store.lock_space(&deployment(&files, ada)));
+    write!(
+        "insert_change",
+        store.insert_change(&super::change(&of.space, ada, ChangeKind::Settings))
+    );
     write!(
         "put_foreign_bundle",
         store.put_foreign_bundle(
@@ -890,7 +896,6 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "end_deployment_proving",
             "update_deployment_proving",
             "set_deployment_source",
-            "insert_change",
             "update_change",
             "insert_end_event",
             "insert_remote_instance",
@@ -2805,6 +2810,11 @@ async fn waiting(store: &HubStore, space: SpaceId) {
     assert!(put.written);
 }
 
+/// Whether the content session with this hash is there.
+async fn open(store: &HubStore, hash: &str) -> bool {
+    store.content_session_by_hash(hash).await.unwrap().is_some()
+}
+
 async fn wanted(store: &HubStore, space: SpaceId) -> i64 {
     store.wanted_of(&[space]).await.unwrap()[0].1
 }
@@ -2824,6 +2834,12 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     let kept = rule(&sales.space, Principal::User(bob.id), SpaceRole::Viewer);
     store.put_access_rule(&kept).await.unwrap();
     let (is, others) = (sales.space.revision, everything(store, &beside).await);
+    let signed_in = super::session(&bob, "bobs");
+    store.insert_session(&signed_in).await.unwrap();
+    for (of, hash) in [(&sales, "in"), (&beside, "beside")] {
+        let content = super::content_session(store, &signed_in, &of.space, hash).await;
+        store.insert_content_session(&content).await.unwrap();
+    }
 
     let before = of_a_move(store, &sales).await;
     let into = MoveTo::Galaxy(analytics.id);
@@ -2878,6 +2894,10 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     assert_eq!(left[0].space_id, beside.space.id);
     assert!(wanted(store, id).await > was_wanted);
     assert_eq!(store.attachments(id).await.unwrap().len(), 1);
+    // Everyone's access is decided again.
+    assert!(!open(store, "in").await);
+    let content = super::content_session(store, &signed_in, &now, "out").await;
+    store.insert_content_session(&content).await.unwrap();
 
     // It is the galaxy's now: a volume, a notification and a consent of its
     // own.
@@ -2940,6 +2960,8 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     let counts = store.galaxy_counts(analytics.id).await.unwrap();
     assert_eq!((counts.spaces, counts.volumes), (0, 1));
     assert!(wanted(store, id).await > was_wanted);
+    assert!(!open(store, "out").await);
+    assert!(open(store, "beside").await);
     // Accepted once: the offer went with the move.
     assert_eq!(
         store
@@ -3105,6 +3127,90 @@ pub async fn a_deployment_under_way_stops_a_move(store: &HubStore) {
         now.finished_at = Some(T0 + 8);
         store.update_deployment(&now, Activating).await.unwrap();
         store.move_space(id, is, to, T0 + 9).await.unwrap();
+    }
+}
+
+/// A space stays where it is while a change of it, or a move of its backend,
+/// is under way, and moves once that is over. A change that its node left
+/// unfinished does not hold the space for good.
+pub async fn a_change_or_a_backends_move_under_way_stops_a_move(store: &HubStore) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    // Those of another space hold nothing here.
+    let other = space("other", &ada);
+    store.insert_space(&other).await.unwrap();
+    store
+        .insert_change(&super::change(&other, &ada, ChangeKind::Restart))
+        .await
+        .unwrap();
+    for (to, late) in [
+        (MoveTo::Galaxy(analytics.id), false),
+        (MoveTo::Offered(bob.id), false),
+        (MoveTo::Galaxy(analytics.id), true),
+    ] {
+        if to == MoveTo::Offered(bob.id) {
+            let offer = offer_of(&sales.space, bob.id, ada.id, T0);
+            store.put_offer(&offer).await.unwrap();
+        }
+        let is = store.space(id).await.unwrap().unwrap().revision;
+        let refused = |what: &'static str, at: Millis| {
+            let sales = &sales;
+            async move {
+                let before = of_a_move(store, sales).await;
+                assert_eq!(
+                    store.move_space(id, is, to, at).await,
+                    Err(StoreError::InProgress),
+                    "{to:?} {what}"
+                );
+                assert_eq!(of_a_move(store, sales).await, before);
+            }
+        };
+
+        // A move of the backend, from its first phase until its row ends;
+        // the row before its turn holds nothing.
+        let mut to_b = super::backends::rebuild(&ada);
+        to_b.to_backend = Some("b".to_owned());
+        let mut row = super::backends::rebuild_space(&to_b, &sales.space, 0);
+        store.insert_rebuild(&to_b, &[row.clone()]).await.unwrap();
+        row.state = RebuildSpaceState::Deploying;
+        row.phase = Some("stopping".to_owned());
+        store.update_rebuild_space(&row, T0 + 1).await.unwrap();
+        refused("a phase", T0 + 9).await;
+        // The rebuild may be over before the move is.
+        store
+            .finish_rebuild(to_b.id, RebuildState::Cancelled, T0 + 2)
+            .await
+            .unwrap();
+        refused("a phase of a rebuild that is over", T0 + 9).await;
+        row.phase = None;
+        row.state = RebuildSpaceState::Failed;
+        store.update_rebuild_space(&row, T0 + 3).await.unwrap();
+
+        // A change, in each state it has before its end.
+        let mut change = super::change(&sales.space, &ada, ChangeKind::Settings);
+        store.insert_change(&change).await.unwrap();
+        for state in [ChangeState::Pending, ChangeState::Applying] {
+            let was = std::mem::replace(&mut change.state, state);
+            if was != state {
+                change = store.update_change(&change, was).await.unwrap();
+            }
+            let until = change.updated_at + CHANGE_RUNS_AT_MOST_MS;
+            refused("a change", until - 1).await;
+        }
+        let mut at = T0 + 9;
+        if late {
+            at = change.updated_at + CHANGE_RUNS_AT_MOST_MS;
+        } else {
+            let was = std::mem::replace(&mut change.state, ChangeState::Succeeded);
+            change.finished_at = Some(T0 + 8);
+            store.update_change(&change, was).await.unwrap();
+        }
+        store.move_space(id, is, to, at).await.unwrap();
     }
 }
 

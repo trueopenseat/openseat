@@ -688,6 +688,13 @@ impl Grant {
     }
 }
 
+/// How long an unfinished change of a space counts as under way for a move
+/// of the space: one hour after it was last written. A change names no node,
+/// so in a cluster one whose node was lost stays unfinished until every node
+/// has stopped, and must not hold the space until then. A change that does
+/// run longer does no harm: it reads the space again before each write.
+pub const CHANGE_RUNS_AT_MOST_MS: Millis = 60 * 60 * 1000;
+
 /// How long the offer of a space lasts: seven days (GX-18).
 pub const OFFER_LASTS_MS: Millis = 7 * 24 * 60 * 60 * 1000;
 

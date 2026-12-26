@@ -402,7 +402,7 @@ fn changes(need: Need) -> bool {
 /// The checks of a space, in the order of the checks they replace: a space
 /// the caller may not open does not exist for them, then the fresh sign-in
 /// of DB-25 (3), then the need (`full`) or its first step. Last, a change of
-/// a space that no account owns is refused: a node of a newer release makes
+/// a space whose owner is not known is refused: a node of a newer release makes
 /// it (galaxies, DL-4).
 async fn check_space(
     app: &App,
@@ -447,7 +447,7 @@ async fn check_space(
         first_step(need, &facts, at)
     };
     decided.map_err(|r| r.error(&name, what))?;
-    if space.owner.user().is_none() && changes(need) {
+    if !openseat_deploy::owner_runs_here(&space.owner) && changes(need) {
         return Err(changed_elsewhere(&space).into());
     }
     Ok(Granted {

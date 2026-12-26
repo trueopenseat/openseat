@@ -2815,12 +2815,20 @@ async fn open_address(fixture: &Fixture, host: &str, token: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_galaxys_space_is_shown_and_not_served() {
+async fn a_galaxys_space_is_shown_and_one_of_an_unknown_owner_is_not_served() {
     let fixture = fixture().await;
-    for name in ["ingest", "sales"] {
+    for name in ["ingest", "sales", "board"] {
         make_space(&fixture, name).await;
     }
     give_to_analytics(&fixture, "ingest").await;
+    {
+        use openseat_store::repo::SpaceRepo;
+        let store = &fixture.app.store;
+        let board = store.space_by_name("board").await.unwrap().unwrap();
+        openseat_store::testing_galaxies::write_owners(store, board.id, None, None)
+            .await
+            .unwrap();
+    }
     let get = async |path: &str| {
         let answer = send(&fixture, "GET", path, Some(&fixture.admin), &[], "").await;
         assert_eq!(answer.status, StatusCode::OK, "{path}");
@@ -2860,8 +2868,8 @@ async fn a_galaxys_space_is_shown_and_not_served() {
         assert!(!answer.status.is_success() || empty, "{path}");
     }
 
-    // Its address: the error page, and no node is named to go to.
-    let answer = open_address(&fixture, "ingest.apps.test", &fixture.admin).await;
+    // The address of the other: the error page, and no node is named to go to.
+    let answer = open_address(&fixture, "board.apps.test", &fixture.admin).await;
     let head = answer
         .split("\r\n\r\n")
         .next()
@@ -2869,13 +2877,26 @@ async fn a_galaxys_space_is_shown_and_not_served() {
         .to_ascii_lowercase();
     assert!(head.starts_with("http/1.1 503"), "{answer}");
     assert!(!head.contains("\r\nlocation:"), "{answer}");
-    assert!(answer.contains("belongs to a galaxy"), "{answer}");
-    // An account's own space, never deployed, is answered as ever.
-    let answer = open_address(&fixture, "sales.apps.test", &fixture.admin).await;
-    assert!(!answer.contains("belongs to a galaxy"), "{answer}");
+    assert!(
+        answer.contains("an owner this node cannot read"),
+        "{answer}"
+    );
+    // An account's space and a galaxy's, never deployed, are answered alike.
+    for host in ["sales.apps.test", "ingest.apps.test"] {
+        let answer = open_address(&fixture, host, &fixture.admin).await;
+        assert!(
+            !answer.contains("an owner this node cannot read"),
+            "{answer}"
+        );
+        let status = answer.lines().next().unwrap();
+        assert!(status.contains(" 404 "), "{host}: {status}");
+    }
     // Who may not open the space learns nothing of it.
-    let answer = open_address(&fixture, "ingest.apps.test", "not-a-token").await;
-    assert!(!answer.contains("belongs to a galaxy"), "{answer}");
+    let answer = open_address(&fixture, "board.apps.test", "not-a-token").await;
+    assert!(
+        !answer.contains("an owner this node cannot read"),
+        "{answer}"
+    );
 }
 
 /// A `tar.gz` of a project file and `main.py`.
@@ -2899,6 +2920,18 @@ fn small_archive(main: &str) -> Vec<u8> {
 /// store refuses the bundle, and nothing of the upload stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_to_a_space_of_an_owner_unknown_meanwhile_leaves_nothing() {
+    uploads_to_a_space_given_away_meanwhile(false).await;
+}
+
+/// A space that comes to a galaxy before an upload to it ends keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_to_a_space_that_comes_to_a_galaxy_meanwhile_is_kept() {
+    uploads_to_a_space_given_away_meanwhile(true).await;
+}
+
+/// One upload of new content and one that brings back the files of a stored
+/// bundle, while the space gets another owner.
+async fn uploads_to_a_space_given_away_meanwhile(to_a_galaxy: bool) {
     use openseat_store::repo::{DeploymentRepo, SpaceRepo};
     use openseat_store::testing_galaxies as newer;
     use std::os::unix::fs::PermissionsExt;
@@ -2947,7 +2980,11 @@ async fn an_upload_to_a_space_of_an_owner_unknown_meanwhile_leaves_nothing() {
         while given.receiver_count() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        newer::write_owners(store, space, None, None).await.unwrap();
+        if to_a_galaxy {
+            give_to_analytics(&fixture, "ingest").await;
+        } else {
+            newer::write_owners(store, space, None, None).await.unwrap();
+        }
         given.send(true).unwrap();
     };
     let (new, again, ()) = tokio::join!(upload(small_archive("new = 1\n")), upload(known), give);
@@ -2956,6 +2993,12 @@ async fn an_upload_to_a_space_of_an_owner_unknown_meanwhile_leaves_nothing() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     let of = |answer: &Answer| (answer.status.as_u16(), answer.error.clone());
+    if to_a_galaxy {
+        assert_eq!((of(&new), of(&again)), ((201, None), (200, None)));
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert_eq!(store.list_bundles(space).await.unwrap().len(), 2);
+        return;
+    }
     let refused = (503, Some("node.space_elsewhere".to_owned()));
     assert_eq!((of(&new), of(&again)), (refused.clone(), refused));
     assert_eq!(left, Vec::<std::ffi::OsString>::new());

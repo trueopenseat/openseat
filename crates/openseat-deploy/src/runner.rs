@@ -868,8 +868,8 @@ impl<S: Store + 'static> Deployer<S> {
                     tracing::info!(
                         run = %run.id,
                         space = %run.space_id,
-                        "a run of a space that belongs to no account is left as it is for a \
-                         node of the newer release"
+                        "a run of a space whose owner this release cannot read is left as it \
+                         is for a node of the newer release"
                     );
                     true
                 }
@@ -4439,6 +4439,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
+        let galaxy = self.galaxy_of(&context.space).await?;
         let mut spec = run_spec(
             crate::spec_builder::RunInputs {
                 address,
@@ -4446,6 +4447,7 @@ impl<S: Store + 'static> Deployer<S> {
                 instance_id: target.instance_id.clone(),
                 space_id: context.space.id,
                 space_name: context.space.name.to_string(),
+                galaxy,
                 content_type: context.space.content_type.clone(),
                 version_id: context.version.id,
                 version_number: u32::try_from(context.version.number).unwrap_or(u32::MAX),

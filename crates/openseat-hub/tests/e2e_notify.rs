@@ -952,7 +952,7 @@ fn g3_a_change_of_owner_suspends_the_notification_until_the_new_owner_sets_it() 
     let dana = w.user("dana", "publisher");
     w.runtime.block_on(async {
         let mut space = w.app.store.space_by_name(SPACE).await.unwrap().unwrap();
-        let before = space.owner.user().unwrap();
+        let before = space.owner;
         space.owner = openseat_store::model::Owner::User(
             w.app.store.user_by_name("dana").await.unwrap().unwrap().id,
         );
@@ -960,7 +960,7 @@ fn g3_a_change_of_owner_suspends_the_notification_until_the_new_owner_sets_it() 
         w.app.store.update_space(&space).await.unwrap();
         w.app
             .deployer
-            .notify_owner_changed(space.id, before, space.owner.user().unwrap())
+            .notify_owner_changed(space.id, before, space.owner)
             .await;
     });
     // The rows are gone, GET shows why, the event is recorded.

@@ -62,7 +62,7 @@ pub use config::{
     StepTimeouts,
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
-pub use deployment::{EndedWork, RecoveryReport, RunsTakenUp, StartupSpecs};
+pub use deployment::{EndedWork, NewOwner, RecoveryReport, RunsTakenUp, StartupSpecs};
 pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
 pub use notifier::{NotifyAddress, NotifyParts, NotifyReport};
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};
@@ -83,13 +83,14 @@ use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
 use openseat_exec::set::Backends;
 use openseat_secrets::{Sealer, secret_binding};
-use openseat_store::model::{Millis, Owner, Space, Version};
+use openseat_store::model::{Millis, MoveTo, Owner, Space, Version};
 use openseat_store::repo::Store;
 use openseat_telemetry::Metrics;
 use openseat_types::api::ErrorBody;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{ChangeId, DeploymentId, SpaceId, UserId, VersionId};
+use openseat_types::galaxies::GalaxyName;
+use openseat_types::id::{ChangeId, DeploymentId, GalaxyId, SpaceId, UserId, VersionId};
 use openseat_types::paths::Layout;
 use openseat_types::settings::SpaceSettings;
 use std::collections::{BTreeMap, HashMap};
@@ -371,12 +372,26 @@ pub fn no_type_yet(space: &Space) -> Error {
     )
 }
 
-/// Whether this release runs a space of this owner: one of a person's
-/// account. Every place that decides it by the owner asks this.
+/// Whether this release runs a space of this owner: an account or a galaxy.
+/// Every place that decides it by the owner asks this. An owner of a kind
+/// that a later release wrote is refused for good (DL-4).
 pub fn owner_runs_here(owner: &Owner) -> bool {
-    // GX0: C3 lets `Owner::Galaxy` through; `Owner::Unknown` stays refused
-    // for good.
-    owner.user().is_some()
+    !matches!(owner, Owner::Unknown)
+}
+
+/// An owner as an event names it.
+pub(crate) fn owner_json(owner: &Owner, galaxy: Option<&str>) -> serde_json::Value {
+    match owner {
+        Owner::User(id) => serde_json::json!({ "kind": "user", "id": id.to_string() }),
+        Owner::Galaxy(id) => {
+            let mut named = serde_json::json!({ "kind": "galaxy", "id": id.to_string() });
+            if let Some(name) = galaxy {
+                named["name"] = serde_json::json!(name);
+            }
+            named
+        }
+        Owner::Unknown => serde_json::json!({ "kind": "unknown" }),
+    }
 }
 
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -698,9 +713,10 @@ impl<S: Store + 'static> Deployer<S> {
         })
     }
 
-    /// Refuses a space this release cannot run: one that no account owns.
-    /// A node of a newer release starts it, runs its jobs and cleans up
-    /// after it. Every way to a unit asks this, on a row read for it.
+    /// Refuses a space this release cannot run: one whose owner it cannot
+    /// read. The node of a newer release that wrote the owner starts it,
+    /// runs its jobs and cleans up after it. Every way to a unit asks this,
+    /// on a row read for it.
     pub(crate) fn runs_here(&self, space: &Space) -> Result<()> {
         if owner_runs_here(&space.owner) {
             return Ok(());
@@ -708,8 +724,8 @@ impl<S: Store + 'static> Deployer<S> {
         Err(Error::new(
             ErrorCode::NodeSpaceElsewhere,
             format!(
-                "space `{}` belongs to no account, and this release runs only spaces of \
-                 accounts. Upgrade this node, or use a node of the newer release",
+                "space `{}` has an owner this release cannot read. Upgrade this node, or use \
+                 a node of the newer release",
                 space.name
             ),
         ))
@@ -722,6 +738,120 @@ impl<S: Store + 'static> Deployer<S> {
         let space = self.space(id).await?;
         self.runs_here(&space)?;
         Ok(space)
+    }
+
+    /// The galaxy that owns the space, with its name, which never changes;
+    /// `None` for a personal space.
+    pub(crate) async fn galaxy_of(&self, space: &Space) -> Result<Option<(GalaxyId, GalaxyName)>> {
+        let Owner::Galaxy(id) = space.owner else {
+            return Ok(None);
+        };
+        // Gone with its last space: this one was read before it moved out.
+        let name = self.inner.store.galaxy_name(id).await?;
+        let name = name.ok_or(openseat_store::repo::StoreError::Conflict)?;
+        let name = name.parse().map_err(|e| {
+            util::internal(format!(
+                "the stored name of the galaxy `{id}` is not valid: {e}"
+            ))
+        })?;
+        Ok(Some((id, name)))
+    }
+
+    /// Moves a space to another owner, asked for by the account `by`: into
+    /// a galaxy, or out of one to the account that accepts its offer. The
+    /// transaction comes first ([`GalaxyRepo::move_space`], which names
+    /// what refuses it and what ends), and then the events `space.moved`
+    /// and, for a space with a notification, `notify.suspended`.
+    ///
+    /// Refused with `deploy.in_progress` while a deployment, a change or a
+    /// move of the backend of the space is under way. The active version
+    /// runs on: what runs of it on this node is replaced after the answer,
+    /// by a unit with the variables of the new owner that is ready first.
+    /// The other nodes follow, since the space's `wanted` number rose.
+    ///
+    /// The caller drops what it has cached of the space and its access.
+    ///
+    /// [`GalaxyRepo::move_space`]: openseat_store::repo::GalaxyRepo::move_space
+    pub async fn move_space(
+        &self,
+        space: SpaceId,
+        revision: i64,
+        to: MoveTo,
+        by: UserId,
+    ) -> Result<Space> {
+        let deployer = self.clone();
+        // A task of its own: a caller that goes away in between leaves no
+        // moved space without its event and with its old units.
+        let moving = tokio::spawn(async move { deployer.moved(space, revision, to, by).await });
+        moving
+            .await
+            .map_err(|e| util::internal(format!("the move of the space stopped: {e}")))?
+    }
+
+    async fn moved(&self, id: SpaceId, revision: i64, to: MoveTo, by: UserId) -> Result<Space> {
+        use openseat_store::repo::StoreError;
+        let store = &self.inner.store;
+        let moved = match store.move_space(id, revision, to, self.now()).await {
+            Ok(moved) => moved,
+            Err(StoreError::InProgress) => {
+                return Err(Error::new(
+                    ErrorCode::DeployInProgress,
+                    "a deployment, a change or a move of the backend of the space is under way; \
+                     wait for it to end, and move the space then",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut names = Vec::new();
+        for owner in [moved.from, moved.space.owner] {
+            names.push(match owner {
+                Owner::Galaxy(galaxy) => store.galaxy_name(galaxy).await.ok().flatten(),
+                _ => None,
+            });
+        }
+        self.event(
+            "space.moved",
+            id,
+            Some(by),
+            None,
+            serde_json::json!({
+                "from": owner_json(&moved.from, names[0].as_deref()),
+                "to": owner_json(&moved.space.owner, names[1].as_deref()),
+            }),
+        );
+        self.notify_owner_changed(id, moved.from, moved.space.owner)
+            .await;
+        self.replace_units(id);
+        Ok(moved.space)
+    }
+
+    /// Replaces what runs of a space on this node by what the database says
+    /// it runs, in a task of its own. The gate is taken for it: a
+    /// deployment or a change that came first has read the new owner.
+    fn replace_units(&self, space: SpaceId) {
+        const TRIES: usize = 5;
+        // Nothing of it is here; a start reads the space.
+        if self.inner.dispatcher.status(space).is_none() {
+            return;
+        }
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            let gate = deployer.gate(space);
+            for _ in 0..TRIES {
+                {
+                    let _held = gate.lock().await;
+                    if deployer.resync(space).await {
+                        return;
+                    }
+                }
+                deployer.inner.clock.sleep(util::AFTER_UNAVAILABLE).await;
+            }
+            tracing::warn!(
+                %space,
+                "the units of a space that moved keep the variables of its former owner until \
+                 they are next replaced: what the space runs cannot be read"
+            );
+        });
     }
 
     /// Whether the space is there and this release leaves it to a newer
@@ -954,6 +1084,7 @@ impl<S: Store + 'static> Deployer<S> {
         let inputs = spec_builder::SpecInputs {
             space_id: space.id,
             space_name: space.name.to_string(),
+            galaxy: self.galaxy_of(space).await?,
             address,
             content_type: space.content_type.clone(),
             settings: settings.clone(),
@@ -1303,8 +1434,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Makes the dispatcher want what the database says, after something
     /// went wrong half-way. An instance that was started for the
-    /// abandoned change is stopped.
-    pub(crate) async fn resync(&self, space: SpaceId) {
+    /// abandoned change is stopped. Answers whether the database said it.
+    pub(crate) async fn resync(&self, space: SpaceId) -> bool {
         match self.wanted_spec(space).await {
             Ok(Some(spec)) => {
                 let _ = self
@@ -1316,7 +1447,8 @@ impl<S: Store + 'static> Deployer<S> {
             }
             Ok(None) => self.inner.dispatcher.remove_space(space).await,
             // The space keeps running what it runs.
-            Err(_) => {}
+            Err(_) => return false,
         }
+        true
     }
 }

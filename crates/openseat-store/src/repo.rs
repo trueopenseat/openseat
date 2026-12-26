@@ -1329,6 +1329,8 @@ pub trait DeploymentRepo: Send + Sync {
         notify: &NotifyFacts,
     ) -> impl Future<Output = StoreResult<DeploymentEnd>> + Send;
 
+    /// Under the space's lock, so that a move of the space to another owner
+    /// sees the change or comes before it.
     fn insert_change(&self, change: &Change) -> impl Future<Output = StoreResult<()>> + Send;
     fn change(&self, id: ChangeId) -> impl Future<Output = StoreResult<Option<Change>>> + Send;
     /// Changes of a space, newest first, older than `before`, at most
@@ -3906,14 +3908,17 @@ pub trait GalaxyRepo: Send + Sync {
     /// stored one, in one transaction: the row's owner, and the end of what
     /// was given or approved under the former one, which is the viewers'
     /// grants, the owner's approval, and the notification, which is
-    /// suspended and loses its waiting rows (GX-17, GX-18). The space's
-    /// `wanted` number rises. When it refuses, nothing is written.
+    /// suspended and loses its waiting rows (GX-17, GX-18). The content
+    /// sessions of the space end, so that everyone's access is decided
+    /// again. The space's `wanted` number rises. When it refuses, nothing is written.
     ///
     /// Always: [`StoreError::NotFound`] for a space, a galaxy or an account
     /// that does not exist, [`StoreError::Conflict`] when the space changed
     /// since it was read, [`StoreError::SpaceElsewhere`] for an owner this
-    /// release does not know, [`StoreError::InProgress`] while a deployment
-    /// of the space is under way, read under the space's lock, and
+    /// release does not know, [`StoreError::InProgress`] while a deployment,
+    /// a change or a move of the backend of the space is under way, read
+    /// under the space's lock (a change that nothing has written for
+    /// [`crate::model::CHANGE_RUNS_AT_MOST_MS`] counts as left behind), and
     /// [`StoreError::ExternalNameTaken`] when the new principal has a space
     /// with the same external name. A principal that does not exist is told
     /// before a change of the space.
@@ -3928,9 +3933,6 @@ pub trait GalaxyRepo: Send + Sync {
     /// space to it, whoever else has one, and [`StoreError::Expired`] when
     /// the offer is past its time. The offer, the space's mounts and its
     /// bound rules are gone afterwards; the volumes stay.
-    ///
-    /// Whether a change of the settings or a move of the backend runs is
-    /// the caller's to ask.
     fn move_space(
         &self,
         space: SpaceId,

@@ -164,7 +164,7 @@ async fn typeless(hub: &Hub, name: &str, external: Option<&str>) -> Space {
             "",
             None,
             None,
-            hub.user,
+            openseat_deploy::NewOwner::User(hub.user),
             external.map(str::to_owned),
         )
         .await
@@ -894,11 +894,11 @@ async fn a_foreign_bundle_makes_its_space_public_only_where_the_hub_allows_it() 
     assert_eq!(space.active_version_id, None);
 }
 
-/// GX0: the clean-up takes no held archive of a space that no account
-/// owns, and does not delete such a space for being without a type; of
+/// DL-4: the clean-up takes no held archive of a space of an owner
+/// not known, and does not delete such a space for being without a type; of
 /// the other spaces it does both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_held_archives_of_a_galaxys_space_are_kept() {
+async fn the_held_archives_of_a_space_of_an_unknown_owner_are_kept() {
     let hub = with_converter(None).await;
     let mut kept = Vec::new();
     for name in ["ingest", "sales"] {
@@ -921,8 +921,7 @@ async fn the_held_archives_of_a_galaxys_space_are_kept() {
             .unwrap();
         kept.push((space.id, held.id, orphan));
     }
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(kept[0].0, analytics).await;
+    hub.give_to_an_unknown_owner(kept[0].0).await;
     // The hour of an archive is over.
     hub.clock.advance(HOUR * 2);
     let report = hub.deployer.run_once(hub.now()).await;

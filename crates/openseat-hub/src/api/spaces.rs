@@ -596,7 +596,7 @@ pub async fn create(
             &body.content_type,
             body.title.clone(),
             body.visibility,
-            caller.user_id(),
+            openseat_deploy::NewOwner::User(caller.user_id()),
             body.external.as_ref().map(|e| e.name.clone()),
         )
         .await?;

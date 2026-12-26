@@ -5799,6 +5799,14 @@ async fn a_deployment_under_way_stops_a_move() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_or_a_backends_move_under_way_stops_a_move() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::a_change_or_a_backends_move_under_way_stops_a_move(&store))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_ends() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);

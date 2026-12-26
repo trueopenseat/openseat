@@ -65,7 +65,7 @@ impl Part {
 }
 
 /// Whether the space's current owner is the account that approved. Never,
-/// for a space no account owns.
+/// for a space of a galaxy.
 fn by_current_owner(approved: &Approved, space: &Space) -> bool {
     approved.by.is_some_and(|by| space.owner.is_user(by))
 }

@@ -556,7 +556,7 @@ impl StoreResolver {
             allowed_origins: Vec::new(),
             pass_authorization: false,
             connect_identity: false,
-            elsewhere: space.owner.user().is_none(),
+            elsewhere: !openseat_deploy::owner_runs_here(&space.owner),
         };
         // A script or a document has no instance to route to: its output
         // is served as files, and these values are not used either.
@@ -682,8 +682,8 @@ impl BackendSlots {
 impl BackendSlots {
     /// A space this node has no spec of, though the database says it has
     /// an active version: this node is asked to build the spec now, and
-    /// the request is told to come again (C98). A space that no account
-    /// owns gets no spec here: the request is refused as the proxy refuses
+    /// the request is told to come again (C98). A space whose owner
+    /// is not known gets no spec here: the request is refused as the proxy refuses
     /// it once this node's route of the space is read again. `None` where
     /// the space is really not deployed, or this node is no member of a
     /// cluster.
@@ -697,7 +697,7 @@ impl BackendSlots {
         if !openseat_deploy::owner_runs_here(&row.owner) {
             return Some(Grant::Refused(Refusal {
                 code: ErrorCode::NodeSpaceElsewhere,
-                message: openseat_proxy::NO_ACCOUNT_OWNS_IT.to_owned(),
+                message: openseat_proxy::OWNER_NOT_KNOWN.to_owned(),
                 retry_after: refusal.retry_after,
                 holder: None,
             }));

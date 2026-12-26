@@ -419,7 +419,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::O,
         Guard::First(environments::LOCK_ENVIRONMENT),
     ),
-    ("insert_change", Kind::R, Guard::None),
+    ("insert_change", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("update_change", Kind::R, Guard::None),
     ("insert_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_version", Kind::S, Guard::First(spaces::LOCK_SPACE)),

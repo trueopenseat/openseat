@@ -984,6 +984,8 @@ kinds, and what a move cannot carry, is in
     a version from before it fails with `backend.mismatch`.
 *   The event `space.moved` records the move, with the two backends and
     whether data was handed over.
+    The move of a space to another owner has an event of the same name,
+    whose `from` and `to` are the two owners.
 
 ```bash
 openseat admin rebuild sales-report --to-backend gpu

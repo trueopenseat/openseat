@@ -672,10 +672,8 @@ impl<S: Store + 'static> Deployer<S> {
                 row.on = on;
                 row.set_by = Some(actor);
                 // The owner is the one the space has now. A later change of
-                // owner suspends the row in the change's own transaction; the
-                // code that makes such a change must then call
-                // `notify_owner_changed` (nothing calls it yet: spaces have
-                // no ownership transfer).
+                // owner suspends the row in the change's own transaction
+                // ([`Deployer::move_space`]).
                 row.owner = space.owner;
                 row.suspended = None;
                 row.updated_at = now;
@@ -774,14 +772,18 @@ impl<S: Store + 'static> Deployer<S> {
     /// `from` to `to`, when it has a notification. The store suspended it in
     /// the change's own transaction (C30); the caller of the change says so
     /// here once the change is written.
-    pub async fn notify_owner_changed(&self, space: SpaceId, from: UserId, to: UserId) {
+    pub async fn notify_owner_changed(&self, space: SpaceId, from: Owner, to: Owner) {
         match self.inner.store.notify(space).await {
             Ok(Some(row)) if row.suspended.is_some() => self.event(
                 "notify.suspended",
                 space,
                 None,
                 None,
-                json!({"reason": "owner_changed", "from": from.to_string(), "to": to.to_string()}),
+                json!({
+                    "reason": "owner_changed",
+                    "from": crate::owner_json(&from, None),
+                    "to": crate::owner_json(&to, None),
+                }),
             ),
             Ok(_) => {}
             Err(e) => tracing::warn!(%space, "a notification could not be read: {e}"),
