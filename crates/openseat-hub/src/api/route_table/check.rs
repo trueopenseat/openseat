@@ -1715,4 +1715,32 @@ mod tests {
         let error = refused.map(|_| ()).unwrap_err().0;
         assert_eq!(error.code, ErrorCode::AccessUnchecked);
     }
+    /// A deployment is told the owner under whom it was allowed, which is the
+    /// one of the row that the check read, not of a later one.
+    #[test]
+    fn a_deployment_carries_the_owner_it_was_allowed_under() {
+        let row = super::super::row_for(&openseat_types::api::deployments::CREATE);
+        let caller = Caller {
+            p: principal(ServerRole::Publisher, None, 0),
+            ctx: Ctx {
+                request_id: String::new(),
+                client: [127, 0, 0, 1].into(),
+                https: false,
+            },
+            token: String::new(),
+            inner: false,
+            row,
+            mark: RowMark::new(row),
+        };
+        let mut space = openseat_store::conformance::space("sales", &caller.p.user);
+        for owner in [
+            Owner::User(caller.p.user.id),
+            Owner::Galaxy(openseat_types::id::GalaxyId::new()),
+        ] {
+            space.owner = owner;
+            let asked = crate::api::asked(&caller, &space);
+            assert_eq!(asked.owner, Some(owner));
+            assert_eq!(asked.client, Some(caller.ctx.client));
+        }
+    }
 }
