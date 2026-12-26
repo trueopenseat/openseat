@@ -7,8 +7,8 @@ use super::{
 use crate::model::{
     AccessRule, AddressAdded, AttemptPolicy, ChangeKind, ChangeState, DeploymentState, DeviceCode,
     DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit, EnvironmentKind, EnvironmentState,
-    Group, Identity, IdentityId, LoginAttempt, LoginReservation, Owner, Principal, SecretChange,
-    ServerRole, SpaceRole,
+    Group, Identity, IdentityId, LOCAL_SOURCE, LoginAttempt, LoginReservation, Owner, Principal,
+    SecretChange, ServerRole, SpaceRole, User,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::event::Event;
@@ -582,6 +582,71 @@ pub async fn groups_of_a_source<S: Store>(store: &S) {
         .await
         .unwrap();
     assert_eq!(store.group(local.id).await.unwrap(), Some(moved));
+}
+
+/// With a user's last identity of a provider go its memberships of that
+/// provider's groups, and no others.
+pub async fn the_last_identity_takes_its_groups<S: Store>(store: &S) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    store.insert_user(&ada).await.unwrap();
+    store.insert_user(&bob).await.unwrap();
+    let mut groups = Vec::new();
+    for (name, source) in [
+        ("analysts", "corp"),
+        ("traders", "corp"),
+        ("partners", "other"),
+        ("local-team", LOCAL_SOURCE),
+    ] {
+        let g = Group {
+            source: source.to_owned(),
+            ..group(name)
+        };
+        store.insert_group(&g).await.unwrap();
+        groups.push(g);
+    }
+    let mut identities = Vec::new();
+    for (owner, provider, subject) in [
+        (&ada, "corp", "ada-1"),
+        (&ada, "corp", "ada-2"),
+        (&ada, "other", "ada-1"),
+        (&bob, "corp", "bob-1"),
+    ] {
+        let identity = Identity {
+            id: IdentityId::new(),
+            created_at: T0,
+            user_id: owner.id,
+            provider: provider.to_owned(),
+            subject: subject.to_owned(),
+        };
+        store.insert_identity(&identity).await.unwrap();
+        identities.push(identity.id);
+    }
+    for g in &groups {
+        for u in [&ada, &bob] {
+            store.add_group_member(g.id, u.id, T0).await.unwrap();
+        }
+    }
+    let names = async |u: &User| {
+        let groups = store.list_groups_of_user(u.id).await.unwrap();
+        groups.into_iter().map(|g| g.name).collect::<Vec<_>>()
+    };
+    const ALL: [&str; 4] = ["analysts", "local-team", "partners", "traders"];
+
+    // An identity that does not exist takes nothing, and neither does one
+    // beside which the provider has another.
+    store.delete_identity(IdentityId::new()).await.unwrap();
+    store.delete_identity(identities[0]).await.unwrap();
+    assert_eq!(names(&ada).await, ALL);
+    // The last one does, although another provider's is left and somebody
+    // else has one of this provider.
+    store.delete_identity(identities[1]).await.unwrap();
+    assert_eq!(names(&ada).await, ["local-team", "partners"]);
+    store.delete_identity(identities[1]).await.unwrap();
+    store.delete_identity(identities[2]).await.unwrap();
+    assert_eq!(names(&ada).await, ["local-team"]);
+    assert!(store.list_identities(ada.id).await.unwrap().is_empty());
+    assert_eq!(names(&bob).await, ALL);
+    assert_eq!(store.list_identities(bob.id).await.unwrap().len(), 1);
 }
 
 /// What is recorded about a provider is recorded once.

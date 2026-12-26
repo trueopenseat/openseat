@@ -1828,6 +1828,62 @@ async fn a_provider_group_with_a_role_not_known_here_is_for_an_administrator() {
         .unwrap();
 }
 
+/// Without its last identity of a provider, an account is in none of the
+/// provider's groups: no later sign-in could take it out of them, and what
+/// they are given later is for whom the provider vouches.
+#[tokio::test]
+async fn an_unlinked_account_leaves_the_providers_groups() {
+    let (w, engineers) = world_with_engineers().await;
+    let RulePrincipal::Group(id) = engineers else {
+        panic!("a group");
+    };
+    let auth = &w.hub.auth;
+    let adm = w.hub.principal(&w.adm).await;
+    let local = w.hub.group("local-team", &[&w.plain]).await;
+    let mut linked = Vec::new();
+    for subject in ["eve", "eve-too"] {
+        let identity = auth
+            .link_identity(&adm, w.plain.id, "corp", subject, false)
+            .await
+            .unwrap();
+        linked.push(identity.id);
+        let signed_in = signs_in_at_corp(&w, subject).await.unwrap();
+        assert_eq!(signed_in.id, w.plain.id);
+    }
+    // Opened by the group alone, and answered from the cache.
+    let lab = w.hub.space("lab", &w.adm, Visibility::Private).await;
+    w.hub.grant(&lab, engineers, SpaceRole::Viewer).await;
+    let signed_in = w.hub.sign_in(&w.plain.name).await;
+    let session = w.hub.content_session(&signed_in, &lab).await;
+    let viewer = auth.cache().session(&session).await.unwrap();
+    let at = w.hub.at(&lab).await;
+    let opens = async || auth.cache().may_open(Visitor::Viewer(&viewer), at).await;
+    assert_eq!(opens().await, AccessDecision::Allow);
+
+    // The provider still vouches by the other identity.
+    auth.unlink_identity(&adm, w.plain.id, linked[0])
+        .await
+        .unwrap();
+    assert!(w.members(id).await.contains(&w.plain.id));
+    assert_eq!(opens().await, AccessDecision::Allow);
+
+    auth.unlink_identity(&adm, w.plain.id, linked[1])
+        .await
+        .unwrap();
+    assert!(!w.members(id).await.contains(&w.plain.id));
+    assert_eq!(w.members(local.id).await, [w.plain.id]);
+    assert_eq!(opens().await, AccessDecision::Deny);
+    let events = w.hub.events.details("user.identity_unlinked");
+    let left: Vec<_> = events.iter().map(|e| e["groups_left"].clone()).collect();
+    let none = serde_json::json!([]);
+    assert_eq!(left, [none, serde_json::json!(["engineers"])]);
+
+    // What the group is given now does not reach the account.
+    let_give(&w, engineers, Gives::ServerRole).await;
+    let held = auth.holdings(w.plain.id).await.unwrap();
+    assert!(!held.power.server.contains(Gives::ServerRole.gained()));
+}
+
 /// Without a map, or with groups that give nothing, a link asks what it
 /// always did. What a group is given later is the provider's to hand out,
 /// and a link that is there already is not asked for again.

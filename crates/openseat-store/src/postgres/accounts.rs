@@ -27,6 +27,10 @@ pub(crate) const LOCK_SESSIONS_OF_USER_TO_DELETE: &str =
     "SELECT id FROM sessions WHERE user_id = $1 ORDER BY id FOR UPDATE";
 /// The guard of a decision that a user owns.
 pub(crate) const LOCK_USER: &str = "SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE";
+/// The guard of `delete_identity`: the user the identity belongs to, who
+/// owns its identities and its memberships.
+pub(crate) const LOCK_USER_OF_IDENTITY: &str = "SELECT 1 FROM users
+    WHERE id = (SELECT user_id FROM identities WHERE id = $1) FOR NO KEY UPDATE";
 /// The guard of `delete_group`.
 pub(crate) const LOCK_GROUP_TO_DELETE: &str = "SELECT 1 FROM groups WHERE id = $1 FOR UPDATE";
 /// The guard of `set_group_members`.
@@ -753,8 +757,27 @@ impl GroupRepo for PgStore {
 
     async fn delete_identity(&self, id: IdentityId) -> StoreResult<()> {
         with_retry!(self, "delete_identity", |tx| {
-            tx.execute(sql("DELETE FROM identities WHERE id = $1").bind(id.to_string()))
+            // Of two removals at once, the second sees what the first left.
+            tx.guard_row(sql(LOCK_USER_OF_IDENTITY).bind(id.to_string()))
                 .await?;
+            let gone = tx
+                .optional(
+                    sql("DELETE FROM identities WHERE id = $1 RETURNING *").bind(id.to_string()),
+                    identity_from,
+                )
+                .await?;
+            if let Some(gone) = gone {
+                tx.execute(
+                    sql("DELETE FROM group_members
+                         WHERE user_id = $1
+                           AND group_id IN (SELECT id FROM groups WHERE source = $2)
+                           AND NOT EXISTS (SELECT 1 FROM identities
+                                           WHERE user_id = $1 AND provider = $2)")
+                    .bind(gone.user_id.to_string())
+                    .bind(&gone.provider),
+                )
+                .await?;
+            }
             Ok(End::Commit(()))
         })
     }

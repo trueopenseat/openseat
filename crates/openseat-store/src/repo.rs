@@ -569,7 +569,10 @@ pub trait GroupRepo: Send + Sync {
         &self,
         user: UserId,
     ) -> impl Future<Output = StoreResult<Vec<Identity>>> + Send;
-    /// Does nothing if the identity does not exist.
+    /// Removes an identity. When it was the user's last of its provider, the
+    /// user's memberships of the groups whose source is that provider go
+    /// with it, in one step: no later sign-in could correct them. Does
+    /// nothing if the identity does not exist.
     fn delete_identity(&self, id: IdentityId) -> impl Future<Output = StoreResult<()>> + Send;
 }
 

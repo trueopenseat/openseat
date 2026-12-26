@@ -211,7 +211,9 @@ sessions or revoke its tokens.
 
 `openseat admin users identities alice` lists what is linked.
 `openseat admin users unlink alice --provider corp --subject 8f2c1d7e`
-removes a link. One identity is linked to one account at most.
+removes a link. With the account's last link to a provider, the account also
+leaves that provider's Hub groups, since no later sign-in could correct them.
+One identity is linked to one account at most.
 
 When every person has moved, set `auth.local = "admin_only"`. Then only an
 account with the `admin` role can sign in with a local password; for every

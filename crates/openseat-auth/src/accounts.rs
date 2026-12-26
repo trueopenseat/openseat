@@ -947,7 +947,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(identity)
     }
 
-    /// Removes a link. Unlinking what is not linked succeeds.
+    /// Removes a link. With the account's last link to a provider, the
+    /// account leaves that provider's groups: nobody vouches for them any
+    /// more. Unlinking what is not linked succeeds.
     pub async fn unlink_identity(
         &self,
         actor: &Principal,
@@ -968,14 +970,28 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
         .await?;
         let identities = store.list_identities(user.id).await.map_err(db)?;
-        let Some(found) = identities.into_iter().find(|i| i.id == identity) else {
+        let Some(found) = identities.iter().find(|i| i.id == identity) else {
             return Ok(());
         };
+        let last = !identities
+            .iter()
+            .any(|i| i.id != found.id && i.provider == found.provider);
+        // For the event only: the store decides by what it has then.
+        let mut left = Vec::new();
+        if last {
+            let groups = store.list_groups_of_user(user.id).await.map_err(db)?;
+            let of_provider = groups.into_iter().filter(|g| g.source == found.provider);
+            left.extend(of_provider.map(|g| g.name));
+        }
         store.delete_identity(found.id).await.map_err(db)?;
+        // Access decided with those groups must not be served from the
+        // cache.
+        self.inner.cache.invalidate_user(user.id);
         self.record(
             self.event_by("user.identity_unlinked", actor)
                 .detail(json!({
                     "user": user.name, "provider": found.provider, "subject": found.subject,
+                    "groups_left": left,
                 })),
         );
         Ok(())

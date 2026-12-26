@@ -660,12 +660,29 @@ impl GroupRepo for SqliteStore {
     }
 
     async fn delete_identity(&self, id: IdentityId) -> StoreResult<()> {
-        execute(
-            sqlx::query("DELETE FROM identities WHERE id = ?").bind(id.to_string()),
-            &self.writer,
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let gone = fetch_opt(
+            sqlx::query("DELETE FROM identities WHERE id = ? RETURNING *").bind(id.to_string()),
+            &mut *tx,
+            identity_from,
         )
         .await?;
-        Ok(())
+        if let Some(gone) = gone {
+            execute(
+                sqlx::query(
+                    "DELETE FROM group_members
+                     WHERE user_id = ?1
+                       AND group_id IN (SELECT id FROM groups WHERE source = ?2)
+                       AND NOT EXISTS (SELECT 1 FROM identities
+                                       WHERE user_id = ?1 AND provider = ?2)",
+                )
+                .bind(gone.user_id.to_string())
+                .bind(&gone.provider),
+                &mut *tx,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(map_error)
     }
 }
 

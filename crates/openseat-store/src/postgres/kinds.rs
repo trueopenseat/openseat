@@ -127,7 +127,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(accounts::LOCK_USER),
     ),
     ("insert_identity", Kind::R, Guard::None),
-    ("delete_identity", Kind::R, Guard::None),
+    (
+        "delete_identity",
+        Kind::O,
+        Guard::First(accounts::LOCK_USER_OF_IDENTITY),
+    ),
     (
         "insert_token",
         Kind::R,

@@ -425,6 +425,8 @@ cases! {
     crud_events => conformance::crud::events,
     crud_groups_and_identities => conformance::crud::groups_and_identities,
     crud_groups_of_a_source => conformance::crud::groups_of_a_source,
+    crud_the_last_identity_takes_its_groups =>
+        conformance::crud::the_last_identity_takes_its_groups,
     crud_provider_records => conformance::crud::provider_records,
     crud_device_codes => conformance::crud::device_codes,
     crud_device_code_starts => conformance::crud::device_code_starts,
@@ -3295,6 +3297,54 @@ async fn the_user_guards_its_groups_from_one_source() {
         } else {
             assert_eq!(of_user.len(), 3);
         }
+    })
+    .await;
+}
+
+/// Two identities of one provider removed at once: the second sees that it
+/// is the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_guards_the_removal_of_its_identities() {
+    both_ways(|store, guarded| async move {
+        let u = user("u");
+        store.insert_user(&u).await.unwrap();
+        let g = Group {
+            source: "ldap".to_owned(),
+            ..group("g")
+        };
+        store.insert_group(&g).await.unwrap();
+        store.add_group_member(g.id, u.id, NOW).await.unwrap();
+        let ids = [IdentityId::new(), IdentityId::new()];
+        for id in ids {
+            let identity = Identity {
+                id,
+                created_at: NOW,
+                user_id: u.id,
+                provider: "ldap".to_owned(),
+                subject: id.to_string(),
+            };
+            store.insert_identity(&identity).await.unwrap();
+        }
+        if !guarded {
+            store.without_guard("delete_identity");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (x, y, waited) = race(
+            &store,
+            "delete_identity",
+            Point::BeforeCommit,
+            async move { a.delete_identity(ids[0]).await },
+            async move { b.delete_identity(ids[1]).await },
+        )
+        .await;
+        x.unwrap();
+        y.unwrap();
+        assert!(store.list_identities(u.id).await.unwrap().is_empty());
+        let left = store.list_groups_of_user(u.id).await.unwrap().len();
+        assert_eq!(waited, guarded);
+        // Without the guard each saw the other's identity, and the
+        // membership stayed.
+        assert_eq!(left, usize::from(!guarded));
     })
     .await;
 }
