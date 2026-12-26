@@ -1986,7 +1986,7 @@ pub async fn create(
                         caller.user_id(),
                         *version,
                         *keep_settings,
-                        &super::asked(&caller, &space.name),
+                        &super::asked(&caller, &space),
                     )
                     .await?;
                 if space.active_version_id == Some(target.id) {

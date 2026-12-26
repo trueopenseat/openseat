@@ -234,6 +234,8 @@ pub(crate) struct Inner<S> {
     pub(crate) may_set_visibility: std::sync::OnceLock<Arc<dyn MaySetVisibility>>,
     /// Asked before an uploaded program goes into service.
     pub(crate) may_deploy_binary: std::sync::OnceLock<Arc<dyn MayDeployBinary>>,
+    /// Whether an account may still deploy to a space.
+    pub(crate) may_deploy: std::sync::OnceLock<Arc<dyn MayDeploy>>,
     /// When a refusal of an uploaded program was last recorded.
     pub(crate) binary_refusals: uploaded::Refusals,
     /// Set once the task that polls followed sources was started.
@@ -338,6 +340,37 @@ pub trait MaySetVisibility: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>>;
 }
 
+/// Whether the account that asked for a deployment may still deploy to the
+/// space, by the permission `space.deploy`. Asked under the space's lock: a
+/// rule or a role may have gone while the content was fetched or while the
+/// deployment waited for another one.
+pub trait MayDeploy: Send + Sync {
+    /// The account's own power now, whatever token it uses. `None` when
+    /// this cannot be answered, which refuses.
+    fn may_deploy(
+        &self,
+        user: UserId,
+        space: SpaceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>>;
+}
+
+/// A check that lets every account deploy: for a deployer used without a
+/// Hub (its tests), set explicitly.
+pub fn allow_deployments() -> Arc<dyn MayDeploy> {
+    struct Every;
+    impl MayDeploy for Every {
+        fn may_deploy(
+            &self,
+            _: UserId,
+            _: SpaceId,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>>
+        {
+            Box::pin(async { Some(true) })
+        }
+    }
+    Arc::new(Every)
+}
+
 /// Deployments, changes and retention for one Hub. Cheap to clone.
 pub struct Deployer<S> {
     pub(crate) inner: Arc<Inner<S>>,
@@ -389,7 +422,12 @@ enum Replaced {
 /// Refuses with `conflict.revision` when the space moved to another owner
 /// since `read`: what was asked for under the former one is not done.
 pub(crate) fn same_owner(read: &Space, now: &Space) -> Result<()> {
-    if now.owner == read.owner {
+    owned_by(read.owner, now)
+}
+
+/// [`same_owner`] for an `owner` that was read before.
+pub(crate) fn owned_by(owner: Owner, now: &Space) -> Result<()> {
+    if now.owner == owner {
         return Ok(());
     }
     Err(Error::new(
@@ -583,6 +621,7 @@ impl<S: Store + 'static> Deployer<S> {
                 may_rebuild: std::sync::OnceLock::new(),
                 may_set_visibility: std::sync::OnceLock::new(),
                 may_deploy_binary: std::sync::OnceLock::new(),
+                may_deploy: std::sync::OnceLock::new(),
                 binary_refusals: uploaded::Refusals::default(),
                 follow_started: std::sync::atomic::AtomicBool::new(false),
                 follow_state: Mutex::new(follower::FollowState::default()),
@@ -660,6 +699,14 @@ impl<S: Store + 'static> Deployer<S> {
     /// deployer used on its own sets [`allow_visibility`] explicitly.
     pub fn set_may_set_visibility(&self, check: Arc<dyn MaySetVisibility>) {
         let _ = self.inner.may_set_visibility.set(check);
+    }
+
+    /// Sets what a deployment asks once it has the space's lock. Only the
+    /// first call counts. The Hub sets it at start; a deployer without one
+    /// refuses every deployment. A deployer used on its own sets
+    /// [`allow_deployments`] explicitly.
+    pub fn set_may_deploy(&self, check: Arc<dyn MayDeploy>) {
+        let _ = self.inner.may_deploy.set(check);
     }
 
     /// Whether `user` may set the visibility of the space to `to` (the

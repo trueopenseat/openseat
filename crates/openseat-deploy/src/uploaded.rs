@@ -10,7 +10,7 @@
 
 use crate::{Deployer, locked};
 use openseat_content::{Origin, Registry};
-use openseat_store::model::{EnvironmentKind, Space, Version};
+use openseat_store::model::{EnvironmentKind, Owner, Space, Version};
 use openseat_store::repo::Store;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
@@ -38,6 +38,12 @@ pub struct Asked {
     pub deploys_binary: bool,
     /// The address the request came from, for the event log.
     pub client: Option<IpAddr>,
+    /// Who owned the space when the account and its credential were asked
+    /// whether they may deploy there. Between that and the space's lock a
+    /// fetch or a wait may take minutes, in which the space may move: what
+    /// was allowed under this owner is not done under another. `None` where
+    /// the owner is the one of the row the deployer reads first.
+    pub owner: Option<Owner>,
 }
 
 impl Asked {
@@ -48,6 +54,7 @@ impl Asked {
             sets_visibility: true,
             deploys_binary: true,
             client: None,
+            owner: None,
         }
     }
 }

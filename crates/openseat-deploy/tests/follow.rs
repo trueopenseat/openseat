@@ -1513,3 +1513,41 @@ async fn a_commit_of_a_space_given_away_is_not_deployed_and_does_not_stop_follow
         assert_eq!(*f.guard.asked.lock().unwrap(), asked, "the guard was asked");
     }
 }
+
+/// The space moves while a commit is fetched: no deployment is made of it
+/// for the new owner, the try does not count, and the next look asks the
+/// guard, which stops following or lets the commit through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_fetched_under_the_former_owner_is_not_deployed() {
+    for stays in [true, false] {
+        let f = following().await;
+        let gown = f.hub.user("gown").await;
+        let analytics = f.hub.galaxy("analytics", gown).await;
+        f.git.point_at(COMMIT_A, good("sales", MAIN_PY));
+        f.git.hold_fetches(true);
+        f.hub.clock.advance(INTERVAL);
+        let report = f.hub.deployer.tick_follow().await.unwrap();
+        assert_eq!(report.fetching, 1);
+        let into = openseat_store::model::MoveTo::Galaxy(analytics);
+        let moved = f.hub.move_space(f.space.id, into, f.hub.user).await;
+        moved.unwrap();
+        f.git.hold_fetches(false);
+        let done = f.hub.deployer.follow_work_done().await;
+        assert!(done.deployed.is_empty(), "{done:?}");
+        assert_eq!(done.failed, 0, "{done:?}");
+        let source = f.source().await;
+        assert!(source.follow && !source.tried_given_up, "{source:?}");
+        assert_eq!(source.tries, 0, "{source:?}");
+        assert!(f.hub.events.kinds("source.follow_failed").is_empty());
+        if !stays {
+            *f.guard.stop.lock().unwrap() = Some(FollowStop::OwnerLostAccess);
+        }
+        let next = f.next_poll().await;
+        if stays {
+            f.deployed(&next).await;
+        } else {
+            assert_eq!(next.stopped.len(), 1, "{next:?}");
+            assert!(next.deployed.is_empty(), "{next:?}");
+        }
+    }
+}

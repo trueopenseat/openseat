@@ -30,6 +30,7 @@ use openseat_types::api::backends::BackendState;
 use openseat_types::api::rebuilds::{RebuildRequest, RebuildSpaceState, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::event::Event;
 use openseat_types::id::{BundleId, InstanceId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{
     ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, Restamped, RunningPlaces,
@@ -616,6 +617,165 @@ async fn a_deployment_goes_on_when_its_space_comes_to_a_galaxy_meanwhile() {
             .create_deployment(ingest.id, bundle, hub.user, false)
             .await
             .unwrap();
+    }
+}
+
+/// What a deployment that is refused once it has the space's lock leaves: a
+/// row that ended with `code`, with its one event, and nothing else.
+async fn ended_before_it_began(hub: &Hub, space: &Space, code: ErrorCode) {
+    let rows = hub.store.list_unfinished_deployments().await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    let rows = hub
+        .store
+        .list_deployments(space.id, None, 100)
+        .await
+        .unwrap();
+    let last = rows.iter().max_by_key(|row| row.id).unwrap();
+    assert_eq!(last.state, DeploymentState::Failed);
+    assert_eq!(last.error_code, Some(code));
+    assert!(last.finished_at.is_some());
+    let id = last.id.to_string();
+    let of_it = |kind: &str| {
+        let events = hub.events.all();
+        let of_it = |e: &&Event| e.kind == kind && e.detail["deployment"] == id;
+        events.iter().filter(of_it).count()
+    };
+    assert_eq!(of_it("deployment.failed"), 1);
+    assert_eq!(of_it("deployment.queued"), 0);
+    let log = hub.deployer.logs().path(last.id);
+    assert!(!log.exists(), "{log:?}");
+}
+
+/// A deployment is allowed under one owner; a fetch from Git or a wait may
+/// come before its row, and until the row is stored nothing refuses a move.
+/// The space moves in between, in either direction: nothing of it runs as
+/// the new owner's, and the new owner deploys on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_allowed_under_the_former_owner_ends_before_it_begins() {
+    for (out, passed) in [(false, true), (true, true), (true, false)] {
+        let hub = Hub::new().await;
+        let gown = hub.user("gown").await;
+        let analytics = hub.galaxy("analytics", gown).await;
+        let sales = service(&hub, "sales").await;
+        let (mut to, mut by) = (MoveTo::Galaxy(analytics), hub.user);
+        if out {
+            hub.move_space(sales.id, to, by).await.unwrap();
+            hub.offer(sales.id, hub.user, gown).await;
+            (to, by) = (MoveTo::Offered(hub.user), gown);
+        }
+        let read = hub.reload(sales.id).await;
+        let project = project("sales", "");
+        let files = fastapi_files(&project, "# two\n");
+        let bundle = hub.upload(sales.id, &files).await;
+        let asked = openseat_deploy::Asked {
+            owner: passed.then_some(read.owner),
+            ..openseat_deploy::Asked::by_the_hub()
+        };
+        hub.store.hold("lock_space", 1);
+        let deployer = hub.deployer.clone();
+        let deploying = tokio::spawn(async move {
+            deployer
+                .create_deployment_from(sales.id, bundle, by, true, None, asked)
+                .await
+        });
+        hub.until("the lock to be asked for", || async {
+            hub.store.held("lock_space") == 1
+        })
+        .await;
+        let moved = hub.move_space(sales.id, to, hub.user).await.unwrap();
+        hub.store.let_go("lock_space");
+        let refused = deploying.await.unwrap().expect_err("deployed");
+        assert_eq!(refused.code, ErrorCode::ConflictRevision, "{refused:?}");
+        ended_before_it_began(&hub, &sales, ErrorCode::ConflictRevision).await;
+        let now = hub.reload(sales.id).await;
+        assert_eq!(now.active_version_id, moved.active_version_id);
+        assert_eq!(now.owner, moved.owner);
+
+        // One that comes after the move is refused before it has a row.
+        if passed {
+            let rows = hub
+                .store
+                .list_deployments(sales.id, None, 100)
+                .await
+                .unwrap();
+            let refused = hub
+                .deployer
+                .create_deployment_from(sales.id, bundle, by, false, None, asked)
+                .await
+                .expect_err("deployed");
+            assert_eq!(refused.code, ErrorCode::ConflictRevision);
+            let after = hub
+                .store
+                .list_deployments(sales.id, None, 100)
+                .await
+                .unwrap();
+            assert_eq!(after, rows);
+            let refused = hub
+                .deployer
+                .activate_version(sales.id, by, 1, false, asked)
+                .await
+                .expect_err("rolled back");
+            assert_eq!(refused.code, ErrorCode::ConflictRevision);
+        }
+        // The space's lock was given back.
+        let begun = hub.begin(sales.id, &files).await;
+        let done = hub.finish(begun.id).await;
+        assert_eq!(done.state, DeploymentState::Succeeded);
+    }
+}
+
+/// What the check of who may still deploy answers, set by a test.
+struct Says(Mutex<Option<bool>>);
+
+impl openseat_deploy::MayDeploy for Says {
+    fn may_deploy(
+        &self,
+        _: UserId,
+        _: SpaceId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<bool>> + Send + '_>> {
+        let answer = *self.0.lock().unwrap();
+        Box::pin(async move { answer })
+    }
+}
+
+/// The rule or the role that let the account deploy goes while its
+/// deployment waits for another one: it ends before it begins. So does one
+/// for which nobody can say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_whose_account_lost_the_right_while_it_waited_ends() {
+    let mut host = Hub::host(openseat_content::Registry::builtin().unwrap()).await;
+    let says = Arc::new(Says(Mutex::new(Some(true))));
+    host.deploy_check = says.clone();
+    let hub = Hub::on(host, config());
+    let sales = service(&hub, "sales").await;
+    for (answer, code) in [
+        (Some(false), ErrorCode::AuthForbidden),
+        (None, ErrorCode::AuthForbidden),
+    ] {
+        *says.0.lock().unwrap() = Some(true);
+        let project = project("sales", "");
+        let first = hub.begin(sales.id, &fastapi_files(&project, "# a\n")).await;
+        let bundle = hub
+            .upload(sales.id, &fastapi_files(&project, "# b\n"))
+            .await;
+        *says.0.lock().unwrap() = answer;
+        let (deployer, user) = (hub.deployer.clone(), hub.user);
+        let waiting = tokio::spawn(async move {
+            deployer
+                .create_deployment(sales.id, bundle, user, true)
+                .await
+        });
+        hub.finish(first.id).await;
+        let served = hub.reload(sales.id).await.active_version_id;
+        hub.until("the one that waits", || async {
+            hub.clock.advance(Duration::from_millis(500));
+            waiting.is_finished()
+        })
+        .await;
+        let refused = waiting.await.unwrap().expect_err("deployed");
+        assert_eq!(refused.code, code, "{refused:?}");
+        ended_before_it_began(&hub, &sales, code).await;
+        assert_eq!(hub.reload(sales.id).await.active_version_id, served);
     }
 }
 

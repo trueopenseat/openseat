@@ -207,6 +207,9 @@ impl<S: Store + 'static> Deployer<S> {
         user: UserId,
         asked: &crate::Asked,
     ) -> Result<()> {
+        if let Some(owner) = asked.owner {
+            crate::owned_by(owner, space)?;
+        }
         if version.not_understood.is_some() {
             return Err(not_understood(version, space.name.as_str()));
         }

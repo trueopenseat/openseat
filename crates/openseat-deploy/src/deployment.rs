@@ -524,7 +524,8 @@ impl<S: Store + 'static> Deployer<S> {
     /// deployment of an upload stops the space's following
     /// (`superseded`). One that following started is created only while
     /// the source is still followed by `user` with this commit as the one
-    /// tried; otherwise `source.changed`.
+    /// tried; otherwise `source.changed`. `owner` is the space's when
+    /// `user` was found to be one that may deploy there.
     pub(crate) async fn create_deployment_with(
         &self,
         space_id: SpaceId,
@@ -533,6 +534,7 @@ impl<S: Store + 'static> Deployer<S> {
         wait: bool,
         source: Option<openseat_store::model::DeploymentSource>,
         trigger: DeploymentTrigger,
+        owner: Owner,
     ) -> Result<Deployment> {
         self.create_deployment_full(
             space_id,
@@ -542,7 +544,10 @@ impl<S: Store + 'static> Deployer<S> {
             source,
             trigger,
             false,
-            Asked::by_the_hub(),
+            Asked {
+                owner: Some(owner),
+                ..Asked::by_the_hub()
+            },
         )
         .await
     }
@@ -594,6 +599,8 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Deployment> {
         let inner = &self.inner;
         let space = self.space_to_run(space_id).await?;
+        let allowed_under = asked.owner.unwrap_or(space.owner);
+        crate::owned_by(allowed_under, &space)?;
         // A held archive is kept for this deployment from its check until
         // the deployment's row names it, also while it waits for the
         // space's lock.
@@ -720,6 +727,11 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) => return Err(e.into()),
             }
         };
+        // From here on nothing moves the space: its row is its lock.
+        if let Err(refused) = self.still_allowed(allowed_under, space_id, user).await {
+            self.end_before_it_begins(row, &refused).await;
+            return Err(refused);
+        }
         // A person's deployment from the source: following does not deploy
         // this commit again unless it fails for a reason that may pass.
         // Noted only once the deployment exists, so that one that is
@@ -3572,6 +3584,66 @@ impl<S: Store + 'static> Deployer<S> {
         inner.logs.close(row.id);
         inner.jobs.wake.notify_one();
         written
+    }
+
+    /// Whether a deployment that has the space's lock may begin: the space
+    /// has the owner it was allowed under, and the account may still deploy
+    /// there. The deployment was allowed before a fetch or a wait of any
+    /// length, in which the space may move and a rule may go.
+    async fn still_allowed(&self, owner: Owner, space: SpaceId, user: UserId) -> Result<()> {
+        let now = self.space_to_run(space).await?;
+        crate::owned_by(owner, &now)?;
+        let answer = match self.inner.may_deploy.get() {
+            Some(check) => check.may_deploy(user, space).await,
+            None => None,
+        };
+        match answer {
+            Some(true) => Ok(()),
+            Some(false) => Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "the account that asked for this deployment lost the permission `space.deploy` \
+                 in the space before the deployment began. Ask an administrator of the space for \
+                 a role that has it",
+            )),
+            None => Err(Error::new(
+                ErrorCode::AuthForbidden,
+                "the Hub could not find out whether the account that asked for this deployment \
+                 may still deploy to the space. Try again",
+            )),
+        }
+    }
+
+    /// Ends a deployment that has the space's lock and is refused before
+    /// its log is opened and its task started: the lock is given back, and
+    /// the one event of its end says why. It is no failed try of a followed
+    /// commit. A row that cannot be ended here is one that nothing drives,
+    /// which the housekeeping ends.
+    async fn end_before_it_begins(&self, row: Deployment, why: &Error) {
+        let expected = row.state;
+        let mut last = row;
+        last.state = DeploymentState::Failed;
+        last.error_code = Some(why.code);
+        last.fault = Some(why.fault);
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        let ended = match self.store_deployment_end(&last, expected, None).await {
+            Ok(()) => {
+                let detail = json!({ "deployment": last.id.to_string(), "message": why.message });
+                let user = Some(last.user_id);
+                self.store_end_event(&last, "deployment.failed", user, Some(why.code), detail)
+                    .await
+                    .map(|_| ())
+            }
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = ended {
+            tracing::warn!(
+                deployment = %last.id,
+                "the end of a refused deployment could not be written; it is written later: {}",
+                e.message
+            );
+        }
+        self.inner.jobs.wake.notify_one();
     }
 
     async fn mark_interrupted(&self, row: Deployment) -> Result<bool> {

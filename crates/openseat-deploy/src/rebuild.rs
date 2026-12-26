@@ -1369,7 +1369,10 @@ impl<S: Store + 'static> Deployer<S> {
                     DeploymentTrigger::Rebuild,
                     true,
                     // As above: the plan asks the account alone.
-                    Asked::by_the_hub(),
+                    Asked {
+                        owner: Some(space.owner),
+                        ..Asked::by_the_hub()
+                    },
                 )
                 .await;
             // The space was looked at before the deployment was made, and

@@ -49,7 +49,7 @@
 
 use crate::Deployer;
 use crate::locked;
-use openseat_store::model::{Deployment, DeploymentSource, Millis, Source};
+use openseat_store::model::{Deployment, DeploymentSource, Millis, Owner, Source, Space};
 use openseat_store::repo::Store;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::sources::FollowStop;
@@ -301,6 +301,11 @@ impl<S: Store + 'static> Deployer<S> {
         if self.deployment_in_progress(space).await? {
             return Ok(());
         }
+        // Read before the guard is asked: what it allows is allowed under
+        // this owner. A deleted space is not followed.
+        let Some(Space { owner, .. }) = store.space(space).await? else {
+            return Ok(());
+        };
         let wanted = followed(&source);
         let now = self.now();
         if let Some(reason) = parts.guard.owner_can_deploy(&wanted, now).await? {
@@ -427,7 +432,7 @@ impl<S: Store + 'static> Deployer<S> {
         tokio::spawn(async move {
             let deployer = fetching.deployer.clone();
             match deployer
-                .deploy_followed(&parts, &source, &tried, &commit)
+                .deploy_followed(&parts, &source, &tried, &commit, owner)
                 .await
             {
                 Ok(Some(id)) => fetching.report.deployed.push(id),
@@ -449,7 +454,9 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Fetches the commit and creates its deployment. `None` when no
     /// deployment was made because following changed meanwhile, or a
-    /// deployment of the space started; the try is then taken back.
+    /// deployment of the space started, or because the space moved or the
+    /// account lost the right to deploy; the try is then taken back, and the
+    /// next look asks the guard.
     /// `before` is the source as it was before the try, `tried` as the
     /// try left it.
     async fn deploy_followed(
@@ -458,6 +465,7 @@ impl<S: Store + 'static> Deployer<S> {
         before: &Source,
         tried: &Source,
         commit: &str,
+        owner: Owner,
     ) -> Result<Option<DeploymentId>> {
         let not_made = |e: &Error| {
             matches!(
@@ -488,11 +496,18 @@ impl<S: Store + 'static> Deployer<S> {
                     commit: commit.to_owned(),
                 }),
                 DeploymentTrigger::Follow,
+                owner,
             )
             .await;
         let outcome = match made {
             Ok(row) => return Ok(Some(row.id)),
-            Err(e) if not_made(&e) => {
+            Err(e)
+                if not_made(&e)
+                    || matches!(
+                        e.code,
+                        ErrorCode::ConflictRevision | ErrorCode::AuthForbidden
+                    ) =>
+            {
                 self.undo_try(before, tried).await;
                 Ok(None)
             }

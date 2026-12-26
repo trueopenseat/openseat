@@ -328,19 +328,28 @@ impl Caller {
 /// Every [`openseat_deploy::Asked`] of the Hub is made here. What the
 /// account may do is asked besides, by the checks of
 /// `crate::safeguards::connect_deployer`.
-pub fn asked(caller: &Caller, space: &openseat_types::id::SpaceName) -> openseat_deploy::Asked {
+///
+/// `space` is the row the caller was allowed on: the deployer does nothing
+/// under another owner than its.
+pub fn asked(caller: &Caller, space: &openseat_store::model::Space) -> openseat_deploy::Asked {
     openseat_deploy::Asked {
+        deploys_binary: deploys_binary(caller, &space.name),
         // What the project file's visibility gives, only a credential that
         // may give it (AC-18).
-        sets_visibility: caller.p.may_set_who_opens(space),
-        // An uploaded program, only a credential that covers it (RS-38).
-        deploys_binary: caller
-            .p
-            .grant()
-            .covers(Some(space))
-            .contains(openseat_types::permissions::Perm::SpaceDeployBinary),
+        sets_visibility: caller.p.may_set_who_opens(&space.name),
         client: Some(caller.ctx.client),
+        owner: Some(space.owner),
     }
+}
+
+/// Whether the credential covers `space.deploy_binary` in the space: only
+/// such a one puts an uploaded program into service (RS-38).
+pub fn deploys_binary(caller: &Caller, space: &openseat_types::id::SpaceName) -> bool {
+    caller
+        .p
+        .grant()
+        .covers(Some(space))
+        .contains(openseat_types::permissions::Perm::SpaceDeployBinary)
 }
 
 pub fn ctx_of(parts: &Parts) -> Ctx {

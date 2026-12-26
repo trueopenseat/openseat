@@ -964,6 +964,9 @@ pub fn connect_deployer(app: &Arc<App>) {
     app.deployer.set_may_deploy_binary(Arc::new(BinaryCheck {
         app: Arc::downgrade(app),
     }));
+    app.deployer.set_may_deploy(Arc::new(DeployCheck {
+        app: Arc::downgrade(app),
+    }));
 }
 
 /// Whether the account that deploys may set the space's visibility, by the
@@ -1060,6 +1063,27 @@ impl openseat_deploy::MayDeployBinary for BinaryCheck {
             // A Hub that is going away cannot say.
             let app = self.app.upgrade()?;
             binary_may(app.auth.user_permissions_now(user, Some(space)).await)
+        })
+    }
+}
+
+/// Whether an account may still deploy to a space: it is enabled and its
+/// roles give it `space.deploy` there now, directly or through a group.
+struct DeployCheck {
+    app: std::sync::Weak<App>,
+}
+
+impl openseat_deploy::MayDeploy for DeployCheck {
+    fn may_deploy(
+        &self,
+        user: openseat_types::id::UserId,
+        space: openseat_types::id::SpaceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>> {
+        Box::pin(async move {
+            // A Hub that is going away cannot say.
+            let app = self.app.upgrade()?;
+            let held = app.auth.user_permissions_now(user, Some(space)).await;
+            Some(binary_may(held)? != openseat_deploy::BinaryMay::NoDeploy)
         })
     }
 }
