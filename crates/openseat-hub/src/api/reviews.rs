@@ -1290,7 +1290,13 @@ async fn access_stored(
         wanted.push((principal, role));
     }
     app.auth
-        .check_access(&caller.p.as_the_person(), space.id, visibility, &wanted)
+        .check_access(
+            &caller.p.as_the_person(),
+            space.id,
+            visibility,
+            &wanted,
+            &[],
+        )
         .await?;
     Ok(Stored::Access {
         visibility,

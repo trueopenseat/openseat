@@ -1,27 +1,34 @@
 //! The acts on galaxies and on galaxy roles: who may do each, what is
 //! refused and in which words, and that a refusal writes nothing.
 
+use crate::access::{self, SpaceAccess};
 use crate::admin::UserChange;
 use crate::dashboard_tests::token_for;
 use crate::galaxies::{NewGalaxy, Ownerless};
 use crate::galaxy_tests::{World, invalid_answer, world, world_on};
+use crate::recipients::StoreRecipients;
 use crate::roles::{NewRole, RoleChange};
 use crate::testing::{addr, config, hub, hub_with};
 use crate::token::NewToken;
 use crate::{GalaxyRoleChange, NewGalaxyRole, Principal};
 use openseat_store::model::{
-    Galaxy, GalaxyMember, Group, Principal as RulePrincipal, ServerRole, SpaceRole, User,
+    AccessRule, Galaxy, GalaxyMember, Group, MoveTo, Principal as RulePrincipal, RolePerms,
+    ServerRole, Space, SpaceOffer, SpaceRole, User,
 };
-use openseat_store::repo::{AccessRepo, GalaxyRepo, GroupRepo, RoleRepo};
+use openseat_store::repo::{AccessRepo, GalaxyRepo, GroupRepo, RoleRepo, SpaceRepo, UserRepo};
 use openseat_store::testing_faults::Faulty;
 use openseat_store::testing_galaxies;
 use openseat_types::api::galaxies::PutBounds;
 use openseat_types::api::tokens::ScopeEntry;
-use openseat_types::id::{ContentSessionId, GalaxyId, UserId};
-use openseat_types::permissions::RoleKind;
-use openseat_types::ports::{AccessDecision, Credential, SessionScope, Viewer, Visitor};
+use openseat_types::id::{ContentSessionId, GalaxyId, SpaceId, UserId};
+use openseat_types::mail::MailRole;
+use openseat_types::permissions::{Perm, PermSet, RoleKind};
+use openseat_types::ports::{
+    AccessDecision, Credential, Recipients, SessionScope, Viewer, Visitor,
+};
 use openseat_types::project::Visibility;
 use openseat_types::{ErrorCode, Result};
+use std::sync::Arc;
 
 /// Waits until the store holds a call of the method.
 async fn is_held(store: &Faulty, method: &str) {
@@ -1507,4 +1514,501 @@ async fn a_stale_member_does_not_reach_the_store() {
     };
     assert_eq!(code(answer), Err(ErrorCode::ConflictRevision));
     assert_eq!((store.held(PUT), store.calls(PUT)), (0, 0));
+}
+
+// ------------------------------------------- spaces that a galaxy owns ----
+
+impl World {
+    /// An account with a role in `analytics`.
+    async fn person(&self, name: &str, server: ServerRole, role: Option<&str>) -> User {
+        let made = self.hub.user(name, server).await;
+        if role.is_some() {
+            self.member(self.analytics, user(&made), role).await;
+        }
+        made
+    }
+
+    /// A private space of `analytics` that this member made, as the act
+    /// stores it: with a rule of the creator that is bound to the galaxy.
+    async fn made_by(&self, name: &str, creator: &User) -> Space {
+        let space = Space {
+            id: SpaceId::new(),
+            name: name.parse().unwrap(),
+            revision: 1,
+            ..self.ingest.clone()
+        };
+        let store = &self.hub.store;
+        store
+            .insert_space_in_galaxy(&space, creator.id)
+            .await
+            .unwrap();
+        self.space_now(space.id).await
+    }
+
+    async fn space_now(&self, id: SpaceId) -> Space {
+        self.hub.store.space(id).await.unwrap().unwrap()
+    }
+
+    async fn rules_of(&self, id: SpaceId) -> Vec<AccessRule> {
+        self.hub.store.list_access_rules(id).await.unwrap()
+    }
+
+    /// Saves the access list on the revision stored now.
+    async fn save(
+        &self,
+        actor: &Principal,
+        id: SpaceId,
+        visibility: Visibility,
+        rules: &[(RulePrincipal, SpaceRole)],
+        end_bound: &[RulePrincipal],
+    ) -> Result<Space> {
+        let now = self.space_now(id).await.revision;
+        let auth = &self.hub.auth;
+        auth.set_access(actor, id, now, visibility, rules, end_bound)
+            .await
+    }
+
+    /// What the account holds in the space now, read from the store.
+    async fn holds_here(&self, who: &User, id: SpaceId) -> PermSet {
+        let rules = self.rules_of(id).await;
+        let space = self.space_now(id).await;
+        let subject = self.hub.principal(who).await.subject();
+        access::space_permissions(&subject, &SpaceAccess::of(&space, &rules))
+    }
+
+    /// Gives the account an address that mail may go to.
+    async fn takes_mail(&self, who: &User) {
+        let mut row = self.row(who).await;
+        row.email = Some(format!("{}@example.org", who.name));
+        row.email_verified = true;
+        self.hub.store.update_user(&row).await.unwrap();
+    }
+}
+
+/// GX-16, DL-12: who leaves the galaxy has no access by the rule of a space
+/// they made, whoever saved the access list since.
+#[tokio::test]
+async fn saving_the_access_list_keeps_a_rule_bound() {
+    let w = world().await;
+    let (g, viewer) = (w.analytics, SpaceRole::Viewer);
+    let collaborator = SpaceRole::Collaborator;
+    let gpub = w
+        .person("gpub", ServerRole::Publisher, Some("publisher"))
+        .await;
+    let id = w.made_by("report", &gpub).await.id;
+    let gown = w.hub.principal(&w.gown).await;
+    let (creator, other) = (user(&gpub), user(&w.plain));
+    let bound_now = async || {
+        let rules = w.rules_of(id).await;
+        let of_creator: Vec<_> = rules.iter().filter(|r| r.principal == creator).collect();
+        assert!(of_creator.len() < 2);
+        of_creator.first().map(|r| r.galaxy_bound)
+    };
+    let deploys = async || w.holds_here(&gpub, id).await.contains(Perm::SpaceDeploy);
+    assert!(deploys().await);
+
+    // A list that does not name the creator, as an older client sends it.
+    let open = Visibility::AllUsers;
+    let saved = w.save(&gown, id, open, &[(other, viewer)], &[]).await;
+    assert_eq!(saved.unwrap().visibility, open);
+    assert_eq!(bound_now().await, Some(true));
+    assert_eq!(w.rules_of(id).await.len(), 2);
+    assert!(deploys().await);
+    // The event tells what stayed beside the list.
+    let events = w.hub.events.details("access.changed");
+    assert_eq!(events[0]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        events[0]["galaxy_bound"][0]["user_id"],
+        gpub.id.to_string(),
+        "{events:?}"
+    );
+    assert_eq!(events[0]["end_bound"], serde_json::Value::Null);
+
+    // The creator leaves the galaxy; saving brings nothing back.
+    let private = Visibility::Private;
+    w.remove(&gown, g, creator).await.unwrap();
+    assert!(!deploys().await);
+    let saved = w.save(&gown, id, private, &[(other, viewer)], &[]).await;
+    saved.unwrap();
+    assert_eq!(bound_now().await, Some(true));
+    assert!(w.holds_here(&gpub, id).await.is_empty());
+
+    // It ends when it is asked to, and the other rule stays.
+    let ended = w
+        .save(&gown, id, private, &[(other, viewer)], &[creator])
+        .await;
+    ended.unwrap();
+    assert_eq!(bound_now().await, None);
+    assert_eq!(w.rules_of(id).await.len(), 1);
+    let events = w.hub.events.details("access.changed");
+    assert_eq!(events[2]["end_bound"][0]["user_id"], gpub.id.to_string());
+    assert_eq!(events[2]["galaxy_bound"], serde_json::Value::Null);
+    w.put(&gown, g, creator, "publisher").await.unwrap();
+    assert!(!deploys().await);
+
+    // Named in the list, the rule is the account's own from then on.
+    let id = w.made_by("weekly", &gpub).await.id;
+    let named = [(creator, collaborator)];
+    w.save(&gown, id, private, &named, &[]).await.unwrap();
+    let rules = w.rules_of(id).await;
+    assert_eq!(rules.len(), 1);
+    assert!(!rules[0].galaxy_bound);
+    w.remove(&gown, g, creator).await.unwrap();
+    let held = w.holds_here(&gpub, id).await;
+    assert!(held.contains(Perm::SpaceDeploy));
+}
+
+/// AC-18 for a rule that is bound: ending it is taking a rule away, and
+/// naming its account gives a rule that counts outside the galaxy, with the
+/// same role too.
+#[tokio::test]
+async fn a_bound_rule_is_ended_and_unbound_by_who_holds_its_role() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let adm = w.hub.principal(&w.adm).await;
+    let gpub = w
+        .person("gpub", ServerRole::Publisher, Some("publisher"))
+        .await;
+    let id = w.made_by("report", &gpub).await.id;
+    // Decides who opens the space, and does not deploy to it.
+    let keeper = role_of(RoleKind::Space, "keeper", &[], None);
+    let viewer = w.hub.store.role(RoleKind::Space, "viewer").await.unwrap();
+    let RolePerms::Set(viewer) = viewer.unwrap().permissions else {
+        panic!("the viewer role holds a set");
+    };
+    let mut perms: Vec<String> = viewer.iter().map(|p| p.to_string()).collect();
+    perms.push("space.access.manage".to_owned());
+    let keeper = NewRole {
+        permissions: perms,
+        ..keeper
+    };
+    let keeper = auth.create_role(&adm, keeper).await.unwrap();
+    let keeper = SpaceRole::parse(&keeper.key).unwrap();
+    let mine = (user(&w.plain), keeper);
+    let private = Visibility::Private;
+    w.save(&adm, id, private, &[mine], &[]).await.unwrap();
+    let actor = w.hub.principal(&w.plain).await;
+    let creator = user(&gpub);
+    let before = (w.space_now(id).await, w.rules_of(id).await);
+
+    let refused = async |rules: &[(RulePrincipal, SpaceRole)], end: &[RulePrincipal]| {
+        let checked = auth.check_access(&actor, id, private, rules, end).await;
+        assert_eq!(code(checked), Err(ErrorCode::RoleNotHeld), "{rules:?}");
+        let saved = w.save(&actor, id, private, rules, end).await;
+        assert_eq!(code(saved), Err(ErrorCode::RoleNotHeld), "{rules:?}");
+        assert_eq!((w.space_now(id).await, w.rules_of(id).await), before);
+    };
+    refused(&[mine], &[creator]).await;
+    refused(&[mine, (creator, SpaceRole::Collaborator)], &[]).await;
+    refused(&[mine, (creator, SpaceRole::Viewer)], &[]).await;
+    refused(&[mine, (creator, SpaceRole::Viewer)], &[creator]).await;
+    // Also when the rule gives nothing, as its account left the galaxy.
+    let gown = w.hub.principal(&w.gown).await;
+    w.remove(&gown, w.analytics, creator).await.unwrap();
+    refused(&[mine, (creator, SpaceRole::Collaborator)], &[]).await;
+    refused(&[mine], &[creator]).await;
+    // What leaves the rule alone is the keeper's to do.
+    let saved = w.save(&actor, id, Visibility::AllUsers, &[mine], &[]).await;
+    saved.unwrap();
+    assert!(w.rules_of(id).await.iter().any(|r| r.galaxy_bound));
+    // To end the rule of an account that has none changes nothing.
+    let none = [user(&w.gmem), RulePrincipal::User(UserId::new())];
+    let saved = w
+        .save(&actor, id, Visibility::AllUsers, &[mine], &none)
+        .await;
+    saved.unwrap();
+    assert_eq!(w.rules_of(id).await, before.1);
+    // Who holds the role ends it.
+    w.save(&gown, id, private, &[mine], &[creator])
+        .await
+        .unwrap();
+    assert_eq!(w.rules_of(id).await.len(), 1);
+}
+
+/// GX-17, GX-18: what each move asks of who starts it.
+#[tokio::test]
+async fn who_may_move_a_space() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let owner = w
+        .person("pub-owner", ServerRole::Publisher, Some("publisher"))
+        .await;
+    let gpub = w
+        .person("gpub", ServerRole::Publisher, Some("publisher"))
+        .await;
+    let vwr = w.person("vwr", ServerRole::Viewer, None).await;
+    let sales = w.hub.space("sales", &owner, Visibility::Private).await;
+    let analytics = w.galaxy(w.analytics).await;
+    let finance = w.galaxy(w.finance).await;
+    let owner = w.hub.principal(&owner).await;
+    let adopt = async |actor: &Principal, galaxy: &Galaxy, space: &Space| {
+        code(auth.may_adopt(actor, galaxy, space).await)
+    };
+    let forbidden = Err(ErrorCode::AuthForbidden);
+
+    // In: the owner, and an administrator.
+    let adm = w.hub.principal(&w.adm).await;
+    assert_eq!(adopt(&owner, &analytics, &sales).await, Ok(()));
+    assert_eq!(adopt(&adm, &analytics, &sales).await, Ok(()));
+    // One half of what it needs, and the other.
+    let gpub = w.hub.principal(&gpub).await;
+    let unseen = Err(ErrorCode::RequestNotFound);
+    assert_eq!(adopt(&gpub, &analytics, &sales).await, unseen);
+    let open = w.hub.space("open", &w.gmem, Visibility::AllUsers).await;
+    w.hub
+        .grant(&open, user(&gpub.user), SpaceRole::Collaborator)
+        .await;
+    assert_eq!(adopt(&gpub, &analytics, &open).await, forbidden);
+    let gmem = w.hub.principal(&w.gmem).await;
+    assert_eq!(adopt(&gmem, &analytics, &open).await, forbidden);
+    let no_galaxy = Err(ErrorCode::GalaxyNotFound);
+    assert_eq!(adopt(&owner, &finance, &sales).await, no_galaxy);
+    // A token for the one space covers nothing in a galaxy; one that deploys
+    // everywhere covers both halves.
+    let token = scoped(&owner, &["deploy:sales"]);
+    assert_eq!(adopt(&token, &analytics, &sales).await, forbidden);
+    let token = scoped(&owner, &["deploy"]);
+    assert_eq!(adopt(&token, &analytics, &sales).await, Ok(()));
+    // A space that has moved.
+    let to = MoveTo::Galaxy(w.analytics);
+    let moved = w.hub.store.move_space(sales.id, 1, to, w.hub.now()).await;
+    let sales = moved.unwrap().space;
+    let again = auth.may_adopt(&adm, &analytics, &sales).await.unwrap_err();
+    assert_eq!(again.code, ErrorCode::SpaceGalaxyOwned);
+    assert!(again.message.contains("moved out of it first"), "{again}");
+
+    // Out: an administrator of the galaxy offers.
+    let gadm = w.hub.principal(&w.gadm).await;
+    let offer = async |actor: &Principal, space: &Space| code(auth.may_offer(actor, space).await);
+    assert_eq!(offer(&gadm, &sales).await, Ok(()));
+    assert_eq!(offer(&gpub, &sales).await, forbidden);
+    assert_eq!(
+        offer(&scoped(&gadm, &["deploy:sales"]), &sales).await,
+        forbidden
+    );
+    let plain = w.hub.principal(&w.plain).await;
+    assert_eq!(offer(&plain, &sales).await, unseen);
+    let not_in = Err(ErrorCode::GalaxySpaceNotIn);
+    assert_eq!(offer(&adm, &open).await, not_in);
+
+    // The account it names accepts, if it may own a space.
+    let now = w.hub.now();
+    let to = |who: &User| SpaceOffer {
+        space_id: sales.id,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        to_user: who.id,
+        by_user: w.gadm.id,
+        expires_at: now + 1000,
+    };
+    let accept =
+        async |actor: &Principal, offer: &SpaceOffer| code(auth.may_accept(actor, offer).await);
+    assert_eq!(accept(&plain, &to(&w.plain)).await, Ok(()));
+    let vwr_too = w.hub.principal(&vwr).await;
+    assert_eq!(accept(&vwr_too, &to(&vwr)).await, forbidden);
+    let token = scoped(&plain, &["deploy:sales"]);
+    assert_eq!(accept(&token, &to(&w.plain)).await, forbidden);
+    // Nobody else learns of it, an administrator and who made it included,
+    // whether they may own a space or not, and when it is past its time.
+    let unknown = Err(ErrorCode::OfferNotFound);
+    for other in [&adm, &gadm, &vwr_too] {
+        assert_eq!(accept(other, &to(&w.plain)).await, unknown);
+    }
+    let offered = to(&w.plain);
+    w.hub.store.put_offer(&offered).await.unwrap();
+    w.hub.clock.advance(999);
+    assert_eq!(accept(&plain, &offered).await, Ok(()));
+    w.hub.clock.advance(1);
+    assert_eq!(accept(&plain, &offered).await, Err(ErrorCode::OfferExpired));
+    assert_eq!(accept(&adm, &offered).await, unknown);
+}
+
+/// AC-18 for the moves: a galaxy's owners hold everything in its spaces, and
+/// so does the account that takes a space. Who gives a space away holds
+/// everything in it.
+#[tokio::test]
+async fn a_move_gives_no_more_than_its_actor_holds() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let adm = w.hub.principal(&w.adm).await;
+    let not_held = Err(ErrorCode::RoleNotHeld);
+    // May delete another's space, and owns the galaxy it would go to.
+    let cleaner = role_of(
+        RoleKind::Space,
+        "cleaner",
+        &["space.open", "space.delete"],
+        None,
+    );
+    let cleaner = auth.create_role(&adm, cleaner).await.unwrap();
+    let sales = w.hub.space("sales", &w.plain, Visibility::Private).await;
+    let cleaner = SpaceRole::parse(&cleaner.key).unwrap();
+    w.hub.grant(&sales, user(&w.gown), cleaner).await;
+    let gown = w.hub.principal(&w.gown).await;
+    let galaxy = w.galaxy(w.analytics).await;
+    let answer = auth.may_adopt(&gown, &galaxy, &sales).await;
+    assert_eq!(code(answer), not_held);
+    // A co-owner holds all there is.
+    w.hub.grant(&sales, user(&w.gown), SpaceRole::Owner).await;
+    auth.may_adopt(&gown, &galaxy, &sales).await.unwrap();
+
+    // May offer spaces and holds nothing in them.
+    let door = ["galaxy.open", "galaxy.spaces.transfer"];
+    auth.create_galaxy_role(&adm, galaxy_role("mover", &door, Some("viewer")))
+        .await
+        .unwrap();
+    w.put(&adm, w.analytics, user(&w.gmem), "mover")
+        .await
+        .unwrap();
+    let mover = w.hub.principal(&w.gmem).await;
+    assert_eq!(code(auth.may_offer(&mover, &w.ingest).await), not_held);
+    assert_eq!(w.hub.events.count("role.denied"), 2);
+}
+
+/// A dashboard token whose person has not signed in lately moves nothing.
+#[tokio::test]
+async fn a_move_needs_a_fresh_sign_in() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let own = w.hub.space("own", &w.adm, Visibility::Private).await;
+    w.member(w.analytics, user(&w.adm), Some("owner")).await;
+    let galaxy = w.galaxy(w.analytics).await;
+    let (_, issued) = token_for(&w.hub, "adm").await;
+    let from = Some(addr("192.0.2.1"));
+    let actor = auth.authenticate_bearer(&issued.value, from).await.unwrap();
+    w.hub.clock.advance(crate::dashboard::FRESH_SIGN_IN + 1);
+    let stale = Err(ErrorCode::AuthRecentSigninRequired);
+    assert_eq!(code(auth.may_adopt(&actor, &galaxy, &own).await), stale);
+    for space in [&w.ingest, &own] {
+        assert_eq!(code(auth.may_offer(&actor, space).await), stale);
+    }
+}
+
+/// GX-60: no space is moved in while an older node is alive.
+#[tokio::test]
+async fn an_older_node_stops_a_move_in() {
+    let w = world().await;
+    let own = w.hub.space("own", &w.gown, Visibility::Private).await;
+    let galaxy = w.galaxy(w.analytics).await;
+    let gown = w.hub.principal(&w.gown).await;
+    let auth = &w.hub.auth;
+    auth.may_adopt(&gown, &galaxy, &own).await.unwrap();
+    w.hub.member_of_release(1).await;
+    let answer = auth.may_adopt(&gown, &galaxy, &own).await;
+    assert_eq!(code(answer), Err(ErrorCode::GalaxyClusterMixed));
+}
+
+/// GX-21: `owner` is the direct owners of the galaxy; its other direct
+/// members are listed by their space role, as if a rule named them.
+#[tokio::test]
+async fn the_mail_lists_with_a_galaxy() {
+    let w = world().await;
+    let g = w.analytics;
+    let gpub = w
+        .person("gpub", ServerRole::Publisher, Some("publisher"))
+        .await;
+    let second = w.person("two", ServerRole::Publisher, Some("owner")).await;
+    // A galaxy admin whose server role reaches no more than a viewer.
+    let vwr = w.person("vwr", ServerRole::Viewer, Some("admin")).await;
+    let reader = w.person("reader", ServerRole::Publisher, None).await;
+    let tim = w.person("tim", ServerRole::Publisher, None).await;
+    let tom = w.person("tom", ServerRole::Publisher, None).await;
+    let all = [
+        &w.adm, &w.gown, &w.gadm, &w.gmem, &w.plain, &gpub, &second, &vwr, &reader, &tim, &tom,
+    ];
+    for who in all {
+        w.takes_mail(who).await;
+    }
+    // The group holds more than `gmem` does and puts nobody on a list, not
+    // `gmem` on another one.
+    let team = w.hub.group("team", &[&tim, &tom, &w.gmem]).await;
+    w.member(g, RulePrincipal::Group(team.id), Some("admin"))
+        .await;
+    w.member(w.finance, user(&reader), Some("owner")).await;
+
+    let id = w.made_by("report", &gpub).await.id;
+    let gown = w.hub.principal(&w.gown).await;
+    // `tom` made one too, and is a member by the group: the rule counts.
+    let toms = w.made_by("weekly", &tom).await.id;
+    let (viewer, collaborator) = (SpaceRole::Viewer, SpaceRole::Collaborator);
+    // A bound rule of a member by the group gives its own role, not what the
+    // group holds in the galaxy.
+    let named = [(user(&tim), viewer)];
+    let saved = w.save(&gown, toms, Visibility::Private, &named, &[]).await;
+    saved.unwrap();
+    testing_galaxies::bind_rule(&w.hub.store, toms, user(&tim))
+        .await
+        .unwrap();
+    let leads = w.hub.group("leads", &[&second]).await;
+    let rules = [
+        (user(&w.plain), collaborator),
+        (user(&reader), viewer),
+        // An owner stays on the one list, named by itself and in a group.
+        (user(&w.gown), collaborator),
+        (RulePrincipal::Group(leads.id), collaborator),
+    ];
+    let saved = w.save(&gown, id, Visibility::AllUsers, &rules, &[]).await;
+    saved.unwrap();
+
+    let store = Faulty::new(w.hub.store.clone());
+    let recipients = StoreRecipients::new(Arc::new(store.clone()));
+    let listed = async |space, role| {
+        let found = recipients.resolve(space, role).await.unwrap();
+        let names = found.iter().map(|r| r.address.local().to_owned());
+        names.collect::<Vec<_>>()
+    };
+    use MailRole::{Collaborators, Owner as Owners, Viewers};
+    assert_eq!(listed(id, Owners).await, ["gown", "two"]);
+    let deploy = ["gadm", "gpub", "pub-plain"];
+    assert_eq!(listed(id, Collaborators).await, deploy);
+    assert_eq!(listed(id, Viewers).await, ["gmem", "reader", "vwr"]);
+    assert_eq!(listed(toms, Owners).await, ["gown", "two"]);
+    assert_eq!(listed(toms, Collaborators).await, ["gadm", "tom"]);
+    assert_eq!(listed(toms, Viewers).await, ["gmem", "gpub", "tim", "vwr"]);
+
+    // An owner who is disabled, and a creator who left.
+    let mut off = w.row(&second).await;
+    off.disabled = true;
+    w.hub.store.update_user(&off).await.unwrap();
+    assert_eq!(listed(id, Owners).await, ["gown"]);
+    w.member(g, user(&gpub), None).await;
+    assert_eq!(listed(id, Collaborators).await, ["gadm", "pub-plain"]);
+    assert_eq!(listed(id, Viewers).await, ["gmem", "reader", "vwr"]);
+}
+
+/// The lists of a galaxy with many members ask the store no more often than
+/// those of one with few.
+#[tokio::test]
+async fn a_mail_list_asks_the_store_as_often_for_many_as_for_few() {
+    let w = world().await;
+    let store = Faulty::new(w.hub.store.clone());
+    let recipients = StoreRecipients::new(Arc::new(store.clone()));
+    let methods = [
+        "user",
+        "list_users",
+        "galaxy_members",
+        "list_group_members",
+        "list_groups_of_user",
+        "galaxy_roles_of_user",
+    ];
+    let asked = async || {
+        let count = || methods.map(|method| store.calls(method));
+        let before = count();
+        for role in [MailRole::Owner, MailRole::Collaborators, MailRole::Viewers] {
+            recipients.resolve(w.ingest.id, role).await.unwrap();
+        }
+        let now = count();
+        std::array::from_fn::<_, 6, _>(|i| now[i] - before[i])
+    };
+    let few = asked().await;
+    assert!(few[2] > 0, "{few:?}");
+    for i in 0..12 {
+        let name = format!("more-{i}");
+        let role = ["member", "admin", "publisher"][i % 3];
+        let who = w.person(&name, ServerRole::Publisher, Some(role)).await;
+        w.takes_mail(&who).await;
+    }
+    let list = recipients.resolve(w.ingest.id, MailRole::Viewers).await;
+    assert_eq!(list.unwrap().len(), 8);
+    assert_eq!(asked().await, few);
 }
