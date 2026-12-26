@@ -40,7 +40,7 @@ use crate::model::{
     SpaceHook, SpaceNotify,
 };
 use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
-use crate::model::{Galaxy, GalaxyMember};
+use crate::model::{Galaxy, GalaxyMember, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 #[cfg(feature = "postgres")]
@@ -889,7 +889,7 @@ forward! {
         fn set_primary_address(space: SpaceId, value: &str, now: Millis) -> StoreResult<Option<Address>>;
     }
     AccessRepo {
-        fn write_access(space: &Space, rules: &[AccessRule]) -> StoreResult<Space>;
+        fn write_access(space: &Space, rules: &[AccessRule], end_bound: &[Principal]) -> StoreResult<Space>;
         fn list_access_rules(space: SpaceId) -> StoreResult<Vec<AccessRule>>;
         fn list_access_rules_of_user(user: UserId) -> StoreResult<Vec<AccessRule>>;
         fn put_access_rule(rule: &AccessRule) -> StoreResult<()>;
@@ -1166,6 +1166,12 @@ forward! {
         fn galaxy_roles_of_user(user: UserId) -> StoreResult<Vec<(GalaxyId, String)>>;
         fn galaxy_roles_of_group(group: GroupId) -> StoreResult<Vec<(GalaxyId, String)>>;
         fn ownerless_galaxies() -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
+        fn insert_space_in_galaxy(space: &Space, creator: UserId) -> StoreResult<()>;
+        fn move_space(space: SpaceId, revision: i64, to: MoveTo, now: Millis) -> StoreResult<MovedSpace>;
+        fn put_offer(offer: &SpaceOffer) -> StoreResult<()>;
+        fn delete_offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
+        fn offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
+        fn offers_to(user: UserId, now: Millis) -> StoreResult<Vec<SpaceOffer>>;
     }
     HostAccountRepo {
         fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;

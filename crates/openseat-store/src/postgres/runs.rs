@@ -359,7 +359,7 @@ impl PgStore {
             return Err(StoreError::NotFound);
         };
         with_retry!(self, method, |tx| {
-            tx.guard_personal(sql(LOCK_SPACE).bind(&space)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
             let Some(stored) = tx.optional(sql(OUTPUT).bind(&id), output_from).await? else {
                 return Err(StoreError::NotFound.into());
             };
@@ -496,7 +496,7 @@ impl RunRepo for PgStore {
         let space = space.to_string();
         with_retry!(self, "prune_runs", |tx| {
             // The count kept is a decision over the space's runs.
-            if !tx.guard_if_personal(sql(LOCK_SPACE).bind(&space)).await? {
+            if !tx.guard_if_known(sql(LOCK_SPACE).bind(&space)).await? {
                 return Ok(End::Rollback(Vec::new()));
             }
             let listed = tx
@@ -800,7 +800,7 @@ impl RunRepo for PgStore {
         };
         with_retry!(self, "delete_output", |tx| {
             // The pointers at outputs are written under the space's guard.
-            if !tx.guard_if_personal(sql(LOCK_SPACE).bind(&space)).await? {
+            if !tx.guard_if_known(sql(LOCK_SPACE).bind(&space)).await? {
                 // Kept, as one in use: the clean-up goes on without it.
                 return Err(StoreError::InUse.into());
             }
@@ -895,7 +895,7 @@ impl PgStore {
         with_retry!(self, method, |tx| {
             // Every write of the active version, the output pointers and the
             // variants' rows is under this guard (C36).
-            tx.guard_personal(sql(LOCK_SPACE).bind(&id)).await?;
+            tx.guard_known(sql(LOCK_SPACE).bind(&id)).await?;
             let previous = match tx
                 .optional(
                     sql("SELECT revision, current_output_id FROM spaces WHERE id = $1").bind(&id),
@@ -914,6 +914,7 @@ impl PgStore {
                 .optional(sql(SPACE).bind(&id), space_from)
                 .await?
                 .ok_or(StoreError::NotFound)?;
+            before.owner.refuse_move(&space.owner)?;
             super::spaces::check_active_version(tx, space, before.active_version_id).await?;
             if let Some(output) = &output {
                 let of_space = tx

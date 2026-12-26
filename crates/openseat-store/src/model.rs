@@ -210,9 +210,15 @@ pub fn note_unknown_owner(space: SpaceId) -> bool {
     true
 }
 
-/// Why a rule or a grant with a value of a newer release is refused.
-pub(crate) const NEWER_VALUE_NOT_WRITTEN: &str =
-    "this release does not write a rule bound to a galaxy or a control revision";
+/// Why a rule that is bound to a galaxy is refused in a list of rules.
+pub(crate) const BOUND_NOT_WRITTEN: &str = "a rule is bound to a galaxy only when a space is made \
+     in one or moves into one";
+/// Why a write of a space's own row that gives the space to or takes it from
+/// a galaxy is refused.
+pub(crate) const MOVED_BY_A_MOVE: &str =
+    "a space changes between an account and a galaxy only when it is moved";
+/// Why an owner that this release does not know is refused.
+const UNKNOWN_OWNER_NOT_WRITTEN: &str = "this release does not store an owner it does not know";
 
 /// The text of a role's kind, as the database holds it.
 pub fn role_kind_text(kind: RoleKind) -> &'static str {
@@ -540,23 +546,42 @@ impl Owner {
         }
     }
 
-    /// Refuses a write of a row this owner has when it is no account: this
-    /// release does not know all that the row holds (galaxies, DL-4).
-    pub(crate) fn refuse_elsewhere(&self) -> Result<(), StoreError> {
+    /// Refuses a write of a row this owner has when this release does not
+    /// know it, and so not all that the row holds (galaxies, DL-4).
+    pub(crate) fn refuse_unknown(&self) -> Result<(), StoreError> {
         match self {
-            Owner::User(_) => Ok(()),
-            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::SpaceElsewhere),
+            Owner::User(_) | Owner::Galaxy(_) => Ok(()),
+            Owner::Unknown => Err(StoreError::SpaceElsewhere),
         }
     }
 
-    /// The text of the column `owner_id`: only an account can own what
-    /// this release stores.
-    pub(crate) fn stored(&self) -> Result<String, StoreError> {
+    /// The columns `owner_id` and `galaxy_id` of a space's row: one of the
+    /// two is set. An owner this release does not know is not stored.
+    pub(crate) fn columns(&self) -> Result<(Option<String>, Option<String>), StoreError> {
         match self {
-            Owner::User(id) => Ok(id.to_string()),
-            Owner::Galaxy(_) | Owner::Unknown => Err(StoreError::Invalid(
-                "this release stores only an account as an owner",
-            )),
+            Owner::User(id) => Ok((Some(id.to_string()), None)),
+            Owner::Galaxy(id) => Ok((None, Some(id.to_string()))),
+            Owner::Unknown => Err(StoreError::Invalid(UNKNOWN_OWNER_NOT_WRITTEN)),
+        }
+    }
+
+    /// The columns `owner_kind` and `owner_id` of a grant or a notification.
+    pub(crate) fn recorded(&self) -> Result<(&'static str, String), StoreError> {
+        match self {
+            Owner::User(id) => Ok(("user", id.to_string())),
+            Owner::Galaxy(id) => Ok(("galaxy", id.to_string())),
+            Owner::Unknown => Err(StoreError::Invalid(UNKNOWN_OWNER_NOT_WRITTEN)),
+        }
+    }
+
+    /// Refuses a write of a space's own row that would give the space `to`
+    /// another owner where one of the two is a galaxy: what ends with such a
+    /// move ends only in [`crate::repo::GalaxyRepo::move_space`].
+    pub(crate) fn refuse_move(&self, to: &Owner) -> Result<(), StoreError> {
+        if self == to || (self.user().is_some() && to.user().is_some()) {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid(MOVED_BY_A_MOVE))
         }
     }
 }
@@ -644,7 +669,124 @@ pub struct SpaceOffer {
     pub revision: i64,
     pub to_user: UserId,
     pub by_user: UserId,
+    /// From this moment on it is not accepted, and may be replaced.
     pub expires_at: Millis,
+}
+
+impl Grant {
+    /// Refuses a grant for a galaxy's space without the control revision
+    /// that the viewer was shown, and one for an account's space with one
+    /// (GX-62).
+    pub(crate) fn refuse_misplaced_control(&self) -> Result<(), StoreError> {
+        if matches!(self.owner, Owner::Galaxy(_)) == self.control_revision.is_some() {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid(
+                "a grant has a control revision exactly when a galaxy owns its space",
+            ))
+        }
+    }
+}
+
+/// How long the offer of a space lasts: seven days (GX-18).
+pub const OFFER_LASTS_MS: Millis = 7 * 24 * 60 * 60 * 1000;
+
+/// Where a space moves (GX-17, GX-18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveTo {
+    /// A personal space into a galaxy. Its former owner gets a bound
+    /// `collaborator` rule.
+    Galaxy(GalaxyId),
+    /// A galaxy's space to this account, by an offer that is live for it.
+    /// The space's mounts and bound rules end.
+    Offered(UserId),
+}
+
+/// Why a move of a galaxy's space into a galaxy is refused.
+pub(crate) const IN_A_GALAXY: &str =
+    "a galaxy owns the space already; it goes to another by an account";
+
+/// The galaxy that owns a space to be made in it.
+pub(crate) fn refuse_no_galaxy(space: &Space) -> Result<GalaxyId, StoreError> {
+    match space.owner {
+        Owner::Galaxy(id) => Ok(id),
+        _ => Err(StoreError::Invalid(
+            "a space is made in a galaxy only when that galaxy is its owner",
+        )),
+    }
+}
+
+/// The rule of the account that made a space in a galaxy or gave it one
+/// (GX-16, GX-17).
+pub(crate) fn creators_rule(space_id: SpaceId, creator: UserId, now: Millis) -> AccessRule {
+    AccessRule {
+        created_at: now,
+        space_id,
+        principal: Principal::User(creator),
+        role: SpaceRole::Collaborator,
+        galaxy_bound: true,
+    }
+}
+
+/// Refuses one more space in a galaxy that has `held` (GX-49).
+pub(crate) fn refuse_more_spaces(galaxy: &Galaxy, held: i64) -> Result<(), StoreError> {
+    let max = u64::from(galaxy.bounds.max_spaces);
+    if u64::try_from(held).unwrap_or(0) < max {
+        return Ok(());
+    }
+    Err(StoreError::AtLimit {
+        bound: "max_spaces",
+        max,
+    })
+}
+
+/// Refuses an acceptance by `account` without a live offer to it. An offer
+/// to another account is not told from none.
+pub(crate) fn refuse_offer(
+    offer: Option<&SpaceOffer>,
+    owner: &Owner,
+    account: UserId,
+    now: Millis,
+) -> Result<(), StoreError> {
+    match offer {
+        Some(offer) if offer.to_user == account && matches!(owner, Owner::Galaxy(_)) => {
+            if offer.expires_at > now {
+                Ok(())
+            } else {
+                Err(StoreError::Expired)
+            }
+        }
+        _ => Err(StoreError::NotFound),
+    }
+}
+
+/// Refuses an offer of a space that no galaxy owns, and one beside a live
+/// one. False for the offer that is stored already.
+pub(crate) fn refuse_second_offer(
+    owner: &Owner,
+    stored: Option<&SpaceOffer>,
+    offer: &SpaceOffer,
+) -> Result<bool, StoreError> {
+    if !matches!(owner, Owner::Galaxy(_)) {
+        return Err(StoreError::Conflict);
+    }
+    match stored {
+        Some(stored) if stored == offer => Ok(false),
+        Some(stored) if stored.expires_at > offer.created_at => Err(StoreError::Conflict),
+        _ => Ok(true),
+    }
+}
+
+/// What a move of a space did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovedSpace {
+    /// The space as stored.
+    pub space: Space,
+    pub from: Owner,
+    /// How many viewers' grants ended.
+    pub ended_grants: u64,
+    /// The volumes that were mounted in the space, by id.
+    pub ended_mounts: Vec<VolumeId>,
 }
 
 /// A space.
@@ -2228,7 +2370,7 @@ pub struct Grant {
     /// The space's owner when it was given.
     pub owner: Owner,
     /// The galaxy's control revision when it was given, for a galaxy's
-    /// space (GX-62). `None` for every grant this release stores.
+    /// space (GX-62). `None` for an account's space.
     pub control_revision: Option<i64>,
     pub granted_at: Millis,
     pub last_used_at: Option<Millis>,

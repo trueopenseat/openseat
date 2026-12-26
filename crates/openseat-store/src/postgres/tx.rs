@@ -378,18 +378,18 @@ impl<'c> Tx<'c> {
     }
 
     /// Takes a space's own guard, as `guard_row` does, and refuses the
-    /// write when the space's stored owner is no account (galaxies, DL-4):
+    /// write when this release does not know the owner (galaxies, DL-4):
     /// `query` is `LOCK_SPACE` or `LOCK_SPACE_TO_DELETE`. A space that is
     /// not there is the write's to answer.
-    pub(crate) async fn guard_personal(&mut self, query: Query<'_>) -> TxResult<()> {
-        self.lock_personal(query).await?;
+    pub(crate) async fn guard_known(&mut self, query: Query<'_>) -> TxResult<()> {
+        self.lock_known(query).await?;
         self.reached(Point::AfterGuard).await;
         Ok(())
     }
 
-    /// As [`Tx::guard_personal`], for a write whose guard goes on with
+    /// As [`Tx::guard_known`], for a write whose guard goes on with
     /// another lock.
-    pub(crate) async fn lock_personal(&mut self, query: Query<'_>) -> TxResult<()> {
+    pub(crate) async fn lock_known(&mut self, query: Query<'_>) -> TxResult<()> {
         if self.lock_owned(query).await? {
             Ok(())
         } else {
@@ -397,24 +397,24 @@ impl<'c> Tx<'c> {
         }
     }
 
-    /// Takes a space's own guard, as [`Tx::guard_personal`] does, for a
+    /// Takes a space's own guard, as [`Tx::guard_known`] does, for a
     /// write of the clean-up, which leaves a space it may not change:
-    /// answers false for a space whose stored owner is no account.
-    pub(crate) async fn guard_if_personal(&mut self, query: Query<'_>) -> TxResult<bool> {
-        let personal = self.lock_owned(query).await?;
+    /// answers false for a space whose stored owner is not known.
+    pub(crate) async fn guard_if_known(&mut self, query: Query<'_>) -> TxResult<bool> {
+        let known = self.lock_owned(query).await?;
         self.reached(Point::AfterGuard).await;
-        Ok(personal)
+        Ok(known)
     }
 
-    /// Locks a space and answers whether an account owns it; true for one
-    /// that is not there.
+    /// Locks a space and answers whether an account or a galaxy owns it;
+    /// true for one that is not there.
     async fn lock_owned(&mut self, query: Query<'_>) -> TxResult<bool> {
         if self.unguarded() {
             return Ok(true);
         }
         self.note(sqlx::Execute::sql(&query));
         match query.fetch_optional(&mut *self.tx).await? {
-            Some(row) => Ok(super::get(&row, "personal")?),
+            Some(row) => Ok(super::get(&row, "known")?),
             None => Ok(true),
         }
     }
