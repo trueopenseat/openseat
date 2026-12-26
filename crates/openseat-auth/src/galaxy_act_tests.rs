@@ -3,7 +3,7 @@
 
 use crate::admin::UserChange;
 use crate::dashboard_tests::token_for;
-use crate::galaxies::NewGalaxy;
+use crate::galaxies::{NewGalaxy, Ownerless};
 use crate::galaxy_tests::{World, invalid_answer, world, world_on};
 use crate::roles::{NewRole, RoleChange};
 use crate::testing::{addr, config, hub, hub_with};
@@ -12,7 +12,8 @@ use crate::{GalaxyRoleChange, NewGalaxyRole, Principal};
 use openseat_store::model::{
     Galaxy, GalaxyMember, Group, Principal as RulePrincipal, ServerRole, SpaceRole, User,
 };
-use openseat_store::repo::{GalaxyRepo, GroupRepo, RoleRepo};
+use openseat_store::repo::{AccessRepo, GalaxyRepo, GroupRepo, RoleRepo};
+use openseat_store::testing_faults::Faulty;
 use openseat_store::testing_galaxies;
 use openseat_types::api::galaxies::PutBounds;
 use openseat_types::api::tokens::ScopeEntry;
@@ -21,6 +22,13 @@ use openseat_types::permissions::RoleKind;
 use openseat_types::ports::{AccessDecision, Credential, SessionScope, Viewer, Visitor};
 use openseat_types::project::Visibility;
 use openseat_types::{ErrorCode, Result};
+
+/// Waits until the store holds a call of the method.
+async fn is_held(store: &Faulty, method: &str) {
+    while store.held(method) == 0 {
+        tokio::task::yield_now().await;
+    }
+}
 
 fn named(name: &str) -> NewGalaxy {
     NewGalaxy {
@@ -1191,7 +1199,7 @@ async fn becoming_a_member_wakes_no_rule_the_actor_does_not_hold() {
 }
 
 /// GX-15: an account manager disables or deletes the last owner; the galaxies
-/// without one are named and recorded.
+/// without one are recorded, and named to who may open them.
 #[tokio::test]
 async fn a_galaxy_that_loses_its_last_owner_is_named() {
     let w = world().await;
@@ -1210,14 +1218,18 @@ async fn a_galaxy_that_loses_its_last_owner_is_named() {
         .await
         .unwrap();
     assert!(off.disabled);
-    let names = |left: &[(GalaxyId, _)]| left.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    assert_eq!(names(&left), [w.analytics]);
+    // The manager may not open the galaxy: it is counted, not named.
+    let told = |left: &Ownerless| {
+        let named: Vec<_> = left.named.iter().map(|(id, _)| *id).collect();
+        (named, left.others)
+    };
+    assert_eq!(told(&left), (vec![], 1));
     // Disabling again takes nothing more.
     let again = auth
         .update_user_and_note(&mgr, off.id, off.revision, change(true))
         .await
         .unwrap();
-    assert!(again.1.is_empty());
+    assert_eq!(again.1, Ownerless::default());
     // Not the last owner: nothing to say.
     let adm = w.hub.principal(&w.adm).await;
     for user_ in [&w.gadm, &w.gmem] {
@@ -1230,15 +1242,36 @@ async fn a_galaxy_that_loses_its_last_owner_is_named() {
         .delete_user_and_note(&adm, row.id, row.revision)
         .await
         .unwrap();
-    assert!(left.is_empty());
+    assert_eq!(left, Ownerless::default());
     let row = w.row(&w.gmem).await;
     let left = auth
         .delete_user_and_note(&adm, row.id, row.revision)
         .await
         .unwrap();
-    assert_eq!(names(&left), [w.analytics]);
+    assert_eq!(told(&left), (vec![w.analytics], 0));
+    // What the token does not cover is not named either.
+    let one = w.hub.user("one", ServerRole::Publisher).await;
+    for galaxy in [w.analytics, w.finance] {
+        w.put(&adm, galaxy, user(&one), "owner").await.unwrap();
+    }
+    let narrow = scoped(
+        &adm,
+        &[
+            "server.users.manage",
+            "server.spaces.create",
+            "space-role:owner",
+        ],
+    );
+    let row = w.row(&one).await;
+    let left = auth
+        .delete_user_and_note(&narrow, row.id, row.revision)
+        .await
+        .unwrap();
+    assert_eq!(told(&left), (vec![], 2));
+    // The events name each.
     let details = w.hub.events.details("galaxy.ownerless");
-    assert_eq!(details.len(), 2);
+    assert_eq!(details.len(), 4);
+    assert_eq!(details[3]["galaxy"], "finance");
     assert_eq!(details[0]["galaxy"], "analytics");
     assert_eq!(details[0]["galaxy_id"], w.analytics.to_string());
     assert_eq!(
@@ -1344,4 +1377,134 @@ async fn a_change_of_a_member_counts_at_once() {
         .await
         .unwrap();
     assert!(opens(&two, board_at).await);
+}
+
+/// The sessions of a disabled account could not be ended: the account is
+/// disabled, and a second try finds nothing left to say. So the events come
+/// before the error.
+#[tokio::test]
+async fn an_ownerless_galaxy_is_recorded_when_the_sessions_stay() {
+    let w = world().await;
+    let adm = w.hub.principal(&w.adm).await;
+    let (auth, store) = w.hub.faulty().await;
+    store.arm("delete_sessions_of_user", 1);
+    let row = w.row(&w.gown).await;
+    let off = UserChange {
+        disabled: Some(true),
+        ..UserChange::default()
+    };
+    let answer = auth
+        .update_user_and_note(&adm, row.id, row.revision, off)
+        .await;
+    assert!(answer.is_err());
+    assert_eq!(store.fired("delete_sessions_of_user"), 1);
+    assert!(w.row(&w.gown).await.disabled);
+    let details = w.hub.events.details("galaxy.ownerless");
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0]["galaxy"], "analytics");
+    assert_eq!(w.hub.events.count("user.updated"), 1);
+}
+
+/// A role that nobody held when it was checked is not handed over: who gets
+/// it before the delete would hold a replacement that nobody checked.
+#[tokio::test]
+async fn a_role_given_during_its_delete_stays() {
+    const DELETE: &str = "delete_role";
+    let w = world().await;
+    let adm = w.hub.principal(&w.adm).await;
+    let hub = &w.hub.auth;
+    let old = galaxy_role("old", &["galaxy.open"], None);
+    let old = hub.create_galaxy_role(&adm, old).await.unwrap();
+    let low = role_of(RoleKind::Server, "low", &[], Some("viewer"));
+    let low = hub.create_role(&adm, low).await.unwrap();
+    let small = role_of(RoleKind::Space, "small", &["space.open"], None);
+    let small = hub.create_role(&adm, small).await.unwrap();
+    let board = w.hub.space("board", &w.adm, Visibility::Private).await;
+    // It may give none of the replacements.
+    let adm = w.hub.principal(&w.adm).await;
+    let narrow = scoped(&adm, &["server.roles.manage"]);
+    let (auth, store) = w.hub.faulty().await;
+    for (kind, name, to) in [
+        (RoleKind::Galaxy, "old", "owner"),
+        (RoleKind::Server, "low", "admin"),
+        (RoleKind::Space, "small", "owner"),
+    ] {
+        store.hold(DELETE, 1);
+        let delete = auth.delete_role(&narrow, kind, name, None, Some(to));
+        let meanwhile = async {
+            is_held(&store, DELETE).await;
+            match kind {
+                RoleKind::Galaxy => {
+                    w.member(w.finance, user(&w.plain), Some(&old.key)).await;
+                }
+                RoleKind::Server => {
+                    let role = ServerRole::parse(&low.key).unwrap();
+                    w.set_role(&adm, &w.plain, role).await.unwrap();
+                }
+                RoleKind::Space => {
+                    let role = SpaceRole::parse(&small.key).unwrap();
+                    w.hub.grant(&board, user(&w.plain), role).await;
+                }
+            }
+            store.let_go(DELETE);
+        };
+        let (answer, ()) = tokio::join!(delete, meanwhile);
+        assert_eq!(code(answer), Err(ErrorCode::RoleInUse), "{name}");
+    }
+    let held = w.role_in(w.finance, user(&w.plain)).await;
+    assert_eq!(held.unwrap(), old.key);
+    assert_eq!(w.row(&w.plain).await.role.as_str(), low.key);
+    let rules = w.hub.store.list_access_rules(board.id).await.unwrap();
+    assert_eq!(rules[0].role.key().unwrap(), small.key);
+    assert_eq!(w.hub.events.count("role.deleted"), 0);
+}
+
+/// The member that was checked is the member that is removed.
+#[tokio::test]
+async fn a_member_changed_during_the_removal_is_not_removed() {
+    const REMOVE: &str = "delete_galaxy_member";
+    let w = world().await;
+    let g = w.analytics;
+    let gadm = w.hub.principal(&w.gadm).await;
+    let (auth, store) = w.hub.faulty().await;
+    let who = user(&w.gmem);
+    for (becomes, want) in [
+        // `gadm` may remove a member, and no owner. `gown` is another.
+        (Some("owner"), ErrorCode::ConflictRevision),
+        (None, ErrorCode::RequestNotFound),
+    ] {
+        w.member(g, who, Some("member")).await;
+        let expected = w.seat(g, who).await.unwrap().revision;
+        store.hold(REMOVE, 1);
+        let remove = auth.remove_galaxy_member(&gadm, g, who, expected);
+        let meanwhile = async {
+            is_held(&store, REMOVE).await;
+            w.member(g, who, becomes).await;
+            store.let_go(REMOVE);
+        };
+        let (answer, ()) = tokio::join!(remove, meanwhile);
+        assert_eq!(code(answer), Err(want), "{becomes:?}");
+        assert_eq!(w.role_in(g, who).await.as_deref(), becomes);
+        assert_eq!(w.hub.events.count("galaxy.member_changed"), 0);
+    }
+}
+
+/// A revision that is not the stored one ends the act before the write.
+#[tokio::test]
+async fn a_stale_member_does_not_reach_the_store() {
+    const PUT: &str = "put_galaxy_member";
+    let w = world().await;
+    let g = w.analytics;
+    let gown = w.hub.principal(&w.gown).await;
+    let (auth, store) = w.hub.faulty().await;
+    let who = user(&w.gmem);
+    let revision = w.seat(g, who).await.unwrap().revision;
+    store.hold(PUT, 1);
+    let put = auth.put_galaxy_member(&gown, g, who, "admin", revision + 1);
+    let answer = tokio::select! {
+        answer = put => answer,
+        () = is_held(&store, PUT) => panic!("the store was asked"),
+    };
+    assert_eq!(code(answer), Err(ErrorCode::ConflictRevision));
+    assert_eq!((store.held(PUT), store.calls(PUT)), (0, 0));
 }

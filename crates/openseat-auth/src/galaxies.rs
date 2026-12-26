@@ -31,6 +31,16 @@ pub struct NewGalaxy {
     pub owner: Option<UserId>,
 }
 
+/// The galaxies that an act on an account left without an owner, for the
+/// answer to the actor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ownerless {
+    /// Those that the actor may open.
+    pub named: Vec<(GalaxyId, GalaxyName)>,
+    /// How many more there are. The event of each names it.
+    pub others: usize,
+}
+
 /// The one answer for a galaxy that does not exist and for one the actor may
 /// not open.
 pub fn galaxy_not_found() -> Error {
@@ -608,15 +618,23 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// Records that the galaxies lost their last owner with this account.
+    /// The answer names to the actor those that the credential may open.
     pub(crate) fn record_ownerless(
         &self,
         actor: &Principal,
         user: &str,
-        galaxies: &[(GalaxyId, GalaxyName)],
-    ) {
-        for (id, name) in galaxies {
+        galaxies: Vec<(GalaxyId, GalaxyName)>,
+    ) -> Ownerless {
+        for (id, name) in &galaxies {
             let event = self.event_by("galaxy.ownerless", actor);
             self.record(event.detail(detail(*id, name, json!({ "user": user }))));
+        }
+        let all = galaxies.len();
+        let mut named = galaxies;
+        named.retain(|(id, _)| actor.holds_in_galaxy(*id, Perm::GalaxyOpen, self.now()));
+        Ownerless {
+            others: all - named.len(),
+            named,
         }
     }
 }

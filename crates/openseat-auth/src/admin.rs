@@ -3,6 +3,7 @@
 //! event.
 
 use crate::access::{self, SpaceAccess};
+use crate::galaxies::Ownerless;
 use crate::local::{ONE_TIME_PASSWORD_LIFE, OneTimePassword};
 use crate::permissions::Act;
 use crate::{Auth, Principal, db};
@@ -11,8 +12,8 @@ use openseat_store::model::{
     SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
-use openseat_types::galaxies::{GalaxyName, OWNER_PREFIX};
-use openseat_types::id::{GalaxyId, GroupId, SpaceId, UserId};
+use openseat_types::galaxies::OWNER_PREFIX;
+use openseat_types::id::{GroupId, SpaceId, UserId};
 use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode, Result};
@@ -340,15 +341,15 @@ impl<S: Store + Clone + 'static> Auth<S> {
 
     /// As [`Auth::update_user`], with the galaxies that the account was the
     /// last owner of, where the change disables it: they have no owner who
-    /// can sign in (GX-15). The change is made all the same; the answer to
-    /// the actor names them.
+    /// can sign in (GX-15). The change is made all the same; the answer
+    /// names those that the actor may open and counts the others.
     pub async fn update_user_and_note(
         &self,
         actor: &Principal,
         user: UserId,
         revision: i64,
         change: UserChange,
-    ) -> Result<(User, Vec<(GalaxyId, GalaxyName)>)> {
+    ) -> Result<(User, Ownerless)> {
         require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(was) = store.user(user).await.map_err(db)? else {
@@ -366,13 +367,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
             Err(openseat_store::repo::StoreError::InUse) => return Err(Self::last_admin()),
             other => other.map_err(db)?,
         };
-        if user.disabled && !was_disabled {
-            self.end_sessions(user.id, None).await?;
-        }
-        let ownerless = if user.disabled && !was_disabled {
-            self.left_without_owner(&user).await
+        // The account is written. An error from here on is answered after
+        // the events: a second try would find nothing left to record.
+        let (ended, ownerless) = if user.disabled && !was_disabled {
+            let ended = self.end_sessions(user.id, None).await;
+            (ended, self.left_without_owner(&user).await)
         } else {
-            Vec::new()
+            (Ok(()), Vec::new())
         };
         self.inner.cache.invalidate_user(user.id);
         self.record(self.event_by("user.updated", actor).detail(json!({
@@ -382,7 +383,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "disabled": user.disabled,
             "email_changed": change.email.is_some(),
         })));
-        self.record_ownerless(actor, &user.name, &ownerless);
+        let ownerless = self.record_ownerless(actor, &user.name, ownerless);
+        ended?;
         Ok((user, ownerless))
     }
 
@@ -405,11 +407,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         actor: &Principal,
         user: UserId,
         revision: i64,
-    ) -> Result<Vec<(GalaxyId, GalaxyName)>> {
+    ) -> Result<Ownerless> {
         require(actor, Perm::ServerUsersManage)?;
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
-            return Ok(Vec::new());
+            return Ok(Ownerless::default());
         };
         at_revision(user.revision, revision)?;
         if actor.user.id == user.id {
@@ -448,8 +450,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             self.event_by("user.deleted", actor)
                 .detail(json!({ "user": user.name })),
         );
-        self.record_ownerless(actor, &user.name, &ownerless);
-        Ok(ownerless)
+        Ok(self.record_ownerless(actor, &user.name, ownerless))
     }
 
     /// Refuses a name for a local group that the `group_map` of a

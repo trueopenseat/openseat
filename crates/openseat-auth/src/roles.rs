@@ -1061,12 +1061,21 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .plan_role_delete(actor, kind, name, key, revision, replace_with)
             .await?;
         let store = &self.inner.store;
+        // Who may give the replacement was asked only if something holds the
+        // role. If nothing did, the store is given none: a holder that came
+        // since is then `role.in_use` and is not moved unchecked.
+        let is_held = match kind {
+            RoleKind::Server => held.users + held.groups > 0,
+            RoleKind::Space => held.rules > 0,
+            RoleKind::Galaxy => held.members > 0,
+        };
+        let moves_to = replacement.as_ref().filter(|_| is_held);
         let written = store
             .delete_role(
                 kind,
                 &role.key,
                 role.revision,
-                replacement.as_ref().map(|r| r.key.as_str()),
+                moves_to.map(|r| r.key.as_str()),
                 self.now(),
             )
             .await;
