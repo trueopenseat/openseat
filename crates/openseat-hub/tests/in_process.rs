@@ -212,6 +212,7 @@ fn concrete(template: &str) -> String {
         .replace("{secret}", "A_NAME")
         .replace("{value}", "an-alias")
         .replace("{integration}", "nothing-here")
+        .replace("{galaxy}", "nothing-here")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -228,9 +229,9 @@ async fn every_route_of_the_api_is_mounted() {
     // exchange and renewal of its token and the reviews, and those that
     // came after: the confirmation of a second node, the dashboard's
     // later reads, hooks and notifications, and the discovery of an
-    // integration, the one token shown with what it gives, and the list of
-    // uploaded programs. The list is `ROUTES`.
-    assert_eq!(ROUTES.len(), 121);
+    // integration, the one token shown with what it gives, the list of
+    // uploaded programs, and the nine of galaxies. The list is `ROUTES`.
+    assert_eq!(ROUTES.len(), 130);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -269,7 +270,7 @@ async fn every_route_of_the_api_is_mounted() {
             assert!(
                 matches!(
                     answer.error.as_deref(),
-                    Some("request.not_found" | "integration.not_found")
+                    Some("request.not_found" | "integration.not_found" | "galaxy.not_found")
                 ),
                 "{} {}",
                 route.method,
