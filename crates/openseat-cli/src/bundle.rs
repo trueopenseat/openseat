@@ -5,8 +5,9 @@
 use crate::output::{Failure, Result};
 use openseat_types::api::meta::Limits;
 use openseat_types::error::{BundleRejection, Error, ErrorCode};
-use openseat_types::project;
-use std::io::Write;
+use openseat_types::plan::is_plain_relative;
+use openseat_types::project::{self, ProjectFile};
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// The name of the ignore file of a project, with the syntax of `.gitignore`.
@@ -20,6 +21,12 @@ const EXCLUDED_DIRS: &[&str] = &[".git", ".venv", "__pycache__", ".Rproj.user"];
 
 /// Directories that are never part of a bundle, by their path from the root.
 const EXCLUDED_PATHS: &[&str] = &["renv/library", "renv/staging"];
+
+/// The manifest that makes a directory a Cargo project, its lockfile, and the
+/// directory Cargo builds in.
+const CARGO_MANIFEST: &str = "Cargo.toml";
+const CARGO_LOCK: &str = "Cargo.lock";
+const CARGO_TARGET: &str = "target";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -49,8 +56,12 @@ pub struct Tree {
     pub entries: Vec<Entry>,
     /// Files left out because their name says they hold secrets.
     pub secrets: Vec<String>,
-    /// Files left out because they are larger than [`MAX_FILE_SIZE`].
+    /// Files left out because they are larger than [`MAX_FILE_SIZE`]. The
+    /// program the project names is never one.
     pub too_large: Vec<String>,
+    /// Whether the project is a Rust project with a `Cargo.toml` and has a directory `target/` at the
+    /// top, which is then left out, but for the program the project names.
+    pub cargo_target: bool,
 }
 
 impl Tree {
@@ -110,12 +121,50 @@ fn file_mode(_meta: &std::fs::Metadata) -> u32 {
 /// Lists the files of `root` that belong in a bundle: everything except what
 /// `.gitignore` and `.openseatignore` name, version control data, virtual
 /// environments, package libraries, caches, files that look like secrets and
-/// files that are too large.
+/// files that are too large. This is for a project of any type, and for one
+/// whose type is not known yet.
 pub fn walk(root: &Path) -> Result<Tree> {
+    walk_with(root, None)
+}
+
+/// Whether a space of this type is one of the Hub's own Rust types. Only for
+/// these is `target/` left out, `[runtime] binary` a program and `Cargo.lock`
+/// asked for: for any other type `binary` is a setting like another, and a
+/// `Cargo.toml` says nothing about what the space needs.
+pub fn is_rust_type(content_type: &str) -> bool {
+    matches!(content_type, "rust" | "script-rust")
+}
+
+/// What the rules for a Rust project need to know of its file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RustProject<'a> {
+    /// The finished program it brings: `[runtime] binary`.
+    pub binary: Option<&'a str>,
+}
+
+impl<'a> RustProject<'a> {
+    /// `None` when the space's type is not one of [`is_rust_type`].
+    pub fn of(file: &'a ProjectFile) -> Option<RustProject<'a>> {
+        is_rust_type(&file.space.content_type).then(|| RustProject {
+            binary: file.runtime.get("binary").map(String::as_str),
+        })
+    }
+}
+
+/// As [`walk`], with the rules for a Rust project when it is one: a top-level
+/// `target/` beside a `Cargo.toml` is left out, and the one program the
+/// project names is sent whatever its size and whatever an ignore rule says.
+/// The server judges its size by `rust.binary_max_size`.
+pub fn walk_with(root: &Path, rust: Option<RustProject<'_>>) -> Result<Tree> {
     let fail = |what: String| Failure::usage(format!("cannot read the project directory: {what}"));
     let root = root
         .canonicalize()
         .map_err(|e| fail(format!("{}: {e}", root.display())))?;
+    let program = rust
+        .and_then(|r| r.binary)
+        .map(|rel| named_program(&root, rel))
+        .transpose()?;
+    let is_cargo = rust.is_some() && root.join(CARGO_MANIFEST).is_file();
     let filter_root = root.clone();
     let walker = ignore::WalkBuilder::new(&root)
         // Hidden files are part of a project unless a rule says otherwise.
@@ -134,6 +183,14 @@ pub fn walk(root: &Path) -> Result<Tree> {
             let Some(kind) = entry.file_type() else {
                 return true;
             };
+            // Also when it is a link to a directory on another disk.
+            if is_cargo
+                && entry.depth() == 1
+                && entry.file_name() == CARGO_TARGET
+                && entry.path().is_dir()
+            {
+                return false;
+            }
             if !kind.is_dir() {
                 return true;
             }
@@ -146,7 +203,10 @@ pub fn walk(root: &Path) -> Result<Tree> {
         })
         .build();
 
-    let mut tree = Tree::default();
+    let mut tree = Tree {
+        cargo_target: is_cargo && root.join(CARGO_TARGET).is_dir(),
+        ..Tree::default()
+    };
     for entry in walker {
         let entry = entry.map_err(|e| fail(e.to_string()))?;
         if entry.depth() == 0 {
@@ -193,10 +253,108 @@ pub fn walk(root: &Path) -> Result<Tree> {
         // Sockets, pipes and devices are not content; the server refuses
         // them, so they are left out.
     }
+    if let Some(program) = program {
+        // The walk may have met it, and sent it or left it out.
+        tree.too_large.retain(|rel| *rel != program.rel);
+        let name = program.rel.rsplit('/').next().unwrap_or(&program.rel);
+        if looks_secret(name) {
+            if !tree.secrets.contains(&program.rel) {
+                tree.secrets.push(program.rel);
+            }
+        } else if !tree.has(&program.rel) {
+            tree.entries.push(program);
+        }
+    }
     tree.entries.sort_by(|a, b| a.rel.cmp(&b.rel));
     tree.secrets.sort();
     tree.too_large.sort();
     Ok(tree)
+}
+
+/// The file `[runtime] binary` names: a regular file inside the project,
+/// reached through no link, because the server follows none either.
+fn named_program(root: &Path, rel: &str) -> Result<Entry> {
+    let refused = |why: String| {
+        Failure::usage(format!(
+            "the program `{}`, which `[runtime] binary` of {} names, cannot be sent: {why}",
+            rel.escape_debug(),
+            project::FILE_NAME
+        ))
+    };
+    // On Windows a part such as `D:` names a drive: joined to a directory, it
+    // replaces it.
+    let one_name = |part: &str| {
+        let mut components = Path::new(part).components();
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+    };
+    if !is_plain_relative(rel) || !rel.split('/').all(one_name) {
+        return Err(refused(
+            "it is not a plain path relative to the project directory, such as `dist/hello`".into(),
+        ));
+    }
+    let mut path = root.to_owned();
+    let mut meta = None;
+    for part in rel.split('/') {
+        path.push(part);
+        let found = std::fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => {
+                refused("there is no such file; build it first, or correct the path".into())
+            }
+            // A part before the last is a file.
+            ErrorKind::NotADirectory => refused("it is not a regular file".into()),
+            _ => refused(e.to_string()),
+        })?;
+        if found.is_symlink() {
+            let link = rel_text(root, &path).unwrap_or_default();
+            // A `target/` on another disk is the usual case.
+            let instead = if link == rel {
+                "name the file itself"
+            } else {
+                "copy the program into the project, for example to `dist/`, and name the copy"
+            };
+            return Err(refused(format!(
+                "`{link}` is a link, and links are not followed; {instead}"
+            )));
+        }
+        let here = rel_text(root, &path).unwrap_or_default();
+        // In any case: some file systems find `.git` as `.GIT` too.
+        if EXCLUDED_DIRS.iter().any(|d| part.eq_ignore_ascii_case(d))
+            || EXCLUDED_PATHS.iter().any(|p| here.eq_ignore_ascii_case(p))
+            || is_virtualenv(&path)
+        {
+            return Err(refused(format!(
+                "`{here}` is never sent; copy the program to another directory, such as `dist/`, and name the copy"
+            )));
+        }
+        meta = Some(found);
+    }
+    match meta {
+        Some(meta) if meta.is_file() => Ok(Entry {
+            rel: rel.to_owned(),
+            path,
+            kind: Kind::File { size: meta.len() },
+            mode: file_mode(&meta),
+        }),
+        _ => Err(refused("it is not a regular file".into())),
+    }
+}
+
+/// What to tell the publisher of a Rust project before anything is sent: a
+/// build needs `Cargo.lock` at the top of the bundle. A project that brings a
+/// finished program is not built; the caller does not ask for one.
+pub fn cargo_lock_warning(root: &Path, tree: &Tree) -> Option<String> {
+    if !root.join(CARGO_MANIFEST).is_file() || tree.has(CARGO_LOCK) {
+        return None;
+    }
+    Some(if root.join(CARGO_LOCK).is_file() {
+        format!(
+            "{CARGO_LOCK} is left out by an ignore rule, and a Rust project is not built without it; remove the rule from .gitignore or {IGNORE_FILE}"
+        )
+    } else {
+        format!(
+            "there is no {CARGO_LOCK} beside {CARGO_MANIFEST}, and a Rust project is not built without it; run `cargo generate-lockfile`"
+        )
+    })
 }
 
 /// Whether a link at `rel` that points to `target` stays inside the project.
@@ -472,6 +630,7 @@ mod tests {
             entries: vec![entry("openseat.toml"), entry("main.py"), entry("uv.lock")],
             secrets: Vec::new(),
             too_large: Vec::new(),
+            cargo_target: false,
         };
         let limits = Limits {
             bundle_bytes: 1000,
@@ -495,5 +654,284 @@ mod tests {
         let (detail, message) = rejection(check_limits(&tree, 10, &fewer).unwrap_err());
         assert_eq!(detail, "too_many_files");
         assert!(message.contains("3 files"), "{message}");
+    }
+
+    /// A sparse file of `len` bytes, which takes no space on the disk.
+    fn sparse(path: &Path, len: u64) {
+        fs::File::create(path).unwrap().set_len(len).unwrap();
+    }
+
+    const RUST: Option<RustProject<'_>> = Some(RustProject { binary: None });
+
+    fn brings(binary: &str) -> Option<RustProject<'_>> {
+        Some(RustProject {
+            binary: Some(binary),
+        })
+    }
+
+    fn usage(result: Result<Tree>) -> String {
+        match result {
+            Err(Failure::Usage(message)) => message,
+            Err(_) => panic!("another failure"),
+            Ok(tree) => panic!("accepted: {:?}", names(&tree)),
+        }
+    }
+
+    #[test]
+    fn a_top_level_target_is_left_out_of_a_cargo_project_only() {
+        let dir = project();
+        let root = dir.path();
+        fs::create_dir_all(root.join("target/release")).unwrap();
+        fs::create_dir_all(root.join("web/target")).unwrap();
+        fs::write(root.join("target/release/hello"), "x").unwrap();
+        fs::write(root.join("web/target/x"), "x").unwrap();
+
+        let without = ["app.py", "openseat.toml", "target/release/hello"];
+        let tree = walk_with(root, RUST).unwrap();
+        assert_eq!(names(&tree), [&without[..], &["web/target/x"]].concat());
+        assert!(!tree.cargo_target);
+
+        // A manifest further down makes no Cargo project of the root, and
+        // neither does a directory of that name.
+        fs::write(root.join("web/Cargo.toml"), "").unwrap();
+        fs::create_dir(root.join("Cargo.toml")).unwrap();
+        let tree = walk_with(root, RUST).unwrap();
+        assert!(tree.has("target/release/hello") && tree.has("web/target/x"));
+        assert!(!tree.cargo_target);
+        fs::remove_dir(root.join("Cargo.toml")).unwrap();
+        fs::remove_file(root.join("web/Cargo.toml")).unwrap();
+
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        let tree = walk_with(root, RUST).unwrap();
+        assert_eq!(
+            names(&tree),
+            ["Cargo.toml", "app.py", "openseat.toml", "web/target/x"]
+        );
+        assert!(tree.cargo_target);
+        // For a project of another type the ordinary rules hold.
+        let tree = walk(root).unwrap();
+        assert!(tree.has("target/release/hello") && !tree.cargo_target);
+
+        // A file called `target` is not Cargo's directory.
+        fs::remove_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("target"), "x").unwrap();
+        let tree = walk_with(root, RUST).unwrap();
+        assert!(tree.has("target") && !tree.cargo_target);
+    }
+
+    /// Some keep Cargo's directory on another disk, behind a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_that_is_a_link_to_a_directory_is_left_out_too() {
+        let dir = project();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("target")).unwrap();
+        assert!(walk_with(dir.path(), RUST).unwrap().has("target"));
+        fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        let tree = walk_with(dir.path(), RUST).unwrap();
+        assert!(!tree.has("target") && tree.cargo_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_named_program_is_sent_and_the_rest_of_target_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        const MIB: u64 = 1024 * 1024;
+        let dir = project();
+        let root = dir.path();
+        fs::create_dir_all(root.join("target/release/deps")).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        fs::write(root.join("target/release/hello.d"), "x").unwrap();
+        fs::write(root.join("target/release/deps/hello-1"), "x").unwrap();
+        let program = root.join("target/release/hello");
+        sparse(&program, 120 * MIB);
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        sparse(&root.join("data.bin"), 101 * MIB);
+
+        let sent = [
+            ".gitignore",
+            "Cargo.toml",
+            "app.py",
+            "openseat.toml",
+            "target/release/hello",
+        ];
+        let named = brings("target/release/hello");
+        let tree = walk_with(root, named).unwrap();
+        assert_eq!(names(&tree), sent);
+        let entry = tree.entries.last().unwrap();
+        assert_eq!(entry.kind, Kind::File { size: 120 * MIB });
+        assert_eq!(entry.mode, 0o755);
+        assert_eq!(tree.too_large, ["data.bin"]);
+        assert!(tree.cargo_target);
+
+        // Without a manifest and without a rule the walk meets the file
+        // itself: it is sent once, and is not said to be left out.
+        fs::remove_file(root.join("Cargo.toml")).unwrap();
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        let tree = walk_with(root, named).unwrap();
+        assert_eq!(names(&tree).iter().filter(|n| **n == sent[4]).count(), 1);
+        assert_eq!(tree.too_large, ["data.bin"]);
+        sparse(&program, 1);
+        let tree = walk_with(root, named).unwrap();
+        assert_eq!(names(&tree).iter().filter(|n| **n == sent[4]).count(), 1);
+        assert!(tree.entries.is_sorted_by(|a, b| a.rel < b.rel));
+        // Nothing names it: the rule for large files holds.
+        sparse(&program, 120 * MIB);
+        assert_eq!(
+            walk(root).unwrap().too_large,
+            ["data.bin", "target/release/hello"]
+        );
+    }
+
+    #[test]
+    fn a_named_program_whose_name_looks_secret_is_left_out_and_said_once() {
+        let dir = project();
+        fs::create_dir(dir.path().join("dist")).unwrap();
+        fs::write(dir.path().join("dist/id_rsa"), "x").unwrap();
+        for rule in ["", "dist/\n"] {
+            fs::write(dir.path().join(".gitignore"), rule).unwrap();
+            let tree = walk_with(dir.path(), brings("dist/id_rsa")).unwrap();
+            assert!(!tree.has("dist/id_rsa"));
+            assert_eq!(tree.secrets, ["dist/id_rsa"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_program_that_is_not_there_or_is_a_link_stops_the_deploy() {
+        use std::os::unix::fs::symlink;
+        let dir = project();
+        let root = dir.path();
+        fs::create_dir(root.join("dist")).unwrap();
+        fs::write(root.join("dist/hello"), "x").unwrap();
+        symlink("hello", root.join("dist/alias")).unwrap();
+        symlink("dist", root.join("out")).unwrap();
+        walk_with(root, brings("dist/hello")).unwrap();
+        for (path, why) in [
+            ("dist/other", "there is no such file"),
+            ("other/hello", "there is no such file"),
+            ("app.py/hello", "is not a regular file"),
+            ("dist", "is not a regular file"),
+            ("dist/alias", "name the file itself"),
+            (
+                "out/hello",
+                "`out` is a link, and links are not followed; copy the program into the project",
+            ),
+            ("", "is not a plain path"),
+            ("../dist/hello", "is not a plain path"),
+            ("dist/../dist/hello", "is not a plain path"),
+            ("./dist/hello", "is not a plain path"),
+            ("dist/", "is not a plain path"),
+            ("/bin/true", "is not a plain path"),
+            ("dist/\u{1b}[31m", "is not a plain path"),
+        ] {
+            let message = usage(walk_with(root, brings(path)));
+            assert!(message.contains(why), "{path}: {message}");
+            let shown = path.escape_debug();
+            assert!(message.contains(&format!("`{shown}`")), "{path}: {message}");
+            assert!(message.contains("[runtime] binary"), "{path}: {message}");
+            assert!(!message.contains('\u{1b}'), "{path}: {message}");
+        }
+    }
+
+    /// `D:/x` replaces the project directory when it is joined to it. Only
+    /// Windows reads it so: elsewhere `D:` is a directory like another.
+    #[cfg(windows)]
+    #[test]
+    fn a_named_program_on_another_drive_is_refused() {
+        let dir = project();
+        for path in ["D:/x", "D:x", "dist/D:/x"] {
+            let message = usage(walk_with(dir.path(), brings(path)));
+            assert!(message.contains("is not a plain path"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_named_program_in_a_directory_that_is_never_sent_is_refused() {
+        let dir = project();
+        let root = dir.path();
+        for path in [
+            ".git/config",
+            ".GIT/config",
+            "sub/.git/config",
+            ".venv/bin/hello",
+            "renv/library/hello",
+            "myenv/bin/hello",
+        ] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x").unwrap();
+        }
+        fs::write(root.join("myenv/pyvenv.cfg"), "home = /usr").unwrap();
+        for (path, never) in [
+            (".git/config", ".git"),
+            (".GIT/config", ".GIT"),
+            ("sub/.git/config", "sub/.git"),
+            (".venv/bin/hello", ".venv"),
+            ("renv/library/hello", "renv/library"),
+            ("myenv/bin/hello", "myenv"),
+        ] {
+            let message = usage(walk_with(root, brings(path)));
+            assert!(message.contains(&format!("`{path}`")), "{message}");
+            assert!(message.contains("[runtime] binary"), "{message}");
+            assert!(
+                message.contains(&format!("`{never}` is never sent")),
+                "{message}"
+            );
+        }
+        // Names that only resemble them are sent.
+        for path in ["my.git/hello", "x/renv/library/hello"] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x").unwrap();
+            assert!(walk_with(root, brings(path)).unwrap().has(path));
+        }
+    }
+
+    #[test]
+    fn a_missing_or_ignored_cargo_lock_is_said() {
+        let dir = project();
+        let root = dir.path();
+        let said = || cargo_lock_warning(root, &walk_with(root, RUST).unwrap());
+        // Not a Cargo project.
+        assert_eq!(said(), None);
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        let missing = said().unwrap();
+        assert!(missing.contains("`cargo generate-lockfile`"), "{missing}");
+        fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        assert_eq!(said(), None);
+        for file in [".gitignore", IGNORE_FILE] {
+            fs::write(root.join(file), "Cargo.lock\n").unwrap();
+            let ignored = said().unwrap();
+            assert!(ignored.contains("ignore rule"), "{ignored}");
+            assert!(!ignored.contains("generate-lockfile"), "{ignored}");
+            fs::remove_file(root.join(file)).unwrap();
+        }
+    }
+
+    /// The server recognises a bundle by its content, so a change of the
+    /// rules for Rust must not change what another project sends. The values
+    /// are those from before these rules. They are the end of the gzip file,
+    /// the CRC-32 and the length of the tar archive: the packed bytes also
+    /// depend on which deflate library the build chose.
+    #[cfg(unix)]
+    #[test]
+    fn the_bundle_of_a_python_project_has_the_same_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = project();
+        let root = dir.path();
+        fs::create_dir_all(root.join("target/release")).unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("target/release/data"), "data\n").unwrap();
+        fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
+        fs::write(root.join("run.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("app.py", root.join("alias.py")).unwrap();
+        let bytes = build(&walk(root).unwrap()).unwrap();
+        assert_eq!(bytes[..10], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+        let end = bytes[bytes.len() - 8..].iter().map(|b| format!("{b:02x}"));
+        assert_eq!(end.collect::<String>(), "cf857a10001c0000");
     }
 }
