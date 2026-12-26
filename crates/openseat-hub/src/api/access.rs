@@ -190,6 +190,7 @@ pub async fn put_noting(
             revision,
             body.visibility,
             &rules,
+            &[],
         )
         .await?;
     app.space_changed(&space);
