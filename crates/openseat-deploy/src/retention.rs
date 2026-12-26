@@ -1,6 +1,7 @@
 //! Bounded disk use: the hourly clean-up of the database and the data
 //! directory, and the deletion of a space.
 
+use crate::same_owner;
 use crate::util::remove_tree;
 use crate::{Deployer, Mutex, locked};
 use openseat_exec::ReplaceCheck;
@@ -704,9 +705,28 @@ impl<S: Store + 'static> Deployer<S> {
     /// taken here until the spec is handed over, and a deployment is
     /// counted from its row until it ends.
     pub(crate) async fn give_spec(&self, space: SpaceId) -> Result<bool> {
+        match self.hand_spec(space).await? {
+            Handing::Busy => Ok(false),
+            Handing::Nothing => Ok(true),
+            Handing::Given(given) => {
+                // The mark stays until the giving has ended; a pass that
+                // comes sooner finds the space busy and does not supersede
+                // it.
+                tokio::spawn(async move {
+                    let _ = given.handle.wait().await;
+                    drop(given.marked);
+                });
+                Ok(true)
+            }
+        }
+    }
+
+    /// [`Deployer::give_spec`], whose caller waits for the end of the
+    /// change. The space's gate is let go when this returns.
+    pub(crate) async fn hand_spec(&self, space: SpaceId) -> Result<Handing> {
         let inner = &self.inner;
         if !locked(&inner.giving).insert(space) {
-            return Ok(false);
+            return Ok(Handing::Busy);
         }
         let marked = Marked {
             set: Arc::clone(&inner.giving),
@@ -714,7 +734,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let gate = self.gate(space);
         let Ok(held) = gate.try_lock_owned() else {
-            return Ok(false);
+            return Ok(Handing::Busy);
         };
         // Only what this node drives keeps the space from being given its
         // spec: a deployment on another node does not (C150(4)). A space
@@ -728,7 +748,7 @@ impl<S: Store + 'static> Deployer<S> {
             .iter()
             .any(|row| row.space_id == space && row.node_id == me);
         if busy {
-            return Ok(false);
+            return Ok(Handing::Busy);
         }
         if let Err(elsewhere) = self.space_to_run(space).await {
             if elsewhere.code == ErrorCode::NodeSpaceElsewhere {
@@ -737,19 +757,18 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(elsewhere);
         }
         let Some(spec) = self.wanted_spec(space).await? else {
-            return Ok(true);
+            return Ok(Handing::Nothing);
         };
+        let startup = spec.settings.startup_timeout.as_std();
         let handle = inner
             .dispatcher
             .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst);
         drop(held);
-        // The mark stays until the giving has ended; a pass that comes
-        // sooner finds the space busy and does not supersede it.
-        tokio::spawn(async move {
-            let _ = handle.wait().await;
-            drop(marked);
-        });
-        Ok(true)
+        Ok(Handing::Given(Given {
+            handle,
+            startup,
+            marked,
+        }))
     }
 
     /// Gives the spec anew to each space of this node whose spec names
@@ -1113,9 +1132,25 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// A space that does not exist is not found, as any unknown space. One
     /// this release does not run is refused before anything of it ends.
+    ///
+    /// Nor does it delete a space that gets another owner meanwhile, which
+    /// the actor may have no right to delete: `conflict.revision`.
     pub async fn delete_space(&self, space_id: SpaceId, actor: Option<UserId>) -> Result<Deleted> {
+        let space = self.space(space_id).await?;
+        self.delete_space_as_read(space, actor).await
+    }
+
+    /// [`Deployer::delete_space`] of the space as the caller read it when it
+    /// checked the actor's rights.
+    pub async fn delete_space_as_read(
+        &self,
+        read: Space,
+        actor: Option<UserId>,
+    ) -> Result<Deleted> {
         let inner = &self.inner;
+        let space_id = read.id;
         let space = self.space_to_run(space_id).await?;
+        same_owner(&read, &space)?;
         // A move's deployment that holds the space's gate ends by itself;
         // one that does not hold it yet is kept from it by the deletion,
         // which takes the gate. Nothing is cancelled yet (C126(8)).
@@ -1278,9 +1313,11 @@ impl<S: Store + 'static> Deployer<S> {
         let earlier = inner.store.remains_of(space_id).await?;
         // Read again, now that the deletion has waited for the gate and
         // read all it needs: of a space given away meanwhile nothing is
-        // ended, since the runs may be a newer node's.
+        // ended, since the runs may be a newer node's. Nor of one that has
+        // moved to another owner, whom nobody asked.
         if let Some(now) = inner.store.space(space_id).await? {
             self.runs_here(&now)?;
+            same_owner(&space, &now)?;
         }
 
         // The last check that can refuse is behind: its runs end, and its
@@ -1371,7 +1408,10 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(StoreError::Conflict) if tries < 8 => {
                     tries += 1;
                     revision = match inner.store.space(space_id).await {
-                        Ok(Some(space)) => space.revision,
+                        Ok(Some(now)) => {
+                            same_owner(&space, &now).map_err(failed)?;
+                            now.revision
+                        }
                         Ok(None) => {
                             return Err(Error::new(
                                 ErrorCode::RequestNotFound,
@@ -1442,6 +1482,24 @@ fn unassigned_refusal(what: &str) -> openseat_types::Error {
              backend assign <name>`, start the Hub, and delete it again"
         ),
     )
+}
+
+/// What became of a try to give a space its spec.
+pub(crate) enum Handing {
+    /// Something else is deciding what the space runs.
+    Busy,
+    /// The space is to run nothing.
+    Nothing,
+    Given(Given),
+}
+
+/// A spec that was handed over. The space counts as being given one until
+/// this is dropped.
+pub(crate) struct Given {
+    pub handle: openseat_dispatch::ChangeHandle,
+    /// How long an instance of the spec may take to start.
+    pub startup: std::time::Duration,
+    marked: Marked,
 }
 
 /// Takes a space out of the set of givings in flight when dropped.

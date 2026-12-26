@@ -220,20 +220,22 @@ pub(super) async fn suspend_for_owner_change(
     tx: &mut Tx<'_>,
     space: &str,
     now: Millis,
-) -> TxResult<()> {
-    tx.execute(
-        sql(
-            "UPDATE space_notify SET suspended = $1, updated_at = $2, revision = revision + 1
+) -> TxResult<bool> {
+    let suspended = tx
+        .execute(
+            sql(
+                "UPDATE space_notify SET suspended = $1, updated_at = $2, revision = revision + 1
              WHERE space_id = $3",
+            )
+            .bind(NotifySuspended::OwnerChanged.as_str())
+            .bind(now)
+            .bind(space.to_owned()),
         )
-        .bind(NotifySuspended::OwnerChanged.as_str())
-        .bind(now)
-        .bind(space.to_owned()),
-    )
-    .await?;
+        .await?
+        > 0;
     tx.execute(sql("DELETE FROM notify_outbox WHERE space_id = $1").bind(space.to_owned()))
         .await?;
-    Ok(())
+    Ok(suspended)
 }
 
 impl NotifyRepo for PgStore {

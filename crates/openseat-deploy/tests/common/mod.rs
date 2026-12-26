@@ -1741,8 +1741,51 @@ impl Hub {
 }
 
 impl Hub {
-    /// The galaxy `name`, in the schema of a newer release beside this
-    /// one's.
+    /// The galaxy `name`, which `owner` owns.
+    pub async fn galaxy(&self, name: &str, owner: UserId) -> openseat_types::id::GalaxyId {
+        use openseat_store::repo::GalaxyRepo;
+        let galaxy = openseat_store::conformance::galaxy(name);
+        let first = openseat_store::conformance::galaxy_member(
+            &galaxy,
+            openseat_store::model::Principal::User(owner),
+            "owner",
+        );
+        self.store
+            .insert_galaxy(&galaxy, &first, 100)
+            .await
+            .unwrap();
+        galaxy.id
+    }
+
+    /// The offer of a galaxy's space to an account.
+    pub async fn offer(&self, space: SpaceId, to: UserId, by: UserId) {
+        use openseat_store::repo::GalaxyRepo;
+        let now = self.now();
+        let offer = openseat_store::model::SpaceOffer {
+            space_id: space,
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            to_user: to,
+            by_user: by,
+            expires_at: now + openseat_store::model::OFFER_LASTS_MS,
+        };
+        self.store.put_offer(&offer).await.unwrap();
+    }
+
+    /// Moves the space, as it is stored now.
+    pub async fn move_space(
+        &self,
+        space: SpaceId,
+        to: openseat_store::model::MoveTo,
+        by: UserId,
+    ) -> openseat_types::error::Result<Space> {
+        let revision = self.reload(space).await.revision;
+        self.deployer.move_space(space, revision, to, by).await
+    }
+
+    /// The galaxy `name` without a member, as a test writes it beside the
+    /// store.
     pub async fn newer_galaxy(&self, name: &str) -> openseat_types::id::GalaxyId {
         use openseat_store::testing_galaxies as newer;
         let id = openseat_types::id::GalaxyId::new();
@@ -1753,8 +1796,8 @@ impl Hub {
         id
     }
 
-    /// The space belongs to the galaxy from now on, as a newer node
-    /// writes it.
+    /// The space belongs to the galaxy from now on, in one write and
+    /// without what a move asks and ends ([`Hub::move_space`]).
     pub async fn give(&self, space: SpaceId, galaxy: openseat_types::id::GalaxyId) {
         openseat_store::testing_galaxies::give_to_galaxy(&self.store.inner, space, galaxy)
             .await

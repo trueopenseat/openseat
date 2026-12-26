@@ -1761,11 +1761,11 @@ async fn the_janitor_loses_the_run_a_gone_member_left(deadline: bool) {
     assert!(store.member(&gone).await.unwrap().is_none());
 }
 
-/// GX0: the mail of a space that no account owns waits for a node of the
+/// DL-4: the mail of a space of an unknown owner waits for a node of the
 /// newer release, which knows who is mailed about it. However much of it
 /// waits, the mail of the other spaces is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_mail_of_a_galaxys_space_waits_and_holds_no_other_mail_back() {
+async fn the_mail_of_a_space_of_an_unknown_owner_waits_and_holds_no_other_mail_back() {
     let mail = with_mail(1000, 2000).await;
     let hub = &mail.hub;
     mail.recipients.set(MailRole::Owner, &["alice@example.com"]);
@@ -1782,8 +1782,7 @@ async fn the_mail_of_a_galaxys_space_waits_and_holds_no_other_mail_back() {
         waiting.push(run_once(hub, board.id, RunBehaviour::fails(1)).await.id);
     }
     hub.clock.advance(Duration::from_secs(1));
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(board.id, analytics).await;
+    hub.give_to_an_unknown_owner(board.id).await;
     run_once(hub, sales.id, RunBehaviour::fails(1)).await;
 
     hub.deployer.tick_outbox().await.unwrap();

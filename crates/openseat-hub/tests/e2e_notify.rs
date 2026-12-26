@@ -948,27 +948,52 @@ fn g3_a_change_of_owner_suspends_the_notification_until_the_new_owner_sets_it() 
     w.run_to_end("fail");
     w.receiver.calls_until(1);
     w.rows_until(1);
-    // The space gets another owner, as a change of owner writes it.
+    // The space gets another owner: it moves into a galaxy, and out again to
+    // the account that takes the galaxy's offer.
     let dana = w.user("dana", "publisher");
     w.runtime.block_on(async {
-        let mut space = w.app.store.space_by_name(SPACE).await.unwrap().unwrap();
-        let before = space.owner.user().unwrap();
-        space.owner = openseat_store::model::Owner::User(
-            w.app.store.user_by_name("dana").await.unwrap().unwrap().id,
-        );
-        space.updated_at = real_ms();
-        w.app.store.update_space(&space).await.unwrap();
-        w.app
+        use openseat_store::conformance::{galaxy, galaxy_member};
+        use openseat_store::model::{MoveTo, OFFER_LASTS_MS, Principal, SpaceOffer};
+        use openseat_store::repo::GalaxyRepo;
+        let store = &w.app.store;
+        let space = store.space_by_name(SPACE).await.unwrap().unwrap();
+        let from = space.owner.user().unwrap();
+        let to = store.user_by_name("dana").await.unwrap().unwrap().id;
+        let analytics = galaxy("analytics");
+        let first = galaxy_member(&analytics, Principal::User(from), "owner");
+        store.insert_galaxy(&analytics, &first, 10).await.unwrap();
+        let into = MoveTo::Galaxy(analytics.id);
+        let moved = w
+            .app
             .deployer
-            .notify_owner_changed(space.id, before, space.owner.user().unwrap())
-            .await;
+            .move_space(space.id, space.revision, into, from)
+            .await
+            .unwrap();
+        let now = real_ms();
+        let offer = SpaceOffer {
+            space_id: space.id,
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            to_user: to,
+            by_user: from,
+            expires_at: now + OFFER_LASTS_MS,
+        };
+        store.put_offer(&offer).await.unwrap();
+        let moved = w
+            .app
+            .deployer
+            .move_space(space.id, moved.revision, MoveTo::Offered(to), to)
+            .await
+            .unwrap();
+        w.app.space_changed(&moved);
     });
     // The rows are gone, GET shows why, the event is recorded.
     assert_eq!(w.rows(), 0);
     let path = format!("/api/v1/spaces/{SPACE}/notify");
     let shown = w.api("GET", &path, None).json();
     assert_eq!(shown["suspended"], "owner_changed", "{shown}");
-    assert_eq!(w.events_until("notify.suspended", 1).len(), 1);
+    assert_eq!(w.events_until("notify.suspended", 2).len(), 2);
     // The next end writes no row, and nothing more is sent.
     let calls = w.receiver.calls().len();
     w.run_to_end("fail");

@@ -1265,12 +1265,12 @@ async fn set_access_needs_access_manage_in_the_scope() {
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.error);
 }
 
-/// No change of a space that no account owns is taken: every route that is
-/// no `GET` and names a space answers `503` to an administrator, after the
-/// check of the permission, so that who may not open the space learns
-/// nothing of it (galaxies, DL-4).
+/// No change of a space whose owner this release cannot read is taken: every
+/// route that is no `GET` and names a space answers `503` to an
+/// administrator, after the check of the permission, so that who may not
+/// open the space learns nothing of it (galaxies, DL-4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_change_of_a_galaxys_space_is_taken() {
+async fn no_change_of_a_space_of_an_unknown_owner_is_taken() {
     use openseat_hub::api::route_table::table;
     use openseat_store::repo::SpaceRepo;
     use openseat_store::testing_galaxies as newer;
@@ -1280,78 +1280,72 @@ async fn no_change_of_a_galaxys_space_is_taken() {
     let stranger = account(fixture, "pub-plain", "publisher").await;
     let space = store.space_by_name("sales").await.unwrap().unwrap();
     newer::add_newer_schema(store).await.unwrap();
-    let galaxy = openseat_types::id::GalaxyId::new();
-    newer::insert_galaxy(store, galaxy, "analytics")
+    newer::write_owners(store, space.id, None, None)
         .await
         .unwrap();
-    for galaxy in [Some(galaxy), None] {
-        newer::write_owners(store, space.id, None, galaxy)
-            .await
-            .unwrap();
-        fixture.app.auth.cache().invalidate_all();
-        let before = store.space(space.id).await.unwrap().unwrap();
-        let mut asked = 0;
-        for row in table() {
-            let route = &row.route;
-            let named = ["/spaces/{name}", "/deployments/{id}", "/runs/{id}"]
-                .iter()
-                .any(|part| route.path.contains(part));
-            if !named || route.method == Method::Get {
-                continue;
-            }
-            asked += 1;
-            let mut path = concrete(route.path, &n.ids);
-            if route.path.ends_with("/foreign-bundles") {
-                path.push_str("?format=zip");
-            }
-            let revision = before.revision.to_string();
-            let mut headers = vec![("content-type", "application/json")];
-            if route.if_match {
-                headers.push(("if-match", &revision));
-            }
-            let call = async |token: &str| {
-                let method = route.method.as_str();
-                send(
-                    fixture,
-                    method,
-                    &path,
-                    Some(token),
-                    &headers,
-                    body_for(route),
-                )
-                .await
-            };
-            let answer = call(&fixture.admin).await;
-            assert_eq!(
-                (answer.status, answer.error.as_deref()),
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Some("node.space_elsewhere")
-                ),
-                "{} {}: {}",
-                route.method,
-                route.path,
-                String::from_utf8_lossy(&answer.body)
-            );
-            let answer = call(&stranger).await;
-            assert_eq!(
-                answer.status,
-                StatusCode::NOT_FOUND,
-                "{} {} by who may not open the space: {:?}",
-                route.method,
-                route.path,
-                answer.error
-            );
+    fixture.app.auth.cache().invalidate_all();
+    let before = store.space(space.id).await.unwrap().unwrap();
+    let mut asked = 0;
+    for row in table() {
+        let route = &row.route;
+        let named = ["/spaces/{name}", "/deployments/{id}", "/runs/{id}"]
+            .iter()
+            .any(|part| route.path.contains(part));
+        if !named || route.method == Method::Get {
+            continue;
         }
-        assert!(asked >= 30, "only {asked} routes were asked");
-        assert_eq!(store.space(space.id).await.unwrap().unwrap(), before);
-        // Who may open the space and not change it is refused as ever.
-        let answer = malformed(fixture, "DELETE", "/api/v1/spaces/sales", &n.viewer).await;
-        assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
-        // It is read.
-        let shown = get(fixture, &fixture.admin, "/api/v1/spaces/sales").await;
-        assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.error);
+        asked += 1;
+        let mut path = concrete(route.path, &n.ids);
+        if route.path.ends_with("/foreign-bundles") {
+            path.push_str("?format=zip");
+        }
+        let revision = before.revision.to_string();
+        let mut headers = vec![("content-type", "application/json")];
+        if route.if_match {
+            headers.push(("if-match", &revision));
+        }
+        let call = async |token: &str| {
+            let method = route.method.as_str();
+            send(
+                fixture,
+                method,
+                &path,
+                Some(token),
+                &headers,
+                body_for(route),
+            )
+            .await
+        };
+        let answer = call(&fixture.admin).await;
+        assert_eq!(
+            (answer.status, answer.error.as_deref()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("node.space_elsewhere")
+            ),
+            "{} {}: {}",
+            route.method,
+            route.path,
+            String::from_utf8_lossy(&answer.body)
+        );
+        let answer = call(&stranger).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{} {} by who may not open the space: {:?}",
+            route.method,
+            route.path,
+            answer.error
+        );
     }
+    assert!(asked >= 30, "only {asked} routes were asked");
+    assert_eq!(store.space(space.id).await.unwrap().unwrap(), before);
+    // Who may open the space and not change it is refused as ever.
+    let answer = malformed(fixture, "DELETE", "/api/v1/spaces/sales", &n.viewer).await;
+    assert!(refused(&answer), "{} {:?}", answer.status, answer.error);
+    // It is read.
+    let shown = get(fixture, &fixture.admin, "/api/v1/spaces/sales").await;
+    assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.error);
 }
 
 /// DL-12: a rule bound to a galaxy gives nothing in this release, and the

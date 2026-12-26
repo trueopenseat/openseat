@@ -357,7 +357,7 @@ async fn a_draining_node_asks_about_the_space_and_moves_none_kept_on_one_node() 
     assert_eq!(other.status, 307, "{}", other.text());
 }
 
-/// A space that no account owns goes to no node: a node that drains sends
+/// A space whose owner is not known goes to no node: a node that drains sends
 /// no browser away from it, and no slot is asked for.
 #[tokio::test]
 async fn a_space_owned_elsewhere_gets_the_error_page_and_no_redirect() {
@@ -369,7 +369,7 @@ async fn a_space_owned_elsewhere_gets_the_error_page_and_no_redirect() {
     assert!(reply.set_cookie(COOKIE).is_none());
     assert_eq!(reply.header("x-openseat-held-by"), None);
     assert!(
-        reply.text().contains("belongs to a galaxy"),
+        reply.text().contains("an owner this node cannot read"),
         "{}",
         reply.text()
     );

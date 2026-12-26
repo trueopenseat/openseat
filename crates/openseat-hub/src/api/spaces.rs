@@ -597,7 +597,7 @@ pub async fn create(
             &body.content_type,
             body.title.clone(),
             body.visibility,
-            caller.user_id(),
+            openseat_deploy::NewOwner::User(caller.user_id()),
             body.external.as_ref().map(|e| e.name.clone()),
         )
         .await?;
@@ -783,7 +783,7 @@ pub async fn delete(
     let granted = caller.space(&app, &name).await?;
     let deleted = app
         .deployer
-        .delete_space(granted.space.id, Some(caller.user_id()))
+        .delete_space_as_read(granted.space.clone(), Some(caller.user_id()))
         .await?;
     app.space_changed(&granted.space);
     // Deleted; what could not be removed yet is said (C126(5)): to an

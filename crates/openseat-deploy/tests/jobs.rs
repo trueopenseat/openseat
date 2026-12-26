@@ -2740,7 +2740,7 @@ async fn a_space_without_a_type_becomes_a_document_rendered_by_its_first_deploym
             "",
             None,
             None,
-            hub.user,
+            openseat_deploy::NewOwner::User(hub.user),
             Some("Report".to_owned()),
         )
         .await

@@ -874,10 +874,10 @@ async fn a_steady_proven_load_does_not_starve_a_failing_space_and_proven_ones_go
     assert_eq!(sorted_called, sorted_expected, "{called:?}");
 }
 
-/// GX0: the notifications of a space that no account owns wait for a node
+/// DL-4: the notifications of a space of an unknown owner wait for a node
 /// of the newer release; those of the other spaces are sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_notifications_of_a_galaxys_space_wait() {
+async fn the_notifications_of_a_space_of_an_unknown_owner_wait() {
     let n = with_notifications(NotifyCaps::STANDARD).await;
     let hub = &n.hub;
     let mut spaces = Vec::new();
@@ -888,8 +888,7 @@ async fn the_notifications_of_a_galaxys_space_wait() {
         end_run(hub, space.id, failing()).await;
         spaces.push(space);
     }
-    let analytics = hub.newer_galaxy("analytics").await;
-    hub.give(spaces[0].id, analytics).await;
+    hub.give_to_an_unknown_owner(spaces[0].id).await;
     let before = hub.store.notify_rows(spaces[0].id).await.unwrap();
     assert_eq!(before.len(), 1);
     let report = hub.deployer.tick_notifier().await.unwrap();
