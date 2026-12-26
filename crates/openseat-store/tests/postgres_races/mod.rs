@@ -5,16 +5,17 @@
 use super::{NOW, StoreError, both_ways, content_session, race, random_hex, session, user};
 use openseat_store::conformance::{self as fx, integrations, mail, runs};
 use openseat_store::model::{
-    AddressAdded, AtStart, BackendsAtStart, ContentSession, ForeignBundle, SessionAddress, Space,
-    User,
+    AddressAdded, AtStart, BackendsAtStart, ContentSession, ForeignBundle, Galaxy, Owner,
+    Principal, QuotaMethod, SessionAddress, Space, User, Volume, VolumeMountRow, VolumeState,
+    VolumeStep,
 };
 use openseat_store::postgres::{PgStore, Point};
 use openseat_store::repo::{
-    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, HookRepo, IntegrationRepo,
-    MailRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo,
+    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, GalaxyRepo, HookRepo,
+    IntegrationRepo, MailRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo, VolumeRepo,
 };
 use openseat_types::api::hub_socket::AttachedAs;
-use openseat_types::id::ForeignBundleId;
+use openseat_types::id::{ForeignBundleId, VolumeId};
 
 /// A user and a space of theirs, stored.
 async fn owner_and_space(store: &PgStore) -> (User, Space) {
@@ -863,6 +864,134 @@ async fn no_run_hook_outlives_its_creator_s_account() {
         deleted.unwrap();
         assert_eq!(made, Err(StoreError::NotFound));
         assert!(store.hooks_of_space(space.id).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+/// A galaxy with a quota for one volume of ten bytes and not for two, and
+/// the account that owns it.
+async fn a_galaxy_with_storage(store: &PgStore) -> (User, Galaxy) {
+    let owner = user(&format!("o{}", &random_hex()[..10]));
+    store.insert_user(&owner).await.unwrap();
+    let mut made = fx::galaxy(&format!("g{}", &random_hex()[..10]));
+    made.bounds.volume_quota = 15;
+    let member = fx::galaxy_member(&made, Principal::User(owner.id), "owner");
+    store.insert_galaxy(&made, &member, 99).await.unwrap();
+    (owner, made)
+}
+
+fn a_volume(of: &Galaxy, name: &str) -> Volume {
+    Volume {
+        id: VolumeId::new(),
+        created_at: NOW,
+        updated_at: NOW,
+        revision: 1,
+        galaxy_id: of.id,
+        name: name.to_owned(),
+        kind: "process".to_owned(),
+        backend: None,
+        quota_bytes: 10,
+        method: QuotaMethod::Measured,
+        shared_writers: false,
+        state: VolumeState::Creating,
+        group_id: None,
+        project_id: None,
+        used_bytes: None,
+        unshared_files: None,
+        measured_at: None,
+        delete_after: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_of_volumes_guards_the_sum_of_their_quotas() {
+    both_ways(|store, guarded| async move {
+        let (_, galaxy) = a_galaxy_with_storage(&store).await;
+        if !guarded {
+            store.without_guard("insert_volume");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (one, two) = (a_volume(&galaxy, "one"), a_volume(&galaxy, "two"));
+        let (x, y, waited) = race(
+            &store,
+            "insert_volume",
+            Point::BeforeCommit,
+            async move { a.insert_volume(&one, None).await },
+            async move { b.insert_volume(&two, None).await },
+        )
+        .await;
+        x.unwrap();
+        assert_eq!(waited, guarded);
+        if guarded {
+            let full = StoreError::AtLimit {
+                bound: "volume_quota",
+                max: 15,
+            };
+            assert_eq!(y, Err(full));
+        } else {
+            // Twenty bytes of fifteen.
+            y.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_volume_guards_its_one_writer() {
+    both_ways(|store, guarded| async move {
+        let (owner, galaxy) = a_galaxy_with_storage(&store).await;
+        let local = [("local".to_owned(), "process".to_owned())];
+        store.sync_backends(&local, NOW).await.unwrap();
+        let data = a_volume(&galaxy, "data");
+        store.insert_volume(&data, None).await.unwrap();
+        let made = VolumeStep::Made {
+            group_id: None,
+            project_id: None,
+        };
+        store
+            .step_volume(data.id, VolumeState::Creating, made, NOW)
+            .await
+            .unwrap();
+        let mut mounts = Vec::new();
+        for name in ["ingest", "board"] {
+            let mut space = fx::space(name, &owner);
+            space.owner = Owner::Galaxy(galaxy.id);
+            store
+                .insert_space_in_galaxy(&space, owner.id)
+                .await
+                .unwrap();
+            store.record_space_backend(space.id, "local").await.unwrap();
+            mounts.push(VolumeMountRow {
+                volume_id: data.id,
+                space_id: space.id,
+                created_at: NOW,
+                updated_at: NOW,
+                revision: 1,
+                path: "/mnt/data".to_owned(),
+                read_only: false,
+            });
+        }
+        if !guarded {
+            store.without_guard("put_mount");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (one, two) = (mounts.remove(0), mounts.remove(0));
+        let (x, y, waited) = race(
+            &store,
+            "put_mount",
+            Point::BeforeCommit,
+            async move { a.put_mount(&one, 1).await },
+            async move { b.put_mount(&two, 1).await },
+        )
+        .await;
+        x.unwrap();
+        assert_eq!(waited, guarded);
+        if guarded {
+            assert_eq!(y, Err(StoreError::WriterTaken));
+        } else {
+            // Two spaces write to a volume that has one writer.
+            y.unwrap();
+        }
     })
     .await;
 }

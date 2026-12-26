@@ -36,6 +36,7 @@ mod schema;
 mod sessions;
 mod spaces;
 mod variants;
+mod volumes;
 
 pub use events::EventWriter;
 pub use remote::RemoteFacts;

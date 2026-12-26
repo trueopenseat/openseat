@@ -3598,3 +3598,13 @@ async fn a_grant_for_a_galaxys_space_has_its_control_revision() {
     Box::pin(conformance::galaxies::a_grant_for_a_galaxys_space_has_its_control_revision(&store))
         .await;
 }
+
+#[tokio::test]
+async fn a_volume_of_a_newer_release_is_left() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::volumes::a_volume_of_a_newer_release_is_left(
+        &store,
+    ))
+    .await;
+}

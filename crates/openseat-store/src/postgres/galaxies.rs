@@ -11,6 +11,10 @@
 //! these two alone never wait on each other, since `insert_galaxy` holds the
 //! account's row in a way that goes with theirs.
 //!
+//! The volumes of a galaxy have a guard of their own, `volumes::VOLUMES`, that
+//! comes before the galaxy's row. The row of a volume comes after those of the
+//! galaxy and the space, and before the space's placement row.
+//!
 //! Some writes that are older than galaxies lock the space first: before
 //! `ROLES` in `put_access_rule`, `replace_access_rules` and `write_access`,
 //! and before the row of an account in `put_grant` and `insert_hook`. With
@@ -563,12 +567,7 @@ impl GalaxyRepo for PgStore {
             // leaves its revision, so only what is read here holds.
             // `insert_change` takes the same lock. The first phase of a move
             // of the backend is stored while its deployment is under way.
-            let working = sql(WORK_UNDER_WAY)
-                .bind(&id)
-                .bind(now - CHANGE_RUNS_AT_MOST_MS);
-            if tx.one(sql(DEPLOYMENT_BUSY).bind(&id), busy_from).await?
-                || tx.one(working, busy_from).await?
-            {
+            if work_under_way(tx, &id, now).await? {
                 return Err(StoreError::InProgress.into());
             }
             super::spaces::refuse_taken_external(tx, &owner, before.external.as_ref()).await?;
@@ -696,9 +695,19 @@ impl GalaxyRepo for PgStore {
     }
 }
 
+/// Whether a deployment, a change or a move of the backend of a space is
+/// under way at `now`, asked under the space's lock.
+pub(super) async fn work_under_way(tx: &mut Tx<'_>, space: &str, now: Millis) -> TxResult<bool> {
+    let working = sql(WORK_UNDER_WAY)
+        .bind(space)
+        .bind(now - CHANGE_RUNS_AT_MOST_MS);
+    Ok(tx.one(sql(DEPLOYMENT_BUSY).bind(space), busy_from).await?
+        || tx.one(working, busy_from).await?)
+}
+
 /// Locks a galaxy and reads it under the lock: what is decided over its
 /// members or its spaces stays so until the transaction ends.
-async fn lock_galaxy(tx: &mut Tx<'_>, id: &str) -> TxResult<Galaxy> {
+pub(super) async fn lock_galaxy(tx: &mut Tx<'_>, id: &str) -> TxResult<Galaxy> {
     tx.lock_ids(sql(LOCK_GALAXY).bind(id)).await?;
     Ok(tx
         .optional(sql(GALAXY).bind(id), galaxy_from)

@@ -27,7 +27,7 @@ use openseat_types::api::hooks::NotifySuspended;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
 use openseat_types::event::Event;
-use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, SpaceId, UserId};
+use openseat_types::id::{EventId, ForeignBundleId, GalaxyId, NodeId, SpaceId, UserId, VolumeId};
 use openseat_types::permissions::{Perm, PermSet, RoleKind};
 use openseat_types::project::Visibility;
 use sqlx::error::ErrorKind;
@@ -262,6 +262,15 @@ async fn every_write(
     write!(
         "update_space_moved",
         store.update_space_moved(&fresh().await, "other", "containers")
+    );
+    // Its mounts: of a volume that is not there, which is asked after the
+    // space.
+    let mount = super::volumes::mount(VolumeId::new(), id, true);
+    let is = fresh().await.revision;
+    write!("put_mount", store.put_mount(&mount, is));
+    write!(
+        "delete_mount",
+        store.delete_mount(mount.volume_id, id, is, T0 + 3)
     );
     // Its version and its output.
     let mut now = fresh().await;
@@ -953,6 +962,19 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
         "asked for by a person for many spaces: the deployer marks such a space as skipped, and \
          the rebuild of the others goes on",
         &["insert_rebuild"],
+    ),
+    (
+        "of a galaxy's volume, which is no space's; what mounts it in a space asks who owns the \
+         space",
+        &[
+            "insert_volume",
+            "allocate_volume_group",
+            "step_volume",
+            "resize_volume",
+            "set_shared_writers",
+            "delete_volume",
+            "restore_volume",
+        ],
     ),
     (
         "only removes access",

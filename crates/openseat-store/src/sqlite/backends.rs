@@ -543,6 +543,7 @@ impl BackendRepo for SqliteStore {
                 None => StoreError::NotFound,
             });
         }
+        super::volumes::refuse_mounts_elsewhere(&mut tx, &space.to_string(), to).await?;
         // A backend assigned (stage 5, piece 5.2c2).
         super::placement::raise_in(&mut tx, &space.to_string()).await?;
         tx.commit().await.map_err(map_error)
@@ -571,6 +572,7 @@ impl BackendRepo for SqliteStore {
             });
         }
         // Dropped without a commit on a refusal: the backend stays.
+        super::volumes::refuse_mounts_elsewhere(&mut tx, &space.id.to_string(), to).await?;
         let stored = self.update_space_on(&mut tx, space).await?;
         // The activation and the backend's change in one write: the
         // space's number moves with it (stage 5, piece 5.2c2).
