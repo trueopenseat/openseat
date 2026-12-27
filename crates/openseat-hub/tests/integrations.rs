@@ -2642,6 +2642,11 @@ impl Team {
 
     /// What an application is sent of a request of this account.
     async fn identity(&self, who: &str, space: &model::Space) -> String {
+        self.identity_for(who, space, HOUR).await
+    }
+
+    /// The same, of a content session that ends after `lasts` milliseconds.
+    async fn identity_for(&self, who: &str, space: &model::Space, lasts: i64) -> String {
         use openseat_store::repo::SessionRepo;
         use openseat_types::ports::SignPurpose;
         let app = &self.hub.app;
@@ -2661,7 +2666,7 @@ impl Team {
             session_id: session.id,
             at: None,
             value_hash: format!("{}-{who}", session.id),
-            expires_at: now() + HOUR,
+            expires_at: now() + lasts,
         };
         app.store.insert_content_session(&content).await.unwrap();
         let claims = serde_json::json!({
@@ -2989,12 +2994,12 @@ async fn a_viewer_who_is_gone_while_the_token_is_made_gets_none() {
     let vwr = t.hub.id_of("vwr").await;
     for (how, space) in [
         ("signed out", &board),
+        ("ended", &board),
         ("no access", &finance),
         ("disabled", &board),
     ] {
         t.agree("vwr", space).await;
         let socket = t.unit(space);
-        let identity = t.identity("vwr", space).await;
         let mut old = store
             .connection_by_id(connection.id)
             .await
@@ -3006,9 +3011,12 @@ async fn a_viewer_who_is_gone_while_the_token_is_made_gets_none() {
             s.refresh_delay_ms = 2000;
             s.refreshes
         });
+        let lasts = if how == "ended" { 1500 } else { HOUR };
+        let identity = t.identity_for("vwr", space, lasts).await;
         let (answer, ()) = tokio::join!(t.ask(&socket, &identity), async {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             match how {
+                "ended" => {}
                 "signed out" => {
                     for session in store.sessions_of_user(vwr).await.unwrap() {
                         store.delete_session(session.id).await.unwrap();
