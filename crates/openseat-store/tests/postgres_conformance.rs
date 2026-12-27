@@ -6077,6 +6077,13 @@ async fn an_owner_attachment_stops_a_move_in() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attachment_is_of_the_owner_that_was_read() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    Box::pin(conformance::galaxies::an_attachment_is_of_the_owner_that_was_read(&store)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_galaxys_space_has_no_owners_act() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);

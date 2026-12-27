@@ -7,10 +7,10 @@ mod galaxy_world;
 
 use galaxy_world::{ANALYTICS, Answer, HERE, Hub, MINUTE, world};
 use openseat_hub::api::route_table::table;
-use openseat_store::conformance::integrations::integration;
+use openseat_store::conformance::integrations::{connection, integration};
 use openseat_store::model::{
-    Attachment, Deployment, DeploymentState, HostMark, JoinRule, NewMember, NodeId,
-    Principal as Member, Release, SecretChange, Source, Space,
+    Attachment, Deployment, DeploymentState, HostMark, JoinRule, NewMember, NodeId, Owner,
+    Principal as Member, Release, SecretChange, Source, Space, SpaceKind,
 };
 use openseat_store::repo::{
     AccessRepo, DeploymentRepo, EventRepo, GalaxyRepo, IntegrationRepo, MemberRepo, ReviewRepo,
@@ -20,6 +20,7 @@ use openseat_store::testing_galaxies;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::IntegrationKind;
 use openseat_types::id::{BundleId, DeploymentId};
+
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -244,6 +245,12 @@ async fn a_space_is_made_in_a_galaxy_within_its_bounds() {
     assert_eq!(listed.names(), ["desk"]);
     let twice = hub.get("gown", &format!("{SPACES}?galaxy=finance")).await;
     assert_eq!(twice.outcome(), (400, Some("request.invalid")));
+    // The space is told of in its galaxy.
+    hub.app.events.flush().await;
+    let first = galaxy_events(&hub).await;
+    let made = first.iter().filter(|(kind, _)| kind == "space.created");
+    let made: Vec<&str> = made.map(|(_, d)| d["name"].as_str().unwrap()).collect();
+    assert!(!made.is_empty() && !made.contains(&"desk"), "{first:?}");
 
     // The bounds are set on a revision, by the administrators alone, and a
     // bound below what there is refuses what is new.
@@ -274,15 +281,27 @@ async fn the_owners_personal_acts_on_a_galaxys_space() {
     let store = &hub.app.store;
     let github = integration("github");
     store.insert_integration(&github).await.unwrap();
-    // It was attached for viewers while the space had another owner.
+    // It was attached as the owner's while an account owned the space: a
+    // move refuses such a space, so this is written past it.
+    let (board, gown) = (stored(&hub, "board").await, hub.id_of("gown").await);
     let attachment = Attachment {
-        space_id: stored(&hub, "board").await.id,
+        space_id: board.id,
         integration_id: github.id,
-        attached_as: AttachedAs::Viewer,
-        attached_by: hub.id_of("gown").await,
+        attached_as: AttachedAs::Owner,
+        attached_by: gown,
         attached_at: hub.app.now(),
     };
-    store.put_attachment(&attachment).await.unwrap();
+    testing_galaxies::write_owners(store, board.id, Some(gown), None)
+        .await
+        .unwrap();
+    store
+        .put_attachment(&attachment, Owner::User(gown))
+        .await
+        .unwrap();
+    let analytics = board.owner.galaxy().unwrap();
+    testing_galaxies::give_to_galaxy(store, board.id, analytics)
+        .await
+        .unwrap();
     let mut asked = Vec::new();
     for row in table() {
         let person = |need: &Need| matches!(need, Need::OwnerPerson { .. });
@@ -294,10 +313,7 @@ async fn the_owners_personal_acts_on_a_galaxys_space() {
         let path = row.route.path.replace("{integration}", "github");
         let bodies = match (method, row.route.path.contains("integrations")) {
             ("DELETE", _) => vec![None],
-            (_, true) => vec![
-                Some(json!({"as": "viewer"})),
-                Some(json!({"as": "owner", "state": "x"})),
-            ],
+            (_, true) => vec![Some(json!({"as": "owner", "state": "x"}))],
             _ => vec![Some(json!({"state": "x"}))],
         };
         for body in bodies {
@@ -366,6 +382,167 @@ async fn the_owners_personal_acts_on_a_galaxys_space() {
     assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
     let done = send("adm", "DELETE", None).await;
     assert!(done.status.is_success(), "{}", done.message());
+}
+
+/// A galaxy has no account to act for it: an integration for the viewers of
+/// its space is attached and detached by who may deploy there, signed in in
+/// person a moment ago. Of a personal space it stays its owner's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_deploys_attaches_for_the_viewers_of_a_galaxys_space() {
+    let hub = with_board().await;
+    let store = &hub.app.store;
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let mut chat = integration("chat");
+    chat.kind = IntegrationKind::Service;
+    store.insert_integration(&chat).await.unwrap();
+    let board = stored(&hub, "board").await.id;
+    let attached = async || store.attachment(board, github.id).await.unwrap();
+    let act = async |token: &str, method: &str, space: &str, name: &str| {
+        let path = format!("/api/v1/spaces/{space}/integrations/{name}");
+        let body = (method == "PUT").then(|| json!({"as": "viewer"}));
+        hub.send(token, method, &path, None, body).await
+    };
+    // The first round has nothing attached, the second has.
+    for method in ["PUT", "DELETE"] {
+        for who in ["gmem", "vwr"] {
+            let refused = act(hub.token(who), method, "board", "github").await;
+            assert_eq!(refused.outcome().0, 403, "{who}");
+            assert!(refused.message().contains("`space.deploy`"), "{who}");
+        }
+        for who in ["pub-plain", "mgr"] {
+            let hidden = act(hub.token(who), method, "board", "github").await;
+            let missing = act(hub.token(who), method, "nosuch", "github").await;
+            assert_eq!(hidden.status, 404, "{who}");
+            assert_eq!(hidden.outcome(), missing.outcome());
+            let said = hidden.message().replace("board", "nosuch");
+            assert_eq!(said, missing.message());
+        }
+        // The account may, and the token does not say so.
+        let token = narrow(&hub, "gown", &["space.open", "space.settings.edit"]).await;
+        let refused = act(&token, method, "board", "github").await;
+        assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+        // A token that was made by a token is no person who signed in.
+        let token = narrow(&hub, "gown", &["space.open", "space.deploy"]).await;
+        let refused = act(&token, method, "board", "github").await;
+        let want = (403, Some("auth.recent_signin_required"));
+        assert_eq!(refused.outcome(), want, "{}", refused.message());
+        assert_eq!(attached().await.is_some(), method == "DELETE");
+        if method == "PUT" {
+            let refused = act(hub.token("gown"), "PUT", "board", "chat").await;
+            assert_eq!(refused.outcome().1, Some("integration.kind_mismatch"));
+            let done = act(hub.token("gpub"), "PUT", "board", "github").await;
+            assert_eq!(done.outcome(), (200, None), "{}", done.json());
+        }
+    }
+    for who in ["gpub", "gadm", "gown", "adm"] {
+        let done = act(hub.token(who), "PUT", "board", "github").await;
+        assert_eq!(done.outcome(), (200, None), "{who}: {}", done.json());
+        let now = attached().await.expect("attached");
+        let by = hub.id_of(who).await;
+        assert_eq!((now.attached_as, now.attached_by), (AttachedAs::Viewer, by));
+        let done = act(hub.token(who), "DELETE", "board", "github").await;
+        assert_eq!(done.status, 204, "{who}");
+        assert!(attached().await.is_none(), "{who}");
+        hub.app.events.flush().await;
+        let events = store.list_events(Some(board), None, 100).await.unwrap();
+        for kind in ["integration.attached", "integration.detached"] {
+            let last = events.iter().filter(|e| e.kind == kind);
+            let last = last.max_by_key(|e| e.created_at).expect(kind);
+            assert_eq!(last.actor_id, Some(by), "{who}: {kind}");
+            assert_eq!(last.detail["as"], "viewer", "{who}: {kind}");
+        }
+    }
+
+    // A personal space: who deploys there by a rule does not, nor does an
+    // administrator.
+    personal(&hub, "gpub", "desk").await;
+    let revision = stored(&hub, "desk").await.revision;
+    let rules = json!({"visibility": "private", "rules": [
+        {"principal_kind": "user", "principal": "gown", "role": "owner"},
+    ]});
+    let access = "/api/v1/spaces/desk/access";
+    let put = hub
+        .change("gpub", "PUT", access, revision, Some(rules))
+        .await;
+    assert_eq!(put.outcome(), (200, None), "{}", put.json());
+    for method in ["PUT", "DELETE"] {
+        for who in ["gown", "adm"] {
+            let refused = act(hub.token(who), method, "desk", "github").await;
+            assert_eq!(refused.outcome(), (403, Some("auth.forbidden")), "{who}");
+            assert!(refused.message().contains("owner"), "{}", refused.message());
+        }
+        let done = act(hub.token("gpub"), method, "desk", "github").await;
+        assert!(done.status.is_success(), "{method}");
+    }
+}
+
+/// The space goes to another owner after the request read it, and before it
+/// is written: nothing is attached or detached on the word of before, and
+/// who may still open the space is told what happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_while_an_integration_is_attached_or_detached() {
+    let hub = with_board().await;
+    let store = &hub.app.store;
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let analytics = stored(&hub, "board").await.owner;
+    let (gpub, plain) = (hub.id_of("gpub").await, hub.id_of("pub-plain").await);
+    let account = store.user(gpub).await.unwrap().unwrap();
+    store
+        .put_connection(&connection(&account, &github))
+        .await
+        .unwrap();
+    personal(&hub, "gpub", "desk").await;
+    let mut desk = stored(&hub, "desk").await;
+    desk.kind = SpaceKind::Job;
+    store.update_space(&desk).await.unwrap();
+    let state = hub.get("gpub", "/api/v1/spaces/desk").await.json();
+    let state = state["owner_approval"]["current_state"].clone();
+    let another = (409, Some("conflict.revision"));
+    let owned = (409, Some("space.galaxy_owned"));
+    let hidden = (404, Some("request.not_found"));
+    let (person, other) = (Owner::User(gpub), Owner::User(plain));
+    let viewer = json!({"as": "viewer"});
+    let owner = json!({"as": "owner", "state": state});
+    for (who, space, from, to, body, want) in [
+        ("gpub", "desk", person, analytics, Some(&owner), owned),
+        ("gpub", "desk", person, analytics, Some(&viewer), another),
+        ("gpub", "desk", person, analytics, None, another),
+        ("adm", "board", analytics, other, Some(&viewer), another),
+        ("adm", "board", analytics, other, None, another),
+        // Who may not open it any more learns nothing of it.
+        ("gpub", "board", analytics, other, Some(&viewer), hidden),
+        ("gpub", "board", analytics, other, None, hidden),
+    ] {
+        let what = format!("{who}: {space}: {body:?}");
+        let id = stored(&hub, space).await.id;
+        testing_galaxies::write_owners(store, id, from.user(), from.galaxy())
+            .await
+            .unwrap();
+        let path = format!("/api/v1/spaces/{space}/integrations/github");
+        let method = if body.is_some() { "PUT" } else { "DELETE" };
+        if body.is_none() {
+            let put = hub.send(hub.token(who), "PUT", &path, None, Some(viewer.clone()));
+            assert_eq!(put.await.outcome(), (200, None), "{what}");
+        }
+        let before = store.attachments(id).await.unwrap();
+        let act = hub.send(hub.token(who), method, &path, None, body.cloned());
+        let refused = testing_galaxies::gone_meanwhile(store, id, to, act)
+            .await
+            .unwrap();
+        assert_eq!(refused.outcome(), want, "{what}: {}", refused.message());
+        assert!(!refused.message().contains("follow"), "{what}");
+        assert_eq!(store.attachments(id).await.unwrap(), before, "{what}");
+        if want == hidden {
+            let path = "/api/v1/spaces/nosuch/integrations/github";
+            let missing = hub.send(hub.token(who), method, path, None, body.cloned());
+            assert_eq!(refused.message(), missing.await.message(), "{what}");
+        }
+        if body.is_none() {
+            store.delete_attachment(id, github.id, to).await.unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -655,7 +832,10 @@ async fn who_accepts_a_space_is_told_what_stays() {
         attached_by: gown,
         attached_at: now,
     };
-    store.put_attachment(&attachment).await.unwrap();
+    store
+        .put_attachment(&attachment, board.owner)
+        .await
+        .unwrap();
     let source = Source {
         space_id: board.id,
         created_at: now,
@@ -1125,7 +1305,10 @@ async fn what_cannot_be_read_after_a_move_is_left_out() {
         attached_by: hub.id_of("gown").await,
         attached_at: hub.app.now(),
     };
-    store.put_attachment(&attachment).await.unwrap();
+    store
+        .put_attachment(&attachment, board.owner)
+        .await
+        .unwrap();
     assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
     let broken = testing_galaxies::break_attachment(store, board.id);
     broken.await.unwrap();
@@ -1317,13 +1500,22 @@ async fn a_review_of_a_galaxys_space_says_what_ends() {
     };
     for change in [
         json!({"kind": "owner_approve", "state": "x"}),
-        json!({"kind": "integration_attach", "integration": "github", "as": "viewer"}),
         json!({"kind": "integration_attach", "integration": "github", "as": "owner", "state": "x"}),
     ] {
         let refused = prepare(&gown, change.clone()).await;
         let want = (409, Some("space.galaxy_owned"));
         assert_eq!(refused.outcome(), want, "{change}: {}", refused.message());
     }
+    // For its viewers, by who may deploy in the space.
+    let viewers = json!({"kind": "integration_attach", "integration": "github", "as": "viewer"});
+    let gmem = hub.dashboard("gmem", MINUTE).await;
+    let refused = prepare(&gmem, viewers.clone()).await;
+    assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+    let stranger = hub.dashboard("pub-plain", MINUTE).await;
+    let hidden = prepare(&stranger, viewers.clone()).await;
+    assert_eq!(hidden.status, 404, "{}", hidden.message());
+    let made = prepare(&gpub, viewers).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
     let on = json!({"kind": "self_access", "enabled": true});
     let refused = prepare(&gpub, on.clone()).await;
     assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
@@ -1349,6 +1541,118 @@ async fn a_review_of_a_galaxys_space_says_what_ends() {
     assert_eq!(made.outcome(), (201, None), "{}", made.json());
     let said = words(made.json()).await;
     assert!(!said.contains("as a member of the galaxy ends"), "{said}");
+}
+
+/// A browser signed in as `who` opens the page of the review and agrees; the
+/// status and the page it is given.
+async fn agree(hub: &Hub, who: &str, (age, id): &(i64, String), space: &str) -> (u16, String) {
+    use http_body_util::BodyExt;
+    use openseat_auth::session::CookieKind;
+    use tower::ServiceExt;
+    let auth = &hub.app.auth;
+    // The session of the dashboard's token, which the review belongs to.
+    let signed_in = auth.sign_in(who, galaxy_world::PASSWORD, HERE).await;
+    let other = signed_in.unwrap().value;
+    let cookie = auth.cookies().set(CookieKind::Session, &other, false);
+    let session = format!("{:x>43}", format!("{who}-{age}"));
+    let cookie = cookie.unwrap().replace(other.as_str(), &session);
+    let password = galaxy_world::PASSWORD.replace(' ', "+");
+    let form = format!("password={password}&confirm={space}");
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/auth/review/{id}"))
+        .header("cookie", cookie.split(';').next().unwrap())
+        .header("origin", hub.app.hub_origin.clone())
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(form))
+        .unwrap();
+    request.extensions_mut().insert(openseat_hub::api::Ctx {
+        request_id: "test-request".to_owned(),
+        client: HERE,
+        https: false,
+    });
+    let answer = hub.router.clone().oneshot(request).await.unwrap();
+    let status = answer.status().as_u16();
+    let body = answer.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// What a review attaches for the viewers of a galaxy's space, and detaches,
+/// is done at the agreement, by who may do it then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
+    let hub = with_board().await;
+    let store = &hub.app.store;
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let made_so_far = std::sync::atomic::AtomicI64::new(0);
+    let prepare = async |who: &str, space: &str, attach: bool| {
+        // A session of its own for each review.
+        let age = MINUTE + made_so_far.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let token = hub.dashboard(who, age).await;
+        let change = if attach {
+            json!({"kind": "integration_attach", "integration": "github", "as": "viewer"})
+        } else {
+            json!({"kind": "integration_detach", "integration": "github"})
+        };
+        let body = json!({"space": space, "return_to": "/", "changes": [change]});
+        let made = hub.send(&token, "POST", "/api/v1/reviews", None, Some(body));
+        let made = made.await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        (age, made.json()["id"].as_str().unwrap().to_owned())
+    };
+    let attached = async |space: &str| {
+        let id = stored(&hub, space).await.id;
+        let found = store.attachment(id, github.id).await.unwrap();
+        found.map(|a| (a.attached_as, a.attached_by))
+    };
+    let gpub = hub.id_of("gpub").await;
+    let by_gpub = Some((AttachedAs::Viewer, gpub));
+    let id = prepare("gpub", "board", true).await;
+    let (status, body) = agree(&hub, "gpub", &id, "board").await;
+    assert_eq!(status, 303, "{body}");
+    assert_eq!(attached("board").await, by_gpub);
+    let id = prepare("gown", "board", false).await;
+    let (status, body) = agree(&hub, "gown", &id, "board").await;
+    assert_eq!(status, 303, "{body}");
+    assert_eq!(attached("board").await, None);
+
+    // Prepared by the owner of a space that then comes to the galaxy: who may
+    // deploy there still does it, and a member who may not does not.
+    for (who, space, want) in [("gadm", "desk", 303), ("gmem", "shelf", 403)] {
+        personal(&hub, who, space).await;
+        let by = Some((AttachedAs::Viewer, hub.id_of(who).await));
+        let id = stored(&hub, space).await.id;
+        let analytics = stored(&hub, "board").await.owner.galaxy().unwrap();
+        let to_attach = prepare(who, space, true).await;
+        testing_galaxies::give_to_galaxy(store, id, analytics)
+            .await
+            .unwrap();
+        let (status, body) = agree(&hub, who, &to_attach, space).await;
+        assert_eq!(status, want, "{who}: {body}");
+        let done = want == 303;
+        assert_eq!(attached(space).await, by.filter(|_| done), "{who}");
+        // The same for what is attached.
+        let owner = Owner::User(hub.id_of(who).await);
+        testing_galaxies::write_owners(store, id, owner.user(), None)
+            .await
+            .unwrap();
+        let there = Attachment {
+            space_id: id,
+            integration_id: github.id,
+            attached_as: AttachedAs::Viewer,
+            attached_by: owner.user().unwrap(),
+            attached_at: hub.app.now(),
+        };
+        store.put_attachment(&there, owner).await.unwrap();
+        let to_detach = prepare(who, space, false).await;
+        testing_galaxies::give_to_galaxy(store, id, analytics)
+            .await
+            .unwrap();
+        let (status, body) = agree(&hub, who, &to_detach, space).await;
+        assert_eq!(status, want, "{who}: {body}");
+        assert_eq!(attached(space).await.is_none(), done, "{who}");
+    }
 }
 
 /// A node of the release before galaxies would serve a galaxy's space

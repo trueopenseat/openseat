@@ -6,8 +6,8 @@ use super::spaces::{LOCK_SPACE, secret_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, json, parsed, sql, unmatched, word};
 use crate::model::{
-    Approved, Attachment, Connection, DeploymentSource, Grant, Integration, Millis, SealedTokens,
-    Secret, Source, Space, SpaceHub,
+    Approved, Attachment, Connection, DeploymentSource, Grant, Integration, Millis, Owner,
+    SealedTokens, Secret, Source, Space, SpaceHub,
 };
 use crate::repo::{IntegrationRepo, StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
@@ -877,15 +877,16 @@ impl IntegrationRepo for PgStore {
     ) -> StoreResult<Option<Attachment>> {
         self.hub_attachment(space, integration).await
     }
-    async fn put_attachment(&self, attachment: &Attachment) -> StoreResult<()> {
-        self.hub_put_attachment(attachment).await
+    async fn put_attachment(&self, attachment: &Attachment, owner: Owner) -> StoreResult<()> {
+        self.hub_put_attachment(attachment, owner).await
     }
     async fn delete_attachment(
         &self,
         space: SpaceId,
         integration: IntegrationId,
+        owner: Owner,
     ) -> StoreResult<bool> {
-        self.hub_delete_attachment(space, integration).await
+        self.hub_delete_attachment(space, integration, owner).await
     }
     async fn owner_changed(&self, space: SpaceId) -> StoreResult<()> {
         self.hub_owner_changed(space).await

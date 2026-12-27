@@ -3535,6 +3535,13 @@ async fn an_owner_attachment_stops_a_move_in() {
 }
 
 #[tokio::test]
+async fn an_attachment_is_of_the_owner_that_was_read() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::an_attachment_is_of_the_owner_that_was_read(&store)).await;
+}
+
+#[tokio::test]
 async fn a_galaxys_space_has_no_owners_act() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

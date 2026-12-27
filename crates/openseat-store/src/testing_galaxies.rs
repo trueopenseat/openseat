@@ -525,6 +525,62 @@ pub async fn write_owners(
     }
 }
 
+/// Runs `act` while the space goes to `owner`, as raw SQL: what `act` reads
+/// first is the owner of before, and what it writes to the space waits until
+/// the space has gone.
+pub async fn gone_meanwhile<T>(
+    store: &HubStore,
+    space: SpaceId,
+    owner: Owner,
+    act: impl Future<Output = T>,
+) -> StoreResult<T> {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+    let user = owner.user().map(|o| o.to_string());
+    let galaxy = owner.galaxy().map(|g| g.to_string());
+    let space = space.to_string();
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            let mut tx = s
+                .writer_pool()
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(failed)?;
+            sqlx::query("UPDATE spaces SET owner_id = ?, galaxy_id = ? WHERE id = ?")
+                .bind(user)
+                .bind(galaxy)
+                .bind(space)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let (done, gone) = tokio::join!(act, async {
+                tokio::time::sleep(WAIT).await;
+                tx.commit().await
+            });
+            gone.map_err(failed).map(|()| done)
+        }
+        HubStore::Postgres(s) => {
+            let mut tx = s
+                .pool_for_tests()
+                .begin_with(crate::postgres::tx::BEGIN_WRITING)
+                .await
+                .map_err(failed)?;
+            sqlx::query("UPDATE spaces SET owner_id = $1, galaxy_id = $2 WHERE id = $3")
+                .bind(user)
+                .bind(galaxy)
+                .bind(space)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let (done, gone) = tokio::join!(act, async {
+                tokio::time::sleep(WAIT).await;
+                tx.commit().await
+            });
+            gone.map_err(failed).map(|()| done)
+        }
+        HubStore::Following(_) => Err(PINNED),
+    }
+}
+
 /// Marks a stored rule as bound to the galaxy of its space.
 pub async fn bind_rule(store: &HubStore, space: SpaceId, principal: Principal) -> StoreResult<()> {
     let (kind, id) = crate::testing_roles::columns(principal);

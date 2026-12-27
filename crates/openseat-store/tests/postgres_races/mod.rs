@@ -259,12 +259,10 @@ async fn the_space_guards_a_grant_against_a_detach() {
             .await
             .unwrap();
         store
-            .put_attachment(&integrations::attachment_of(
-                &space,
-                &integration,
-                AttachedAs::Viewer,
-                &owner,
-            ))
+            .put_attachment(
+                &integrations::attachment_of(&space, &integration, AttachedAs::Viewer, &owner),
+                space.owner,
+            )
             .await
             .unwrap();
         if !guarded {
@@ -272,12 +270,12 @@ async fn the_space_guards_a_grant_against_a_detach() {
         }
         let grant = integrations::grant_of(&owner, &space, &integration);
         let (a, b) = (store.clone(), store.clone());
-        let (sid, iid) = (space.id, integration.id);
+        let (sid, iid, owned) = (space.id, integration.id, space.owner);
         let (detached, granted, waited) = race(
             &store,
             "delete_attachment",
             Point::BeforeCommit,
-            async move { a.delete_attachment(sid, iid).await },
+            async move { a.delete_attachment(sid, iid, owned).await },
             async move { b.put_grant(&grant).await },
         )
         .await;

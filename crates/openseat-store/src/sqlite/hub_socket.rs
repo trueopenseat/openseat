@@ -5,7 +5,7 @@
 use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
 };
-use crate::model::{Approved, Attachment, Grant, Millis, Space, SpaceHub};
+use crate::model::{Approved, Attachment, Grant, Millis, Owner, Space, SpaceHub};
 use crate::repo::{StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
@@ -119,9 +119,10 @@ impl SqliteStore {
         .await
     }
 
-    pub(super) async fn hub_put_attachment(&self, a: &Attachment) -> StoreResult<()> {
+    pub(super) async fn hub_put_attachment(&self, a: &Attachment, owner: Owner) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         super::spaces::refuse_elsewhere(&mut tx, &a.space_id.to_string()).await?;
+        super::spaces::refuse_another_owner(&mut tx, &a.space_id.to_string(), owner).await?;
         if a.attached_as == AttachedAs::Owner {
             super::spaces::refuse_of_a_galaxy(&mut tx, &a.space_id.to_string()).await?;
             // Following and the owner's token do not go together (C14).
@@ -181,9 +182,11 @@ impl SqliteStore {
         &self,
         space: SpaceId,
         integration: IntegrationId,
+        owner: Owner,
     ) -> StoreResult<bool> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         super::spaces::refuse_elsewhere(&mut tx, &space.to_string()).await?;
+        super::spaces::refuse_another_owner(&mut tx, &space.to_string(), owner).await?;
         execute(
             sqlx::query("DELETE FROM grants WHERE space_id = ? AND integration_id = ?")
                 .bind(space.to_string())

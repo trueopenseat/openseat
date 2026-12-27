@@ -1821,10 +1821,9 @@ pub async fn create(
                 granted.owned_by_an_account("approve its state")?;
             }
             ReviewChange::IntegrationAttach { attached_as, .. }
-                if *attached_as != AttachedAs::Service =>
+                if *attached_as == AttachedAs::Owner =>
             {
-                granted
-                    .owned_by_an_account("attach an integration for its viewers or its owner")?;
+                granted.owned_by_an_account("attach an integration as its owner")?;
             }
             _ => {}
         }
@@ -5364,7 +5363,12 @@ pub async fn perform(
             .await
             .map_err(|error| {
                 let error = error_of(error);
-                if error.code == ErrorCode::ReviewObjectChanged {
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!(
+                        "The owner of the space {}",
+                        visible(&row.space_name)
+                    ))
+                } else if error.code == ErrorCode::ReviewObjectChanged {
                     changed(&format!(
                         "The integration the name {} stood for",
                         visible(&integration)

@@ -584,12 +584,12 @@ pub async fn following_and_an_owner_attachment_at_once<S: Store + Clone + 'stati
         let owner = attachment_of(&team, &github, AttachedAs::Owner, &bob);
         let answers = at_once(8, |n| {
             let store = store.clone();
-            let (source, owner) = (source.clone(), owner.clone());
+            let (source, owner, owned) = (source.clone(), owner.clone(), team.owner);
             async move {
                 if n % 2 == 0 {
                     (true, store.put_source(&source).await.map(|_| ()))
                 } else {
-                    (false, store.put_attachment(&owner).await)
+                    (false, store.put_attachment(&owner, owned).await)
                 }
             }
         })
@@ -639,7 +639,7 @@ pub async fn a_grant_and_a_detach_or_a_disconnect_at_once<S: Store + Clone + 'st
     store.insert_integration(&github).await.unwrap();
     let viewer = attachment_of(&team, &github, AttachedAs::Viewer, &bob);
     for round in Rounds::new() {
-        store.put_attachment(&viewer).await.unwrap();
+        store.put_attachment(&viewer, team.owner).await.unwrap();
         if store.connection(ada.id, github.id).await.unwrap().is_none() {
             store
                 .put_connection(&connection(&ada, &github))
@@ -651,12 +651,13 @@ pub async fn a_grant_and_a_detach_or_a_disconnect_at_once<S: Store + Clone + 'st
             let store = store.clone();
             let grant = grant_of(&ada, &team, &github);
             let (space, integration, user) = (team.id, github.id, ada.id);
+            let owned = team.owner;
             async move {
                 if n > 0 {
                     store.put_grant(&grant).await
                 } else if detach {
                     store
-                        .delete_attachment(space, integration)
+                        .delete_attachment(space, integration, owned)
                         .await
                         .map(|_| ())
                 } else {

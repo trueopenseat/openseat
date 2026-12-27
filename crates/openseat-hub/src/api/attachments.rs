@@ -1,12 +1,13 @@
 //! Attaching integrations to spaces, the owner's approval and viewers'
 //! grants (stage 2b, milestone 2b.3).
 
+use super::route_table::VIEWERS_IN_A_GALAXY;
 use super::{ApiResult, Caller, Json, changed_elsewhere, no_content, ok, owner_out, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_deploy::approval;
-use openseat_store::model::{self, Space, SpaceKind};
+use openseat_store::model::{self, Owner, Space, SpaceKind};
 use openseat_store::repo::{
     AddressRepo, DeploymentRepo, EventRepo, IntegrationRepo, SpaceRepo, StoreError,
 };
@@ -156,8 +157,17 @@ pub async fn attach_noting(
 ) -> ApiResult<Response> {
     const FOR_A_PERSON: &str = "attach an integration for its viewers or its owner";
     let granted = caller.space(&app, &name).await?;
-    if body.attached_as != AttachedAs::Service {
-        granted.owned_by_an_account(FOR_A_PERSON)?;
+    let in_a_galaxy = matches!(granted.space.owner, Owner::Galaxy(_));
+    match body.attached_as {
+        AttachedAs::Service => {}
+        // Whoever deploys to a galaxy's space controls the code that asks
+        // for the viewers' tokens, and the consent page says so.
+        AttachedAs::Viewer if in_a_galaxy => {
+            caller.case(Some(&granted), VIEWERS_IN_A_GALAXY, FOR_A_PERSON)?;
+        }
+        AttachedAs::Viewer | AttachedAs::Owner => {
+            granted.owned_by_an_account("attach an integration as its owner")?;
+        }
     }
     let space = granted.space.clone();
     let now = app.now();
@@ -173,7 +183,9 @@ pub async fn attach_noting(
             }
         }
         AttachedAs::Viewer | AttachedAs::Owner => {
-            caller.owner_person(&granted, FOR_A_PERSON)?;
+            if !in_a_galaxy {
+                caller.owner_person(&granted, FOR_A_PERSON)?;
+            }
             if integration.kind != IntegrationKind::User {
                 return Err(kind_mismatch(format!(
                     "`{}` is a service integration; it can only be attached `--as service`.",
@@ -259,10 +271,14 @@ pub async fn attach_noting(
     {
         return Err(super::sources::follow_owner_integration(&space.name));
     }
-    match app.store.put_attachment(&attachment).await {
+    match app.store.put_attachment(&attachment, space.owner).await {
         Ok(()) => {}
-        // Following was turned on meanwhile.
-        Err(openseat_store::repo::StoreError::Conflict) => {
+        // The space has another owner, or following was turned on meanwhile.
+        Err(StoreError::Conflict) => {
+            let as_owner = body.attached_as == AttachedAs::Owner;
+            if let Some(moved) = moved_meanwhile(&app, &caller, &space, as_owner).await? {
+                return Err(moved);
+            }
             return Err(super::sources::follow_owner_integration(&space.name));
         }
         Err(e) => return Err(e.into()),
@@ -294,6 +310,46 @@ pub async fn attach_noting(
     Ok(ok(
         &attachment_out(&app, &attachment, &integration.name).await
     ))
+}
+
+/// Why nothing was written to a space that has another owner than `read`,
+/// which the request was allowed under; none if the owner is the same.
+/// Whoever may not open the space now is told what is told of a space that is
+/// not there. `as_owner` is the act of an account that owns the space.
+async fn moved_meanwhile(
+    app: &App,
+    caller: &Caller,
+    read: &Space,
+    as_owner: bool,
+) -> ApiResult<Option<super::ApiError>> {
+    let opens = app
+        .auth
+        .cache()
+        .user_may_open(caller.user_id(), read.id)
+        .await;
+    let now = app.store.space(read.id).await?;
+    let Some(now) = now.filter(|_| opens == Some(true)) else {
+        return Err(super::not_found("space with this name"));
+    };
+    if now.owner == read.owner {
+        return Ok(None);
+    }
+    if as_owner && matches!(now.owner, Owner::Galaxy(_)) {
+        return Ok(Some(changed_elsewhere(&now).into()));
+    }
+    Ok(Some(another_owner(&now)))
+}
+
+fn another_owner(space: &Space) -> super::ApiError {
+    Error::new(
+        ErrorCode::ConflictRevision,
+        format!(
+            "Space `{}` has another owner since this request began, and nothing was changed. \
+             Look at the space again.",
+            space.name
+        ),
+    )
+    .into()
 }
 
 pub async fn detach(
@@ -328,16 +384,27 @@ pub async fn detach_noting(
     };
     // The owner may detach whatever is attached to their space (§6); an
     // administrator, who attaches a service integration, may detach it.
-    let case = if attachment.attached_as == AttachedAs::Service {
-        "service"
-    } else {
-        "personal"
+    // What serves the viewers of a galaxy's space is detached by who may
+    // attach it.
+    let case = match (attachment.attached_as, space.owner) {
+        (AttachedAs::Service, _) => "service",
+        (AttachedAs::Viewer, Owner::Galaxy(_)) => VIEWERS_IN_A_GALAXY,
+        (AttachedAs::Viewer | AttachedAs::Owner, _) => "personal",
     };
     caller.case(Some(&granted), case, "detach this integration")?;
     caller.p.require_recent_sign_in(now)?;
-    app.store
-        .delete_attachment(space.id, integration.id)
-        .await?;
+    match app
+        .store
+        .delete_attachment(space.id, integration.id, space.owner)
+        .await
+    {
+        Ok(_) => {}
+        Err(StoreError::Conflict) => {
+            let moved = moved_meanwhile(&app, &caller, &space, false).await?;
+            return Err(moved.unwrap_or_else(|| another_owner(&space)));
+        }
+        Err(e) => return Err(e.into()),
+    }
     app.events.record(
         Event::new("integration.detached", now)
             .space(space.id)

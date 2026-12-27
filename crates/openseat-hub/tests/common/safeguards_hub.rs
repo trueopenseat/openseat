@@ -342,7 +342,7 @@ impl Fixture {
                     attached_as,
                     attached_by: self.admin,
                     attached_at: now(),
-                })
+                }, space.owner)
                 .await
                 .unwrap();
         }

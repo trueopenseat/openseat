@@ -18,7 +18,7 @@ use crate::model::{
     DashboardIssue, Deployment, DeploymentSource, DeploymentState, DeviceCode, DeviceCodeId,
     DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun, Environment, EnvironmentState,
     Firing, ForeignBundle, Grant, Group, Identity, IdentityId, Integration, Lease, LoginAttempt,
-    LoginReservation, LoginReservations, MailCount, Millis, OutboxRow, Output, Principal,
+    LoginReservation, LoginReservations, MailCount, Millis, OutboxRow, Output, Owner, Principal,
     ProviderRecord, Review, Run, SamlCaps, SamlFinish, SamlRequest, ScheduleRow, SealedTokens,
     Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail, StrayUnit, Token, User,
     Version,
@@ -2650,17 +2650,21 @@ pub trait IntegrationRepo: Send + Sync {
     /// change of the way removes the grants given for it. As `owner`, only
     /// while the space does not follow its source, checked in the same
     /// transaction: otherwise [`StoreError::Conflict`] and nothing is
-    /// stored.
+    /// stored. The same answer, whatever the way, when `owner` is not the
+    /// space's now: the caller was allowed it under the owner it read.
     fn put_attachment(
         &self,
         attachment: &Attachment,
+        owner: Owner,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Detaches an integration and removes the grants given for it (B10).
-    /// Returns whether it was attached.
+    /// Returns whether it was attached. [`StoreError::Conflict`], and
+    /// nothing is removed, when `owner` is not the space's now.
     fn delete_attachment(
         &self,
         space: SpaceId,
         integration: IntegrationId,
+        owner: Owner,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// After a space got a new owner: its grants lapse and its attachments
     /// as `owner` are removed (B10, §6).

@@ -213,13 +213,14 @@ fn decide_on(w: &World, jar: &Jar, html: &str, decision: &str) -> Reply {
     let field = |name: &str| attribute(&html, &format!("name=\"{name}\""), "value");
     let form = format!(
         "space={}&integration={}&address={}&return={}&account={}&generation={}\
-         &decision={decision}",
+         &control={}&decision={decision}",
         field("space"),
         field("integration"),
         field("address"),
         encode(&field("return")),
         encode(&field("account")),
         field("generation"),
+        encode(&field("control")),
     );
     page(w, "POST", "/auth/consent", jar, Some(&form))
 }

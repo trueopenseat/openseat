@@ -296,17 +296,15 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .unwrap(),
         ),
         "put_attachment" => store
-            .put_attachment(&integrations::attachment_of(
-                &sp,
-                &integration,
-                AttachedAs::Viewer,
-                owner,
-            ))
+            .put_attachment(
+                &integrations::attachment_of(&sp, &integration, AttachedAs::Viewer, owner),
+                sp.owner,
+            )
             .await
             .unwrap(),
         "delete_attachment" => ignore(
             store
-                .delete_attachment(sp.id, integration.id)
+                .delete_attachment(sp.id, integration.id, sp.owner)
                 .await
                 .unwrap(),
         ),

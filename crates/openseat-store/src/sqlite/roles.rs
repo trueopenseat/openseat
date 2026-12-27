@@ -254,6 +254,7 @@ impl RoleRepo for SqliteStore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_error)?;
+        let stored = role.permissions.to_stored_keeping(&raw);
         sqlx::query(
             "UPDATE roles SET name = ?, description = ?, permissions = ?, reach = ?,
                 every_space = ?, space_role = ?, revision = revision + 1, updated_at = ?
@@ -261,7 +262,7 @@ impl RoleRepo for SqliteStore {
         )
         .bind(&role.name)
         .bind(&role.description)
-        .bind(role.permissions.to_stored_keeping(&raw))
+        .bind(&stored)
         .bind(&role.reach)
         .bind(&role.every_space)
         .bind(&role.space_role)
@@ -271,8 +272,14 @@ impl RoleRepo for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
-        if role.kind == RoleKind::Galaxy {
-            super::galaxies::raise_where_held(&mut tx, &role.key, role.updated_at).await?;
+        match role.kind {
+            RoleKind::Galaxy => {
+                super::galaxies::raise_where_held(&mut tx, &role.key, role.updated_at).await?;
+            }
+            RoleKind::Space if stored != raw => {
+                super::galaxies::raise_where_given(&mut tx, &role.key, role.updated_at).await?;
+            }
+            _ => {}
         }
         let access_revision = bump(&mut tx).await?;
         tx.commit().await.map_err(map_error)?;
