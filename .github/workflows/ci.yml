@@ -775,6 +775,16 @@ jobs:
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_roles -- --test-threads=1
+      # Galaxies across nodes (galaxies, GX1): an older node alive stops
+      # them, and a change of a member or a role reaches the other node.
+      - name: Build the galaxies test
+        run: >-
+          cargo test --locked -p openseat-hub --features test-hooks,test-serial
+          --test cluster_galaxies --no-run
+      - name: Test galaxies across nodes
+        run: >-
+          cargo test --locked -p openseat-hub --features test-hooks,test-serial
+          --test cluster_galaxies -- --test-threads=1
       - name: The server's log
         if: failure()
         run: docker logs pg
