@@ -764,12 +764,12 @@ fn the_documents_of_the_repository_gather_with_no_broken_link() {
     gather(&options(&dir, "dev")).unwrap();
     let content = dir.join("site/content");
     let count = |d: &str| std::fs::read_dir(content.join(d)).unwrap().count();
-    // Every document is a page: Every file of docs/, one of them held, one an alias,
+    // Every document is a page: Every file of docs/, one of them an alias,
     // and the landing page, changelog, security and hub.toml pages.
     assert_eq!(count("start"), 6, "the index and five pages");
     assert!(content.join("project/changelog/unreleased.md").is_file());
     assert!(content.join("reference/hub-toml.md").is_file());
-    assert!(!content.join("reference/permissions.md").exists(), "held");
+    assert!(content.join("reference/permissions.md").is_file());
     let build = std::fs::read_to_string(dir.join("site/data/build.toml")).unwrap();
     assert!(build.starts_with("version = \"dev\""));
     std::fs::remove_dir_all(&dir).unwrap();
