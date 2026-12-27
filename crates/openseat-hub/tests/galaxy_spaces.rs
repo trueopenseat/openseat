@@ -2,6 +2,7 @@
 //! §4 and §7): who makes, moves and offers them, what the account that owns a
 //! space does in person, and what nobody else learns.
 
+mod common;
 #[path = "common/galaxy_world.rs"]
 mod galaxy_world;
 
@@ -1700,4 +1701,131 @@ async fn a_mixed_cluster_takes_no_space_in() {
     assert!(stored(&hub, "desk").await.owner.galaxy().is_none());
     // Out of the galaxy a space may go.
     assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
+}
+
+/// The real Hub binary and the real command line: a space is made in a galaxy
+/// with `deploy --galaxy`, one is moved in, and one goes out by an offer.
+#[test]
+fn the_command_line_makes_moves_and_offers_spaces() {
+    let mut hub = common::Hub::new();
+    let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+    hub.start();
+    hub.login("admin", "admin", &otp, Some(common::ADMIN_PASSWORD), true)
+        .ok();
+    let run = |who: &str, args: &[&str]| hub.cli(who, None, args, None);
+    let read = |ran: common::Ran| -> Value { serde_json::from_str(&ran.ok().stdout).unwrap() };
+    let refused = |ran: common::Ran, code: i32, why: &str| {
+        assert_eq!(ran.code, Some(code), "{}{}", ran.stdout, ran.stderr);
+        assert!(ran.stderr.contains(why), "{why}: {}", ran.stderr);
+    };
+    for name in ["gown", "gpub", "pub-plain"] {
+        let made = ["--json", "admin", "users", "create", name, "--role"];
+        let user = read(run("admin", &[&made[..], &["publisher"]].concat()));
+        let otp = user["one_time_password"].as_str().unwrap();
+        hub.login(name, name, otp, Some(galaxy_world::PASSWORD), false)
+            .ok();
+    }
+    run(
+        "admin",
+        &["galaxy", "create", "analytics", "--owner", "gown"],
+    )
+    .ok();
+    let join = ["galaxy", "members", "add", "analytics", "--user", "gpub"];
+    run("gown", &[&join[..], &["--role", "publisher"]].concat()).ok();
+
+    let deploy = |who: &str, name: &str, more: &[&str]| {
+        let dir = hub.dir.path().join("projects").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file =
+            format!("schema_version = 1\n\n[space]\nname = \"{name}\"\ntype = \"script-bash\"\n");
+        std::fs::write(dir.join("openseat.toml"), file).unwrap();
+        std::fs::write(dir.join("main.sh"), "#!/bin/bash\necho ran\n").unwrap();
+        hub.cli(who, Some(&dir), &[&["deploy"], more].concat(), None)
+    };
+    let space = |who: &str, name: &str| {
+        read(run(who, &["--json", "status", "--space", name]))["space"].clone()
+    };
+    const IN: [&str; 2] = ["--galaxy", "analytics"];
+
+    // Made in the galaxy, and then deployed to as any space.
+    let made = deploy("gpub", "board", &IN).ok();
+    let said = "Created space `board` in the galaxy `analytics`.";
+    assert!(made.stdout.contains(said), "{}", made.stdout);
+    deploy("gpub", "board", &IN).ok();
+    let board = space("gown", "board");
+    assert_eq!(board["galaxy"], "analytics");
+    assert_eq!(board["active_version"], 2);
+
+    // A personal space is not taken along by `--galaxy`.
+    deploy("gpub", "sales", &[]).ok();
+    let next = "openseat spaces move sales --to-galaxy analytics";
+    refused(deploy("gpub", "sales", &IN), 2, next);
+    assert_eq!(space("gpub", "sales")["active_version"], 1);
+    // Who may not see it learns that the name is taken, and nothing else;
+    // who is in no galaxy, that there is none.
+    let taken = deploy("gown", "sales", &IN);
+    assert!(!taken.stderr.contains("gpub"), "{}", taken.stderr);
+    refused(taken, 1, "conflict.name_taken");
+    refused(deploy("pub-plain", "sales", &IN), 1, "galaxy.not_found");
+
+    // Moved in. Its former owner works on by a rule that is shown apart, until
+    // the rule is ended by name.
+    let into = ["spaces", "move", "sales", "--to-galaxy", "analytics"];
+    refused(run("gpub", &into), 2, "nothing was moved");
+    run("gpub", &[&into[..], &["--yes"]].concat()).ok();
+    assert_eq!(space("gown", "sales")["owner"], "galaxy:analytics");
+    refused(run("gpub", &into), 2, "already");
+    let access = |args: &[&str]| {
+        let whole = [&["--json", "access"], args, &["--space", "sales"]].concat();
+        read(run("gown", &whole))
+    };
+    let bound = access(&["show"]);
+    assert_eq!(bound["rules"], json!([]));
+    assert_eq!(bound["galaxy_bound"][0]["principal"], "gpub");
+    let ended = access(&["revoke", "--user", "gpub"]);
+    assert_eq!(ended.get("galaxy_bound"), None, "{ended}");
+    refused(deploy("gpub", "sales", &[]), 3, "auth.forbidden");
+
+    // Out by an offer: declined, withdrawn, and accepted.
+    let secret = ["secrets", "set", "API_KEY", "--space", "board", "--no-wait"];
+    hub.cli("gown", None, &secret, Some("a value\n")).ok();
+    let offer = ["spaces", "offer", "board", "--to", "pub-plain"];
+    let offers = || read(run("pub-plain", &["--json", "spaces", "offers"]));
+    run("gown", &offer).ok();
+    refused(run("gown", &offer), 1, "openseat spaces withdraw board");
+    assert_eq!(offers()[0]["secret_count"], 1);
+    run("pub-plain", &["spaces", "decline", "board"]).ok();
+    assert_eq!(offers(), json!([]));
+    run("gown", &offer).ok();
+    run("gown", &["spaces", "withdraw", "board"]).ok();
+    refused(
+        run("pub-plain", &["spaces", "accept", "board", "--yes"]),
+        1,
+        "offer.not_found",
+    );
+    run("gown", &offer).ok();
+    refused(
+        run("pub-plain", &["spaces", "accept", "board"]),
+        2,
+        "1 secret, 0 integrations, 0 access rules and no Git source",
+    );
+    let accepted = run("pub-plain", &["spaces", "accept", "board", "--yes"]).ok();
+    assert!(accepted.stdout.contains("API_KEY"), "{}", accepted.stdout);
+    let board = space("pub-plain", "board");
+    assert_eq!(board["owner"], "pub-plain");
+    assert_eq!(board["active_version"], 2);
+    refused(
+        run("gown", &["status", "--space", "board"]),
+        1,
+        "request.not_found",
+    );
+
+    // The galaxy has one space, and may have no more.
+    let bounds = ["admin", "galaxies", "bounds", "analytics"];
+    let set = [&["--json"], &bounds[..], &["--max-spaces", "1"]].concat();
+    refused(run("gown", &set), 3, "auth.forbidden");
+    let galaxy = read(run("admin", &set));
+    assert_eq!(galaxy["bounds"]["max_spaces"], 1);
+    assert_eq!(galaxy["bounds"]["max_volumes"], 10);
+    refused(deploy("gpub", "fresh", &IN), 1, "galaxy.at_limit");
 }

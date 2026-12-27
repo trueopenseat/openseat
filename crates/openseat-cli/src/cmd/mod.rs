@@ -15,6 +15,7 @@ pub mod roles;
 pub mod runs;
 pub mod schedule;
 pub mod space;
+pub mod spaces;
 pub mod variants;
 
 use crate::client::Client;

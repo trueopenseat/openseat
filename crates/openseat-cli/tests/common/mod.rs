@@ -71,6 +71,8 @@ pub enum Reply {
     Redirect(String),
     /// No answer for a long time.
     Hang,
+    /// The connection is closed without an answer.
+    Cut,
 }
 
 pub fn json(status: u16, value: &impl Serialize) -> Option<Reply> {
@@ -179,6 +181,8 @@ async fn handle(
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             response.status(504).body(Body::empty())
         }
+        // The task of the connection ends here, and the connection with it.
+        Reply::Cut => std::panic::resume_unwind(Box::new("cut")),
     }
     .unwrap()
 }
