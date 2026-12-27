@@ -18,7 +18,7 @@ use openseat_helper::probe;
 use openseat_helper::request::{Caller, Helper, Policy};
 use openseat_helper::systemd::Bus;
 use openseat_helper::unit::Host;
-use openseat_helper::volumes::PodmanEntry;
+use openseat_helper::volumes::{OWN_INODES, PodmanEntry};
 use openseat_types::config::{HubConfig, Protection};
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, ProbeOutcome,
@@ -2109,6 +2109,35 @@ fn a_podman_volume_gets_a_quota_that_holds() {
             return;
         }
     }
+    // What an empty directory with a project counts, by the file system's own
+    // report: the steps stand on this number.
+    let counted = |project: u32| {
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{program}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let source = run(
+            "findmnt",
+            &["-n", "-o", "SOURCE", "-T", dir.to_str().unwrap()],
+        );
+        // A mount of a part of the file system has that part behind it.
+        let source = source.trim().split('[').next().unwrap();
+        let report = run(
+            "/usr/sbin/repquota",
+            &["-P", "-n", "-v", "-p", "-O", "csv", source],
+        );
+        let line = report
+            .lines()
+            .find(|line| line.starts_with(&format!("#{project},")))
+            .unwrap_or_else(|| panic!("project {project} is not in {report}"));
+        eprintln!("an empty volume: {line}");
+        line.split(',').nth(7).unwrap().parse::<u64>().unwrap()
+    };
+    assert_eq!(counted(61_000 + 400_000), OWN_INODES);
     // As the runtime user: root is above every quota. The directories
     // above are closed to it, so the shell gets the volume as its own.
     let written = |name: &str, mib: u64| {
@@ -2140,6 +2169,7 @@ fn a_podman_volume_gets_a_quota_that_holds() {
         panic!("a volume was made")
     };
     assert_eq!(project_id, Some(61_000 + 400_001));
+    assert_eq!(counted(61_000 + 400_001), OWN_INODES);
 }
 
 /// GX-25: a volume mounted read-only is so for the unit, whatever the

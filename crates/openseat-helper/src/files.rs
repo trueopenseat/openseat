@@ -23,7 +23,7 @@
 //! This part does not need systemd and is tested as root in temporary
 //! directories.
 
-use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, Stat, Uid, XattrFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Stat, Uid, XattrFlags};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -139,6 +139,21 @@ pub fn open_dir(parent: impl AsFd, name: &OsStr) -> Result<OwnedFd> {
     }
     rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty()).map_err(|e| match e {
         Errno::LOOP | Errno::NOTDIR => refused(name, "is a link or not a directory"),
+        e => failed("open the directory", name, e),
+    })
+}
+
+/// As [`open_dir`], and only when it is on the file system of `parent`:
+/// nothing is asked of another one that is mounted there, which may never
+/// answer.
+pub fn open_dir_here(parent: impl AsFd, name: &OsStr) -> Result<OwnedFd> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
+    rustix::fs::openat2(parent, name, DIR_FLAGS, Mode::empty(), resolve).map_err(|e| match e {
+        Errno::LOOP | Errno::NOTDIR => refused(name, "is a link or not a directory"),
+        Errno::XDEV => refused(name, "is another file system"),
         e => failed("open the directory", name, e),
     })
 }
@@ -288,7 +303,7 @@ pub fn ensure_dir(parent: impl AsFd, name: &OsStr, owner: Owner, mode: u32) -> R
 }
 
 /// The names in a directory, at most `limit` of them.
-fn names(dir: BorrowedFd<'_>, limit: usize) -> Result<Vec<OsString>> {
+pub(crate) fn names(dir: BorrowedFd<'_>, limit: usize) -> Result<Vec<OsString>> {
     let read = |e: Errno| FileError::Failed(format!("cannot read a directory: {e}"));
     let mut out = Vec::new();
     for entry in Dir::read_from(dir).map_err(read)? {
