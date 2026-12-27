@@ -1821,10 +1821,9 @@ pub async fn create(
                 granted.owned_by_an_account("approve its state")?;
             }
             ReviewChange::IntegrationAttach { attached_as, .. }
-                if *attached_as != AttachedAs::Service =>
+                if *attached_as == AttachedAs::Owner =>
             {
-                granted
-                    .owned_by_an_account("attach an integration for its viewers or its owner")?;
+                granted.owned_by_an_account("attach an integration as its owner")?;
             }
             _ => {}
         }

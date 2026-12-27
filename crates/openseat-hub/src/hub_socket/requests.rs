@@ -3,12 +3,14 @@
 use super::{Answer, UnitContext, error_answer, json_answer};
 use crate::safeguards::Asked;
 use crate::state::App;
+use crate::web::consent::grant_holds;
 use http::{Method, StatusCode};
 use openseat_deploy::approval;
 use openseat_integrations::TokenProblem;
-use openseat_store::model::{Attachment, Connection, Integration, Space, SpaceKind};
+use openseat_store::model::{Attachment, Connection, Grant, Integration, Owner, Space, SpaceKind};
 use openseat_store::repo::{
-    AddressRepo, DeploymentRepo, IntegrationRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo,
+    AddressRepo, DeploymentRepo, GalaxyRepo, IntegrationRepo, RunRepo, SessionRepo, SpaceRepo,
+    UserRepo,
 };
 use openseat_types::api::hub_socket::{
     AttachedAs, CONNECT_PAGE_PATH, TokenAnswer, TokenRequest, return_path_problem,
@@ -159,10 +161,9 @@ async fn token(
         .space(context.space)
         .await?
         .ok_or_else(|| not_attached(name))?;
-    // A unit that runs from before its space was given to a galaxy gets no
-    // token: who controls the space is not known here. No grant counts, and
-    // none is deleted.
-    if space.owner.user().is_none() {
+    // Who controls a space of an owner that this release cannot read is not
+    // known here. No grant counts, and none is deleted.
+    if space.owner == Owner::Unknown {
         return Err(crate::api::changed_elsewhere(&space).into());
     }
     // C50: no external token while a backend of the Hub is unprotected,
@@ -320,16 +321,6 @@ async fn connect_url(
     Ok(url)
 }
 
-fn same_scopes(a: &[String], b: &[String]) -> bool {
-    let mut a = a.to_vec();
-    let mut b = b.to_vec();
-    a.sort();
-    a.dedup();
-    b.sort();
-    b.dedup();
-    a == b
-}
-
 /// Why a connection gives no token, as an answer.
 fn connection_problem(connection: Option<&Connection>, display: &str) -> Option<Error> {
     match connection {
@@ -403,6 +394,34 @@ async fn hand_out(
     })
 }
 
+/// The grant, if it is still what the viewer agreed to, as everything is
+/// stored now; one that is not is deleted. The galaxy is read last: a change
+/// of its control that was made before this was asked is seen.
+async fn still_holding(app: &App, grant: Option<Grant>) -> Result<Option<Grant>, Refusal> {
+    let Some(grant) = grant else {
+        return Ok(None);
+    };
+    let connection = app
+        .store
+        .connection(grant.user_id, grant.integration_id)
+        .await?;
+    let space = app.store.space(grant.space_id).await?;
+    let galaxy = match space.as_ref().map(|s| s.owner) {
+        Some(Owner::Galaxy(id)) => app.store.galaxy(id).await?,
+        _ => None,
+    };
+    if let (Some(connection), Some(space)) = (&connection, &space) {
+        if space.owner == Owner::Unknown {
+            return Err(crate::api::changed_elsewhere(space).into());
+        }
+        if grant_holds(&grant, connection, space, galaxy.as_ref()) {
+            return Ok(Some(grant));
+        }
+    }
+    app.store.delete_grant(grant.id).await?;
+    Ok(None)
+}
+
 async fn viewer_token(
     app: &App,
     space: &Space,
@@ -430,7 +449,6 @@ async fn viewer_token(
             url: Some(url),
         });
     }
-    let connection = connection.expect("checked above");
     let consent_needed = || Refusal {
         error: ErrorBody::from(Error::new(
             ErrorCode::IntegrationConsentNeeded,
@@ -442,20 +460,19 @@ async fn viewer_token(
         )),
         url: Some(url.clone()),
     };
-    let grant = app
-        .store
-        .grant(user, space.id, integration.id)
+    // A grant lapses when what it was given for changed (B10, GX-62).
+    let grant = app.store.grant(user, space.id, integration.id).await?;
+    let grant = still_holding(app, grant)
         .await?
         .ok_or_else(consent_needed)?;
-    // A grant lapses when what it was given for changed (B10).
-    if grant.account_id != connection.account_id
-        || !same_scopes(&grant.granted_scopes, &connection.granted_scopes)
-        || grant.owner != space.owner
-    {
-        app.store.delete_grant(grant.id).await?;
-        return Err(consent_needed());
-    }
     let answer = hand_out(app, user, integration, now, Some(url.clone())).await?;
+    // The service may have taken its time, and the grant may have ended
+    // meanwhile: with a move, a detachment, a change of who controls the
+    // galaxy, or by the viewer. The token then stays in the Hub.
+    let grant = app.store.grant_by_id(grant.id).await?;
+    let grant = still_holding(app, grant)
+        .await?
+        .ok_or_else(consent_needed)?;
     app.store.touch_grant(grant.id, now).await?;
     Ok(answer)
 }
@@ -470,8 +487,9 @@ async fn owner_token(
     if space.kind != SpaceKind::Job || integration.kind != IntegrationKind::User {
         return Err(not_attached(&integration.name));
     }
+    // A galaxy has no account whose token this could be (GX-19).
     let Some(owner_id) = space.owner.user() else {
-        return Err(crate::api::changed_elsewhere(space).into());
+        return Err(not_attached(&integration.name));
     };
     let not_approved = |why: &str| {
         refuse(
@@ -529,7 +547,13 @@ async fn owner_token(
     if let Some(error) = connection_problem(connection.as_ref(), &integration.display_name) {
         return Err(Refusal::from(error));
     }
-    hand_out(app, owner_id, integration, now, None).await
+    let answer = hand_out(app, owner_id, integration, now, None).await?;
+    // The space may have another owner since.
+    let now = app.store.space(space.id).await?;
+    if now.is_none_or(|s| s.owner != space.owner) {
+        return Err(not_attached(&integration.name));
+    }
+    Ok(answer)
 }
 
 /// The state each unit of the space was made from (B13): every unit whose
@@ -600,24 +624,30 @@ async fn own_state(app: &App, context: &UnitContext, what: Own) -> Answer {
 }
 
 async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refusal> {
-    let hub = app.store.space_hub(context.space).await?;
-    if !hub.self_access {
-        return Err(refuse(
-            ErrorCode::HubSelfAccessOff,
-            "the space's access to its own state is off; its owner switches it on with \
-             `openseat settings <space> --self-access on`",
-        ));
-    }
+    // The space is read before what was switched on for it: a move switches
+    // it off, so nothing is done in the name of the owner of before.
     let space = app
         .store
         .space(context.space)
         .await?
         .ok_or_else(|| refuse(ErrorCode::RequestNotFound, "the space is gone"))?;
-    // A unit from before the space was given to a galaxy: this release
-    // neither shows it its space nor starts a run for it.
-    let Some(owner) = space.owner.user() else {
-        return Err(crate::api::changed_elsewhere(&space).into());
+    let (owner, who) = match space.owner {
+        Owner::User(id) => (Some(id), "its owner"),
+        // No account asks for what a galaxy's space does itself (GX-21).
+        Owner::Galaxy(_) => (None, "who manages its access"),
+        // This release neither shows it its space nor starts a run for it.
+        Owner::Unknown => return Err(crate::api::changed_elsewhere(&space).into()),
     };
+    let hub = app.store.space_hub(space.id).await?;
+    if !hub.self_access {
+        return Err(refuse(
+            ErrorCode::HubSelfAccessOff,
+            format!(
+                "the space's access to its own state is off; {who} switches it on with \
+                 `openseat settings <space> --self-access on`"
+            ),
+        ));
+    }
     let api = Refusal::from;
     Ok(match what {
         Own::Space => json_answer(
@@ -640,7 +670,7 @@ async fn own(app: &App, context: &UnitContext, what: Own) -> Result<Answer, Refu
         Own::Run => {
             let run = app
                 .deployer
-                .request_run_by(space.id, Some(owner), RunTrigger::SelfAccess)
+                .request_run_by(space.id, owner, RunTrigger::SelfAccess)
                 .await?;
             json_answer(
                 StatusCode::CREATED,

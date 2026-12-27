@@ -543,6 +543,11 @@ async fn a_space_is_made_in_a_galaxy() {
         (said.space_id, said.actor_id),
         (Some(ingest.id), Some(hub.user))
     );
+    assert_eq!(said.detail["galaxy_id"], analytics.to_string());
+    let personal = service(&hub, "sales").await;
+    let said = hub.events.last("space.created").unwrap();
+    assert_eq!(said.space_id, Some(personal.id));
+    assert!(said.detail.get("galaxy_id").is_none(), "{}", said.detail);
     let rules = hub.store.list_access_rules(ingest.id).await.unwrap();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].principal, Principal::User(hub.user));

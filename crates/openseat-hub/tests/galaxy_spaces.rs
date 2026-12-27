@@ -244,6 +244,12 @@ async fn a_space_is_made_in_a_galaxy_within_its_bounds() {
     assert_eq!(listed.names(), ["desk"]);
     let twice = hub.get("gown", &format!("{SPACES}?galaxy=finance")).await;
     assert_eq!(twice.outcome(), (400, Some("request.invalid")));
+    // The space is told of in its galaxy.
+    hub.app.events.flush().await;
+    let first = galaxy_events(&hub).await;
+    let made = first.iter().filter(|(kind, _)| kind == "space.created");
+    let made: Vec<&str> = made.map(|(_, d)| d["name"].as_str().unwrap()).collect();
+    assert!(!made.is_empty() && !made.contains(&"desk"), "{first:?}");
 
     // The bounds are set on a revision, by the administrators alone, and a
     // bound below what there is refuses what is new.
@@ -274,15 +280,24 @@ async fn the_owners_personal_acts_on_a_galaxys_space() {
     let store = &hub.app.store;
     let github = integration("github");
     store.insert_integration(&github).await.unwrap();
-    // It was attached for viewers while the space had another owner.
+    // It was attached as the owner's while an account owned the space: a
+    // move refuses such a space, so this is written past it.
+    let (board, gown) = (stored(&hub, "board").await, hub.id_of("gown").await);
     let attachment = Attachment {
-        space_id: stored(&hub, "board").await.id,
+        space_id: board.id,
         integration_id: github.id,
-        attached_as: AttachedAs::Viewer,
-        attached_by: hub.id_of("gown").await,
+        attached_as: AttachedAs::Owner,
+        attached_by: gown,
         attached_at: hub.app.now(),
     };
+    testing_galaxies::write_owners(store, board.id, Some(gown), None)
+        .await
+        .unwrap();
     store.put_attachment(&attachment).await.unwrap();
+    let analytics = board.owner.galaxy().unwrap();
+    testing_galaxies::give_to_galaxy(store, board.id, analytics)
+        .await
+        .unwrap();
     let mut asked = Vec::new();
     for row in table() {
         let person = |need: &Need| matches!(need, Need::OwnerPerson { .. });
@@ -294,10 +309,7 @@ async fn the_owners_personal_acts_on_a_galaxys_space() {
         let path = row.route.path.replace("{integration}", "github");
         let bodies = match (method, row.route.path.contains("integrations")) {
             ("DELETE", _) => vec![None],
-            (_, true) => vec![
-                Some(json!({"as": "viewer"})),
-                Some(json!({"as": "owner", "state": "x"})),
-            ],
+            (_, true) => vec![Some(json!({"as": "owner", "state": "x"}))],
             _ => vec![Some(json!({"state": "x"}))],
         };
         for body in bodies {
@@ -366,6 +378,99 @@ async fn the_owners_personal_acts_on_a_galaxys_space() {
     assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
     let done = send("adm", "DELETE", None).await;
     assert!(done.status.is_success(), "{}", done.message());
+}
+
+/// A galaxy has no account to act for it: an integration for the viewers of
+/// its space is attached and detached by who may deploy there, signed in in
+/// person a moment ago. Of a personal space it stays its owner's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_deploys_attaches_for_the_viewers_of_a_galaxys_space() {
+    let hub = with_board().await;
+    let store = &hub.app.store;
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let mut chat = integration("chat");
+    chat.kind = IntegrationKind::Service;
+    store.insert_integration(&chat).await.unwrap();
+    let board = stored(&hub, "board").await.id;
+    let attached = async || store.attachment(board, github.id).await.unwrap();
+    let act = async |token: &str, method: &str, space: &str, name: &str| {
+        let path = format!("/api/v1/spaces/{space}/integrations/{name}");
+        let body = (method == "PUT").then(|| json!({"as": "viewer"}));
+        hub.send(token, method, &path, None, body).await
+    };
+    // The first round has nothing attached, the second has.
+    for method in ["PUT", "DELETE"] {
+        for who in ["gmem", "vwr"] {
+            let refused = act(hub.token(who), method, "board", "github").await;
+            assert_eq!(refused.outcome().0, 403, "{who}");
+            assert!(refused.message().contains("`space.deploy`"), "{who}");
+        }
+        for who in ["pub-plain", "mgr"] {
+            let hidden = act(hub.token(who), method, "board", "github").await;
+            let missing = act(hub.token(who), method, "nosuch", "github").await;
+            assert_eq!(hidden.status, 404, "{who}");
+            assert_eq!(hidden.outcome(), missing.outcome());
+            let said = hidden.message().replace("board", "nosuch");
+            assert_eq!(said, missing.message());
+        }
+        // The account may, and the token does not say so.
+        let token = narrow(&hub, "gown", &["space.open", "space.settings.edit"]).await;
+        let refused = act(&token, method, "board", "github").await;
+        assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+        // A token that was made by a token is no person who signed in.
+        let token = narrow(&hub, "gown", &["space.open", "space.deploy"]).await;
+        let refused = act(&token, method, "board", "github").await;
+        let want = (403, Some("auth.recent_signin_required"));
+        assert_eq!(refused.outcome(), want, "{}", refused.message());
+        assert_eq!(attached().await.is_some(), method == "DELETE");
+        if method == "PUT" {
+            let refused = act(hub.token("gown"), "PUT", "board", "chat").await;
+            assert_eq!(refused.outcome().1, Some("integration.kind_mismatch"));
+            let done = act(hub.token("gpub"), "PUT", "board", "github").await;
+            assert_eq!(done.outcome(), (200, None), "{}", done.json());
+        }
+    }
+    for who in ["gpub", "gadm", "gown", "adm"] {
+        let done = act(hub.token(who), "PUT", "board", "github").await;
+        assert_eq!(done.outcome(), (200, None), "{who}: {}", done.json());
+        let now = attached().await.expect("attached");
+        let by = hub.id_of(who).await;
+        assert_eq!((now.attached_as, now.attached_by), (AttachedAs::Viewer, by));
+        let done = act(hub.token(who), "DELETE", "board", "github").await;
+        assert_eq!(done.status, 204, "{who}");
+        assert!(attached().await.is_none(), "{who}");
+        hub.app.events.flush().await;
+        let events = store.list_events(Some(board), None, 100).await.unwrap();
+        for kind in ["integration.attached", "integration.detached"] {
+            let last = events.iter().filter(|e| e.kind == kind);
+            let last = last.max_by_key(|e| e.created_at).expect(kind);
+            assert_eq!(last.actor_id, Some(by), "{who}: {kind}");
+            assert_eq!(last.detail["as"], "viewer", "{who}: {kind}");
+        }
+    }
+
+    // A personal space: who deploys there by a rule does not, nor does an
+    // administrator.
+    personal(&hub, "gpub", "desk").await;
+    let revision = stored(&hub, "desk").await.revision;
+    let rules = json!({"visibility": "private", "rules": [
+        {"principal_kind": "user", "principal": "gown", "role": "owner"},
+    ]});
+    let access = "/api/v1/spaces/desk/access";
+    let put = hub
+        .change("gpub", "PUT", access, revision, Some(rules))
+        .await;
+    assert_eq!(put.outcome(), (200, None), "{}", put.json());
+    for method in ["PUT", "DELETE"] {
+        for who in ["gown", "adm"] {
+            let refused = act(hub.token(who), method, "desk", "github").await;
+            assert_eq!(refused.outcome(), (403, Some("auth.forbidden")), "{who}");
+            assert!(refused.message().contains("owner"), "{}", refused.message());
+        }
+        let done = act(hub.token("gpub"), method, "desk", "github").await;
+        assert!(done.status.is_success(), "{method}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1317,13 +1422,22 @@ async fn a_review_of_a_galaxys_space_says_what_ends() {
     };
     for change in [
         json!({"kind": "owner_approve", "state": "x"}),
-        json!({"kind": "integration_attach", "integration": "github", "as": "viewer"}),
         json!({"kind": "integration_attach", "integration": "github", "as": "owner", "state": "x"}),
     ] {
         let refused = prepare(&gown, change.clone()).await;
         let want = (409, Some("space.galaxy_owned"));
         assert_eq!(refused.outcome(), want, "{change}: {}", refused.message());
     }
+    // For its viewers, by who may deploy in the space.
+    let viewers = json!({"kind": "integration_attach", "integration": "github", "as": "viewer"});
+    let gmem = hub.dashboard("gmem", MINUTE).await;
+    let refused = prepare(&gmem, viewers.clone()).await;
+    assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+    let stranger = hub.dashboard("pub-plain", MINUTE).await;
+    let hidden = prepare(&stranger, viewers.clone()).await;
+    assert_eq!(hidden.status, 404, "{}", hidden.message());
+    let made = prepare(&gpub, viewers).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
     let on = json!({"kind": "self_access", "enabled": true});
     let refused = prepare(&gpub, on.clone()).await;
     assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));

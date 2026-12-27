@@ -133,7 +133,8 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 }
 
 /// The space as `viewer` sees it: its owner also sees whether its state
-/// is approved (B13). Everyone who sees it sees the protections its
+/// is approved (B13). Without one it is the space itself that looks, and a
+/// galaxy owns it. Everyone who sees it sees the protections its
 /// backend was established to lack (C42). Only a holder of
 /// `server.status.read` (`admin`) sees its container-side id, an internal
 /// identifier (C125(8)). The status of each node (`nodes`) is for holders of
@@ -142,7 +143,7 @@ async fn job_of(app: &App, space: &model::Space) -> ApiResult<Option<openseat_de
 pub async fn space_out(
     app: &App,
     space: model::Space,
-    viewer: UserId,
+    viewer: Option<UserId>,
     admin: bool,
     with_nodes: bool,
 ) -> ApiResult<Space> {
@@ -219,11 +220,11 @@ pub(crate) async fn space_nodes(
 async fn space_fields(
     app: &App,
     space: model::Space,
-    viewer: UserId,
+    viewer: Option<UserId>,
     with_nodes: bool,
 ) -> ApiResult<Space> {
     let hub = app.store.space_hub(space.id).await?;
-    let owner_approval = if space.owner.is_user(viewer) {
+    let owner_approval = if viewer.is_some_and(|v| space.owner.is_user(v)) {
         Some(super::attachments::approval_out(app, &hub.approved, &space).await?)
     } else {
         None
@@ -582,7 +583,7 @@ pub async fn create(
         &space_out(
             &app,
             space,
-            caller.user_id(),
+            Some(caller.user_id()),
             caller.holds(Perm::ServerStatusRead),
             true,
         )
@@ -659,7 +660,7 @@ pub(super) async fn space_to(app: &App, caller: &Caller, granted: Granted) -> Ap
     let mut space = space_out(
         app,
         granted.space,
-        caller.user_id(),
+        Some(caller.user_id()),
         caller.holds(Perm::ServerStatusRead),
         with_nodes,
     )
@@ -788,7 +789,7 @@ pub async fn update(
             let mut out = space_out(
                 &app,
                 space,
-                caller.user_id(),
+                Some(caller.user_id()),
                 caller.holds(Perm::ServerStatusRead),
                 caller.holds_in(&app, &granted, Perm::SpaceLogsRead),
             )

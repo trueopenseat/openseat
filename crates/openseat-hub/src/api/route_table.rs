@@ -100,6 +100,11 @@ pub const SELF_ACCESS: &str = "self access";
 /// The same for a galaxy's space, by who manages its access (GX-72).
 pub const SELF_ACCESS_IN_A_GALAXY: &str = "self access of a galaxy's space";
 
+/// An integration for the viewers of a galaxy's space, attached and detached
+/// by who may deploy there: a galaxy has no owner in person, and who deploys
+/// controls the code that asks for the viewers' tokens.
+pub const VIEWERS_IN_A_GALAXY: &str = "viewers of a galaxy's space";
+
 /// A new space of a galaxy that is not `private`, by who will manage its
 /// access.
 pub const OPEN_IN_A_GALAXY: &str = "a new space that is not private";
@@ -702,8 +707,8 @@ pub fn table() -> &'static [Row] {
         row!(t_tokens::GET, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case::of("another account's", Need::Server(Perm::ServerTokensManage))]),
         row!(t_tokens::CREATE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case::of("another account's", Need::Server(Perm::ServerTokensManage))]),
         row!(t_tokens::DELETE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case::of("another account's", Need::Server(Perm::ServerTokensManage))]),
-        row!(t_hub::ATTACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case::of("personal", Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::of("service", Need::Server(Perm::ServerIntegrationsManage))]),
-        row!(t_hub::DETACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case::of("personal", Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::of("service", Need::OwnerOrServer { space: Perm::SpaceDeploy, server: Perm::ServerIntegrationsManage })]),
+        row!(t_hub::ATTACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case::of("personal", Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::of("service", Need::Server(Perm::ServerIntegrationsManage)), Case::of(VIEWERS_IN_A_GALAXY, Need::Space(Perm::SpaceDeploy))]),
+        row!(t_hub::DETACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case::of("personal", Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::of("service", Need::OwnerOrServer { space: Perm::SpaceDeploy, server: Perm::ServerIntegrationsManage }), Case::of(VIEWERS_IN_A_GALAXY, Need::Space(Perm::SpaceDeploy))]),
         row!(
             t_hub::APPROVE,
             Need::OwnerPerson {
@@ -984,12 +989,24 @@ mod tests {
             )
         );
         let oracle_rows = oracle::rows();
+        let mut of_viewers = Vec::new();
         for row in table().iter().filter(old) {
             for case in row.cases {
                 // The oracle knows personal spaces only.
                 if case.name == SELF_ACCESS_IN_A_GALAXY {
                     assert_eq!(row.route, types::spaces::UPDATE);
                     assert_eq!(case.need, Need::Space(Perm::SpaceAccessManage));
+                    continue;
+                }
+                if case.name == VIEWERS_IN_A_GALAXY {
+                    of_viewers.push(row.route);
+                    assert_eq!(case.need, Need::Space(Perm::SpaceDeploy));
+                    assert!(!case.beside);
+                    // The owner in person stays what the route needs.
+                    let person = Need::OwnerPerson {
+                        scope: Perm::SpaceDeploy,
+                    };
+                    assert_eq!((row.need, row.case("personal")), (person, Some(person)));
                     continue;
                 }
                 let found = oracle_rows
@@ -1011,6 +1028,8 @@ mod tests {
                 assert!(same, "{} [{}]", row.name, case.name);
             }
         }
+        let routes = [types::hub_socket::ATTACH, types::hub_socket::DETACH];
+        assert_eq!(of_viewers, routes);
     }
 
     #[test]
@@ -1077,7 +1096,10 @@ mod tests {
     /// person is now, when it is carried out). A line that is not here fails
     /// the scan: it is a check by hand, or it is named here with its reason.
     const NOT_A_CHECK: &[(&str, &str)] = &[
-        ("spaces.rs", "space.owner.is_user(viewer)"),
+        (
+            "spaces.rs",
+            "viewer.is_some_and(|v| space.owner.is_user(v))",
+        ),
         ("spaces.rs", "!space.owner.is_user(o)"),
         ("reviews.rs", "space.owner.is_user(caller.user_id())"),
         // Whether the approval shown is the present owner's.
@@ -1091,6 +1113,9 @@ mod tests {
         // A controller is named by a rule whose role holds `space.deploy`;
         // the owner is the entry `owner`, not one of the others.
         ("web/consent.rs", "if space.owner.is_user(id)"),
+        // The owner a grant was given under compared with the present one:
+        // whether the grant still counts, not who the caller is.
+        ("web/consent.rs", "&& grant.owner == space.owner"),
         // Counts the accounts that hold `admin`, asked of the evaluation.
         ("web/consent.rs", "user_holds_admin("),
         // The `role=collaborator` filter of the list: `role` is the
