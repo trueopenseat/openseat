@@ -744,9 +744,9 @@ async fn the_galaxy_roles_are_listed_after_the_others() {
     assert_eq!(asked.json()["items"].as_array().unwrap(), &items[6..]);
 }
 
-/// GX1: a galaxy's rule cannot be ended yet, and only a galaxy role takes a
-/// `space_role`. Each is refused by name, not passed over, and nothing is
-/// written.
+/// A rule bound to a galaxy ends by the name of an account that is there, and
+/// only a galaxy role takes a `space_role`. Each is refused by name, not
+/// passed over, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_belongs_to_galaxies_is_refused_and_writes_nothing() {
     let f = fixture().await;
@@ -757,7 +757,7 @@ async fn what_belongs_to_galaxies_is_refused_and_writes_nothing() {
         "visibility": "all_users",
         "rules": [],
         "end_bound": [
-            {"principal_kind": "user", "principal": "owner"}
+            {"principal_kind": "user", "principal": "nobody"}
         ],
     });
     let refused = call(&f, "PUT", path, &owner, Some(space.revision), body.clone()).await;
@@ -771,7 +771,7 @@ async fn what_belongs_to_galaxies_is_refused_and_writes_nothing() {
         refused.json()["message"]
             .as_str()
             .unwrap()
-            .contains("cannot end a rule bound to a galaxy"),
+            .contains("There is no user `nobody`"),
         "{:?}",
         refused.json()
     );
@@ -781,10 +781,15 @@ async fn what_belongs_to_galaxies_is_refused_and_writes_nothing() {
     assert!(null.status.is_client_error(), "{:?}", null.json());
     let row = f.app.store.space_by_name("sales").await.unwrap().unwrap();
     assert_eq!(row.revision, space.revision);
-    // An empty list ends nothing, so it is taken.
-    body["end_bound"] = serde_json::json!([]);
-    let taken = call(&f, "PUT", path, &owner, Some(space.revision), body).await;
-    assert_eq!(taken.outcome(), (200, None), "{:?}", taken.json());
+    // An empty list ends nothing, nor does an account that has no such rule:
+    // the space is personal.
+    let user = serde_json::json!([{"principal_kind": "user", "principal": "owner"}]);
+    for ends in [serde_json::json!([]), user] {
+        let row = f.app.store.space_by_name("sales").await.unwrap().unwrap();
+        body["end_bound"] = ends;
+        let taken = call(&f, "PUT", path, &owner, Some(row.revision), body.clone()).await;
+        assert_eq!(taken.outcome(), (200, None), "{:?}", taken.json());
+    }
 
     let mut role = serde_json::json!({
         "kind": "space", "name": "opener", "permissions": ["space.open"],

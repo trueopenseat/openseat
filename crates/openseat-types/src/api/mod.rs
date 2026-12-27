@@ -1014,6 +1014,15 @@ pub const ROUTES: &[Route] = &[
     galaxies::PUT_MEMBER,
     galaxies::DELETE_MEMBER,
     galaxies::EVENTS,
+    galaxies::PUT_BOUNDS,
+    galaxies::SPACES,
+    galaxies::CREATE_SPACE,
+    galaxies::ADOPT,
+    galaxies::PUT_OFFER,
+    galaxies::DELETE_OFFER,
+    galaxies::OFFERS,
+    galaxies::ACCEPT,
+    galaxies::DECLINE,
 ];
 
 #[cfg(test)]
@@ -1059,7 +1068,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 130);
+        assert_eq!(ROUTES.len(), 139);
     }
 
     #[test]
@@ -1079,6 +1088,7 @@ mod tests {
                 &galaxies::DELETE,
                 &galaxies::PUT_MEMBER,
                 &galaxies::DELETE_MEMBER,
+                &galaxies::PUT_BOUNDS,
             ]
         );
     }

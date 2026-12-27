@@ -23,7 +23,7 @@ use openseat_types::{Error, ErrorCode};
 use serde_json::json;
 use std::sync::Arc;
 
-async fn attachment_out(app: &App, a: &model::Attachment, name: &str) -> Attachment {
+pub(super) async fn attachment_out(app: &App, a: &model::Attachment, name: &str) -> Attachment {
     Attachment {
         integration: name.to_owned(),
         attached_as: a.attached_as,
@@ -154,7 +154,11 @@ pub async fn attach_noting(
     body: Attach,
     noted: Option<&str>,
 ) -> ApiResult<Response> {
+    const FOR_A_PERSON: &str = "attach an integration for its viewers or its owner";
     let granted = caller.space(&app, &name).await?;
+    if body.attached_as != AttachedAs::Service {
+        granted.owned_by_an_account(FOR_A_PERSON)?;
+    }
     let space = granted.space.clone();
     let now = app.now();
     let integration = integration_noted(&app, &integration_name, noted).await?;
@@ -169,10 +173,7 @@ pub async fn attach_noting(
             }
         }
         AttachedAs::Viewer | AttachedAs::Owner => {
-            caller.owner_person(
-                &granted,
-                "attach an integration for its viewers or its owner",
-            )?;
+            caller.owner_person(&granted, FOR_A_PERSON)?;
             if integration.kind != IntegrationKind::User {
                 return Err(kind_mismatch(format!(
                     "`{}` is a service integration; it can only be attached `--as service`.",

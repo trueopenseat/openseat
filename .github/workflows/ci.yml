@@ -50,6 +50,9 @@ jobs:
       # Every part of stage 3b is an extension: the Hub builds without it.
       - name: Lint the Hub without the Connect extension
         run: cargo clippy -p openseat-hub --no-default-features --all-targets --locked -- -D warnings
+      # `--all-targets` turns on what only the tests use; a release is built without it.
+      - name: The Hub as a release builds it
+        run: cargo check -p openseat-hub --locked
       - name: Dependency rule
         run: cargo xtask check-deps
       # The files the Hub serves for the dashboard are what its source builds.

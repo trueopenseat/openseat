@@ -819,3 +819,77 @@ pub async fn raw_mounts(store: &HubStore, space: SpaceId) -> StoreResult<Vec<Str
         HubStore::Following(_) => Err(PINNED),
     }
 }
+
+/// Takes the space's rules with the role `viewer` away, and says it to nobody.
+pub async fn remove_viewers(store: &HubStore, space: SpaceId) -> StoreResult<()> {
+    let rows = match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("DELETE FROM access_rules WHERE space_id = ? AND role = 'viewer'")
+                .bind(space.to_string())
+                .execute(s.writer_pool())
+                .await
+                .map(|d| d.rows_affected())
+        }
+        HubStore::Postgres(s) => {
+            writing(
+                s.pool_for_tests(),
+                sqlx::query("DELETE FROM access_rules WHERE space_id = $1 AND role = 'viewer'")
+                    .bind(space.to_string()),
+            )
+            .await
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    };
+    changed(rows.map_err(failed)?)
+}
+
+/// Leaves the attachment of a space unreadable: who attached it is no id.
+pub async fn break_attachment(store: &HubStore, space: SpaceId) -> StoreResult<()> {
+    let rows = match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("UPDATE space_integrations SET attached_by = 'nobody' WHERE space_id = ?")
+                .bind(space.to_string())
+                .execute(s.writer_pool())
+                .await
+                .map(|d| d.rows_affected())
+        }
+        HubStore::Postgres(s) => {
+            writing(
+                s.pool_for_tests(),
+                sqlx::query(
+                    "UPDATE space_integrations SET attached_by = 'nobody' WHERE space_id = $1",
+                )
+                .bind(space.to_string()),
+            )
+            .await
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    };
+    changed(rows.map_err(failed)?)
+}
+
+/// The row of a space held by another writer, until it is dropped.
+pub struct HeldSpace {
+    _tx: Box<dyn Send>,
+}
+
+/// Holds the row of the space, so that every other write of it waits. On
+/// SQLite every write waits. Reads go on.
+pub async fn hold_space(store: &HubStore, space: SpaceId) -> StoreResult<HeldSpace> {
+    let tx: Box<dyn Send> = match store.pinned() {
+        HubStore::Sqlite(s) => Box::new(s.writer_pool().begin().await.map_err(failed)?),
+        HubStore::Postgres(s) => {
+            let begin = crate::postgres::tx::BEGIN_WRITING;
+            let begun = s.pool_for_tests().begin_with(begin).await;
+            let mut tx = begun.map_err(failed)?;
+            sqlx::query("SELECT id FROM spaces WHERE id = $1 FOR UPDATE")
+                .bind(space.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+            Box::new(tx)
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    };
+    Ok(HeldSpace { _tx: tx })
+}

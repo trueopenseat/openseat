@@ -799,6 +799,8 @@ pub struct Host {
     /// The deployer's check of a project file's visibility. There are no
     /// accounts' roles to ask here: every one is let through.
     pub visibility_check: Arc<dyn openseat_deploy::MaySetVisibility>,
+    /// The deployer's check of who may still deploy, likewise.
+    pub deploy_check: Arc<dyn openseat_deploy::MayDeploy>,
 }
 
 /// One Hub process as far as deploying goes.
@@ -901,7 +903,7 @@ impl Hub {
         )
     }
 
-    async fn host(registry: Registry) -> Host {
+    pub async fn host(registry: Registry) -> Host {
         let dir = tempfile::Builder::new()
             .prefix("osd")
             .tempdir_in("/tmp")
@@ -945,6 +947,7 @@ impl Hub {
             dispatch: DispatchOptions::default(),
             allow_public: true,
             visibility_check: openseat_deploy::allow_visibility(),
+            deploy_check: openseat_deploy::allow_deployments(),
         }
     }
 
@@ -1075,6 +1078,7 @@ impl Hub {
             config,
         });
         deployer.set_may_set_visibility(host.visibility_check.clone());
+        deployer.set_may_deploy(host.deploy_check.clone());
         // A deployer without a Hub lets every space be public, and every
         // space move, explicitly.
         if host.allow_public {
@@ -1781,7 +1785,9 @@ impl Hub {
         by: UserId,
     ) -> openseat_types::error::Result<Space> {
         let revision = self.reload(space).await.revision;
-        self.deployer.move_space(space, revision, to, by).await
+        self.deployer
+            .move_space(space, revision, to, by, None)
+            .await
     }
 
     /// The galaxy `name` without a member, as a test writes it beside the

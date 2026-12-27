@@ -1379,9 +1379,12 @@ fn the_status_keeps_the_backends_when_the_store_cannot_be_read() {
         assert_eq!(entry.protections.len(), 6);
         assert_eq!(entry.established_at, None);
         assert_eq!(entry.spaces, 0);
-        // The spaces that serve an uploaded program are not known, which is
-        // not that there is none.
-        assert_eq!(status.unknown, ["uploaded_programs_switched_off"]);
+        // The spaces that serve an uploaded program and the galaxies without
+        // an owner are not known, which is not that there is none.
+        assert_eq!(
+            status.unknown,
+            ["uploaded_programs_switched_off", "ownerless"]
+        );
         assert!(
             status
                 .warnings

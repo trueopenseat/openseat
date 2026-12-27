@@ -1170,7 +1170,7 @@ forward! {
         fn insert_space_in_galaxy(space: &Space, creator: UserId) -> StoreResult<()>;
         fn move_space(space: SpaceId, revision: i64, to: MoveTo, now: Millis, events: &MoveEvents) -> StoreResult<MovedSpace>;
         fn put_offer(offer: &SpaceOffer) -> StoreResult<()>;
-        fn delete_offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
+        fn delete_offer(space: SpaceId, read: Option<&SpaceOffer>) -> StoreResult<Option<SpaceOffer>>;
         fn offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
         fn offers_to(user: UserId, now: Millis) -> StoreResult<Vec<SpaceOffer>>;
     }

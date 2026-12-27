@@ -7,6 +7,7 @@
 //! the feature `testing`.
 
 use super::integrations::{attachment_of, connection, grant_of, integration};
+pub use super::move_events;
 use super::{
     T0, alias, bundle, deployment, domain, galaxy, galaxy_member, group, member_revision, space,
     token, user, version,
@@ -15,9 +16,9 @@ use crate::HubStore;
 use crate::model::{
     AccessRule, Approved, BOUND_NOT_WRITTEN, CHANGE_RUNS_AT_MOST_MS, ChangeKind, ChangeState,
     External, ForeignBundle, Galaxy, GalaxyMember, Grant, HookRotation, Integration, Millis,
-    MoveEvents, MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS, Output, Owner,
-    Principal, RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceOffer,
-    SpaceRole, User, Version, note_unknown_owner,
+    MoveTo, MovedSpace, NotifyCaps, NotifyWait, OFFER_LASTS_MS, Output, Owner, Principal,
+    RolePerms, RoleRow, RoleUse, SecretChange, Space, SpaceHook, SpaceKind, SpaceOffer, SpaceRole,
+    User, Version, note_unknown_owner,
 };
 use crate::repo::*;
 use crate::testing_galaxies::{self, OwnerKindAt, UNKNOWN_KIND};
@@ -379,15 +380,6 @@ async fn every_write(
         store.delete_space_leaving(id, revision, &[], &deleted(&of.space))
     );
     done
-}
-
-/// The events of a move of the space.
-pub fn move_events(space: SpaceId) -> MoveEvents {
-    let of = |kind: &str| Event::new(kind, T0).space(space);
-    MoveEvents {
-        moved: of("space.owner_changed"),
-        suspended: of("notify.suspended"),
-    }
 }
 
 fn deleted(space: &Space) -> Event {
@@ -766,7 +758,10 @@ pub async fn no_write_changes_a_space_of_an_unknown_owner(store: &HubStore) {
                         .await,
                 ),
             ),
-            (mover[3], refusal(store.delete_offer(odd.space.id).await)),
+            (
+                mover[3],
+                refusal(store.delete_offer(odd.space.id, None).await),
+            ),
         ] {
             if refused != Some(ELSEWHERE) {
                 let_through.push((name, refused));
@@ -3046,6 +3041,42 @@ pub async fn a_space_moves_in_and_out(store: &HubStore) {
     assert_eq!(everything(store, &beside).await, others);
 }
 
+/// The access of a space to its own state is given by its owner: it is off
+/// after a move, into a galaxy and out of one, and stays on for the space
+/// beside.
+pub async fn self_access_ends_with_a_move(store: &HubStore) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let (sales, beside) = (space("sales", &ada), space("beside", &ada));
+    let id = sales.id;
+    for space in [&sales, &beside] {
+        store.insert_space(space).await.unwrap();
+        store.set_self_access(space.id, true, T0).await.unwrap();
+    }
+    let on = |space| async move { store.space_hub(space).await.unwrap().self_access };
+    for to in [MoveTo::Galaxy(analytics.id), MoveTo::Offered(bob.id)] {
+        let now = store.space(id).await.unwrap().unwrap();
+        if now.owner.galaxy().is_some() {
+            store.set_self_access(id, true, T0 + 1).await.unwrap();
+            let offer = offer_of(&now, bob.id, ada.id, T0 + 1);
+            store.put_offer(&offer).await.unwrap();
+        }
+        assert!(on(id).await, "{to:?}");
+        let events = move_events(id);
+        let refused = store.move_space(id, 99, to, T0 + 2, &events).await;
+        assert_eq!(refused, Err(StoreError::Conflict));
+        assert!(on(id).await, "a refused move ends nothing: {to:?}");
+        let revision = store.space(id).await.unwrap().unwrap().revision;
+        let moved = store.move_space(id, revision, to, T0 + 2, &events).await;
+        moved.unwrap();
+        assert!(!on(id).await, "{to:?}");
+    }
+    assert!(on(beside.id).await);
+}
+
 /// What else refuses a move, each with every row as it was.
 pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
     let (ada, bob) = (user("ada"), user("bob"));
@@ -3438,7 +3469,7 @@ pub async fn an_offer_ends(store: &HubStore) {
     let events = move_events(id);
     let accept = |by: UserId, at| store.move_space(id, 1, MoveTo::Offered(by), at, &events);
     assert_eq!(store.offer(id).await.unwrap(), None);
-    assert_eq!(store.delete_offer(id).await.unwrap(), None);
+    assert_eq!(store.delete_offer(id, None).await.unwrap(), None);
     assert_eq!(accept(bob.id, T0).await, Err(StoreError::NotFound));
 
     let first = offer_of(&ingest, bob.id, gown.id, T0);
@@ -3473,7 +3504,10 @@ pub async fn an_offer_ends(store: &HubStore) {
     let second = offer_of(&ingest, eve.id, gown.id, first.expires_at);
     store.put_offer(&second).await.unwrap();
     assert_eq!(store.offer(id).await.unwrap(), Some(second.clone()));
-    assert_eq!(store.delete_offer(id).await.unwrap(), Some(second.clone()));
+    assert_eq!(
+        store.delete_offer(id, None).await.unwrap(),
+        Some(second.clone())
+    );
     assert_eq!(store.offer(id).await.unwrap(), None);
     assert_eq!(
         accept(eve.id, second.created_at).await,
@@ -3490,7 +3524,7 @@ pub async fn an_offer_ends(store: &HubStore) {
     }
     assert_eq!(of(&bob, T0 + 9).await, [earlier.clone(), later]);
     // To nobody, and of nothing.
-    store.delete_offer(board.id).await.unwrap();
+    store.delete_offer(board.id, None).await.unwrap();
     for wrong in [
         SpaceOffer {
             to_user: UserId::new(),
@@ -3557,6 +3591,84 @@ pub async fn offers_and_mounts_go_with_their_account_or_space(store: &HubStore) 
     store.delete_user(bob.id, 1).await.unwrap();
     assert_eq!(store.offer(kept.id).await.unwrap(), None);
     assert_eq!(store.space(kept.id).await.unwrap(), Some(kept));
+}
+
+/// The offers an account made end when it is removed from the galaxy, those
+/// of this galaxy only, and all of them with the account, each with its
+/// event. A withdrawal of the offer that was read leaves a later one.
+pub async fn an_offer_ends_with_its_maker(store: &HubStore) {
+    let (gown, gadm, bob) = (user("gown"), user("gadm"), user("bob"));
+    for u in [&gown, &gadm, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let mut spaces = Vec::new();
+    for name in ["analytics", "finance"] {
+        let made = galaxy_of(store, name, Principal::User(gown.id)).await;
+        give(store, &made, Principal::User(gadm.id), "admin")
+            .await
+            .unwrap();
+        for by in [&gadm, &gown] {
+            let space = space_in(&made, &format!("{name}-{}", by.name));
+            store.insert_space_in_galaxy(&space, gown.id).await.unwrap();
+            let offer = offer_of(&space, bob.id, by.id, T0);
+            store.put_offer(&offer).await.unwrap();
+            spaces.push((made.clone(), space, offer));
+        }
+    }
+    let ended = async |space: &Space| {
+        let events = store.list_events(Some(space.id), None, 50).await.unwrap();
+        let of = events.into_iter().filter(|e| e.kind == "space.offer_ended");
+        of.map(|e| e.detail).collect::<Vec<_>>()
+    };
+    let there = async || {
+        let mut there = Vec::new();
+        for (_, space, _) in &spaces {
+            there.push(store.offer(space.id).await.unwrap().is_some());
+        }
+        there
+    };
+    assert_eq!(there().await, [true; 4]);
+
+    // Refused, it ends nothing.
+    let (analytics, first, offer) = &spaces[0];
+    let gadm_too = Principal::User(gadm.id);
+    let stale = store.delete_galaxy_member(analytics.id, gadm_too, 99, T0 + 1);
+    assert_eq!(stale.await, Err(StoreError::Conflict));
+    assert_eq!(there().await, [true; 4]);
+    assert!(take(store, analytics, gadm_too).await.unwrap());
+    assert_eq!(there().await, [false, true, true, true]);
+    let detail = |of: &Galaxy, offer: &SpaceOffer, reason: &str| {
+        serde_json::json!({
+            "galaxy_id": of.id.to_string(),
+            "to_user_id": offer.to_user.to_string(),
+            "by_user_id": offer.by_user.to_string(),
+            "reason": reason,
+        })
+    };
+    assert_eq!(
+        ended(first).await,
+        [detail(analytics, offer, "maker_removed")]
+    );
+
+    // The account that made one, then the one all were made to.
+    store.delete_user(gadm.id, 1).await.unwrap();
+    assert_eq!(there().await, [false, true, false, true]);
+    let (finance, theirs, offer) = &spaces[2];
+    let gone = detail(finance, offer, "account_deleted");
+    assert_eq!(ended(theirs).await, [gone]);
+
+    // Another offer took the place of the one that was read.
+    let (_, space, read) = &spaces[1];
+    let later = offer_of(space, bob.id, gown.id, read.expires_at);
+    store.put_offer(&later).await.unwrap();
+    let id = space.id;
+    assert_eq!(store.delete_offer(id, Some(read)).await.unwrap(), None);
+    assert_eq!(store.offer(id).await.unwrap(), Some(later.clone()));
+    let taken = store.delete_offer(id, Some(&later)).await.unwrap();
+    assert_eq!(taken, Some(later));
+    assert_eq!(there().await, [false, false, false, true]);
+    store.delete_user(bob.id, 1).await.unwrap();
+    assert_eq!(there().await, [false; 4]);
 }
 
 /// `max_spaces` counts what was created and what moved in. Lowered below

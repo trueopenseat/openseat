@@ -50,7 +50,7 @@ pub async fn activate_shown(
             serving,
             keep_settings,
             shown_revision,
-            super::asked(caller, &granted.space.name),
+            super::asked(caller, &granted.space),
         )
         .await?;
     app.space_changed(&granted.space);
@@ -74,7 +74,7 @@ pub async fn activate(
             caller.user_id(),
             number,
             body.keep_settings,
-            super::asked(&caller, &granted.space.name),
+            super::asked(&caller, &granted.space),
         )
         .await?;
     app.space_changed(&granted.space);

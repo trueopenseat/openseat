@@ -76,6 +76,21 @@ pub(super) async fn end_approval(
     Ok(())
 }
 
+/// The access of a space to its own state ends when it moves: the new owner
+/// has not given it, and what the space starts would count as theirs.
+pub(super) async fn end_self_access(
+    conn: &mut sqlx::SqliteConnection,
+    space: &str,
+) -> StoreResult<()> {
+    execute(
+        sqlx::query("UPDATE space_hub SET self_access = 0 WHERE space_id = ?")
+            .bind(space.to_owned()),
+        &mut *conn,
+    )
+    .await?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub(super) async fn hub_attachments(&self, space: SpaceId) -> StoreResult<Vec<Attachment>> {
         fetch_list(

@@ -421,6 +421,7 @@ async fn a_fastapi_bundle_is_deployed_served_and_replaced_by_real_processes() {
     // A deployer without a Hub lets every space be public, explicitly.
     deployer.set_public_check(openseat_deploy::allow_public());
     deployer.set_unprotected_check(openseat_deploy::allow_unprotected_moves());
+    deployer.set_may_deploy(openseat_deploy::allow_deployments());
     let real = Arc::new(Real {
         backend: backend.clone(),
         store,
