@@ -17,6 +17,7 @@ pub mod schedule;
 pub mod space;
 pub mod spaces;
 pub mod variants;
+mod volume;
 
 use crate::client::Client;
 use crate::config::Overrides;
