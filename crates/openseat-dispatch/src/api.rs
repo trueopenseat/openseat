@@ -16,7 +16,7 @@ use openseat_types::id::{ContentSessionId, InstanceId, SpaceId, UserId, VersionI
 use openseat_types::plan::{Readiness, SlotUnit};
 use openseat_types::ports::{Signer, Viewer};
 use openseat_types::settings::EffectiveSettings;
-use openseat_types::spec::InstanceSpec;
+use openseat_types::spec::{InstanceSpec, VolumeMount};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -45,6 +45,12 @@ const FIRST_PAGE_STEP: Duration = Duration::from_millis(20);
 /// Called outside every lock; it may read files but should be quick.
 pub trait SpecTemplate: Send + Sync {
     fn instance_spec(&self, instance: &InstanceId) -> Result<InstanceSpec>;
+
+    /// The volumes that each instance of the spec mounts, which its status
+    /// names: a volume is not removed while an instance has it.
+    fn volumes(&self) -> Vec<VolumeMount> {
+        Vec::new()
+    }
 }
 
 impl<F> SpecTemplate for F
@@ -440,6 +446,9 @@ pub struct InstanceStatus {
     /// The memory its spec limits it to; `None` for an adopted instance of
     /// a spec the space no longer wants.
     pub memory: Option<openseat_types::units::ByteSize>,
+    /// The volumes it mounts; `None` for an adopted instance of a spec the
+    /// space no longer wants, which may have any.
+    pub volumes: Option<Vec<VolumeMount>>,
 }
 
 /// One space, as the API shows it.
@@ -453,6 +462,8 @@ pub struct SpaceStatus {
     pub environment_tree: Option<String>,
     /// The memory each instance of the spec the space wants may use.
     pub memory: Option<openseat_types::units::ByteSize>,
+    /// The volumes each instance of the spec the space wants mounts.
+    pub volumes: Vec<VolumeMount>,
     /// Live instances first, then the most recent ones that have ended.
     pub instances: Vec<InstanceStatus>,
     pub slots_in_use: u32,

@@ -7,7 +7,7 @@ use crate::util::{internal, io_error};
 use openseat_content::{ENV_SCRIPT_DIR, RUNTIME_SCRIPTS};
 use openseat_dispatch::{SpecTemplate, WantedSpec};
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::galaxies::GalaxyName;
+use openseat_types::galaxies::{GalaxyName, VolumeName};
 use openseat_types::id::{GalaxyId, InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::params::{self, ParamValues};
 use openseat_types::paths::Layout;
@@ -16,7 +16,8 @@ use openseat_types::plan::{
 };
 use openseat_types::settings::{EffectiveSettings, SpaceSettings, resolve};
 use openseat_types::spec::{
-    InstanceMetadata, InstanceSpec, Limits, RunSpec, SpecHashInput, spec_hash,
+    InstanceMetadata, InstanceSpec, Limits, RunSpec, SpecHashInput, VolumeMount, VolumeMountsError,
+    check_targets_beside, check_volume_mounts, spec_hash,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -97,6 +98,8 @@ pub struct SpecInputs {
     /// The image id the version runs on (stage 4.3, `versions.image_id`).
     /// The spec and its hash take it from here alike (C125(4)).
     pub image: Option<String>,
+    /// The volumes the space mounts now, each by its name (GX-64).
+    pub volumes: Vec<(VolumeName, VolumeMount)>,
 }
 
 /// The variables an environment kind needs to work. The first map is part
@@ -160,6 +163,48 @@ fn galaxy_env(env: &mut Env, galaxy: Option<&(GalaxyId, GalaxyName)>) {
     }
 }
 
+/// `OPENSEAT_VOLUME_<NAME>` for each mount: where the unit sees the volume.
+/// The `process` kind puts the volume's own directory in its place (DL-23).
+/// A name holds no `_`, so two volumes never give one variable.
+fn volume_env(env: &mut Env, volumes: &[(VolumeName, VolumeMount)]) {
+    for (name, mount) in volumes {
+        let name = name.to_string().to_uppercase().replace('-', "_");
+        let target = mount.target.to_string_lossy().into_owned();
+        env.insert(format!("OPENSEAT_VOLUME_{name}"), target);
+    }
+}
+
+/// Checks the mounts of one space together: their number, each path, and
+/// that none meets a directory of the Hub's or of a program's.
+///
+/// Errors: `volume.too_many` and `volume.path_invalid`.
+pub fn check_mounts(volumes: &[VolumeMount], config: &DeployConfig, layout: &Layout) -> Result<()> {
+    let mut own = vec![
+        layout.data_dir().to_path_buf(),
+        layout.run_dir().to_path_buf(),
+        config.volumes.dir.clone(),
+    ];
+    own.extend(config.volumes.host_dirs.iter().cloned());
+    check_volume_mounts(volumes)
+        .and_then(|()| check_targets_beside(volumes, &own))
+        .map_err(|refused| match refused {
+            VolumeMountsError::TooMany(message) => Error::new(ErrorCode::VolumeTooMany, message),
+            VolumeMountsError::Target(message) => Error::new(ErrorCode::VolumePathInvalid, message),
+        })
+}
+
+/// The mounts as a spec holds them: checked, and sorted by their target.
+fn spec_mounts(
+    volumes: &[(VolumeName, VolumeMount)],
+    config: &DeployConfig,
+    layout: &Layout,
+) -> Result<Vec<VolumeMount>> {
+    let mut mounts: Vec<_> = volumes.iter().map(|(_, mount)| mount.clone()).collect();
+    check_mounts(&mounts, config, layout)?;
+    mounts.sort_by(|a, b| a.target.cmp(&b.target));
+    Ok(mounts)
+}
+
 /// The variables the Hub provides that are the same for every instance of
 /// the space.
 fn provided_env(inputs: &SpecInputs, address: &SpaceAddress) -> Env {
@@ -168,6 +213,7 @@ fn provided_env(inputs: &SpecInputs, address: &SpaceAddress) -> Env {
     env.insert("OPENSEAT_SPACE".into(), inputs.space_name.clone());
     env.insert("OPENSEAT_SPACE_ID".into(), inputs.space_id.to_string());
     galaxy_env(&mut env, inputs.galaxy.as_ref());
+    volume_env(&mut env, &inputs.volumes);
     env.insert("OPENSEAT_CONTENT_TYPE".into(), inputs.content_type.clone());
     env.insert("OPENSEAT_VERSION".into(), inputs.version_number.to_string());
     env.insert("OPENSEAT_URL".into(), address.url.clone());
@@ -236,9 +282,14 @@ struct Template {
     limits: Limits,
     network: openseat_types::settings::Network,
     image: Option<String>,
+    volumes: Vec<VolumeMount>,
 }
 
 impl SpecTemplate for Template {
+    fn volumes(&self) -> Vec<VolumeMount> {
+        self.volumes.clone()
+    }
+
     fn instance_spec(&self, instance: &InstanceId) -> Result<InstanceSpec> {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let values = Placeholders {
@@ -290,7 +341,7 @@ impl SpecTemplate for Template {
                 user_id: None,
             },
             image: self.image.clone(),
-            volumes: Vec::new(),
+            volumes: self.volumes.clone(),
         })
     }
 }
@@ -314,8 +365,9 @@ fn refuse_no_interpreter(plan: &EnvironmentPlan, interpreter: &Path) -> Result<(
 
 /// What a space should run for one version.
 ///
-/// Errors: those of [`effective_settings`].
+/// Errors: those of [`effective_settings`] and [`check_mounts`].
 pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Result<WantedSpec> {
+    let volumes = spec_mounts(&inputs.volumes, config, layout)?;
     refuse_no_interpreter(&inputs.plan.environment, &inputs.interpreter_path)?;
     let effective = effective_settings(&inputs.settings, &inputs.plan, config)?;
     let address = config.space_address(&inputs.address);
@@ -351,7 +403,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         interpreter_path: &interpreter_text,
         provided_env: &hashed_env,
         image: inputs.image.as_deref(),
-        volumes: &[],
+        volumes: &volumes,
     });
 
     let r = match inputs.plan.environment {
@@ -392,6 +444,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         limits,
         network: effective.network,
         image: inputs.image,
+        volumes,
     };
     Ok(WantedSpec {
         space_name: inputs.space_name,
@@ -452,6 +505,8 @@ pub struct RunInputs {
     /// on an image, the run's tools come from its record, never from the
     /// host's `[tools]` (C138(4)). `None` without an image.
     pub image_tools: Option<BTreeMap<String, PathBuf>>,
+    /// The volumes the space mounts now, each by its name (GX-64).
+    pub volumes: Vec<(VolumeName, VolumeMount)>,
 }
 
 /// The spec of one run: the plan's command with its placeholders
@@ -460,8 +515,9 @@ pub struct RunInputs {
 ///
 /// Errors: `plan.tool_unavailable` for a tool the plan names and the
 /// operator no longer lists; `plan.script_error` for a placeholder that
-/// has no value.
+/// has no value; those of [`check_mounts`].
 pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Result<RunSpec> {
+    let volumes = spec_mounts(&inputs.volumes, config, layout)?;
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let job = &inputs.job;
     let address = config.space_address(&inputs.address);
@@ -563,6 +619,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
     provided.insert("OPENSEAT_SPACE".into(), inputs.space_name.clone());
     provided.insert("OPENSEAT_SPACE_ID".into(), inputs.space_id.to_string());
     galaxy_env(&mut provided, inputs.galaxy.as_ref());
+    volume_env(&mut provided, &inputs.volumes);
     provided.insert("OPENSEAT_CONTENT_TYPE".into(), inputs.content_type.clone());
     provided.insert("OPENSEAT_VERSION".into(), inputs.version_number.to_string());
     provided.insert("OPENSEAT_URL".into(), address.url);
@@ -626,7 +683,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         state: None,
         params_file: params_file.map(|(_, json)| json),
         image: inputs.image,
-        volumes: Vec::new(),
+        volumes,
     })
 }
 
@@ -728,6 +785,7 @@ mod tests {
             domains_upstream: false,
             publishers: Default::default(),
             rust: Default::default(),
+            volumes: crate::config::VolumeRules::in_dir("/data/volumes"),
         }
     }
 
@@ -793,6 +851,7 @@ mod tests {
             secrets: Env::new(),
             secrets_revision: 0,
             image: None,
+            volumes: Vec::new(),
         }
     }
 
@@ -1179,6 +1238,7 @@ mod tests {
         job.environment = Some(environment);
         run_spec(
             RunInputs {
+                volumes: Vec::new(),
                 run_id: RunId::new(),
                 instance_id: InstanceId::new(),
                 space_id: SpaceId::new(),
@@ -1324,6 +1384,52 @@ mod tests {
         assert_ne!(made[0].0, made[2].0);
     }
 
+    /// The mounts are part of the hash, in one order whatever the order of
+    /// the store, and checked before they are hashed.
+    #[test]
+    fn the_volumes_of_a_space_are_part_of_its_spec() {
+        let mount = |name: &str, target: &str, read_only| {
+            let mount = VolumeMount {
+                volume_id: openseat_types::id::VolumeId::new(),
+                target: target.into(),
+                read_only,
+            };
+            (name.parse().unwrap(), mount)
+        };
+        let of = |volumes: Vec<(VolumeName, VolumeMount)>| {
+            let mut inputs = inputs(fastapi_plan());
+            inputs.space_id = "0193a5b0-0000-7000-8000-000000000001".parse().unwrap();
+            inputs.volumes = volumes;
+            let mut config = config();
+            config.volumes.host_dirs = vec!["/mnt/tools/quarto".into()];
+            build(inputs, &config, &layout())
+        };
+        let (a, b) = (mount("raw-1", "/mnt/a", false), mount("b", "/mnt/b", true));
+        let spec = of(vec![b.clone(), a.clone()]).unwrap();
+        let given = spec.template.instance_spec(&InstanceId::new()).unwrap();
+        assert_eq!(given.volumes, [a.1.clone(), b.1.clone()]);
+        assert_eq!(spec.template.volumes(), given.volumes);
+        assert_eq!(given.env["OPENSEAT_VOLUME_RAW_1"], "/mnt/a");
+        assert_eq!(given.env["OPENSEAT_VOLUME_B"], "/mnt/b");
+        let hash = |volumes| of(volumes).unwrap().spec_hash;
+        assert_eq!(hash(vec![a.clone(), b.clone()]), spec.spec_hash);
+        assert_ne!(hash(vec![a.clone()]), spec.spec_hash);
+        let mut writable = b.clone();
+        writable.1.read_only = false;
+        assert_ne!(hash(vec![a.clone(), writable]), spec.spec_hash);
+
+        let refused = |volumes| of(volumes).map(|_| ()).unwrap_err().code;
+        let nine = (0..9).map(|n| mount(&format!("v{n}"), &format!("/mnt/{n}"), false));
+        assert_eq!(refused(nine.collect()), ErrorCode::VolumeTooMany);
+        for target in ["/srv/a", "/mnt/a/in", "/mnt/tools", "/mnt/tools/quarto/x"] {
+            assert_eq!(
+                refused(vec![a.clone(), mount("c", target, false)]),
+                ErrorCode::VolumePathInvalid,
+                "{target}"
+            );
+        }
+    }
+
     #[test]
     fn a_rust_instance_and_run_get_the_program_on_the_path_and_no_toolchain() {
         let toolchain = "/usr/lib/rust-toolchains/1.97.0/bin/cargo";
@@ -1376,6 +1482,7 @@ mod tests {
             .insert("quarto".into(), "/opt/quarto/bin".into());
         let run = run_spec(
             RunInputs {
+                volumes: Vec::new(),
                 run_id: RunId::new(),
                 instance_id: instance,
                 space_id: SpaceId::new(),

@@ -109,6 +109,11 @@ enum Work {
     Primary {
         value: String,
     },
+    /// Replaces the instances after the space's mounts were stored, for a
+    /// space that belonged to `owner` then.
+    Mounts {
+        owner: openseat_store::model::Owner,
+    },
 }
 
 /// A failed change: the error and the last output of the instance that
@@ -222,6 +227,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .iter()
                 .map(|(change, _)| secret_name(change).to_owned())
                 .collect(),
+            Work::Mounts { .. } => vec!["volumes".to_owned()],
             _ => Vec::new(),
         };
         inner.store.insert_change(&change).await?;
@@ -307,8 +313,17 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// The change that replaces the instances of a space whose mounts were
+    /// just stored.
+    pub(crate) async fn begin_mount_change(&self, space: &Space, user: UserId) -> Result<Change> {
+        let work = Work::Mounts { owner: space.owner };
+        self.begin_change(space.id, user, ChangeKind::Settings, work)
+            .await
+    }
+
     async fn run_change(&self, mut change: Change, work: Work) {
         let inner = &self.inner;
+        let mounts = matches!(work, Work::Mounts { .. });
         let gate = self.gate(change.space_id);
         let held = gate.lock().await;
         let mut applying = change.clone();
@@ -356,6 +371,11 @@ impl<S: Store + 'static> Deployer<S> {
             Err(e) => Err(e.into()),
         };
         drop(held);
+        // The mounts are stored whatever became of the instances: those that
+        // still have the ones of before are tried again.
+        if mounts && self.changing_mounts(change.space_id).is_some() {
+            self.replace_units(change.space_id, None);
+        }
 
         let body = outcome.err().map(|failed| {
             let mut body = ErrorBody::from(failed.error);
@@ -458,6 +478,19 @@ impl<S: Store + 'static> Deployer<S> {
                     None => inner.dispatcher.restart(space.id, Gate::ReadyFirst),
                 };
                 self.rollout(space.id, handle, startup).await
+            }
+            Work::Mounts { owner } => {
+                crate::owned_by(owner, &space)?;
+                let number = self.changing_mounts(space.id);
+                if let Some(spec) = self.wanted_spec(space.id).await? {
+                    let startup = spec.settings.startup_timeout.as_std();
+                    let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
+                    self.rollout(space.id, handle, startup).await?;
+                }
+                if let Some(number) = number {
+                    self.clear_changing(space.id, number);
+                }
+                Ok(())
             }
             Work::Settings { patch, made, force } => {
                 // The settings as they stand now, with the keys laid on:
@@ -674,6 +707,13 @@ impl<S: Store + 'static> Deployer<S> {
         let inner = &self.inner;
         match work {
             Work::Restart => Err(no_instances(space).into()),
+            // The next run reads them.
+            Work::Mounts { .. } => {
+                if let Some(number) = self.changing_mounts(space.id) {
+                    self.clear_changing(space.id, number);
+                }
+                Ok(())
+            }
             Work::Settings { patch, made, .. } => {
                 // Checked as it stands now, as the path of a service does.
                 patch.apply(&space.settings)?;

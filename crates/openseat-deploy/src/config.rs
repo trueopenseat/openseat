@@ -4,7 +4,7 @@ use crate::bundle::BundleLimits;
 use openseat_content::Platform;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
-use openseat_types::config::{HubConfig, RustConfig};
+use openseat_types::config::{HubConfig, IdRange, RustConfig};
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -167,6 +167,45 @@ pub struct RetentionPeriods {
     pub unused_bundle: Duration,
 }
 
+/// Where volumes are kept and how they are looked after: `[storage]` and
+/// `[galaxies]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeRules {
+    /// The directory of every volume. The quotas of all volumes together
+    /// are at most the size of its file system (GX-67).
+    pub dir: PathBuf,
+    /// `storage.measured_quotas`: whether a volume may have a quota that
+    /// is only measured (GX-29).
+    pub measured_quotas: bool,
+    /// How often a volume with a measured quota is measured.
+    pub scan_interval: Duration,
+    /// How long a deleted volume can be restored (GX-30).
+    pub hold: Duration,
+    /// The container-side ids for the groups of the volumes of each
+    /// `podman` backend, by its name (GX-27). One without a range makes no
+    /// volume.
+    pub groups: BTreeMap<String, IdRange>,
+    /// The directories of the interpreters and the tools of the host, where
+    /// no volume is mounted.
+    pub host_dirs: Vec<PathBuf>,
+}
+
+impl VolumeRules {
+    /// The rules of a configuration with neither table, for volumes in
+    /// `dir`.
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        let galaxies = openseat_types::config::GalaxiesConfig::default();
+        Self {
+            dir: dir.into(),
+            measured_quotas: false,
+            scan_interval: galaxies.volume_scan_interval.as_std(),
+            hold: galaxies.volume_hold.as_std(),
+            groups: BTreeMap::new(),
+            host_dirs: Vec::new(),
+        }
+    }
+}
+
 /// Everything the deployer is configured with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeployConfig {
@@ -206,6 +245,7 @@ pub struct DeployConfig {
     /// The `[rust]` table: whether a publisher may bring a finished
     /// program, and the largest one that is accepted.
     pub rust: RustConfig,
+    pub volumes: VolumeRules,
 }
 
 /// The server's limits on runs of jobs, and the times the runner keeps.
@@ -396,8 +436,31 @@ impl DeployConfig {
                 .map(|b| (b.name.clone(), b.publishers.clone()))
                 .collect(),
             rust: config.rust.clone(),
+            volumes: VolumeRules {
+                measured_quotas: config.storage.measured_quotas,
+                scan_interval: config.galaxies.volume_scan_interval.as_std(),
+                hold: config.galaxies.volume_hold.as_std(),
+                host_dirs: host_dirs(config),
+                ..VolumeRules::in_dir(config.volumes_dir())
+            },
         }
     }
+}
+
+/// The directories of the operator's interpreters and tools; those of the
+/// system in `/usr` are left out.
+fn host_dirs(config: &HubConfig) -> Vec<PathBuf> {
+    let interpreters = &config.interpreters;
+    let python = interpreters.python.iter().map(|i| &i.path);
+    let r = interpreters.r.iter().map(|i| &i.path);
+    let tools = config.tools.installed.iter().map(|t| &t.path);
+    // An interpreter is `<root>/bin/<program>`.
+    python
+        .chain(r)
+        .filter_map(|program| program.parent())
+        .chain(tools.map(PathBuf::as_path))
+        .filter_map(openseat_types::config::tool_root)
+        .collect()
 }
 
 #[cfg(test)]
