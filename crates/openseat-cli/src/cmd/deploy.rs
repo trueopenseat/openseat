@@ -10,11 +10,13 @@ use openseat_types::api::deployments::{
     CreateDeployment, Deployment, DeploymentLogEvent, DeploymentLogQuery, DeploymentState,
     PhaseStatus, ResultEvent, deployment_path, deployments_path, log_path,
 };
+use openseat_types::api::galaxies::spaces_path;
 use openseat_types::api::sources::{ExpectedSource, Source, source_path};
 use openseat_types::api::spaces::{self, CreateSpace, Space, SpaceState, space_path};
 use openseat_types::api::users::{self, User};
 use openseat_types::api::{ErrorBody, Method, Phase};
 use openseat_types::error::{Error, ErrorCode};
+use openseat_types::galaxies::{GalaxyName, OwnerKind};
 use openseat_types::id::DeploymentId;
 use openseat_types::project::ProjectFile;
 use openseat_types::settings::check_env_name;
@@ -68,6 +70,11 @@ pub struct DeployArgs {
     /// and openseat.toml's settings are not used.
     #[arg(long, conflicts_with_all = ["output", "follow", "from_source"])]
     keep_settings: bool,
+    /// Make the space in this galaxy if it does not exist yet. One that
+    /// exists elsewhere is refused before anything is uploaded; `openseat
+    /// spaces move` moves it.
+    #[arg(long, value_name = "GALAXY", conflicts_with_all = ["output", "follow", "from_source"])]
+    galaxy: Option<GalaxyName>,
 }
 
 /// The last lines of output kept for the report of a failure.
@@ -110,29 +117,58 @@ fn check_locally(file: &ProjectFile) -> Result<()> {
     Ok(())
 }
 
-/// Reads the space, or creates it when its name is free.
-fn ensure_space(client: &Client, out: &Output, file: &ProjectFile) -> Result<Space> {
+/// The space that exists, if the project can be deployed to it: it is in the
+/// galaxy that `--galaxy` names, and has the project's type.
+fn existing(space: Space, file: &ProjectFile, galaxy: Option<&GalaxyName>) -> Result<Space> {
+    let name = &file.space.name;
+    if let Some(galaxy) = galaxy
+        && space.galaxy.as_deref() != Some(galaxy.as_str())
+    {
+        let next = if space.owner_kind == OwnerKind::User {
+            format!("Move it with `openseat spaces move {name} --to-galaxy {galaxy}`")
+        } else {
+            format!(
+                "{}. Then `openseat spaces move {name} --to-galaxy {galaxy}` moves it",
+                super::spaces::out_of_its_galaxy(name)
+            )
+        };
+        return Err(Failure::usage(format!(
+            "the space `{name}` exists and is not in the galaxy `{galaxy}`: it belongs to `{}`. \
+             --galaxy says only where a new space is made. Nothing was uploaded. {next}, or \
+             deploy without --galaxy",
+            output::clean(&space.owner)
+        )));
+    }
+    // A space without a type takes the one of its first deployment.
+    if space.kind.is_some() && space.content_type != file.space.content_type {
+        return Err(Error::new(
+            ErrorCode::DeployTypeMismatch,
+            format!(
+                "space `{name}` has the type `{}` and openseat.toml says `{}`",
+                output::clean(&space.content_type),
+                output::clean(&file.space.content_type)
+            ),
+        )
+        .into());
+    }
+    Ok(space)
+}
+
+/// Reads the space, or creates it when its name is free: in the galaxy, if
+/// one is named.
+fn ensure_space(
+    client: &Client,
+    out: &Output,
+    file: &ProjectFile,
+    galaxy: Option<&GalaxyName>,
+) -> Result<Space> {
     let name = &file.space.name;
     match client.get::<Space>(&space_path(name)) {
-        Ok(space) => {
-            // A space without a type takes the one of its first deployment.
-            if space.kind.is_some() && space.content_type != file.space.content_type {
-                return Err(Error::new(
-                    ErrorCode::DeployTypeMismatch,
-                    format!(
-                        "space `{name}` has the type `{}` and openseat.toml says `{}`",
-                        output::clean(&space.content_type),
-                        output::clean(&file.space.content_type)
-                    ),
-                )
-                .into());
-            }
-            Ok(space)
-        }
+        Ok(space) => existing(space, file, galaxy),
         Err(Failure::Api(body)) if body.code == ErrorCode::RequestNotFound => {
-            let space: Space = client.call(
+            let made = client.call::<Space>(
                 Method::Post,
-                spaces::CREATE.path,
+                &galaxy.map_or_else(|| spaces::CREATE.path.to_owned(), spaces_path),
                 &CreateSpace {
                     name: name.clone(),
                     content_type: file.space.content_type.clone(),
@@ -141,9 +177,30 @@ fn ensure_space(client: &Client, out: &Output, file: &ProjectFile) -> Result<Spa
                     external: None,
                 },
                 None,
-            )?;
-            out.progress(&format!("Created space `{name}`."));
-            Ok(space)
+            );
+            match (made, galaxy) {
+                (Ok(space), None) => {
+                    out.progress(&format!("Created space `{name}`."));
+                    Ok(space)
+                }
+                (Ok(space), Some(galaxy)) => {
+                    out.progress(&format!("Created space `{name}` in the galaxy `{galaxy}`."));
+                    Ok(space)
+                }
+                // Made by somebody else since it was asked for, here or
+                // elsewhere. When it still cannot be read, the caller may
+                // not see it, and the Hub's refusal is all there is to say.
+                (Err(Failure::Api(taken)), Some(_))
+                    if taken.code == ErrorCode::ConflictNameTaken =>
+                {
+                    match client.get::<Space>(&space_path(name)) {
+                        Ok(space) => existing(space, file, galaxy),
+                        Err(_) => Err(Failure::Api(taken)),
+                    }
+                }
+                (Err(failure), Some(_)) => Err(super::galaxy::explain(client, failure)),
+                (Err(failure), None) => Err(failure),
+            }
         }
         Err(other) => Err(other),
     }
@@ -444,7 +501,7 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     if let Some(limits) = &client.meta.limits {
         bundle::check_limits(&tree, archive.len() as u64, limits)?;
     }
-    let space = ensure_space(&client, &ctx.out, &file)?;
+    let space = ensure_space(&client, &ctx.out, &file, args.galaxy.as_ref())?;
     let had_version = space.active_version.is_some();
 
     let started = Instant::now();

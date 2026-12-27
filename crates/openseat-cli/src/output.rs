@@ -36,6 +36,9 @@ pub enum Failure {
     /// A run that the command followed or waited for did not succeed.
     /// The command ends with the run's own exit code.
     RunEnded { code: u8, message: String },
+    /// Another failure, with what to do next where the command knows it
+    /// better than the code tells.
+    Advised { failure: Box<Failure>, next: String },
 }
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -43,6 +46,14 @@ pub type Result<T> = std::result::Result<T, Failure>;
 impl Failure {
     pub fn usage(message: impl Into<String>) -> Self {
         Failure::Usage(message.into())
+    }
+
+    /// The same failure with its own next step.
+    pub fn advised(self, next: String) -> Self {
+        Failure::Advised {
+            failure: Box::new(self),
+            next,
+        }
     }
 
     pub fn unreachable(message: impl Into<String>) -> Self {
@@ -59,6 +70,7 @@ impl Failure {
             Failure::NotSignedIn(_) => EXIT_NOT_ALLOWED,
             Failure::Unreachable(_) => EXIT_UNREACHABLE,
             Failure::RunEnded { code, .. } => *code,
+            Failure::Advised { failure, .. } => failure.exit_code(),
         }
     }
 }
@@ -187,25 +199,19 @@ impl Output {
     /// Reports a failure on standard error.
     pub fn failure(&self, failure: &Failure) {
         if self.json {
-            let value = match failure {
-                Failure::Api(body) => serde_json::json!({ "error": body }),
-                Failure::Unknown {
-                    code,
-                    message,
-                    request_id,
-                } => serde_json::json!({ "error": {
-                    "code": code, "message": message, "request_id": request_id,
-                } }),
-                Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
-                    serde_json::json!({ "error": { "message": m } })
-                }
-                // The run's record was printed as the result.
-                Failure::RunEnded { .. } => return,
-            };
-            eprintln!("{value}");
+            if let Some(value) = failure_json(failure) {
+                eprintln!("{value}");
+            }
             return;
         }
         match failure {
+            Failure::Advised { failure, next } => match &**failure {
+                Failure::Api(body) => eprint!("{}", render_with(body, Some(next))),
+                other => {
+                    self.failure(other);
+                    eprintln!("  next:  {next}");
+                }
+            },
             Failure::Api(body) => eprint!("{}", render_error(body)),
             Failure::Unknown {
                 code,
@@ -225,6 +231,30 @@ impl Output {
     }
 }
 
+/// A failure as `--json` prints it.
+fn failure_json(failure: &Failure) -> Option<serde_json::Value> {
+    Some(match failure {
+        Failure::Api(body) => serde_json::json!({ "error": body }),
+        Failure::Unknown {
+            code,
+            message,
+            request_id,
+        } => serde_json::json!({ "error": {
+            "code": code, "message": message, "request_id": request_id,
+        } }),
+        Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
+            serde_json::json!({ "error": { "message": m } })
+        }
+        // The run's record was printed as the result.
+        Failure::RunEnded { .. } => return None,
+        Failure::Advised { failure, next } => {
+            let mut value = failure_json(failure)?;
+            value["error"]["next"] = next.as_str().into();
+            value
+        }
+    })
+}
+
 pub fn print_json<T: Serialize>(value: &T) {
     match serde_json::to_string_pretty(value) {
         Ok(text) => println!("{text}"),
@@ -234,13 +264,17 @@ pub fn print_json<T: Serialize>(value: &T) {
 
 /// An error as a person reads it: the code first, then who has to act.
 pub fn render_error(body: &ErrorBody) -> String {
+    render_with(body, suggestion(body.code))
+}
+
+fn render_with(body: &ErrorBody, next: Option<&str>) -> String {
     let mut out = format!("error: {}: {}\n", body.code, clean(&body.message));
     if let Some(phase) = body.phase {
         out.push_str(&format!("  phase: {phase}\n"));
     }
     out.push_str(&format!("  code:  {}\n", body.code));
     out.push_str(&format!("  fault: {}\n", fault_text(body.fault)));
-    if let Some(next) = suggestion(body.code) {
+    if let Some(next) = next {
         out.push_str(&format!("  next:  {next}\n"));
     }
     if !body.log_tail.is_empty() {

@@ -1,15 +1,18 @@
 //! `galaxy`: galaxies and their members (design `galaxies.md`, part A §8).
 
 use super::Ctx;
-use super::admin::{confirm_delete, update};
+use super::admin::{confirm_delete, update, update_part};
 use super::space::PrincipalArg;
 use crate::bundle::human_size;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, table, word};
-use openseat_types::api::galaxies::{CreateGalaxy, Galaxy, GalaxyMember, PutMember, UpdateGalaxy};
+use openseat_types::api::galaxies::{
+    CreateGalaxy, Galaxy, GalaxyMember, PutBounds, PutMember, UpdateGalaxy, bounds_path,
+};
 use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, fill};
 use openseat_types::error::{ErrorCode, Fault};
 use openseat_types::galaxies::GalaxyName;
+use openseat_types::units::ByteSize;
 
 const GALAXIES: &str = "/api/v1/galaxies";
 const GALAXY: &str = "/api/v1/galaxies/{galaxy}";
@@ -378,7 +381,7 @@ fn dispatch(ctx: &Ctx, client: &Client, command: GalaxyCommand) -> Result<()> {
 /// `request.not_found` at every address of them. A Hub that has galaxies
 /// answers that code too, for an account that is not there, so the list is
 /// asked for before the refusal is changed.
-fn explain(client: &Client, failure: Failure) -> Failure {
+pub(super) fn explain(client: &Client, failure: Failure) -> Failure {
     let absent = |f: &Failure| matches!(f, Failure::Api(e) if e.code == ErrorCode::RequestNotFound);
     if !absent(&failure) {
         return failure;
@@ -393,6 +396,56 @@ fn explain(client: &Client, failure: Failure) -> Failure {
         }
         _ => failure,
     }
+}
+
+/// `admin galaxies`.
+#[derive(clap::Subcommand)]
+pub(super) enum AdminGalaxiesCommand {
+    /// Set how much a galaxy may have; a bound that is not named is kept. A
+    /// bound below what the galaxy has takes nothing away: it refuses what
+    /// would be new. `openseat galaxy show` prints the bounds.
+    Bounds {
+        #[arg(value_name = "GALAXY")]
+        name: GalaxyName,
+        #[command(flatten)]
+        bounds: BoundsArg,
+    },
+}
+
+#[derive(clap::Args)]
+#[group(required = true, multiple = true)]
+pub(super) struct BoundsArg {
+    /// The most spaces.
+    #[arg(long, value_name = "N")]
+    max_spaces: Option<u32>,
+    /// The most volumes.
+    #[arg(long, value_name = "N")]
+    max_volumes: Option<u32>,
+    /// The most that the quotas of its volumes add up to, for example
+    /// `200GiB`; `0B` for no volumes.
+    #[arg(long, value_name = "SIZE")]
+    volume_quota: Option<ByteSize>,
+}
+
+pub(super) fn admin(ctx: &Ctx, command: AdminGalaxiesCommand) -> Result<()> {
+    let AdminGalaxiesCommand::Bounds { name, bounds } = command;
+    let client = ctx.client()?;
+    let set = PutBounds {
+        max_spaces: bounds.max_spaces,
+        max_volumes: bounds.max_volumes,
+        volume_quota: bounds.volume_quota.map(ByteSize::as_bytes),
+    };
+    let galaxy = update_part(
+        &client,
+        &path(GALAXY, &[name.as_str()])?,
+        Method::Put,
+        &bounds_path(&name),
+        |g: &Galaxy| g.revision,
+        |_| Ok(set),
+    )
+    .map_err(|failure| explain(&client, failure))?;
+    ctx.out.emit(&galaxy, || print_galaxy(&galaxy));
+    Ok(())
 }
 
 pub fn run(ctx: &Ctx, args: GalaxyArgs) -> Result<()> {

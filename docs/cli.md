@@ -142,6 +142,7 @@ openseat deploy
 | `--follow <ID>` | Follow a deployment that was started before, by its id. |
 | `-o`, `--output <FILE>` | Write the bundle to a file and stop. Nothing is sent. |
 | `--keep-settings` | Keep the space's settings as they are; only the version changes, and the project file's settings are not used. An owner's deployment with it approves the version only, not the settings (see [hub-socket.md](./hub-socket.md)). Not with `--from-source` or `--output`. |
+| `--galaxy <GALAXY>` | Make the space in this [galaxy](./galaxies.md) if it does not exist yet; needs `galaxy.spaces.create` there. A space that exists elsewhere is refused with exit code 2 before anything is uploaded; [`openseat spaces move`](#openseat-spaces) moves it. Not with `--from-source`, `--follow` or `--output`. |
 | `--from-source` | Deploy the space's Git source instead of the directory; see `openseat source` below and [deploy-from-git.md](./deploy-from-git.md). With `--space`, `--accept-source`, `--expect-integration`, `--expect-repository`, `--expect-ref`, `--expect-path`. |
 
 The first deployment creates the space. The phases are `upload`, `plan`,
@@ -461,10 +462,10 @@ space that cannot start as it is.
 
 | Command | Meaning |
 | --- | --- |
-| `access show` | Show the visibility and the rules. |
+| `access show` | Show the visibility and the rules. For a [galaxy's](./galaxies.md) space, the rules that count only while whom they name is a member of the galaxy are shown apart; with `--json` they are in `galaxy_bound`. |
 | `access visibility <VISIBILITY>` | Set who may open the space: `private`, `all_users` or `public`. |
 | `access grant --role <ROLE> (--user <NAME> \| --group <NAME>)` | Give a user or a group a role on the space: `viewer`, `collaborator`, `owner` or the name of a space role an administrator made. You can give only a role that holds nothing you do not hold in the space. |
-| `access revoke (--user <NAME> \| --group <NAME>)` | Remove the rule of a user or a group. |
+| `access revoke (--user <NAME> \| --group <NAME>)` | Remove the rule of a user or a group, also one that is bound to the galaxy. No other command ends a bound rule, except that `access grant` for the same user or group puts an ordinary rule in its place. |
 
 ```bash
 openseat access grant --user bob --role viewer
@@ -709,6 +710,38 @@ again by itself: look at the members, and run it again if you still want it.
 A Hub older than galaxies answers every one of these commands with
 `request.not_found`; the command then says that this Hub has no galaxies.
 
+### `openseat spaces`
+
+Move a space into a [galaxy](./galaxies.md#the-spaces-of-a-galaxy), or out of
+one to an account. `openseat status --all` lists the spaces you may open.
+
+| Command | Meaning |
+| --- | --- |
+| `spaces move <SPACE> --to-galaxy <GALAXY> [-y]` | Move a space into a galaxy, which owns it from then on. For the account that owns the space, or an administrator, with `galaxy.spaces.create` in the galaxy. |
+| `spaces offer <SPACE> --to <USER>` | Offer a galaxy's space to an account, which may accept it within seven days. Needs `galaxy.spaces.transfer` in the galaxy and every permission in the space. A space has one offer at a time. |
+| `spaces withdraw <SPACE>` | Withdraw the offer of a galaxy's space, whoever made it. Needs `galaxy.spaces.transfer`. With `--json`: `{"withdrawn": "<SPACE>"}`. |
+| `spaces offers` | List the spaces that are offered to you: the galaxy, who offers, until when, how many secrets, integrations and access rules come with each, and whether there is a Git source. |
+| `spaces accept <SPACE> [-y]` | Accept a space that is offered to you, and own it. Needs `server.spaces.create`. |
+| `spaces decline <SPACE>` | Decline a space that is offered to you. Needs `server.spaces.create` too. With `--json`: `{"declined": "<SPACE>"}`. |
+
+```bash
+openseat spaces move sales-report --to-galaxy analytics
+openseat spaces offer sales-report --to bob
+```
+
+`move` and `accept` say on standard error what changes and what stays, and
+ask first unless `-y`; without a yes nothing is done, and the exit code is 2.
+`accept` shows how much comes with the space before it asks, and names it
+afterwards. With `--json`, `move` prints the space, `offer` the offer,
+`offers` a list of offers, and `accept` `{"space": ..., "stays": ...}`. In
+`stays`, and in `space`, a part that could not be read is absent.
+
+When the answer to `move` or `accept` is lost, or is an error of the Hub, the
+space may have moved all the same. The command then reads the space again and
+says after `next:` whether it has moved, or that this is not known. With
+`--json` that text is in `next` of the error. Look at the owner with
+`openseat status --space <SPACE>` before you run the command again.
+
 ### `openseat integrations`
 
 | Command | Meaning |
@@ -780,6 +813,7 @@ as one a newer release made. It cannot be set (`role.not_found`).
 | `admin groups remove <NAME> <USER>...` | Remove users from a group. |
 | `admin groups role <NAME> <ROLE>`, `admin groups role <NAME> --none` | Give a group a server role by name, or take its role away. `admin` counts only while `auth.groups_may_hold_admin` is on. |
 | `admin groups delete <NAME>` | Delete a group. |
+| `admin galaxies bounds <GALAXY> [--max-spaces <N>] [--max-volumes <N>] [--volume-quota <SIZE>]` | Set how much a galaxy may have; one of the options at least, and a bound that is not named is kept. The quota is a size such as `200GiB`, `0B` for none. A bound below what the galaxy has takes nothing away: it refuses what would be new (`galaxy.at_limit`). Prints the galaxy. Needs `server.galaxies.manage`, which `admin` holds. |
 | `admin roles list [--kind server\|space\|galaxy]` | List the roles with their kind, how many permissions each holds (`all` for the locked ones) and who holds each: accounts, groups, rules and tokens (`-` for who does not hold `server.users.read`). |
 | `admin roles show <NAME> [--kind server\|space\|galaxy]` | Show one role: its permissions with their descriptions, its reach and every-space role (server roles) or its space role (galaxy roles), its holders (for who holds `server.users.read`), and the tokens that name it (listed for who holds `server.tokens.manage`). A name that several kinds have, such as `viewer`, needs `--kind`; without it the command names the kinds and ends with exit code 2, having read the list of roles only. |
 | `admin roles create <NAME> --kind server\|space\|galaxy [--permission <PERMISSION>]... [--from <ROLE>] [--reach <ROLE>] [--every-space <ROLE>] [--space-role <ROLE>] [--description <TEXT>]` | Make a role. `--reach` and `--every-space` are for a server role. `--space-role` is for a galaxy role: the space role that its holders have in every space of the galaxy. A galaxy role that gives more than `galaxy.open`, or has a space role, is made only by a holder of the server role `admin`; `server.roles.manage` alone is not enough. `--from` starts from the permissions of a role of the same kind, but not of `admin` or `owner`, which hold every permission. |
