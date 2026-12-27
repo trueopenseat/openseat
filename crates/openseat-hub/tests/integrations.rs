@@ -1473,7 +1473,7 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
                 attached_by: f.other,
                 attached_at: now(),
             },
-            space.owner,
+            moved.owner,
         )
         .await
         .unwrap();

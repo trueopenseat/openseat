@@ -1110,7 +1110,15 @@ mod tests {
         // The cache answers whether the account may open the space, by the
         // evaluation; the page only asks.
         ("web/consent.rs", "user_may_open("),
-        // A controller is named by a rule whose role holds `space.deploy`;
+        // The same, for what is told of a space that moved: the store has
+        // refused already. The owner is compared with the one that was read,
+        // and not with the caller.
+        (
+            "attachments.rs",
+            ".user_may_open(caller.user_id(), read.id)",
+        ),
+        ("attachments.rs", "if now.owner == read.owner {"),
+        // A controller is named by a rule whose role lets it change the code;
         // the owner is the entry `owner`, not one of the others.
         ("web/consent.rs", "if space.owner.is_user(id)"),
         // The owner a grant was given under compared with the present one:
