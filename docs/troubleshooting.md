@@ -476,6 +476,12 @@ HTTP 403. Fault: caller.
 
 You cannot give a role that holds a permission you do not hold yourself, where it applies: for a galaxy role, in that galaxy, where the permissions of its space role count too. The message names the permissions that you lack, and the role `admin` where it is that role. Ask an administrator, or someone who holds them. The role `admin` is given only by an administrator who is signed in, or by a token of an administrator with the scope `admin`: no other scopes add up to it. The same credential is needed to make a galaxy role that gives more than `galaxy.open`, or to change one so that somebody who has it may hold more.
 
+Some acts give a role without naming one, and are refused with the same code:
+
+- Adding an account to a group gives what the group holds: its server role, its rules in spaces and its galaxy roles.
+- Adding a member to a galaxy also wakes the rules that name the account in the galaxy's spaces from an earlier membership.
+- Linking an identity of a sign-in provider needs what every group in the provider's `group_map` gives, because the provider decides later which of them the person is in. On many Hubs only an administrator can do it. See [sign-in.md](./sign-in.md#linking-needs-what-the-groups-give).
+
 ### `role.target_exceeds`
 
 HTTP 403. Fault: caller.
@@ -1827,6 +1833,13 @@ whose name starts with `galaxy:`. No new account may have such a name,
 because `galaxy:<name>` stands for a galaxy that owns a space. Make an
 account with another name for the person, and delete the old one.
 
+It prints a line `names: WARNING:` for each name or alias of a space that
+begins with the name of a galaxy and `--`. Such a name is kept for the
+addresses of that galaxy's spaces, and only a node of an older release that
+was started beside this one can have stored it. Upgrade or stop that node.
+Remove the alias; a space keeps its name for good, so deploy it again under
+another name and delete the old one.
+
 ### `node.unconfirmed`
 
 HTTP none. Fault: operator.
@@ -2353,7 +2366,7 @@ There is no galaxy of this name, or you may not open it: the answer is the same 
 
 HTTP 404. Fault: caller.
 
-There is no space of this name in the galaxy, or you may not open it: the answer is the same for both. Check both names. `openseat status <space>` shows the owner of a space you may open.
+There is no space of this name in the galaxy, or you may not open it: the answer is the same for both. Check both names. `openseat status --space <space>` shows the owner of a space you may open.
 
 ### `galaxy.not_empty`
 
@@ -2371,7 +2384,7 @@ The change would leave the galaxy without an account that is its owner itself, n
 
 HTTP 409. Fault: operator.
 
-A node of the cluster runs a release that does not know galaxies. Finish the rolling upgrade, so that every node runs the new release, and try again.
+A node of the cluster runs a release that does not know galaxies. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`. Do not start a node of the older release again afterwards: see [Galaxies in a cluster](./upgrade.md#galaxies-in-a-cluster).
 
 ### `galaxy.owner_attachment`
 

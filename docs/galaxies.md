@@ -1,0 +1,260 @@
+# Galaxies
+
+A **galaxy** is a group of spaces that belongs to a team, not to a person.
+The galaxy owns its spaces. Its members manage them, and a person who leaves
+takes no space along.
+
+Galaxies are optional. An upgrade makes none and changes no space. A space is
+in one galaxy or in none, and a galaxy holds spaces, never another galaxy.
+
+What works in this release: galaxies, their members and roles, and spaces that
+a galaxy owns. The command line makes galaxies and manages their members
+([`openseat galaxy`](./cli.md#openseat-galaxy)). Making a space in a galaxy
+and moving one in or out is possible over the
+[HTTP API](./reference/http-routes.md#galaxies) only. The dashboard has no
+screens for galaxies, and volumes, the shared storage of a galaxy, cannot be
+made yet.
+
+In a cluster, upgrade every node before you use galaxies: see
+[the upgrade guide](./upgrade.md#galaxies-in-a-cluster).
+
+## Making a galaxy
+
+An administrator makes a galaxy and names its first owner:
+
+```bash
+openseat login --admin
+openseat galaxy create analytics --title "Analytics" --owner alice
+```
+
+The permission is `server.galaxies.create`. Of the roles that come with the
+Hub only `admin` holds it; you can give it to another server role. Whoever
+makes a galaxy for another account is not a member of it.
+
+The name has 3 to 40 lower-case letters, digits and single hyphens, starts
+with a letter and does not end with a hyphen. It never changes; the title and
+the description do. These names are refused:
+
+*   a name that another galaxy has;
+*   a reserved name: those that no space may have either, and those of
+    `reserved_names` in [`[galaxies]`](./configuration.md#galaxies);
+*   a name such as `analytics` while the name or an alias of a space begins
+    with `analytics--` (`conflict.address_taken`).
+
+From then on no space and no alias takes a name that begins with
+`analytics--`. A later release uses these names for the addresses of the
+galaxy's spaces.
+
+## Members and roles
+
+A member is an account or a group. It has one galaxy role in the galaxy. An
+account that is a member itself and through groups holds what all these roles
+give together. A galaxy has at most 1,000 members; a group counts as one.
+
+```bash
+openseat galaxy members add analytics --group data-team --role publisher
+openseat galaxy members role analytics --user bob --role admin
+openseat galaxy members remove analytics --user bob
+```
+
+Four roles come with the Hub:
+
+| Role | In the galaxy | In each of its spaces |
+| --- | --- | --- |
+| `member` | See the galaxy, its members and its spaces. | `viewer` |
+| `publisher` | Also make a space in it, or move one in. | `viewer`; `collaborator` in a space that the person made or moved in |
+| `admin` | Also manage the members, change the title and the description, read the events, and offer a space to an account. | `owner` |
+| `owner` | Everything, also delete the galaxy when it is empty. | `owner` |
+
+An administrator can make further roles, and change the permissions of
+`member`, `publisher` and `admin`. A role counts in every galaxy, so a change
+does too. The role `owner` never changes. `openseat admin roles list --kind
+galaxy` lists the roles, and [Permissions](./reference/permissions.md#galaxy)
+explains each permission.
+
+**What a person may do in a space of the galaxy** is the sum of three: the
+galaxy role, the rules of the space, and its visibility. A rule of the space
+adds to the galaxy role and never takes from it. Put a space that some members
+must not see outside the galaxy.
+
+**Administrators of the Hub** may do everything in every galaxy without being
+members. The permission `server.galaxies.manage` alone opens every galaxy and
+sets its bounds; it opens no space.
+
+### The server role is the limit
+
+The server role of an account has a
+[reach](./cli.md#openseat-admin): the most that the account may do in any
+space. A galaxy role does not go beyond it:
+
+*   In the galaxy's spaces the account holds only what its reach covers.
+*   In the galaxy, the permissions that change something count only when the
+    reach covers everything that the role gives in the spaces. Those that read
+    count always.
+*   To make a space or move one in, the reach must also cover the role
+    `collaborator`.
+
+So an account with the server role `viewer` that is made `admin` of a galaxy
+still only looks: it sees the galaxy, its members and its events, and opens
+the spaces as a viewer. Give the account the server role `publisher` if it is
+to manage the galaxy.
+
+### Who may give a role
+
+You give, change and take away a galaxy role only if you hold all of it in
+that galaxy: each of its galaxy permissions, and each permission it gives in
+the spaces. What counts for the spaces is what your galaxy roles give you
+there and what you hold in every space, not what you hold in one of them.
+Otherwise the answer is
+[`role.not_held`](./troubleshooting.md#rolenot_held). So only an owner of the
+galaxy or an administrator of the Hub makes owners.
+
+The same is asked when somebody becomes a member in another way:
+
+*   An account is added to a group that is a member of a galaxy: this needs
+    what giving the group's galaxy role needs.
+*   An account becomes a member of a galaxy again, and a rule from before
+    names it in a space: whoever adds it must hold what the rule gives.
+*   An identity of a sign-in provider is linked to an account: this needs what
+    the provider's groups give. See
+    [sign-in.md](./sign-in.md#linking-needs-what-the-groups-give).
+
+Only an administrator, signed in with `openseat login --admin`, may make a
+galaxy role that gives more than `galaxy.open`, or change one so that its
+holders may do more.
+
+### The last owner
+
+A galaxy keeps at least one account that is its owner itself, not through a
+group, and that is not disabled. To take the role from the last one is refused
+with [`galaxy.last_owner`](./troubleshooting.md#galaxylast_owner): make
+another account an owner first.
+
+An administrator may still disable or delete that account. The galaxy and its
+spaces go on. The answer names the galaxies that are left without an owner,
+the event `galaxy.ownerless` is recorded for each, and `openseat admin status`
+lists them until an administrator gives each an owner:
+
+```bash
+openseat galaxy members add analytics --user carol --role owner
+```
+
+### When a change counts
+
+On the node that made it, a change of a member counts at once. On the other
+nodes it counts within `access.cache_ttl` (30 seconds by default). A change of
+a role counts on every node within five seconds.
+
+## The spaces of a galaxy
+
+The owner of such a space is shown as `galaxy:analytics`. Its name is unique
+on the whole Hub, as that of every space is. `openseat deploy`, `openseat logs`
+and the other commands work on it as on any space, for whoever holds the
+permission there. The program of the space gets the variables
+`OPENSEAT_GALAXY` (the name) and `OPENSEAT_GALAXY_ID`.
+
+`openseat login` gives a token with the words `read`, `deploy` and `run`,
+which is enough for everything on this page that names no other token.
+`deploy:<space>` and `run` give nothing in a galaxy, and no entry of a token's
+scope names a permission of a galaxy.
+
+### Making a space
+
+```bash
+curl -X POST "$HUB/api/v1/galaxies/analytics/spaces" \
+     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "sales-report", "type": "shiny"}'
+```
+
+It needs `galaxy.spaces.create`. The maker gets the role `collaborator` in the
+space, by a rule that counts only while the maker is a member of the galaxy.
+The space is `private`, which still lets the members in by their galaxy role.
+Only who will manage its access, such as an `admin` of the galaxy, can make it
+with another visibility.
+
+### Moving a space in
+
+`POST /api/v1/galaxies/{galaxy}/spaces/{space}/adopt` with the body `{}`. The
+account that owns the space does this, or an administrator, and needs
+`galaxy.spaces.create` in the galaxy and every permission in the space. An
+account that is `owner` by a rule cannot do it.
+
+What stays: the name and the addresses, the active version, the secrets, the
+rules, the Git source and the integrations. What changes:
+
+*   The galaxy owns the space. The account that owned it gets the role
+    `collaborator`, for as long as it is a member of the galaxy.
+*   Viewers who let the space use their account at an integration are asked
+    again.
+*   The space's notification is suspended, and its access to its own state
+    (`self_access`) is off. Turn them on again if you want them.
+*   Its instances are replaced, because they get the variables of the galaxy.
+    The code is not deployed again.
+
+The move is refused while a deployment or another change of the space is under
+way (`deploy.in_progress`), when the galaxy has as many spaces as it may have
+(`galaxy.at_limit`), and while an integration uses the owner's own account
+(`galaxy.owner_attachment`): detach that first.
+
+### Moving a space out
+
+This takes two steps, because the account that gets the space must agree.
+
+1.  Someone with `galaxy.spaces.transfer` and every permission in the space,
+    such as an `admin` of the galaxy, offers it:
+    `PUT /api/v1/galaxies/{galaxy}/spaces/{space}/offer` with
+    `{"to_user": "bob"}`. A space has one offer at a time.
+    `DELETE` at the same address withdraws it.
+2.  Bob sees the offer with `GET /api/v1/offers`. It says how many secrets,
+    integrations and rules stay with the space, and whether there is a Git
+    source. Within seven days he takes it with
+    `POST /api/v1/spaces/{space}/accept` or refuses it with
+    `POST /api/v1/spaces/{space}/decline`, both with the body `{}`. To take
+    it he needs the permission `server.spaces.create`.
+
+Bob then owns the space. The rules that counted for members of the galaxy end;
+the other rules stay, so look at them. The rest is as when a space is moved
+in. The offer does not count while the account that made it may not make it
+any more, and it ends when that account is removed from the galaxy.
+
+### What no person can do there
+
+A galaxy is not a person and has no account at a service. So no integration is
+attached to its space `as owner`, and the owner's approval does not exist
+there ([`space.galaxy_owned`](./troubleshooting.md#spacegalaxy_owned)).
+
+Integrations for viewers are attached by whoever may deploy to the space. A
+viewer is asked before the space may use the viewer's account; the page says
+who controls the code. The viewer is asked again when a member or a role of
+the galaxy changes, but not when only the members of a group change, and not
+when the space's own rules change.
+
+## Bounds
+
+Each galaxy has bounds: how many spaces and volumes it may have, and how much
+storage its volumes may have together. A new galaxy starts with those of
+[`[galaxies.default_bounds]`](./configuration.md#galaxies): 100 spaces, 10
+volumes and no storage. `openseat galaxy show` prints them.
+
+Who holds `server.galaxies.manage` changes them with
+`PUT /api/v1/galaxies/{galaxy}/bounds`, with the revision of the galaxy in
+`If-Match` and, for example, `{"max_spaces": 200}`. A lower bound takes nothing
+away: it refuses what would be new
+([`galaxy.at_limit`](./troubleshooting.md#galaxyat_limit)).
+
+`galaxies.max` limits how many galaxies the Hub has.
+
+## Deleting a galaxy
+
+`openseat galaxy delete analytics` deletes a galaxy that has no space. Delete
+its spaces or move them out first
+([`galaxy.not_empty`](./troubleshooting.md#galaxynot_empty)).
+
+## Events
+
+`GET /api/v1/galaxies/{galaxy}/events` shows what happened in the galaxy, to
+who holds `galaxy.events.read` (`admin` and `owner`): `galaxy.created`,
+`galaxy.updated`, `galaxy.bounds_changed`, `galaxy.member_changed`,
+`galaxy.ownerless`, spaces made in it, spaces moved in and out, and offers.
+`galaxy.deleted` is in the event log of the server only, because the galaxy is
+gone.
