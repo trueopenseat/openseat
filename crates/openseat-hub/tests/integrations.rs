@@ -1754,7 +1754,7 @@ async fn deploy_page(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
     use openseat_deploy::approval::{self, Part};
-    use openseat_store::repo::SpaceRepo;
+    use openseat_store::repo::{AccessRepo, SpaceRepo};
     let types = types_dir::new();
     std::fs::write(types.path().join("page.star"), PAGE_STAR).unwrap();
     let f = fixture_in(&format!(
@@ -1826,6 +1826,15 @@ async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
     f.app.hub_sockets.release(&unit);
 
     // A collaborator's deployment of a project file that adds a variant.
+    // The deployer asks for the role again once it has the space.
+    let rule = model::AccessRule {
+        created_at: now(),
+        space_id: space.id,
+        principal: model::Principal::User(f.other),
+        role: model::SpaceRole::Collaborator,
+        galaxy_bound: false,
+    };
+    f.app.store.put_access_rule(&rule).await.unwrap();
     let apac = "\n[variants.apac]\nparams = { region = \"APAC\" }\n";
     deploy_page(&f, space.id, f.other, false, apac).await;
     let deployed = f.app.store.space(space.id).await.unwrap().unwrap();
