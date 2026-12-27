@@ -271,7 +271,7 @@ pub async fn attach_noting(
     {
         return Err(super::sources::follow_owner_integration(&space.name));
     }
-    match app.store.put_attachment(&attachment).await {
+    match app.store.put_attachment(&attachment, space.owner).await {
         Ok(()) => {}
         // Following was turned on meanwhile, or the space came to a galaxy.
         Err(StoreError::Conflict) => {
@@ -354,7 +354,7 @@ pub async fn detach_noting(
     caller.case(Some(&granted), case, "detach this integration")?;
     caller.p.require_recent_sign_in(now)?;
     app.store
-        .delete_attachment(space.id, integration.id)
+        .delete_attachment(space.id, integration.id, space.owner)
         .await?;
     app.events.record(
         Event::new("integration.detached", now)

@@ -1072,13 +1072,16 @@ async fn bound_space(
     let space = with_a_version(f, space).await;
     f.app
         .store
-        .put_attachment(&model::Attachment {
-            space_id: space.id,
-            integration_id: f.o2.id,
-            attached_as,
-            attached_by: f.admin,
-            attached_at: now,
-        })
+        .put_attachment(
+            &model::Attachment {
+                space_id: space.id,
+                integration_id: f.o2.id,
+                attached_as,
+                attached_by: f.admin,
+                attached_at: now,
+            },
+            space.owner,
+        )
         .await
         .unwrap();
     let approved = openseat_deploy::approval::everything(&space, f.admin, now);
@@ -1462,13 +1465,16 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
     connect(&f, &f.app.integrations, f.other, "s2").await;
     f.app
         .store
-        .put_attachment(&model::Attachment {
-            space_id: space.id,
-            integration_id: f.o2.id,
-            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
-            attached_by: f.other,
-            attached_at: now(),
-        })
+        .put_attachment(
+            &model::Attachment {
+                space_id: space.id,
+                integration_id: f.o2.id,
+                attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+                attached_by: f.other,
+                attached_at: now(),
+            },
+            space.owner,
+        )
         .await
         .unwrap();
     let approved = openseat_deploy::approval::everything(&moved, f.other, now());
@@ -1790,13 +1796,16 @@ async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
         .unwrap();
     f.app
         .store
-        .put_attachment(&model::Attachment {
-            space_id: space.id,
-            integration_id: f.o2.id,
-            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
-            attached_by: f.admin,
-            attached_at: now(),
-        })
+        .put_attachment(
+            &model::Attachment {
+                space_id: space.id,
+                integration_id: f.o2.id,
+                attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+                attached_by: f.admin,
+                attached_at: now(),
+            },
+            space.owner,
+        )
         .await
         .unwrap();
     // The owner's first deployment, and the owner's approval of the whole.
@@ -2670,6 +2679,23 @@ impl Team {
         on_socket(socket, "/v1/integrations/o2/token", &body).await
     }
 
+    /// Makes the role; its key.
+    async fn role(&self, body: serde_json::Value) -> String {
+        let made = self.hub.post("adm", "/api/v1/roles", body).await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        made.json()["key"].as_str().unwrap().to_owned()
+    }
+
+    /// Gives the group these members alone.
+    async fn regroup(&self, group: &str, members: &[&str]) {
+        let path = format!("/api/v1/groups/{group}");
+        let now = self.hub.get("adm", &path).await.json();
+        let revision = now["revision"].as_i64().unwrap();
+        let body = Some(serde_json::json!({"name": group, "members": members}));
+        let done = self.hub.change("adm", "PUT", &path, revision, body).await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    }
+
     async fn join(&self, who: &str, galaxy: &str, name: &str, role: &str) {
         let path = format!("/api/v1/galaxies/{galaxy}/members/user/{name}");
         let body = Some(serde_json::json!({"role": role}));
@@ -2714,7 +2740,9 @@ async fn a_grant_ends_when_the_galaxys_control_changes() {
     let page = t.page("vwr", &board).await;
     for told in [
         "belongs to the galaxy <strong>analytics</strong>",
-        "Whoever may deploy in the space controls its code",
+        "Whoever may deploy or change its settings or secrets controls its code",
+        "asked again when the members or the roles of the galaxy change",
+        "not asked again when the space's own rules or the members of a group change",
         "<li>The galaxy role <strong>admin</strong>: 1 person</li>",
         "<li>The galaxy role <strong>owner</strong>: 1 person</li>",
         "<strong>gpub</strong>",
@@ -2783,13 +2811,226 @@ async fn a_grant_ends_when_the_galaxys_control_changes() {
     let page = t.page("vwr", &board).await;
     assert!(page.contains(more), "{page}");
 
-    // A creator who left the galaxy has a rule that counts no more.
+    // A creator who left the galaxy has a rule that counts again when the
+    // account returns, which asks nobody if it comes by a group.
     let revision = t.hub.member_revision("user", "gpub").await;
     let path = "/api/v1/galaxies/analytics/members/user/gpub";
     let gone = t.hub.change("gown", "DELETE", path, revision, None).await;
     assert_eq!(gone.status, 204);
     let page = t.page("vwr", &board).await;
-    assert!(!page.contains("gpub"), "{page}");
+    let (now, later) = page.split_once("</ul>").unwrap();
+    assert!(!now.contains("gpub"), "{page}");
+    let left = "not a member of the galaxy now, and may do the same again if the account \
+                returns: <strong>gpub</strong>";
+    assert!(later.contains(left), "{page}");
+    // It does return, by a group, and is one who may again.
+    assert!(t.agree_on("vwr", &page).await);
+    t.regroup("team", &["vwr", "gpub"]).await;
+    assert_eq!(told(&ask().await), TOKEN);
+    let page = t.page("vwr", &board).await;
+    let (now, later) = page.split_once("</ul>").unwrap();
+    assert!(now.contains("<strong>gpub</strong>"), "{page}");
+    assert!(!later.contains("gpub"), "{page}");
+}
+
+/// GX-62, DL-11: the permissions of the space role that a galaxy role gives
+/// change, and the viewers are asked again; the members of a group change, and
+/// they are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_ends_when_a_space_role_gives_more_in_the_galaxy() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    let looks = serde_json::json!(["space.open"]);
+    let role = serde_json::json!({"kind": "space", "name": "helper", "permissions": looks});
+    let helper = t.role(role).await;
+    let role = serde_json::json!({
+        "kind": "galaxy", "name": "helpers", "permissions": ["galaxy.open"], "space_role": helper,
+    });
+    let helpers = t.role(role).await;
+    let body = serde_json::json!({"name": "crew", "members": ["gmem"]});
+    let made = t.hub.post("adm", "/api/v1/groups", body).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let path = "/api/v1/galaxies/analytics/members/group/crew";
+    let body = Some(serde_json::json!({"role": helpers}));
+    let done = t.hub.change("gown", "PUT", path, 0, body).await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+
+    t.connect("vwr").await;
+    let page = t.page("vwr", &board).await;
+    assert!(!page.contains("helpers"), "{page}");
+    assert!(t.agree_on("vwr", &page).await);
+    let socket = t.unit(&board);
+    let identity = t.identity("vwr", &board).await;
+    let ask = async || t.ask(&socket, &identity).await;
+    assert_eq!(told(&ask().await), TOKEN);
+    let grant = t.grant("vwr", &board).await.unwrap().id;
+    // Who is in a group asks nobody.
+    t.regroup("crew", &["gmem", "pub-plain"]).await;
+    assert_eq!(told(&ask().await), TOKEN);
+    assert_eq!(t.grant("vwr", &board).await.unwrap().id, grant);
+
+    let one = format!("/api/v1/roles/space/{helper}");
+    for more in ["space.settings.edit", "space.secrets.edit", "space.deploy"] {
+        let revision = t.hub.get("adm", &one).await.json()["revision"].as_i64();
+        let body = serde_json::json!({"permissions": ["space.open", more]});
+        let done = t
+            .hub
+            .change("adm", "PATCH", &one, revision.unwrap(), Some(body))
+            .await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+        assert_eq!(told(&ask().await), NEED, "{more}");
+        assert_eq!(t.grant("vwr", &board).await, None, "{more}");
+        let page = t.page("vwr", &board).await;
+        let said = "<li>The galaxy role <strong>helpers</strong>: the members of 1 group: \
+                    <strong>crew</strong></li>";
+        assert!(page.contains(said), "{more}: {page}");
+        assert!(t.agree_on("vwr", &page).await);
+        assert_eq!(told(&ask().await), TOKEN);
+    }
+}
+
+/// Whoever may change the settings or the secrets of a space controls its
+/// code as who deploys does: named by a rule, on a galaxy's space and on a
+/// person's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_page_names_who_changes_the_settings_or_the_secrets() {
+    let t = Team::start().await;
+    let mut roles = Vec::new();
+    for (name, perm) in [
+        ("setter", "space.settings.edit"),
+        ("keeper", "space.secrets.edit"),
+        ("reader", "space.logs.read"),
+    ] {
+        let perms = serde_json::json!(["space.open", perm]);
+        let role = serde_json::json!({"kind": "space", "name": name, "permissions": perms});
+        roles.push(t.role(role).await);
+    }
+    t.connect("adm").await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    for (who, at, name) in [
+        ("gown", spaces, "board"),
+        ("gown", "/api/v1/spaces", "desk"),
+    ] {
+        let space = t.space(who, at, name).await;
+        let rules = serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "pub-plain", "role": roles[0]},
+            {"principal_kind": "group", "principal": "team", "role": roles[1]},
+            {"principal_kind": "user", "principal": "mgr", "role": roles[2]},
+        ]});
+        let path = format!("/api/v1/spaces/{name}/access");
+        let done = t
+            .hub
+            .change(who, "PUT", &path, space.revision, Some(rules))
+            .await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+        let page = t.page("adm", &space).await;
+        assert!(page.contains("deploy or change its settings or secrets"));
+        assert!(page.contains("1 group: <strong>team</strong>"), "{page}");
+        assert!(page.contains(": <strong>pub-plain</strong>"), "{page}");
+        assert!(!page.contains("<strong>mgr</strong>"), "{page}");
+        let again = "asked again when the space gets another owner";
+        let not = "not asked again when the rules of the space, a role or the members of a group";
+        if name == "desk" {
+            assert!(page.contains(again) && page.contains(not), "{page}");
+        }
+    }
+}
+
+/// A form that does not say who controlled the space on the page that was
+/// read is not an agreement, for a galaxy's space and for a person's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_form_without_the_controllers_is_no_agreement() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    t.connect("adm").await;
+    for (at, name) in [(spaces, "board"), ("/api/v1/spaces", "desk")] {
+        let space = t.space("gpub", at, name).await;
+        let page = t.page("adm", &space).await;
+        let form = answer_of(&page, "agree");
+        let fields = form.split('&').filter(|f| !f.starts_with("control="));
+        let less = fields.collect::<Vec<_>>().join("&");
+        assert_ne!(less, form);
+        for form in [less.clone(), format!("control=&{less}")] {
+            let (status, body, to) = t.browse("adm", "/auth/consent", Some(form)).await;
+            assert_eq!(status, 303, "{body}");
+            assert!(to.starts_with("/auth/connect?"), "{name}: {to}");
+            assert_eq!(t.grant("adm", &space).await, None, "{name}");
+        }
+        assert!(t.agree_on("adm", &page).await);
+    }
+}
+
+/// The viewer signs out, is disabled or may not open the space any more while
+/// the service makes the token: it is not given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_who_is_gone_while_the_token_is_made_gets_none() {
+    use openseat_store::repo::SessionRepo;
+    let t = Team::start().await;
+    let store = &t.hub.app.store;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    let finance = t.space("adm2", "/api/v1/galaxies/finance/spaces", "ingest");
+    let finance = finance.await;
+    let rules = |who: &str| {
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": who, "role": "viewer"},
+        ]})
+    };
+    let open_to = async |who: &str| {
+        let revision = t.stored("ingest").await.revision;
+        let path = "/api/v1/spaces/ingest/access";
+        let body = Some(rules(who));
+        let done = t.hub.change("adm2", "PUT", path, revision, body).await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    };
+    open_to("vwr").await;
+    let connection = t.connect("vwr").await;
+    let vwr = t.hub.id_of("vwr").await;
+    for (how, space) in [
+        ("signed out", &board),
+        ("no access", &finance),
+        ("disabled", &board),
+    ] {
+        t.agree("vwr", space).await;
+        let socket = t.unit(space);
+        let identity = t.identity("vwr", space).await;
+        let mut old = store
+            .connection_by_id(connection.id)
+            .await
+            .unwrap()
+            .unwrap();
+        old.tokens.access_expires_at = Some(now() + 1000);
+        store.put_connection(&old).await.unwrap();
+        let refreshes = t.si.with(|s| {
+            s.refresh_delay_ms = 2000;
+            s.refreshes
+        });
+        let (answer, ()) = tokio::join!(t.ask(&socket, &identity), async {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            match how {
+                "signed out" => {
+                    for session in store.sessions_of_user(vwr).await.unwrap() {
+                        store.delete_session(session.id).await.unwrap();
+                    }
+                }
+                "no access" => open_to("pub-plain").await,
+                _ => {
+                    let path = "/api/v1/users/vwr";
+                    let user = t.hub.get("adm", path).await.json();
+                    let body = Some(serde_json::json!({"disabled": true}));
+                    let revision = user["revision"].as_i64().unwrap();
+                    let done = t.hub.change("adm", "PATCH", path, revision, body).await;
+                    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+                }
+            }
+        });
+        t.si.with(|s| s.refresh_delay_ms = 0);
+        assert_eq!(t.si.with(|s| s.refreshes), refreshes + 1, "{how}");
+        let want = (403, "integration.identity_invalid");
+        assert_eq!(told(&answer), want, "{how}: {}", answer.1);
+        assert!(answer.1.get("access_token").is_none(), "{how}");
+    }
 }
 
 /// The control of the galaxy changes, or the attachment ends, while the

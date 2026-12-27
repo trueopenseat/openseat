@@ -2337,13 +2337,16 @@ fn a_source_the_route_would_refuse_for_following_is_refused_when_prepared() {
         let gh = store.integration_by_name("gh").await.unwrap().unwrap();
         let user = store.user_by_name("alice").await.unwrap().unwrap();
         store
-            .put_attachment(&openseat_store::model::Attachment {
-                space_id: space.id,
-                integration_id: gh.id,
-                attached_as: AttachedAs::Owner,
-                attached_by: user.id,
-                attached_at: T0,
-            })
+            .put_attachment(
+                &openseat_store::model::Attachment {
+                    space_id: space.id,
+                    integration_id: gh.id,
+                    attached_as: AttachedAs::Owner,
+                    attached_by: user.id,
+                    attached_at: T0,
+                },
+                space.owner,
+            )
             .await
             .unwrap();
     });

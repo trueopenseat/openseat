@@ -1467,13 +1467,16 @@ fn the_delete_of_an_integration_names_its_spaces_and_is_refused_if_they_changed(
         };
         w.hub
             .runtime
-            .block_on(w.hub.app.store.put_attachment(&Attachment {
-                space_id: id,
-                integration_id: integration.id,
-                attached_as: AttachedAs::Viewer,
-                attached_by: admin.id,
-                attached_at: 1,
-            }))
+            .block_on(w.hub.app.store.put_attachment(
+                &Attachment {
+                    space_id: id,
+                    integration_id: integration.id,
+                    attached_as: AttachedAs::Viewer,
+                    attached_by: admin.id,
+                    attached_at: 1,
+                },
+                w.owner_of(id),
+            ))
             .unwrap();
     };
     attach("report");
@@ -2248,6 +2251,13 @@ impl World {
     }
 
     /// The space `sales` of `pub-owner`, with the visibility given.
+    /// The owner of the space, as it is stored.
+    fn owner_of(&self, space: openseat_types::id::SpaceId) -> openseat_store::model::Owner {
+        use openseat_store::repo::SpaceRepo;
+        let found = self.hub.runtime.block_on(self.hub.app.store.space(space));
+        found.unwrap().expect("the space").owner
+    }
+
     fn add_space(
         &self,
         name: &str,
@@ -3508,13 +3518,16 @@ fn the_delete_of_an_integration_counts_the_spaces_the_person_cannot_open() {
         let space = w.add_space(name, visibility);
         w.hub
             .runtime
-            .block_on(w.hub.app.store.put_attachment(&Attachment {
-                space_id: space,
-                integration_id: integration.id,
-                attached_as: AttachedAs::Viewer,
-                attached_by: admin.id,
-                attached_at: 1,
-            }))
+            .block_on(w.hub.app.store.put_attachment(
+                &Attachment {
+                    space_id: space,
+                    integration_id: integration.id,
+                    attached_as: AttachedAs::Viewer,
+                    attached_by: admin.id,
+                    attached_at: 1,
+                },
+                w.owner_of(space),
+            ))
             .unwrap();
     }
     w.make_role(&json!({

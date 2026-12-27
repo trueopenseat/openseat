@@ -263,6 +263,7 @@ impl RoleRepo for PgStore {
                     |row| get::<String, _>(row, "p"),
                 )
                 .await?;
+            let stored = role.permissions.to_stored_keeping(&raw);
             tx.execute(
                 sql(
                     "UPDATE roles SET name = $1, description = $2, permissions = $3, reach = $4,
@@ -272,7 +273,7 @@ impl RoleRepo for PgStore {
                 )
                 .bind(&role.name)
                 .bind(&role.description)
-                .bind(role.permissions.to_stored_keeping(&raw))
+                .bind(&stored)
                 .bind(&role.reach)
                 .bind(&role.every_space)
                 .bind(&role.space_role)
@@ -281,8 +282,14 @@ impl RoleRepo for PgStore {
                 .bind(&role.key),
             )
             .await?;
-            if role.kind == RoleKind::Galaxy {
-                super::galaxies::raise_where_held(tx, &role.key, role.updated_at).await?;
+            match role.kind {
+                RoleKind::Galaxy => {
+                    super::galaxies::raise_where_held(tx, &role.key, role.updated_at).await?;
+                }
+                RoleKind::Space if stored != raw => {
+                    super::galaxies::raise_where_given(tx, &role.key, role.updated_at).await?;
+                }
+                _ => {}
             }
             let access_revision = tx.one(sql(BUMP), number).await?;
             Ok(End::Commit(Written {

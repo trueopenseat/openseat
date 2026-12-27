@@ -877,6 +877,28 @@ pub(super) async fn raise_where_held(
     Ok(())
 }
 
+/// The permissions of a space role change: the control revision moves of every
+/// galaxy where an account or a group holds a galaxy role that gives it, since
+/// others may then control the code of the galaxy's spaces (GX-62).
+pub(super) async fn raise_where_given(
+    conn: &mut SqliteConnection,
+    space_role: &str,
+    now: Millis,
+) -> StoreResult<()> {
+    execute(
+        sqlx::query(
+            "UPDATE galaxies SET control_revision = control_revision + 1, updated_at = ?
+             WHERE id IN (SELECT galaxy_id FROM galaxy_members WHERE role IN
+                (SELECT key FROM roles WHERE kind = 'galaxy' AND space_role = ?))",
+        )
+        .bind(now)
+        .bind(space_role),
+        &mut *conn,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Refuses a space's name or an alias that begins with a galaxy's name and
 /// `--` (GX-77).
 pub(super) async fn refuse_reserved(conn: &mut SqliteConnection, name: &str) -> StoreResult<()> {

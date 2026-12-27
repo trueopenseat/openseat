@@ -585,13 +585,16 @@ async fn attach_as_owner(hub: &Hub, space: &Space) {
     };
     hub.store.insert_integration(&integration).await.unwrap();
     hub.store
-        .put_attachment(&Attachment {
-            space_id: space.id,
-            integration_id: integration.id,
-            attached_as: AttachedAs::Owner,
-            attached_by: space.owner.user().unwrap(),
-            attached_at: now,
-        })
+        .put_attachment(
+            &Attachment {
+                space_id: space.id,
+                integration_id: integration.id,
+                attached_as: AttachedAs::Owner,
+                attached_by: space.owner.user().unwrap(),
+                attached_at: now,
+            },
+            space.owner,
+        )
         .await
         .unwrap();
 }

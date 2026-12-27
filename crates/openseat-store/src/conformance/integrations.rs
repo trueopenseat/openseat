@@ -474,12 +474,18 @@ pub async fn following_a_source<S: Store>(store: &S) {
     // An integration cannot be attached as `owner` to a followed space.
     assert_eq!(
         store
-            .put_attachment(&attachment_of(&sales, &github, AttachedAs::Owner, &ada))
+            .put_attachment(
+                &attachment_of(&sales, &github, AttachedAs::Owner, &ada),
+                sales.owner
+            )
             .await,
         Err(StoreError::Conflict)
     );
     store
-        .put_attachment(&attachment_of(&sales, &github, AttachedAs::Viewer, &ada))
+        .put_attachment(
+            &attachment_of(&sales, &github, AttachedAs::Viewer, &ada),
+            sales.owner,
+        )
         .await
         .unwrap();
 
@@ -509,7 +515,10 @@ pub async fn following_a_source<S: Store>(store: &S) {
     // Not followed: attaching as `owner` is allowed, and then following
     // cannot be turned on.
     store
-        .put_attachment(&attachment_of(&sales, &github, AttachedAs::Owner, &ada))
+        .put_attachment(
+            &attachment_of(&sales, &github, AttachedAs::Owner, &ada),
+            sales.owner,
+        )
         .await
         .unwrap();
     assert_eq!(store.put_source(&source).await, Err(StoreError::Conflict));
@@ -586,7 +595,7 @@ pub async fn attachments_and_grants<S: Store>(store: &S) {
         Err(StoreError::Conflict)
     );
     let viewer = attachment_of(&team, &github, AttachedAs::Viewer, &bob);
-    store.put_attachment(&viewer).await.unwrap();
+    store.put_attachment(&viewer, team.owner).await.unwrap();
     assert_eq!(
         store.put_grant(&grant_of(&ada, &team, &github)).await,
         Err(StoreError::Conflict)
@@ -649,10 +658,13 @@ pub async fn attachments_and_grants<S: Store>(store: &S) {
     );
 
     // Attaching again the same way keeps the grants; another way ends them.
-    store.put_attachment(&viewer).await.unwrap();
+    store.put_attachment(&viewer, team.owner).await.unwrap();
     assert!(store.grant_by_id(again.id).await.unwrap().is_some());
     store
-        .put_attachment(&attachment_of(&team, &github, AttachedAs::Owner, &bob))
+        .put_attachment(
+            &attachment_of(&team, &github, AttachedAs::Owner, &bob),
+            team.owner,
+        )
         .await
         .unwrap();
     assert_eq!(store.grant_by_id(again.id).await.unwrap(), None);
@@ -670,11 +682,16 @@ pub async fn attachments_and_grants<S: Store>(store: &S) {
     let third = grant_of(&ada, &team, &github);
     assert_eq!(store.put_grant(&third).await, Err(StoreError::Conflict));
     // Detached, then attached again: nothing comes back, nothing stays.
-    store.put_attachment(&viewer).await.unwrap();
+    store.put_attachment(&viewer, team.owner).await.unwrap();
     store.put_grant(&third).await.unwrap();
-    assert!(store.delete_attachment(team.id, github.id).await.unwrap());
+    assert!(
+        store
+            .delete_attachment(team.id, github.id, team.owner)
+            .await
+            .unwrap()
+    );
     assert_eq!(store.put_grant(&third).await, Err(StoreError::Conflict));
-    store.put_attachment(&viewer).await.unwrap();
+    store.put_attachment(&viewer, team.owner).await.unwrap();
     assert_eq!(store.grant(ada.id, team.id, github.id).await.unwrap(), None);
     // Disconnected: the same.
     store.delete_connection(ada.id, github.id).await.unwrap();
@@ -722,7 +739,7 @@ pub async fn what_removes_grants_and_attachments<S: Store>(store: &S) {
     // Detaching removes the grants for that space and integration only.
     for (s, i) in [(&team, &github), (&team, &gitlab), (&other, &github)] {
         store
-            .put_attachment(&attachment_of(s, i, AttachedAs::Viewer, &bob))
+            .put_attachment(&attachment_of(s, i, AttachedAs::Viewer, &bob), s.owner)
             .await
             .unwrap();
     }
@@ -733,8 +750,18 @@ pub async fn what_removes_grants_and_attachments<S: Store>(store: &S) {
     for g in [&a1, &a2, &a3, &e1] {
         store.put_grant(g).await.unwrap();
     }
-    assert!(store.delete_attachment(team.id, github.id).await.unwrap());
-    assert!(!store.delete_attachment(team.id, github.id).await.unwrap());
+    assert!(
+        store
+            .delete_attachment(team.id, github.id, team.owner)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .delete_attachment(team.id, github.id, team.owner)
+            .await
+            .unwrap()
+    );
     assert_eq!(store.grant_by_id(a1.id).await.unwrap(), None);
     assert_eq!(store.grant_by_id(e1.id).await.unwrap(), None);
     assert!(store.grant_by_id(a2.id).await.unwrap().is_some());
@@ -747,7 +774,10 @@ pub async fn what_removes_grants_and_attachments<S: Store>(store: &S) {
 
     // A new owner: grants lapse, `owner` attachments go, others stay.
     store
-        .put_attachment(&attachment_of(&team, &github, AttachedAs::Owner, &bob))
+        .put_attachment(
+            &attachment_of(&team, &github, AttachedAs::Owner, &bob),
+            team.owner,
+        )
         .await
         .unwrap();
     store

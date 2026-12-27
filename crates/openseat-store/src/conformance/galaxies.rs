@@ -80,7 +80,10 @@ async fn full(store: &HubStore, owner: &User, name: &str) -> Full {
         .await
         .unwrap();
     store
-        .put_attachment(&attachment_of(&made, &service, AttachedAs::Viewer, owner))
+        .put_attachment(
+            &attachment_of(&made, &service, AttachedAs::Viewer, owner),
+            made.owner,
+        )
         .await
         .unwrap();
     store
@@ -239,16 +242,14 @@ async fn every_write(
     );
     write!(
         "put_attachment",
-        store.put_attachment(&attachment_of(
-            &of.space,
-            &of.integration,
-            AttachedAs::Owner,
-            ada
-        ))
+        store.put_attachment(
+            &attachment_of(&of.space, &of.integration, AttachedAs::Owner, ada),
+            owner
+        )
     );
     write!(
         "delete_attachment",
-        store.delete_attachment(id, of.integration.id)
+        store.delete_attachment(id, of.integration.id, owner)
     );
     write!("owner_changed", store.owner_changed(id));
     // Its backend.
@@ -1522,7 +1523,10 @@ pub async fn a_bond_or_a_control_revision_out_of_place_is_refused<S: Store>(stor
         .await
         .unwrap();
     store
-        .put_attachment(&attachment_of(&sales, &github, AttachedAs::Viewer, &ada))
+        .put_attachment(
+            &attachment_of(&sales, &github, AttachedAs::Viewer, &ada),
+            sales.owner,
+        )
         .await
         .unwrap();
     let plain = grant_of(&ada, &sales, &github);
@@ -2327,14 +2331,44 @@ pub async fn a_change_of_control_moves_the_control_revision(store: &HubStore) {
         .unwrap();
     admin.revision = written.revision;
     assert_eq!(read, admin);
-    // A space role has no holder in a galaxy.
-    let reader = store
-        .role(RoleKind::Space, "viewer")
+    // What a galaxy role gives in the spaces is its space role: when that
+    // one's permissions change, the revision moves wherever an account or a
+    // group holds such a galaxy role, and only there.
+    let team = group("team");
+    store.insert_group(&team).await.unwrap();
+    let shared = galaxy_of(store, "shared", gown).await;
+    give(store, &shared, Principal::Group(team.id), "admin")
         .await
-        .unwrap()
         .unwrap();
-    store.update_role(&reader).await.unwrap();
-    assert_eq!(control(store, &analytics).await, 5);
+    let now = async || {
+        [
+            control(store, &analytics).await,
+            control(store, &shared).await,
+            control(store, &finance).await,
+        ]
+    };
+    assert_eq!(now().await, [5, 2, 1]);
+    let change = async |key: &str, change: &dyn Fn(&mut RoleRow)| {
+        let mut role = store.role(RoleKind::Space, key).await.unwrap().unwrap();
+        change(&mut role);
+        store.update_role(&role).await.unwrap();
+    };
+    let wider = |role: &mut RoleRow| {
+        role.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen, Perm::SpaceDeploy]));
+    };
+    // Other words, and the same permissions: nobody controls more or less.
+    change("viewer", &|role| role.description = "Who looks.".to_owned()).await;
+    assert_eq!(now().await, [5, 2, 1]);
+    change("viewer", &wider).await;
+    assert_eq!(now().await, [6, 3, 1]);
+    change("viewer", &|role| {
+        role.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen]));
+    })
+    .await;
+    assert_eq!(now().await, [7, 4, 1]);
+    // A space role that no galaxy role held there gives.
+    change("collaborator", &wider).await;
+    assert_eq!(now().await, [7, 4, 1]);
 
     let remove = async || {
         // Four is the revision of the member's third role.
@@ -2343,9 +2377,9 @@ pub async fn a_change_of_control_moves_the_control_revision(store: &HubStore) {
             .await
     };
     assert_eq!(remove().await, Ok(true));
-    assert_eq!(control(store, &analytics).await, 6);
+    assert_eq!(control(store, &analytics).await, 8);
     assert_eq!(remove().await, Ok(false));
-    assert_eq!(control(store, &analytics).await, 6);
+    assert_eq!(control(store, &analytics).await, 8);
     // What an edit of the galaxy compares did not move.
     let read = store.galaxy(analytics.id).await.unwrap().unwrap();
     assert_eq!((read.revision, read.updated_at), (1, T0 + 7));
@@ -3380,12 +3414,10 @@ pub async fn an_owner_attachment_stops_a_move_in(store: &HubStore) {
         let service = integration(name);
         store.insert_integration(&service).await.unwrap();
         store
-            .put_attachment(&attachment_of(
-                &sales.space,
-                &service,
-                AttachedAs::Owner,
-                &ada,
-            ))
+            .put_attachment(
+                &attachment_of(&sales.space, &service, AttachedAs::Owner, &ada),
+                sales.space.owner,
+            )
             .await
             .unwrap();
         attached.push((service.id, name));
@@ -3404,7 +3436,10 @@ pub async fn an_owner_attachment_stops_a_move_in(store: &HubStore) {
             assert_eq!(of_a_move(store, &sales).await, before);
         }
         let (gone, _) = attached.remove(0);
-        store.delete_attachment(id, gone).await.unwrap();
+        store
+            .delete_attachment(id, gone, sales.space.owner)
+            .await
+            .unwrap();
     }
     let is = store.space(id).await.unwrap().unwrap().revision;
     store
@@ -3443,14 +3478,71 @@ pub async fn a_galaxys_space_has_no_owners_act(store: &HubStore) {
     );
     let attached = |way| attachment_of(&sales.space, &sales.integration, way, &ada);
     assert_eq!(
-        store.put_attachment(&attached(AttachedAs::Owner)).await,
+        store
+            .put_attachment(&attached(AttachedAs::Owner), Owner::Galaxy(analytics.id))
+            .await,
         Err(StoreError::Conflict)
     );
     assert_eq!(of_a_move(store, &sales).await, before);
     store
-        .put_attachment(&attached(AttachedAs::Viewer))
+        .put_attachment(&attached(AttachedAs::Viewer), Owner::Galaxy(analytics.id))
         .await
         .unwrap();
+}
+
+/// Whoever attaches or detaches was allowed it under the owner they read. A
+/// space that moved meanwhile, into a galaxy or out of one, keeps what it has,
+/// whatever the way of the attachment.
+pub async fn an_attachment_is_of_the_owner_that_was_read(store: &HubStore) {
+    let (ada, bob) = (user("ada"), user("bob"));
+    for u in [&ada, &bob] {
+        store.insert_user(u).await.unwrap();
+    }
+    let analytics = galaxy_of(store, "analytics", Principal::User(ada.id)).await;
+    let sales = full(store, &ada, "sales").await;
+    let id = sales.space.id;
+    let mut service = integration("service");
+    service.kind = openseat_types::api::integrations::IntegrationKind::Service;
+    store.insert_integration(&service).await.unwrap();
+    let (person, team) = (Owner::User(ada.id), Owner::Galaxy(analytics.id));
+    let ways = [
+        (&sales.integration, AttachedAs::Viewer),
+        (&service, AttachedAs::Service),
+    ];
+    for (read, is, into) in [
+        (person, team, MoveTo::Galaxy(analytics.id)),
+        (team, Owner::User(bob.id), MoveTo::Offered(bob.id)),
+    ] {
+        let now = store.space(id).await.unwrap().unwrap();
+        if let MoveTo::Offered(to) = into {
+            let offer = offer_of(&now, to, ada.id, T0);
+            store.put_offer(&offer).await.unwrap();
+        }
+        store
+            .move_space(id, now.revision, into, T0 + 9, &move_events(id))
+            .await
+            .unwrap();
+        assert_eq!(store.space(id).await.unwrap().unwrap().owner, is);
+        for (service, way) in ways {
+            let new = attachment_of(&sales.space, service, way, &ada);
+            store.put_attachment(&new, is).await.unwrap();
+            let before = of_a_move(store, &sales).await;
+            let mut late = new;
+            late.attached_at += 5;
+            assert_eq!(
+                store.put_attachment(&late, read).await,
+                Err(StoreError::Conflict),
+                "{way:?}"
+            );
+            assert_eq!(
+                store.delete_attachment(id, service.id, read).await,
+                Err(StoreError::Conflict),
+                "{way:?}"
+            );
+            assert_eq!(of_a_move(store, &sales).await, before, "{way:?}");
+            assert_eq!(store.delete_attachment(id, service.id, is).await, Ok(true));
+        }
+    }
 }
 
 /// An offer is for one account, once and for seven days.
@@ -3833,7 +3925,10 @@ pub async fn a_grant_for_a_galaxys_space_has_its_control_revision(store: &HubSto
         .await
         .unwrap();
     store
-        .put_attachment(&attachment_of(&board, &github, AttachedAs::Viewer, &gown))
+        .put_attachment(
+            &attachment_of(&board, &github, AttachedAs::Viewer, &gown),
+            board.owner,
+        )
         .await
         .unwrap();
     let shown = control(store, &analytics).await;

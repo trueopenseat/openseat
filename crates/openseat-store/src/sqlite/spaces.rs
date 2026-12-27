@@ -730,6 +730,25 @@ pub(super) async fn refuse_of_a_galaxy(
     }
 }
 
+/// Refuses an act that was allowed under another owner than the space has
+/// now: it moved after the caller read it.
+pub(super) async fn refuse_another_owner(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    read: Owner,
+) -> StoreResult<()> {
+    let owner = fetch_opt(
+        sqlx::query("SELECT owner_id, galaxy_id FROM spaces WHERE id = ?").bind(id.to_owned()),
+        &mut *conn,
+        owner_from,
+    )
+    .await?;
+    match owner {
+        Some(owner) if owner != read => Err(StoreError::Conflict),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses the plain deletion of a space that holds a container-side id
 /// (C132(1)): only a deletion that leaves rows of remains may delete it.
 async fn refuse_held_uid(conn: &mut sqlx::SqliteConnection, space: &str) -> StoreResult<()> {
