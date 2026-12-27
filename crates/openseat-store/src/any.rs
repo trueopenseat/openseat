@@ -1167,6 +1167,7 @@ forward! {
         fn galaxy_roles_of_user(user: UserId) -> StoreResult<Vec<(GalaxyId, String)>>;
         fn galaxy_roles_of_group(group: GroupId) -> StoreResult<Vec<(GalaxyId, String)>>;
         fn ownerless_galaxies() -> StoreResult<Vec<(GalaxyId, GalaxyName)>>;
+        fn names_with_a_galaxys_prefix() -> StoreResult<Vec<String>>;
         fn insert_space_in_galaxy(space: &Space, creator: UserId) -> StoreResult<()>;
         fn move_space(space: SpaceId, revision: i64, to: MoveTo, now: Millis, events: &MoveEvents) -> StoreResult<MovedSpace>;
         fn put_offer(offer: &SpaceOffer) -> StoreResult<()>;

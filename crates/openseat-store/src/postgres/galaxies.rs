@@ -498,6 +498,20 @@ impl GalaxyRepo for PgStore {
         .await
     }
 
+    async fn names_with_a_galaxys_prefix(&self) -> StoreResult<Vec<String>> {
+        self.fetch_list(
+            sql("SELECT s.name AS name FROM spaces s
+                 JOIN galaxies g ON starts_with(s.name, g.name || '--')
+                 UNION
+                 SELECT a.value AS name FROM addresses a
+                 JOIN galaxies g ON starts_with(a.value, g.name || '--')
+                 WHERE a.kind = 'alias'
+                 ORDER BY name"),
+            |row| get(row, "name"),
+        )
+        .await
+    }
+
     async fn insert_space_in_galaxy(&self, space: &Space, creator: UserId) -> StoreResult<()> {
         // A version refers to its space, so none can be stored before it.
         if space.active_version_id.is_some() {

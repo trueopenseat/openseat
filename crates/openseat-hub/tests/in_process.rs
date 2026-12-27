@@ -3067,6 +3067,38 @@ async fn check_lists_accounts_named_like_a_galaxy() {
     );
 }
 
+/// A node of an older release does not know that these names are kept for
+/// the addresses of a galaxy's spaces (GX-77), so `check` names them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_lists_names_that_begin_with_a_galaxys_name() {
+    let fixture = fixture().await;
+    let lines = async || {
+        let (text, _) = openseat_hub::check::report(&fixture.app.config).await;
+        let found: Vec<String> = text
+            .lines()
+            .filter(|line| line.starts_with("names:"))
+            .map(str::to_owned)
+            .collect();
+        (found, text)
+    };
+    for name in ["analytics--x", "analytics-y"] {
+        make_space(&fixture, name).await;
+    }
+    let (found, text) = lines().await;
+    assert_eq!(found, Vec::<String>::new(), "{text}");
+    let store = &fixture.app.store;
+    let id = openseat_types::id::GalaxyId::new();
+    openseat_store::testing_galaxies::insert_galaxy(store, id, "analytics")
+        .await
+        .unwrap();
+    let (found, text) = lines().await;
+    assert_eq!(found.len(), 1, "{text}");
+    assert!(
+        found[0].starts_with("names: WARNING:") && found[0].contains("`analytics--x`"),
+        "{text}"
+    );
+}
+
 // ------------------------------------------------------- uploaded programs
 
 /// A Hub with the switch `rust.allow_binary` on or off.
