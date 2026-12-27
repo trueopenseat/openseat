@@ -7860,3 +7860,975 @@ fn rules_bound_to_the_galaxy_are_shown_apart_and_ended_by_name() {
     access(&["visibility", "all_users"]).expect(0);
     assert!(sent().end_bound.is_empty());
 }
+
+// ----- the volumes of a galaxy (galaxies, GX3) -----
+
+const VOLUMES: &str = "/api/v1/galaxies/analytics/volumes";
+const SHARED: &str = "/api/v1/galaxies/analytics/volumes/shared";
+const RESTORE: &str = "/api/v1/galaxies/analytics/volumes/shared/restore";
+const MOUNTED: &str = "/api/v1/galaxies/analytics/volumes/shared/mounts/demo";
+
+/// The volume `shared`, 1 GiB of 50 used, that `ingest` mounts to write.
+fn a_volume(state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62", "name": "shared", "kind": "systemd",
+        "backend": null, "quota": 53_687_091_200_u64, "method": "hard",
+        "used": 1_073_741_824, "measured_at": "2026-12-24T12:00:00.000Z", "state": state,
+        "shared_writers": false, "unshared_files": 0, "revision": 2,
+        "mounts": [{"space": "ingest", "path": "/mnt/shared", "read_only": false}],
+    })
+}
+
+/// The volume with other values in some fields.
+fn volume_with(state: &str, fields: serde_json::Value) -> serde_json::Value {
+    let mut volume = a_volume(state);
+    for (key, value) in fields.as_object().unwrap() {
+        volume[key] = value.clone();
+    }
+    volume
+}
+
+fn unmounted(state: &str) -> serde_json::Value {
+    volume_with(state, serde_json::json!({"mounts": []}))
+}
+
+fn no_volume() -> Option<Reply> {
+    error(ErrorCode::VolumeNotFound, "There is no volume `shared`.")
+}
+
+/// Runs `openseat galaxy volume` against the mock.
+fn volume(mock: &Mock, args: &[&str], input: &str) -> common::Ran {
+    let home = Home::new();
+    run(
+        home.signed_in(mock).args(["galaxy", "volume"]).args(args),
+        input,
+    )
+}
+
+/// A Hub that answers the change of a volume with `answer`. The volume is
+/// `before` until then; each later reading is the next of `after`, and the
+/// last of them stays. `None` is a volume that is not there.
+fn volume_mock(
+    before: Option<serde_json::Value>,
+    after: Vec<Option<serde_json::Value>>,
+    answer: impl Fn(&Recorded) -> Option<Reply> + Send + Sync + 'static,
+) -> Mock {
+    let changed = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    Mock::start(move |r| {
+        if r.is("GET", SHARED) {
+            let now = if changed.load(Ordering::SeqCst) {
+                let at = reads.fetch_add(1, Ordering::SeqCst);
+                &after[at.min(after.len() - 1)]
+            } else {
+                &before
+            };
+            return match now {
+                Some(volume) => json(200, volume),
+                None => no_volume(),
+            };
+        }
+        if r.path.starts_with(VOLUMES) && r.method != "GET" {
+            changed.store(true, Ordering::SeqCst);
+            return answer(r);
+        }
+        if r.path.starts_with("/api/v1/changes/") {
+            return answer(r);
+        }
+        None
+    })
+}
+
+#[test]
+fn the_volumes_of_a_galaxy_are_listed() {
+    let mock = Mock::start(|r| {
+        r.is("GET", VOLUMES)
+            .then(|| {
+                let over = volume_with(
+                    "over_quota",
+                    serde_json::json!({
+                        "name": "models", "kind": "podman", "backend": "main",
+                        "method": "measured", "used": 64_424_509_440_u64, "mounts": [],
+                    }),
+                );
+                let new = volume_with(
+                    "creating",
+                    serde_json::json!({
+                        "name": "new", "used": null, "measured_at": null, "mounts": [],
+                    }),
+                );
+                json(200, &[over, new, a_volume("ready")])
+            })
+            .flatten()
+    });
+    let ran = volume(&mock, &["list", "analytics"], "").expect(0);
+    let line = |first: &str| words_of(&ran.stdout, first).join(" ");
+    assert_eq!(line("NAME"), "NAME KIND QUOTA USED STATE MOUNTS");
+    // A quota that stops no write is not shown as one that does.
+    assert_eq!(
+        line("models"),
+        "models podman (main) 50.0 GiB, not enforced 60.0 GiB OVER QUOTA 0"
+    );
+    assert_eq!(line("new"), "new systemd 50.0 GiB - creating 0");
+    assert_eq!(line("shared"), "shared systemd 50.0 GiB 1.0 GiB ready 1");
+    let shown: serde_json::Value = volume(&mock, &["list", "analytics", "--json"], "")
+        .expect(0)
+        .parse();
+    assert_eq!(shown[0]["method"], "measured");
+    assert_eq!(shown[0]["quota"], 53_687_091_200_u64);
+}
+
+#[test]
+fn a_volume_is_shown_with_its_quota_its_use_and_its_mounts() {
+    let show = |volume_now: serde_json::Value| {
+        let mock = volume_mock(Some(volume_now), vec![None], |_| None);
+        volume(&mock, &["show", "analytics", "shared"], "").expect(0)
+    };
+    let ran = show(a_volume("ready"));
+    for line in [
+        "volume:   shared",
+        "galaxy:   analytics",
+        "kind:     systemd",
+        "state:    ready",
+        "quota:    50.0 GiB, enforced: a write above it fails",
+        "used:     1.0 GiB, measured 2026-12-24T12:00:00.000Z",
+        "writers:  one space at a time",
+        "unshared: 0 files that other spaces cannot use",
+        "revision: 2",
+    ] {
+        assert!(ran.stdout.lines().any(|l| l == line), "{line}: {ran:#?}");
+    }
+    assert_eq!(
+        words_of(&ran.stdout, "ingest").join(" "),
+        "ingest /mnt/shared read and write"
+    );
+    let ran = show(volume_with(
+        "over_quota",
+        serde_json::json!({
+            "kind": "podman", "backend": "main", "method": "measured",
+            "used": 64_424_509_440_u64, "shared_writers": true, "unshared_files": 3,
+            "mounts": [{"space": "board", "path": "/mnt/x", "read_only": true}],
+        }),
+    ));
+    for part in [
+        "kind:     podman, backend `main`",
+        "state:    OVER QUOTA",
+        "quota:    50.0 GiB, NOT enforced: the use is only measured, and a write above it is not \
+         stopped",
+        "writers:  several spaces at once",
+        "unshared: 3 files",
+    ] {
+        assert!(ran.stdout.contains(part), "{part}: {ran:#?}");
+    }
+    assert_eq!(
+        words_of(&ran.stdout, "board").join(" "),
+        "board /mnt/x read-only"
+    );
+    // Nothing measured is not told as nothing used, and what a newer Hub
+    // says is not told as something else.
+    let ran = show(volume_with(
+        "frozen",
+        serde_json::json!({
+            "method": "soft", "used": null, "measured_at": null, "unshared_files": null,
+            "mounts": [],
+        }),
+    ));
+    for part in [
+        "used:     not measured yet",
+        "unshared: not measured yet",
+        "state:    unknown",
+        "how it is kept is not known",
+        "mounts:   none",
+    ] {
+        assert!(ran.stdout.contains(part), "{part}: {ran:#?}");
+    }
+    // Over its quota, because it could not be measured.
+    let ran = show(volume_with(
+        "over_quota",
+        serde_json::json!({"method": "measured", "used": null}),
+    ));
+    assert!(
+        ran.stdout.contains("used:     could not be measured"),
+        "{ran:#?}"
+    );
+    // More than its quota and deleted: both are said.
+    let ran = show(volume_with(
+        "deleting",
+        serde_json::json!({"method": "measured", "used": 64_424_509_440_u64}),
+    ));
+    assert!(ran.stdout.contains("deleting, OVER QUOTA"), "{ran:#?}");
+}
+
+#[test]
+fn a_volume_is_measured_only_when_asked() {
+    let mock = volume_mock(Some(a_volume("ready")), vec![None], |_| None);
+    let ran = volume(&mock, &["show", "analytics", "shared", "--json"], "").expect(0);
+    assert!(!ran.stderr.contains("Measuring"), "{ran:#?}");
+    let ran = volume(
+        &mock,
+        &["show", "analytics", "shared", "--measure", "--json"],
+        "",
+    )
+    .expect(0);
+    assert!(ran.stderr.contains("Measuring `shared`"), "{ran:#?}");
+    let shown: openseat_types::api::galaxies::Volume = ran.parse();
+    assert_eq!(shown.used, Some(1_073_741_824));
+    let sent: Vec<_> = mock
+        .calls("GET", SHARED)
+        .into_iter()
+        .map(|r| r.query)
+        .collect();
+    assert_eq!(sent, ["", "measure=true"]);
+
+    let mock = Mock::start(|r| r.is("GET", SHARED).then_some(Reply::Cut));
+    let ran = volume(&mock, &["show", "analytics", "shared", "--measure"], "").expect(4);
+    assert!(
+        flat(&ran.stderr).contains("Without `--measure` the command shows the last measurement"),
+        "{ran:#?}"
+    );
+}
+
+const CREATE: [&str; 7] = [
+    "create",
+    "analytics",
+    "shared",
+    "--size",
+    "50GiB",
+    "--kind",
+    "systemd",
+];
+
+#[test]
+fn a_volume_is_created_and_waited_for() {
+    use openseat_types::api::galaxies::CreateVolume;
+    let creating = || Some(unmounted("creating"));
+    let mock = volume_mock(
+        None,
+        vec![creating(), creating(), Some(unmounted("ready"))],
+        |_| json(201, &unmounted("creating")),
+    );
+    let ran = volume(&mock, &CREATE, "").expect(0);
+    assert!(
+        ran.stdout
+            .contains("Waiting until the storage of `shared` is made..."),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stdout.contains("Created the volume `shared`."),
+        "{ran:#?}"
+    );
+    assert!(ran.stdout.contains("state:    ready"), "{ran:#?}");
+    assert_eq!(mock.calls("GET", SHARED).len(), 3);
+    let sent = mock.calls("POST", VOLUMES);
+    assert_eq!(sent.len(), 1);
+    let body: CreateVolume = sent[0].json();
+    assert_eq!(body.quota, 53_687_091_200);
+    assert_eq!(body.kind.as_str(), "systemd");
+    assert!(!body.shared_writers && body.backend.is_none());
+
+    // One that is ready at once is not asked for again. A warning of the
+    // Hub goes to standard error.
+    let mock = volume_mock(None, vec![None], |_| {
+        json(
+            201,
+            &volume_with(
+                "ready",
+                serde_json::json!({
+                    "kind": "podman", "backend": "main", "shared_writers": true, "mounts": [],
+                    "warnings": ["SQLite needs one\u{1b}[31m writer."],
+                }),
+            ),
+        )
+    });
+    let ran = volume(
+        &mock,
+        &[
+            "create",
+            "analytics",
+            "shared",
+            "--size=1024B",
+            "--kind=podman",
+            "--backend=main",
+            "--shared-writers=on",
+            "--json",
+        ],
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stderr
+            .contains("warning: SQLite needs one [31m writer."),
+        "{ran:#?}"
+    );
+    let made: openseat_types::api::galaxies::Volume = ran.parse();
+    assert_eq!(made.backend.as_deref(), Some("main"));
+    assert!(mock.calls("GET", SHARED).is_empty());
+    let body: serde_json::Value = mock.calls("POST", VOLUMES)[0].json();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "shared", "kind": "podman", "backend": "main", "quota": 1024,
+            "shared_writers": true,
+        })
+    );
+
+    // Without waiting it ends with the state there is.
+    let mock = volume_mock(None, vec![creating()], |_| {
+        json(201, &unmounted("creating"))
+    });
+    let ran = volume(&mock, &[&CREATE[..], &["--no-wait"]].concat(), "").expect(0);
+    assert!(ran.stdout.contains("being made"), "{ran:#?}");
+    assert!(!ran.stdout.contains("Created"), "{ran:#?}");
+    assert!(mock.calls("GET", SHARED).is_empty());
+}
+
+#[test]
+fn a_volume_that_could_not_be_made_fails_the_command() {
+    // The row is gone, is being removed, or is that of another volume.
+    let mut other = unmounted("ready");
+    other["id"] = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a63".into();
+    for after in [None, Some(unmounted("removing")), Some(other)] {
+        let mock = volume_mock(None, vec![Some(unmounted("creating")), after], |_| {
+            json(201, &unmounted("creating"))
+        });
+        let ran = volume(&mock, &CREATE, "").expect(1);
+        assert!(
+            ran.stderr.contains("The volume `shared` could not be made"),
+            "{ran:#?}"
+        );
+        assert!(ran.stderr.contains("volume.create_failed"), "{ran:#?}");
+        assert!(!ran.stdout.contains("Created"), "{ran:#?}");
+    }
+    // A refusal is shown as it is.
+    let mock = volume_mock(None, vec![None], |_| {
+        error(ErrorCode::VolumeNoRoom, "The quotas would be too large.")
+    });
+    let ran = volume(&mock, &CREATE, "").expect(1);
+    assert!(ran.stderr.contains("volume.no_room"), "{ran:#?}");
+    assert!(!ran.stderr.contains("not known"), "{ran:#?}");
+    assert!(mock.calls("GET", SHARED).is_empty());
+    // The Hub is lost while the volume is made.
+    let polls = AtomicUsize::new(0);
+    let mock = Mock::start(move |r| {
+        if r.is("POST", VOLUMES) {
+            return json(201, &unmounted("creating"));
+        }
+        polls.fetch_add(1, Ordering::SeqCst);
+        r.is("GET", SHARED).then_some(Reply::Cut)
+    });
+    let ran = volume(&mock, &CREATE, "").expect(4);
+    assert!(
+        flat(&ran.stderr).contains(
+            "The Hub goes on making the volume. `openseat galaxy volume show analytics shared` \
+             shows its state"
+        ),
+        "{ran:#?}"
+    );
+}
+
+#[test]
+fn an_unclear_answer_to_creating_a_volume_is_looked_up_and_not_repeated() {
+    for (now, said) in [
+        (
+            Some(unmounted("creating")),
+            "There is a volume `shared` now, in the state `creating`. Do not create it again",
+        ),
+        (
+            None,
+            "It is not known whether the volume `shared` was created. A moment later it was not \
+             there",
+        ),
+    ] {
+        let mock = volume_mock(None, vec![now], |_| Some(Reply::Cut));
+        let ran = volume(&mock, &CREATE, "").expect(4);
+        assert!(flat(&ran.stderr).contains(said), "{said}: {ran:#?}");
+        assert!(
+            ran.stderr
+                .contains("openseat galaxy volume show analytics shared"),
+            "{ran:#?}"
+        );
+        assert_eq!(mock.calls("POST", VOLUMES).len(), 1, "it is sent once");
+    }
+    // Nothing answers any more.
+    let mock = Mock::start(|r| r.path.starts_with(VOLUMES).then_some(Reply::Cut));
+    let ran = volume(&mock, &CREATE, "").expect(4);
+    assert!(
+        flat(&ran.stderr).contains("It is not known whether the volume `shared` was created."),
+        "{ran:#?}"
+    );
+}
+
+#[test]
+fn a_size_that_is_none_costs_no_request() {
+    let mock = Mock::start(|_| None);
+    let sizes = [
+        "",
+        "x",
+        "50",
+        "50GB",
+        "-1GiB",
+        "1.5GiB",
+        "0B",
+        "0GiB",
+        "16777216TiB",
+        "18446744073709551616B",
+    ];
+    for size in sizes {
+        let size = format!("--size={size}");
+        for args in [
+            &["create", "analytics", "shared", "--kind=systemd", &size][..],
+            &["resize", "analytics", "shared", &size][..],
+        ] {
+            let ran = volume(&mock, args, "").expect(2);
+            assert!(ran.stderr.contains("--size"), "{size}: {ran:#?}");
+        }
+    }
+    let ran = volume(&mock, &["resize", "analytics", "shared", "--size=0B"], "").expect(2);
+    assert!(ran.stderr.contains("more than nothing"), "{ran:#?}");
+    // What else is a mistake of the command.
+    for args in [
+        &["resize", "analytics", "shared"][..],
+        &["create", "analytics", "shared", "--size=1GiB"][..],
+        &["create", "analytics", "shared", "--kind=systemd"][..],
+        &[
+            "create",
+            "analytics",
+            "shared",
+            "--size=1GiB",
+            "--kind=docker",
+        ][..],
+        &[
+            "create",
+            "analytics",
+            "a_b",
+            "--size=1GiB",
+            "--kind=systemd",
+        ][..],
+    ] {
+        volume(&mock, args, "").expect(2);
+    }
+    assert!(mock.requests().is_empty(), "nothing is sent");
+}
+
+#[test]
+fn a_volume_is_resized_at_the_revision_read() {
+    use openseat_types::api::galaxies::UpdateVolume;
+    let mock = volume_mock(
+        Some(a_volume("ready")),
+        vec![Some(a_volume("ready"))],
+        |r| {
+            let body: UpdateVolume = r.json();
+            let mut now = volume_with(
+                "over_quota",
+                serde_json::json!({"method": "measured", "used": 64_424_509_440_u64, "revision": 3}),
+            );
+            if let Some(quota) = body.quota {
+                now["quota"] = quota.into();
+            }
+            if body.shared_writers == Some(true) {
+                now["shared_writers"] = true.into();
+                now["warnings"] = serde_json::json!(["Several programs may write at once."]);
+            }
+            json(200, &now)
+        },
+    );
+    let ran = volume(
+        &mock,
+        &["resize", "analytics", "shared", "--size", "20GiB"],
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout.contains("Changing the volume `shared`..."),
+        "{ran:#?}"
+    );
+    assert!(ran.stdout.contains("quota:    20.0 GiB"), "{ran:#?}");
+    assert!(ran.stdout.contains("state:    OVER QUOTA"), "{ran:#?}");
+    let ran = volume(
+        &mock,
+        &["resize", "analytics", "shared", "--shared-writers", "on"],
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stderr
+            .contains("warning: Several programs may write at once."),
+        "{ran:#?}"
+    );
+    let sent = mock.calls("PATCH", SHARED);
+    assert_eq!(sent[0].header("if-match"), Some("2"));
+    let bodies: Vec<serde_json::Value> = sent.iter().map(Recorded::json).collect();
+    assert_eq!(
+        bodies,
+        [
+            serde_json::json!({"quota": 21_474_836_480_u64}),
+            serde_json::json!({"shared_writers": true}),
+        ]
+    );
+
+    // A change meanwhile: once more, and not again.
+    let mock = volume_mock(
+        Some(a_volume("ready")),
+        vec![Some(a_volume("ready"))],
+        |_| error(ErrorCode::ConflictRevision, "It was changed meanwhile."),
+    );
+    let resize = ["resize", "analytics", "shared", "--size", "20GiB"];
+    let ran = volume(&mock, &resize, "").expect(1);
+    assert!(ran.stderr.contains("conflict.revision"), "{ran:#?}");
+    assert_eq!(mock.calls("PATCH", SHARED).len(), 2);
+
+    // A lost answer is looked up, and the change is not sent again.
+    for (quota, said) in [
+        (
+            21_474_836_480_u64,
+            "The volume `shared` has what you asked for now",
+        ),
+        (
+            53_687_091_200,
+            "It is not known whether the volume `shared` was changed. A moment later its quota \
+             was 50.0 GiB and it let one space at a time write",
+        ),
+    ] {
+        let now = volume_with("ready", serde_json::json!({ "quota": quota }));
+        let mock = volume_mock(Some(a_volume("ready")), vec![Some(now)], |_| {
+            Some(Reply::Cut)
+        });
+        let ran = volume(&mock, &resize, "").expect(4);
+        assert!(flat(&ran.stderr).contains(said), "{said}: {ran:#?}");
+        assert_eq!(mock.calls("PATCH", SHARED).len(), 1);
+    }
+}
+
+#[test]
+fn a_volume_is_deleted_only_after_a_yes_and_restored() {
+    let deleting = || Some(unmounted("deleting"));
+    let answer = |r: &Recorded| match r.method.as_str() {
+        "DELETE" => json(200, &unmounted("deleting")),
+        _ => json(200, &unmounted("ready")),
+    };
+    let mock = volume_mock(Some(unmounted("ready")), vec![deleting()], answer);
+    let delete = ["delete", "analytics", "shared"];
+    for input in ["", "n\n"] {
+        let ran = volume(&mock, &delete, input).expect(2);
+        let said = flat(&ran.stderr);
+        for part in [
+            "This deletes the volume `shared` of the galaxy `analytics`, with 1.0 GiB in it",
+            "No space mounts it.",
+            "It can be restored for 24 hours, or for as long as the operator has set in \
+             `galaxies.volume_hold`",
+            "`openseat galaxy volume restore analytics shared`",
+            "`server.galaxies.manage`",
+            "Then what is in it is removed for good.",
+            "Delete it? [y/N]",
+            "nothing was deleted",
+            "--yes",
+        ] {
+            assert!(said.contains(part), "{part}: {ran:#?}");
+        }
+    }
+    assert!(mock.calls("DELETE", SHARED).is_empty());
+    let ran = volume(&mock, &delete, "y\n").expect(0);
+    assert!(
+        flat(&ran.stdout).contains(
+            "Deleted the volume `shared`. `openseat galaxy volume restore analytics shared` \
+             brings it back until its data is removed."
+        ),
+        "{ran:#?}"
+    );
+    let sent = mock.calls("DELETE", SHARED);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].header("if-match"), Some("2"));
+    // It is deleted already: nothing is asked and nothing is sent.
+    let ran = volume(&mock, &delete, "y\n").expect(2);
+    assert!(ran.stderr.contains("already"), "{ran:#?}");
+    assert!(!ran.stderr.contains("[y/N]"), "{ran:#?}");
+    assert_eq!(mock.calls("DELETE", SHARED).len(), 1);
+
+    let ran = volume(&mock, &["restore", "analytics", "shared"], "").expect(0);
+    assert!(
+        ran.stdout.contains("Restored the volume `shared`."),
+        "{ran:#?}"
+    );
+    assert!(ran.stdout.contains("state:    ready"), "{ran:#?}");
+    let sent = mock.calls("POST", RESTORE);
+    assert_eq!(
+        sent[0].json::<serde_json::Value>(),
+        serde_json::json!({}),
+        "an empty body"
+    );
+
+    // Without a question, what happens is said all the same.
+    let mock = volume_mock(Some(unmounted("ready")), vec![deleting()], answer);
+    let ran = volume(&mock, &[&delete[..], &["-y", "--json"]].concat(), "").expect(0);
+    let shown: serde_json::Value = ran.parse();
+    assert_eq!(shown["state"], "deleting");
+    assert!(ran.stderr.contains("galaxies.volume_hold"), "{ran:#?}");
+    assert!(!ran.stderr.contains("[y/N]"), "{ran:#?}");
+}
+
+#[test]
+fn a_mounted_volume_is_not_deleted_and_its_spaces_are_named() {
+    let mock = volume_mock(Some(a_volume("ready")), vec![None], |_| None);
+    let ran = volume(&mock, &["delete", "analytics", "shared", "-y"], "").expect(2);
+    for part in [
+        "`ingest`",
+        "openseat galaxy volume unmount analytics shared <SPACE>",
+        "nothing was deleted",
+    ] {
+        assert!(flat(&ran.stderr).contains(part), "{part}: {ran:#?}");
+    }
+    assert!(mock.calls("DELETE", SHARED).is_empty());
+    // One mounted after it was read is refused by the Hub.
+    let mock = volume_mock(
+        Some(unmounted("ready")),
+        vec![Some(a_volume("ready"))],
+        |_| error(ErrorCode::VolumeInUse, "The space `ingest` mounts it."),
+    );
+    let ran = volume(&mock, &["delete", "analytics", "shared", "-y"], "").expect(1);
+    assert!(ran.stderr.contains("volume.in_use"), "{ran:#?}");
+    assert!(
+        ran.stderr.contains("openseat galaxy volume unmount"),
+        "{ran:#?}"
+    );
+}
+
+#[test]
+fn an_unclear_answer_to_deleting_or_restoring_a_volume_is_looked_up() {
+    let deleting = || Some(unmounted("deleting"));
+    let ready = || Some(unmounted("ready"));
+    let delete = ["delete", "analytics", "shared", "-y"];
+    let restore = ["restore", "analytics", "shared"];
+    for (args, before, after, said) in [
+        (
+            &delete[..],
+            ready(),
+            deleting(),
+            "The volume `shared` is deleted now, and can still be restored",
+        ),
+        (
+            &delete[..],
+            ready(),
+            None,
+            "The volume `shared` is gone now",
+        ),
+        (
+            &delete[..],
+            ready(),
+            ready(),
+            "It is not known whether the volume `shared` was deleted. A moment later its state \
+             was `ready`",
+        ),
+        (
+            &restore[..],
+            deleting(),
+            ready(),
+            "The volume `shared` is restored",
+        ),
+        (
+            &restore[..],
+            deleting(),
+            deleting(),
+            "It is not known whether the volume `shared` was restored. A moment later its state \
+             was `deleting`",
+        ),
+    ] {
+        let mock = volume_mock(before, vec![after], |_| Some(Reply::Cut));
+        let ran = volume(&mock, args, "").expect(4);
+        assert!(flat(&ran.stderr).contains(said), "{said}: {ran:#?}");
+    }
+}
+
+/// `shared` as `demo` mounts it too.
+fn mounted_in_demo(path: &str, read_only: bool) -> serde_json::Value {
+    volume_with(
+        "ready",
+        serde_json::json!({"mounts": [
+            {"space": "demo", "path": path, "read_only": read_only},
+            {"space": "ingest", "path": "/mnt/shared", "read_only": false},
+        ]}),
+    )
+}
+
+#[test]
+fn a_volume_is_mounted_and_the_change_is_followed() {
+    use openseat_types::api::galaxies::PutMount;
+    let id = ChangeId::new();
+    let polls = AtomicUsize::new(0);
+    let mock = volume_mock(
+        Some(a_volume("ready")),
+        vec![Some(mounted_in_demo("/mnt/shared", true))],
+        move |r| {
+            if r.is("GET", &format!("/api/v1/changes/{id}")) {
+                let state = match polls.fetch_add(1, Ordering::SeqCst) {
+                    0 => ChangeState::Starting,
+                    _ => ChangeState::Succeeded,
+                };
+                return json(200, &change(id, ChangeKind::Settings, state));
+            }
+            assert!(r.is("PUT", MOUNTED), "{r:?}");
+            let mut begun = change(id, ChangeKind::Settings, ChangeState::Queued);
+            begun.note = Some("Several\u{1b}[31m may write.".into());
+            json(202, &begun)
+        },
+    );
+    let mount = ["mount", "analytics", "shared", "demo", "--read-only"];
+    let ran = volume(&mock, &mount, "").expect(0);
+    assert!(
+        flat(&ran.stderr).contains(
+            "This mounts the volume `shared` in the space `demo` at `/mnt/shared`, read-only. The \
+             instances of `demo` are replaced; a run that is going keeps the mounts it has."
+        ),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stderr.contains("warning: Several [31m may write."),
+        "{ran:#?}"
+    );
+    assert!(
+        flat(&ran.stdout).contains(
+            "Mounted `shared` in `demo` at `/mnt/shared`, read-only; the instances were replaced. \
+             Its programs find the directory in `OPENSEAT_VOLUME_SHARED`."
+        ),
+        "{ran:#?}"
+    );
+    assert_eq!(mock.calls("GET", &format!("/api/v1/changes/{id}")).len(), 2);
+    // Without a path it is `/mnt/<volume>`. Whether the space may write is
+    // always said.
+    let body: PutMount = mock.calls("PUT", MOUNTED)[0].json();
+    assert_eq!((body.path.as_str(), body.read_only), ("/mnt/shared", true));
+
+    // It is mounted by now: another path changes the mount, and that is said.
+    let ran = volume(
+        &mock,
+        &[
+            "mount",
+            "analytics",
+            "shared",
+            "demo",
+            "/mnt/data/in",
+            "--no-wait",
+            "--json",
+        ],
+        "",
+    )
+    .expect(0);
+    assert!(
+        flat(&ran.stderr)
+            .contains("It is mounted there at `/mnt/shared`, read-only; that mount is replaced."),
+        "{ran:#?}"
+    );
+    assert_eq!(ran.parse::<Change>().state, ChangeState::Queued);
+    let body: serde_json::Value = mock.calls("PUT", MOUNTED)[1].json();
+    assert_eq!(
+        body,
+        serde_json::json!({"path": "/mnt/data/in", "read_only": false})
+    );
+}
+
+#[test]
+fn a_mount_without_instances_is_there_at_once() {
+    let mock = volume_mock(Some(a_volume("ready")), vec![None], |r| {
+        let mut now = mounted_in_demo("/mnt/shared", false);
+        now["warnings"] = serde_json::json!(["Locks do not work here."]);
+        match r.method.as_str() {
+            "PUT" => json(200, &now),
+            _ => json(200, &a_volume("ready")),
+        }
+    });
+    let ran = volume(&mock, &["mount", "analytics", "shared", "demo"], "").expect(0);
+    assert!(
+        flat(&ran.stdout).contains(
+            "Mounted `shared` in `demo` at `/mnt/shared`, read and write; no instance had to be replaced."
+        ),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stderr.contains("warning: Locks do not work here."),
+        "{ran:#?}"
+    );
+
+    let mock = volume_mock(
+        Some(mounted_in_demo("/mnt/shared", false)),
+        vec![None],
+        |_| json(200, &a_volume("ready")),
+    );
+    let ran = volume(&mock, &["unmount", "analytics", "shared", "demo"], "").expect(0);
+    assert!(
+        ran.stdout
+            .contains("Unmounted `shared` from `demo`; no instance had to be replaced."),
+        "{ran:#?}"
+    );
+}
+
+#[test]
+fn a_volume_is_unmounted_and_the_change_is_followed() {
+    let id = ChangeId::new();
+    let mock = volume_mock(
+        Some(mounted_in_demo("/mnt/data", false)),
+        vec![Some(a_volume("ready"))],
+        move |r| {
+            if r.method == "DELETE" {
+                assert!(r.is("DELETE", MOUNTED) && r.body.is_empty(), "{r:?}");
+                return json(
+                    202,
+                    &change(id, ChangeKind::Settings, ChangeState::Starting),
+                );
+            }
+            json(
+                200,
+                &change(id, ChangeKind::Settings, ChangeState::Succeeded),
+            )
+        },
+    );
+    let unmount = ["unmount", "analytics", "shared", "demo"];
+    let ran = volume(&mock, &unmount, "").expect(0);
+    assert!(
+        flat(&ran.stderr).contains(
+            "This takes the volume `shared`, at `/mnt/data`, from the space `demo`. What is in it \
+             stays. The instances of `demo` are replaced; a run that is going keeps the mounts it \
+             has."
+        ),
+        "{ran:#?}"
+    );
+    assert!(
+        ran.stdout
+            .contains("Unmounted `shared` from `demo`; the instances were replaced."),
+        "{ran:#?}"
+    );
+    // It is gone: nothing is sent.
+    let ran = volume(&mock, &unmount, "").expect(2);
+    assert!(
+        flat(&ran.stderr).contains("the space `demo` does not mount the volume `shared`"),
+        "{ran:#?}"
+    );
+    assert_eq!(mock.calls("DELETE", MOUNTED).len(), 1);
+}
+
+#[test]
+fn a_mount_that_failed_or_was_lost_says_what_is_mounted_now() {
+    let id = ChangeId::new();
+    let failed = move |r: &Recorded| {
+        if r.method != "GET" {
+            return json(
+                202,
+                &change(id, ChangeKind::Settings, ChangeState::Starting),
+            );
+        }
+        let mut ended = change(id, ChangeKind::Settings, ChangeState::Failed);
+        ended.error =
+            Some(Error::new(ErrorCode::SettingsNewSpecNotReady, "It did not start.").into());
+        json(200, &ended)
+    };
+    let mount = ["mount", "analytics", "shared", "demo"];
+    let is_there = "`demo` mounts the volume `shared` at `/mnt/shared`, read and write, by now.";
+    let is_not = "`demo` does not mount the volume `shared` now.";
+    for (now, said) in [
+        (mounted_in_demo("/mnt/shared", false), is_there),
+        (a_volume("ready"), is_not),
+    ] {
+        let mock = volume_mock(Some(a_volume("ready")), vec![Some(now.clone())], failed);
+        let ran = volume(&mock, &mount, "").expect(1);
+        assert!(
+            ran.stderr.contains("settings.new_spec_not_ready"),
+            "{ran:#?}"
+        );
+        assert!(flat(&ran.stderr).contains(said), "{said}: {ran:#?}");
+        // The connection is lost with the first answer, or while the change
+        // is followed.
+        let mock = volume_mock(Some(a_volume("ready")), vec![Some(now.clone())], |_| {
+            Some(Reply::Cut)
+        });
+        let ran = volume(&mock, &mount, "").expect(4);
+        let shown = flat(&ran.stderr);
+        assert!(shown.contains(said), "{said}: {ran:#?}");
+        assert!(shown.contains("The Hub may still be at it"), "{ran:#?}");
+        assert_eq!(mock.calls("PUT", MOUNTED).len(), 1);
+        let mock = volume_mock(Some(a_volume("ready")), vec![Some(now)], move |r| {
+            (r.method == "PUT")
+                .then(|| {
+                    json(
+                        202,
+                        &change(id, ChangeKind::Settings, ChangeState::Starting),
+                    )
+                })
+                .flatten()
+                .or(Some(Reply::Cut))
+        });
+        let ran = volume(&mock, &mount, "").expect(4);
+        assert!(flat(&ran.stderr).contains(said), "{said}: {ran:#?}");
+    }
+    // A plain refusal is a plain refusal, with a step that fits.
+    for (code, next) in [
+        (ErrorCode::VolumeWriterTaken, "--shared-writers on"),
+        (ErrorCode::DeployInProgress, "Wait until that has ended"),
+    ] {
+        let mock = volume_mock(
+            Some(a_volume("ready")),
+            vec![Some(a_volume("ready"))],
+            move |_| error(code, "Not now."),
+        );
+        let ran = volume(&mock, &mount, "").expect(1);
+        assert!(ran.stderr.contains(next), "{ran:#?}");
+        assert!(!ran.stderr.contains("by now"), "{ran:#?}");
+        assert!(!ran.stderr.contains(is_not), "{ran:#?}");
+        assert!(!ran.stderr.contains("openseat deploy --wait"), "{ran:#?}");
+    }
+}
+
+#[test]
+fn a_volumes_texts_cannot_steer_the_terminal() {
+    let text = "m\u{1b}[31ma\u{202e}in";
+    let volume_now = volume_with(
+        "ready",
+        serde_json::json!({
+            "backend": text,
+            "mounts": [{"space": "demo", "path": text, "read_only": false}],
+        }),
+    );
+    let listed = volume_now.clone();
+    let mock = Mock::start(move |r| {
+        if r.is("GET", VOLUMES) {
+            return json(200, &[&listed]);
+        }
+        r.path
+            .starts_with(SHARED)
+            .then(|| json(200, &volume_now))
+            .flatten()
+    });
+    for args in [
+        &["list", "analytics"][..],
+        &["show", "analytics", "shared"][..],
+        &["mount", "analytics", "shared", "demo"][..],
+        &["unmount", "analytics", "shared", "demo"][..],
+    ] {
+        let ran = volume(&mock, args, "").expect(0);
+        assert!(ran.all().contains("m [31ma in"), "{ran:#?}");
+        assert!(!ran.all().contains(['\u{1b}', '\u{202e}']), "{ran:#?}");
+    }
+}
+
+#[test]
+fn a_volume_or_a_galaxy_that_is_not_there_is_said() {
+    let mock = Mock::start(|r| {
+        if r.path.starts_with(VOLUMES) {
+            return no_volume();
+        }
+        r.path
+            .starts_with("/api/v1/galaxies/")
+            .then(|| error(ErrorCode::GalaxyNotFound, "There is no galaxy `nosuch`."))
+            .flatten()
+    });
+    for command in ["show", "delete", "restore"] {
+        let ran = volume(&mock, &[command, "analytics", "shared"], "").expect(1);
+        assert!(
+            ran.stderr.contains("openseat galaxy volume list"),
+            "{ran:#?}"
+        );
+        assert!(!ran.stderr.contains("[y/N]"), "{ran:#?}");
+    }
+    let ran = volume(&mock, &["list", "nosuch"], "").expect(1);
+    assert!(ran.stderr.contains("galaxy.not_found"), "{ran:#?}");
+    let mock = Mock::start(|_| None);
+    let ran = volume(&mock, &["list", "analytics"], "").expect(1);
+    assert!(ran.stderr.contains("this Hub has no galaxies"), "{ran:#?}");
+}

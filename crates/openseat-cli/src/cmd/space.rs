@@ -749,7 +749,7 @@ pub struct SettingsArgs {
     space: SpaceArg,
 }
 
-fn parse_on_off(text: &str) -> std::result::Result<bool, String> {
+pub(super) fn parse_on_off(text: &str) -> std::result::Result<bool, String> {
     match text {
         "on" => Ok(true),
         "off" => Ok(false),
