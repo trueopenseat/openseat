@@ -7240,6 +7240,9 @@ fn moving_mock(
     })
 }
 
+/// What a mock answers to one request.
+type Answer = fn() -> Option<Reply>;
+
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -7485,7 +7488,7 @@ fn an_unclear_answer_to_a_move_does_not_suggest_to_repeat_it() {
     let ran = spaces(&mock, &[&MOVE[..], &["--json"]].concat(), "").expect(2);
     assert!(ran.stderr.contains("already"), "{ran:#?}");
     // It has not moved yet, and may still: the Hub ends what it began.
-    let answers: [(fn() -> Option<Reply>, i32); 3] = [
+    let answers: [(Answer, i32); 3] = [
         (|| Some(Reply::Cut), 4),
         (|| Some(Reply::Text(502, "bad gateway".into())), 4),
         (
@@ -7701,7 +7704,7 @@ fn an_unclear_answer_to_accepting_is_looked_up() {
     // The space of a galaxy is not open to the account it is offered to: a
     // refusal is clear, and a lost answer is not.
     for (answer, code, known) in [
-        ((|| Some(Reply::Cut)) as fn() -> Option<Reply>, 4, false),
+        ((|| Some(Reply::Cut)) as Answer, 4, false),
         (
             || error(ErrorCode::OfferNotFound, "There is no offer."),
             1,
