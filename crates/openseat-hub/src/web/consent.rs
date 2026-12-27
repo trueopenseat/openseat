@@ -28,7 +28,7 @@ use openseat_types::api::hub_socket::{
 use openseat_types::api::integrations::{ACCOUNT_PAGE_PATH, ConnectionState};
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{AddressId, GalaxyId, GrantId, GroupId, SpaceId, UserId};
-use openseat_types::permissions::Perm;
+use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -292,24 +292,40 @@ impl Controlled {
     }
 }
 
+/// Whether who holds these permissions in a space controls its code (GX-62):
+/// the settings hold the command that starts it, and its secrets reach the
+/// program as its environment.
+fn controls_code(perms: PermSet) -> bool {
+    [
+        Perm::SpaceDeploy,
+        Perm::SpaceSettingsEdit,
+        Perm::SpaceSecretsEdit,
+    ]
+    .into_iter()
+    .any(|perm| perms.contains(perm))
+}
+
 /// Who besides the owner controls what the space does (B11): the people
-/// and the groups that rules name as collaborators or owners, and the
-/// Hub's administrators. An error is an error: the page is not shown
-/// with fewer names than there are.
+/// and the groups whose rules let them, and the Hub's administrators. An
+/// error is an error: the page is not shown with fewer names than there are.
 struct Controllers {
     people: Vec<String>,
+    /// The accounts whose rule is bound to the galaxy and which are no
+    /// members of it now: the rule counts again when they return, and a
+    /// return by a group asks nobody again (DL-11).
+    left: Vec<String>,
     groups: Vec<String>,
     administrators: usize,
 }
 
-/// One galaxy role that lets its holders deploy in the galaxy's spaces.
+/// One galaxy role whose holders control the code of the galaxy's spaces.
 struct RoleHolders {
     role: String,
     people: usize,
     groups: Vec<String>,
 }
 
-/// The members of the galaxy that may deploy in its spaces, by their role.
+/// The members of the galaxy that control the code of its spaces, by their role.
 /// Read after the galaxy, whose control revision is then not newer than what
 /// is shown.
 async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolders>, Error> {
@@ -323,7 +339,7 @@ async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolder
     for member in members {
         let role = roles.galaxy(&member.role);
         // A role this node does not know may let its holders do anything.
-        if role.is_some_and(|r| !r.space_perms.contains(Perm::SpaceDeploy)) {
+        if role.is_some_and(|r| !controls_code(r.space_perms)) {
             continue;
         }
         let name = role.map_or_else(|| member.role.clone(), |r| r.name.clone());
@@ -378,22 +394,26 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
         .map_err(Error::from)?;
     let mut people = Vec::new();
     let mut groups = Vec::new();
-    // Who may deploy to the space by a rule: the rules whose role holds
-    // `space.deploy` (not the rules by their name).
+    let mut left = Vec::new();
+    // By what the role of a rule holds, and not by its name.
     let roles = app.auth.roles()?;
     for rule in rules
         .iter()
-        .filter(|r| roles.set_of_rule_role(r.role).contains(Perm::SpaceDeploy))
+        .filter(|r| controls_code(roles.set_of_rule_role(r.role)))
     {
         match rule.principal {
             RulePrincipal::User(id) if space.owner.is_user(id) => {}
             RulePrincipal::User(id)
-                if rule.galaxy_bound && !is_member(app, id, space.owner.galaxy()).await? => {}
+                if rule.galaxy_bound && !is_member(app, id, space.owner.galaxy()).await? =>
+            {
+                left.push(user_name(app, id).await);
+            }
             RulePrincipal::User(id) => people.push(user_name(app, id).await),
             RulePrincipal::Group(id) => groups.push(group_name(app, id).await?),
         }
     }
     people.sort();
+    left.sort();
     groups.sort();
     // The enabled accounts that hold `admin`, directly or through a group
     // whose role the snapshot gives.
@@ -405,6 +425,7 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
     }
     Ok(Controllers {
         people,
+        left,
         groups,
         administrators,
     })
@@ -494,11 +515,20 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
         "<li>The Hub's administrators ({})</li>",
         by_rule.administrators
     ));
+    let mut left = String::new();
+    if !by_rule.left.is_empty() {
+        left = format!(
+            "<p>By the space's own rules, not a member of the galaxy now, and may do the same \
+             again if the account returns: {}</p>",
+            strong_list(&by_rule.left)
+        );
+    }
     format!(
         "<p>The space belongs to the galaxy <strong>{}</strong>, and not to one person. Whoever \
-         may deploy in the space controls its code, and so what it does with your account. \
-         These may:</p><ul>{sources}</ul><p>You are asked again when the members or the roles \
-         of the galaxy change.</p>",
+         may deploy or change its settings or secrets controls its code, and so what it does \
+         with your account. These may:</p><ul>{sources}</ul>{left}<p>You are asked again when \
+         the members or the roles of the galaxy change, and when the space gets another owner. \
+         You are not asked again when the space's own rules or the members of a group change.</p>",
         escape(galaxy)
     )
 }
@@ -524,8 +554,10 @@ fn controllers_sentence(owner: &str, c: &Controllers) -> String {
     };
     format!(
         "<p>What the space does is controlled by its owner, <strong>{}</strong>, and by the \
-         people the owner lets deploy: {others}. The Hub's administrators ({}) can change \
-         it too.</p>",
+         people the owner lets deploy or change its settings or secrets: {others}. The Hub's \
+         administrators ({}) can change it too.</p><p>You are asked again when the space gets \
+         another owner. You are not asked again when the rules of the space, a role or the \
+         members of a group change.</p>",
         escape(owner),
         c.administrators
     )
@@ -906,6 +938,7 @@ mod tests {
         ];
         let by_rule = Controllers {
             people: names(&["bob"]),
+            left: names(&["e<v>e"]),
             groups: names(&["ci"]),
             administrators: 3,
         };
@@ -917,9 +950,22 @@ mod tests {
              <strong>ops</strong></li>",
             "<li>The space's own rules: 1 person: <strong>bob</strong>; and the members of 1 \
              group: <strong>ci</strong></li>",
-            "<li>The Hub's administrators (3)</li>",
+            "<li>The Hub's administrators (3)</li></ul>",
+            "may do the same again if the account returns: <strong>e&lt;v&gt;e</strong></p>",
         ] {
             assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+
+    /// Each of the three alone, and no other permission of a space.
+    #[test]
+    fn who_controls_the_code_holds_one_of_three() {
+        for perm in Perm::ALL {
+            let one = matches!(
+                perm,
+                Perm::SpaceDeploy | Perm::SpaceSettingsEdit | Perm::SpaceSecretsEdit
+            );
+            assert_eq!(controls_code(PermSet::of(&[perm])), one, "{perm:?}");
         }
     }
 

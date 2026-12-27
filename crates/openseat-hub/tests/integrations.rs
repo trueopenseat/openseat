@@ -2679,11 +2679,11 @@ impl Team {
         on_socket(socket, "/v1/integrations/o2/token", &body).await
     }
 
-    /// Makes the role; its key.
+    /// Makes the role; its name.
     async fn role(&self, body: serde_json::Value) -> String {
         let made = self.hub.post("adm", "/api/v1/roles", body).await;
         assert_eq!(made.outcome(), (201, None), "{}", made.json());
-        made.json()["key"].as_str().unwrap().to_owned()
+        made.json()["name"].as_str().unwrap().to_owned()
     }
 
     /// Gives the group these members alone.
@@ -2927,7 +2927,7 @@ async fn the_page_names_who_changes_the_settings_or_the_secrets() {
         let page = t.page("adm", &space).await;
         assert!(page.contains("deploy or change its settings or secrets"));
         assert!(page.contains("1 group: <strong>team</strong>"), "{page}");
-        assert!(page.contains(": <strong>pub-plain</strong>"), "{page}");
+        assert!(page.contains("<strong>pub-plain</strong>"), "{page}");
         assert!(!page.contains("<strong>mgr</strong>"), "{page}");
         let again = "asked again when the space gets another owner";
         let not = "not asked again when the rules of the space, a role or the members of a group";
@@ -3090,7 +3090,10 @@ async fn what_ends_a_grant_while_its_token_is_made_keeps_the_token() {
         });
         t.si.with(|s| s.refresh_delay_ms = 0);
         assert_eq!(t.si.with(|s| s.refreshes), refreshes + 1, "{how}");
-        assert_eq!(told(&answer), NEED, "{how}: {}", answer.1);
+        // The account it moved to lets nobody in: the viewer opens it no more.
+        let gone = (403, "integration.identity_invalid");
+        let want = if how == "move" { gone } else { NEED };
+        assert_eq!(told(&answer), want, "{how}: {}", answer.1);
         assert!(answer.1.get("access_token").is_none(), "{how}");
         assert_eq!(t.grant("vwr", &board).await, None, "{how}");
         if how == "detach" {

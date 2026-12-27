@@ -273,11 +273,11 @@ pub async fn attach_noting(
     }
     match app.store.put_attachment(&attachment, space.owner).await {
         Ok(()) => {}
-        // Following was turned on meanwhile, or the space came to a galaxy.
+        // The space has another owner, or following was turned on meanwhile.
         Err(StoreError::Conflict) => {
-            let now = app.store.space(space.id).await?;
-            if let Some(moved) = now.filter(|s| matches!(s.owner, Owner::Galaxy(_))) {
-                return Err(changed_elsewhere(&moved).into());
+            let as_owner = body.attached_as == AttachedAs::Owner;
+            if let Some(moved) = moved_meanwhile(&app, &caller, &space, as_owner).await? {
+                return Err(moved);
             }
             return Err(super::sources::follow_owner_integration(&space.name));
         }
@@ -310,6 +310,46 @@ pub async fn attach_noting(
     Ok(ok(
         &attachment_out(&app, &attachment, &integration.name).await
     ))
+}
+
+/// Why nothing was written to a space that has another owner than `read`,
+/// which the request was allowed under; none if the owner is the same.
+/// Whoever may not open the space now is told what is told of a space that is
+/// not there. `as_owner` is the act of an account that owns the space.
+async fn moved_meanwhile(
+    app: &App,
+    caller: &Caller,
+    read: &Space,
+    as_owner: bool,
+) -> ApiResult<Option<super::ApiError>> {
+    let opens = app
+        .auth
+        .cache()
+        .user_may_open(caller.user_id(), read.id)
+        .await;
+    let now = app.store.space(read.id).await?;
+    let Some(now) = now.filter(|_| opens == Some(true)) else {
+        return Err(super::not_found("space with this name"));
+    };
+    if now.owner == read.owner {
+        return Ok(None);
+    }
+    if as_owner && matches!(now.owner, Owner::Galaxy(_)) {
+        return Ok(Some(changed_elsewhere(&now).into()));
+    }
+    Ok(Some(another_owner(&now)))
+}
+
+fn another_owner(space: &Space) -> super::ApiError {
+    Error::new(
+        ErrorCode::ConflictRevision,
+        format!(
+            "Space `{}` has another owner since this request began, and nothing was changed. \
+             Look at the space again.",
+            space.name
+        ),
+    )
+    .into()
 }
 
 pub async fn detach(
@@ -353,9 +393,18 @@ pub async fn detach_noting(
     };
     caller.case(Some(&granted), case, "detach this integration")?;
     caller.p.require_recent_sign_in(now)?;
-    app.store
+    match app
+        .store
         .delete_attachment(space.id, integration.id, space.owner)
-        .await?;
+        .await
+    {
+        Ok(_) => {}
+        Err(StoreError::Conflict) => {
+            let moved = moved_meanwhile(&app, &caller, &space, false).await?;
+            return Err(moved.unwrap_or_else(|| another_owner(&space)));
+        }
+        Err(e) => return Err(e.into()),
+    }
     app.events.record(
         Event::new("integration.detached", now)
             .space(space.id)

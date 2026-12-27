@@ -10,7 +10,7 @@ use openseat_hub::api::route_table::table;
 use openseat_store::conformance::integrations::{connection, integration};
 use openseat_store::model::{
     Attachment, Deployment, DeploymentState, HostMark, JoinRule, NewMember, NodeId, Owner,
-    Principal as Member, Release, SecretChange, Source, Space,
+    Principal as Member, Release, SecretChange, Source, Space, SpaceKind,
 };
 use openseat_store::repo::{
     AccessRepo, DeploymentRepo, EventRepo, GalaxyRepo, IntegrationRepo, MemberRepo, ReviewRepo,
@@ -20,7 +20,7 @@ use openseat_store::testing_galaxies;
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::integrations::IntegrationKind;
 use openseat_types::id::{BundleId, DeploymentId};
-use openseat_types::project::SpaceKind;
+
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -1545,15 +1545,17 @@ async fn a_review_of_a_galaxys_space_says_what_ends() {
 
 /// A browser signed in as `who` opens the page of the review and agrees; the
 /// status and the page it is given.
-async fn agree(hub: &Hub, who: &str, id: &str, space: &str) -> (u16, String) {
+async fn agree(hub: &Hub, who: &str, (age, id): &(i64, String), space: &str) -> (u16, String) {
     use http_body_util::BodyExt;
     use openseat_auth::session::CookieKind;
     use tower::ServiceExt;
     let auth = &hub.app.auth;
+    // The session of the dashboard's token, which the review belongs to.
     let signed_in = auth.sign_in(who, galaxy_world::PASSWORD, HERE).await;
-    let value = signed_in.unwrap().value;
-    let cookie = auth.cookies().set(CookieKind::Session, &value, false);
-    let cookie = cookie.unwrap();
+    let other = signed_in.unwrap().value;
+    let cookie = auth.cookies().set(CookieKind::Session, &other, false);
+    let session = format!("{:x>43}", format!("{who}-{age}"));
+    let cookie = cookie.unwrap().replace(other.as_str(), &session);
     let password = galaxy_world::PASSWORD.replace(' ', "+");
     let form = format!("password={password}&confirm={space}");
     let mut request = axum::http::Request::builder()
@@ -1583,8 +1585,11 @@ async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
     let store = &hub.app.store;
     let github = integration("github");
     store.insert_integration(&github).await.unwrap();
+    let made_so_far = std::sync::atomic::AtomicI64::new(0);
     let prepare = async |who: &str, space: &str, attach: bool| {
-        let token = hub.dashboard(who, MINUTE).await;
+        // A session of its own for each review.
+        let age = MINUTE + made_so_far.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let token = hub.dashboard(who, age).await;
         let change = if attach {
             json!({"kind": "integration_attach", "integration": "github", "as": "viewer"})
         } else {
@@ -1594,7 +1599,7 @@ async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
         let made = hub.send(&token, "POST", "/api/v1/reviews", None, Some(body));
         let made = made.await;
         assert_eq!(made.outcome(), (201, None), "{}", made.json());
-        made.json()["id"].as_str().unwrap().to_owned()
+        (age, made.json()["id"].as_str().unwrap().to_owned())
     };
     let attached = async |space: &str| {
         let id = stored(&hub, space).await.id;
@@ -1614,7 +1619,7 @@ async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
 
     // Prepared by the owner of a space that then comes to the galaxy: who may
     // deploy there still does it, and a member who may not does not.
-    for (who, space, want) in [("gpub", "desk", 303), ("gmem", "shelf", 403)] {
+    for (who, space, want) in [("gadm", "desk", 303), ("gmem", "shelf", 403)] {
         personal(&hub, who, space).await;
         let by = Some((AttachedAs::Viewer, hub.id_of(who).await));
         let id = stored(&hub, space).await.id;

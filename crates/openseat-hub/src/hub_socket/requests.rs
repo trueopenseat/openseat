@@ -289,6 +289,25 @@ async fn identity(
     Ok((user, content.at.map(|at| at.address_id)))
 }
 
+/// The viewer whom the identity token names, who is signed in and may open
+/// the space, as everything is stored now.
+async fn viewer(
+    app: &App,
+    space: &Space,
+    token: Option<&str>,
+    now: i64,
+) -> Result<(UserId, Option<AddressId>), Refusal> {
+    let (user, address) = identity(app, space, token, now).await?;
+    match app.auth.cache().user_may_open(user, space.id).await {
+        Some(true) => Ok((user, address)),
+        Some(false) => Err(identity_invalid()),
+        None => Err(refuse(
+            ErrorCode::IntegrationUnavailable,
+            "the Hub could not decide the viewer's access: its database did not answer",
+        )),
+    }
+}
+
 /// The page a viewer is sent to, on the Hub host.
 async fn connect_url(
     app: &App,
@@ -430,17 +449,7 @@ async fn viewer_token(
     return_path: &str,
     now: i64,
 ) -> Result<TokenAnswer, Refusal> {
-    let (user, address) = identity(app, space, identity_token, now).await?;
-    match app.auth.cache().user_may_open(user, space.id).await {
-        Some(true) => {}
-        Some(false) => return Err(identity_invalid()),
-        None => {
-            return Err(refuse(
-                ErrorCode::IntegrationUnavailable,
-                "the Hub could not decide the viewer's access: its database did not answer",
-            ));
-        }
-    }
+    let (user, address) = viewer(app, space, identity_token, now).await?;
     let url = connect_url(app, space, integration, address, return_path).await?;
     let connection = app.store.connection(user, integration.id).await?;
     if let Some(error) = connection_problem(connection.as_ref(), &integration.display_name) {
@@ -466,9 +475,11 @@ async fn viewer_token(
         .await?
         .ok_or_else(consent_needed)?;
     let answer = hand_out(app, user, integration, now, Some(url.clone())).await?;
-    // The service may have taken its time, and the grant may have ended
-    // meanwhile: with a move, a detachment, a change of who controls the
-    // galaxy, or by the viewer. The token then stays in the Hub.
+    // The service may have taken its time. The viewer may have signed out
+    // meanwhile, or be disabled, or not open the space any more; and the
+    // grant may have ended: with a move, a detachment, a change of who
+    // controls the galaxy, or by the viewer. The token then stays in the Hub.
+    viewer(app, space, identity_token, app.now()).await?;
     let grant = app.store.grant_by_id(grant.id).await?;
     let grant = still_holding(app, grant)
         .await?
