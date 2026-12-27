@@ -1,8 +1,9 @@
-//! `galaxy`: galaxies and their members (design `galaxies.md`, part A §8).
+//! `galaxy`: galaxies, their members and volumes (design `galaxies.md`, part A §8).
 
 use super::Ctx;
 use super::admin::{confirm_delete, update, update_part};
 use super::space::PrincipalArg;
+use super::volume::{self, VolumeCommand};
 use crate::bundle::human_size;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, table, word};
@@ -72,6 +73,12 @@ enum GalaxyCommand {
     Members {
         #[command(subcommand)]
         command: MembersCommand,
+    },
+    /// The volumes that the spaces of a galaxy share: list, make, change,
+    /// delete, restore, mount or unmount them.
+    Volume {
+        #[command(subcommand)]
+        command: VolumeCommand,
     },
 }
 
@@ -372,6 +379,7 @@ fn dispatch(ctx: &Ctx, client: &Client, command: GalaxyCommand) -> Result<()> {
             return Ok(());
         }
         GalaxyCommand::Members { command } => return members(ctx, client, command),
+        GalaxyCommand::Volume { command } => return volume::run(ctx, client, command),
     };
     ctx.out.emit(&galaxy, || print_galaxy(&galaxy));
     Ok(())

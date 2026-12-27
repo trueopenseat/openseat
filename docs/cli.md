@@ -710,6 +710,49 @@ again by itself: look at the members, and run it again if you still want it.
 A Hub older than galaxies answers every one of these commands with
 `request.not_found`; the command then says that this Hub has no galaxies.
 
+#### `openseat galaxy volume`
+
+A volume is a directory that spaces of one galaxy share. A space sees it at a
+path below `/mnt`, to read and write or only to read. `list` and `show` need
+`galaxy.open`; `restore` needs `server.galaxies.manage`; everything else needs
+`galaxy.volumes.manage`, and `mount` and `unmount` also need
+`space.settings.edit` in the space.
+
+| Command | Meaning |
+| --- | --- |
+| `galaxy volume list <GALAXY>` | List the volumes: kind, quota, what each holds, state, and how many spaces mount it. |
+| `galaxy volume show <GALAXY> <VOLUME> [--measure]` | Show one volume and the spaces that mount it. What it holds is that of the last measurement, with its time; `--measure` measures now, which can take long and needs `galaxy.volumes.manage`. `unshared` counts the files that other spaces cannot use, because their mode does not let the volume's group. |
+| `galaxy volume create <GALAXY> <VOLUME> --size <SIZE> --kind <KIND> [--backend <BACKEND>] [--shared-writers on\|off] [--no-wait]` | Make a volume, and wait until its storage is there. The kind is that of the backend whose spaces mount it: `systemd`, `podman` or `process`; `--backend` names the entry of a `podman` volume. Neither changes later. With `--no-wait` the command ends while the state may still be `creating`. |
+| `galaxy volume resize <GALAXY> <VOLUME> [--size <SIZE>] [--shared-writers on\|off]` | Change the quota, or whether several spaces may mount the volume to write; one of them at least. A volume that holds more than the new quota is refused with `volume.over_quota`. |
+| `galaxy volume delete <GALAXY> <VOLUME> [-y]` | Delete a volume. One that a space mounts is refused with exit code 2, and the command names the spaces. It says how long the volume can be restored and asks first unless `-y`; without a yes nothing is deleted, and the exit code is 2. |
+| `galaxy volume restore <GALAXY> <VOLUME>` | Bring back a deleted volume. Possible for 24 hours, or as long as the operator has set in `galaxies.volume_hold`; then its data is removed for good. |
+| `galaxy volume mount <GALAXY> <VOLUME> <SPACE> [<PATH>] [--read-only] [--no-wait]` | Mount a volume in a space of the galaxy; without a path at `/mnt/<VOLUME>`. A space that mounts the volume already gets the new path and mode in place of the old ones. |
+| `galaxy volume unmount <GALAXY> <VOLUME> <SPACE> [--no-wait]` | Take a volume from a space. What is in it stays. |
+
+```bash
+openseat galaxy volume create analytics shared --size 50GiB --kind systemd
+openseat galaxy volume mount analytics shared ingest
+openseat galaxy volume mount analytics shared board /mnt/shared --read-only
+```
+
+A size is a whole number with `B`, `KiB`, `MiB`, `GiB` or `TiB`, and more than
+nothing. A quota that is `not enforced` is only measured now and then: a
+program can write more. A volume that holds more than its quota, or cannot be
+measured, has the state `OVER QUOTA` (`over_quota` with `--json`); a new mount
+that writes and a lower quota are then refused.
+
+`mount` and `unmount` replace the instances of the space, say so on standard
+error, and wait until that has ended; `--no-wait` returns at once. A run that
+is going keeps the mounts it has. What the Hub warns of, such as several
+programs that write at the same time, goes to standard error as `warning:`.
+
+With `--json`, `list` prints a list of volumes and the others print the volume;
+`mount` and `unmount` print the change when instances are replaced.
+
+When the answer to a change is lost, the Hub may have made it all the same.
+The command does not send it again. It reads the volume and says after `next:`
+what it is now; with `--json` that text is in `next` of the error.
+
 ### `openseat spaces`
 
 Move a space into a [galaxy](./galaxies.md#the-spaces-of-a-galaxy), or out of

@@ -83,7 +83,7 @@ pub(super) fn out_of_its_galaxy(space: &SpaceName) -> String {
 }
 
 /// Asks the question unless `yes`. Without an answer nothing is `done`.
-fn confirm(question: &str, yes: bool, done: &str) -> Result<()> {
+pub(super) fn confirm(question: &str, yes: bool, done: &str) -> Result<()> {
     if yes || output::confirm(question) {
         return Ok(());
     }
@@ -102,7 +102,7 @@ fn list(points: &[String]) {
 
 /// Whether the failure leaves open what the Hub did: no answer, one that
 /// cannot be read, or an error of the Hub itself.
-fn unclear(failure: &Failure) -> bool {
+pub(super) fn unclear(failure: &Failure) -> bool {
     match failure {
         Failure::Unreachable(_) | Failure::Unknown { .. } => true,
         Failure::Api(body) => body.code.http_status().is_none_or(|status| status >= 500),
@@ -161,9 +161,9 @@ fn after_failure(
     }
 }
 
-/// A refusal, with a next step that fits a move: that of the code is about a
-/// deployment.
-fn in_its_time(failure: Failure) -> Failure {
+/// A refusal, with a next step that fits a move or a mount: that of the code
+/// is about a deployment.
+pub(super) fn in_its_time(failure: Failure) -> Failure {
     match &failure {
         Failure::Api(body) if body.code == ErrorCode::DeployInProgress => {
             failure.advised("Wait until that has ended, and run the command again.".to_owned())
