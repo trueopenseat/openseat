@@ -820,17 +820,52 @@ pub async fn raw_mounts(store: &HubStore, space: SpaceId) -> StoreResult<Vec<Str
     }
 }
 
-/// Runs a statement that changes rows on the database of the store.
-pub async fn run_sql(store: &HubStore, statement: &'static str) -> StoreResult<u64> {
-    match store.pinned() {
-        HubStore::Sqlite(s) => sqlx::query(statement)
-            .execute(s.writer_pool())
+/// Takes the space's rules with the role `viewer` away, and says it to nobody.
+pub async fn remove_viewers(store: &HubStore, space: SpaceId) -> StoreResult<()> {
+    let rows = match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("DELETE FROM access_rules WHERE space_id = ? AND role = 'viewer'")
+                .bind(space.to_string())
+                .execute(s.writer_pool())
+                .await
+                .map(|d| d.rows_affected())
+        }
+        HubStore::Postgres(s) => {
+            writing(
+                s.pool_for_tests(),
+                sqlx::query("DELETE FROM access_rules WHERE space_id = $1 AND role = 'viewer'")
+                    .bind(space.to_string()),
+            )
             .await
-            .map(|d| d.rows_affected()),
-        HubStore::Postgres(s) => writing(s.pool_for_tests(), sqlx::query(statement)).await,
+        }
         HubStore::Following(_) => return Err(PINNED),
-    }
-    .map_err(failed)
+    };
+    changed(rows.map_err(failed)?)
+}
+
+/// Leaves the attachment of a space unreadable: who attached it is no id.
+pub async fn break_attachment(store: &HubStore, space: SpaceId) -> StoreResult<()> {
+    let rows = match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("UPDATE space_integrations SET attached_by = 'nobody' WHERE space_id = ?")
+                .bind(space.to_string())
+                .execute(s.writer_pool())
+                .await
+                .map(|d| d.rows_affected())
+        }
+        HubStore::Postgres(s) => {
+            writing(
+                s.pool_for_tests(),
+                sqlx::query(
+                    "UPDATE space_integrations SET attached_by = 'nobody' WHERE space_id = $1",
+                )
+                .bind(space.to_string()),
+            )
+            .await
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    };
+    changed(rows.map_err(failed)?)
 }
 
 /// The row of a space held by another writer, until it is dropped.

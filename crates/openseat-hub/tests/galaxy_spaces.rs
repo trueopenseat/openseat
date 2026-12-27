@@ -866,8 +866,8 @@ async fn a_move_that_answers_an_error_leaves_nothing_cached() {
     assert!(opens(&hub, "pub-plain", &board).await);
     // Another writer took the rule away.
     let store = &hub.app.store;
-    let gone = "DELETE FROM access_rules WHERE role = 'viewer'";
-    assert_eq!(testing_galaxies::run_sql(store, gone).await.unwrap(), 1);
+    let gone = testing_galaxies::remove_viewers(store, board.id);
+    gone.await.unwrap();
     assert!(opens(&hub, "pub-plain", &board).await, "it is cached");
     let refused = hub.post("pub-plain", ACCEPT, json!({})).await;
     assert_eq!(refused.outcome(), (409, Some("deploy.in_progress")));
@@ -1127,8 +1127,8 @@ async fn what_cannot_be_read_after_a_move_is_left_out() {
     };
     store.put_attachment(&attachment).await.unwrap();
     assert_eq!(offer(&hub, "gown", "pub-plain").await.status, 200);
-    let broken = "UPDATE space_integrations SET attached_by = 'nobody'";
-    assert_eq!(testing_galaxies::run_sql(store, broken).await.unwrap(), 1);
+    let broken = testing_galaxies::break_attachment(store, board.id);
+    broken.await.unwrap();
     let accepted = hub.post("pub-plain", ACCEPT, json!({})).await;
     assert_eq!(accepted.outcome(), (200, None), "{}", accepted.json());
     let stays = accepted.json()["stays"].clone();
