@@ -387,6 +387,7 @@ async fn a_narrow_token_does_what_its_scope_covers() {
     assert_eq!(refused.outcome(), (400, Some("token.scope_invalid")));
     let said = refused.message();
     assert!(said.contains("`galaxy.open`"), "{said}");
+    assert!(said.contains("permission of galaxies"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
