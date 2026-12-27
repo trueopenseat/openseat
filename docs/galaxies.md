@@ -9,11 +9,12 @@ in one galaxy or in none, and a galaxy holds spaces, never another galaxy.
 
 What works in this release: galaxies, their members and roles, and spaces that
 a galaxy owns. The command line makes galaxies and manages their members
-([`openseat galaxy`](./cli.md#openseat-galaxy)). Making a space in a galaxy
-and moving one in or out is possible over the
-[HTTP API](./reference/http-routes.md#galaxies) only. The dashboard has no
-screens for galaxies, and volumes, the shared storage of a galaxy, cannot be
-made yet.
+([`openseat galaxy`](./cli.md#openseat-galaxy)), makes spaces in them
+([`openseat deploy --galaxy`](./cli.md#openseat-deploy)) and moves spaces in
+and out ([`openseat spaces`](./cli.md#openseat-spaces)). The same is possible
+over the [HTTP API](./reference/http-routes.md#galaxies). The dashboard has
+no screens for galaxies, and volumes, the shared storage of a galaxy, cannot
+be made yet.
 
 In a cluster, upgrade every node before you use galaxies: see
 [the upgrade guide](./upgrade.md#galaxies-in-a-cluster).
@@ -161,10 +162,12 @@ scope names a permission of a galaxy.
 ### Making a space
 
 ```bash
-curl -X POST "$HUB/api/v1/galaxies/analytics/spaces" \
-     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-     -d '{"name": "sales-report", "type": "shiny"}'
+openseat deploy --galaxy analytics
 ```
+
+`--galaxy` says where a space is made that does not exist yet. A space that
+is in the galaxy already is deployed to as always. One that is elsewhere is
+refused before anything is uploaded: move it in first.
 
 It needs `galaxy.spaces.create`. The maker gets the role `collaborator` in the
 space, by a rule that counts only while the maker is a member of the galaxy.
@@ -174,8 +177,12 @@ with another visibility.
 
 ### Moving a space in
 
-`POST /api/v1/galaxies/{galaxy}/spaces/{space}/adopt` with the body `{}`. The
-account that owns the space does this, or an administrator, and needs
+```bash
+openseat spaces move sales-report --to-galaxy analytics
+```
+
+The command says what changes and asks first. The account that owns the space
+does this, or an administrator, and needs
 `galaxy.spaces.create` in the galaxy and every permission in the space. An
 account that is `owner` by a rule cannot do it.
 
@@ -201,16 +208,25 @@ way (`deploy.in_progress`), when the galaxy has as many spaces as it may have
 This takes two steps, because the account that gets the space must agree.
 
 1.  Someone with `galaxy.spaces.transfer` and every permission in the space,
-    such as an `admin` of the galaxy, offers it:
-    `PUT /api/v1/galaxies/{galaxy}/spaces/{space}/offer` with
-    `{"to_user": "bob"}`. A space has one offer at a time.
-    `DELETE` at the same address withdraws it.
-2.  Bob sees the offer with `GET /api/v1/offers`. It says how many secrets,
-    integrations and rules stay with the space, and whether there is a Git
-    source. Within seven days he takes it with
-    `POST /api/v1/spaces/{space}/accept` or refuses it with
-    `POST /api/v1/spaces/{space}/decline`, both with the body `{}`. To take
-    it he needs the permission `server.spaces.create`.
+    such as an `admin` of the galaxy, offers it. A space has one offer at a
+    time; `withdraw` ends it.
+
+    ```bash
+    openseat spaces offer sales-report --to bob
+    openseat spaces withdraw sales-report
+    ```
+
+2.  Bob sees the offer. It says how many secrets, integrations and rules
+    stay with the space, and whether there is a Git source. Within seven days
+    he accepts it or declines it. To accept it he needs the permission
+    `server.spaces.create`. When he has accepted, the command names what
+    stayed.
+
+    ```bash
+    openseat spaces offers
+    openseat spaces accept sales-report
+    openseat spaces decline sales-report
+    ```
 
 Bob then owns the space. The rules that counted for members of the galaxy end;
 the other rules stay, so look at them. The rest is as when a space is moved
@@ -236,10 +252,15 @@ storage its volumes may have together. A new galaxy starts with those of
 [`[galaxies.default_bounds]`](./configuration.md#galaxies): 100 spaces, 10
 volumes and no storage. `openseat galaxy show` prints them.
 
-Who holds `server.galaxies.manage` changes them with
-`PUT /api/v1/galaxies/{galaxy}/bounds`, with the revision of the galaxy in
-`If-Match` and, for example, `{"max_spaces": 200}`. A lower bound takes nothing
-away: it refuses what would be new
+Who holds `server.galaxies.manage` changes them:
+
+```bash
+openseat login --admin
+openseat admin galaxies bounds analytics --max-spaces 200 --volume-quota 200GiB
+```
+
+A bound that is not named is kept. A lower bound takes nothing away: it
+refuses what would be new
 ([`galaxy.at_limit`](./troubleshooting.md#galaxyat_limit)).
 
 `galaxies.max` limits how many galaxies the Hub has.

@@ -7170,3 +7170,693 @@ fn a_fault_of_a_content_type_names_who_corrects_it() {
         "{ran:#?}"
     );
 }
+
+// ----- the spaces of a galaxy (galaxies, GX2) -----
+
+const ADOPT: &str = "/api/v1/galaxies/analytics/spaces/demo/adopt";
+const OFFER: &str = "/api/v1/galaxies/analytics/spaces/demo/offer";
+const ACCEPT: &str = "/api/v1/spaces/demo/accept";
+const DEMO: &str = "/api/v1/spaces/demo";
+
+/// `demo` as the space of `alice`, or of the galaxy.
+fn owned_by(galaxy: Option<&str>) -> Space {
+    use openseat_types::galaxies::OwnerKind;
+    let mut demo = space(4, Some(2));
+    if let Some(galaxy) = galaxy {
+        demo.owner = format!("galaxy:{galaxy}");
+        demo.owner_kind = OwnerKind::Galaxy;
+        demo.galaxy = Some(galaxy.into());
+    }
+    demo
+}
+
+fn the_offer() -> serde_json::Value {
+    serde_json::json!({
+        "space": "demo", "galaxy": "analytics", "to_user": "alice", "by_user": "go\u{1b}[31mwn",
+        "expires_at": "2026-12-31T12:00:00.000Z",
+        "secret_count": 2, "attachment_count": 1, "rule_count": 0, "has_source": true,
+    })
+}
+
+/// Runs `openseat spaces` against the mock.
+fn spaces(mock: &Mock, args: &[&str], input: &str) -> common::Ran {
+    let home = Home::new();
+    run(home.signed_in(mock).arg("spaces").args(args), input)
+}
+
+/// A Hub where `demo` belongs to `first` until a request changes it, which
+/// is answered by `answer` and then to `then`.
+fn moving_mock(
+    first: Option<&'static str>,
+    change: &'static str,
+    then: Option<&'static str>,
+    answer: impl Fn() -> Option<Reply> + Send + Sync + 'static,
+) -> Mock {
+    let moved = AtomicBool::new(false);
+    Mock::start(move |r| {
+        if r.is("GET", DEMO) {
+            let owner = if moved.load(Ordering::SeqCst) {
+                then
+            } else {
+                first
+            };
+            return json(200, &owned_by(owner));
+        }
+        if r.is("POST", change) {
+            assert_eq!(r.json::<serde_json::Value>(), serde_json::json!({}));
+            moved.store(true, Ordering::SeqCst);
+            return answer();
+        }
+        if r.is("GET", "/api/v1/galaxies/analytics") {
+            return json(200, &a_galaxy("analytics", "Analytics", 3));
+        }
+        if r.is("GET", "/api/v1/galaxies/nosuch") {
+            return error(ErrorCode::GalaxyNotFound, "There is no galaxy `nosuch`.");
+        }
+        if r.is("GET", "/api/v1/offers") {
+            return json(200, &[the_offer()]);
+        }
+        None
+    })
+}
+
+/// What a mock answers to one request.
+type Answer = fn() -> Option<Reply>;
+
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn a_new_space_is_made_in_the_galaxy_that_deploy_names() {
+    let mock = Mock::start(|r| {
+        if r.is("POST", "/api/v1/galaxies/analytics/spaces") {
+            let body: CreateSpace = r.json();
+            assert_eq!(body.name.as_str(), "demo");
+            assert_eq!(body.content_type, "fastapi");
+            return json(201, &owned_by(Some("analytics")));
+        }
+        if r.is("POST", "/api/v1/spaces/demo/bundles") {
+            return error(ErrorCode::RequestInvalid, "Enough for this test.");
+        }
+        None
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let deploy = |args: &[&str]| {
+        let mut command = home.signed_in(&mock);
+        run(command.arg("deploy").arg(&dir).args(args), "")
+    };
+    let ran = deploy(&["--galaxy", "analytics"]).expect(1);
+    assert!(
+        ran.stdout
+            .contains("Created space `demo` in the galaxy `analytics`."),
+        "{ran:#?}"
+    );
+    assert_eq!(mock.calls("POST", "/api/v1/spaces/demo/bundles").len(), 1);
+    assert!(mock.calls("POST", "/api/v1/spaces").is_empty());
+    // It says where a space is made, so it goes with nothing that makes none.
+    let before = mock.requests().len();
+    for other in [
+        &["--output", "x.tar.gz"][..],
+        &["--from-source"],
+        &["--follow", "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62"],
+    ] {
+        deploy(&[&["--galaxy", "analytics"], other].concat()).expect(2);
+    }
+    deploy(&["--galaxy", "a--b"]).expect(2);
+    assert_eq!(mock.requests().len(), before, "nothing is sent");
+}
+
+#[test]
+fn deploy_into_a_galaxy_refuses_a_space_elsewhere_before_the_upload() {
+    let refused = |mock: &Mock| {
+        let home = Home::new();
+        let dir = fastapi_project(&home);
+        let ran = run(
+            home.signed_in(mock)
+                .arg("deploy")
+                .arg(&dir)
+                .args(["--galaxy", "analytics"]),
+            "",
+        );
+        assert!(
+            mock.requests().iter().all(|r| !r.path.ends_with("bundles")),
+            "nothing is uploaded"
+        );
+        ran
+    };
+    // A personal space: the command that moves it is named.
+    let mock = Mock::start(|r| {
+        r.is("GET", DEMO)
+            .then(|| json(200, &owned_by(None)))
+            .flatten()
+    });
+    let ran = refused(&mock).expect(2);
+    assert!(
+        ran.stderr
+            .contains("openseat spaces move demo --to-galaxy analytics"),
+        "{ran:#?}"
+    );
+    assert!(ran.stderr.contains("belongs to `alice`"), "{ran:#?}");
+    // Another galaxy's: it comes out by an offer first.
+    let mock = Mock::start(|r| {
+        r.is("GET", DEMO)
+            .then(|| json(200, &owned_by(Some("finance"))))
+            .flatten()
+    });
+    let ran = refused(&mock).expect(2);
+    assert!(ran.stderr.contains("`galaxy:finance`"), "{ran:#?}");
+    assert!(
+        ran.stderr.contains("openseat spaces offer demo"),
+        "{ran:#?}"
+    );
+    assert!(mock.requests().iter().all(|r| r.method == "GET"));
+
+    // The space appears between the question and the creation.
+    let appearing = |galaxy: Option<&'static str>| {
+        let asked = AtomicUsize::new(0);
+        Mock::start(move |r| {
+            if r.is("GET", DEMO) {
+                if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return None;
+                }
+                return json(200, &owned_by(galaxy));
+            }
+            if r.is("POST", "/api/v1/galaxies/analytics/spaces") {
+                return error(ErrorCode::ConflictNameTaken, "The name is taken.");
+            }
+            None
+        })
+    };
+    let ran = refused(&appearing(None)).expect(2);
+    assert!(ran.stderr.contains("openseat spaces move demo"), "{ran:#?}");
+    // One that the caller may not see: what the Hub says, and no more.
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/galaxies/analytics/spaces")
+            .then(|| error(ErrorCode::ConflictNameTaken, "The name is taken."))
+            .flatten()
+    });
+    let ran = refused(&mock).expect(1);
+    assert!(ran.stderr.contains("conflict.name_taken"), "{ran:#?}");
+    assert!(!ran.stderr.contains("spaces move"), "{ran:#?}");
+    // A Hub without galaxies says so.
+    let ran = refused(&Mock::start(|_| None)).expect(1);
+    assert!(ran.stderr.contains("this Hub has no galaxies"), "{ran:#?}");
+}
+
+#[test]
+fn deploy_goes_on_with_a_space_that_is_in_the_galaxy() {
+    // From the start, or made there by somebody else just now.
+    for first in [0, 1] {
+        let asked = AtomicUsize::new(first);
+        let mock = Mock::start(move |r| {
+            if r.is("GET", DEMO) {
+                if asked.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return None;
+                }
+                return json(200, &owned_by(Some("analytics")));
+            }
+            if r.is("POST", "/api/v1/galaxies/analytics/spaces") {
+                return error(ErrorCode::ConflictNameTaken, "The name is taken.");
+            }
+            if r.is("POST", "/api/v1/spaces/demo/bundles") {
+                return error(ErrorCode::RequestInvalid, "Enough for this test.");
+            }
+            None
+        });
+        let home = Home::new();
+        let dir = fastapi_project(&home);
+        let ran = run(
+            home.signed_in(&mock)
+                .arg("deploy")
+                .arg(&dir)
+                .args(["--galaxy", "analytics"]),
+            "",
+        )
+        .expect(1);
+        assert!(ran.stderr.contains("request.invalid"), "{ran:#?}");
+        assert!(!ran.stdout.contains("Created"), "{ran:#?}");
+        let made = mock.calls("POST", "/api/v1/galaxies/analytics/spaces");
+        assert_eq!(made.len(), first);
+    }
+}
+
+#[test]
+fn a_space_is_moved_into_a_galaxy_only_after_a_yes() {
+    let mock = moving_mock(None, ADOPT, Some("analytics"), || {
+        json(200, &owned_by(Some("analytics")))
+    });
+    let move_it = ["move", "demo", "--to-galaxy", "analytics"];
+    for input in ["", "n\n"] {
+        let ran = spaces(&mock, &move_it, input).expect(2);
+        let said = flat(&ran.stderr);
+        for part in [
+            "The galaxy `analytics` owns it then, not `alice`.",
+            "`alice` gets the role `collaborator` in it, which counts only while that account is a \
+             member of the galaxy.",
+            "The owner's approval ends",
+            "agreed that it uses their accounts at a service are asked again",
+            "Its notification is suspended",
+            "What stays:",
+            "Move it? [y/N]",
+            "nothing was moved",
+            "--yes",
+        ] {
+            assert!(said.contains(part), "{part}: {ran:#?}");
+        }
+    }
+    assert!(mock.calls("POST", ADOPT).is_empty());
+    let ran = spaces(&mock, &move_it, "y\n").expect(0);
+    assert!(
+        ran.stdout
+            .contains("Moved `demo` into the galaxy `analytics`."),
+        "{ran:#?}"
+    );
+    assert_eq!(mock.calls("POST", ADOPT).len(), 1);
+    // It is there now: nothing is asked and nothing is sent.
+    let ran = spaces(&mock, &move_it, "y\n").expect(2);
+    assert!(ran.stderr.contains("already"), "{ran:#?}");
+    assert!(!ran.stderr.contains("[y/N]"), "{ran:#?}");
+
+    let mock = moving_mock(None, ADOPT, Some("analytics"), || {
+        json(200, &owned_by(Some("analytics")))
+    });
+    // A galaxy that is not there needs no answer.
+    let ran = spaces(&mock, &["move", "demo", "--to-galaxy", "nosuch"], "").expect(1);
+    assert!(ran.stderr.contains("galaxy.not_found"), "{ran:#?}");
+    assert!(!ran.stderr.contains("[y/N]"), "{ran:#?}");
+    let ran = spaces(&mock, &[&move_it[..], &["-y", "--json"]].concat(), "").expect(0);
+    assert_eq!(ran.parse::<Space>().galaxy.as_deref(), Some("analytics"));
+    // What ends is said all the same.
+    assert!(ran.stderr.contains("What stays:"), "{ran:#?}");
+    assert!(!ran.stderr.contains("[y/N]"), "{ran:#?}");
+
+    // One of another galaxy comes out by an offer.
+    let mock = moving_mock(Some("finance"), ADOPT, None, || None);
+    let ran = spaces(&mock, &move_it, "y\n").expect(2);
+    assert!(
+        ran.stderr.contains("openseat spaces offer demo"),
+        "{ran:#?}"
+    );
+    assert!(mock.calls("POST", ADOPT).is_empty());
+}
+
+#[test]
+fn an_unclear_answer_to_a_move_does_not_suggest_to_repeat_it() {
+    const MOVE: [&str; 5] = ["move", "demo", "--to-galaxy", "analytics", "-y"];
+    let there = Some("analytics");
+    // The connection is lost, and the space has moved.
+    let mock = moving_mock(None, ADOPT, there, || Some(Reply::Cut));
+    let ran = spaces(&mock, &MOVE, "").expect(4);
+    assert!(
+        flat(&ran.stderr)
+            .contains("`demo` belongs to `galaxy:analytics` now. Do not move it again"),
+        "{ran:#?}"
+    );
+    // The Hub says itself that it has, with a code whose usual advice is to
+    // try again.
+    let mock = moving_mock(None, ADOPT, there, || {
+        error(
+            ErrorCode::ConflictRevision,
+            "The space `demo` was moved into the galaxy, and could not be read afterwards.",
+        )
+    });
+    let ran = spaces(&mock, &MOVE, "").expect(1);
+    assert!(ran.stderr.contains("Do not move it again"), "{ran:#?}");
+    assert!(!ran.stderr.contains("run the command again"), "{ran:#?}");
+    let ran = spaces(&mock, &[&MOVE[..], &["--json"]].concat(), "").expect(2);
+    assert!(ran.stderr.contains("already"), "{ran:#?}");
+    // It has not moved yet, and may still: the Hub ends what it began.
+    let answers: [(Answer, i32); 3] = [
+        (|| Some(Reply::Cut), 4),
+        (|| Some(Reply::Text(502, "bad gateway".into())), 4),
+        (
+            || error(ErrorCode::DeployInterrupted, "The move stopped."),
+            1,
+        ),
+    ];
+    for (answer, code) in answers {
+        let mock = moving_mock(None, ADOPT, None, answer);
+        let ran = spaces(&mock, &MOVE, "").expect(code);
+        let said = flat(&ran.stderr);
+        assert!(
+            said.contains("It is not known whether `demo` was moved"),
+            "{ran:#?}"
+        );
+        assert!(said.contains("openseat status --space demo"), "{ran:#?}");
+        assert_eq!(mock.calls("POST", ADOPT).len(), 1, "it is sent once");
+    }
+    // A machine reads the same.
+    let mock = moving_mock(None, ADOPT, there, || Some(Reply::Cut));
+    let ran = spaces(&mock, &[&MOVE[..], &["--json"]].concat(), "").expect(4);
+    let error_line = ran.stderr.lines().last().unwrap();
+    let shown: serde_json::Value = serde_json::from_str(error_line).unwrap();
+    let next = shown["error"]["next"].as_str().unwrap();
+    assert!(next.contains("Do not move it again"), "{ran:#?}");
+    assert!(shown["error"]["message"].is_string(), "{ran:#?}");
+    // A plain refusal is a plain refusal.
+    let mock = moving_mock(None, ADOPT, None, || {
+        error(ErrorCode::DeployInProgress, "A deployment is under way.")
+    });
+    let ran = spaces(&mock, &MOVE, "").expect(1);
+    assert!(!ran.stderr.contains("not known"), "{ran:#?}");
+    assert!(!ran.stderr.contains("openseat deploy --wait"), "{ran:#?}");
+}
+
+#[test]
+fn a_galaxys_space_is_offered_and_the_offer_withdrawn() {
+    use openseat_types::api::galaxies::{Offer, PutOffer};
+    let mock = Mock::start(|r| {
+        if r.is("GET", DEMO) {
+            return json(200, &owned_by(Some("analytics")));
+        }
+        if r.is("GET", "/api/v1/spaces/mine") {
+            return json(200, &owned_by(None));
+        }
+        if r.is("PUT", OFFER) {
+            let body: PutOffer = r.json();
+            let mut offer = the_offer();
+            offer["to_user"] = body.to_user.clone().into();
+            return match body.to_user.as_str() {
+                "bob" => json(200, &offer),
+                "eve" => Some(Reply::Cut),
+                _ => error(ErrorCode::ConflictRevision, "It is offered already."),
+            };
+        }
+        r.is("DELETE", OFFER).then_some(Reply::Empty(204))
+    });
+    let ran = spaces(&mock, &["offer", "demo", "--to", "bob"], "").expect(0);
+    let said = flat(&ran.stdout);
+    assert!(said.contains("Offered `demo` to `bob`"), "{ran:#?}");
+    assert!(said.contains("2026-12-31T12:00:00"), "{ran:#?}");
+    assert!(said.contains("openseat spaces accept demo"), "{ran:#?}");
+    assert!(said.contains("openseat spaces withdraw demo"), "{ran:#?}");
+    let ran = spaces(&mock, &["offer", "demo", "--to", "bob", "--json"], "").expect(0);
+    assert_eq!(ran.parse::<Offer>().to_user, "bob");
+    // A second offer: the first is withdrawn, not the command run again.
+    let ran = spaces(&mock, &["offer", "demo", "--to", "carol"], "").expect(1);
+    assert!(
+        ran.stderr.contains("openseat spaces withdraw demo"),
+        "{ran:#?}"
+    );
+    assert!(!ran.stderr.contains("run the command again"), "{ran:#?}");
+    let ran = spaces(&mock, &["offer", "demo", "--to", "eve"], "").expect(4);
+    assert!(
+        flat(&ran.stderr).contains("It is not known whether the offer was made"),
+        "{ran:#?}"
+    );
+
+    let ran = spaces(&mock, &["withdraw", "demo"], "").expect(0);
+    assert!(ran.stdout.contains("withdrawn"), "{ran:#?}");
+    let ran = spaces(&mock, &["withdraw", "demo", "--json"], "").expect(0);
+    let answer: serde_json::Value = ran.parse();
+    assert_eq!(answer, serde_json::json!({"withdrawn": "demo"}));
+    assert_eq!(mock.calls("DELETE", OFFER).len(), 2);
+    // Only a galaxy's space is offered.
+    for args in [&["offer", "mine", "--to", "bob"][..], &["withdraw", "mine"]] {
+        let ran = spaces(&mock, args, "").expect(2);
+        assert!(ran.stderr.contains("belongs to no galaxy"), "{ran:#?}");
+    }
+}
+
+#[test]
+fn the_offers_to_you_are_listed() {
+    let mock = moving_mock(None, ACCEPT, None, || None);
+    let ran = spaces(&mock, &["offers"], "").expect(0);
+    assert_eq!(
+        words_of(&ran.stdout, "SPACE"),
+        [
+            "SPACE",
+            "GALAXY",
+            "BY",
+            "UNTIL",
+            "SECRETS",
+            "INTEGRATIONS",
+            "RULES",
+            "GIT",
+            "SOURCE"
+        ]
+    );
+    let line = flat(ran.stdout.lines().nth(1).unwrap());
+    assert_eq!(
+        line,
+        "demo analytics go [31mwn 2026-12-31T12:00:00.000Z 2 1 0 yes"
+    );
+    let offers: serde_json::Value = spaces(&mock, &["offers", "--json"], "").expect(0).parse();
+    assert_eq!(offers, serde_json::json!([the_offer()]));
+    let ran = spaces(&Mock::start(|_| None), &["offers"], "").expect(1);
+    assert!(ran.stderr.contains("this Hub has no galaxies"), "{ran:#?}");
+}
+
+fn accepted() -> serde_json::Value {
+    serde_json::json!({
+        "space": owned_by(None),
+        "stays": {
+            "secret_count": 2, "secrets": ["API_KEY", "DB_URL"],
+            "attachments": [{"integration": "gh", "as": "viewer", "attached_by": "b\u{202e}ob",
+                "attached_at": "2026-12-24T12:00:00.000Z"}],
+            "has_source": true,
+            "source": {"integration": "gh", "repository": "acme/app", "ref": "main", "path": ".",
+                "set_by": "bob", "set_at": "2026-12-24T12:00:00.000Z", "follow": true},
+            "rules": [{"principal_kind": "group", "principal": "team", "role": "collaborator"}],
+        }
+    })
+}
+
+#[test]
+fn an_offer_is_accepted_after_its_counts_and_a_yes() {
+    let mock = moving_mock(Some("analytics"), ACCEPT, None, || json(200, &accepted()));
+    let ran = spaces(&mock, &["accept", "demo"], "").expect(2);
+    let said = flat(&ran.stderr);
+    for part in [
+        "`go [31mwn` offers you the space `demo` of the galaxy `analytics`",
+        "2 secrets, 1 integration, 0 access rules and a Git source",
+        "You own it then",
+        "Accept it? [y/N]",
+        "nothing was accepted",
+        "--yes",
+    ] {
+        assert!(said.contains(part), "{part}: {ran:#?}");
+    }
+    assert!(!ran.all().contains('\u{1b}'), "{ran:#?}");
+    assert!(mock.calls("POST", ACCEPT).is_empty());
+    let ran = spaces(&mock, &["accept", "demo"], "y\n").expect(0);
+    let said = flat(&ran.stdout);
+    for part in [
+        "You own `demo` now.",
+        "API_KEY, DB_URL",
+        "gh (viewer), attached by `b ob`",
+        "`acme/app` at `main`",
+        "followed with the account of `bob`",
+        "group team collaborator",
+    ] {
+        assert!(said.contains(part), "{part}: {ran:#?}");
+    }
+    let ran = spaces(&mock, &["accept", "demo", "--yes", "--json"], "").expect(0);
+    let answer: serde_json::Value = ran.parse();
+    assert_eq!(answer["stays"]["secrets"][0], "API_KEY");
+    assert!(ran.stderr.contains("2 secrets"), "{ran:#?}");
+    assert_eq!(mock.calls("POST", ACCEPT).len(), 2);
+
+    // What could not be read is not told as nothing.
+    let mock = moving_mock(Some("analytics"), ACCEPT, None, || {
+        json(200, &serde_json::json!({"stays": {"rules": []}}))
+    });
+    let ran = spaces(&mock, &["accept", "demo", "-y"], "").expect(0);
+    assert!(
+        words_of(&ran.stdout, "secrets:")
+            .join(" ")
+            .contains("not shown"),
+        "{ran:#?}"
+    );
+    assert!(ran.stdout.contains("You own `demo` now."), "{ran:#?}");
+
+    // No offer: nothing is asked and nothing is sent.
+    let ran = spaces(&mock, &["accept", "other", "-y"], "").expect(1);
+    assert!(ran.stderr.contains("offer.not_found"), "{ran:#?}");
+    assert!(ran.stderr.contains("openseat spaces offers"), "{ran:#?}");
+    assert!(mock.calls("POST", "/api/v1/spaces/other/accept").is_empty());
+}
+
+#[test]
+fn an_unclear_answer_to_accepting_is_looked_up() {
+    let mock = moving_mock(Some("analytics"), ACCEPT, None, || Some(Reply::Cut));
+    let ran = spaces(&mock, &["accept", "demo", "-y"], "").expect(4);
+    let said = flat(&ran.stderr);
+    assert!(
+        said.contains("`demo` belongs to `alice` now. Do not accept it again"),
+        "{ran:#?}"
+    );
+    // It came with things that were not shown.
+    assert!(
+        said.contains("openseat access show --space demo"),
+        "{ran:#?}"
+    );
+    let mock = moving_mock(Some("analytics"), ACCEPT, Some("analytics"), || {
+        Some(Reply::Cut)
+    });
+    let ran = spaces(&mock, &["accept", "demo", "-y"], "").expect(4);
+    assert!(
+        flat(&ran.stderr).contains("It is not known whether"),
+        "{ran:#?}"
+    );
+    // The space of a galaxy is not open to the account it is offered to: a
+    // refusal is clear, and a lost answer is not.
+    for (answer, code, known) in [
+        ((|| Some(Reply::Cut)) as Answer, 4, false),
+        (
+            || error(ErrorCode::OfferNotFound, "There is no offer."),
+            1,
+            true,
+        ),
+        (
+            || error(ErrorCode::DeployInProgress, "A deployment is under way."),
+            1,
+            true,
+        ),
+    ] {
+        let mock = Mock::start(move |r| {
+            if r.is("GET", "/api/v1/offers") {
+                return json(200, &[the_offer()]);
+            }
+            r.is("POST", ACCEPT).then(answer).flatten()
+        });
+        let ran = spaces(&mock, &["accept", "demo", "-y"], "").expect(code);
+        assert_eq!(!ran.stderr.contains("not known"), known, "{ran:#?}");
+        assert!(!ran.stderr.contains("openseat deploy --wait"), "{ran:#?}");
+    }
+}
+
+#[test]
+fn an_offer_is_declined() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/spaces/demo/decline").then(|| {
+            assert_eq!(r.body, b"{}");
+            Reply::Empty(204)
+        })
+    });
+    let ran = spaces(&mock, &["decline", "demo"], "").expect(0);
+    assert!(ran.stdout.contains("Declined"), "{ran:#?}");
+    let ran = spaces(&mock, &["decline", "demo", "--json"], "").expect(0);
+    let answer: serde_json::Value = ran.parse();
+    assert_eq!(answer, serde_json::json!({"declined": "demo"}));
+}
+
+#[test]
+fn the_bounds_of_a_galaxy_are_set_at_the_revision_read() {
+    use openseat_types::api::galaxies::PutBounds;
+    const BOUNDS: &str = "/api/v1/galaxies/analytics/bounds";
+    let mock = Mock::start(|r| {
+        if r.is("GET", "/api/v1/galaxies/analytics") {
+            return json(200, &a_galaxy("analytics", "Analytics", 3));
+        }
+        r.is("PUT", BOUNDS)
+            .then(|| {
+                let body: PutBounds = r.json();
+                let mut galaxy = a_galaxy("analytics", "Analytics", 4);
+                galaxy["bounds"]["volume_quota"] = body.volume_quota.unwrap_or(0).into();
+                json(200, &galaxy)
+            })
+            .flatten()
+    });
+    let bounds = |args: &[&str]| {
+        let home = Home::new();
+        let mut command = home.signed_in(&mock);
+        command.args(["admin", "galaxies", "bounds", "analytics"]);
+        run(command.args(args), "")
+    };
+    let ran = bounds(&["--volume-quota", "50GiB"]).expect(0);
+    assert!(
+        ran.stdout
+            .contains("storage:     50.0 GiB of at most 50.0 GiB"),
+        "{ran:#?}"
+    );
+    let ran = bounds(&["--max-spaces", "200", "--max-volumes", "0", "--json"]).expect(0);
+    assert_eq!(ran.parse::<Galaxy>().revision, 4);
+    let sent = mock.calls("PUT", BOUNDS);
+    assert_eq!(sent[0].header("if-match"), Some("3"));
+    let bodies: Vec<serde_json::Value> = sent.iter().map(Recorded::json).collect();
+    assert_eq!(
+        bodies,
+        [
+            serde_json::json!({"volume_quota": 53_687_091_200_u64}),
+            serde_json::json!({"max_spaces": 200, "max_volumes": 0}),
+        ]
+    );
+    let before = mock.requests().len();
+    let ran = bounds(&["--volume-quota", "50GB"]).expect(2);
+    assert!(ran.stderr.contains("is not a size"), "{ran:#?}");
+    bounds(&[]).expect(2);
+    bounds(&["--max-spaces", "-1"]).expect(2);
+    assert_eq!(mock.requests().len(), before, "nothing is sent");
+}
+
+#[test]
+fn rules_bound_to_the_galaxy_are_shown_apart_and_ended_by_name() {
+    use openseat_types::api::PrincipalKind;
+    use openseat_types::api::access::{Access, AccessRule, PrincipalRef, PutAccess};
+    let rule = |kind, name: &str| AccessRule {
+        principal_kind: kind,
+        principal: name.into(),
+        role: "collaborator".into(),
+    };
+    let (user, group) = (PrincipalKind::User, PrincipalKind::Group);
+    let mock = Mock::start(move |r| {
+        let mut access = Access {
+            visibility: Visibility::Private,
+            rules: vec![rule(group, "gpub")],
+            galaxy_bound: vec![rule(user, "gpub"), rule(user, "bob")],
+            every_space_roles: Vec::new(),
+            revision: 4,
+        };
+        if r.is("PUT", "/api/v1/spaces/demo/access") {
+            let body: PutAccess = r.json();
+            access.rules = body.rules;
+            for ended in body.end_bound {
+                access.galaxy_bound.retain(|b| {
+                    (b.principal_kind, &b.principal) != (ended.principal_kind, &ended.principal)
+                });
+            }
+        } else if !r.is("GET", "/api/v1/spaces/demo/access") {
+            return None;
+        }
+        json(200, &access)
+    });
+    let access = |args: &[&str]| {
+        let home = Home::new();
+        let mut command = home.signed_in(&mock);
+        run(command.arg("access").args(args).args(["-s", "demo"]), "")
+    };
+    let ran = access(&["show"]).expect(0);
+    let (own, bound) = ran.stdout.split_once("Bound to the galaxy").unwrap();
+    assert_eq!(words_of(own, "group"), ["group", "gpub", "collaborator"]);
+    assert!(!own.contains("bob"), "{ran:#?}");
+    assert!(
+        flat(bound).contains("user gpub collaborator user bob collaborator"),
+        "{ran:#?}"
+    );
+
+    let sent = || -> PutAccess {
+        let all = mock.calls("PUT", "/api/v1/spaces/demo/access");
+        all.last().unwrap().json()
+    };
+    let ran = access(&["revoke", "--user", "gpub"]).expect(0);
+    let ended = PrincipalRef {
+        principal_kind: user,
+        principal: "gpub".into(),
+    };
+    // The group of the same name keeps its rule, and `bob` his.
+    assert_eq!(sent().end_bound, [ended]);
+    assert_eq!(sent().rules, [rule(group, "gpub")]);
+    assert_eq!(
+        words_of(&ran.stdout, "user"),
+        ["user", "bob", "collaborator"]
+    );
+    access(&["revoke", "--group", "gpub"]).expect(0);
+    assert!(sent().rules.is_empty() && sent().end_bound.is_empty());
+    access(&["revoke", "--group", "bob"]).expect(2);
+    // Nothing else ends a bound rule in passing.
+    access(&["visibility", "all_users"]).expect(0);
+    assert!(sent().end_bound.is_empty());
+}

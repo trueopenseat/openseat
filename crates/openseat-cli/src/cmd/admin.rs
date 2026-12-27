@@ -50,6 +50,11 @@ enum AdminCommand {
         #[command(subcommand)]
         command: super::roles::RolesCommand,
     },
+    /// Galaxies: how much each may have.
+    Galaxies {
+        #[command(subcommand)]
+        command: super::galaxy::AdminGalaxiesCommand,
+    },
     /// Tokens of any user.
     Tokens {
         #[command(subcommand)]
@@ -386,9 +391,22 @@ pub(super) fn update<T: DeserializeOwned, B: Serialize>(
     revision: impl Fn(&T) -> i64,
     body: impl Fn(&T) -> Result<B>,
 ) -> Result<T> {
+    update_part(client, path, method, path, revision, body)
+}
+
+/// [`update`] of a part of the resource that is written at a path of its
+/// own.
+pub(super) fn update_part<T: DeserializeOwned, B: Serialize>(
+    client: &Client,
+    whole: &str,
+    method: Method,
+    path: &str,
+    revision: impl Fn(&T) -> i64,
+    body: impl Fn(&T) -> Result<B>,
+) -> Result<T> {
     let mut retried = false;
     loop {
-        let current: T = client.get(path)?;
+        let current: T = client.get(whole)?;
         match client.call(method, path, &body(&current)?, Some(revision(&current))) {
             Err(Failure::Api(e)) if e.code == ErrorCode::ConflictRevision && !retried => {
                 eprintln!("It was changed meanwhile; trying once more on its new revision.");
@@ -1844,6 +1862,7 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
         AdminCommand::Users { command } => users(ctx, command),
         AdminCommand::Groups { command } => groups(ctx, command),
         AdminCommand::Roles { command } => super::roles::run(ctx, command),
+        AdminCommand::Galaxies { command } => super::galaxy::admin(ctx, command),
         AdminCommand::Status => status(ctx),
         AdminCommand::Backends { command } => backends(ctx, command),
         AdminCommand::Integrations { command } => super::integrations::admin(ctx, *command),

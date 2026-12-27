@@ -6,7 +6,7 @@ use super::{Ctx, parse_word, prompt_secret, space_name, wait_change};
 use crate::bundle::human_size;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
-use openseat_types::api::access::{Access, AccessRule, PutAccess, access_path};
+use openseat_types::api::access::{Access, AccessRule, PrincipalRef, PutAccess, access_path};
 use openseat_types::api::changes::Change;
 use openseat_types::api::instances::{Instance, instances_path, restart_path};
 use openseat_types::api::logs::{
@@ -1253,7 +1253,8 @@ impl PrincipalArg {
 
 #[derive(clap::Subcommand)]
 enum AccessCommand {
-    /// Show the visibility and the rules.
+    /// Show the visibility and the rules; those that count only for members
+    /// of the galaxy that owns the space are apart.
     Show(SpaceArg),
     /// Set who may open the space: private, all_users or public.
     Visibility {
@@ -1282,11 +1283,13 @@ enum AccessCommand {
 }
 
 /// Reads the access, changes it and writes it back with the revision read.
+/// `change` is also given the rules bound to the galaxy, which stay unless
+/// the body ends them.
 /// On a conflict, reads again and tries once more.
 fn change_access(
     client: &Client,
     name: &SpaceName,
-    change: impl Fn(&mut PutAccess) -> Result<()>,
+    change: impl Fn(&mut PutAccess, &[AccessRule]) -> Result<()>,
 ) -> Result<Access> {
     let mut retried = false;
     loop {
@@ -1296,7 +1299,7 @@ fn change_access(
             rules: access.rules,
             end_bound: Vec::new(),
         };
-        change(&mut body)?;
+        change(&mut body, &access.galaxy_bound)?;
         match client.call(
             Method::Put,
             &access_path(name),
@@ -1312,18 +1315,36 @@ fn change_access(
     }
 }
 
-fn print_access(access: &Access) {
-    println!("visibility: {}", word(&access.visibility));
-    if access.rules.is_empty() {
-        println!("No rules; besides the visibility, only the owner has access.");
-        return;
-    }
-    let rows: Vec<_> = access
-        .rules
+pub(super) fn print_rules(rules: &[AccessRule]) {
+    let rows: Vec<_> = rules
         .iter()
         .map(|r| vec![word(&r.principal_kind), r.principal.clone(), r.role.clone()])
         .collect();
     table(&["KIND", "NAME", "ROLE"], &rows);
+}
+
+fn print_access(access: &Access) {
+    println!("visibility: {}", word(&access.visibility));
+    if access.rules.is_empty() {
+        println!(
+            "No rules{}; besides the visibility, only the owner has access, or the members of \
+             the galaxy that owns the space.",
+            if access.galaxy_bound.is_empty() {
+                ""
+            } else {
+                " of its own"
+            }
+        );
+    } else {
+        print_rules(&access.rules);
+    }
+    if !access.galaxy_bound.is_empty() {
+        println!(
+            "\nBound to the galaxy that owns the space; each counts only while whom it names is \
+             a member there:"
+        );
+        print_rules(&access.galaxy_bound);
+    }
 }
 
 pub fn access(ctx: &Ctx, args: AccessArgs) -> Result<()> {
@@ -1334,7 +1355,7 @@ pub fn access(ctx: &Ctx, args: AccessArgs) -> Result<()> {
         }
         AccessCommand::Visibility { visibility, space } => {
             let name = space.name()?;
-            change_access(&ctx.client()?, &name, |body| {
+            change_access(&ctx.client()?, &name, |body, _| {
                 body.visibility = visibility;
                 Ok(())
             })?
@@ -1346,7 +1367,7 @@ pub fn access(ctx: &Ctx, args: AccessArgs) -> Result<()> {
         } => {
             let name = space.name()?;
             let (kind, who) = principal.principal();
-            change_access(&ctx.client()?, &name, |body| {
+            change_access(&ctx.client()?, &name, |body, _| {
                 // At most one rule for a principal.
                 body.rules
                     .retain(|r| !(r.principal_kind == kind && r.principal == who));
@@ -1361,11 +1382,16 @@ pub fn access(ctx: &Ctx, args: AccessArgs) -> Result<()> {
         AccessCommand::Revoke { principal, space } => {
             let name = space.name()?;
             let (kind, who) = principal.principal();
-            change_access(&ctx.client()?, &name, |body| {
+            change_access(&ctx.client()?, &name, |body, bound| {
+                let of_them = |r: &AccessRule| r.principal_kind == kind && r.principal == who;
                 let before = body.rules.len();
-                body.rules
-                    .retain(|r| !(r.principal_kind == kind && r.principal == who));
-                if body.rules.len() == before {
+                body.rules.retain(|r| !of_them(r));
+                if bound.iter().any(of_them) {
+                    body.end_bound.push(PrincipalRef {
+                        principal_kind: kind,
+                        principal: who.clone(),
+                    });
+                } else if body.rules.len() == before {
                     return Err(Failure::usage(format!(
                         "there is no rule for the {} `{who}`; see `openseat access show`",
                         word(&kind)
