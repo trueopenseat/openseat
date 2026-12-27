@@ -62,16 +62,47 @@ pub enum Dash {
     Review,
 }
 
-/// A route whose need follows its target: the need of that case takes the
-/// place of the row's need once the handler knows the case. A case of a row
-/// whose need is a space permission, with an owner's act for its need, comes
-/// in addition to the row's need (the owner's change of the space's own
-/// access); any other case takes the place of it.
+/// A route whose need follows its target: the need of a case is asked once the
+/// handler knows that the case applies.
 #[derive(Debug)]
 pub struct Case {
     pub name: &'static str,
     pub need: Need,
+    /// Asked beside the row's need, which stands (who switches the space's
+    /// access to its own state may also change its settings). Otherwise the
+    /// case takes the place of the row's need.
+    pub beside: bool,
 }
+
+impl Case {
+    /// A case that takes the place of the row's need.
+    const fn of(name: &'static str, need: Need) -> Case {
+        Case {
+            name,
+            need,
+            beside: false,
+        }
+    }
+
+    /// A case that is asked beside the row's need.
+    const fn beside(name: &'static str, need: Need) -> Case {
+        Case {
+            name,
+            need,
+            beside: true,
+        }
+    }
+}
+
+/// The access of a space to its own state, switched by the account that owns
+/// the space.
+pub const SELF_ACCESS: &str = "self access";
+/// The same for a galaxy's space, by who manages its access (GX-72).
+pub const SELF_ACCESS_IN_A_GALAXY: &str = "self access of a galaxy's space";
+
+/// A new space of a galaxy that is not `private`, by who will manage its
+/// access.
+pub const OPEN_IN_A_GALAXY: &str = "a new space that is not private";
 
 #[derive(Debug)]
 pub struct Row {
@@ -110,7 +141,7 @@ macro_rules! row {
             name: stringify!($route),
             route: $route,
             need: $need,
-            cases: $cases,
+            cases: const { $cases },
             also: $also,
             dashboard: $dash,
         }
@@ -227,6 +258,36 @@ pub fn table() -> &'static [Row] {
             Need::Galaxy(Perm::GalaxyEventsRead),
             Dash::Read
         ),
+        row!(
+            t_galaxies::PUT_BOUNDS,
+            Need::Server(Perm::ServerGalaxiesManage),
+            Dash::Review
+        ),
+        row!(
+            t_galaxies::SPACES,
+            Need::Galaxy(Perm::GalaxyOpen),
+            Dash::Read
+        ),
+        row!(t_galaxies::CREATE_SPACE, Need::Galaxy(Perm::GalaxySpacesCreate), Dash::Review, cases: &[Case::beside(OPEN_IN_A_GALAXY, Need::Space(Perm::SpaceAccessManage))], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        // The space is not in the galaxy yet: `Caller::space_to_adopt`.
+        row!(t_galaxies::ADOPT, Need::GalaxySpace(Perm::GalaxySpacesCreate, Perm::SpaceDelete), Dash::Review, also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(
+            t_galaxies::PUT_OFFER,
+            Need::GalaxySpace(Perm::GalaxySpacesTransfer, Perm::SpaceOpen),
+            Dash::Review
+        ),
+        row!(
+            t_galaxies::DELETE_OFFER,
+            Need::GalaxySpace(Perm::GalaxySpacesTransfer, Perm::SpaceOpen),
+            Dash::Review
+        ),
+        row!(
+            t_galaxies::OFFERS,
+            Need::Account(Perm::AccountRead),
+            Dash::Read
+        ),
+        row!(t_galaxies::ACCEPT, Need::Offered, Dash::Review, also: &[Perm::SpaceSettingsRead, Perm::SpaceAccessRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_galaxies::DECLINE, Need::Offered, Dash::Review),
         row!(t_mail::ME, Need::Account(Perm::AccountEdit), Dash::Review),
         row!(
             t_integrations::DISCONNECT_MINE,
@@ -246,7 +307,7 @@ pub fn table() -> &'static [Row] {
             Need::Space(Perm::SpaceSettingsRead),
             Dash::Read
         ),
-        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case { name: "self access", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case::beside(SELF_ACCESS, Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::beside(SELF_ACCESS_IN_A_GALAXY, Need::Space(Perm::SpaceAccessManage))], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(t_spaces::DELETE, Need::Space(Perm::SpaceDelete), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(
             t_bundles::UPLOAD,
@@ -637,12 +698,12 @@ pub fn table() -> &'static [Row] {
             Need::Server(Perm::ServerContentTypesManage),
             Dash::Review
         ),
-        row!(t_tokens::LIST, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
-        row!(t_tokens::GET, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
-        row!(t_tokens::CREATE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
-        row!(t_tokens::DELETE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
-        row!(t_hub::ATTACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case { name: "personal", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }, Case { name: "service", need: Need::Server(Perm::ServerIntegrationsManage) }]),
-        row!(t_hub::DETACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case { name: "personal", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }, Case { name: "service", need: Need::OwnerOrServer { space: Perm::SpaceDeploy, server: Perm::ServerIntegrationsManage } }]),
+        row!(t_tokens::LIST, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case::of("another account's", Need::Server(Perm::ServerTokensManage))]),
+        row!(t_tokens::GET, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case::of("another account's", Need::Server(Perm::ServerTokensManage))]),
+        row!(t_tokens::CREATE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case::of("another account's", Need::Server(Perm::ServerTokensManage))]),
+        row!(t_tokens::DELETE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case::of("another account's", Need::Server(Perm::ServerTokensManage))]),
+        row!(t_hub::ATTACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case::of("personal", Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::of("service", Need::Server(Perm::ServerIntegrationsManage))]),
+        row!(t_hub::DETACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case::of("personal", Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::of("service", Need::OwnerOrServer { space: Perm::SpaceDeploy, server: Perm::ServerIntegrationsManage })]),
         row!(
             t_hub::APPROVE,
             Need::OwnerPerson {
@@ -650,7 +711,7 @@ pub fn table() -> &'static [Row] {
             },
             Dash::Review
         ),
-        row!(t_runs::CANCEL, Need::Space(Perm::SpaceOpen), Dash::Act, cases: &[Case { name: "a deployment's run", need: Need::Space(Perm::SpaceDeploy) }, Case { name: "another run", need: Need::Space(Perm::SpaceRunsStart) }], also: &[Perm::SpaceOutputsRead]),
+        row!(t_runs::CANCEL, Need::Space(Perm::SpaceOpen), Dash::Act, cases: &[Case::of("a deployment's run", Need::Space(Perm::SpaceDeploy)), Case::of("another run", Need::Space(Perm::SpaceRunsStart))], also: &[Perm::SpaceOutputsRead]),
     ]
 }
 
@@ -734,10 +795,11 @@ mod tests {
     fn every_read_row_and_every_row_of_a_read_permission_is_a_get() {
         for row in table() {
             let reads = row.dashboard == Dash::Read
-                || needs(row)
-                    .into_iter()
-                    .flat_map(perms_of)
-                    .any(|p| p.class() == Class::Read);
+                // Of a need that asks two permissions, one that changes makes
+                // it a change.
+                || needs(row).into_iter().map(perms_of).any(|perms| {
+                    !perms.is_empty() && perms.iter().all(|p| p.class() == Class::Read)
+                });
             // The one exception: a POST that reads the files it is sent and
             // stores nothing.
             if row.route == types::content_types::DETECT {
@@ -841,13 +903,62 @@ mod tests {
             .iter()
             .filter(|r| !r.cases.is_empty() && oracle::ADDED.contains(&r.route))
             .collect();
-        assert_eq!(added.len(), 1);
-        let [case] = added[0].cases else {
-            panic!("{} has {} cases", added[0].name, added[0].cases.len());
-        };
-        assert_eq!(added[0].route, openseat_types::api::tokens::GET);
-        assert_eq!(case.name, "another account's");
-        assert!(matches!(case.need, Need::Server(Perm::ServerTokensManage)));
+        let added: Vec<(Route, &str, Need)> = added
+            .iter()
+            .flat_map(|row| row.cases.iter().map(|case| (row.route, case)))
+            .map(|(route, case)| (route, case.name, case.need))
+            .collect();
+        let want = [
+            (
+                types::tokens::GET,
+                "another account's",
+                Need::Server(Perm::ServerTokensManage),
+            ),
+            (
+                types::galaxies::CREATE_SPACE,
+                OPEN_IN_A_GALAXY,
+                Need::Space(Perm::SpaceAccessManage),
+            ),
+        ];
+        assert_eq!(added.len(), want.len());
+        for case in want {
+            assert!(added.contains(&case), "{case:?}");
+        }
+    }
+
+    /// The cases that are asked beside the need of their row. Every other
+    /// case takes the row's place: one that lost its `beside` would open the
+    /// route to who meets the case and not the row.
+    #[test]
+    fn the_cases_beside_their_row_are_these() {
+        let beside: Vec<(Route, &str, Need)> = table()
+            .iter()
+            .flat_map(|row| row.cases.iter().map(move |case| (row.route, case)))
+            .filter(|(_, case)| case.beside)
+            .map(|(route, case)| (route, case.name, case.need))
+            .collect();
+        assert_eq!(
+            beside,
+            [
+                (
+                    types::galaxies::CREATE_SPACE,
+                    OPEN_IN_A_GALAXY,
+                    Need::Space(Perm::SpaceAccessManage)
+                ),
+                (
+                    types::spaces::UPDATE,
+                    SELF_ACCESS,
+                    Need::OwnerPerson {
+                        scope: Perm::SpaceDeploy
+                    }
+                ),
+                (
+                    types::spaces::UPDATE,
+                    SELF_ACCESS_IN_A_GALAXY,
+                    Need::Space(Perm::SpaceAccessManage)
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -875,6 +986,12 @@ mod tests {
         let oracle_rows = oracle::rows();
         for row in table().iter().filter(old) {
             for case in row.cases {
+                // The oracle knows personal spaces only.
+                if case.name == SELF_ACCESS_IN_A_GALAXY {
+                    assert_eq!(row.route, types::spaces::UPDATE);
+                    assert_eq!(case.need, Need::Space(Perm::SpaceAccessManage));
+                    continue;
+                }
                 let found = oracle_rows
                     .iter()
                     .find(|o| o.route == row.route && o.case == case.name)
@@ -904,6 +1021,21 @@ mod tests {
             (types::spaces::CREATE, &[ServerStatusRead]),
             (types::spaces::UPDATE, &[SpaceLogsRead, ServerStatusRead]),
             (types::spaces::DELETE, &[ServerStatusRead]),
+            (
+                types::galaxies::CREATE_SPACE,
+                &[SpaceLogsRead, ServerStatusRead],
+            ),
+            (types::galaxies::ADOPT, &[SpaceLogsRead, ServerStatusRead]),
+            // What came with a space, as far as the credential reads it.
+            (
+                types::galaxies::ACCEPT,
+                &[
+                    SpaceSettingsRead,
+                    SpaceAccessRead,
+                    SpaceLogsRead,
+                    ServerStatusRead,
+                ],
+            ),
             (types::instances::LIST, &[ServerStatusRead]),
             (types::content_types::LIST, &[ServerStatusRead]),
             (types::integrations::LIST, &[ServerIntegrationsManage]),

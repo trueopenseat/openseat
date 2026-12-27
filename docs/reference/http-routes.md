@@ -102,6 +102,8 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | POST | `/api/v1/spaces/{name}/notify/rotate` |  |
 | POST | `/api/v1/spaces/{name}/notify/test` |  |
 | DELETE | `/api/v1/spaces/{name}/notify` |  |
+| POST | `/api/v1/spaces/{name}/accept` |  |
+| POST | `/api/v1/spaces/{name}/decline` |  |
 
 ## deployments
 
@@ -228,5 +230,17 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | PUT | `/api/v1/galaxies/{galaxy}/members/{kind}/{name}` | yes |
 | DELETE | `/api/v1/galaxies/{galaxy}/members/{kind}/{name}` | yes |
 | GET | `/api/v1/galaxies/{galaxy}/events` |  |
+| PUT | `/api/v1/galaxies/{galaxy}/bounds` | yes |
+| GET | `/api/v1/galaxies/{galaxy}/spaces` |  |
+| POST | `/api/v1/galaxies/{galaxy}/spaces` |  |
+| POST | `/api/v1/galaxies/{galaxy}/spaces/{space}/adopt` |  |
+| PUT | `/api/v1/galaxies/{galaxy}/spaces/{space}/offer` |  |
+| DELETE | `/api/v1/galaxies/{galaxy}/spaces/{space}/offer` |  |
+
+## offers
+
+| Method | Path | If-Match |
+| --- | --- | --- |
+| GET | `/api/v1/offers` |  |
 
 The request and response types of these routes are in [the source](../../crates/openseat-types/src/api/). On the documentation website they are also in the Rust API page, made by rustdoc.

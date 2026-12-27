@@ -32,7 +32,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The galaxy as the API shows it to who holds `held` there.
-async fn galaxy_out(app: &App, galaxy: model::Galaxy, held: PermSet) -> ApiResult<Galaxy> {
+pub(super) async fn galaxy_out(
+    app: &App,
+    galaxy: model::Galaxy,
+    held: PermSet,
+) -> ApiResult<Galaxy> {
     let counts = app.store.galaxy_counts(galaxy.id).await?;
     Ok(Galaxy {
         id: galaxy.id,
@@ -308,10 +312,21 @@ fn first_id_at(at: Millis) -> Option<EventId> {
         .ok()
 }
 
-/// Whether the event is of the galaxy. It is asked of the galaxy's id, which
-/// no other ever has, and not of its name.
+/// Whether the event is of the galaxy: its own, or that a space moved in or
+/// out. It is asked of the galaxy's id, which no other ever has, and not of
+/// its name.
 fn is_of(event: &Event, galaxy: &str) -> bool {
-    event.detail.get("galaxy_id").and_then(|id| id.as_str()) == Some(galaxy)
+    let detail = &event.detail;
+    let moved = event.kind == "space.owner_changed";
+    let named = [
+        Some(&detail["galaxy_id"]),
+        moved.then(|| &detail["from"]["id"]),
+        moved.then(|| &detail["to"]["id"]),
+    ];
+    named
+        .into_iter()
+        .flatten()
+        .any(|id| id.as_str() == Some(galaxy))
 }
 
 /// `GET /galaxies/{galaxy}/events`: the events of this galaxy, which the path

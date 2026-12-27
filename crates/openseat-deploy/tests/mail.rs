@@ -524,6 +524,7 @@ fn clone_host(hub: &Hub) -> Host {
         dispatch: hub.host.dispatch.clone(),
         allow_public: hub.host.allow_public,
         visibility_check: hub.host.visibility_check.clone(),
+        deploy_check: hub.host.deploy_check.clone(),
     }
 }
 

@@ -285,7 +285,7 @@ const DROP_LEASE: &str = "UPDATE leases SET expires_at = ?4, updated_at = ?4,
     WHERE name = ?1 AND holder = ?2 AND fencing = ?3 AND expires_at > ?4";
 
 /// The host's clock, in ms.
-pub(super) fn now_ms() -> Millis {
+pub(crate) fn now_ms() -> Millis {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {

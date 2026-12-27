@@ -39,6 +39,8 @@ mod variants;
 mod volumes;
 
 pub use events::EventWriter;
+#[cfg(feature = "postgres")]
+pub(crate) use members::now_ms;
 pub use remote::RemoteFacts;
 pub use safeguards::SafeguardFacts;
 #[cfg(feature = "testing")]

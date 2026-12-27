@@ -1754,7 +1754,7 @@ async fn deploy_page(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
     use openseat_deploy::approval::{self, Part};
-    use openseat_store::repo::SpaceRepo;
+    use openseat_store::repo::{AccessRepo, SpaceRepo};
     let types = types_dir::new();
     std::fs::write(types.path().join("page.star"), PAGE_STAR).unwrap();
     let f = fixture_in(&format!(
@@ -1826,6 +1826,15 @@ async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
     f.app.hub_sockets.release(&unit);
 
     // A collaborator's deployment of a project file that adds a variant.
+    // The deployer asks for the role again once it has the space.
+    let rule = model::AccessRule {
+        created_at: now(),
+        space_id: space.id,
+        principal: model::Principal::User(f.other),
+        role: model::SpaceRole::Collaborator,
+        galaxy_bound: false,
+    };
+    f.app.store.put_access_rule(&rule).await.unwrap();
     let apac = "\n[variants.apac]\nparams = { region = \"APAC\" }\n";
     deploy_page(&f, space.id, f.other, false, apac).await;
     let deployed = f.app.store.space(space.id).await.unwrap().unwrap();
@@ -2435,9 +2444,13 @@ async fn no_consent_and_no_token_for_a_galaxys_space() {
     newer::insert_galaxy(store, analytics, "analytics")
         .await
         .unwrap();
-    for (owner, galaxy) in [
-        (Owner::Galaxy(analytics), Some(analytics)),
-        (Owner::Unknown, None),
+    for (owner, galaxy, why) in [
+        (
+            Owner::Galaxy(analytics),
+            Some(analytics),
+            "belongs to a galaxy",
+        ),
+        (Owner::Unknown, None, "an owner that this node cannot read"),
     ] {
         store.delete_grant(grant.id).await.unwrap();
         newer::write_owners(store, space.id, None, galaxy)
@@ -2459,7 +2472,7 @@ async fn no_consent_and_no_token_for_a_galaxys_space() {
             let what = format!("{owner:?} {path} {form:?}");
             let (status, body) = as_admin_in_a_browser(&f, path, form).await;
             assert_eq!(status, 503, "{what}: {body}");
-            assert!(body.contains("belongs to a galaxy"), "{what}: {body}");
+            assert!(body.contains(why), "{what}: {body}");
             assert!(!body.contains("value=\"agree\""), "{what}: {body}");
         }
         // Whatever its unit asks: a token, or the state of the space.

@@ -49,8 +49,9 @@ pub(super) async fn access_out(
         };
         // A rule whose user or group went away meanwhile grants nothing.
         if let Some(principal) = principal {
-            // A rule bound to a galaxy gives nothing in this release, so it
-            // is shown apart from those that do.
+            // A rule bound to a galaxy counts while its account is a member
+            // of the galaxy (DL-12). It is shown apart: a list that is saved
+            // without it keeps it.
             let list = if rule.galaxy_bound {
                 &mut galaxy_bound
             } else {
@@ -105,6 +106,34 @@ pub async fn put(
     put_noting(&app, &caller, &name, revision, body, &[]).await
 }
 
+/// The user or group with this name.
+async fn principal_named(
+    app: &App,
+    kind: PrincipalKind,
+    name: &str,
+) -> ApiResult<Option<Principal>> {
+    Ok(match kind {
+        PrincipalKind::User => {
+            let user = app.store.user_by_name(name).await?;
+            user.map(|user| Principal::User(user.id))
+        }
+        PrincipalKind::Group => {
+            let group = app.store.group_by_name(name).await?;
+            group.map(|group| Principal::Group(group.id))
+        }
+    })
+}
+
+fn no_principal(kind: PrincipalKind, name: &str) -> super::ApiError {
+    invalid(format!(
+        "There is no {} `{name}`; a rule names an existing user or group.",
+        match kind {
+            PrincipalKind::User => "user",
+            PrincipalKind::Group => "group",
+        }
+    ))
+}
+
 fn principal_id(principal: &Principal) -> String {
     match principal {
         Principal::User(id) => id.to_string(),
@@ -126,13 +155,6 @@ pub async fn put_noting(
     noted: &[super::reviews::Noted],
 ) -> ApiResult<Response> {
     let granted = caller.space(app, name).await?;
-    // GX2: C4 ends a rule bound to a galaxy. Until then no space has one, and
-    // the request is not answered as if it had been done.
-    if !body.end_bound.is_empty() {
-        return Err(invalid(
-            "This release cannot end a rule bound to a galaxy.".to_owned(),
-        ));
-    }
     // Before any check: each reads the space, and a revision ahead of it
     // would be written on once a writer they did not see reached it.
     if granted.space.revision != revision {
@@ -146,18 +168,7 @@ pub async fn put_noting(
         .await?;
     let mut rules = Vec::with_capacity(body.rules.len());
     for rule in &body.rules {
-        let principal = match rule.principal_kind {
-            PrincipalKind::User => app
-                .store
-                .user_by_name(&rule.principal)
-                .await?
-                .map(|u| Principal::User(u.id)),
-            PrincipalKind::Group => app
-                .store
-                .group_by_name(&rule.principal)
-                .await?
-                .map(|g| Principal::Group(g.id)),
-        };
+        let principal = principal_named(app, rule.principal_kind, &rule.principal).await?;
         if let Some(n) = noted
             .iter()
             .find(|n| n.kind == rule.principal_kind && n.name == rule.principal)
@@ -169,18 +180,15 @@ pub async fn put_noting(
             )
             .into());
         }
-        let Some(principal) = principal else {
-            return Err(invalid(format!(
-                "There is no {} `{}`; a rule names an existing user or group.",
-                if rule.principal_kind == PrincipalKind::User {
-                    "user"
-                } else {
-                    "group"
-                },
-                rule.principal
-            )));
-        };
+        let principal =
+            principal.ok_or_else(|| no_principal(rule.principal_kind, &rule.principal))?;
         rules.push((principal, space_named(app, &rule.role)?));
+    }
+    let mut end_bound = Vec::with_capacity(body.end_bound.len());
+    for ended in &body.end_bound {
+        let principal = principal_named(app, ended.principal_kind, &ended.principal).await?;
+        end_bound
+            .push(principal.ok_or_else(|| no_principal(ended.principal_kind, &ended.principal))?);
     }
     let space = app
         .auth
@@ -190,7 +198,7 @@ pub async fn put_noting(
             revision,
             body.visibility,
             &rules,
-            &[],
+            &end_bound,
         )
         .await?;
     app.space_changed(&space);

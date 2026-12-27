@@ -308,10 +308,10 @@ impl SqliteStore {
             "DELETE FROM grants WHERE user_id = ?",
             "DELETE FROM connections WHERE user_id = ?",
             "DELETE FROM sources WHERE set_by = ?",
-            "DELETE FROM space_offers WHERE to_user = ?",
         ] {
             execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
         }
+        super::galaxies::end_offers_of(&mut tx, &id).await?;
         let ownerless = super::galaxies::leave_galaxies(&mut tx, "user", &id).await?;
         // Fails, and undoes the above, while a space, deployment, change or
         // run refers to the account.

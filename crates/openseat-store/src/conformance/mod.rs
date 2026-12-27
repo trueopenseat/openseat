@@ -73,6 +73,15 @@ pub struct Expectations {
     pub several_members: bool,
 }
 
+/// The events of a move of the space.
+pub fn move_events(space: SpaceId) -> crate::model::MoveEvents {
+    let of = |kind: &str| openseat_types::event::Event::new(kind, T0).space(space);
+    crate::model::MoveEvents {
+        moved: of("space.owner_changed"),
+        suspended: of("notify.suspended"),
+    }
+}
+
 /// Boxes a case's future, made in this function's frame.
 #[inline(never)]
 fn boxed<'a, S, C, Fut>(case: C, store: &'a S) -> std::pin::Pin<Box<Fut>>

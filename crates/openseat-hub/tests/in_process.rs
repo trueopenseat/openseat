@@ -213,6 +213,7 @@ fn concrete(template: &str) -> String {
         .replace("{value}", "an-alias")
         .replace("{integration}", "nothing-here")
         .replace("{galaxy}", "nothing-here")
+        .replace("{space}", "nothing-here")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -230,8 +231,9 @@ async fn every_route_of_the_api_is_mounted() {
     // came after: the confirmation of a second node, the dashboard's
     // later reads, hooks and notifications, and the discovery of an
     // integration, the one token shown with what it gives, the list of
-    // uploaded programs, and the nine of galaxies. The list is `ROUTES`.
-    assert_eq!(ROUTES.len(), 130);
+    // uploaded programs, the nine of galaxies and the nine of their
+    // spaces. The list is `ROUTES`.
+    assert_eq!(ROUTES.len(), 139);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];
@@ -265,12 +267,17 @@ async fn every_route_of_the_api_is_mounted() {
             route.path
         );
         // A `404` here is a handler saying that the made-up space, user,
-        // deployment or integration does not exist, in the API's own shape.
+        // deployment, integration or offer does not exist, in the API's own shape.
         if answer.status == StatusCode::NOT_FOUND {
             assert!(
                 matches!(
                     answer.error.as_deref(),
-                    Some("request.not_found" | "integration.not_found" | "galaxy.not_found")
+                    Some(
+                        "request.not_found"
+                            | "integration.not_found"
+                            | "galaxy.not_found"
+                            | "offer.not_found"
+                    )
                 ),
                 "{} {}",
                 route.method,

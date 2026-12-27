@@ -3570,6 +3570,20 @@ async fn an_offer_ends() {
 }
 
 #[tokio::test]
+async fn self_access_ends_with_a_move() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::self_access_ends_with_a_move(&store)).await;
+}
+
+#[tokio::test]
+async fn an_offer_ends_with_its_maker() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    Box::pin(conformance::galaxies::an_offer_ends_with_its_maker(&store)).await;
+}
+
+#[tokio::test]
 async fn offers_and_mounts_go_with_their_account_or_space() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

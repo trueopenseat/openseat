@@ -3460,6 +3460,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
             dispatch,
             allow_public,
             visibility_check,
+            deploy_check,
         } = host;
         drop(store);
         let mut opened = None;
@@ -3488,6 +3489,7 @@ fn stopped_at_with(stop: Stop, restart: Restart) -> bool {
             dispatch,
             allow_public,
             visibility_check,
+            deploy_check,
         };
         // What waited is let go: the next Hub's calls go through.
         for op in [
