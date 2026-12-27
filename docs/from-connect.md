@@ -32,6 +32,7 @@ release is for evaluation, not for production.
 | App mode | Content type | Always stated in the project file. |
 | Process | Instance | One running process of a version. |
 | Publisher, viewer, administrator | The roles `publisher`, `viewer`, `admin` | Six roles are seeded and map as before. An administrator may change what `publisher` and `viewer` (and `collaborator`) hold and add more roles, which Connect cannot. Connect's user API has three names only: an account is `administrator` when it holds `admin`, `publisher` when it may create spaces, and `viewer` otherwise, whatever the name of its role here. |
+| A person owns each content item | An account or a [galaxy](./galaxies.md) owns a space | A galaxy is a team that owns spaces. Connect has nothing like it: see [Spaces of a galaxy](#spaces-of-a-galaxy). |
 | Collaborator, owner, viewer of a content item | The space roles `collaborator`, `owner`, `viewer` | Set with `openseat access grant`. These too are seeded and map as before. |
 | Access: "Anyone - no login required", "All users - login required", "Specific users or groups" | Visibility `public`, `all_users`, `private` with rules | Set with `openseat access visibility` and `openseat access grant`. |
 | API key | Token | Created with `openseat tokens create`. A token has scopes and expires. For Connect's clients, a token of Connect's form (below). |
@@ -420,6 +421,27 @@ that is reserved or holds no letter or digit, gives a name `content-` and
 six random characters. The space's name is in its page and in
 `openseat status`; publish again through the same client and it reaches
 the same space.
+
+### Spaces of a galaxy
+
+Connect's clients do not know [galaxies](./galaxies.md):
+
+*   They create content as spaces of the account whose key they use, never in
+    a galaxy. Publish once, and move the space with `openseat spaces move
+    <space> --to-galaxy <galaxy>`.
+*   After the move, a client that names the content by its GUID still reaches
+    the space, for whoever may deploy to it. The lookups by name, by number
+    and of the whole list (`v1/content?name=`, `/applications`) find only what
+    the account itself owns, so they no longer show the space, and a client
+    that uses them makes another one. Look at the space name that the client
+    prints, or publish with `openseat deploy`.
+*   In the answers `owner_guid` and `owner_username` are empty for a galaxy's
+    space.
+*   The name that the client gave is unique for each owner, and a galaxy is one
+    owner. A space cannot move to an owner that has another space of the same
+    client name (`space.external_name_taken`).
+
+### Tokens for one space
 
 A token for one space (`--space <name>`) creates content only when the
 name made is exactly that space's name, and changes nothing else.

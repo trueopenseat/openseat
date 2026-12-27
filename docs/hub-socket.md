@@ -67,7 +67,10 @@ as the Hub's own user, so the socket's directory separates nothing.
 
 **Self-access** is off by default. The owner switches it on with
 `openseat settings -s <space> --self-access on`, with a recent sign-in.
-A bundle cannot switch it on.
+In a space that a [galaxy](./galaxies.md) owns, whoever holds
+`space.access.manage` there does it, such as an `admin` of the galaxy. A
+bundle cannot switch it on, and a space that gets another owner has it off
+again.
 
 Through the API it is `self_access` in `PATCH /api/v1/spaces/{name}`,
 which takes the revision the caller read in `If-Match`. The title and the
@@ -88,7 +91,8 @@ this is what limits any run: the space's `concurrency` (with the default
 run side by side, each a unit of its own with its own CPU and memory
 limits), the run time limit, and the request limit of the socket (10 a
 second). A run started this way is
-recorded with the trigger `self` and counts as started by the owner. A
+recorded with the trigger `self` and counts as started by the owner; in a
+galaxy's space it names no account (`requested_by` is `null`). A
 space that keeps itself running needs `concurrency = "skip"` or
 `"queue"` and its owner's attention; switching self-access off stops it
 from starting more.
@@ -122,9 +126,9 @@ it out.
 
 | Attached as | The Hub checks | It hands out |
 | --- | --- | --- |
-| `viewer` | The identity token is genuine and names this space; its content session and the sign-in session behind it are going; the viewer's account is enabled and may open the space; the viewer has a working connection; the viewer agreed for this space, and the account, the scopes and the space's owner are those they agreed for. | The viewer's token. |
+| `viewer` | The identity token is genuine and names this space; its content session and the sign-in session behind it are going; the viewer's account is enabled and may open the space; the viewer has a working connection; the viewer agreed for this space, and the account, the scopes and the space's owner are those they agreed for; for a galaxy's space also the members and the roles of the galaxy (see [below](#in-a-galaxys-space)). | The viewer's token. |
 | `service` | The integration is of kind `service`. | The integration's own token, from the client-credentials flow, kept in memory only. |
-| `owner` | The space is a script or a document; the owner attached it; the owner's account is enabled; the space's state is one the owner put in place or approved, no deployment is under way, and every run of the space was made from that state (see [the owner's approval](#the-owners-approval)); the owner has a working connection. | The owner's token. |
+| `owner` | An account owns the space, not a galaxy; the space is a script or a document; the owner attached it; the owner's account is enabled; the space's state is one the owner put in place or approved, no deployment is under way, and every run of the space was made from that state (see [the owner's approval](#the-owners-approval)); the owner has a working connection. | The owner's token. |
 
 A refusal is an error body as the API gives it. For
 `integration.not_connected`, `integration.reconnect_needed` and
@@ -233,6 +237,19 @@ openseat integrations attached team-repos
 openseat integrations detach team-repos github
 ```
 
+In a space that a galaxy owns there is no owner in person:
+
+*   `viewer`: whoever holds `space.deploy` there attaches and detaches it,
+    such as the maker of the space or an `admin` of the galaxy. They control
+    the program that asks for the viewers' tokens, and the consent page says
+    so.
+*   `service`: whoever holds `server.integrations.manage` attaches and
+    detaches it, such as an administrator. Nobody of the galaxy detaches it.
+*   `owner`: refused with
+    [`space.galaxy_owned`](./troubleshooting.md#spacegalaxy_owned), for a
+    galaxy has no account at a service. A space moves into a galaxy only
+    after such an integration was detached (`galaxy.owner_attachment`).
+
 The space's owner may detach any integration from it, one attached as
 `service` included; a holder of `server.integrations.manage` may detach a
 `service` one.
@@ -249,7 +266,8 @@ the socket.
 The first time an application asks for a viewer's token, the viewer is
 sent to the consent page. It shows the space and its owner; who else
 controls what the space does: the people and the groups (by name) that
-the owner lets deploy, and how many administrators the Hub has; the
+the owner lets deploy or change its settings or secrets, and how many
+administrators the Hub has; the
 viewer's account at the service and the scopes of the connection, with
 the sentence "This space will be able to do everything these scopes
 allow, as you." If the Hub cannot read who controls the space, it shows
@@ -260,9 +278,11 @@ The page cannot be framed. It trusts nothing in its address: it checks the
 signed-in user, that the space may be opened by them, that the integration
 is attached for viewers, that the address belongs to the space, and
 `return`; the form it posts is checked again. The form also carries the
-account and the version of the connection that the page showed: if the
+account and the version of the connection that the page showed, and the
+owner of the space: if the
 viewer connected another account, or the connection's scopes or tokens
-changed, since, agreeing stores nothing and the page is shown again. The
+changed, or the space got another owner, since, agreeing stores nothing and
+the page is shown again. The
 grant is stored in one step with a check that the integration is still
 attached for viewers and the connection is still the one shown, so a
 detach or a disconnect at the same moment never leaves a grant behind.
@@ -273,16 +293,56 @@ A grant ends, and the viewer is asked again, when:
     integrations grants --withdraw <id>`;
 *   the viewer connects another account, or connects again with other
     scopes;
-*   the space gets another owner;
+*   the space gets another owner, also when it moves into a galaxy or out of
+    one;
+*   the members or the roles of the galaxy that owns the space change
+    ([below](#in-a-galaxys-space));
 *   the integration is detached from the space, or attached another way;
 *   the user, the space, the connection or the integration is removed.
 
-A new deployment does not end it. Withdrawing stops the Hub from handing
+A new deployment does not end it, nor does a change of the space's own
+rules, of a role on an account's space, or of the members of a group.
+Withdrawing stops the Hub from handing
 out the token to that space; a token already handed out stays valid at the
 service until it expires. To end it sooner, revoke the application's access
 in your account settings at the service.
 
+### In a galaxy's space
+
+The page names the galaxy, says that no single person owns the space, and
+lists who may deploy or change the settings or the secrets, by where they
+have it from:
+
+*   each galaxy role that gives it, with how many accounts hold it and the
+    names of the groups that do;
+*   the space's own rules, with the names of the accounts and the groups;
+*   how many administrators the Hub has;
+*   accounts whose rule sleeps because they are no members of the galaxy now,
+    and counts again when they return.
+
+A grant holds only for the members and the roles that the page was made
+with. The viewer is asked again when:
+
+*   a member joins or leaves the galaxy, or gets another galaxy role;
+*   a galaxy role that is held in the galaxy changes what it may do;
+*   a space role that such a galaxy role gives changes what it may do.
+
+If one of these happens while the page is open, agreeing stores nothing and
+the page is shown again. If it happens while the Hub renews the viewer's
+token, the token stays in the Hub.
+
+**The viewer is not asked again when only the members of a group change**,
+also when that group is a member of the galaxy, and not when the space's own
+rules change. Whoever adds an account to a group that is a member must hold
+what the group's galaxy role gives, and whoever adds a rule must hold what it
+gives; but the viewer is not told. The page says so. If the viewers of a
+space must know of every person, make accounts members of the galaxy and not
+groups.
+
 ## The owner's approval
+
+This is about a space that an account owns. A galaxy's space has no owner's
+approval; the requests answer `409` `space.galaxy_owned`.
 
 A job attached `as owner` gets its owner's token only while the space's
 state (its active version, its settings, its secrets and the backend it

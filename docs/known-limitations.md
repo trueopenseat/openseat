@@ -128,6 +128,26 @@ Accounts and storage:
 *   The Hub's web pages are the sign-in pages. There is no dashboard;
     everything else is done with the `openseat` client or the API.
 
+Galaxies:
+
+*   There are no volumes yet: the spaces of a galaxy share no storage. The
+    bounds for volumes can be set and have no effect.
+*   The dashboard has no screens for galaxies. The command line and the API
+    make and manage them.
+*   No integration uses one person's account in a galaxy's space, so a job
+    there works with a `service` integration or a secret.
+*   A viewer who let a space use an account is not asked again when the
+    members of a group change, also a group that is a member of the galaxy
+    ([docs/hub-socket.md](./hub-socket.md#in-a-galaxys-space)).
+*   An offer can be withdrawn and made again, and the space changed, while the
+    other account reads what comes with it. The account sees what it got
+    after it has accepted.
+*   The API does not show a galaxy the offers it has made. A second offer of
+    a space is refused, and `openseat spaces withdraw` ends the first.
+*   A member of a galaxy by a group is not on the mail lists of its spaces.
+*   A node of the release before galaxies is not kept from starting beside
+    them ([docs/upgrade.md](./upgrade.md#galaxies-in-a-cluster)).
+
 The project:
 
 *   No release has been made. An upgrade between two builds of one source

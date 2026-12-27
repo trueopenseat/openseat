@@ -683,6 +683,50 @@ async fn a_space_moves_into_a_galaxy() {
     assert_eq!(gone.status, 404);
 }
 
+/// A space where an integration acts as its owner stays that person's until
+/// it is detached: the galaxy has no account to act as (GX-19).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_attachment_stops_a_move_into_a_galaxy() {
+    let hub = world().await;
+    let store = &hub.app.store;
+    personal(&hub, "gpub", "desk").await;
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let desk = stored(&hub, "desk").await;
+    let attachment = Attachment {
+        space_id: desk.id,
+        integration_id: github.id,
+        attached_as: AttachedAs::Owner,
+        attached_by: hub.id_of("gpub").await,
+        attached_at: hub.app.now(),
+    };
+    store.put_attachment(&attachment, desk.owner).await.unwrap();
+    let before = stored(&hub, "desk").await;
+    let adopt = async || {
+        hub.post("gpub", &format!("{SPACES}/desk/adopt"), json!({}))
+            .await
+    };
+    let refused = adopt().await;
+    assert_eq!(refused.outcome(), (409, Some("galaxy.owner_attachment")));
+    let said = refused.message();
+    assert!(said.contains("github"), "{said}");
+    assert_eq!(stored(&hub, "desk").await, before);
+    let kept = store.attachment(desk.id, github.id).await.unwrap();
+    assert_eq!(kept, Some(attachment));
+    assert!(
+        galaxy_events(&hub)
+            .await
+            .iter()
+            .all(|(kind, _)| kind != "space.owner_changed")
+    );
+    store
+        .delete_attachment(desk.id, github.id, desk.owner)
+        .await
+        .unwrap();
+    let moved = adopt().await;
+    assert_eq!(moved.outcome(), (200, None), "{}", moved.json());
+}
+
 /// `PUT /access` turns a bound rule into one that counts outside the galaxy
 /// only where the list says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1804,22 +1804,25 @@ not supported, and work that must run once for the cluster belongs in a
 scheduled job. See "A space on one node" in
 [cluster.md](./cluster.md#a-space-on-one-node).
 
-A node also answers this code for a space that a galaxy owns, or whose owner
-it cannot read, when its release does not know galaxies. The Hub's database
-was written by a newer release. This node shows such a space, its versions,
+A node also answers this code for a space whose owner it cannot read. The
+Hub's database was written by a newer release, which knows an owner that this
+one does not. In a cluster that is being upgraded, a node of the release
+before [galaxies](./galaxies.md) answers so for every space that a galaxy
+owns; a node of this release serves these spaces. The node that answers this
+code shows such a space, its versions,
 runs and logs, and does not serve it, change it, start work for it, or give a
 token to a unit of it. Who may not open the space gets the same answer as for
 a space that does not exist. Finish the upgrade, so that every node runs the
 newer release, and send the request again.
 
-What an administrator does for the whole Hub stays possible on this node,
+What an administrator does for the whole Hub stays possible on such a node,
 and reaches such a space too:
 
 - Deleting an account removes the access rules that name it, its grants, its
   connections and the run hooks it made, in every space. It also removes the
   Git source of a space if the account set the source: the space keeps its
   versions and no longer follows the repository. Somebody has to set the
-  source again. Look at the source of the galaxy's spaces before you delete
+  source again. Look at the source of a galaxy's spaces before you delete
   an account.
 - Deleting a group removes the access rules that name it.
 - Deleting an integration detaches it from every space, and removes the
@@ -2247,7 +2250,8 @@ The space has no integration of this name attached in a way that fits the
 request: it is not attached, it was detached or removed, or it is attached
 in another way (a `service` integration asked for as `viewer`, for
 example). The space's owner attaches it with `openseat integrations
-attach`.
+attach`; in a galaxy's space, whoever may deploy there does. A galaxy's space
+is never given an owner's token.
 
 An integration for viewers on a space in `host` mode also answers this
 while the space has no custom domain: its addresses then share one origin
@@ -2285,7 +2289,8 @@ the service refused to refresh the token. Send the viewer to the answer's
 HTTP 409. Fault: caller.
 
 The viewer has not agreed that this space may act as them, or their
-agreement lapsed: it was withdrawn, the space has a new owner, or the
+agreement lapsed: it was withdrawn, the space has a new owner, the members
+or the roles of the galaxy that owns the space changed, or the
 viewer connected another account or was granted other scopes. Send the
 viewer to the answer's `url`.
 

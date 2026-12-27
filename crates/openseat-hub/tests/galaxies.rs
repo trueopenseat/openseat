@@ -365,6 +365,28 @@ async fn a_narrow_token_does_what_its_scope_covers() {
         .send(&account, "GET", "/api/v1/galaxies", None, None)
         .await;
     assert_eq!(listed.names(), Vec::<String>::new());
+    // Of the words that deploy, only the one without a space reaches the
+    // members.
+    let member = format!("{ANALYTICS}/members/user/pub-plain");
+    let body = Some(json!({"role": "member"}));
+    for (scope, want) in [
+        ("run", (403, Some("auth.forbidden"))),
+        ("deploy:ingest", (403, Some("auth.forbidden"))),
+        ("deploy", (200, None)),
+    ] {
+        let narrow = token(&[scope]).await;
+        let put = hub
+            .send(&narrow, "PUT", &member, Some(0), body.clone())
+            .await;
+        assert_eq!(put.outcome(), want, "{scope}: {}", put.json());
+    }
+    // No entry names a permission of galaxies, and the refusal says which
+    // one was asked.
+    let asked = json!({"label": "narrow", "scopes": ["galaxy.open"]});
+    let refused = hub.post("gown", "/api/v1/tokens", asked).await;
+    assert_eq!(refused.outcome(), (400, Some("token.scope_invalid")));
+    let said = refused.message();
+    assert!(said.contains("`galaxy.open`"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
