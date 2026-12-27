@@ -1198,3 +1198,60 @@ fn the_recorded_content_requests_of_connect_s_clients_get_connect_s_statuses() {
     let probe = w.connect("GET", "/__api__/v1/content?name=fastapi", &key, "");
     assert_eq!(probe.json().as_array().unwrap().len(), 1);
 }
+
+/// A galaxy's content names no owner: a galaxy is no account of Connect's. A
+/// name is one of its owner's, so equal names stay apart in two galaxies and
+/// beside a person's own, and a client that publishes under a name finds only
+/// its own content.
+#[test]
+fn connect_names_no_owner_and_keeps_names_apart() {
+    let w = World::start();
+    let (pat, bob) = (w.key(&w.pat, None), w.key(&w.bob, None));
+    for name in ["analytics", "finance"] {
+        let body = json!({"name": name, "owner": "pat"}).to_string();
+        let made = w.api("POST", "/api/v1/galaxies", &w.admin, &body);
+        assert_eq!(made.status, 201, "{}", made.text());
+    }
+    let publish = || w.create(&pat, r#"{"name": "sales"}"#);
+    let guid = |item: &Value| item["guid"].as_str().unwrap().to_owned();
+    let adopt = |galaxy: &str, item: &Value| {
+        let name = w.space(&w.pat, &guid(item))["name"].clone();
+        let name = name.as_str().unwrap();
+        let path = format!("/api/v1/galaxies/{galaxy}/spaces/{name}/adopt");
+        w.api("POST", &path, &w.pat, "{}")
+    };
+    let mut given = Vec::new();
+    for galaxy in ["analytics", "finance"] {
+        let item = publish();
+        assert_ne!(item["owner_guid"], "", "{item}");
+        let moved = adopt(galaxy, &item);
+        assert_eq!(moved.status, 200, "{}", moved.text());
+        given.push(guid(&item));
+    }
+    assert_ne!(given[0], given[1]);
+    for guid in &given {
+        let path = format!("/__api__/v1/content/{guid}");
+        let read = w.connect("GET", &path, &pat, "");
+        assert_eq!(read.status, 200, "{}", read.text());
+        let read = read.json();
+        assert_eq!(
+            (&read["name"], &read["owner_guid"]),
+            (&json!("sales"), &json!(""))
+        );
+        not_found(&w.connect("GET", &path, &bob, ""), "a stranger");
+    }
+    // Nothing of a galaxy is found by the name, so the next publish makes
+    // content of the person, and not a version of a galaxy's.
+    let by_name = || {
+        w.connect("GET", "/__api__/v1/content?name=sales", &pat, "")
+            .json()
+    };
+    assert_eq!(by_name(), json!([]));
+    let own = publish();
+    assert!(!given.contains(&guid(&own)));
+    assert_eq!(by_name(), json!([own.clone()]));
+    // One galaxy holds the name once.
+    let twice = adopt("analytics", &own);
+    assert_eq!(twice.status, 409, "{}", twice.text());
+    assert_eq!(by_name(), json!([own]));
+}

@@ -268,13 +268,16 @@ async fn a_space_with_an_owner_integration_is_skipped_unless_asked_and_then_lose
     let warehouse = integration(hub.now());
     hub.store.insert_integration(&warehouse).await.unwrap();
     hub.store
-        .put_attachment(&Attachment {
-            space_id: owned.id,
-            integration_id: warehouse.id,
-            attached_as: AttachedAs::Owner,
-            attached_by: hub.user,
-            attached_at: hub.now(),
-        })
+        .put_attachment(
+            &Attachment {
+                space_id: owned.id,
+                integration_id: warehouse.id,
+                attached_as: AttachedAs::Owner,
+                attached_by: hub.user,
+                attached_at: hub.now(),
+            },
+            owned.owner,
+        )
         .await
         .unwrap();
     // The owner's own deployment approved the version.
@@ -1379,13 +1382,16 @@ async fn an_owner_integration_attached_during_the_build_keeps_the_space_as_it_wa
     let warehouse = integration(next.now());
     next.store.insert_integration(&warehouse).await.unwrap();
     next.store
-        .put_attachment(&Attachment {
-            space_id: a.id,
-            integration_id: warehouse.id,
-            attached_as: AttachedAs::Owner,
-            attached_by: next.user,
-            attached_at: next.now(),
-        })
+        .put_attachment(
+            &Attachment {
+                space_id: a.id,
+                integration_id: warehouse.id,
+                attached_as: AttachedAs::Owner,
+                attached_by: next.user,
+                attached_at: next.now(),
+            },
+            a.owner,
+        )
         .await
         .unwrap();
     next.backend.hold_prepare(false);

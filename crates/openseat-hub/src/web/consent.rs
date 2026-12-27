@@ -16,9 +16,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_store::model::Principal as RulePrincipal;
-use openseat_store::model::{self, Space};
+use openseat_store::model::{self, Connection, Galaxy, Grant, Owner, Space};
 use openseat_store::repo::{
-    AccessRepo, AddressRepo, GroupRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
+    AccessRepo, AddressRepo, GalaxyRepo, GroupRepo, IntegrationRepo, RoleRepo, SpaceRepo,
+    StoreError, UserRepo,
 };
 use openseat_types::api::encode_segment;
 use openseat_types::api::hub_socket::{
@@ -26,10 +27,11 @@ use openseat_types::api::hub_socket::{
 };
 use openseat_types::api::integrations::{ACCOUNT_PAGE_PATH, ConnectionState};
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{AddressId, GrantId, SpaceId, UserId};
-use openseat_types::permissions::Perm;
+use openseat_types::id::{AddressId, GalaxyId, GrantId, GroupId, SpaceId, UserId};
+use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const CONNECT_ROUTE: &str = CONNECT_PAGE_PATH;
@@ -61,6 +63,10 @@ pub struct Target {
     account: Option<String>,
     #[serde(default)]
     generation: Option<i64>,
+    /// Who the page said controls the space, as [`Controlled::mark`] writes
+    /// it.
+    #[serde(default)]
+    control: Option<String>,
 }
 
 /// What the target names, once checked.
@@ -105,7 +111,9 @@ async fn check(app: &App, p: &Principal, target: &Target) -> Result<Checked, Err
             ));
         }
     }
-    personal_owner(&space)?;
+    if matches!(space.owner, Owner::Unknown) {
+        return Err(crate::api::changed_elsewhere(&space));
+    }
     let not_attached = || {
         refusal(
             ErrorCode::IntegrationNotAttached,
@@ -217,14 +225,165 @@ fn to_sign_in(here: &str) -> Response {
     )
 }
 
+/// Whether a grant is still what the viewer agreed to: the account, the
+/// scopes, the owner and, for a galaxy, its control revision now. The one
+/// place that decides it.
+pub(crate) fn grant_holds(
+    grant: &Grant,
+    connection: &Connection,
+    space: &Space,
+    galaxy: Option<&Galaxy>,
+) -> bool {
+    let control = match (space.owner, galaxy) {
+        (Owner::User(_), _) => None,
+        (Owner::Galaxy(id), Some(galaxy)) if galaxy.id == id => Some(galaxy.control_revision),
+        // Who controls the space is not known.
+        (Owner::Galaxy(_) | Owner::Unknown, _) => return false,
+    };
+    grant.account_id == connection.account_id
+        && same_scopes(&grant.granted_scopes, &connection.granted_scopes)
+        && grant.owner == space.owner
+        && grant.control_revision == control
+}
+
+fn same_scopes(a: &[String], b: &[String]) -> bool {
+    let set = |scopes: &[String]| scopes.iter().cloned().collect::<BTreeSet<_>>();
+    set(a) == set(b)
+}
+
+/// The owning principal of a space, as the page names it and a grant holds
+/// it.
+enum Controlled {
+    By(UserId),
+    ByGalaxy(Box<Galaxy>),
+}
+
+impl Controlled {
+    async fn of(app: &App, space: &Space) -> Result<Controlled, Error> {
+        match space.owner {
+            Owner::User(id) => Ok(Controlled::By(id)),
+            Owner::Galaxy(id) => match app.store.galaxy(id).await.map_err(Error::from)? {
+                Some(galaxy) => Ok(Controlled::ByGalaxy(Box::new(galaxy))),
+                None => Err(refusal(
+                    ErrorCode::IntegrationUnavailable,
+                    "The Hub cannot say who controls this space now; try again in a moment.",
+                )),
+            },
+            Owner::Unknown => Err(crate::api::changed_elsewhere(space)),
+        }
+    }
+
+    fn control_revision(&self) -> Option<i64> {
+        match self {
+            Controlled::By(_) => None,
+            Controlled::ByGalaxy(galaxy) => Some(galaxy.control_revision),
+        }
+    }
+
+    /// What the form carries, so that nobody agrees to other controllers
+    /// than the page showed.
+    fn mark(&self) -> String {
+        match self {
+            Controlled::By(id) => format!("user:{id}"),
+            Controlled::ByGalaxy(galaxy) => {
+                format!("galaxy:{}:{}", galaxy.id, galaxy.control_revision)
+            }
+        }
+    }
+}
+
+/// Whether who holds these permissions in a space controls its code (GX-62):
+/// the settings hold the command that starts it, and its secrets reach the
+/// program as its environment.
+fn controls_code(perms: PermSet) -> bool {
+    [
+        Perm::SpaceDeploy,
+        Perm::SpaceSettingsEdit,
+        Perm::SpaceSecretsEdit,
+    ]
+    .into_iter()
+    .any(|perm| perms.contains(perm))
+}
+
 /// Who besides the owner controls what the space does (B11): the people
-/// and the groups that rules name as collaborators or owners, and the
-/// Hub's administrators. An error is an error: the page is not shown
-/// with fewer names than there are.
+/// and the groups whose rules let them, and the Hub's administrators. An
+/// error is an error: the page is not shown with fewer names than there are.
 struct Controllers {
     people: Vec<String>,
+    /// The accounts whose rule is bound to the galaxy and which are no
+    /// members of it now: the rule counts again when they return, and a
+    /// return by a group asks nobody again (DL-11).
+    left: Vec<String>,
     groups: Vec<String>,
     administrators: usize,
+}
+
+/// One galaxy role whose holders control the code of the galaxy's spaces.
+struct RoleHolders {
+    role: String,
+    people: usize,
+    groups: Vec<String>,
+}
+
+/// The members of the galaxy that control the code of its spaces, by their role.
+/// Read after the galaxy, whose control revision is then not newer than what
+/// is shown.
+async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolders>, Error> {
+    let roles = app.auth.roles()?;
+    let members = app
+        .store
+        .galaxy_members(galaxy.id)
+        .await
+        .map_err(Error::from)?;
+    let mut found: BTreeMap<String, RoleHolders> = BTreeMap::new();
+    for member in members {
+        let role = roles.galaxy(&member.role);
+        // A role this node does not know may let its holders do anything.
+        if role.is_some_and(|r| !controls_code(r.space_perms)) {
+            continue;
+        }
+        let name = role.map_or_else(|| member.role.clone(), |r| r.name.clone());
+        let holders = found
+            .entry(member.role.clone())
+            .or_insert_with(|| RoleHolders {
+                role: name,
+                people: 0,
+                groups: Vec::new(),
+            });
+        match member.principal {
+            RulePrincipal::User(_) => holders.people += 1,
+            RulePrincipal::Group(id) => holders.groups.push(group_name(app, id).await?),
+        }
+    }
+    let mut found: Vec<RoleHolders> = found.into_values().collect();
+    for holders in &mut found {
+        holders.groups.sort();
+    }
+    found.sort_by(|a, b| a.role.cmp(&b.role));
+    Ok(found)
+}
+
+/// Makes sure that this node knows the roles as they are stored now: a role
+/// changed on another node would be shown as it was.
+async fn know_the_roles(app: &App) -> Result<(), Error> {
+    let stored = app.store.access_revision().await.map_err(Error::from)?;
+    app.auth.roles_changed(stored).await
+}
+
+async fn group_name(app: &App, id: GroupId) -> Result<String, Error> {
+    let group = app.store.group(id).await.map_err(Error::from)?;
+    Ok(group.map_or_else(|| id.to_string(), |g| g.name.to_string()))
+}
+
+/// Whether the account of a rule that is bound to the galaxy is a member of
+/// it: the rule counts only then.
+async fn is_member(app: &App, id: UserId, galaxy: Option<GalaxyId>) -> Result<bool, Error> {
+    let held = app
+        .store
+        .galaxy_roles_of_user(id)
+        .await
+        .map_err(Error::from)?;
+    Ok(held.iter().any(|(of, _)| Some(*of) == galaxy))
 }
 
 async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
@@ -235,23 +394,26 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
         .map_err(Error::from)?;
     let mut people = Vec::new();
     let mut groups = Vec::new();
-    // Who may deploy to the space by a rule: the rules whose role holds
-    // `space.deploy` (not the rules by their name).
+    let mut left = Vec::new();
+    // By what the role of a rule holds, and not by its name.
     let roles = app.auth.roles()?;
     for rule in rules
         .iter()
-        .filter(|r| roles.set_of_rule_role(r.role).contains(Perm::SpaceDeploy))
+        .filter(|r| controls_code(roles.set_of_rule_role(r.role)))
     {
         match rule.principal {
             RulePrincipal::User(id) if space.owner.is_user(id) => {}
-            RulePrincipal::User(id) => people.push(user_name(app, id).await),
-            RulePrincipal::Group(id) => {
-                let group = app.store.group(id).await.map_err(Error::from)?;
-                groups.push(group.map_or_else(|| id.to_string(), |g| g.name.to_string()));
+            RulePrincipal::User(id)
+                if rule.galaxy_bound && !is_member(app, id, space.owner.galaxy()).await? =>
+            {
+                left.push(user_name(app, id).await);
             }
+            RulePrincipal::User(id) => people.push(user_name(app, id).await),
+            RulePrincipal::Group(id) => groups.push(group_name(app, id).await?),
         }
     }
     people.sort();
+    left.sort();
     groups.sort();
     // The enabled accounts that hold `admin`, directly or through a group
     // whose role the snapshot gives.
@@ -263,6 +425,7 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
     }
     Ok(Controllers {
         people,
+        left,
         groups,
         administrators,
     })
@@ -271,20 +434,108 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
 /// The sentence of the consent page about who controls the space, as the
 /// page shows it.
 pub async fn controlled_sentence(app: &App, space: &Space) -> Result<String, Error> {
-    let owner = user_name(app, personal_owner(space)?).await;
-    let controllers = controllers(app, space).await?;
-    Ok(controllers_sentence(&owner, &controllers))
+    let owner = Controlled::of(app, space).await?;
+    control_shown(app, space, &owner).await
+}
+
+/// Who controls the space, as the page shows it.
+async fn control_shown(app: &App, space: &Space, owner: &Controlled) -> Result<String, Error> {
+    know_the_roles(app).await?;
+    match owner {
+        Controlled::By(id) => {
+            let owner = user_name(app, *id).await;
+            Ok(controllers_sentence(
+                &owner,
+                &controllers(app, space).await?,
+            ))
+        }
+        Controlled::ByGalaxy(galaxy) => {
+            let by_role = galaxy_controllers(app, galaxy).await?;
+            let by_rule = controllers(app, space).await?;
+            Ok(galaxy_sentence(galaxy.name.as_str(), &by_role, &by_rule))
+        }
+    }
+}
+
+fn strong_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("<strong>{}</strong>", escape(n)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn people_count(n: usize) -> String {
+    match n {
+        1 => "1 person".to_owned(),
+        n => format!("{n} people"),
+    }
+}
+
+fn groups_listed(groups: &[String]) -> String {
+    let count = match groups.len() {
+        1 => "1 group".to_owned(),
+        n => format!("{n} groups"),
+    };
+    format!("the members of {count}: {}", strong_list(groups))
+}
+
+/// Who controls a space of a galaxy, by where they have it from (GX-62).
+fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers) -> String {
+    let mut sources = String::new();
+    for holders in by_role {
+        let mut parts = Vec::new();
+        if holders.people > 0 {
+            parts.push(people_count(holders.people));
+        }
+        if !holders.groups.is_empty() {
+            parts.push(groups_listed(&holders.groups));
+        }
+        sources.push_str(&format!(
+            "<li>The galaxy role <strong>{}</strong>: {}</li>",
+            escape(&holders.role),
+            parts.join(", and ")
+        ));
+    }
+    let mut rules = Vec::new();
+    if !by_rule.people.is_empty() {
+        let count = people_count(by_rule.people.len());
+        rules.push(format!("{count}: {}", strong_list(&by_rule.people)));
+    }
+    if !by_rule.groups.is_empty() {
+        rules.push(groups_listed(&by_rule.groups));
+    }
+    if !rules.is_empty() {
+        sources.push_str(&format!(
+            "<li>The space's own rules: {}</li>",
+            rules.join("; and ")
+        ));
+    }
+    sources.push_str(&format!(
+        "<li>The Hub's administrators ({})</li>",
+        by_rule.administrators
+    ));
+    let mut left = String::new();
+    if !by_rule.left.is_empty() {
+        left = format!(
+            "<p>By the space's own rules, not a member of the galaxy now, and may do the same \
+             again if the account returns: {}</p>",
+            strong_list(&by_rule.left)
+        );
+    }
+    format!(
+        "<p>The space belongs to the galaxy <strong>{}</strong>, and not to one person. Whoever \
+         may deploy or change its settings or secrets controls its code, and so what it does \
+         with your account. These may:</p><ul>{sources}</ul>{left}<p>You are asked again when \
+         the members or the roles of the galaxy change, and when the space gets another owner. \
+         You are not asked again when the space's own rules or the members of a group change.</p>",
+        escape(galaxy)
+    )
 }
 
 /// The sentence of the consent page about who controls the space.
 fn controllers_sentence(owner: &str, c: &Controllers) -> String {
-    let list = |names: &[String]| {
-        names
-            .iter()
-            .map(|n| format!("<strong>{}</strong>", escape(n)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let list = strong_list;
     let mut parts = Vec::new();
     match c.people.len() {
         0 => {}
@@ -303,20 +554,13 @@ fn controllers_sentence(owner: &str, c: &Controllers) -> String {
     };
     format!(
         "<p>What the space does is controlled by its owner, <strong>{}</strong>, and by the \
-         people the owner lets deploy: {others}. The Hub's administrators ({}) can change \
-         it too.</p>",
+         people the owner lets deploy or change its settings or secrets: {others}. The Hub's \
+         administrators ({}) can change it too.</p><p>You are asked again when the space gets \
+         another owner. You are not asked again when the rules of the space, a role or the \
+         members of a group change.</p>",
         escape(owner),
         c.administrators
     )
-}
-
-/// The account that controls the space as its owner. The page cannot say
-/// who controls a space that no account owns, so nobody is asked to agree.
-fn personal_owner(space: &Space) -> Result<UserId, Error> {
-    space
-        .owner
-        .user()
-        .ok_or_else(|| crate::api::changed_elsewhere(space))
 }
 
 async fn user_name(app: &App, id: UserId) -> String {
@@ -380,12 +624,12 @@ pub async fn show(
             &targets,
         ));
     };
-    let owner = match personal_owner(&checked.space) {
-        Ok(owner) => user_name(&app, owner).await,
+    let owner = match Controlled::of(&app, &checked.space).await {
+        Ok(owner) => owner,
         Err(e) => return error_page(&app, &ctx, &e),
     };
-    let controllers = match controllers(&app, &checked.space).await {
-        Ok(c) => c,
+    let controlled = match control_shown(&app, &checked.space, &owner).await {
+        Ok(shown) => shown,
         Err(e) => return error_page(&app, &ctx, &e),
     };
     let scopes = if connection.granted_scopes.is_empty() {
@@ -409,13 +653,14 @@ pub async fn show(
         )
     };
     let fields = format!(
-        "{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}",
         hidden("space", &checked.space.id.to_string()),
         hidden("integration", &i.name),
         hidden("address", target.address.as_deref().unwrap_or("")),
         hidden("return", target.return_to.as_deref().unwrap_or("/")),
         hidden("account", &connection.account_id),
         hidden("generation", &connection.generation.to_string()),
+        hidden("control", &owner.mark()),
     );
     let body = format!(
         "<p>Space <strong>{space}</strong> asks to use your account at {service}.</p>\
@@ -430,7 +675,6 @@ pub async fn show(
          </button></form>",
         space = escape(checked.space.name.as_str()),
         service = escape(&i.display_name),
-        controlled = controllers_sentence(&owner, &controllers),
         account = escape(&account),
         scopes_sentence = escape(SCOPES_SENTENCE),
         handed_out = escape(HANDED_OUT_SENTENCE),
@@ -476,6 +720,16 @@ pub async fn decide(
             {
                 return redirect(StatusCode::SEE_OTHER, &checked.here);
             }
+            // Nor to other controllers than those: the space may have moved,
+            // and the control of its galaxy may have changed. The store
+            // compares the same once more as it writes.
+            let owner = match Controlled::of(&app, &checked.space).await {
+                Ok(owner) => owner,
+                Err(e) => return error_page(&app, &ctx, &e),
+            };
+            if target.control != Some(owner.mark()) {
+                return redirect(StatusCode::SEE_OTHER, &checked.here);
+            }
             let grant = model::Grant {
                 id: GrantId::new(),
                 created_at: now,
@@ -487,7 +741,7 @@ pub async fn decide(
                 account_id: connection.account_id.clone(),
                 granted_scopes: connection.granted_scopes.clone(),
                 owner: checked.space.owner,
-                control_revision: None,
+                control_revision: owner.control_revision(),
                 granted_at: now,
                 last_used_at: None,
             };
@@ -583,6 +837,137 @@ pub async fn withdraw(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Each thing a grant was given for ends it alone, and a galaxy that
+    /// cannot be read gives nothing.
+    #[test]
+    fn a_grant_holds_only_for_what_was_agreed_to() {
+        use openseat_store::conformance;
+        use openseat_store::conformance::integrations::{connection, grant_of, integration};
+        let (account, github) = (conformance::user("vwr"), integration("github"));
+        let user = account.id;
+        let analytics = GalaxyId::new();
+        let space = |owner| Space {
+            owner,
+            ..conformance::space("board", &account)
+        };
+        let galaxy = |id, control_revision| Galaxy {
+            id,
+            created_at: 0,
+            updated_at: 0,
+            revision: 1,
+            name: "analytics".parse().unwrap(),
+            title: String::new(),
+            description: String::new(),
+            settings: Default::default(),
+            bounds: Default::default(),
+            control_revision,
+        };
+        let connected = connection(&account, &github);
+        let given = |owner, control_revision| Grant {
+            account_id: connected.account_id.clone(),
+            granted_scopes: connected.granted_scopes.clone(),
+            owner,
+            control_revision,
+            ..grant_of(&account, &space(owner), &github)
+        };
+        let (person, team) = (Owner::User(user), Owner::Galaxy(analytics));
+        let now = galaxy(analytics, 7);
+        let holds = |grant: &Grant, owner, galaxy: Option<&Galaxy>| {
+            grant_holds(grant, &connected, &space(owner), galaxy)
+        };
+        assert!(holds(&given(person, None), person, None));
+        assert!(holds(&given(team, Some(7)), team, Some(&now)));
+        for (grant, owner, galaxy, why) in [
+            (given(team, Some(6)), team, Some(&now), "an older control"),
+            (given(team, Some(8)), team, Some(&now), "a newer control"),
+            (given(team, None), team, Some(&now), "no control"),
+            (given(team, Some(7)), team, None, "no galaxy"),
+            (
+                given(team, Some(7)),
+                team,
+                Some(&galaxy(GalaxyId::new(), 7)),
+                "another galaxy",
+            ),
+            (given(person, Some(7)), team, Some(&now), "moved in"),
+            (given(team, None), person, None, "moved out"),
+            (given(team, Some(7)), person, Some(&now), "moved out"),
+            (given(person, Some(7)), person, None, "a control of nobody"),
+            (
+                given(Owner::User(UserId::new()), None),
+                person,
+                None,
+                "another person",
+            ),
+            (
+                given(Owner::Unknown, None),
+                Owner::Unknown,
+                None,
+                "an unknown owner",
+            ),
+        ] {
+            assert!(!holds(&grant, owner, galaxy), "{why}");
+        }
+        let other = Grant {
+            account_id: "another".into(),
+            ..given(team, Some(7))
+        };
+        assert!(!holds(&other, team, Some(&now)));
+        let more = Grant {
+            granted_scopes: vec!["everything".into()],
+            ..given(team, Some(7))
+        };
+        assert!(!holds(&more, team, Some(&now)));
+    }
+
+    #[test]
+    fn the_controllers_of_a_galaxys_space_are_told_by_source() {
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let by_role = [
+            RoleHolders {
+                role: "lead<b>".into(),
+                people: 2,
+                groups: names(&["crew", "team"]),
+            },
+            RoleHolders {
+                role: "owner".into(),
+                people: 0,
+                groups: names(&["ops"]),
+            },
+        ];
+        let by_rule = Controllers {
+            people: names(&["bob"]),
+            left: names(&["e<v>e"]),
+            groups: names(&["ci"]),
+            administrators: 3,
+        };
+        let said = galaxy_sentence("analytics", &by_role, &by_rule);
+        for part in [
+            "<li>The galaxy role <strong>lead&lt;b&gt;</strong>: 2 people, and the members of \
+             2 groups: <strong>crew</strong>, <strong>team</strong></li>",
+            "<li>The galaxy role <strong>owner</strong>: the members of 1 group: \
+             <strong>ops</strong></li>",
+            "<li>The space's own rules: 1 person: <strong>bob</strong>; and the members of 1 \
+             group: <strong>ci</strong></li>",
+            "<li>The Hub's administrators (3)</li></ul>",
+            "may do the same again if the account returns: <strong>e&lt;v&gt;e</strong></p>",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+
+    /// Each of the three alone, and no other permission of a space.
+    #[test]
+    fn who_controls_the_code_holds_one_of_three() {
+        for perm in Perm::ALL {
+            let one = matches!(
+                perm,
+                Perm::SpaceDeploy | Perm::SpaceSettingsEdit | Perm::SpaceSecretsEdit
+            );
+            assert_eq!(controls_code(PermSet::of(&[perm])), one, "{perm:?}");
+        }
+    }
 
     #[test]
     fn a_next_page_is_only_a_connect_page_of_the_hub() {

@@ -1070,6 +1070,21 @@ pub(super) async fn refuse_of_a_galaxy(tx: &mut Tx<'_>, id: &str) -> TxResult<()
     Ok(())
 }
 
+/// Refuses an act that was allowed under another owner than the space has
+/// now: it moved after the caller read it. Under the space's guard.
+pub(super) async fn refuse_another_owner(tx: &mut Tx<'_>, id: &str, read: Owner) -> TxResult<()> {
+    let owner = tx
+        .optional(
+            sql("SELECT owner_id, galaxy_id FROM spaces WHERE id = $1").bind(id),
+            owner_from,
+        )
+        .await?;
+    match owner {
+        Some(owner) if owner != read => Err(StoreError::Conflict.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses the plain deletion of a space that holds a container-side id
 /// (C132(1)): only a deletion that leaves rows of remains may delete it.
 /// The space's row is held `FOR UPDATE`, and an id is given only under a

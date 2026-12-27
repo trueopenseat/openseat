@@ -1934,7 +1934,7 @@ async fn an_attached_space<S: Store>(store: &S, way: AttachedAs) -> (Space, Inte
     let github = integration("github");
     store.insert_integration(&github).await.unwrap();
     store
-        .put_attachment(&attachment_of(&site, &github, way, &ada))
+        .put_attachment(&attachment_of(&site, &github, way, &ada), site.owner)
         .await
         .unwrap();
     (site, github)
@@ -2133,9 +2133,19 @@ pub async fn put_attachment_raises_the_number<S: Store>(store: &S) {
 pub async fn delete_attachment_raises_the_number<S: Store>(store: &S) {
     let (site, github) = an_attached_space(store, AttachedAs::Viewer).await;
     let before = number(store, site.id).await;
-    assert!(store.delete_attachment(site.id, github.id).await.unwrap());
+    assert!(
+        store
+            .delete_attachment(site.id, github.id, site.owner)
+            .await
+            .unwrap()
+    );
     assert_eq!(number(store, site.id).await, before + 1);
-    assert!(!store.delete_attachment(site.id, github.id).await.unwrap());
+    assert!(
+        !store
+            .delete_attachment(site.id, github.id, site.owner)
+            .await
+            .unwrap()
+    );
     assert_eq!(number(store, site.id).await, before + 1);
 }
 

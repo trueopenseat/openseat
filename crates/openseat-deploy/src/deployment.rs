@@ -452,13 +452,12 @@ impl<S: Store + 'static> Deployer<S> {
             };
             match inserted {
                 Ok(()) => {
-                    self.event(
-                        "space.created",
-                        space.id,
-                        Some(owner.maker()),
-                        None,
-                        json!({ "name": name.as_str(), "type": content_type }),
-                    );
+                    let mut detail = json!({ "name": name.as_str(), "type": content_type });
+                    // With it, the event is one of the galaxy's too.
+                    if let NewOwner::Galaxy { galaxy, .. } = owner {
+                        detail["galaxy_id"] = json!(galaxy.to_string());
+                    }
+                    self.event("space.created", space.id, Some(owner.maker()), None, detail);
                     // The row as stored, with the revision the store gave.
                     let stored = store.space(space.id).await?.unwrap_or(space);
                     // A job-kind space serves its output, of which it has

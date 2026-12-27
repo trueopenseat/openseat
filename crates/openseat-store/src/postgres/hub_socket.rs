@@ -7,7 +7,7 @@ use super::accounts::LOCK_USER;
 use super::spaces::LOCK_SPACE;
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, json, parsed, parsed_opt, sql};
-use crate::model::{Approved, Attachment, Grant, Millis, Space, SpaceHub};
+use crate::model::{Approved, Attachment, Grant, Millis, Owner, Space, SpaceHub};
 use crate::repo::{StoreError, StoreResult};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{GrantId, IntegrationId, SpaceId, UserId};
@@ -124,13 +124,14 @@ impl PgStore {
         .await
     }
 
-    pub(super) async fn hub_put_attachment(&self, a: &Attachment) -> StoreResult<()> {
+    pub(super) async fn hub_put_attachment(&self, a: &Attachment, owner: Owner) -> StoreResult<()> {
         let space = a.space_id.to_string();
         let integration = a.integration_id.to_string();
         with_retry!(self, "put_attachment", |tx| {
             // An owner attachment excludes following (stage 2b C14), and a
             // change of role drops the grants: both under the space's guard.
             tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
+            super::spaces::refuse_another_owner(tx, &space, owner).await?;
             if a.attached_as == AttachedAs::Owner {
                 super::spaces::refuse_of_a_galaxy(tx, &space).await?;
                 let followed = tx
@@ -184,6 +185,7 @@ impl PgStore {
         &self,
         space: SpaceId,
         integration: IntegrationId,
+        owner: Owner,
     ) -> StoreResult<bool> {
         let space = space.to_string();
         let integration = integration.to_string();
@@ -191,6 +193,7 @@ impl PgStore {
             // A grant being put for this attachment waits, and then finds
             // it gone.
             tx.guard_known(sql(LOCK_SPACE).bind(&space)).await?;
+            super::spaces::refuse_another_owner(tx, &space, owner).await?;
             tx.execute(
                 sql("DELETE FROM grants WHERE space_id = $1 AND integration_id = $2")
                     .bind(&space)

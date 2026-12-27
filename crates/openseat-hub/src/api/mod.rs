@@ -648,24 +648,27 @@ pub(crate) async fn owner_out(
     Ok((text, owner.kind(), galaxy))
 }
 
-/// The refusal of a change of a space whose owner this release cannot read
-/// (galaxies, DL-4).
+/// The refusal of what the account that owns a space does, where no account
+/// owns it: of a space whose owner this release cannot read another node
+/// serves it (galaxies, DL-4), and of a galaxy's nobody does it (GX-19).
 pub(crate) fn changed_elsewhere(space: &Space) -> Error {
-    let message = match space.owner {
-        Owner::Unknown => format!(
-            "Space `{}` has an owner that this node cannot read. A node of a newer release \
-             serves it and changes it. Try again when every node runs that release.",
-            space.name
+    match space.owner {
+        Owner::Unknown => Error::new(
+            ErrorCode::NodeSpaceElsewhere,
+            format!(
+                "Space `{}` has an owner that this node cannot read. A node of a newer release \
+                 serves it and changes it. Try again when every node runs that release.",
+                space.name
+            ),
         ),
-        // Only what the Hub socket and the consent page ask of the account
-        // that owns a space comes here.
-        Owner::Galaxy(_) | Owner::User(_) => format!(
-            "Space `{}` belongs to a galaxy, and this release does not do this for a galaxy's \
-             space.",
-            space.name
+        Owner::Galaxy(_) | Owner::User(_) => Error::new(
+            ErrorCode::SpaceGalaxyOwned,
+            format!(
+                "Space `{}` belongs to a galaxy, and only an account that owns a space does this.",
+                space.name
+            ),
         ),
-    };
-    Error::new(ErrorCode::NodeSpaceElsewhere, message)
+    }
 }
 
 fn filter(method: Method) -> MethodFilter {

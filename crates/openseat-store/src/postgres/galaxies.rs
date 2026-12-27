@@ -68,6 +68,13 @@ const LOCK_GALAXIES_OF_ROLE: &str = "SELECT id FROM galaxies
      WHERE id IN (SELECT galaxy_id FROM galaxy_members WHERE role = $1)
      ORDER BY id FOR NO KEY UPDATE";
 
+/// The galaxies where a galaxy role that gives a space role is held, locked
+/// in the same order.
+const LOCK_GALAXIES_OF_SPACE_ROLE: &str = "SELECT id FROM galaxies
+     WHERE id IN (SELECT galaxy_id FROM galaxy_members WHERE role IN
+        (SELECT key FROM roles WHERE kind = 'galaxy' AND space_role = $1))
+     ORDER BY id FOR NO KEY UPDATE";
+
 /// Whether a change of a space or a move of its backend is under way: a
 /// change written after `$2` that has not ended, and a move that has a phase
 /// stored, which is so until its data is in one place again.
@@ -921,6 +928,31 @@ pub(super) async fn raise_where_held(tx: &mut Tx<'_>, role: &str, now: Millis) -
         )
         .bind(now)
         .bind(role.to_owned()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The permissions of a space role change: the control revision moves of every
+/// galaxy where an account or a group holds a galaxy role that gives it, since
+/// others may then control the code of the galaxy's spaces (GX-62). The guard of the
+/// roles is held alone, and the galaxies are locked as in
+/// [`raise_where_held`].
+pub(super) async fn raise_where_given(
+    tx: &mut Tx<'_>,
+    space_role: &str,
+    now: Millis,
+) -> TxResult<()> {
+    tx.lock_ids(sql(LOCK_GALAXIES_OF_SPACE_ROLE).bind(space_role.to_owned()))
+        .await?;
+    tx.execute(
+        sql(
+            "UPDATE galaxies SET control_revision = control_revision + 1, updated_at = $1
+             WHERE id IN (SELECT galaxy_id FROM galaxy_members WHERE role IN
+                (SELECT key FROM roles WHERE kind = 'galaxy' AND space_role = $2))",
+        )
+        .bind(now)
+        .bind(space_role.to_owned()),
     )
     .await?;
     Ok(())

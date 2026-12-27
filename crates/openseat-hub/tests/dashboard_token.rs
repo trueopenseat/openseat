@@ -2069,13 +2069,16 @@ fn the_consent_page_a_browser_gets_names_the_holders_of_deploy_by_the_permission
         };
         store.insert_integration(&integration).await.unwrap();
         store
-            .put_attachment(&Attachment {
-                space_id: space,
-                integration_id: integration.id,
-                attached_as: AttachedAs::Viewer,
-                attached_by: alice.id,
-                attached_at: 0,
-            })
+            .put_attachment(
+                &Attachment {
+                    space_id: space,
+                    integration_id: integration.id,
+                    attached_as: AttachedAs::Viewer,
+                    attached_by: alice.id,
+                    attached_at: 0,
+                },
+                openseat_store::model::Owner::User(alice.id),
+            )
             .await
             .unwrap();
         store

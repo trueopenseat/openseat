@@ -7,6 +7,8 @@
 //! requests, the stored token while the service is away, the metric's
 //! labels, and the owner's token judged for the whole space.
 
+#[path = "common/galaxy_world.rs"]
+mod galaxy_world;
 #[path = "common/standin.rs"]
 mod standin;
 #[path = "common/types_dir.rs"]
@@ -131,6 +133,21 @@ async fn fixture_in(content: &str) -> Fixture {
         .unwrap()
         .user
         .id;
+    let o2 = generic(&app, &si).await;
+    Fixture {
+        dir,
+        exporter,
+        meters,
+        admin: principal.user.id,
+        app,
+        si,
+        o2,
+        other,
+    }
+}
+
+/// The integration `o2` with the stand-in service, stored.
+async fn generic(app: &App, si: &StandIn) -> model::Integration {
     let base = si.base();
     let mut o2 = model::Integration {
         id: IntegrationId::new(),
@@ -159,16 +176,7 @@ async fn fixture_in(content: &str) -> Fixture {
         .seal_client_secret(&mut o2, &Sensitive::new(CLIENT_SECRET))
         .unwrap();
     app.store.insert_integration(&o2).await.unwrap();
-    Fixture {
-        dir,
-        exporter,
-        meters,
-        admin: principal.user.id,
-        app,
-        si,
-        o2,
-        other,
-    }
+    o2
 }
 
 /// Starts a flow and comes back from the service: the flow, the code and
@@ -208,8 +216,19 @@ async fn connect_to(
     user: UserId,
     session: &str,
 ) -> model::Connection {
+    connect_at(&f.si, integrations, to, user, session).await
+}
+
+/// The same with the stand-in service alone.
+async fn connect_at(
+    si: &StandIn,
+    integrations: &Integrations<openseat_store::HubStore>,
+    to: &model::Integration,
+    user: UserId,
+    session: &str,
+) -> model::Connection {
     let (url, flow) = integrations.start(to, session, now()).unwrap();
-    let back = f.si.authorize(&url);
+    let back = si.authorize(&url);
     let query = back.split_once('?').unwrap().1;
     let pairs: std::collections::BTreeMap<String, String> = query
         .split('&')
@@ -1053,13 +1072,16 @@ async fn bound_space(
     let space = with_a_version(f, space).await;
     f.app
         .store
-        .put_attachment(&model::Attachment {
-            space_id: space.id,
-            integration_id: f.o2.id,
-            attached_as,
-            attached_by: f.admin,
-            attached_at: now,
-        })
+        .put_attachment(
+            &model::Attachment {
+                space_id: space.id,
+                integration_id: f.o2.id,
+                attached_as,
+                attached_by: f.admin,
+                attached_at: now,
+            },
+            space.owner,
+        )
         .await
         .unwrap();
     let approved = openseat_deploy::approval::everything(&space, f.admin, now);
@@ -1443,13 +1465,16 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
     connect(&f, &f.app.integrations, f.other, "s2").await;
     f.app
         .store
-        .put_attachment(&model::Attachment {
-            space_id: space.id,
-            integration_id: f.o2.id,
-            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
-            attached_by: f.other,
-            attached_at: now(),
-        })
+        .put_attachment(
+            &model::Attachment {
+                space_id: space.id,
+                integration_id: f.o2.id,
+                attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+                attached_by: f.other,
+                attached_at: now(),
+            },
+            moved.owner,
+        )
         .await
         .unwrap();
     let approved = openseat_deploy::approval::everything(&moved, f.other, now());
@@ -1771,13 +1796,16 @@ async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
         .unwrap();
     f.app
         .store
-        .put_attachment(&model::Attachment {
-            space_id: space.id,
-            integration_id: f.o2.id,
-            attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
-            attached_by: f.admin,
-            attached_at: now(),
-        })
+        .put_attachment(
+            &model::Attachment {
+                space_id: space.id,
+                integration_id: f.o2.id,
+                attached_as: openseat_types::api::hub_socket::AttachedAs::Owner,
+                attached_by: f.admin,
+                attached_at: now(),
+            },
+            space.owner,
+        )
         .await
         .unwrap();
     // The owner's first deployment, and the owner's approval of the whole.
@@ -2352,13 +2380,24 @@ async fn an_integration_named_discover_can_be_created_read_changed_and_deleted()
 /// A page of the Hub for the administrator, signed in with the password:
 /// a `GET`, or the `POST` of a form.
 async fn as_admin_in_a_browser(f: &Fixture, path: &str, form: Option<String>) -> (u16, String) {
+    let (status, body, _) = in_a_browser(&f.app, "admin", PASSWORD, path, form).await;
+    (status, body)
+}
+
+/// The same for any account, with where the answer sends the browser.
+async fn in_a_browser(
+    app: &Arc<App>,
+    name: &str,
+    password: &str,
+    path: &str,
+    form: Option<String>,
+) -> (u16, String, String) {
     use http_body_util::BodyExt;
     use openseat_auth::session::CookieKind;
     use tower::ServiceExt;
     let client: IpAddr = [127, 0, 0, 1].into();
-    let signed_in = f.app.auth.sign_in("admin", PASSWORD, client).await.unwrap();
-    let cookie = f
-        .app
+    let signed_in = app.auth.sign_in(name, password, client).await.unwrap();
+    let cookie = app
         .auth
         .cookies()
         .set(CookieKind::Session, &signed_in.value, false)
@@ -2367,7 +2406,7 @@ async fn as_admin_in_a_browser(f: &Fixture, path: &str, form: Option<String>) ->
         .method(if form.is_some() { "POST" } else { "GET" })
         .uri(path)
         .header("cookie", cookie.split(';').next().unwrap())
-        .header("origin", f.app.hub_origin.clone())
+        .header("origin", app.hub_origin.clone())
         .header("content-type", "application/x-www-form-urlencoded")
         .body(axum::body::Body::from(form.unwrap_or_default()))
         .unwrap();
@@ -2376,13 +2415,19 @@ async fn as_admin_in_a_browser(f: &Fixture, path: &str, form: Option<String>) ->
         client,
         https: false,
     });
-    let response = openseat_hub::api::router(Arc::clone(&f.app))
+    let response = openseat_hub::api::router(Arc::clone(app))
         .oneshot(request)
         .await
         .unwrap();
     let status = response.status().as_u16();
+    let location = response.headers().get("location");
+    let location = location.map_or("", |l| l.to_str().unwrap()).to_owned();
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&body).into_owned())
+    (
+        status,
+        String::from_utf8_lossy(&body).into_owned(),
+        location,
+    )
 }
 
 /// One request without a body on a Hub socket.
@@ -2402,99 +2447,817 @@ async fn asked_on_socket(socket: &std::path::Path, line: &str) -> (u16, serde_js
     )
 }
 
-/// Nobody is asked to let a space of a galaxy, or of an owner that is not
-/// known, use their account; a grant that is stored with the space's own
-/// owner counts for nothing and is not touched; and the Hub socket of a
-/// unit that still runs gives nothing.
+/// Nobody is asked to let a space of an owner that is not known use their
+/// account; a grant that is stored with the space's own owner counts for
+/// nothing and is not touched; and the Hub socket of a unit that still runs
+/// gives nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_consent_and_no_token_for_a_galaxys_space() {
+async fn no_consent_and_no_token_for_a_space_of_an_unknown_owner() {
     use openseat_store::repo::SpaceRepo;
     use openseat_store::testing_galaxies as newer;
     use openseat_types::api::hub_socket::AttachedAs;
     let f = fixture().await;
     let store = &f.app.store;
-    let connection = connect(&f, &f.app.integrations, f.admin, "s1").await;
+    connect(&f, &f.app.integrations, f.admin, "s1").await;
     let (space, sockets, _) =
         bound_space(&f, model::SpaceKind::Service, AttachedAs::Viewer, 1).await;
     store.set_self_access(space.id, true, now()).await.unwrap();
     let page = format!("/auth/connect?space={}&integration=o2", space.id);
-    let form = |decision: &str| {
-        Some(format!(
-            "space={}&integration=o2&address=&return=%2F&account={}&generation={}\
-             &decision={decision}",
-            space.id, connection.account_id, connection.generation
-        ))
-    };
     // As long as an account owns it, it asks and is answered.
     let (status, body) = as_admin_in_a_browser(&f, &page, None).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("value=\"agree\""), "{body}");
-    let (status, body) = as_admin_in_a_browser(&f, "/auth/consent", form("agree")).await;
-    assert_eq!(status, 303, "{body}");
+    let form = |decision: &str| Some(answer_of(&body, decision));
+    let (status, said) = as_admin_in_a_browser(&f, "/auth/consent", form("agree")).await;
+    assert_eq!(status, 303, "{said}");
     let mut grant = store
         .grant(f.admin, space.id, f.o2.id)
         .await
         .unwrap()
         .expect("the consent is stored");
-    let (status, body) = asked_on_socket(&sockets[0], "GET /v1/space/versions").await;
-    assert_eq!(status, 200, "{body}");
+    let (status, said) = asked_on_socket(&sockets[0], "GET /v1/space/versions").await;
+    assert_eq!(status, 200, "{said}");
 
     newer::add_newer_schema(store).await.unwrap();
-    let analytics = openseat_types::id::GalaxyId::new();
-    newer::insert_galaxy(store, analytics, "analytics")
+    let owner = Owner::Unknown;
+    store.delete_grant(grant.id).await.unwrap();
+    newer::write_owners(store, space.id, None, None)
         .await
         .unwrap();
-    for (owner, galaxy, why) in [
-        (
-            Owner::Galaxy(analytics),
-            Some(analytics),
-            "belongs to a galaxy",
-        ),
-        (Owner::Unknown, None, "an owner that this node cannot read"),
+    // The grant a newer release would store.
+    grant.id = openseat_types::id::GrantId::new();
+    grant.owner = owner;
+    newer::insert_grant(store, &grant).await.unwrap();
+    let stored = store.grant_by_id(grant.id).await.unwrap().unwrap();
+    let of_space = store.space(space.id).await.unwrap().unwrap().owner;
+    assert_eq!((stored.owner, of_space), (owner, owner));
+
+    for (path, form) in [
+        (page.as_str(), None),
+        ("/auth/consent", form("agree")),
+        ("/auth/consent", form("decline")),
     ] {
-        store.delete_grant(grant.id).await.unwrap();
-        newer::write_owners(store, space.id, None, galaxy)
+        let what = format!("{path} {form:?}");
+        let (status, body) = as_admin_in_a_browser(&f, path, form).await;
+        assert_eq!(status, 503, "{what}: {body}");
+        let why = "an owner that this node cannot read";
+        assert!(body.contains(why), "{what}: {body}");
+        assert!(!body.contains("value=\"agree\""), "{what}: {body}");
+    }
+    // Whatever its unit asks: a token, or the state of the space.
+    for line in [
+        "POST /v1/integrations/o2/token",
+        "POST /v1/integrations/nothing-here/token",
+        "GET /v1/space",
+        "GET /v1/space/instances",
+        "GET /v1/space/versions",
+        "POST /v1/space/runs",
+    ] {
+        let (status, body) = asked_on_socket(&sockets[0], line).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("node.space_elsewhere")),
+            "{line}: {body}"
+        );
+    }
+    let left = store.grant_by_id(grant.id).await.unwrap();
+    assert_eq!(left, Some(stored));
+    assert_eq!(store.grants_of_user(f.admin).await.unwrap().len(), 1);
+}
+
+/// The form of a consent page as a browser sends it: every hidden field, and
+/// the decision.
+fn answer_of(html: &str, decision: &str) -> String {
+    let mut form = String::new();
+    for field in html.split("<input type=\"hidden\" name=\"").skip(1) {
+        let (name, rest) = field.split_once("\" value=\"").unwrap();
+        let value = rest.split_once('"').unwrap().0;
+        assert!(!value.contains('&'), "{value}");
+        let value = openseat_types::api::encode_segment(value);
+        form.push_str(&format!("{name}={value}&"));
+    }
+    assert!(form.contains("space="), "no form: {html}");
+    form + &format!("decision={decision}")
+}
+
+const NEED: (u16, &str) = (409, "integration.consent_needed");
+const NOT_ATTACHED: (u16, &str) = (403, "integration.not_attached");
+const TOKEN: (u16, &str) = (200, "");
+
+/// The accounts and galaxies of the plan with the integration `o2` and its
+/// service.
+struct Team {
+    hub: galaxy_world::Hub,
+    si: StandIn,
+    dir: tempfile::TempDir,
+    o2: model::Integration,
+}
+
+impl Team {
+    async fn start() -> Team {
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let si = StandIn::start(dir.path());
+        let hub = galaxy_world::world_with(&si.hub_config()).await;
+        let o2 = generic(&hub.app, &si).await;
+        Team { hub, si, dir, o2 }
+    }
+
+    /// A space made by `who` in `at`, with `o2` attached for its viewers.
+    async fn space(&self, who: &str, at: &str, name: &str) -> model::Space {
+        let body = serde_json::json!({"name": name, "type": "fastapi"});
+        let made = self.hub.post(who, at, body).await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        self.attach(who, name).await;
+        self.stored(name).await
+    }
+
+    async fn attach(&self, who: &str, name: &str) {
+        let path = format!("/api/v1/spaces/{name}/integrations/o2");
+        let body = Some(serde_json::json!({"as": "viewer"}));
+        let token = self.hub.token(who);
+        let done = self.hub.send(token, "PUT", &path, None, body).await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    }
+
+    async fn stored(&self, name: &str) -> model::Space {
+        use openseat_store::repo::SpaceRepo;
+        let found = self.hub.app.store.space_by_name(name).await.unwrap();
+        found.expect("the space")
+    }
+
+    async fn connect(&self, who: &str) -> model::Connection {
+        let user = self.hub.id_of(who).await;
+        connect_at(&self.si, &self.hub.app.integrations, &self.o2, user, who).await
+    }
+
+    async fn browse(&self, who: &str, path: &str, form: Option<String>) -> (u16, String, String) {
+        in_a_browser(&self.hub.app, who, galaxy_world::PASSWORD, path, form).await
+    }
+
+    /// The consent page of the space for this account.
+    async fn page(&self, who: &str, space: &model::Space) -> String {
+        let path = format!("/auth/connect?space={}&integration=o2", space.id);
+        let (status, body, _) = self.browse(who, &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("value=\"agree\""), "{body}");
+        body
+    }
+
+    /// Sends this page's form with Agree; whether the agreement was taken.
+    /// Otherwise the browser is sent to the page again.
+    async fn agree_on(&self, who: &str, page: &str) -> bool {
+        let form = Some(answer_of(page, "agree"));
+        let (status, body, to) = self.browse(who, "/auth/consent", form).await;
+        assert_eq!(status, 303, "{body}");
+        !to.starts_with("/auth/connect?")
+    }
+
+    async fn agree(&self, who: &str, space: &model::Space) {
+        let page = self.page(who, space).await;
+        assert!(self.agree_on(who, &page).await);
+    }
+
+    async fn grant(&self, who: &str, space: &model::Space) -> Option<model::Grant> {
+        let user = self.hub.id_of(who).await;
+        let store = &self.hub.app.store;
+        store.grant(user, space.id, self.o2.id).await.unwrap()
+    }
+
+    /// The Hub socket of a unit of the space.
+    fn unit(&self, space: &model::Space) -> std::path::PathBuf {
+        let id = openseat_types::id::InstanceId::new();
+        let dir = self.dir.path().join(id.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = openseat_exec::HubSocketPlace::Local {
+            peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
+            dir,
+        };
+        let version = openseat_types::id::VersionId::new();
+        let sockets = &self.hub.app.hub_sockets;
+        sockets.bind(&place, &id, space.id, version, None).unwrap()
+    }
+
+    /// What an application is sent of a request of this account.
+    async fn identity(&self, who: &str, space: &model::Space) -> String {
+        self.identity_for(who, space, HOUR).await
+    }
+
+    /// The same, of a content session that ends after `lasts` milliseconds.
+    async fn identity_for(&self, who: &str, space: &model::Space, lasts: i64) -> String {
+        use openseat_store::repo::SessionRepo;
+        use openseat_types::ports::SignPurpose;
+        let app = &self.hub.app;
+        let client: IpAddr = [127, 0, 0, 1].into();
+        let signed_in = app
+            .auth
+            .sign_in(who, galaxy_world::PASSWORD, client)
             .await
             .unwrap();
-        // The grant a newer release would store.
-        grant.id = openseat_types::id::GrantId::new();
-        grant.owner = owner;
-        newer::insert_grant(store, &grant).await.unwrap();
-        let stored = store.grant_by_id(grant.id).await.unwrap().unwrap();
-        let of_space = store.space(space.id).await.unwrap().unwrap().owner;
-        assert_eq!((stored.owner, of_space), (owner, owner));
-
-        for (path, form) in [
-            (page.as_str(), None),
-            ("/auth/consent", form("agree")),
-            ("/auth/consent", form("decline")),
-        ] {
-            let what = format!("{owner:?} {path} {form:?}");
-            let (status, body) = as_admin_in_a_browser(&f, path, form).await;
-            assert_eq!(status, 503, "{what}: {body}");
-            assert!(body.contains(why), "{what}: {body}");
-            assert!(!body.contains("value=\"agree\""), "{what}: {body}");
-        }
-        // Whatever its unit asks: a token, or the state of the space.
-        for line in [
-            "POST /v1/integrations/o2/token",
-            "POST /v1/integrations/nothing-here/token",
-            "GET /v1/space",
-            "GET /v1/space/instances",
-            "GET /v1/space/versions",
-            "POST /v1/space/runs",
-        ] {
-            let (status, body) = asked_on_socket(&sockets[0], line).await;
-            assert_eq!(
-                (status, body["code"].as_str()),
-                (503, Some("node.space_elsewhere")),
-                "{owner:?} {line}: {body}"
-            );
-        }
-        let left = store.grant_by_id(grant.id).await.unwrap();
-        assert_eq!(left, Some(stored));
+        let hash = openseat_secrets::token_hash(signed_in.value.as_str());
+        let session = app.store.session_by_hash(&hash).await.unwrap().unwrap();
+        let content = model::ContentSession {
+            id: model::ContentSessionId::new(),
+            created_at: now(),
+            updated_at: now(),
+            revision: 1,
+            session_id: session.id,
+            at: None,
+            value_hash: format!("{}-{who}", session.id),
+            expires_at: now() + lasts,
+        };
+        app.store.insert_content_session(&content).await.unwrap();
+        let claims = serde_json::json!({
+            "user_id": session.user_id.to_string(),
+            "space_id": space.id.to_string(),
+            "content_session": content.id.to_string(),
+        });
+        app.signer
+            .sign(SignPurpose::Identity, claims.to_string().as_bytes())
     }
-    assert_eq!(store.grants_of_user(f.admin).await.unwrap().len(), 1);
+
+    /// Asks for a token of the viewer on the socket.
+    async fn ask(&self, socket: &std::path::Path, identity: &str) -> (u16, serde_json::Value) {
+        let body = serde_json::json!({"identity": identity}).to_string();
+        on_socket(socket, "/v1/integrations/o2/token", &body).await
+    }
+
+    /// Makes the role; its name.
+    async fn role(&self, body: serde_json::Value) -> String {
+        let made = self.hub.post("adm", "/api/v1/roles", body).await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        made.json()["name"].as_str().unwrap().to_owned()
+    }
+
+    /// Gives the group these members alone.
+    async fn regroup(&self, group: &str, members: &[&str]) {
+        let path = format!("/api/v1/groups/{group}");
+        let now = self.hub.get("adm", &path).await.json();
+        let revision = now["revision"].as_i64().unwrap();
+        let body = Some(serde_json::json!({"name": group, "members": members}));
+        let done = self.hub.change("adm", "PUT", &path, revision, body).await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    }
+
+    async fn join(&self, who: &str, galaxy: &str, name: &str, role: &str) {
+        let path = format!("/api/v1/galaxies/{galaxy}/members/user/{name}");
+        let body = Some(serde_json::json!({"role": role}));
+        let done = self.hub.change(who, "PUT", &path, 0, body).await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    }
+}
+
+/// The status and the code of an answer on a socket.
+fn told(answer: &(u16, serde_json::Value)) -> (u16, &str) {
+    (answer.0, answer.1["code"].as_str().unwrap_or(""))
+}
+
+/// GX-62: who controls a galaxy's space is told by source, and a change of
+/// it asks the viewer again, whether it comes before the agreement or after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_ends_when_the_galaxys_control_changes() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    // A group that deploys by a rule of the space.
+    let body = serde_json::json!({"name": "crew", "members": ["pub-plain"]});
+    let made = t.hub.post("adm", "/api/v1/groups", body).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let rules = serde_json::json!({"visibility": "private", "rules": [
+        {"principal_kind": "group", "principal": "crew", "role": "collaborator"},
+        {"principal_kind": "group", "principal": "team", "role": "viewer"},
+    ]});
+    let done = t
+        .hub
+        .change(
+            "gown",
+            "PUT",
+            "/api/v1/spaces/board/access",
+            board.revision,
+            Some(rules),
+        )
+        .await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+
+    t.connect("vwr").await;
+    let page = t.page("vwr", &board).await;
+    for told in [
+        "belongs to the galaxy <strong>analytics</strong>",
+        "Whoever may deploy or change its settings or secrets controls its code",
+        "asked again when the members or the roles of the galaxy change",
+        "not asked again when the space's own rules or the members of a group change",
+        "<li>The galaxy role <strong>admin</strong>: 1 person</li>",
+        "<li>The galaxy role <strong>owner</strong>: 1 person</li>",
+        "<strong>gpub</strong>",
+        "<strong>crew</strong>",
+        "administrators (2)",
+    ] {
+        assert!(page.contains(told), "{told}: {page}");
+    }
+    // The role `member`, and a rule that only opens, control nothing.
+    assert!(!page.contains("<strong>member</strong>"), "{page}");
+    assert!(!page.contains("<strong>team</strong>"), "{page}");
+
+    assert!(t.agree_on("vwr", &page).await);
+    let socket = t.unit(&board);
+    let identity = t.identity("vwr", &board).await;
+    let ask = async || t.ask(&socket, &identity).await;
+    let given = ask().await;
+    assert_eq!(told(&given), TOKEN, "{}", given.1);
+    assert!(t.grant("vwr", &board).await.unwrap().last_used_at.is_some());
+
+    // What happens in another galaxy asks nobody here.
+    t.join("adm2", "finance", "pub-plain", "admin").await;
+    assert_eq!(told(&ask().await), TOKEN);
+
+    // One more who deploys here.
+    let publishers = "<li>The galaxy role <strong>publisher</strong>: ";
+    assert!(!page.contains(&format!("{publishers}2 people</li>")));
+    let before = t.page("vwr", &board).await;
+    t.join("gown", "analytics", "pub-plain", "admin").await;
+    let refused = ask().await;
+    assert_eq!(told(&refused), NEED, "{}", refused.1);
+    assert!(refused.1["url"].as_str().unwrap().contains("/auth/connect"));
+    assert_eq!(t.grant("vwr", &board).await, None);
+    // The page of before was read under other controllers.
+    assert!(!t.agree_on("vwr", &before).await);
+    assert_eq!(t.grant("vwr", &board).await, None);
+    let page = t.page("vwr", &board).await;
+    let more = "<li>The galaxy role <strong>admin</strong>: 2 people</li>";
+    assert!(page.contains(more), "{page}");
+    assert!(t.agree_on("vwr", &page).await);
+    assert_eq!(told(&ask().await), TOKEN);
+
+    // A galaxy role that is held there gives something else.
+    let one = "/api/v1/roles/galaxy/admin";
+    let role = t.hub.get("adm", one).await.json();
+    let revision = role["revision"].as_i64().unwrap();
+    let body = serde_json::json!({"space_role": "viewer"});
+    let done = t
+        .hub
+        .change("adm", "PATCH", one, revision, Some(body))
+        .await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    assert_eq!(told(&ask().await), NEED);
+    assert_eq!(t.grant("vwr", &board).await, None);
+    let page = t.page("vwr", &board).await;
+    assert!(!page.contains("role <strong>admin</strong>"), "{page}");
+    // The same role is changed on another node, which this one was not told:
+    // the page is made from the roles as they are stored.
+    use openseat_store::repo::RoleRepo;
+    let store = &t.hub.app.store;
+    let kind = openseat_types::permissions::RoleKind::Galaxy;
+    let mut role = store.role(kind, "admin").await.unwrap().unwrap();
+    role.space_role = Some("owner".to_owned());
+    store.update_role(&role).await.unwrap();
+    assert!(!t.agree_on("vwr", &page).await);
+    let page = t.page("vwr", &board).await;
+    assert!(page.contains(more), "{page}");
+
+    // A creator who left the galaxy has a rule that counts again when the
+    // account returns, which asks nobody if it comes by a group.
+    let revision = t.hub.member_revision("user", "gpub").await;
+    let path = "/api/v1/galaxies/analytics/members/user/gpub";
+    let gone = t.hub.change("gown", "DELETE", path, revision, None).await;
+    assert_eq!(gone.status, 204);
+    let page = t.page("vwr", &board).await;
+    let (now, later) = page.split_once("</ul>").unwrap();
+    assert!(!now.contains("gpub"), "{page}");
+    let left = "not a member of the galaxy now, and may do the same again if the account \
+                returns: <strong>gpub</strong>";
+    assert!(later.contains(left), "{page}");
+    // It does return, by a group, and is one who may again.
+    assert!(t.agree_on("vwr", &page).await);
+    t.regroup("team", &["vwr", "gpub"]).await;
+    assert_eq!(told(&ask().await), TOKEN);
+    let page = t.page("vwr", &board).await;
+    let (now, later) = page.split_once("</ul>").unwrap();
+    assert!(now.contains("<strong>gpub</strong>"), "{page}");
+    assert!(!later.contains("gpub"), "{page}");
+}
+
+/// GX-62, DL-11: the permissions of the space role that a galaxy role gives
+/// change, and the viewers are asked again; the members of a group change, and
+/// they are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_ends_when_a_space_role_gives_more_in_the_galaxy() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    let looks = serde_json::json!(["space.open"]);
+    let role = serde_json::json!({"kind": "space", "name": "helper", "permissions": looks});
+    let helper = t.role(role).await;
+    let role = serde_json::json!({
+        "kind": "galaxy", "name": "helpers", "permissions": ["galaxy.open"], "space_role": helper,
+    });
+    let helpers = t.role(role).await;
+    let body = serde_json::json!({"name": "crew", "members": ["gmem"]});
+    let made = t.hub.post("adm", "/api/v1/groups", body).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let path = "/api/v1/galaxies/analytics/members/group/crew";
+    let body = Some(serde_json::json!({"role": helpers}));
+    let done = t.hub.change("gown", "PUT", path, 0, body).await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+
+    t.connect("vwr").await;
+    let page = t.page("vwr", &board).await;
+    assert!(!page.contains("helpers"), "{page}");
+    assert!(t.agree_on("vwr", &page).await);
+    let socket = t.unit(&board);
+    let identity = t.identity("vwr", &board).await;
+    let ask = async || t.ask(&socket, &identity).await;
+    assert_eq!(told(&ask().await), TOKEN);
+    let grant = t.grant("vwr", &board).await.unwrap().id;
+    // Who is in a group asks nobody.
+    t.regroup("crew", &["gmem", "pub-plain"]).await;
+    assert_eq!(told(&ask().await), TOKEN);
+    assert_eq!(t.grant("vwr", &board).await.unwrap().id, grant);
+
+    let one = format!("/api/v1/roles/space/{helper}");
+    for more in ["space.settings.edit", "space.secrets.edit", "space.deploy"] {
+        let revision = t.hub.get("adm", &one).await.json()["revision"].as_i64();
+        let body = serde_json::json!({"permissions": ["space.open", more]});
+        let done = t
+            .hub
+            .change("adm", "PATCH", &one, revision.unwrap(), Some(body))
+            .await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+        assert_eq!(told(&ask().await), NEED, "{more}");
+        assert_eq!(t.grant("vwr", &board).await, None, "{more}");
+        let page = t.page("vwr", &board).await;
+        let said = "<li>The galaxy role <strong>helpers</strong>: the members of 1 group: \
+                    <strong>crew</strong></li>";
+        assert!(page.contains(said), "{more}: {page}");
+        assert!(t.agree_on("vwr", &page).await);
+        assert_eq!(told(&ask().await), TOKEN);
+    }
+}
+
+/// Whoever may change the settings or the secrets of a space controls its
+/// code as who deploys does: named by a rule, on a galaxy's space and on a
+/// person's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_page_names_who_changes_the_settings_or_the_secrets() {
+    let t = Team::start().await;
+    let mut roles = Vec::new();
+    for (name, perm) in [
+        ("setter", "space.settings.edit"),
+        ("keeper", "space.secrets.edit"),
+        ("reader", "space.logs.read"),
+    ] {
+        let perms = serde_json::json!(["space.open", perm]);
+        let role = serde_json::json!({"kind": "space", "name": name, "permissions": perms});
+        roles.push(t.role(role).await);
+    }
+    t.connect("adm").await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    for (who, at, name) in [
+        ("gown", spaces, "board"),
+        ("gown", "/api/v1/spaces", "desk"),
+    ] {
+        let space = t.space(who, at, name).await;
+        let rules = serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "pub-plain", "role": roles[0]},
+            {"principal_kind": "group", "principal": "team", "role": roles[1]},
+            {"principal_kind": "user", "principal": "mgr", "role": roles[2]},
+        ]});
+        let path = format!("/api/v1/spaces/{name}/access");
+        let done = t
+            .hub
+            .change(who, "PUT", &path, space.revision, Some(rules))
+            .await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+        let page = t.page("adm", &space).await;
+        assert!(page.contains("deploy or change its settings or secrets"));
+        assert!(page.contains("1 group: <strong>team</strong>"), "{page}");
+        assert!(page.contains("<strong>pub-plain</strong>"), "{page}");
+        assert!(!page.contains("<strong>mgr</strong>"), "{page}");
+        let again = "asked again when the space gets another owner";
+        let not = "not asked again when the rules of the space, a role or the members of a group";
+        if name == "desk" {
+            assert!(page.contains(again) && page.contains(not), "{page}");
+        }
+    }
+}
+
+/// A form that does not say who controlled the space on the page that was
+/// read is not an agreement, for a galaxy's space and for a person's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_form_without_the_controllers_is_no_agreement() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    t.connect("adm").await;
+    for (at, name) in [(spaces, "board"), ("/api/v1/spaces", "desk")] {
+        let space = t.space("gpub", at, name).await;
+        let page = t.page("adm", &space).await;
+        let form = answer_of(&page, "agree");
+        let fields = form.split('&').filter(|f| !f.starts_with("control="));
+        let less = fields.collect::<Vec<_>>().join("&");
+        assert_ne!(less, form);
+        for form in [less.clone(), format!("control=&{less}")] {
+            let (status, body, to) = t.browse("adm", "/auth/consent", Some(form)).await;
+            assert_eq!(status, 303, "{body}");
+            assert!(to.starts_with("/auth/connect?"), "{name}: {to}");
+            assert_eq!(t.grant("adm", &space).await, None, "{name}");
+        }
+        assert!(t.agree_on("adm", &page).await);
+    }
+}
+
+/// The viewer signs out, is disabled or may not open the space any more while
+/// the service makes the token: it is not given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_who_is_gone_while_the_token_is_made_gets_none() {
+    use openseat_store::repo::SessionRepo;
+    let t = Team::start().await;
+    let store = &t.hub.app.store;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    let finance = t.space("adm2", "/api/v1/galaxies/finance/spaces", "ingest");
+    let finance = finance.await;
+    let rules = |who: &str| {
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": who, "role": "viewer"},
+        ]})
+    };
+    let open_to = async |who: &str| {
+        let revision = t.stored("ingest").await.revision;
+        let path = "/api/v1/spaces/ingest/access";
+        let body = Some(rules(who));
+        let done = t.hub.change("adm2", "PUT", path, revision, body).await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    };
+    open_to("vwr").await;
+    let connection = t.connect("vwr").await;
+    let vwr = t.hub.id_of("vwr").await;
+    for (how, space) in [
+        ("signed out", &board),
+        ("ended", &board),
+        ("no access", &finance),
+        ("disabled", &board),
+    ] {
+        t.agree("vwr", space).await;
+        let socket = t.unit(space);
+        let mut old = store
+            .connection_by_id(connection.id)
+            .await
+            .unwrap()
+            .unwrap();
+        old.tokens.access_expires_at = Some(now() + 1000);
+        store.put_connection(&old).await.unwrap();
+        let refreshes = t.si.with(|s| {
+            s.refresh_delay_ms = 2000;
+            s.refreshes
+        });
+        let lasts = if how == "ended" { 1500 } else { HOUR };
+        let identity = t.identity_for("vwr", space, lasts).await;
+        let (answer, ()) = tokio::join!(t.ask(&socket, &identity), async {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            match how {
+                "ended" => {}
+                "signed out" => {
+                    for session in store.sessions_of_user(vwr).await.unwrap() {
+                        store.delete_session(session.id).await.unwrap();
+                    }
+                }
+                "no access" => open_to("pub-plain").await,
+                _ => {
+                    let path = "/api/v1/users/vwr";
+                    let user = t.hub.get("adm", path).await.json();
+                    let body = Some(serde_json::json!({"disabled": true}));
+                    let revision = user["revision"].as_i64().unwrap();
+                    let done = t.hub.change("adm", "PATCH", path, revision, body).await;
+                    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+                }
+            }
+        });
+        t.si.with(|s| s.refresh_delay_ms = 0);
+        assert_eq!(t.si.with(|s| s.refreshes), refreshes + 1, "{how}");
+        let want = (403, "integration.identity_invalid");
+        assert_eq!(told(&answer), want, "{how}: {}", answer.1);
+        assert!(answer.1.get("access_token").is_none(), "{how}");
+    }
+}
+
+/// The control of the galaxy changes, or the attachment ends, while the
+/// service makes the token: it is not given, and the grant is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_ends_a_grant_while_its_token_is_made_keeps_the_token() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    let mut connection = t.connect("vwr").await;
+    let socket = t.unit(&board);
+    let identity = t.identity("vwr", &board).await;
+    for how in ["member", "detach", "move"] {
+        t.agree("vwr", &board).await;
+        // The token of the connection is at its end: the next one waits for
+        // the service.
+        connection = {
+            let mut old = t
+                .hub
+                .app
+                .store
+                .connection_by_id(connection.id)
+                .await
+                .unwrap()
+                .unwrap();
+            old.tokens.access_expires_at = Some(now() + 1000);
+            t.hub.app.store.put_connection(&old).await.unwrap();
+            old
+        };
+        // Storing the connection again ends no agreement by itself.
+        assert!(t.grant("vwr", &board).await.is_some(), "{how}");
+        let refreshes = t.si.with(|s| {
+            s.refresh_delay_ms = 2000;
+            s.refreshes
+        });
+        let (answer, ()) = tokio::join!(t.ask(&socket, &identity), async {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            match how {
+                "member" => t.join("gown", "analytics", "pub-plain", "member").await,
+                "detach" => {
+                    let path = "/api/v1/spaces/board/integrations/o2";
+                    let token = t.hub.token("gpub");
+                    let done = t.hub.send(token, "DELETE", path, None, None).await;
+                    assert_eq!(done.status, 204);
+                }
+                _ => {
+                    let path = "/api/v1/galaxies/analytics/spaces/board/offer";
+                    let body = Some(serde_json::json!({"to_user": "pub-plain"}));
+                    let token = t.hub.token("gown");
+                    let done = t.hub.send(token, "PUT", path, None, body).await;
+                    assert!(done.status.is_success(), "{}", done.json());
+                    let path = "/api/v1/spaces/board/accept";
+                    let done = t.hub.post("pub-plain", path, serde_json::json!({})).await;
+                    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+                }
+            }
+        });
+        t.si.with(|s| s.refresh_delay_ms = 0);
+        assert_eq!(t.si.with(|s| s.refreshes), refreshes + 1, "{how}");
+        // The account it moved to lets nobody in: the viewer opens it no more.
+        let gone = (403, "integration.identity_invalid");
+        let want = if how == "move" { gone } else { NEED };
+        assert_eq!(told(&answer), want, "{how}: {}", answer.1);
+        assert!(answer.1.get("access_token").is_none(), "{how}");
+        assert_eq!(t.grant("vwr", &board).await, None, "{how}");
+        if how == "detach" {
+            t.attach("gpub", "board").await;
+        }
+    }
+}
+
+/// A space that moves gives tokens again under its new owner, and what was
+/// agreed under the one before counts no more, nor does a page read then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_that_moved_asks_its_viewers_again() {
+    let t = Team::start().await;
+    let desk = t.space("gpub", "/api/v1/spaces", "desk").await;
+    let revision = t.stored("desk").await.revision;
+    let body = Some(serde_json::json!({"self_access": true}));
+    let path = "/api/v1/spaces/desk";
+    let on = t.hub.change("gpub", "PATCH", path, revision, body).await;
+    assert_eq!(on.outcome(), (200, None), "{}", on.json());
+    // An administrator opens the space whoever owns it.
+    t.connect("adm").await;
+    let socket = t.unit(&desk);
+    let identity = t.identity("adm", &desk).await;
+    let ask = async || t.ask(&socket, &identity).await;
+    let personal = t.page("adm", &desk).await;
+    assert!(personal.contains("its owner, <strong>gpub</strong>"));
+    assert!(t.agree_on("adm", &personal).await);
+    assert_eq!(told(&ask().await), TOKEN);
+    let (status, _) = asked_on_socket(&socket, "GET /v1/space").await;
+    assert_eq!(status, 200);
+
+    let adopt = "/api/v1/galaxies/analytics/spaces/desk/adopt";
+    let moved = t.hub.post("gpub", adopt, serde_json::json!({})).await;
+    assert_eq!(moved.outcome(), (200, None), "{}", moved.json());
+    assert_eq!(t.grant("adm", &desk).await, None);
+    assert_eq!(told(&ask().await), NEED);
+    assert!(!t.agree_on("adm", &personal).await);
+    assert_eq!(t.grant("adm", &desk).await, None);
+    let (status, body) = asked_on_socket(&socket, "GET /v1/space").await;
+    assert_eq!(told(&(status, body)), (403, "hub.self_access_off"));
+    let of_galaxy = t.page("adm", &desk).await;
+    assert!(t.agree_on("adm", &of_galaxy).await);
+    assert_eq!(told(&ask().await), TOKEN);
+
+    let offer = "/api/v1/galaxies/analytics/spaces/desk/offer";
+    let to = Some(serde_json::json!({"to_user": "pub-plain"}));
+    let token = t.hub.token("gown");
+    let made = t.hub.send(token, "PUT", offer, None, to).await;
+    assert!(made.status.is_success(), "{}", made.json());
+    let accept = "/api/v1/spaces/desk/accept";
+    let moved = t.hub.post("pub-plain", accept, serde_json::json!({})).await;
+    assert_eq!(moved.outcome(), (200, None), "{}", moved.json());
+    assert_eq!(t.grant("adm", &desk).await, None);
+    assert_eq!(told(&ask().await), NEED);
+    // Neither the galaxy's page nor that of the first owner counts.
+    for old in [&of_galaxy, &personal] {
+        assert!(!t.agree_on("adm", old).await);
+        assert_eq!(t.grant("adm", &desk).await, None);
+    }
+    let page = t.page("adm", &desk).await;
+    assert!(page.contains("its owner, <strong>pub-plain</strong>"));
+    assert!(t.agree_on("adm", &page).await);
+    assert_eq!(told(&ask().await), TOKEN);
+}
+
+/// Who may not open a galaxy's space is told on the consent page what is told
+/// of a space that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_consent_page_tells_a_stranger_of_no_space() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    let nowhere = openseat_types::id::SpaceId::new();
+    let mut answers = Vec::new();
+    for id in [board.id, nowhere] {
+        let path = format!("/auth/connect?space={id}&integration=o2");
+        let form = format!("space={id}&integration=o2&decision=agree");
+        for (path, form) in [(path.as_str(), None), ("/auth/consent", Some(form))] {
+            let (status, body, _) = t.browse("pub-plain", path, form).await;
+            assert_eq!(status, 404, "{body}");
+            assert!(!body.contains("analytics"), "{body}");
+            answers.push(body.contains("There is no space you may open at this address."));
+        }
+    }
+    assert_eq!(answers, [true; 4]);
+}
+
+/// GX-19: a galaxy has no account of its own, so a job of it gets no owner's
+/// token, also not from an attachment that should not be there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_galaxys_space_gets_no_owners_token() {
+    use openseat_store::testing_galaxies as raw;
+    let f = fixture().await;
+    let store = &f.app.store;
+    connect(&f, &f.app.integrations, f.admin, "s1").await;
+    let (space, sockets, _) = owner_job(&f, 1).await;
+    let ask = async || on_socket(&sockets[0], "/v1/integrations/o2/token", "{}").await;
+    assert_eq!(told(&ask().await), TOKEN);
+    let analytics = openseat_types::id::GalaxyId::new();
+    raw::insert_galaxy(store, analytics, "analytics")
+        .await
+        .unwrap();
+    // The space moves while the service makes the owner's token: it is not
+    // given.
+    let connection = store.connection(f.admin, f.o2.id).await.unwrap();
+    let mut old = connection.unwrap();
+    old.tokens.access_expires_at = Some(now() + 1000);
+    store.put_connection(&old).await.unwrap();
+    f.si.with(|s| s.refresh_delay_ms = 2000);
+    let (answer, ()) = tokio::join!(ask(), async {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        raw::give_to_galaxy(store, space.id, analytics)
+            .await
+            .unwrap();
+    });
+    assert_eq!(f.si.with(|s| s.refreshes), 1);
+    assert_eq!(told(&answer), NOT_ATTACHED, "{}", answer.1);
+    let refused = ask().await;
+    assert_eq!(told(&refused), NOT_ATTACHED, "{}", refused.1);
+}
+
+/// GX-21: a run that a galaxy's space starts itself names no account; one of a
+/// personal space names its owner, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_the_space_starts_names_nobody() {
+    use openseat_store::repo::RunRepo;
+    use openseat_store::testing_galaxies as raw;
+    use openseat_types::api::hub_socket::AttachedAs;
+    let f = fixture().await;
+    let store = &f.app.store;
+    let (space, sockets, _) = bound_space(&f, model::SpaceKind::Job, AttachedAs::Viewer, 1).await;
+    store.set_self_access(space.id, true, now()).await.unwrap();
+    let start = async || {
+        let (status, body) = asked_on_socket(&sockets[0], "POST /v1/space/runs").await;
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["trigger"], "self", "{body}");
+        let run = store.run(body["id"].as_str().unwrap().parse().unwrap());
+        (body["requested_by"].clone(), run.await.unwrap().unwrap())
+    };
+    let (named, run) = start().await;
+    assert_eq!((named, run.requested_by), ("admin".into(), Some(f.admin)));
+    let analytics = openseat_types::id::GalaxyId::new();
+    raw::insert_galaxy(store, analytics, "analytics")
+        .await
+        .unwrap();
+    raw::give_to_galaxy(store, space.id, analytics)
+        .await
+        .unwrap();
+    f.app.deployer.cancel_run(run.id, None).await.ok();
+    let (named, run) = start().await;
+    assert_eq!((named, run.requested_by), (serde_json::Value::Null, None));
+    // The space reads itself, with its galaxy as the owner.
+    let (status, body) = asked_on_socket(&sockets[0], "GET /v1/space").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["owner"], "galaxy:analytics", "{body}");
+    assert!(body["owner_approval"].is_null(), "{body}");
 }
 
 /// A deployment from the space's Git source brings an uploaded program only

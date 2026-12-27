@@ -12,7 +12,7 @@ use crate::model::{
     DeviceCode, DeviceCodeId, DevicePoll, DeviceStart, DeviceStartLimit, EndWrites, EndedRun,
     Environment, EnvironmentState, Firing, ForeignBundle, Grant, Group, Identity, IdentityId,
     Integration, Lease, LoginAttempt, LoginReservation, LoginReservations, MailCount, Millis,
-    OutboxRow, Output, Principal, ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest,
+    OutboxRow, Output, Owner, Principal, ProviderRecord, Run, SamlCaps, SamlFinish, SamlRequest,
     ScheduleRow, SealedTokens, Secret, SecretChange, Session, Source, Space, SpaceHub, SpaceMail,
     StrayUnit, Token, User, Version,
 };
@@ -1049,8 +1049,8 @@ forward! {
         fn version_source(version: VersionId) -> StoreResult<Option<DeploymentSource>>;
         fn attachments(space: SpaceId) -> StoreResult<Vec<Attachment>>;
         fn attachment(space: SpaceId, integration: IntegrationId) -> StoreResult<Option<Attachment>>;
-        fn put_attachment(attachment: &Attachment) -> StoreResult<()>;
-        fn delete_attachment(space: SpaceId, integration: IntegrationId) -> StoreResult<bool>;
+        fn put_attachment(attachment: &Attachment, owner: Owner) -> StoreResult<()>;
+        fn delete_attachment(space: SpaceId, integration: IntegrationId, owner: Owner) -> StoreResult<bool>;
         fn owner_changed(space: SpaceId) -> StoreResult<()>;
         fn grant(user: UserId, space: SpaceId, integration: IntegrationId) -> StoreResult<Option<Grant>>;
         fn grant_by_id(id: GrantId) -> StoreResult<Option<Grant>>;
