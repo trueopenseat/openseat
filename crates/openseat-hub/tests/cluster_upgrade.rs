@@ -21,7 +21,8 @@
 //! `testing_galaxies` writes such an owner. That a release before galaxies
 //! leaves a galaxy's space alone is not shown here, since this build knows
 //! galaxies. One test is of a space that moves into a galaxy while two
-//! nodes run it.
+//! nodes run it, and one of a cluster upgraded node by node, where galaxies
+//! wait for the last node.
 //!
 //! The last test is of a member of the serial before uploaded programs
 //! (RS6), and of the operator's switch for them in a running cluster.
@@ -62,6 +63,10 @@ fn three_nodes(test: &str) -> Option<Cluster> {
 fn nodes_of(test: &str, nodes: usize) -> Option<Cluster> {
     if !cfg!(feature = "test-hooks") || !cfg!(feature = "test-serial") {
         eprintln!("skipped: {test}: needs the features test-hooks and test-serial");
+        assert!(
+            std::env::var("OPENSEAT_REQUIRE_CLUSTER").as_deref() != Ok("1"),
+            "{test} cannot run without the features test-hooks and test-serial"
+        );
         return None;
     }
     if !cluster::can_run(
@@ -714,6 +719,85 @@ fn an_older_node_drains_and_is_upgraded_beside_a_run_it_left_for_the_newer() {
         std::fs::read_to_string(&lines).unwrap() == "+\n-\n"
     });
     no_node_calls_anything_corrupt(&cluster);
+}
+
+/// GX-60: a cluster is upgraded node by node. No galaxy is made before the
+/// last node is; then each node makes one. A node of the release before that
+/// is started again afterwards is not kept out, so an administrator must not
+/// start one (`docs/upgrade.md`): the galaxies stay, and no more are made.
+#[test]
+fn galaxies_wait_for_the_last_node_of_a_rolling_upgrade() {
+    const WITH: u32 = openseat_types::release::GALAXIES_SERIAL;
+    let Some(cluster) = nodes_of("galaxies_wait_for_the_last_node", 2) else {
+        return;
+    };
+    let release = |node: usize, serial: u32| {
+        cluster
+            .node(node)
+            .set_env("OPENSEAT_TEST_SERIAL", &serial.to_string());
+    };
+    let active = |index: usize| {
+        let name = format!("n{index}");
+        eventually(
+            &format!("node {name} active"),
+            Duration::from_secs(90),
+            || live_state(&cluster, &name) == "active",
+        );
+    };
+    let upgrade = |node: usize| {
+        cluster.node(node).stop_clean();
+        release(node, WITH);
+        cluster.node(node).start();
+        active(node);
+    };
+    release(0, WITH - 1);
+    release(1, WITH - 1);
+    let token = cluster.first_admin(0);
+    active(0);
+    cluster.node(1).start();
+    active(1);
+    let make = |node: usize, name: &str| {
+        cluster.node(node).api().request(
+            "POST",
+            "/api/v1/galaxies",
+            Some(&token),
+            Some(&format!(r#"{{"name":"{name}"}}"#)),
+        )
+    };
+    let waits = |node: usize, older: &str| {
+        let refused = make(node, "orbit");
+        assert_eq!(refused.status, 409, "{}", refused.text());
+        let refused = refused.json();
+        assert_eq!(refused["code"], "galaxy.cluster_mixed", "{refused}");
+        let why = refused["message"].as_str().unwrap();
+        assert!(why.contains(older), "{why}");
+    };
+
+    upgrade(1);
+    waits(1, "`n0`");
+    upgrade(0);
+    for (node, name) in [(0, "analytics"), (1, "finance")] {
+        let made = make(node, name);
+        assert_eq!(made.status, 201, "{}", made.text());
+    }
+
+    cluster.node(0).stop_clean();
+    release(0, WITH - 1);
+    cluster.node(0).start();
+    active(0);
+    waits(1, "`n0`");
+    let listed = cluster
+        .node(1)
+        .api()
+        .request("GET", "/api/v1/galaxies", Some(&token), None);
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    let names: Vec<String> = listed.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|galaxy| galaxy["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["analytics", "finance"]);
 }
 
 // ---------------------------------------------------------------------

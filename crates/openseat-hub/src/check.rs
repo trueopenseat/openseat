@@ -147,6 +147,21 @@ impl DbRead {
         Ok(names)
     }
 
+    /// The names and aliases of spaces that begin with a galaxy's name and
+    /// `--`.
+    async fn names_with_a_galaxys_prefix(&self) -> Result<Vec<String>, String> {
+        use openseat_store::repo::GalaxyRepo;
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_names_with_a_galaxys_prefix(path)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        self.store()?
+            .names_with_a_galaxys_prefix()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// The kind of the address of a space with this value, if there is
     /// one.
     async fn address_kind(&self, value: &str) -> Result<Option<String>, String> {
@@ -719,6 +734,24 @@ async fn check_account_names(out: &mut String, db: &DbRead) {
             out,
             "accounts: WARNING: the account `{}` is named like a galaxy that owns a space. Make \
              an account with another name for the person, and delete this one.",
+            name.escape_debug()
+        );
+    }
+}
+
+/// The `names:` lines: a name or an alias of a space that is kept for the
+/// addresses of a galaxy's spaces (GX-77). This release stores none; a node
+/// of an older one that was started beside it can.
+async fn check_kept_names(out: &mut String, db: &DbRead) {
+    let Ok(names) = db.names_with_a_galaxys_prefix().await else {
+        return;
+    };
+    for name in names {
+        let _ = writeln!(
+            out,
+            "names: WARNING: a space has the name or the alias `{}`, which is kept for a galaxy: \
+             a node of an older release stored it. Run no such node any more. Remove the alias, \
+             or deploy the space under another name and delete this one.",
             name.escape_debug()
         );
     }
@@ -2823,6 +2856,7 @@ async fn report_and_identity(
     check_sign_in(&mut out, config, &db, &mut problems).await;
     check_group_roles(&mut out, config, &db, &mut problems).await;
     check_account_names(&mut out, &db).await;
+    check_kept_names(&mut out, &db).await;
     check_uploaded_programs(&mut out, config, &db).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;

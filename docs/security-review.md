@@ -1498,3 +1498,62 @@ it.
 
 Not run here: the tests of an uploaded program on the `systemd` backend
 (`tests/e2e_systemd_rust.rs`) need a host with systemd and the helper.
+
+## Galaxies: who may give what (galaxies, GX1)
+
+What was read: the rules of [galaxies](./galaxies.md) that stop an account
+from getting, or giving, more than it holds. They were read by their author
+and by automated reviews, not by a person who did not write them; the
+specification's request for a second reader is not met here.
+
+*   **What the giver holds is counted from the galaxy itself.** Whoever gives,
+    changes or takes a galaxy role must hold each galaxy permission of the
+    role, and each permission it gives in the spaces. The second part is
+    compared with what the giver's own galaxy roles give within the giver's
+    reach and what the giver holds in every space, not with the spaces that
+    exist. Otherwise an empty galaxy would refuse nobody, and the role would
+    count for the spaces made later. Tests:
+    `an_empty_galaxy_gives_no_more_power_than_a_full_one`,
+    `what_a_galaxy_role_is_given_by`, `only_an_owner_makes_owners`.
+*   **A galaxy role is widened by an administrator only.** A role counts in
+    every galaxy of the Hub, so a change of it reaches galaxies that the
+    account changing it is no member of. Making a role that gives more than
+    `galaxy.open`, or changing one so that somebody who has it may hold more,
+    needs the server role `admin` in full. `server.roles.manage` alone makes
+    a role that gives `galaxy.open`, narrows one and deletes one. Tests:
+    `widening_a_galaxy_role_needs_admin`,
+    `a_smaller_space_role_of_a_galaxy_role_needs_admin`,
+    `a_wider_reach_wakes_nothing_the_token_does_not_cover`.
+*   **A group is no way around it.** Adding an account to a group, or removing
+    one, needs what giving the galaxy role of the group needs, in each galaxy
+    the group is a member of. Tests: `a_member_group_is_a_way_into_the_galaxy`,
+    `a_member_group_is_changed_by_who_holds_its_role`.
+*   **A rule that sleeps counts when it wakes.** A rule that is bound to a
+    galaxy gives nothing to who is no member. Whoever makes an account a member
+    again must hold what such rules give it. Test:
+    `becoming_a_member_wakes_no_rule_the_actor_does_not_hold`.
+*   **The reach of the server role is the limit.** A server `viewer` with the
+    galaxy role `admin` reads the galaxy and changes nothing. Whoever takes
+    over the sign-in of such an account must also hold what its reach holds
+    back now. Tests: `what_each_galaxy_role_gives`,
+    `what_a_targets_reach_holds_back_in_a_galaxy_counts`.
+*   **Linking an identity.** A sign-in puts the account into the groups of the
+    provider's `group_map`, and only the provider knows which. So whoever links
+    must be able to give what each of them gives, for the own account too.
+    Before, an account with `server.users.manage` could get a role it did not
+    hold in this way. What a group is given after the link is not checked
+    against it: the provider hands that out. Tests:
+    `linking_an_identity_is_no_way_up_through_the_providers_groups`,
+    `an_unlinked_account_leaves_the_providers_groups`.
+*   **The last owner.** The store counts the enabled accounts that hold `owner`
+    directly and writes in one step, so two changes at one moment do not remove
+    both. An administrator may disable or delete the last one; the galaxy is
+    then listed until it has an owner. Tests: `the_last_direct_owner_stays`,
+    `a_galaxy_that_loses_its_last_owner_is_named`.
+*   **Names.** Who may not open a galaxy is told that there is none. One answer
+    tells otherwise, by design: a name for a space that begins with a galaxy's
+    name and `--` is refused, which says that the galaxy exists.
+*   **An older node.** A node of the release before galaxies knows none of these
+    rules. The Hub makes no galaxy while one is in the cluster, but does not
+    keep one from starting later. The guard is the
+    [upgrade guide](./upgrade.md#galaxies-in-a-cluster).

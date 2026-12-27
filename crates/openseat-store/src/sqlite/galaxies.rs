@@ -92,6 +92,52 @@ fn offer_from(row: &SqliteRow) -> StoreResult<SpaceOffer> {
     })
 }
 
+/// The names of [`GalaxyRepo::names_with_a_galaxys_prefix`].
+const NAMES_WITH_A_PREFIX: &str = "SELECT s.name AS name FROM spaces s
+     JOIN galaxies g ON substr(s.name, 1, length(g.name) + 2) = g.name || '--'
+     UNION
+     SELECT a.value AS name FROM addresses a
+     JOIN galaxies g ON substr(a.value, 1, length(g.name) + 2) = g.name || '--'
+     WHERE a.kind = 'alias'
+     ORDER BY name";
+
+impl SqliteStore {
+    /// [`GalaxyRepo::names_with_a_galaxys_prefix`] of the database at
+    /// `path`, which is only read: none for a database that does not exist
+    /// or that has no galaxies yet.
+    pub async fn read_names_with_a_galaxys_prefix(
+        path: &std::path::Path,
+    ) -> StoreResult<Vec<String>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'galaxies'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_table == 0 {
+                return Ok(Vec::new());
+            }
+            sqlx::query_scalar(NAMES_WITH_A_PREFIX)
+                .fetch_all(&pool)
+                .await
+                .map_err(map_error)
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
+    }
+}
+
 impl GalaxyRepo for SqliteStore {
     async fn insert_galaxy(
         &self,
@@ -428,6 +474,13 @@ impl GalaxyRepo for SqliteStore {
             named_from,
         )
         .await
+    }
+
+    async fn names_with_a_galaxys_prefix(&self) -> StoreResult<Vec<String>> {
+        sqlx::query_scalar(NAMES_WITH_A_PREFIX)
+            .fetch_all(&self.readers)
+            .await
+            .map_err(map_error)
     }
 
     async fn insert_space_in_galaxy(&self, space: &Space, creator: UserId) -> StoreResult<()> {

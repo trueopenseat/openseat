@@ -41,6 +41,7 @@ pages = [
 id = "operate"
 title = "Operate"
 pages = [
+  { doc = "docs/galaxies.md", nav_title = "Galaxies" },
   { doc = "docs/sign-in.md", nav_title = "Sign-in through a provider" },
   { doc = "docs/integrations.md", nav_title = "Integrations" },
   { doc = "docs/mail.md", nav_title = "Mail" },
