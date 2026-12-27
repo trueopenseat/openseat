@@ -221,6 +221,25 @@ other account a password is refused with `auth.invalid_credentials`,
 whether it is right or not. Keep at least one administrator with a local
 password: it is the way in when the provider is down.
 
+### Linking needs what the groups give
+
+Whoever signs in through a provider is put into the Hub groups that its
+`group_map` names. The Hub cannot know beforehand which of them the person
+will be in. So the account that links an identity must be able to give what
+each of these groups gives: its server role, its rules in spaces, and its
+galaxy roles. The groups are those of the `group_map` that exist and belong to
+the provider. The rule holds for your own account too. Otherwise the answer is
+[`role.not_held`](./troubleshooting.md#rolenot_held). On many Hubs only an
+administrator can link.
+
+*   A link that exists is not checked again.
+*   What you give to a provider's group later reaches everybody whom the
+    provider puts there, now or in future. Whoever manages the groups at the
+    provider decides about that.
+
+If your Hub ran before this rule, look once at the links that exist:
+[upgrade.md](./upgrade.md#look-at-the-linked-identities-once).
+
 ## Groups
 
 `group_map` names the provider groups the Hub cares about and the Hub group

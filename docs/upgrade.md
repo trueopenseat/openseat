@@ -889,6 +889,83 @@ the program by other means, set the same mode: the helper starts no unit
 with a volume of a hard quota while others than root may read its program,
 and the error says so.
 
+### Galaxies in a cluster
+
+[Galaxies](./galaxies.md) come with this release, which has serial 2. The
+upgrade makes no galaxy, and every space stays its owner's. With one node
+there is nothing to do. With more than one, follow these rules.
+
+1.  **An installation that may have a first build of serial 1 is not upgraded
+    one node at a time.** Such a build fails on a space that a galaxy owns.
+    If you cannot be sure that every node knows galaxies, stop all nodes,
+    take a backup, upgrade every node, and start them.
+2.  **Upgrade every node before you use galaxies.** While a node of the older
+    release is in the cluster, no galaxy is made, no space goes into one, and
+    no role for galaxies is made or changed. The answer is
+    [`galaxy.cluster_mixed`](./troubleshooting.md#galaxycluster_mixed) or
+    [`role.cluster_mixed`](./troubleshooting.md#rolecluster_mixed).
+3.  **When there is a galaxy, never start a node of the older release again.**
+    The Hub does not prevent it. Such a node does not know what a person may
+    do in a galaxy, so it can let somebody reset the password of an account,
+    or change a group, who may not. It can also give a space or an alias a
+    name that is kept for the galaxy. `openseat-hub check` prints a line
+    `names: WARNING:` for each such name.
+4.  **The way back is the backup** from before the upgrade. Everything made
+    since is lost with it, galaxies included.
+
+If a node of the older release runs beside galaxies nevertheless:
+
+*   It answers a galaxy's space with `503`
+    [`node.space_elsewhere`](./troubleshooting.md#nodespace_elsewhere). The
+    other nodes serve the space.
+*   When a space is given to a galaxy, it stops its instances of the space
+    and closes their WebSockets, within a few seconds.
+*   A run of the space that it finds at its start is left as it is. A drain
+    does not wait for it, and the deadline does not stop it.
+
+Stop that node, upgrade it, and start it again.
+
+### Look at the linked identities once
+
+Until now, whoever held `server.users.manage` could link an identity of a
+sign-in provider to an account without holding what the provider's groups
+give. The person was put into those groups at the next sign-in. Now the link
+is refused unless whoever makes it could give those roles too (see
+[sign-in.md](./sign-in.md#linking-needs-what-the-groups-give)). Links from
+before stay.
+
+If your Hub ran before this release, has a provider with a `group_map`, and
+somebody other than an administrator held `server.users.manage`, look once at
+who linked what. The events are `user.identity_linked`; the `detail` names
+the account, the provider and the subject, and `actor_id` is the account that
+made the link. On PostgreSQL:
+
+```sql
+SELECT created_at, actor_id, detail FROM events
+WHERE kind = 'user.identity_linked' ORDER BY created_at;
+```
+
+Remove a link that should not be there with `openseat admin users unlink`.
+Now that takes the account out of the provider's groups as well. It did not
+before, so accounts may be left in a provider's group without an identity
+there. This lists them:
+
+```sql
+SELECT u.name AS account, g.name AS group_name, g.source AS provider
+FROM group_members m
+JOIN groups g ON g.id = m.group_id
+JOIN users u ON u.id = m.user_id
+WHERE g.source <> 'local'
+  AND NOT EXISTS (SELECT 1 FROM identities i
+                  WHERE i.user_id = m.user_id AND i.provider = g.source)
+ORDER BY 1, 2;
+```
+
+A provider's group is not changed by hand. Link the account to its identity
+and let the person sign in, or delete the group: the next sign-in that needs
+it makes it again, but the rules and roles that named it are gone. On SQLite,
+run the same queries on a copy of the database.
+
 ### Uploaded programs (RS6)
 
 Nothing changes for an installation that does nothing: `rust.allow_binary` is
@@ -1015,26 +1092,10 @@ notification changes its meaning: each stays an account's. On SQLite the
 table `spaces` is written again, so keep free disk space of about the size
 of that table for the upgrade.
 
-**Galaxies.** In a later build a galaxy, a group of accounts, can own a
-space. This release, of serial 2, has the tables and does not run such a
-space yet. A node of serial 1 does not run one either. Both leave all of it
-to a node of the later build. The first builds of serial 1 cannot do that:
-they do not know that a space can have an owner other than an account. Such
-a build must never run beside a build in which a galaxy can own a space. If
-any node of an installation has one, stop all nodes, take a backup, upgrade
-every node, and start them. Do not upgrade such an installation one node at
-a time.
-
-While a node that does not run the spaces of galaxies, as a node of serial
-1, runs beside a node of the later build:
-
-*   It answers a galaxy's space with `503`
-    [`node.space_elsewhere`](./troubleshooting.md#nodespace_elsewhere). A
-    node of the later build serves the space.
-*   When a space is given to a galaxy, it stops its instances of the space
-    and closes their WebSockets, within a few seconds.
-*   A run of the space that it finds at its start is left as it is. A drain
-    does not wait for it, and the deadline does not stop it.
+A build of serial 1 can run beside this release only if it knows that a
+space may have an owner other than an account. The first builds of serial 1
+do not. What to do about them, and what the other builds of serial 1 do with
+a galaxy's space, is in [Galaxies in a cluster](#galaxies-in-a-cluster).
 
 To upgrade:
 

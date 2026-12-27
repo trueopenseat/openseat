@@ -696,7 +696,7 @@ accounts only.
 | `groups_claim` | text | `"groups"` | The claim with the list of the user's groups at the provider. |
 | `create_accounts` | text or list | `"never"` | `"never"`, `"always"` (not with `oauth2`), or a list of provider groups whose members get an account at their first sign-in. |
 | `default_role` | text | `"viewer"` | The name of the server role a created account gets: any server role but `admin`, such as `"publisher"` or a role made with `openseat admin roles`. A name that is no server role makes the account a `viewer`, and `openseat-hub check` reports it. A role named here is neither renamed nor deleted (`role.in_use`). |
-| `group_map` | table | empty | Provider group = Hub group. A Hub group may be named by one provider only. |
+| `group_map` | table | empty | Provider group = Hub group. A Hub group may be named by one provider only. Who links an identity of the provider to an account must be able to give what each of these groups gives; see [sign-in.md](./sign-in.md#linking-needs-what-the-groups-give). |
 | `fresh_sign_in` | boolean | `false` | `oidc` and `saml` only. Whether the account pages may send a person to this provider to prove who they are again, to make a token (see [account-pages.md](./account-pages.md)). Turn it on only after you tested that the provider signs a person in again when asked (`prompt=login` and `max_age=0`, or `ForceAuthn`) and reports when. Off, an account that signs in only here makes tokens with the command line. Local accounts and `pam` accounts always prove it with their password. |
 
 Addresses must be `https`, without a fragment; `http` is accepted for a
@@ -882,8 +882,8 @@ reads and checks it; volumes come with a later part of the galaxies work.
 
 ## `[galaxies]`
 
-Galaxies: groups of spaces with members and volumes of their own; see
-[`openseat galaxy`](./cli.md#openseat-galaxy). The table is optional.
+[Galaxies](./galaxies.md): groups of spaces with members and volumes of their
+own. The table is optional.
 `max`, `reserved_names` and the default bounds count when a galaxy is made.
 Volumes come with a later part of the galaxies work, and until then the two
 `volume_` keys are only read and checked.

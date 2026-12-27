@@ -412,11 +412,11 @@ drain waits for ever. An instance that crashed counts as left until its
 stop is confirmed, and a held space is freed only when the node has
 nothing of it counted.
 
-During a rolling upgrade a run may belong to a space that a galaxy owns,
-which only a node of the newer release runs. A node that found such a run
-at its start leaves it as it is: the node can be `empty` while the run goes
-on, and the deadline does not stop it. See
-[the upgrade notes](./upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
+A node of the release before galaxies leaves a run of a galaxy's space that
+it found at its start as it is: the node can be `empty` while the run goes
+on, and the deadline does not stop it. Such a node must not run beside
+galaxies at all. See
+[Galaxies in a cluster](./upgrade.md#galaxies-in-a-cluster).
 
 A drain is one way. A node does not become `active` again; stop it. A
 node that was declared gone while it drained, and rejoins, is `draining`
@@ -603,6 +603,23 @@ value is `active`. So the cluster is down for the change:
     cluster's. Start the others.
 
 A node that keeps the older table is refused from then on.
+
+## Galaxies
+
+Every node serves the spaces of a [galaxy](./galaxies.md) as any other space.
+A change on one node counts there at once and on the others soon:
+
+*   a member added, changed or removed: within `access.cache_ttl` (30 seconds
+    by default);
+*   a galaxy role changed: within five seconds.
+
+While a node of a release that does not know galaxies is in the cluster, no
+galaxy is made and no space goes into one (`galaxy.cluster_mixed`). Do not
+start such a node when there are galaxies: see
+[the upgrade guide](./upgrade.md#galaxies-in-a-cluster).
+
+The keys of `[galaxies]` are not among those that nodes compare. Keep them
+equal: each node uses its own when it makes a galaxy.
 
 ## The data directory of a member
 

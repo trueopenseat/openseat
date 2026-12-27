@@ -210,6 +210,19 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
+- Galaxies: a group of spaces that belongs to a team, with members and
+  roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
+  makes one with `openseat galaxy create`. A space is made in a galaxy,
+  moved in, or offered to an account over the API. In a cluster, upgrade
+  every node first, and never start a node of the older release when there
+  is a galaxy. `openseat-hub check` names a space or an alias that such a
+  node gave a name kept for a galaxy.
+- Linking an identity of a sign-in provider to an account needs what every
+  group in the provider's `group_map` gives (`role.not_held`), and removing
+  the last link takes the account out of the provider's groups. **If your
+  Hub ran before, look once at the events `user.identity_linked`:** an
+  account that managed users, but was no administrator, could give more
+  than it held in this way. `docs/upgrade.md` says how.
 - Galaxies have an API: `/galaxies`, their members and their events. Each
   route needs a permission held in that galaxy; who may not open a galaxy
   is told that there is none. `GET /roles` lists the galaxy roles after the

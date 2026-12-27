@@ -2103,6 +2103,21 @@ pub async fn the_prefix_of_a_galaxys_addresses_is_kept_free(store: &HubStore) {
         .insert_address(&domain(&sales, "analytics--y.example.com"), 9)
         .await
         .unwrap();
+
+    // A node of an older release writes such names and aliases beside a
+    // galaxy; they are found. `finance--y` is an alias from above.
+    store
+        .insert_space(&space("finance--b", &ada))
+        .await
+        .unwrap();
+    let found = store.names_with_a_galaxys_prefix().await.unwrap();
+    assert_eq!(found, Vec::<String>::new());
+    let finance = GalaxyId::new();
+    crate::testing_galaxies::insert_galaxy(store, finance, "finance")
+        .await
+        .unwrap();
+    let found = store.names_with_a_galaxys_prefix().await.unwrap();
+    assert_eq!(found, ["finance--b", "finance--y"]);
 }
 
 /// The last enabled account that holds `owner` directly is neither demoted

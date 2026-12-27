@@ -3936,6 +3936,10 @@ pub trait GalaxyRepo: Send + Sync {
     fn ownerless_galaxies(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<(GalaxyId, GalaxyName)>>> + Send;
+    /// The names and aliases of spaces that begin with a galaxy's name and
+    /// `--`, in order. The store writes none (GX-77), but a node of an older
+    /// release, started beside this one, can.
+    fn names_with_a_galaxys_prefix(&self) -> impl Future<Output = StoreResult<Vec<String>>> + Send;
     /// Inserts a space that a galaxy owns, as [`SpaceRepo::insert_space`]
     /// does, with a `collaborator` rule of its creator that is bound to the
     /// galaxy, in one transaction. `space.owner` is the galaxy
