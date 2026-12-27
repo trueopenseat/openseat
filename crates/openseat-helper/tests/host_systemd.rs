@@ -18,6 +18,7 @@ use openseat_helper::probe;
 use openseat_helper::request::{Caller, Helper, Policy};
 use openseat_helper::systemd::Bus;
 use openseat_helper::unit::Host;
+use openseat_helper::volumes::PodmanEntry;
 use openseat_types::config::{HubConfig, Protection};
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, ProbeOutcome,
@@ -40,6 +41,8 @@ const HUB: Owner = Owner {
     uid: 60001,
     gid: 60001,
 };
+/// The host's id of container id 1 of a world's `podman` entry.
+const SUBORDINATE: u32 = 1_500_000_000;
 const SECRET: &str = "s3cret-value-that-must-not-leak";
 
 fn should_run() -> bool {
@@ -240,6 +243,23 @@ impl World {
         )
         .unwrap();
         policy.uid_range = (first_id, last_id);
+        // Projects and a `podman` entry of the world's own. Nothing runs as
+        // these ids but what a test starts, so they need no account.
+        policy.project_ids = Some((name_id + 400_000, name_id + 400_009));
+        policy.podman_backends = vec![PodmanEntry {
+            name: "containers".into(),
+            runtime_user: "runtime".into(),
+            other_ids: [(10_000, 60_000), (9000, 9999)],
+        }];
+        policy.passwd = dir.path().join("passwd");
+        policy.subgid = dir.path().join("subgid");
+        let runtime = name_id + 400_010;
+        std::fs::write(
+            &policy.passwd,
+            format!("runtime:x:{runtime}:{runtime}::/:\n"),
+        )
+        .unwrap();
+        std::fs::write(&policy.subgid, format!("runtime:{SUBORDINATE}:65536\n")).unwrap();
         let (log, records) = Log::memory();
         let bus = Bus::connect(prefix.clone()).expect("the system bus of a host with systemd");
         Self {
@@ -2036,6 +2056,90 @@ fn a_volume_bind_swapped_before_the_start_is_refused() {
         stopped > 0,
         "systemd never mounted the link's directory; the race did not happen here:\n{log}"
     );
+}
+
+/// DL-17: the helper limits a volume that the maintenance container made,
+/// and changes neither its owner nor its mode. Whether the file system
+/// enforces it shows only where `/var/tmp` is on XFS or ext4 with
+/// `prjquota`; elsewhere the helper must say that there is no quota.
+#[test]
+fn a_podman_volume_gets_a_quota_that_holds() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(61_000, None, Vec::new());
+    let runtime = 61_000 + 400_010;
+    let group = SUBORDINATE + 60_999;
+    let id = VolumeId::new();
+    let volumes = world.data.join("volumes");
+    let around = volumes.join("podman/containers");
+    let dir = around.join(id.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::chown(&volumes, Some(HUB.uid), Some(HUB.gid)).unwrap();
+    std::os::unix::fs::chown(&around, Some(runtime), Some(runtime)).unwrap();
+    std::os::unix::fs::chown(&dir, Some(runtime), Some(group)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).unwrap();
+    let limit = |mib: u64| Operation::VolumeQuota {
+        backend: "containers".into(),
+        volume_id: id,
+        quota_bytes: mib << 20,
+    };
+    let first = world.call(limit(8));
+    let is_untouched = || {
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+            (runtime, group, 0o2770)
+        );
+    };
+    is_untouched();
+    match first {
+        Outcome::Ok { reply } => assert_eq!(reply, Reply::Done),
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::VolumeQuotaUnavailable, "{message}");
+            // Only for want of what the host has not, not for a failure.
+            assert!(
+                ["project quotas", "install the package", "no device"]
+                    .iter()
+                    .any(|word| message.contains(word))
+                    && !message.contains("the quota cannot be set"),
+                "{message}"
+            );
+            eprintln!("SKIPPED: a quota on a `podman` volume was not enforced here: {message}");
+            return;
+        }
+    }
+    // As the runtime user: root is above every quota. The directories
+    // above are closed to it, so the shell gets the volume as its own.
+    let written = |name: &str, mib: u64| {
+        let status = std::process::Command::new("setpriv")
+            .args(["--reuid", &runtime.to_string()])
+            .args(["--regid", &group.to_string(), "--clear-groups"])
+            .args(["dd", "if=/dev/zero", "bs=1M", "conv=fsync"])
+            .args([format!("of={name}"), format!("count={mib}")])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        status.success()
+    };
+    assert!(written("small", 4));
+    assert!(!written("large", 8), "a write past the quota was done");
+    std::fs::remove_file(dir.join("large")).unwrap();
+    // Set again, with files in it: the new limit counts.
+    world.done(limit(32));
+    assert!(written("large", 8));
+    is_untouched();
+    // A volume of the other kind gets another project.
+    let other = VolumeId::new();
+    world.volumes.borrow_mut().push(other);
+    let Reply::Volume { project_id, .. } = world.done(Operation::VolumeCreate {
+        volume_id: other,
+        quota_bytes: 1 << 20,
+        hard: true,
+    }) else {
+        panic!("a volume was made")
+    };
+    assert_eq!(project_id, Some(61_000 + 400_001));
 }
 
 /// GX-25: a volume mounted read-only is so for the unit, whatever the
