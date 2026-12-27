@@ -1715,7 +1715,7 @@ fn the_command_line_makes_moves_and_offers_spaces() {
     let run = |who: &str, args: &[&str]| hub.cli(who, None, args, None);
     let read = |ran: common::Ran| -> Value { serde_json::from_str(&ran.ok().stdout).unwrap() };
     let refused = |ran: common::Ran, code: i32, why: &str| {
-        assert_eq!(ran.code, Some(code), "{}{}", ran.stdout, ran.stderr);
+        assert_eq!(ran.code, code, "{}{}", ran.stdout, ran.stderr);
         assert!(ran.stderr.contains(why), "{why}: {}", ran.stderr);
     };
     for name in ["gown", "gpub", "pub-plain"] {
