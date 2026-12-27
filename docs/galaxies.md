@@ -74,8 +74,8 @@ explains each permission.
 
 **What a person may do in a space of the galaxy** is the sum of three: the
 galaxy role, the rules of the space, and its visibility. A rule of the space
-adds to the galaxy role and never takes from it. Put a space that some members
-must not see outside the galaxy.
+adds to the galaxy role and never takes from it. If some members must not see
+a space, keep it out of the galaxy.
 
 **Administrators of the Hub** may do everything in every galaxy without being
 members. The permission `server.galaxies.manage` alone opens every galaxy and
