@@ -83,10 +83,13 @@ pub const FORMER_KEPT: Duration = Duration::from_secs(60 * 60);
 /// administrator to have switched the host off.
 pub const LEFT_RUNNING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long a look begins work on further volumes. It ends after three
-/// measures that run into [`VOLUME_LIMIT`], or two removals that run into
-/// [`REMOVAL_LIMIT`].
-const LOOK_LIMIT: Duration = Duration::from_secs(25 * 60);
+/// How long a look begins work on further volumes: enough for a removal and
+/// a measure that both hang, and one volume more.
+const LOOK_LIMIT: Duration = Duration::from_secs(35 * 60);
+
+/// A look ends after so many volumes that kept it waiting for as long as
+/// they may.
+const HANGING_AT_MOST: usize = 3;
 
 /// How long a look works on one volume before it goes on with the next. The
 /// work goes on without it.
@@ -2081,7 +2084,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// The volume a look comes to next, and marks it as `looked` at: first
     /// what is due to be removed or given up, which is read again each time,
     /// then the volumes in use. In each the ones that kept a look waiting
-    /// come last.
+    /// come last, and the ones measured longest ago first.
     async fn next_to_look_at(&self, looked: &mut HashSet<VolumeId>) -> Result<Option<Volume>> {
         let store = &self.inner.store;
         let now = self.now();
@@ -2102,7 +2105,7 @@ impl<S: Store + 'static> Deployer<S> {
                     || volume.delete_after.is_some_and(|until| until <= now);
                 due && !looked.contains(&volume.id)
             });
-            volumes.sort_by_key(|volume| slow.contains(&volume.id));
+            volumes.sort_by_key(|volume| (slow.contains(&volume.id), volume.measured_at));
             if let Some(next) = volumes.into_iter().next() {
                 looked.insert(next.id);
                 return Ok(Some(next));
@@ -2117,7 +2120,8 @@ impl<S: Store + 'static> Deployer<S> {
         let mut looked = HashSet::new();
         // The removals that gave way, until another volume was looked at.
         let mut gave_way: Vec<VolumeId> = Vec::new();
-        while self.now() < ends {
+        let mut hanging = 0;
+        while self.now() < ends && hanging < HANGING_AT_MOST {
             if !renewed.alive() {
                 report.stopped = true;
                 return;
@@ -2130,7 +2134,9 @@ impl<S: Store + 'static> Deployer<S> {
                     return;
                 }
             };
-            let looked_at = self.look_for_a_while(&volume, lease, report).await;
+            let looked_at = self
+                .look_for_a_while(&volume, lease, report, &mut hanging)
+                .await;
             if locked(&self.inner.volumes.busy).remove(&volume.id) {
                 gave_way.push(volume.id);
             } else {
@@ -2159,6 +2165,7 @@ impl<S: Store + 'static> Deployer<S> {
         volume: &Volume,
         lease: &LeaseHeld,
         report: &mut VolumesReport,
+        hanging: &mut usize,
     ) -> Result<()> {
         let hangs = || {
             internal(
@@ -2207,6 +2214,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             () = self.inner.clock.sleep(limit) => {
                 locked(&self.inner.volumes.slow).insert(id);
+                *hanging += 1;
                 Err(hangs())
             }
         }

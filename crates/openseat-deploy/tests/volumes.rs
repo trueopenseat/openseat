@@ -2999,3 +2999,39 @@ async fn a_long_removal_is_waited_for() {
     let report = remove("hangs", 21).await;
     assert_eq!((report.removed, report.errors.len()), (0, 1), "{report:?}");
 }
+
+/// Volumes that each take long, and none that hangs: the look ends all the
+/// same, and the next one goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_ends_after_its_time() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let mut all = Vec::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        all.push(volume(&hub, galaxy, name).await);
+    }
+    all.sort_by_key(|v| v.id);
+    for held in &all[..4] {
+        hub.backend.hold_volume(held.id, true);
+    }
+    let deployer = hub.deployer.clone();
+    let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+    for held in &all[..4] {
+        hub.until("the measure", || async {
+            hub.backend.volume_calls(held.id) == 1
+        })
+        .await;
+        hub.clock.advance(9 * MINUTE);
+        hub.backend.hold_volume(held.id, false);
+    }
+    let report = looking.await.unwrap();
+    assert_eq!((report.errors.len(), report.measured), (0, 4), "{report:?}");
+    // It begins with the one that had no turn, though others are due again.
+    hub.deployer.tick_volumes().await;
+    let measured = |c: &Call| match c {
+        Call::MeasureVolume { volume } => Some(*volume),
+        _ => None,
+    };
+    let order: Vec<_> = hub.fake.calls().iter().filter_map(measured).collect();
+    assert_eq!(order[4], all[4].id);
+}
