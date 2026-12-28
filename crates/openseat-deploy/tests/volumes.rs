@@ -2328,7 +2328,7 @@ async fn rejoined(hub: &Hub, id: &str, name: &str, earlier: Option<&str>) {
 fn as_member(hub: &Hub, id: &str) -> Hub {
     let mut config = config();
     config.node_id = id.into();
-    config.one_member = false;
+    config.one_member = !matches!(&*hub.host.at, StoreAt::Postgres(_));
     let next = Hub::on(hub.host.clone(), config);
     next.deployer.number_specs();
     next
@@ -3159,6 +3159,78 @@ async fn a_node_does_not_wait_for_its_own_earlier_start() {
         hub.on_the_database(&ended("stopped")).await;
     }
     mounted_by(&hub, &next, raw.id, load.id).await.unwrap();
+}
+
+/// A new host with the name of a node that was cut off is another node: the
+/// old one may still write. On SQLite one node has the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_host_of_the_name_waits_for_the_old_one() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let postgres = matches!(&*hub.host.at, StoreAt::Postgres(_));
+    if !postgres {
+        rejoined(&hub, "node-1", "node-1", None).await;
+    }
+    let far = hub.now() + 100 * 365 * 24 * 60 * 60_000;
+    hub.on_the_database(&format!(
+        "UPDATE nodes SET state = 'gone', ended_why = 'silent', ended_at = {far} \
+         WHERE id = 'node-1'"
+    ))
+    .await;
+    rejoined(&hub, "node-1b", "node-1", None).await;
+    let next = as_member(&hub, "node-1b");
+    for (n, (state, why, placed)) in [
+        ("gone", "silent", false),
+        ("left", "stopped_running", false),
+        ("left", "stopped_running", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sales = service(&hub, galaxy, &format!("sales-{n}")).await;
+        let load = job(&hub, galaxy, &format!("load-{n}")).await;
+        let raw = volume(&hub, galaxy, &format!("raw-{n}")).await;
+        mount(&hub, raw.id, sales.id, false).await;
+        if placed {
+            hub.on_the_database(
+                "UPDATE nodes SET name = 'old', state = 'active', ended_why = NULL, ended_at = NULL \
+                 WHERE id = 'node-1'",
+            )
+            .await;
+            placed_on(&hub, "node-1", sales.id).await;
+        }
+        ended_in_the_store(&hub, raw.id, sales.id).await;
+        let now = hub.now();
+        let old = |[boot, dev, ino]: [&str; 3]| {
+            format!(
+                "UPDATE nodes SET name = 'node-1', state = '{state}', ended_why = '{why}', ended_at = {now}, \
+                 created_at = {now} - 7200000, boot_id = '{boot}', lock_dev = '{dev}', \
+                 lock_ino = '{ino}' WHERE id = 'node-1'"
+            )
+        };
+        let boot = |id: &str| format!("UPDATE nodes SET boot_id = '{id}' WHERE id = 'node-1b'");
+        if postgres {
+            for (mark, own) in [
+                (["test", "0", "0"], "other"),
+                (["", "0", "0"], ""),
+                (["test", "7", "0"], "test"),
+                (["test", "0", "7"], "test"),
+            ] {
+                hub.on_the_database(&old(mark)).await;
+                hub.on_the_database(&boot(own)).await;
+                refused(
+                    mounted_by(&hub, &next, raw.id, load.id).await,
+                    ErrorCode::VolumeWriterTaken,
+                    "`node-1`",
+                );
+            }
+            // The same host knows what it runs.
+            hub.on_the_database(&old(["test", "0", "0"])).await;
+            hub.on_the_database(&boot("test")).await;
+        } else {
+            hub.on_the_database(&old(["test", "0", "7"])).await;
+        }
+        mounted_by(&hub, &next, raw.id, load.id).await.unwrap();
+    }
 }
 
 /// A node waits for another one, and not for the name it has itself: a
