@@ -1203,7 +1203,11 @@ user, group, directory or mode. The host set-up of that backend is a
 separate step that root runs only when it wants the backend
 ([podman.md](./podman.md)). When a new release changes the set-up, its
 version (`/etc/openseat/podman-setup`) changes: print the set-up again and
-run it; it keeps what is already right.
+run it; it keeps what is already right. Version 2 adds the directory of
+the volumes of galaxies. A host with version 1 goes on as before without
+volumes, and the Hub says so with the command that upgrades it. An older
+release refuses a host with version 2; the way back is in
+[podman.md](./podman.md#volumes).
 
 ## If the upgrade fails
 

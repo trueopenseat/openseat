@@ -1228,8 +1228,12 @@ never runs them and never changes the host: root reads them and runs
 them. Without `--print` each command refuses and says so. See
 [podman.md](./podman.md).
 
-*   `containers setup --print` prints the set-up.
-*   `containers setup --print --undo` prints its undo.
+*   `containers setup --print` prints the set-up. Print it again and run
+    it after a release changed it, or after a change of
+    `storage.volumes_dir`: it changes only what is not yet so, and apps
+    that run go on.
+*   `containers setup --print --undo` prints its undo. It leaves the
+    volumes of galaxies and names their directory.
 *   `containers setup --print --network-rules` prints only the address
     rules, for this host's addresses of the moment. Run it again when an
     address of the host changes.

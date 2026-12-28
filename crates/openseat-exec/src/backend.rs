@@ -1756,7 +1756,7 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 /// Why a kind has no volumes, for [`VolumeSupport::reason`].
-fn no_volumes_of(kind: &str) -> String {
+pub(crate) fn no_volumes_of(kind: &str) -> String {
     format!("a backend of the kind `{kind}` has no volumes in this release")
 }
 

@@ -177,12 +177,14 @@ fn each_step_of_the_table_is_in_the_setup_once() {
         "Where=$RUN_ROOT",
         "systemctl enable --now -- \"$RUN_ROOT_UNIT\"",
         "  check_socket_dir\n",
+        "install -d -m 0700 -o \"$RUNTIME_USER\" -g \"$RUNTIME_GROUP\" -- \"./$VOLUMES_BACKEND\"",
     ] {
         assert_eq!(script.matches(step).count(), 1, "{step}");
     }
     let main = script.split("\nmain() {").nth(1).unwrap();
     for call in [
         "check_run_root",
+        "check_volumes_dir",
         "step_user",
         "step_jobs",
         "step_subids",
@@ -194,6 +196,7 @@ fn each_step_of_the_table_is_in_the_setup_once() {
         "step_environment",
         "step_containers_conf",
         "step_socket",
+        "step_volumes",
         "step_record",
     ] {
         assert_eq!(main.matches(&format!("  {call}\n")).count(), 1, "{call}");
@@ -381,6 +384,7 @@ fn hostile_values_are_refused() {
         socket: PathBuf::from(socket),
         runtime_user: user.to_owned(),
         accept_version: None,
+        ..Settings::default()
     };
     for user in [
         "a'b",
@@ -496,8 +500,18 @@ fn the_hubs_directories_and_the_kinds_are_apart() {
 
 /// Runs `choose_subids` of the set-up on the files given.
 fn choose(subuid: &str, subgid: &str, ids: &str, helper: (u32, u32)) -> String {
+    choose_with(&Settings::default(), subuid, subgid, ids, helper)
+}
+
+fn choose_with(
+    settings: &Settings,
+    subuid: &str,
+    subgid: &str,
+    ids: &str,
+    helper: (u32, u32),
+) -> String {
     let dir = tempfile::tempdir().unwrap();
-    let script = setup_script(&Settings::default(), helper, &[]).unwrap();
+    let script = setup_script(settings, helper, &[]).unwrap();
     std::fs::write(dir.path().join("body"), body(&script)).unwrap();
     std::fs::write(dir.path().join("subuid"), subuid).unwrap();
     std::fs::write(dir.path().join("subgid"), subgid).unwrap();
@@ -576,6 +590,29 @@ fn a_wrong_range_of_the_user_is_refused() {
     refused(choose(own, own, "1000005\n", HELPER), "the id 1000005");
     // A line that cannot be read.
     refused(choose("broken line\n", "", "", HELPER), "cannot read");
+}
+
+/// GX-66: the containers' ids on the host are never the groups that the
+/// helper gives to volumes. Mutation caught: the comparison left out.
+#[test]
+fn the_subordinate_range_avoids_the_groups_of_volumes() {
+    let choose = |subids: &str, groups| {
+        let settings = Settings {
+            helper_groups: groups,
+            ..Settings::default()
+        };
+        choose_with(&settings, subids, subids, "", (61184, 65519))
+    };
+    assert_eq!(choose("", None), "new 1000000");
+    assert_eq!(choose("", Some((70_000, 70_999))), "new 1000000");
+    assert_eq!(choose("", Some((1_065_535, 1_065_600))), "new 1131072");
+    let own = "openseat-runtime:1000000:65536\n";
+    assert_eq!(choose(own, Some((1_065_536, 1_065_600))), "keep 1000000");
+    let refused = choose(own, Some((1_065_535, 1_065_600)));
+    assert!(
+        refused.starts_with("refuse ") && refused.contains("isolation.volume_gids"),
+        "{refused}"
+    );
 }
 
 /// The set-up or the undo, sourced, with every command that would touch
@@ -904,7 +941,7 @@ fn the_set_up_refuses_what_the_configuration_refuses() {
         let settings = Settings {
             socket: socket.into(),
             runtime_user: user.into(),
-            accept_version: None,
+            ..Settings::default()
         };
         let set_up = settings.check().unwrap_err();
         let configured =
@@ -2184,4 +2221,365 @@ echo other > sys/user@77.service.d/openseat.conf"#,
     assert!(stop < at("unmount_run_root"));
     // Not inside the branch for a user that is there.
     assert!(at("say \"there is no user $RUNTIME_USER\"") < stop);
+}
+
+/// What stands in for root and its commands where the volumes are made:
+/// the directories are real, of this test's user, and who owns each is
+/// written down in `owners` (nobody's entry: root's). Each change goes
+/// into `log`.
+const VOLUMES_HOST: &str = r#"
+RUNTIME_GROUP=openseat-runtime
+OWNERS=$PWD/owners LOG=$PWD/log
+touch "$OWNERS" "$LOG"
+owned() { printf '%s %s %s\n' "$(command stat -c %i -- "$1")" "$2" "$3" >>"$OWNERS"; }
+stat() {
+  local last=${!#} i f=$2 who
+  i=$(command stat -c %i -- "$last") || return 1
+  who=$(awk -v i="$i" '$1 == i { w = $2 " " $3 } END { print (w == "") ? "root root" : w }' "$OWNERS")
+  f=${f//%U/${who% *}}
+  f=${f//%G/${who#* }}
+  command stat -c "$f" -- "$last"
+}
+install() {
+  printf 'install %s\n' "$*" >>"$LOG"
+  command mkdir -m "$3" -- "${!#}"
+  owned "${!#}" "$5" "$7"
+}
+mkdir() { printf 'mkdir %s\n' "$*" >>"$LOG"; command mkdir "$@"; }
+chmod() { printf 'chmod %s\n' "$*" >>"$LOG"; command chmod "$@"; }
+chgrp() { printf 'chgrp %s\n' "$*" >>"$LOG"; owned "$3" "$(stat -c %U -- "$3")" "$2"; }
+as_runtime() { "$@"; }
+"#;
+
+/// The settings of an entry `containers` whose volumes are in `dir`.
+fn with_volumes(dir: &Path) -> Settings {
+    let base = dir.parent().unwrap();
+    Settings {
+        volumes: Ok(VolumesPlace {
+            dir: dir.to_owned(),
+            backend: "containers".into(),
+            hub: [base.join("data"), base.join("keys")],
+        }),
+        ..Settings::default()
+    }
+}
+
+/// Runs `commands` of the set-up for the volumes in `dir`.
+fn set_up_volumes(dir: &Path, prepare: &str, commands: &str) -> (bool, String) {
+    let script = setup_script(&with_volumes(dir), (61184, 65519), &addresses()).unwrap();
+    let prelude = format!(
+        "{VOLUMES_HOST}\nV={}\n{prepare}",
+        quote(dir.to_str().unwrap())
+    );
+    let (ok, out, _at) = run_in(&script, &prelude, &format!("{commands}\ncat \"$LOG\""));
+    (ok, out)
+}
+
+/// The mode and the file type of what is at `path`.
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// GX-27: `<volumes_dir>/podman` is root's, 0711, and the entry's directory
+/// in it the runtime user's, 0700. A second run changes nothing. Mutations
+/// caught: the mode, the owner, and a run that makes them anew.
+#[test]
+fn the_printed_set_up_makes_the_volumes_root() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().canonicalize().unwrap().join("volumes");
+    std::fs::create_dir(&dir).unwrap();
+    let (ok, out) = set_up_volumes(
+        &dir,
+        "",
+        "check_volumes_dir; step_volumes; echo again; check_volumes_dir; step_volumes",
+    );
+    assert!(ok, "{out}");
+    let changes: Vec<&str> = out
+        .lines()
+        .filter(|l| {
+            ["mkdir ", "install ", "chmod ", "chgrp "]
+                .iter()
+                .any(|c| l.starts_with(c))
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            format!("mkdir -m 0711 -- {}/podman", dir.display()).as_str(),
+            "install -d -m 0700 -o openseat-runtime -g openseat-runtime -- ./containers",
+        ],
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("step 13: the volumes of this backend in")
+            .count(),
+        2,
+        "{out}"
+    );
+    assert_eq!(mode_of(&dir.join("podman")), 0o711);
+    assert_eq!(mode_of(&dir.join("podman/containers")), 0o700);
+
+    // A mode or a group that someone changed is put back; volumes stay.
+    std::fs::create_dir(dir.join("podman/containers/one")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    for (path, mode) in [("podman", 0o700), ("podman/containers", 0o755)] {
+        std::fs::set_permissions(dir.join(path), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let (ok, out) = set_up_volumes(
+        &dir,
+        "owned \"$V/podman/containers\" openseat-runtime users",
+        "step_volumes; step_volumes",
+    );
+    assert!(ok, "{out}");
+    assert_eq!(mode_of(&dir.join("podman")), 0o711);
+    assert_eq!(mode_of(&dir.join("podman/containers")), 0o700);
+    assert_eq!(out.matches("\nchmod ").count(), 2, "{out}");
+    assert_eq!(out.matches("\nchgrp ").count(), 1, "{out}");
+    assert!(dir.join("podman/containers/one").is_dir());
+}
+
+/// Before the set-up changes anything, and again where root works in a
+/// directory of the Hub's user: what is not the operator's own directory
+/// for volumes is refused, and nothing is made or given away. Mutations
+/// caught: each refusal removed.
+#[test]
+fn a_place_for_volumes_that_is_not_right_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().canonicalize().unwrap();
+    let dir = base.join("volumes");
+    let refused = |dir: &Path, prepare: &str, command: &str, why: &str| {
+        let (ok, out) = set_up_volumes(dir, prepare, &format!("{command}; echo went on"));
+        assert!(!ok && !out.contains("went on"), "{why}: {out}");
+        assert!(out.contains(why), "{why}: {out}");
+        assert!(!out.contains("install -d -m 0700"), "{why}: {out}");
+    };
+    // Not there: never made, as its file system may not be mounted.
+    refused(&dir, "", "check_volumes_dir", "is not there");
+    assert!(!dir.exists());
+    std::fs::write(&dir, "").unwrap();
+    refused(&dir, "", "check_volumes_dir", "is not a directory");
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    // By a link: itself, and to the data and the key directories.
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    refused(&link, "", "check_volumes_dir", "leads through a link");
+    std::fs::create_dir(dir.join("hub")).unwrap();
+    for own in ["data", "keys"] {
+        let at = base.join(own);
+        std::os::unix::fs::symlink(&dir, &at).unwrap();
+        refused(&dir, "", "check_volumes_dir", "in the Hub's own directory");
+        std::fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink(dir.join("podman/containers/hub"), &at).unwrap();
+        refused(
+            &dir,
+            "",
+            "check_volumes_dir",
+            "in the directory for volumes",
+        );
+        std::fs::remove_file(&at).unwrap();
+        // Beside it, or with a name that only begins alike: accepted.
+        std::fs::create_dir(base.join("volumes-of-the-hub")).unwrap();
+        std::os::unix::fs::symlink(base.join("volumes-of-the-hub"), &at).unwrap();
+        let (ok, out) = set_up_volumes(&dir, "", "check_volumes_dir");
+        assert!(ok, "{out}");
+        std::fs::remove_file(&at).unwrap();
+        std::fs::remove_dir(base.join("volumes-of-the-hub")).unwrap();
+    }
+
+    // `podman` in it: a link to a directory of root's, a file, another's,
+    // or open to a group or to all.
+    let podman = dir.join("podman");
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &podman).unwrap();
+    refused(&dir, "", "step_volumes", "or a link leads to it");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    std::fs::remove_file(&podman).unwrap();
+    std::fs::write(&podman, "").unwrap();
+    refused(&dir, "", "step_volumes", "is not a directory");
+    std::fs::remove_file(&podman).unwrap();
+    std::fs::create_dir(&podman).unwrap();
+    refused(
+        &dir,
+        "owned \"$V/podman\" openseat openseat",
+        "step_volumes",
+        "must be root's",
+    );
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o775, 0o757] {
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(mode)).unwrap();
+        refused(&dir, "", "step_volumes", "writable by root alone");
+    }
+    std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o711)).unwrap();
+
+    // The entry's directory: a link, a file, another user's.
+    let root = podman.join("containers");
+    std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+    refused(&dir, "", "step_volumes", "is a symbolic link");
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    refused(
+        &dir,
+        "owned \"$V/podman/containers\" UNKNOWN UNKNOWN",
+        "step_volumes",
+        "an earlier runtime user",
+    );
+    assert_eq!(mode_of(&elsewhere), mode_of(&dir));
+
+    // The runtime user cannot reach it.
+    let (ok, out) = set_up_volumes(
+        &dir,
+        "owned \"$V/podman/containers\" openseat-runtime openseat-runtime\nas_runtime() { return 1; }",
+        "step_volumes; echo went on",
+    );
+    assert!(!ok && out.contains("let others pass"), "{out}");
+}
+
+/// DL-19: without a place for volumes the set-up says so once and does all
+/// the rest, its record included.
+#[test]
+fn a_set_up_without_a_place_for_volumes_says_so_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.toml");
+    let entry = "[[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n";
+    std::fs::write(&path, entry).unwrap();
+    let script = print_setup(&path, Script::Setup, None).unwrap();
+    assert!(script.contains("VOLUMES_DIR=''"), "{script}");
+    let (ok, out, _at) = run_in(&script, "", "check_volumes_dir; step_volumes; echo went on");
+    assert!(ok && out.contains("went on"), "{out}");
+    assert_eq!(out.matches("WARNING").count(), 1, "{out}");
+    assert!(
+        out.contains("storage.volumes_dir") && out.contains(openseat_types::podman::PRINT_SETUP),
+        "{out}"
+    );
+    // The set-up of a configuration without the entry has no name for it.
+    let (ok, out, _at) = run_in(&setup(), "", "check_volumes_dir; step_volumes");
+    assert!(ok && out.contains("no backend of kind podman"), "{out}");
+
+    // With one, its name and the directories come from the configuration.
+    let volumes = dir.path().canonicalize().unwrap().join("volumes");
+    let storage = format!("[storage]\nvolumes_dir = \"{}\"\n", volumes.display());
+    std::fs::write(&path, format!("{storage}{entry}")).unwrap();
+    for script in [Script::Setup, Script::Undo] {
+        let script = print_setup(&path, script, None).unwrap();
+        assert!(
+            script.contains(&format!("VOLUMES_DIR='{}'", volumes.display())),
+            "{script}"
+        );
+        assert!(script.contains("VOLUMES_BACKEND='containers'"), "{script}");
+    }
+    let script = print_setup(&path, Script::Setup, None).unwrap();
+    assert!(script.contains("VOLUMES_NOT_DATA='/var/lib/openseat'"));
+    assert!(script.contains("VOLUMES_NOT_KEYS='/etc/openseat/keys'"));
+    // In the data directory by a link, seen when it is printed.
+    std::os::unix::fs::symlink(&volumes, dir.path().join("data")).unwrap();
+    std::fs::create_dir(&volumes).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "[server]\ndata_dir = \"{}\"\n{storage}{entry}",
+            dir.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let script = print_setup(&path, Script::Setup, None).unwrap();
+    assert!(script.contains("VOLUMES_DIR=''"), "{script}");
+    assert!(script.contains("is not for them"), "{script}");
+}
+
+/// Over version 1, with containers that run: Podman's configuration is byte
+/// for byte the one of version 1, so its API service is not stopped and no
+/// container differs from its plan; the units and the directories of
+/// version 1 are the same, and only the record is new. Mutation caught: the
+/// canary following the version.
+#[test]
+fn the_set_up_over_version_1_changes_the_record_alone() {
+    let script = setup();
+    let mut digests = Vec::new();
+    for (start, end) in [
+        ("write_file \"$CONTAINERS_CONF\" 0644 <<EOF\n", "\nEOF\n"),
+        ("write_file \"$TMPFILES_FILE\" 0644 <<'EOF'\n", "\nEOF\n"),
+        ("\nrun_root_unit() {\n", "\n}\n"),
+        ("write_file \"$dir/openseat.conf\" 0644 <<EOF\n", "\nEOF\n"),
+        ("podman.socket.d openseat.conf <<EOF\n", "\nEOF\n"),
+        ("podman.service.d openseat.conf <<EOF\n", "\nEOF\n"),
+        ("openseat-network.conf\" 0644 <<EOF\n", "\nEOF\n"),
+        ("\nSETUP_MARK=", "\n"),
+        ("\nRUN_ROOT_OPTIONS=", "\n"),
+        ("\nRUN_ROOT_QUOTA=", "\n"),
+        ("\nPODMAN_SERVICE=", "\n"),
+        ("\nADDRESS_DENY=", "\n"),
+        ("\nCONF_CANARY_KEY=", "\n"),
+        ("\nCONF_CANARY_VALUE=", "\n"),
+    ] {
+        let text = script
+            .split(start)
+            .nth(1)
+            .and_then(|rest| rest.split(end).next())
+            .unwrap_or_else(|| panic!("{start}"));
+        digests.push(digest(text));
+    }
+    assert_eq!(digests, OF_VERSION_1);
+    assert!(script.contains("\nSETUP_VERSION='2'\n"));
+}
+
+/// The first eight digits of SHA-256.
+fn digest(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What version 1 of the set-up wrote, before version 2 was made.
+const OF_VERSION_1: [&str; 14] = [
+    "375ba697", "8577df3d", "86b0975b", "9fa3c7c2", "cea3bcaa", "cb049d3b", "9e9c98dd", "fe426ed0",
+    "a5f01fda", "98a86dc9", "a9c2d47b", "90e7919a", "b4c0af6a", "9a7622b2",
+];
+
+/// The undo removes the directory of the volumes only while it is empty,
+/// and follows no link to another. Mutations caught: `rm -rf`; the check of
+/// the place left out.
+#[test]
+fn the_undo_leaves_volumes() {
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().canonicalize().unwrap();
+    let dir = base.join("volumes");
+    let root = dir.join("podman/containers");
+    let script = undo_script(&with_volumes(&dir)).unwrap();
+    let main = script.split("\nmain() {").nth(1).unwrap();
+    assert_eq!(main.matches("  remove_volumes_dir\n").count(), 1);
+    let undo = || {
+        let (ok, out, _at) = run_in(&script, "", "remove_volumes_dir; echo done");
+        assert!(ok && out.contains("done"), "{out}");
+        out
+    };
+    // Nothing there, not even the directory of volumes.
+    undo();
+    std::fs::create_dir_all(root.join("one")).unwrap();
+    let out = undo();
+    assert!(out.contains("it holds the volumes of galaxies"), "{out}");
+    assert!(root.join("one").is_dir());
+    std::fs::remove_dir(root.join("one")).unwrap();
+    std::fs::create_dir(dir.join("podman/other")).unwrap();
+    undo();
+    assert!(!root.exists() && dir.join("podman/other").is_dir());
+    std::fs::remove_dir(dir.join("podman/other")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    undo();
+    assert!(!dir.join("podman").exists() && dir.is_dir());
+    // `podman` leads elsewhere.
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("containers")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join("podman")).unwrap();
+    undo();
+    assert!(elsewhere.join("containers").is_dir());
 }
