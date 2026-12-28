@@ -139,6 +139,14 @@ pub(super) const ADDED: &[Route] = &[
     types::galaxies::OFFERS,
     types::galaxies::ACCEPT,
     types::galaxies::DECLINE,
+    types::galaxies::VOLUMES,
+    types::galaxies::VOLUME,
+    types::galaxies::CREATE_VOLUME,
+    types::galaxies::UPDATE_VOLUME,
+    types::galaxies::DELETE_VOLUME,
+    types::galaxies::RESTORE_VOLUME,
+    types::galaxies::PUT_MOUNT,
+    types::galaxies::DELETE_MOUNT,
 ];
 
 /// One row per mounted route, and one per case for a route whose check

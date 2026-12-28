@@ -200,6 +200,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         40,
         include_str!("../../migrations/sqlite/0040_galaxies.sql"),
     ),
+    (
+        41,
+        include_str!("../../migrations/sqlite/0041_volume_former_users.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

@@ -871,7 +871,8 @@ Following a branch of a space's Git source
 
 ## `[storage]`
 
-Where the volumes of galaxies are kept. The table is optional.
+Where the volumes of galaxies are kept. The table is optional. See
+[Volumes](./galaxies.md#volumes).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

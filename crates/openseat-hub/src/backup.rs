@@ -123,13 +123,16 @@ pub async fn run(config: &HubConfig, dir: &Path) -> Result<String, String> {
          {KEYS_DIR}/  {keys} key file(s); keep them as secret as the originals\n\
          Not included: bundles ({bundles}; copy them with ordinary file tools, they never \
          change), the published outputs of scripts and documents ({outputs}; copy them the \
-         same way, or run each space again after a restore) and environments (built again \
-         on demand).\n\
+         same way, or run each space again after a restore), environments (built again \
+         on demand) and the volumes of galaxies ({volumes}; copy what is in them with tools \
+         that keep owners, groups and modes, as root, while no space writes, and a database \
+         with its own tool).\n\
          To restore: stop the Hub, put {DATABASE_FILE} back as {db}, the keys back into \
          {keys_dir}, and the bundles and outputs back; start the Hub.\n",
         dir = dir.display(),
         bundles = layout.data_dir().join("bundles").display(),
         outputs = layout.data_dir().join("outputs").display(),
+        volumes = config.volumes_dir().display(),
         db = layout.database().display(),
         keys_dir = config.server.keys_dir.display(),
     ))
@@ -269,13 +272,16 @@ async fn postgres(config: &HubConfig, dir: &Path) -> Result<String, String> {
          password at hand (pg_dump asks for it):\n\n    {dump}\n\n\
          Not included: bundles ({bundles}; copy them with ordinary file tools, they never \
          change), the published outputs of scripts and documents ({outputs}; copy them the \
-         same way, or run each space again after a restore) and environments (built again \
-         on demand).\n\
+         same way, or run each space again after a restore), environments (built again \
+         on demand) and the volumes of galaxies ({volumes}; copy what is in them with tools \
+         that keep owners, groups and modes, as root, while no space writes, and a database \
+         with its own tool).\n\
          To restore: see \"Backup and restore\" in docs/postgres.md.\n",
         dir = dir.display(),
         dump = pg_dump_command(&config.database, dir),
         bundles = layout.data_dir().join("bundles").display(),
         outputs = layout.data_dir().join("outputs").display(),
+        volumes = config.volumes_dir().display(),
     ))
 }
 

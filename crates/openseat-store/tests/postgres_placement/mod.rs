@@ -167,7 +167,10 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "make_place" => assert_eq!(store.make_place(space).await.unwrap(), 0),
         "raise_wanted" => assert_eq!(store.raise_wanted(space, 0).await.unwrap(), 1),
         "set_own_entries" => assert_eq!(
-            store.set_own_entries(id, &[]).await.unwrap(),
+            store
+                .set_own_entries(id, &[], &openseat_types::ports::Unseen::default())
+                .await
+                .unwrap(),
             Vec::new(),
             "the member runs nothing"
         ),
@@ -407,7 +410,11 @@ async fn a_claim_comes_before_the_declaration_that_waits_for_it() {
             .release_place(&member.id, space, version, 0, None)
             .await,
     );
-    unavailable(handle.set_own_entries(&member.id, &[]).await);
+    unavailable(
+        handle
+            .set_own_entries(&member.id, &[], &openseat_types::ports::Unseen::default())
+            .await,
+    );
     unavailable(handle.raise_wanted(space, 0).await);
     assert_eq!(total(&other.entries_of(space).await.unwrap()), 2);
     assert_eq!(other.wanted_of(&[space]).await.unwrap(), vec![(space, 0)]);
@@ -689,7 +696,10 @@ async fn a_comparison_that_changes_nothing_keeps_no_row() {
         count: 1,
         unplaced: 0,
     }];
-    let dropped = store.set_own_entries(&member.id, &runs).await.unwrap();
+    let dropped = store
+        .set_own_entries(&member.id, &runs, &openseat_types::ports::Unseen::default())
+        .await
+        .unwrap();
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].lacking, 1);
     assert_eq!(store.placement_of(space).await.unwrap(), None);
@@ -699,7 +709,11 @@ async fn a_comparison_that_changes_nothing_keeps_no_row() {
     }];
     assert_eq!(
         store
-            .set_own_entries(&member.id, &nowhere)
+            .set_own_entries(
+                &member.id,
+                &nowhere,
+                &openseat_types::ports::Unseen::default()
+            )
             .await
             .unwrap()
             .len(),

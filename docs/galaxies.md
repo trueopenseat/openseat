@@ -10,12 +10,13 @@ in one galaxy or in none, and a galaxy holds spaces, never another galaxy.
 What works in this release: galaxies, their members and roles, and spaces that
 a galaxy owns. The command line makes galaxies and manages their members
 ([`openseat galaxy`](./cli.md#openseat-galaxy)), makes spaces in them
-([`openseat deploy --galaxy`](./cli.md#openseat-deploy)) and moves spaces in
-and out ([`openseat spaces`](./cli.md#openseat-spaces)). The same is possible
-over the [HTTP API](./reference/http-routes.md#galaxies). The
+([`openseat deploy --galaxy`](./cli.md#openseat-deploy)), moves spaces in
+and out ([`openseat spaces`](./cli.md#openseat-spaces)) and manages
+[volumes](#volumes), the storage that the spaces of a galaxy share
+([`openseat galaxy volume`](./cli.md#openseat-galaxy-volume)). The same is
+possible over the [HTTP API](./reference/http-routes.md#galaxies). The
 [dashboard](./dashboard.md#galaxies) shows galaxies and changes their members,
-their limits and the owner of a space. Volumes, the shared storage of a
-galaxy, cannot be made yet.
+their limits and the owner of a space.
 
 In a cluster, upgrade every node before you use galaxies: see
 [the upgrade guide](./upgrade.md#galaxies-in-a-cluster).
@@ -296,10 +297,122 @@ refuses what would be new
 
 `galaxies.max` limits how many galaxies the Hub has.
 
+## Volumes
+
+A **volume** is a directory that spaces of one galaxy share. One space writes
+to it, and others read. It belongs to the galaxy and stays when a space is
+deployed again or deleted.
+
+### What the operator sets first
+
+A galaxy starts with no storage, so the first volume needs its bound:
+`openseat admin galaxies bounds analytics --volume-quota 200GiB`. The backend
+needs the following:
+
+*   `systemd`: a range of group ids for volumes in
+    [`isolation.volume_gids`](./configuration.md#isolation). Nothing else on
+    the host may use an id of it. There is no default. It also needs a way to
+    keep quotas: [`storage.project_ids`](./configuration.md#storage) on a file
+    system with project quotas, or `storage.measured_quotas = true`
+    ([Quotas](#quotas)).
+*   `podman`: see [podman.md](./podman.md#volumes). A volume belongs to one
+    `[[backends]]` entry of this kind, which `create` takes as `--backend`, and
+    only spaces on that entry mount it.
+*   `process`: `storage.measured_quotas = true`, because this kind enforces no
+    quota. It is for testing only and separates nothing.
+*   `kubernetes` has no volumes.
+
+Give the volumes a file system of their own and name its directory in
+[`storage.volumes_dir`](./configuration.md#storage). Without the key they are
+in the Hub's data directory, and volumes that fill the disk then stop the Hub.
+The quotas of all volumes together are at most the size of that file system
+([`volume.no_room`](./troubleshooting.md#volumeno_room)). In a cluster the
+directory is on the shared file system, at the same path on every node; a
+node with other settings for volumes does not join.
+
+`openseat-hub check` says under `volumes:` what is wrong and what to change.
+
+### Making and mounting one
+
+```bash
+openseat galaxy volume create analytics shared --size 50GiB --kind systemd
+openseat galaxy volume mount analytics shared ingest
+openseat galaxy volume mount analytics shared board --read-only
+openseat galaxy volume show analytics shared
+```
+
+Who holds `galaxy.volumes.manage` (`admin` and `owner`) makes a volume. To
+mount it in a space, one needs that and `space.settings.edit` in the space.
+Who may open the galaxy sees its volumes, and the names of the spaces that
+mount them.
+
+The volume is at `/mnt/shared`, or at the path you give below `/mnt`. A
+volume whose name the Hub uses for itself there, such as `openseat`, needs a
+path. The
+variable `OPENSEAT_VOLUME_SHARED` holds the directory; a program that reads it
+also works on the `process` kind, where nothing is at `/mnt`. A mount replaces
+the instances of the space. A run that is going keeps the mounts it has. A
+volume is of one kind of backend, and only spaces on that kind mount it.
+
+A space writes files that the other spaces can use, unless its program makes
+them private: a file with mode `0600` stays private. `show` counts such files
+as `unshared`.
+
+### Quotas
+
+A quota is kept in one of two ways, and `openseat admin status` says which one
+each backend has:
+
+*   **Enforced** by the file system: a write above the quota fails. It needs
+    XFS or ext4 mounted with `prjquota`, and
+    [`storage.project_ids`](./configuration.md#storage).
+*   **Only measured**: the Hub counts what the volume holds, every 10 minutes
+    (`galaxies.volume_scan_interval`). A program can write more, and can fill
+    the disk. Above the quota the volume is `over_quota`: it gets no new mount
+    that writes and no lower quota. Such volumes can be made only when the
+    operator accepts them with `storage.measured_quotas = true`
+    ([`volume.quota_unavailable`](./troubleshooting.md#volumequota_unavailable)).
+
+### One writer, and databases
+
+One space at a time mounts a volume to write
+([`volume.writer_taken`](./troubleshooting.md#volumewriter_taken)). With
+`--shared-writers on` several can. The Hub offers no lock: the programs must
+agree among themselves who writes what. A space that runs more than one
+instance also has several writers.
+
+SQLite and other databases in a file need one writer, and a file system whose
+locks work. Do not keep one on a volume that several processes write to, nor
+on NFS. A reader of a database can meet it half written: let the writer
+publish a finished copy, written beside the old one and renamed over it.
+
+### Deleting and restoring
+
+A volume that a space mounts is not deleted; unmount it first. A deleted
+volume is kept for 24 hours (`galaxies.volume_hold`), and `delete` says until
+when. Until then who holds `server.galaxies.manage` brings it back:
+
+```bash
+openseat galaxy volume delete analytics shared
+openseat galaxy volume restore analytics shared
+```
+
+After that its data is removed for good. A deleted volume counts against the
+bounds of the galaxy until it is removed.
+
+### What is not backed up
+
+The Hub makes no backup of volumes. `openseat-hub backup` names their
+directory: `<storage.volumes_dir>/<kind>/<id>`, for `podman`
+`<storage.volumes_dir>/podman/<backend>/<id>`. Copy it as root with a tool that
+keeps owners, groups and modes, while no space writes. Copy a database with
+its own tool.
+
 ## Deleting a galaxy
 
-`openseat galaxy delete analytics` deletes a galaxy that has no space. Delete
-its spaces or move them out first
+`openseat galaxy delete analytics` deletes a galaxy that has no space and no
+volume. Delete its spaces or move them out first, and delete its volumes; a
+deleted volume counts until its data is removed
 ([`galaxy.not_empty`](./troubleshooting.md#galaxynot_empty)).
 
 ## Events
@@ -308,5 +421,11 @@ its spaces or move them out first
 who holds `galaxy.events.read` (`admin` and `owner`): `galaxy.created`,
 `galaxy.updated`, `galaxy.bounds_changed`, `galaxy.member_changed`,
 `galaxy.ownerless`, spaces made in it, spaces moved in and out, and offers.
+Those of its volumes are `volume.created`, `volume.create_failed`,
+`volume.resized`, `volume.mounted`, `volume.unmounted`, `volume.over_quota`,
+`volume.deleted`, `volume.restored`, `volume.removed` and, for one whose
+removal waits for more than a day, `volume.removal_delayed`.
+When the reason names a directory of the host, only accounts with
+`server.status.read` see it.
 `galaxy.deleted` is in the event log of the server only, because the galaxy is
 gone.

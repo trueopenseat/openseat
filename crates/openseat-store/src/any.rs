@@ -29,6 +29,7 @@ use crate::model::{
 };
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
+    Unseen,
 };
 use crate::model::{
     CacheClaim, ClaimEnd, DashboardBinding, DashboardCode, DashboardIssue, EnvironmentClaim,
@@ -40,10 +41,10 @@ use crate::model::{
     SpaceHook, SpaceNotify,
 };
 use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
+use crate::model::{FormerUser, Volume, VolumeMountRow, VolumeStep};
 use crate::model::{Galaxy, GalaxyMember, MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
-use crate::model::{Volume, VolumeMountRow, VolumeStep};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1191,6 +1192,8 @@ forward! {
         fn delete_mount(volume: VolumeId, space: SpaceId, space_revision: i64, now: Millis) -> StoreResult<Space>;
         fn mounts_of_space(space: SpaceId) -> StoreResult<Vec<(VolumeMountRow, Volume)>>;
         fn mounts_of_volume(volume: VolumeId) -> StoreResult<Vec<VolumeMountRow>>;
+        fn former_users(volume: Option<VolumeId>) -> StoreResult<Vec<FormerUser>>;
+        fn forget_former_user(user: &FormerUser) -> StoreResult<bool>;
     }
     HostAccountRepo {
         fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;
@@ -1291,7 +1294,7 @@ forward! {
         fn declare_place(space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64>;
         fn make_place(space: SpaceId) -> StoreResult<i64>;
         fn raise_wanted(space: SpaceId, min: u32) -> StoreResult<i64>;
-        fn set_own_entries(node: &NodeId, running: &[RunningPlaces]) -> StoreResult<Vec<Dropped>>;
+        fn set_own_entries(node: &NodeId, running: &[RunningPlaces], unseen: &Unseen) -> StoreResult<Vec<Dropped>>;
         fn entries_of(space: SpaceId) -> StoreResult<Vec<Entry>>;
         fn entries_all() -> StoreResult<Vec<Entry>>;
         fn below_minimum() -> StoreResult<Vec<BelowMinimum>>;

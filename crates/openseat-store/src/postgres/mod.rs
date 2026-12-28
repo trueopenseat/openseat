@@ -1119,6 +1119,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("variants_gone_pkey", UniqueMeans::NameTaken),
     ("versions_pkey", UniqueMeans::NameTaken),
     ("versions_space_id_number_key", UniqueMeans::NameTaken),
+    ("volume_former_users_pkey", UniqueMeans::NameTaken),
     ("volume_mounts_pkey", UniqueMeans::NameTaken),
     ("volume_mounts_space_id_path_key", UniqueMeans::NameTaken),
 ];

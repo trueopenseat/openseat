@@ -43,10 +43,19 @@ pub enum Role {
     Credentials,
     /// The tools whose version is asked of them.
     Tools,
+    /// What the backends can do for volumes: the file system of their
+    /// directory, and openseat-helper.
+    Volumes,
 }
 
 impl Role {
-    const ALL: [Role; 4] = [Role::Database, Role::Notes, Role::Credentials, Role::Tools];
+    const ALL: [Role; 5] = [
+        Role::Database,
+        Role::Notes,
+        Role::Credentials,
+        Role::Tools,
+        Role::Volumes,
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -54,6 +63,7 @@ impl Role {
             Role::Notes => 1,
             Role::Credentials => 2,
             Role::Tools => 3,
+            Role::Volumes => 4,
         }
     }
 
@@ -64,6 +74,7 @@ impl Role {
             Role::Notes => "the notes the backends keep on the data directory",
             Role::Credentials => "the credential files of the backends",
             Role::Tools => "the tools whose version is shown",
+            Role::Volumes => "what the backends can do for volumes",
         }
     }
 }
@@ -73,7 +84,7 @@ impl Role {
 /// together do not hold each other up, and a read that ends does not
 /// clear what another's stuck read counts.
 #[derive(Default)]
-pub struct Busy([AtomicUsize; 4]);
+pub struct Busy([AtomicUsize; 5]);
 
 /// How far a read is: running, cut off (and counted in [`Busy`]), or ended.
 const RUNNING: u8 = 0;
@@ -203,11 +214,11 @@ pub struct Reads {
     busy: Arc<Busy>,
     /// Whether each kind of read is of the volume: only those are skipped
     /// while the gate is shut.
-    on_volume: [bool; 4],
+    on_volume: [bool; 5],
     lost: Mutex<Vec<Loss>>,
     /// How long the reads of each kind have taken so far for this answer:
     /// together they are held to [`TOTAL_LIMIT`] (`total`).
-    spent: Mutex<[Duration; 4]>,
+    spent: Mutex<[Duration; 5]>,
 }
 
 impl Reads {
@@ -215,7 +226,7 @@ impl Reads {
         let data = app.layout.data_dir();
         let under = |path: &std::path::Path| path.starts_with(data);
         let on_volume = {
-            let mut on = [false; 4];
+            let mut on = [false; 5];
             // The database is on the volume when it is the SQLite file and
             // that file is under the data directory (`server.state_dir` may
             // put it elsewhere).
@@ -228,6 +239,7 @@ impl Reads {
             on[Role::Notes.index()] = openseat_exec::kinds::keeps_notes_in_files(&app.config);
             on[Role::Credentials.index()] = under(&app.config.server.keys_dir);
             on[Role::Tools.index()] = under(&app.config.tools.uv);
+            on[Role::Volumes.index()] = under(&app.config.volumes_dir());
             on
         };
         Reads {
@@ -241,7 +253,7 @@ impl Reads {
             busy: app.status_busy.clone(),
             on_volume,
             lost: Mutex::new(Vec::new()),
-            spent: Mutex::new([Duration::ZERO; 4]),
+            spent: Mutex::new([Duration::ZERO; 5]),
         }
     }
 
@@ -255,9 +267,9 @@ impl Reads {
             total: probe.total,
             slow: probe.slow.clone(),
             busy: Arc::default(),
-            on_volume: [false; 4],
+            on_volume: [false; 5],
             lost: Mutex::new(Vec::new()),
-            spent: Mutex::new([Duration::ZERO; 4]),
+            spent: Mutex::new([Duration::ZERO; 5]),
         }
     }
 

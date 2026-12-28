@@ -250,6 +250,12 @@ pub struct Published {
     /// drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty: Option<bool>,
+    /// Whether the node may run instances which none of its places shows:
+    /// those of a backend that has not answered since its start, or ones
+    /// that run without a place. Absent means no. The deployer reads it
+    /// ([`openseat_store::model::Beat::may_run_unseen`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unseen: bool,
 }
 
 /// The state of a member's data directory, as it publishes it.
@@ -299,6 +305,7 @@ impl Published {
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
             empty: part("empty").and_then(|v| serde_json::from_value(v).ok()),
+            unseen: part("unseen") == Some(serde_json::Value::Bool(true)),
         }
     }
 
@@ -2316,6 +2323,23 @@ mod tests {
             r#"{"storage":"stuck","warnings":["slow"],"can_start":false}"#
         );
         assert_eq!(Published::read(Some(&published.text())), published);
+        // What the deployer of another node reads of it.
+        for unseen in [false, true] {
+            let published = Published {
+                unseen,
+                ..Published::default()
+            };
+            let text = published.text();
+            assert_eq!(Published::read(Some(&text)), published);
+            let mut beat = openseat_store::model::Beat {
+                node_id: NodeId("n".into()),
+                beat_at: 1,
+                published: Some(text),
+            };
+            assert_eq!(beat.may_run_unseen(), unseen);
+            beat.published = None;
+            assert!(!beat.may_run_unseen());
+        }
         // Fields of a later release are ignored; absent ones are default.
         let later = r#"{"storage":"answers","later_field":1,"can_start":true}"#;
         assert_eq!(

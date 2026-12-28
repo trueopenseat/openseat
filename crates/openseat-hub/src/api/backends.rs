@@ -14,8 +14,9 @@ use openseat_types::api::Timestamp;
 use openseat_types::api::backends::{
     ApiTokenInfo, BackendInfo, BackendState, HubLockInfo, KubernetesInfo, KubernetesMode,
     KubernetesRoute, LockGate, ProtectionInfo, ProtectionLevel, SetBackendState, SweepInfo,
-    SweepState,
+    SweepState, VolumesInfo,
 };
+use openseat_types::api::galaxies::QuotaMethod;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
@@ -68,6 +69,7 @@ pub async fn list_with(app: &Arc<App>, probe: &Probe) -> Result<Vec<BackendInfo>
         reads: &reads,
         facts: facts.as_ref(),
         credentials: PART_CREDENTIALS,
+        volumes: false,
     };
     let mut infos = infos(app, source).await?;
     // What the database did not give is unknown for every entry, and the
@@ -89,6 +91,7 @@ const PART_DATABASE: &str = "database";
 /// its own for them: they are of its part `backends`, which is the whole
 /// of the list there; here, in a list of entries, the part is the field.
 const PART_CREDENTIALS: &str = "api_token";
+const PART_VOLUMES: &str = "volumes";
 
 /// `POST /api/v1/admin/backends/{name}/state`.
 pub async fn set_state(
@@ -156,6 +159,7 @@ pub async fn status_backend_infos(
             reads,
             facts,
             credentials: "backends",
+            volumes: crate::check_volumes::is_configured(&app.config),
         },
     )
     .await
@@ -262,6 +266,8 @@ enum Source<'a> {
         facts: Option<&'a StoreFacts>,
         /// What the part of the credential files is called in `unknown`.
         credentials: &'static str,
+        /// Whether to ask each backend what it can do for volumes.
+        volumes: bool,
     },
 }
 
@@ -345,6 +351,23 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
                 Vec::new(),
             ),
         };
+        let mut unread = unread;
+        let mut unread_why = unread_why;
+        let volumes = match source {
+            Source::Status {
+                reads,
+                volumes: true,
+                ..
+            } => {
+                let read = volumes_read(app, reads, entry).await;
+                if read.is_none() {
+                    unread.push(PART_VOLUMES.to_owned());
+                    unread_why.extend(reads.reason(Role::Volumes));
+                }
+                read.flatten()
+            }
+            _ => None,
+        };
         infos.push(BackendInfo {
             kind: entry.kind.as_str().to_owned(),
             state,
@@ -362,6 +385,7 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
             sweep: sweep_info(app, &name),
             api_token,
             kubernetes: kubernetes_info(app, entry),
+            volumes,
             unknown: unread,
             unknown_why: unread_why,
             name,
@@ -394,6 +418,7 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
             sweep: None,
             api_token: None,
             kubernetes: None,
+            volumes: None,
             unknown: Vec::new(),
             unknown_why: Vec::new(),
         });
@@ -427,6 +452,42 @@ async fn token_read(
             reads.reason(Role::Credentials).into_iter().collect(),
         ),
     }
+}
+
+/// What `entry` can do for volumes, asked of it within the limits; the outer
+/// `None` when it did not answer.
+async fn volumes_read(
+    app: &App,
+    reads: &Reads,
+    entry: &openseat_types::config::BackendConfig,
+) -> Option<Option<VolumesInfo>> {
+    let (backends, name) = (app.backends.clone(), entry.name.clone());
+    let support = reads
+        .run_keyed(Role::Volumes, &entry.name, &["backends"], async move {
+            backends.volume_support(&name).await
+        })
+        .await?
+        // A backend that is not open: its state says so.
+        .ok();
+    Some(support.map(|support| volumes_info(support, app.config.storage.measured_quotas)))
+}
+
+fn volumes_info(support: openseat_exec::backend::VolumeSupport, measured: bool) -> VolumesInfo {
+    let quota = match (support.volumes, support.hard_quota) {
+        (true, true) => Some(QuotaMethod::Hard),
+        (true, false) if measured => Some(QuotaMethod::Measured),
+        _ => None,
+    };
+    let reason = if support.volumes && quota.is_none() {
+        Some(format!(
+            "{}; put that right, or accept quotas that are only measured with \
+             `storage.measured_quotas = true`",
+            support.reason.unwrap_or_default()
+        ))
+    } else {
+        support.reason
+    };
+    VolumesInfo { quota, reason }
 }
 
 /// What the Hub knows of how it reaches a `kubernetes` entry, as it last
@@ -738,6 +799,7 @@ mod tests {
             sweep,
             api_token: None,
             kubernetes: None,
+            volumes: None,
             unknown: Vec::new(),
             unknown_why: Vec::new(),
         }

@@ -4369,6 +4369,7 @@ fn backend_info(
         sweep: None,
         api_token: None,
         kubernetes: None,
+        volumes: None,
         unknown: Vec::new(),
         unknown_why: Vec::new(),
     }
@@ -4470,7 +4471,16 @@ fn admin_backends_lists_and_changes_their_state() {
 /// nothing of a token.
 #[test]
 fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
-    use openseat_types::api::backends::{ApiTokenInfo, BackendState as S, TokenLevel};
+    use openseat_types::api::backends::{ApiTokenInfo, BackendState as S, TokenLevel, VolumesInfo};
+    use openseat_types::api::galaxies::QuotaMethod;
+    let with_volumes =
+        |name: &str, quota, reason: Option<&str>| openseat_types::api::backends::BackendInfo {
+            volumes: Some(VolumesInfo {
+                quota,
+                reason: reason.map(str::to_owned),
+            }),
+            ..backend_info(name, S::Open, false)
+        };
     let k8s = |level, text: &str| openseat_types::api::backends::BackendInfo {
         kind: "kubernetes".into(),
         api_token: Some(ApiTokenInfo {
@@ -4513,6 +4523,13 @@ fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
             ..backend_info("k8s-d", S::Open, false)
         },
         backend_info("main", S::Open, false),
+        with_volumes("hard", Some(QuotaMethod::Hard), None),
+        with_volumes("counted", Some(QuotaMethod::Measured), Some("no prjquota")),
+        with_volumes("none", None, Some("set `isolation.volume_gids`")),
+        openseat_types::api::backends::BackendInfo {
+            unknown: vec!["volumes".into()],
+            ..backend_info("unread", S::Open, false)
+        },
     ];
     let listed = backends.clone();
     let status = serde_json::json!({
@@ -4546,6 +4563,16 @@ fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
         assert!(ran.stdout.contains(&expected), "{expected}: {ran:#?}");
     }
     assert_eq!(ran.stdout.matches("API token").count(), 3, "{ran:#?}");
+    // How each backend keeps the quotas of volumes, where the Hub says it.
+    for line in [
+        "  volumes: quotas are enforced by the file system",
+        "  volumes: quotas are NOT enforced, only measured: no prjquota",
+        "  volumes: none can be made now: set `isolation.volume_gids`",
+        "  volumes: UNKNOWN (what it can do for them was not read)",
+    ] {
+        assert!(ran.stdout.lines().any(|l| l == line), "{line}: {ran:#?}");
+    }
+    assert_eq!(ran.stdout.matches("volumes: ").count(), 4, "{ran:#?}");
     assert!(
         ran.stdout
             .contains(&format!("  API credential (kubeconfig): {by_kubeconfig}")),
@@ -5747,6 +5774,10 @@ fn a_galaxy(name: &str, title: &str, revision: i64) -> serde_json::Value {
 fn galaxy_mock() -> Mock {
     Mock::start(|r| {
         const MEMBERS: &str = "/api/v1/galaxies/analytics/members";
+        // A Hub of the release before volumes.
+        if r.path == VOLUMES {
+            return None;
+        }
         if r.is("GET", "/api/v1/galaxies") {
             // Two pages.
             let (item, next) = if r.query.contains("after=") {
@@ -5916,6 +5947,39 @@ fn a_galaxy_is_shown_with_its_bounds_and_members() {
     let ran = galaxy(&mock, &["show", "nosuch"], "").expect(1);
     assert!(ran.stderr.contains("galaxy.not_found"), "{ran:#?}");
     assert!(ran.stderr.contains("openseat galaxy list"), "{ran:#?}");
+}
+
+/// Its volumes are listed with it. A Hub of an earlier release has no route
+/// for them, and the rest is shown.
+#[test]
+fn a_galaxy_is_shown_with_its_volumes_where_the_hub_has_them() {
+    let ran = galaxy(&galaxy_mock(), &["show", "analytics"], "").expect(0);
+    assert!(!ran.stdout.contains("volumes:\n"), "{ran:#?}");
+    let shown: serde_json::Value = galaxy(&galaxy_mock(), &["show", "analytics", "--json"], "")
+        .expect(0)
+        .parse();
+    assert!(shown.get("volumes").is_none(), "{shown}");
+
+    let with = |answer: fn() -> Option<Reply>| {
+        Mock::start(move |r| match r.path.as_str() {
+            "/api/v1/galaxies/analytics" => json(200, &a_galaxy("analytics", "Analytics", 3)),
+            "/api/v1/galaxies/analytics/members" => json(200, &serde_json::json!([])),
+            VOLUMES => answer(),
+            _ => None,
+        })
+    };
+    let mock = with(|| json(200, &serde_json::json!([a_volume("ready")])));
+    let ran = galaxy(&mock, &["show", "analytics"], "").expect(0);
+    assert!(ran.stdout.contains("volumes:\nNAME"), "{ran:#?}");
+    assert_eq!(words_of(&ran.stdout, "shared")[1], "systemd");
+    let shown: serde_json::Value = galaxy(&mock, &["show", "analytics", "--json"], "")
+        .expect(0)
+        .parse();
+    assert_eq!(shown["volumes"][0]["name"], "shared");
+    // Any other failure is one.
+    let mock = with(|| error(ErrorCode::AuthForbidden, "You may not see them."));
+    let ran = galaxy(&mock, &["show", "analytics"], "").expect(3);
+    assert!(ran.stderr.contains("auth.forbidden"), "{ran:#?}");
 }
 
 #[test]
@@ -8435,6 +8499,30 @@ fn a_volume_is_deleted_only_after_a_yes_and_restored() {
         ),
         "{ran:#?}"
     );
+    // A Hub that says until when is believed.
+    const UNTIL: &str = "2026-12-29T12:00:00.000Z";
+    let held = |state: &str| {
+        volume_with(
+            state,
+            serde_json::json!({"mounts": [], "delete_after": UNTIL}),
+        )
+    };
+    let dated = volume_mock(
+        Some(unmounted("ready")),
+        vec![Some(held("deleting"))],
+        move |_| json(200, &held("deleting")),
+    );
+    let ran = volume(&dated, &delete, "y\n").expect(0);
+    assert!(
+        ran.stdout
+            .contains(&format!("brings it back until {UNTIL}.")),
+        "{ran:#?}"
+    );
+    let ran = volume(&dated, &["show", "analytics", "shared"], "").expect(0);
+    assert!(
+        ran.stdout.contains(&format!("restore:  until {UNTIL}")),
+        "{ran:#?}"
+    );
     let sent = mock.calls("DELETE", SHARED);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].header("if-match"), Some("2"));
@@ -8804,6 +8892,76 @@ fn a_volumes_texts_cannot_steer_the_terminal() {
         let ran = volume(&mock, args, "").expect(0);
         assert!(ran.all().contains("m [31ma in"), "{ran:#?}");
         assert!(!ran.all().contains(['\u{1b}', '\u{202e}']), "{ran:#?}");
+    }
+}
+
+/// Without a path the command chooses one; when the Hub refuses that, it says
+/// how to give another. A path that was given is not advised on.
+#[test]
+fn a_mount_at_a_name_that_is_kept_asks_for_a_path() {
+    let mock = volume_mock(Some(unmounted("ready")), vec![None], |_| {
+        error(ErrorCode::VolumePathInvalid, "`shared` is kept.")
+    });
+    let line = ["mount", "analytics", "shared", "demo"];
+    let ran = volume(&mock, &line, "").expect(1);
+    let advice = "`openseat galaxy volume mount analytics shared demo /mnt/<PATH>`";
+    assert!(flat(&ran.stderr).contains(advice), "{ran:#?}");
+    let ran = volume(&mock, &[&line[..], &["/mnt/shim"]].concat(), "").expect(1);
+    assert!(!flat(&ran.stderr).contains(advice), "{ran:#?}");
+}
+
+/// The answer to a creation was lost, and the volume is being removed: it was
+/// not made.
+#[test]
+fn a_volume_that_is_removed_after_a_lost_answer_was_not_made() {
+    let removing = volume_with("removing", serde_json::json!({}));
+    let mock = volume_mock(None, vec![Some(removing)], |_| {
+        error(ErrorCode::InstanceLost, "the backend went away")
+    });
+    let line = [
+        "create",
+        "analytics",
+        "shared",
+        "--size",
+        "1GiB",
+        "--kind",
+        "process",
+    ];
+    let ran = volume(&mock, &line, "").expect(1);
+    let said = flat(&ran.stderr);
+    assert!(said.contains("volume `shared` was not made"), "{ran:#?}");
+    assert!(said.contains("volume.create_failed"), "{ran:#?}");
+    assert!(!said.contains("Do not create it again"), "{ran:#?}");
+    // The Hub removes it later, and until then the name is taken.
+    assert!(said.contains("its name is free when"), "{ran:#?}");
+}
+
+/// A Hub of the release that has galaxies and no volumes.
+#[test]
+fn a_hub_without_volumes_is_said() {
+    let mock = Mock::start(|r| {
+        let list = serde_json::json!({"items": [], "next": null});
+        r.is("GET", "/api/v1/galaxies")
+            .then(|| json(200, &list))
+            .flatten()
+    });
+    let create = [
+        "create",
+        "analytics",
+        "shared",
+        "--size",
+        "1GiB",
+        "--kind",
+        "process",
+    ];
+    for line in [
+        &["list", "analytics"][..],
+        &["show", "analytics", "shared"],
+        &create,
+        &["mount", "analytics", "shared", "demo"],
+    ] {
+        let ran = volume(&mock, line, "").expect(1);
+        assert!(flat(&ran.stderr).contains("has no volumes"), "{ran:#?}");
     }
 }
 
