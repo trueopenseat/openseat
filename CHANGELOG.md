@@ -260,6 +260,16 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   cluster, upgrade every node first, and never start a node of the older
   release when there is a galaxy. `openseat-hub check` names a space or an
   alias that such a node gave a name kept for a galaxy.
+- A galaxy has volumes: directories that its spaces share, mounted below
+  `/mnt` to read and write or only to read ([docs/galaxies.md](docs/galaxies.md#volumes)).
+  `openseat galaxy volume` and eight routes under
+  `/galaxies/{galaxy}/volumes` make, change, measure, mount, unmount, delete
+  and restore them. A `systemd` backend needs `isolation.volume_gids`, and a
+  galaxy a bound for storage. `openseat-hub check` looks at the directory,
+  the quotas and the groups of volumes, `openseat admin status` shows how
+  each backend keeps quotas, and `openseat-hub backup` names the directory it
+  leaves out. In a cluster, a node with other settings for volumes does not
+  join. An installation without volumes sees no change.
 - In a galaxy's space, whoever may deploy there attaches integrations for
   viewers, and nobody's own account is used for the space's jobs
   (`space.galaxy_owned`). The page that asks a viewer names the galaxy and

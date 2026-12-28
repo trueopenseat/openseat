@@ -904,14 +904,30 @@ impl Caller {
     /// The galaxy with this name, if the caller's credential meets the row's
     /// need in it. For whoever may not open it, there is none.
     pub(crate) async fn galaxy(&self, app: &App, name: &str) -> ApiResult<GrantedGalaxy> {
-        let Need::Galaxy(perm) = self.row.need else {
+        self.galaxy_with(app, name, self.row.need).await
+    }
+
+    /// The same for a case of the row, which is asked in the galaxy too and
+    /// holds the row's need.
+    pub(crate) async fn galaxy_case(
+        &self,
+        app: &App,
+        name: &str,
+        case: &'static str,
+    ) -> ApiResult<GrantedGalaxy> {
+        let need = self.case_need(case)?;
+        self.galaxy_with(app, name, need).await
+    }
+
+    async fn galaxy_with(&self, app: &App, name: &str, need: Need) -> ApiResult<GrantedGalaxy> {
+        let Need::Galaxy(perm) = need else {
             return Err(self.no_galaxy_here());
         };
         let galaxy = named_galaxy(app, name).await?;
         let held = galaxy_held(app, &self.p, galaxy.id, perm)?;
         let mut facts = self.facts(PermSet::EMPTY, false);
         facts.galaxy = held;
-        decide(self.row.need, &facts, Where::Galaxy(&galaxy.name))
+        decide(need, &facts, Where::Galaxy(&galaxy.name))
             .map_err(|r| r.error(galaxy.name.as_str(), ""))?;
         self.mark.mark();
         Ok(GrantedGalaxy { galaxy, held })

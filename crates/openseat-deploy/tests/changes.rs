@@ -1462,6 +1462,7 @@ impl openseat_types::ports::Placement for Numbered {
     fn compare<'a>(
         &'a self,
         _running: &'a [openseat_types::ports::RunningPlaces],
+        _: &'a openseat_types::ports::Unseen,
     ) -> openseat_types::ports::PortFuture<
         'a,
         openseat_types::error::Result<Vec<openseat_types::ports::Dropped>>,

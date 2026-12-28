@@ -11,23 +11,19 @@ use super::{Ctx, parse_word};
 use crate::bundle::human_size;
 use crate::client::{Auth, Client, Payload, Reply};
 use crate::output::{self, Failure, Result, table, word};
+use openseat_types::api::Method;
 use openseat_types::api::changes::Change;
 use openseat_types::api::galaxies::{
     CreateVolume, Mount, NoFields, PutMount, QuotaMethod, UpdateVolume, Volume, VolumeState,
+    mount_path, restore_volume_path, volume_path, volumes_path,
 };
-use openseat_types::api::{Method, fill};
 use openseat_types::config::BackendKind;
-use openseat_types::error::{Error, ErrorCode};
+use openseat_types::error::{Error, ErrorCode, Fault};
 use openseat_types::galaxies::{GalaxyName, VolumeName};
 use openseat_types::id::SpaceName;
 use openseat_types::units::ByteSize;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
-
-const VOLUMES: &str = "/api/v1/galaxies/{galaxy}/volumes";
-const VOLUME: &str = "/api/v1/galaxies/{galaxy}/volumes/{volume}";
-const RESTORE: &str = "/api/v1/galaxies/{galaxy}/volumes/{volume}/restore";
-const MOUNT: &str = "/api/v1/galaxies/{galaxy}/volumes/{volume}/mounts/{space}";
 
 /// How long the command waits for a volume that is being made.
 const MAKING: Duration = Duration::from_secs(1800);
@@ -153,23 +149,17 @@ fn parse_quota(text: &str) -> std::result::Result<u64, String> {
 
 // ---- requests ----
 
-fn volumes_path(galaxy: &GalaxyName) -> Result<String> {
-    fill(VOLUMES, &[galaxy.as_str()]).ok_or_else(|| Failure::usage("a name is empty"))
-}
-
 impl VolumeArg {
-    fn path(&self, template: &str) -> Result<String> {
-        let args = [self.galaxy.as_str(), self.volume.as_str()];
-        fill(template, &args).ok_or_else(|| Failure::usage("a name is empty"))
+    fn path(&self) -> String {
+        volume_path(&self.galaxy, &self.volume)
     }
 
-    fn mount_path(&self, space: &SpaceName) -> Result<String> {
-        let args = [self.galaxy.as_str(), self.volume.as_str(), space.as_str()];
-        fill(MOUNT, &args).ok_or_else(|| Failure::usage("a name is empty"))
+    fn mount_path(&self, space: &SpaceName) -> String {
+        mount_path(&self.galaxy, &self.volume, space)
     }
 
     fn read(&self, client: &Client) -> Result<Volume> {
-        client.get(&self.path(VOLUME)?)
+        client.get(&self.path())
     }
 
     /// The volume after a failure: `None` when there is none.
@@ -311,7 +301,12 @@ fn mounted_at(mount: &Mount) -> String {
     )
 }
 
-fn print_volumes(volumes: &[Volume]) {
+/// The volumes of the galaxy, in every state.
+pub(super) fn volumes_of(client: &Client, galaxy: &GalaxyName) -> Result<Vec<Volume>> {
+    client.get(&volumes_path(galaxy))
+}
+
+pub(super) fn print_volumes(volumes: &[Volume]) {
     let rows: Vec<_> = volumes
         .iter()
         .map(|v| {
@@ -374,6 +369,9 @@ fn print_volume(galaxy: &GalaxyName, volume: &Volume) {
         }
     );
     println!("revision: {}", volume.revision);
+    if let Some(until) = volume.delete_after {
+        println!("restore:  until {until}; then what is in it is removed");
+    }
     if volume.mounts.is_empty() {
         println!("mounts:   none");
         return;
@@ -397,7 +395,7 @@ fn show(ctx: &Ctx, client: &Client, at: &VolumeArg, measure: bool) -> Result<()>
     let volume = if measure {
         ctx.out
             .progress(&format!("Measuring `{}`; this can take long...", at.volume));
-        let path = format!("{}?measure=true", at.path(VOLUME)?);
+        let path = format!("{}?measure=true", at.path());
         send(client, Method::Get, &path, None)
             .and_then(|reply| reply.parse())
             .map_err(|failure| {
@@ -419,16 +417,16 @@ fn show(ctx: &Ctx, client: &Client, at: &VolumeArg, measure: bool) -> Result<()>
 
 // ---- making and changing ----
 
+const NOT_MADE: &str = "The event `volume.create_failed` among the galaxy's events has the \
+                        reason. When that is put right, create the volume again; its name is \
+                        free when `openseat galaxy volume list` no longer shows it.";
+
 fn not_made(at: &VolumeArg) -> Failure {
     Failure::from(Error::new(
         ErrorCode::VolumeNotFound,
         format!("The volume `{}` could not be made.", at.volume),
     ))
-    .advised(
-        "The event `volume.create_failed` among the galaxy's events has the reason. When that is \
-         put right, create the volume again."
-            .to_owned(),
-    )
+    .advised(NOT_MADE.to_owned())
 }
 
 /// Reads a volume that is being made until it is there.
@@ -470,12 +468,16 @@ fn create(
     body: &CreateVolume,
     no_wait: bool,
 ) -> Result<()> {
-    let path = volumes_path(&at.galaxy)?;
+    let path = volumes_path(&at.galaxy);
     let volume = client
         .send_long(Method::Post, &path, Payload::json(body)?, None, Auth::Token)
         .and_then(|reply| answered(&reply))
         .map_err(|failure| {
             looked_up(client, at, failure, "created", |now| match now {
+                Some(volume) if volume.state == VolumeState::Removing => Found::Done(format!(
+                    "The volume `{}` was not made. {NOT_MADE}",
+                    at.volume
+                )),
                 Some(volume) => Found::Done(format!(
                     "There is a volume `{}` now, in the state `{}`. Do not create it again; {} \
                      shows how it goes on.",
@@ -513,7 +515,7 @@ fn create(
 }
 
 fn resize(ctx: &Ctx, client: &Client, at: &VolumeArg, change: UpdateVolume) -> Result<()> {
-    let path = at.path(VOLUME)?;
+    let path = at.path();
     let mut retried = false;
     let volume = loop {
         let current = at.read(client)?;
@@ -605,28 +607,27 @@ fn delete(ctx: &Ctx, client: &Client, at: &VolumeArg, yes: bool) -> Result<()> {
         at.restore()
     );
     confirm("Delete it?", yes, "deleted")?;
-    let volume = send(
-        client,
-        Method::Delete,
-        &at.path(VOLUME)?,
-        Some(volume.revision),
-    )
-    .and_then(|reply| answered(&reply))
-    .map_err(|failure| {
-        looked_up(client, at, failure, "deleted", |now| match now {
-            Some(v) if v.state == VolumeState::Deleting => Found::Done(format!(
-                "The volume `{name}` is deleted now, and can still be restored with {}.",
-                at.restore()
-            )),
-            Some(v) if v.state != VolumeState::Removing => {
-                Found::Open(format!("its state was `{}`", word(&v.state)))
-            }
-            _ => Found::Done(format!("The volume `{name}` is gone now.")),
-        })
-    })?;
+    let volume = send(client, Method::Delete, &at.path(), Some(volume.revision))
+        .and_then(|reply| answered(&reply))
+        .map_err(|failure| {
+            looked_up(client, at, failure, "deleted", |now| match now {
+                Some(v) if v.state == VolumeState::Deleting => Found::Done(format!(
+                    "The volume `{name}` is deleted now, and can still be restored with {}.",
+                    at.restore()
+                )),
+                Some(v) if v.state != VolumeState::Removing => {
+                    Found::Open(format!("its state was `{}`", word(&v.state)))
+                }
+                _ => Found::Done(format!("The volume `{name}` is gone now.")),
+            })
+        })?;
     ctx.out.emit(&volume, || {
+        let until = volume.delete_after.map_or_else(
+            || "its data is removed".to_owned(),
+            |until| until.to_string(),
+        );
         println!(
-            "Deleted the volume `{name}`. {} brings it back until its data is removed.",
+            "Deleted the volume `{name}`. {} brings it back until {until}.",
             at.restore()
         );
     });
@@ -638,7 +639,7 @@ fn restore(ctx: &Ctx, client: &Client, at: &VolumeArg) -> Result<()> {
     let volume = client
         .send_long(
             Method::Post,
-            &at.path(RESTORE)?,
+            &restore_volume_path(&at.galaxy, &at.volume),
             Payload::json(&NoFields {})?,
             None,
             Auth::Token,
@@ -756,7 +757,7 @@ fn mount(
     eprintln!("{}", replaces(space));
     let sent = client.send_long(
         Method::Put,
-        &at.mount_path(space)?,
+        &at.mount_path(space),
         Payload::json(body)?,
         None,
         Auth::Token,
@@ -791,16 +792,51 @@ fn unmount(
         output::clean(&mount.path)
     );
     eprintln!("{}", replaces(space));
-    let sent = send(client, Method::Delete, &at.mount_path(space)?, None);
+    let sent = send(client, Method::Delete, &at.mount_path(space), None);
     finish_mount(ctx, client, at, space, sent, wait, |instances| {
         format!("Unmounted `{name}` from `{space}`; {instances}.")
     })
 }
 
+/// What a refusal says when the Hub has galaxies and is older than volumes: it
+/// answers `request.not_found` at every address of them. A space that is not
+/// there has that code too, so the list is asked for first.
+fn explain(client: &Client, galaxy: &GalaxyName, failure: Failure) -> Failure {
+    let absent = |f: &Failure| matches!(f, Failure::Api(e) if e.code == ErrorCode::RequestNotFound);
+    if !absent(&failure) {
+        return failure;
+    }
+    match volumes_of(client, galaxy) {
+        Err(Failure::Api(mut body)) if body.code == ErrorCode::RequestNotFound => {
+            body.message = "this Hub has no volumes: its release is older than they are, so its \
+                            operator has to upgrade it"
+                .into();
+            body.fault = Fault::Operator;
+            Failure::Api(body)
+        }
+        _ => failure,
+    }
+}
+
 pub(super) fn run(ctx: &Ctx, client: &Client, command: VolumeCommand) -> Result<()> {
+    let galaxy = match &command {
+        VolumeCommand::List { galaxy } => galaxy,
+        VolumeCommand::Show { at, .. }
+        | VolumeCommand::Create { at, .. }
+        | VolumeCommand::Resize { at, .. }
+        | VolumeCommand::Delete { at, .. }
+        | VolumeCommand::Restore(at)
+        | VolumeCommand::Mount { at, .. }
+        | VolumeCommand::Unmount { at, .. } => &at.galaxy,
+    };
+    let galaxy = galaxy.clone();
+    dispatch(ctx, client, command).map_err(|failure| explain(client, &galaxy, failure))
+}
+
+fn dispatch(ctx: &Ctx, client: &Client, command: VolumeCommand) -> Result<()> {
     match command {
         VolumeCommand::List { galaxy } => {
-            let volumes: Vec<Volume> = client.get(&volumes_path(&galaxy)?)?;
+            let volumes: Vec<Volume> = volumes_of(client, &galaxy)?;
             ctx.out.emit(&volumes, || print_volumes(&volumes));
             Ok(())
         }
@@ -838,15 +874,27 @@ pub(super) fn run(ctx: &Ctx, client: &Client, command: VolumeCommand) -> Result<
             read_only,
             wait,
         } => {
+            let chosen = path.is_none();
             let path = path.unwrap_or_else(|| format!("/mnt/{}", at.volume));
-            mount(
+            let done = mount(
                 ctx,
                 client,
                 &at,
                 &space,
                 &PutMount { path, read_only },
                 &wait,
-            )
+            );
+            done.map_err(|failure| match failure {
+                // The name of the volume is no name for a directory there.
+                Failure::Api(e) if chosen && e.code == ErrorCode::VolumePathInvalid => {
+                    Failure::Api(e).advised(format!(
+                        "No path was given, so it was `/mnt/{0}`. Give another one: `openseat \
+                         galaxy volume mount {1} {0} {space} /mnt/<PATH>`.",
+                        at.volume, at.galaxy
+                    ))
+                }
+                failure => failure,
+            })
         }
         VolumeCommand::Unmount { at, space, wait } => unmount(ctx, client, &at, &space, &wait),
     }

@@ -143,8 +143,17 @@ impl Placement for StorePlaces {
         })
     }
 
-    fn compare<'a>(&'a self, running: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>> {
-        Box::pin(async move { Ok(self.store.set_own_entries(&self.node, running).await?) })
+    fn compare<'a>(
+        &'a self,
+        running: &'a [RunningPlaces],
+        unseen: &'a openseat_types::ports::Unseen,
+    ) -> PortFuture<'a, Result<Vec<Dropped>>> {
+        Box::pin(async move {
+            Ok(self
+                .store
+                .set_own_entries(&self.node, running, unseen)
+                .await?)
+        })
     }
 }
 

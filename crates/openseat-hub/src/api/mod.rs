@@ -49,6 +49,7 @@ pub mod uploads;
 pub mod users;
 pub mod variants;
 pub mod versions;
+pub mod volumes;
 
 use crate::state::App;
 use axum::Router;
@@ -834,6 +835,14 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_galaxies::OFFERS, galaxy_spaces::offers)
         .mount(&t_galaxies::ACCEPT, galaxy_spaces::accept)
         .mount(&t_galaxies::DECLINE, galaxy_spaces::decline)
+        .mount(&t_galaxies::VOLUMES, volumes::list)
+        .mount(&t_galaxies::VOLUME, volumes::get)
+        .mount(&t_galaxies::CREATE_VOLUME, volumes::create)
+        .mount(&t_galaxies::UPDATE_VOLUME, volumes::update)
+        .mount(&t_galaxies::DELETE_VOLUME, volumes::delete)
+        .mount(&t_galaxies::RESTORE_VOLUME, volumes::restore)
+        .mount(&t_galaxies::PUT_MOUNT, volumes::put_mount)
+        .mount(&t_galaxies::DELETE_MOUNT, volumes::delete_mount)
         .mount(&t_roles::PERMISSIONS, roles::permissions)
         .mount(&t_roles::LIST, roles::list)
         .mount(&t_roles::GET, roles::get)

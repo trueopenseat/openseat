@@ -130,8 +130,12 @@ Accounts and storage:
 
 Galaxies:
 
-*   There are no volumes yet: the spaces of a galaxy share no storage. The
-    bounds for volumes can be set and have no effect.
+*   The Hub makes no backup or copy of a volume, and offers no lock to
+    programs that write to one together
+    ([docs/galaxies.md](./galaxies.md#volumes)).
+*   A quota that is only measured does not stop a program: the volume can fill
+    its disk. Quotas that are enforced need XFS or ext4 with project quotas.
+*   The `kubernetes` backend has no volumes.
 *   The dashboard has no screens for galaxies. The command line and the API
     make and manage them.
 *   No integration uses one person's account in a galaxy's space, so a job

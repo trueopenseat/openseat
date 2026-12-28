@@ -15,9 +15,11 @@
 use super::leases::{HUB_LEASE, not_held_on_the_server, read_lease_for_commit};
 use super::{PgStore, map_error, sql};
 use crate::copy::{
-    ColumnKind, CopyError, Digest, Digester, Row, Source, TableSpec, Target, Value, differences,
+    ColumnKind, CopyError, Digest, Digester, FORMER_USERS_COPIED, Row, Source, TableSpec, Target,
+    Value, differences,
 };
 use crate::ident;
+use crate::model::Millis;
 use futures_util::TryStreamExt;
 use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::{Connection, Row as _};
@@ -374,6 +376,15 @@ fn unquotable(table: &TableSpec) -> CopyError {
 }
 
 impl Target for PgImport {
+    async fn restart_former_users(&mut self, now: Millis) -> Result<(), CopyError> {
+        sql(FORMER_USERS_COPIED)
+            .bind(now)
+            .execute(&mut *self.conn())
+            .await
+            .map_err(failed)?;
+        Ok(())
+    }
+
     async fn import(
         &mut self,
         table: &'static TableSpec,

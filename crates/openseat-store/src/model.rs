@@ -967,16 +967,23 @@ impl Volume {
         Ok((self.changed(now), more))
     }
 
-    /// The row with `shared_writers` on or off. `writers` is how many spaces
-    /// mount it to write.
+    /// The row with `shared_writers` on or off. `writers` are the spaces
+    /// that mount it to write, and `former`, read after them, who may still
+    /// have it by a mount that ended.
     pub(crate) fn shared(
         mut self,
         revision: i64,
         on: bool,
-        writers: usize,
+        writers: &[SpaceId],
+        former: &[FormerUser],
         now: Millis,
     ) -> Result<Volume, StoreError> {
-        if self.revision != revision || !self.in_use_state() || (!on && writers > 1) {
+        let several = match writers {
+            [] => false,
+            [one] => former.iter().any(|row| row.wrote && row.space_id != *one),
+            _ => true,
+        };
+        if self.revision != revision || !self.in_use_state() || (!on && several) {
             return Err(StoreError::Conflict);
         }
         self.shared_writers = on;
@@ -1067,6 +1074,77 @@ pub struct VolumeMountRow {
     pub read_only: bool,
 }
 
+/// Whether the mounts of a space let it write to the volume.
+pub(crate) fn writes_now(of_space: &[VolumeMountRow], volume: VolumeId) -> bool {
+    of_space
+        .iter()
+        .any(|mount| mount.volume_id == volume && !mount.read_only)
+}
+
+/// The time of a deletion whose caller gives none.
+pub(crate) fn clock_now() -> Millis {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| Millis::try_from(since.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+/// How a mount ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountEnd {
+    Unmounted,
+    /// The space may only read from now on.
+    ReadOnly,
+    /// The space left the galaxy.
+    Left,
+    /// The space was deleted.
+    Deleted,
+    /// One of a newer release.
+    Unknown,
+}
+
+pub(crate) fn mount_end_text(end: MountEnd) -> Option<&'static str> {
+    match end {
+        MountEnd::Unmounted => Some("unmounted"),
+        MountEnd::ReadOnly => Some("read_only"),
+        MountEnd::Left => Some("left"),
+        MountEnd::Deleted => Some("deleted"),
+        MountEnd::Unknown => None,
+    }
+}
+
+pub(crate) fn mount_end(text: &str) -> Option<MountEnd> {
+    Some(match text {
+        "unmounted" => MountEnd::Unmounted,
+        "read_only" => MountEnd::ReadOnly,
+        "left" => MountEnd::Left,
+        "deleted" => MountEnd::Deleted,
+        _ => MountEnd::Unknown,
+    })
+}
+
+/// A space whose units may still have a volume by a mount that ended, or may
+/// still write to it by one that only reads now: a row of
+/// `volume_former_users`. The space may be of another owner by now, or gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormerUser {
+    pub volume_id: VolumeId,
+    pub space_id: SpaceId,
+    /// Whether the mount that ended let the space write.
+    pub wrote: bool,
+    /// The last `wanted` number of the space whose units may have the mount.
+    pub wanted: i64,
+    pub ended_at: Millis,
+    pub why: MountEnd,
+}
+
+/// The spaces of these mounts that write.
+pub(crate) fn writers_of(mounts: &[VolumeMountRow]) -> Vec<SpaceId> {
+    let writes = mounts.iter().filter(|mount| !mount.read_only);
+    writes.map(|mount| mount.space_id).collect()
+}
+
 /// What a mount is decided on, read under the locks of the space and of the
 /// volume.
 pub(crate) struct MountFacts<'a> {
@@ -1079,6 +1157,9 @@ pub(crate) struct MountFacts<'a> {
     pub volume: &'a Volume,
     pub of_space: &'a [VolumeMountRow],
     pub of_volume: &'a [VolumeMountRow],
+    /// Who may still have the volume by a mount that ended, read after the
+    /// mounts: a mount that ends between the two reads is in one of them.
+    pub former: &'a [FormerUser],
 }
 
 impl MountFacts<'_> {
@@ -1114,7 +1195,11 @@ impl MountFacts<'_> {
             VolumeState::OverQuota if !new_writer => {}
             _ => return Err(StoreError::Conflict),
         }
-        if new_writer && !self.volume.shared_writers && self.of_volume.iter().any(|m| !m.read_only)
+        let former_writer = |row: &FormerUser| row.wrote && row.space_id != mount.space_id;
+        if new_writer
+            && !self.volume.shared_writers
+            && (self.of_volume.iter().any(|m| !m.read_only)
+                || self.former.iter().any(former_writer))
         {
             return Err(StoreError::WriterTaken);
         }
@@ -1654,7 +1739,7 @@ pub const LOCAL_SOURCE: &str = "local";
 /// flag in an `INTEGER` column holding 0 or 1; another database may keep
 /// it as a boolean. The schema description reads these, and only these,
 /// as flags.
-pub const FLAG_COLUMNS: [(&str, &str); 23] = [
+pub const FLAG_COLUMNS: [(&str, &str); 24] = [
     ("access_rules", "galaxy_bound"),
     ("addresses", "is_primary"),
     ("deployments", "keep_settings"),
@@ -1677,6 +1762,7 @@ pub const FLAG_COLUMNS: [(&str, &str); 23] = [
     ("users", "email_verified"),
     ("users", "mail_off"),
     ("users", "must_change_password"),
+    ("volume_former_users", "wrote"),
     ("volume_mounts", "read_only"),
 ];
 
@@ -3480,6 +3566,16 @@ pub struct Beat {
     pub published: Option<String>,
 }
 
+impl Beat {
+    /// Whether the member says that it may run instances which none of its
+    /// places shows. One of a release that does not know this says nothing.
+    pub fn may_run_unseen(&self) -> bool {
+        let read = |text| serde_json::from_str::<serde_json::Value>(text).ok();
+        let said = self.published.as_deref().and_then(read);
+        said.is_some_and(|said| said["unseen"] == true)
+    }
+}
+
 /// A lease as its holder holds it: what a write "under" the lease is
 /// checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3614,7 +3710,7 @@ pub const RESERVED_LEASES: [&str; 2] = ["hub", "database-left"];
 // (stage 5, piece 5.2c1).
 
 pub use openseat_types::ports::{
-    ClaimReason, Claimed, Dropped, PlaceLimits, Restamped, RunningPlaces,
+    ClaimReason, Claimed, Dropped, PlaceLimits, Restamped, RunningPlaces, Unseen,
 };
 
 /// A claim of a place for one more instance, by the member `node`.

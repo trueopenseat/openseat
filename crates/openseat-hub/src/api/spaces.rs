@@ -19,8 +19,9 @@ use openseat_store::model::{
 };
 use openseat_store::repo::{
     AccessRepo, DeploymentRepo, GalaxyRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError,
-    UserRepo,
+    UserRepo, VolumeRepo,
 };
+use openseat_types::api::galaxies::SpaceMount;
 use openseat_types::api::spaces::{
     CreateSpace, CurrentOutput, External, LastRun, OWNER_ME, RoleFilter, Space, SpaceKind,
     SpaceListQuery, SpaceNode, SpaceNodeVersion, SpaceSort, SpaceState, SpaceSummary, StateDetail,
@@ -279,7 +280,7 @@ async fn space_fields(
         self_access: hub.self_access,
         owner_approval,
         revision: space.revision,
-        // GX3: D7 shows the mounts of a galaxy's space.
+        // `space_to` shows them to who may read them.
         mounts: None,
         my_permissions: Vec::new(),
         created_at: Timestamp::from_millis(space.created_at),
@@ -647,11 +648,46 @@ pub async fn get(
     Ok(ok(&space_to(&app, &caller, granted).await?))
 }
 
+/// The volumes that a galaxy's space mounts, by name, for a caller who reads
+/// its settings. An account's space has none, and says nothing of them.
+async fn mounts_for(
+    app: &App,
+    caller: &Caller,
+    granted: &Granted,
+) -> ApiResult<Option<Vec<SpaceMount>>> {
+    let space = &granted.space;
+    if !matches!(space.owner, Owner::Galaxy(_))
+        || !caller.holds_in(app, granted, Perm::SpaceSettingsRead)
+    {
+        return Ok(None);
+    }
+    let mut mounts = Vec::new();
+    for (mount, volume) in app.store.mounts_of_space(space.id).await? {
+        let volume = volume.name.parse().map_err(|e| {
+            Error::new(
+                ErrorCode::DeployInterrupted,
+                format!(
+                    "the stored name of the volume `{}` is not valid: {e}",
+                    volume.id
+                ),
+            )
+        })?;
+        mounts.push(SpaceMount {
+            volume,
+            path: mount.path,
+            read_only: mount.read_only,
+        });
+    }
+    mounts.sort_by(|a, b| a.volume.as_str().cmp(b.volume.as_str()));
+    Ok(Some(mounts))
+}
+
 /// The space as the caller sees it, with what the caller holds there. The
-/// row of the request names `server.status.read` and `space.logs.read` in
-/// `also`.
+/// row of the request names `server.status.read`, `space.logs.read` and
+/// `space.settings.read` in `also`.
 pub(super) async fn space_to(app: &App, caller: &Caller, granted: Granted) -> ApiResult<Space> {
     let with_nodes = caller.holds_in(app, &granted, Perm::SpaceLogsRead);
+    let mounts = mounts_for(app, caller, &granted).await?;
     // The account's, never the token's scope (D11).
     let mine = permission_names(access::space_permissions(
         &effective_subject(app, &caller.p),
@@ -666,6 +702,7 @@ pub(super) async fn space_to(app: &App, caller: &Caller, granted: Granted) -> Ap
     )
     .await?;
     space.my_permissions = mine;
+    space.mounts = mounts;
     Ok(space)
 }
 
@@ -797,6 +834,7 @@ pub async fn update(
             // Stored at once with a key another person set: the owner's
             // approval was not recorded, and the answer says so (DB-31 (3)).
             out.note = approval_note;
+            out.mounts = mounts_for(&app, &caller, &granted).await?;
             Ok(ok(&out))
         }
     }

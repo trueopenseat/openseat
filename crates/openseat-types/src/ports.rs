@@ -764,8 +764,23 @@ pub trait Placement: Send + Sync {
 
     /// Compares the node's places with `running`, which is all it runs:
     /// places for instances that are not there are given back. What runs
-    /// without a place is answered. Nothing is added.
-    fn compare<'a>(&'a self, running: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>>;
+    /// without a place is answered. Nothing is added. The spaces of
+    /// `unseen` are left as they are.
+    fn compare<'a>(
+        &'a self,
+        running: &'a [RunningPlaces],
+        unseen: &'a Unseen,
+    ) -> PortFuture<'a, Result<Vec<Dropped>>>;
+}
+
+/// Where a node may run instances that it does not know of: what it counts
+/// there is not all it runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unseen {
+    pub spaces: Vec<SpaceId>,
+    /// The backends that have not listed their instances: every space that is
+    /// on one of them, has a version there, or is on none yet.
+    pub backends: Vec<String>,
 }
 
 #[cfg(test)]

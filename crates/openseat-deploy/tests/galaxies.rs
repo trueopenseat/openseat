@@ -178,7 +178,11 @@ impl Placement for Places {
         Box::pin(async { Ok(()) })
     }
 
-    fn compare<'a>(&'a self, _: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>> {
+    fn compare<'a>(
+        &'a self,
+        _: &'a [RunningPlaces],
+        _: &'a openseat_types::ports::Unseen,
+    ) -> PortFuture<'a, Result<Vec<Dropped>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 }

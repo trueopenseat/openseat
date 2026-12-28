@@ -6,7 +6,7 @@ use super::{
 };
 use crate::model::{
     AccessRule, BackendFacts, External, Millis, Owner, Principal, Secret, SecretChange, Space,
-    SpaceKind, SpaceRole, StoredUid, note_unknown_owner,
+    SpaceKind, SpaceRole, StoredUid, clock_now, note_unknown_owner,
 };
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, GalaxyId, SpaceId, UserId, VersionId};
@@ -491,6 +491,7 @@ impl SpaceRepo for SqliteStore {
         }
         refuse_held_uid(&mut tx, &id.to_string()).await?;
         keep_rebuild_rows(&mut tx, &id.to_string()).await?;
+        super::volumes::remember_deleted(&mut tx, &id.to_string(), clock_now()).await?;
         // If anything else still refers to the space, the delete of the
         // space fails and its addresses stay with it.
         for sql in [
@@ -1234,6 +1235,8 @@ pub(crate) async fn delete_cascade_in(
         None => refuse_held_uid(tx, id).await?,
     }
     keep_rebuild_rows(tx, id).await?;
+    let now = leaving.map_or_else(clock_now, |leaving| leaving.since);
+    super::volumes::remember_deleted(tx, id, now).await?;
     // In the order that leaves no row referring to a deleted one.
     for sql in [
         "DELETE FROM auth_codes WHERE space_id = ?",
