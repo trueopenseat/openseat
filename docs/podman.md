@@ -321,9 +321,9 @@ there, but may neither remove nor rename the Hub's, and cannot list it.
 
 ## Volumes
 
-Volumes are the persistent directories of galaxies. In this release the
-set-up and the checks for them are there, and the backend does not mount
-one yet.
+Volumes are the persistent directories of galaxies. The backend makes them,
+mounts them into instances and runs, measures and removes them. It was tried
+against the fake Podman only, see [below](#what-was-not-tried).
 
 **What they need.** Version 2 of the set-up, and three settings that fit:
 
@@ -388,7 +388,76 @@ A release of the Hub from before volumes refuses a host with version 2.
 To go back to such a release, take the keys it does not know
 (`volume_gids`, `storage.volumes_dir`) out of the configuration, install
 the old package, print its set-up and run it: it writes `1` again and
-leaves the volumes where they are.
+leaves the volumes where they are. Stop the apps that have volumes first:
+that release does not know their containers.
+
+**On the host.** A volume is the directory
+`<storage.volumes_dir>/podman/<name of the entry>/<id>`, of
+`openseat-runtime` and of a group of its own from `volume_gids`, with mode
+2770. The Hub's user cannot read it: maintenance containers do all the work,
+and each mounts that one directory and nothing else of the host's but the
+Hub's shim. A file `<id>.unconfirmed` beside a volume says that its hard
+quota is not set yet. Leave these names to the Hub.
+
+**In a container.** An instance or a run gets the volumes that its
+deployment names, at most eight, each at a path of one to four parts under
+`/mnt`:
+
+*   The container gets the group of each volume, and those groups only. When
+    it writes to one of them its umask is `0007`, so that the other apps of
+    the galaxy can read and change its files; else it is `0077` as before.
+    The container's own group stays the space's id.
+*   A volume that is mounted read-only cannot be written, whatever the modes
+    of its files say.
+*   `/mnt` is a small read-only file system of the Hub's in a container with
+    volumes, so what the image holds under `/mnt` is not seen there. An
+    image that has its tools under `/mnt` does not work with volumes.
+*   The image's `/etc/group` can give a container no other group. Podman
+    looks up a group by its name first, also when the name is a number: an
+    image with a group *named* `61001` could turn the volume's group into
+    another. The shim therefore compares the groups of the process with
+    those that the Hub planned before it starts the app, and ends with the
+    code 126 and a line in the log when they differ. Remove such a group
+    from the image.
+*   Builds, the self-tests of images and the Hub's probes get no volume.
+*   A container keeps the volumes it was started with. The label
+    `openseat.volumes` names their ids. A container without volumes is made
+    as before, so the upgrade replaces no app that runs.
+
+A start whose volume is not there, was half made or half removed, or waits
+for its quota is refused before anything is made for it, and does not count
+as a crash of the app.
+
+**Quotas.** A quota is measured or hard. A measured one is a number that the
+Hub compares with what the volume holds; it stops no program that writes. A
+hard one is enforced by the file system. `openseat-helper` sets it, also for
+this backend, so it must be installed and running, of the Hub's release, and
+`storage.project_ids` must be set ([configuration.md](./configuration.md)).
+Where a hard quota was asked for and cannot be set, no volume is made
+(`volume.quota_unavailable`). A Hub that ends between the making and the
+quota leaves a volume that is never mounted: set its quota again, or remove
+it.
+
+A hard quota holds for every app, whose container cannot change to which
+volume a file is counted. It does not hold for `openseat-runtime` itself on
+the host. That user should own nothing else on the file system of the
+volumes, and `user_allow_other` stays off in `/etc/fuse.conf`.
+
+**Measuring and removing.** Both walk the volume while apps may write to it.
+They follow no link and enter no other file system that is mounted in it.
+Each has 300 seconds. A measure refuses a volume with directories more than
+512 levels deep in one another or with more than 1,048,576 files that have
+several names. It counts a file with several names once, and names up to 20
+entries that the volume's group cannot read and write. A volume is not
+removed while an instance or a run that has it still runs. A removal that was
+cut off leaves no volume that can be mounted, and the next one goes on with
+it.
+
+**When its disk is not mounted.** The Hub looks for the directory
+`<storage.volumes_dir>/podman/<name of the entry>` before each operation and
+never makes it. When it is not there, or does not answer in time as on a
+network file system whose server is gone, the operation is refused with
+`volume.unsupported`, and nothing is written to the disk below it.
 
 ## The runtime root's limits
 
@@ -1727,6 +1796,13 @@ In the research runs the undo, done by hand, left every path of the
 package as it was before the set-up (ZU1).
 
 ## What was not tried
+
+*   [Volumes](#volumes) on a real Podman. They were tried against the fake
+    Podman, which runs the shim's own code and the apps of the shared tests
+    as the test's user. Not shown by it: the ids and groups inside a
+    container, what Podman's inspect says of the groups, a mount that is
+    read-only, `/mnt` of the image hidden, an image with a group whose name
+    is a number, and a hard quota.
 
 *   Images and environments (piece 4.3-G) on a real Podman: the
     self-test, a build with `uv` through the relay and the proxy,
