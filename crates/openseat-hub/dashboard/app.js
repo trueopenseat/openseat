@@ -3395,7 +3395,7 @@ function within(galaxy, perm) {
     return galaxy.my_galaxy_permissions?.includes(perm) ?? false;
 }
 async function galaxiesScreen(mine) {
-    const offers = h("div", { class: "gx" });
+    const offers = h("div", { class: "gx", "aria-busy": "true" });
     const old = h("div", null);
     const body = h("div", { class: "gx" });
     mount(root(), h("h1", null, "Galaxies"), h("p", { class: "sub" }, GALAXY_IS), old, offers, body);
@@ -3435,6 +3435,9 @@ async function offersPart(mine, place) {
             stopped(place, e);
         }
     }
+    finally {
+        place.removeAttribute("aria-busy");
+    }
 }
 function offerRow(offer, message) {
     const along = [
@@ -3446,7 +3449,7 @@ function offerRow(offer, message) {
     return h("li", { class: "li offer" }, h("div", { class: "x" }, h("span", { class: "nm" }, bdi(offer.space)), h("span", { class: "mt" }, "From the galaxy ", bdi(offer.galaxy), ", offered by ", bdi(offer.by_user), " until " + whenShort(offer.expires_at)), h("span", { class: "mt" }, "Comes with " + along.join(", ")), may("server.spaces.create")
         ? h("span", { class: "mt" }, "Or decline it with ", command("openseat spaces decline"))
         : h("span", { class: "mt" }, "Your role on this Hub does not let you own a space, so you cannot accept it.")), may("server.spaces.create")
-        ? on(h("button", { type: "button", "aria-label": "Review accepting " + visible(cut(offer.space, 60)) }, "Review accepting it"), {
+        ? on(h("button", { type: "button", "aria-label": "Review accepting it: " + visible(cut(offer.space, 60)) }, "Review accepting it"), {
             click: () => void adminReview({ kind: "space_move", to: "me" }, GALAXIES_AT, message, offer.space),
         })
         : null);

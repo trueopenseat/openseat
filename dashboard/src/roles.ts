@@ -130,7 +130,7 @@ function rolePart(title: string, same: HTMLElement, fields: Kid[], change: () =>
 // Makes a role (`now` is null) or changes one. The browser comes back to the
 // role's page after a change, and to the list after a new role and a new name.
 // The Hub checks what is asked, and its refusal stands under the button.
-function roleForm(kind: RoleData["kind"], now: RoleData | null, spaceRoles: RoleData[], all: PermissionData[]): HTMLElement {
+function roleForm(kind: RoleKind, now: RoleData | null, spaceRoles: RoleData[], all: PermissionData[]): HTMLElement {
   const name = control("Name", kind + "-role-name", "text", "Letters a to z, digits and -, at most 32.", now?.name);
   const description = control("Description", kind + "-role-description", "text", null, now?.description);
   const boxes: HTMLInputElement[] = [];

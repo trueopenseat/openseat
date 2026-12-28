@@ -68,8 +68,10 @@ interface RoleHolders {
   tokens: number;
 }
 
+type RoleKind = "space" | "server" | "galaxy";
+
 interface RoleData {
-  kind: "space" | "server" | "galaxy";
+  kind: RoleKind;
   name: string;
   description: string;
   permissions: string[];
@@ -100,7 +102,7 @@ function can(space: { my_permissions?: string[] }, perm: SpacePermission): boole
 }
 
 // The Hub answers all of them at once: neither list has a second page.
-async function rolesOf(kind: RoleData["kind"]): Promise<RoleData[]> {
+async function rolesOf(kind: RoleKind): Promise<RoleData[]> {
   return (await call<Page<RoleData>>("/api/v1/roles?kind=" + kind)).items;
 }
 

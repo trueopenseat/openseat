@@ -112,7 +112,7 @@ run([], async (browser, out, step) => {
       const lone = await open('lone');
       await go(lone, '#/galaxies');
       out.lone_list = await view(lone);
-      await lone.getByRole('button', { name: 'Review accepting board', exact: true }).click();
+      await lone.getByRole('button', { name: 'Review accepting it: board', exact: true }).click();
       await agree(lone, 'accept_review', 'board');
       out.lone_after = await view(lone);
       step('the offer is accepted');
