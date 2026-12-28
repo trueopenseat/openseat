@@ -229,10 +229,12 @@ impl Policy {
                 .iter()
                 .filter_map(|b| {
                     let podman = b.podman_settings()?;
+                    let volume_gids = podman.volume_group_ids().ok();
                     Some(PodmanEntry {
                         name: b.name.clone(),
                         runtime_user: podman.runtime_user,
                         other_ids: [podman.space_uids, podman.build_uids],
+                        volume_gids,
                     })
                 })
                 .collect(),

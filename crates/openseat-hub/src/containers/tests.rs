@@ -2275,7 +2275,20 @@ fn set_up_volumes(dir: &Path, prepare: &str, commands: &str) -> (bool, String) {
     (ok, out)
 }
 
-/// The mode and the file type of what is at `path`.
+/// The place of the volumes is looked at before anything is installed, and
+/// the version is written after its directory is made. Mutation caught:
+/// the check after the user is made.
+#[test]
+fn the_place_of_the_volumes_is_checked_before_anything_is_installed() {
+    let script = setup();
+    let main = script.split("\nmain() {").nth(1).unwrap();
+    let at = |step: &str| main.find(&format!("  {step}\n")).unwrap();
+    assert!(at("check_volumes_dir") < at("step_user"));
+    assert!(at("step_user") < at("step_volumes"));
+    assert!(at("step_volumes") < at("step_record"));
+}
+
+/// The mode of what is at `path`.
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path)
@@ -2477,6 +2490,15 @@ fn a_set_up_without_a_place_for_volumes_says_so_and_goes_on() {
     let script = print_setup(&path, Script::Setup, None).unwrap();
     assert!(script.contains("VOLUMES_NOT_DATA='/var/lib/openseat'"));
     assert!(script.contains("VOLUMES_NOT_KEYS='/etc/openseat/keys'"));
+    assert!(script.contains("GROUPS_FIRST=''"), "{script}");
+    // The groups of the other kind's volumes, for the subordinate range.
+    let groups = "[isolation]\nvolume_gids = [70000, 70999]\n";
+    std::fs::write(&path, format!("{groups}{storage}{entry}")).unwrap();
+    let script = print_setup(&path, Script::Setup, None).unwrap();
+    assert!(
+        script.contains("GROUPS_FIRST='70000'") && script.contains("GROUPS_LAST='70999'"),
+        "{script}"
+    );
     // In the data directory by a link, seen when it is printed.
     std::os::unix::fs::symlink(&volumes, dir.path().join("data")).unwrap();
     std::fs::create_dir(&volumes).unwrap();
