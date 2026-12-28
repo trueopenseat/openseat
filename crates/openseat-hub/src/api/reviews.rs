@@ -14,9 +14,13 @@
 //! owner's approval, the deletion of a space, and (dashboard piece D3c1) the
 //! schedule of a job, set or cleared, and (dashboard piece D3c2) the Git
 //! source of a space, set, cleared or no longer followed, and the space's mail
-//! settings, and (webhooks piece W5a) the clearing of a space's notification.
+//! settings, and (webhooks piece W5a) the clearing of a space's notification,
+//! and (galaxies, GX5) the members and the bounds of a galaxy and a space that
+//! gets another owner.
 //! Every other change has no words and so no review: the token gets
 //! `auth.review_required` as before.
+
+mod galaxies;
 
 use super::{ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, created, invalid, ok};
 use crate::safeguards::Asked;
@@ -35,11 +39,10 @@ use openseat_store::repo::{
 };
 use openseat_types::api::PrincipalKind;
 use openseat_types::api::Timestamp;
-use openseat_types::api::access::AccessRule;
-use openseat_types::api::access::PutAccess;
+use openseat_types::api::access::{AccessRule, PrincipalRef, PutAccess};
 use openseat_types::api::addresses::{AddAddress, AddressKind};
 use openseat_types::api::backends::BackendState;
-use openseat_types::api::galaxies::OwnerlessGalaxies;
+use openseat_types::api::galaxies::{OwnerlessGalaxies, PutBounds};
 use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs, StateChange};
 use openseat_types::api::integrations::{
     CreateIntegration, IntegrationKind, Sensitive, Template, UpdateIntegration,
@@ -97,6 +100,9 @@ pub enum Stored {
     Access {
         visibility: Visibility,
         rules: Vec<AccessRule>,
+        /// Whose rule as a member of the galaxy ends.
+        #[serde(default)]
+        end_bound: Vec<PrincipalRef>,
         shown: Vec<String>,
         /// The id each principal the review names stood for when it was
         /// prepared: a name that stands for another id at the agreement
@@ -433,6 +439,41 @@ pub enum Stored {
         #[serde(default)]
         member_ids: Option<Vec<String>>,
     },
+    /// A member of a galaxy with the role it gets, or taken out without one.
+    GalaxyMember {
+        /// The galaxy, by name and id.
+        galaxy: Who,
+        principal_kind: PrincipalKind,
+        principal: Who,
+        /// The revision of the member, 0 for who is none.
+        revision: i64,
+        /// The galaxy role it has and the one it gets.
+        #[serde(default)]
+        was: Option<NotedRole>,
+        #[serde(default)]
+        role: Option<NotedRole>,
+        /// The space roles those give.
+        #[serde(default)]
+        names: Vec<NotedRole>,
+        /// For a group, the ids of its members, as for its server role.
+        #[serde(default)]
+        member_ids: Option<Vec<String>>,
+        shown: Vec<String>,
+    },
+    /// The bounds of a galaxy, on its id and revision.
+    GalaxyBounds {
+        galaxy: Who,
+        revision: i64,
+        bounds: PutBounds,
+        shown: Vec<String>,
+    },
+    /// The space of the review gets another owner, or is offered to one. The
+    /// galaxy is the one it goes into or leaves.
+    SpaceMove {
+        to: galaxies::Destination,
+        galaxy: Who,
+        shown: Vec<String>,
+    },
 }
 
 /// A role a change gives or names, as the review noted it.
@@ -678,6 +719,9 @@ impl Stored {
             }
             Stored::BackendState { name, .. } => (ObjectKind::Backend, name),
             Stored::NodeDrain { name, .. } => (ObjectKind::Node, name),
+            Stored::GalaxyMember { galaxy, .. } | Stored::GalaxyBounds { galaxy, .. } => {
+                (ObjectKind::Galaxy, &galaxy.name)
+            }
             _ => return None,
         };
         Some(ReviewObject {
@@ -815,6 +859,16 @@ fn error_of(error: super::ApiError) -> Error {
 
 fn bad(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::RequestInvalid, message)
+}
+
+/// What a handler answers a review where a name stands for another object than
+/// the noted one, or the object is another than was shown. The review says
+/// which.
+pub(super) fn another_object() -> Error {
+    Error::new(
+        ErrorCode::ReviewObjectChanged,
+        "a name of this review stands for another object than it did",
+    )
 }
 
 fn review_required(message: impl Into<String>) -> Error {
@@ -1207,6 +1261,7 @@ async fn access_stored(
     rules: Vec<openseat_store::model::AccessRule>,
     visibility: Visibility,
     target: &[AccessRule],
+    end_bound: &[PrincipalRef],
 ) -> Result<Stored, super::ApiError> {
     let mut roles = Vec::with_capacity(target.len());
     for rule in target {
@@ -1252,6 +1307,35 @@ async fn access_stored(
             id,
         });
     }
+    let mut ending = Vec::with_capacity(end_bound.len());
+    for (i, ended) in end_bound.iter().enumerate() {
+        let named = |r: &&AccessRule| {
+            r.principal_kind == ended.principal_kind && r.principal == ended.principal
+        };
+        let why = if end_bound[..i].contains(ended) {
+            "is named twice in `end_bound`"
+        } else if target.iter().any(|r| named(&r)) {
+            "has a rule in this change, which takes the place of the one as a member of the \
+             galaxy: name it once"
+        } else {
+            "has no rule as a member of the galaxy"
+        };
+        let bound = current.galaxy_bound.iter().find(named);
+        let bound = bound.filter(|_| why.starts_with("has no"));
+        let id = principal_id(app, ended.principal_kind, &ended.principal).await?;
+        let found = id
+            .as_deref()
+            .and_then(|id| rule_principal(ended.principal_kind, id));
+        let (Some(bound), Some(id), Some(principal)) = (bound, id, found) else {
+            return Err(bad(format!("{} {why}", visible(&ended.principal))).into());
+        };
+        noted.push(Noted {
+            kind: ended.principal_kind,
+            name: ended.principal.clone(),
+            id,
+        });
+        ending.push((bound, principal));
+    }
     let mut shown = Vec::new();
     if current.visibility != visibility {
         shown.push(format!(
@@ -1295,6 +1379,12 @@ async fn access_stored(
             shown.push(format!("{} loses its role.", role_text(was, &noted)));
         }
     }
+    for (rule, _) in &ending {
+        shown.push(format!(
+            "The rule that {} has as a member of the galaxy ends.",
+            role_text(rule, &noted)
+        ));
+    }
     if shown.is_empty() {
         return Err(bad("the access in this change is the access the space has").into());
     }
@@ -1315,18 +1405,20 @@ async fn access_stored(
         };
         wanted.push((principal, role));
     }
+    let ending: Vec<_> = ending.into_iter().map(|(_, principal)| principal).collect();
     app.auth
         .check_access(
             &caller.p.as_the_person(),
             space.id,
             visibility,
             &wanted,
-            &[],
+            &ending,
         )
         .await?;
     Ok(Stored::Access {
         visibility,
         rules: target.to_vec(),
+        end_bound: end_bound.to_vec(),
         shown,
         noted,
     })
@@ -1450,6 +1542,9 @@ enum ChangeNeed {
     Owner(Perm),
     /// This permission on the Hub.
     Server(Perm),
+    /// What the row of this route needs, in the galaxy the change names or by
+    /// the offer: it is asked as the route asks it.
+    Route(&'static Route),
 }
 
 impl ChangeNeed {
@@ -1457,7 +1552,7 @@ impl ChangeNeed {
     fn in_space(self) -> Option<Perm> {
         match self {
             ChangeNeed::Space(perm) | ChangeNeed::Owner(perm) => Some(perm),
-            ChangeNeed::Server(_) => None,
+            ChangeNeed::Server(_) | ChangeNeed::Route(_) => None,
         }
     }
 }
@@ -1511,6 +1606,11 @@ fn need_of(change: &ReviewChange) -> ChangeNeed {
         ReviewChange::RoleCreate { .. }
         | ReviewChange::RoleUpdate { .. }
         | ReviewChange::RoleDelete { .. } => ChangeNeed::Server(Perm::ServerRolesManage),
+        ReviewChange::GalaxyMember { role, .. } => {
+            ChangeNeed::Route(galaxies::member_route(role.is_some()))
+        }
+        ReviewChange::GalaxyBounds { .. } => ChangeNeed::Route(&types::galaxies::PUT_BOUNDS),
+        ReviewChange::SpaceMove { to } => ChangeNeed::Route(galaxies::asked_route(to)),
     }
 }
 
@@ -1573,6 +1673,11 @@ fn needs_of_stored(change: &Stored) -> Vec<ChangeNeed> {
         Stored::RoleCreate { .. } | Stored::RoleUpdate { .. } | Stored::RoleDelete { .. } => {
             ChangeNeed::Server(Perm::ServerRolesManage)
         }
+        Stored::GalaxyMember { role, .. } => {
+            ChangeNeed::Route(galaxies::member_route(role.is_some()))
+        }
+        Stored::GalaxyBounds { .. } => ChangeNeed::Route(&types::galaxies::PUT_BOUNDS),
+        Stored::SpaceMove { to, .. } => ChangeNeed::Route(galaxies::move_route(to)),
     };
     vec![one]
 }
@@ -1798,6 +1903,22 @@ pub async fn create(
     let Some(space_name) = body.space.as_ref() else {
         return Err(invalid("a review of a space names the space in `space`"));
     };
+    // A space gets another owner by the check of the route that does it, which
+    // may be of who does not open the space yet.
+    if let Some(to) = body.changes.iter().find_map(|c| match c {
+        ReviewChange::SpaceMove { to } => Some(to),
+        _ => None,
+    }) {
+        if body.changes.len() != 1 {
+            return Err(bad("the move of a space is the only change of its review").into());
+        }
+        let (stored, space) =
+            galaxies::prepare_move(&app, &caller, space_name.as_str(), to).await?;
+        let of = (space.id, space.name.to_string(), space.revision);
+        let id = app.auth.new_review_id()?;
+        let sent = (dashboard.session, transport, body.return_to.clone());
+        return keep(&app, &caller, sent, id, of, &[stored]).await;
+    }
     // The person could make each change: the permission of each is asked
     // before anything of the space is looked at, first that of the first
     // change, so that a space the person cannot open answers as one that does
@@ -1884,7 +2005,11 @@ pub async fn create(
                     .into());
                 }
             }
-            ReviewChange::Access { visibility, rules } => {
+            ReviewChange::Access {
+                visibility,
+                rules,
+                end_bound,
+            } => {
                 if access.is_some() {
                     return Err(bad("a review changes the access of a space once").into());
                 }
@@ -1896,6 +2021,7 @@ pub async fn create(
                         granted.rules.clone(),
                         *visibility,
                         rules,
+                        end_bound,
                     )
                     .await?,
                 );
@@ -2147,10 +2273,13 @@ pub async fn create(
             | ReviewChange::RoleCreate { .. }
             | ReviewChange::RoleUpdate { .. }
             | ReviewChange::RoleDelete { .. }
-            | ReviewChange::GroupRole { .. } => {
+            | ReviewChange::GroupRole { .. }
+            | ReviewChange::GalaxyMember { .. }
+            | ReviewChange::GalaxyBounds { .. }
+            | ReviewChange::SpaceMove { .. } => {
                 return Err(bad(
-                    "a change of an account, a group, a role, an integration, a backend or a node \
-                     is the only change of its review, and names no space",
+                    "a change of an account, a group, a role, an integration, a backend, a node \
+                     or a galaxy is the only change of its review, and names no space",
                 )
                 .into());
             }
@@ -2272,12 +2401,34 @@ pub async fn create(
             caller.space_with(&app, space_name.as_str(), perm).await?;
         }
     }
+    let of = (space.id, space.name.to_string(), space.revision);
+    let sent = (dashboard.session, transport, body.return_to.clone());
+    keep(&app, &caller, sent, id, of, &stored).await
+}
+
+/// Keeps the review of a space, or of an object of the Hub with the nil id,
+/// and answers it. `sent` is the session, the connection and where the
+/// browser goes back to.
+async fn keep(
+    app: &Arc<App>,
+    caller: &Caller,
+    sent: (
+        openseat_types::id::SessionId,
+        openseat_auth::pam::Transport,
+        String,
+    ),
+    id: String,
+    of: (openseat_types::id::SpaceId, String, i64),
+    stored: &[Stored],
+) -> ApiResult<Response> {
+    let (session_id, transport, return_to) = sent;
+    let (space_id, space_name, space_revision) = of;
     // A strong review is agreed to with a proof: an account that cannot
     // give one is told so now, with the command that makes the change
     // (W-9), not after the person has read the review.
     // This holds for an account that proves with its host password too,
     // where that password cannot be checked on this connection (DB-30 (5)).
-    if strength_of(&stored) == Strength::Strong {
+    if strength_of(stored) == Strength::Strong {
         app.auth
             .check_can_prove_for_review(&caller.p.user, transport)
             .await?;
@@ -2288,13 +2439,13 @@ pub async fn create(
         created_at: now,
         updated_at: now,
         revision: 1,
-        session_id: dashboard.session,
+        session_id,
         user_id: caller.user_id(),
-        space_id: space.id,
-        space_name: space.name.to_string(),
-        space_revision: space.revision,
-        return_to: body.return_to.clone(),
-        changes: serde_json::to_string(&stored).expect("changes serialise to JSON"),
+        space_id,
+        space_name,
+        space_revision,
+        return_to,
+        changes: serde_json::to_string(stored).expect("changes serialise to JSON"),
         from_addr: caller.ctx.client.to_string(),
         expires_at: now + REVIEW_SECS * 1000,
         used_at: None,
@@ -2525,20 +2676,33 @@ async fn create_admin(
 ) -> ApiResult<Response> {
     if body.space.is_some() {
         return Err(bad(
-            "a review of an account, a group, a role, an integration, a backend or a node names no \
-             space: it is a review of its own",
+            "a review of an account, a group, a role, an integration, a backend, a node or a \
+             galaxy names no space: it is a review of its own",
         )
         .into());
     }
     if body.changes.len() != 1 {
         return Err(bad(
-            "a review of an account, a group, a role, an integration, a backend or a node holds \
-             that one change",
+            "a review of an account, a group, a role, an integration, a backend, a node or a \
+             galaxy holds that one change",
         )
         .into());
     }
-    if let ChangeNeed::Server(perm) = need_of(&body.changes[0]) {
-        require_server(&caller.p.subject(), perm)?;
+    let no_space = "00000000-0000-0000-0000-000000000000"
+        .parse()
+        .expect("the nil id is an id");
+    let sent = (session, transport, body.return_to.clone());
+    match need_of(&body.changes[0]) {
+        ChangeNeed::Server(perm) => require_server(&caller.p.subject(), perm)?,
+        // The power over a galaxy is the galaxy's to give: only who has it by
+        // the server role alone needs the fresh sign-in.
+        ChangeNeed::Route(_) => {
+            let (stored, name, revision) = galaxies::prepare(app, caller, &body.changes[0]).await?;
+            let id = app.auth.new_review_id()?;
+            let of = (no_space, name, revision);
+            return keep(app, caller, sent, id, of, &[stored]).await;
+        }
+        ChangeNeed::Space(_) | ChangeNeed::Owner(_) => {}
     }
     let now = app.now();
     if !caller.p.has_fresh_dashboard_sign_in(now) {
@@ -3068,48 +3232,7 @@ async fn create_admin(
     };
     // Every one is strong: an account that cannot prove is told now, with
     // the command that makes the change.
-    app.auth
-        .check_can_prove_for_review(&caller.p.user, transport)
-        .await?;
-    let row = Row {
-        id,
-        created_at: now,
-        updated_at: now,
-        revision: 1,
-        session_id: session,
-        user_id: caller.user_id(),
-        space_id: "00000000-0000-0000-0000-000000000000"
-            .parse()
-            .expect("the nil id is an id"),
-        space_name: name,
-        space_revision: revision,
-        return_to: body.return_to.clone(),
-        changes: serde_json::to_string(&[stored]).expect("changes serialise to JSON"),
-        from_addr: caller.ctx.client.to_string(),
-        expires_at: now + REVIEW_SECS * 1000,
-        used_at: None,
-        outcome: None,
-    };
-    if !app
-        .store
-        .insert_review(&row, MAX_WAITING as i64, now)
-        .await?
-    {
-        return Err(Error::new(
-            ErrorCode::ReviewTooMany,
-            format!(
-                "this session already has {MAX_WAITING} reviews waiting; agree to one or let one \
-                 run out"
-            ),
-        )
-        .into());
-    }
-    // A sealed value is emptied when the review runs out (DB-26 (6)).
-    tokio::spawn(empty_when_over(
-        app.clone(),
-        std::time::Duration::from_secs(REVIEW_SECS as u64 + 1),
-    ));
-    Ok(created(&to_api(&row, now)?))
+    keep(app, caller, sent, id, (no_space, name, revision), &[stored]).await
 }
 
 /// The role the review noted, if its name still stands for it: the same key
@@ -3598,6 +3721,9 @@ async fn perform_admin(
                 .map_err(error_of)?;
             Ok(Done::Made)
         }
+        Stored::GalaxyMember { .. } | Stored::GalaxyBounds { .. } => {
+            galaxies::perform(app, person, ctx, change).await
+        }
         _ => {
             let _ = row;
             Err(Error::new(
@@ -3793,7 +3919,10 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                     ));
                 }
             }
-            Stored::Access { shown, .. } => lines.extend(shown.iter().cloned()),
+            Stored::Access { shown, .. }
+            | Stored::GalaxyMember { shown, .. }
+            | Stored::GalaxyBounds { shown, .. }
+            | Stored::SpaceMove { shown, .. } => lines.extend(shown.iter().cloned()),
             Stored::AddressAdd { value, domain } => lines.push(format!(
                 "{} {} is added to the space.",
                 if *domain {
@@ -5270,6 +5399,7 @@ pub async fn perform(
             Stored::Access {
                 visibility,
                 rules,
+                end_bound,
                 noted,
                 ..
             } => super::access::put_noting(
@@ -5280,7 +5410,7 @@ pub async fn perform(
                 PutAccess {
                     visibility,
                     rules,
-                    end_bound: Vec::new(),
+                    end_bound,
                 },
                 &noted,
             )
@@ -5582,6 +5712,9 @@ pub async fn perform(
                     ))),
                 }
             }
+            Stored::SpaceMove { to, galaxy, .. } => {
+                galaxies::perform_move(app, &caller(), row, &to, &galaxy).await
+            }
             // Made by `perform_admin`, before the space is looked for.
             Stored::UserCreate { .. }
             | Stored::UserRole { .. }
@@ -5599,9 +5732,11 @@ pub async fn perform(
             | Stored::RoleCreate { .. }
             | Stored::RoleUpdate { .. }
             | Stored::RoleDelete { .. }
-            | Stored::GroupRole { .. } => Err(bad(
-                "a change of an account, a group, a role, an integration, a backend or a node is \
-                 a review of its own",
+            | Stored::GroupRole { .. }
+            | Stored::GalaxyMember { .. }
+            | Stored::GalaxyBounds { .. } => Err(bad(
+                "a change of an account, a group, a role, an integration, a backend, a node or a \
+                 galaxy is a review of its own",
             )),
             Stored::SecretSet {
                 name: secret,
@@ -5704,7 +5839,10 @@ fn route_of(change: &Stored) -> Option<&'static Route> {
         | Stored::RoleCreate { .. }
         | Stored::RoleUpdate { .. }
         | Stored::RoleDelete { .. }
-        | Stored::GroupRole { .. } => return None,
+        | Stored::GroupRole { .. }
+        | Stored::GalaxyMember { .. }
+        | Stored::GalaxyBounds { .. } => return None,
+        Stored::SpaceMove { to, .. } => galaxies::move_route(to),
     })
 }
 
@@ -5759,6 +5897,8 @@ mod tests {
     enum Words {
         /// A review of this strength, made of these kinds of `ReviewChange`.
         Of(Strength, &'static [&'static str]),
+        /// Another act of this kind, which the row of its first route names.
+        More(&'static str),
         /// No words: the route has none, and the reason says why.
         None(&'static str),
     }
@@ -5805,10 +5945,13 @@ mod tests {
             ReviewChange::RoleUpdate { .. } => "role_update",
             ReviewChange::RoleDelete { .. } => "role_delete",
             ReviewChange::GroupRole { .. } => "group_role",
+            ReviewChange::GalaxyMember { .. } => "galaxy_member",
+            ReviewChange::GalaxyBounds { .. } => "galaxy_bounds",
+            ReviewChange::SpaceMove { .. } => "space_move",
         }
     }
 
-    const ALL_KINDS: [&str; 37] = [
+    const ALL_KINDS: [&str; 40] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -5846,6 +5989,9 @@ mod tests {
         "role_update",
         "role_delete",
         "group_role",
+        "galaxy_member",
+        "galaxy_bounds",
+        "space_move",
     ];
 
     /// Every route the dashboard's token may not use, as the route table
@@ -6028,51 +6174,39 @@ mod tests {
             ),
             (
                 "t_galaxies::CREATE",
-                none("a galaxy has no page of the dashboard yet"),
+                none("a galaxy is made with `openseat galaxy create`"),
             ),
             (
                 "t_galaxies::UPDATE",
-                none("a galaxy has no page of the dashboard yet"),
+                none("the title and the description of a galaxy are changed with the CLI"),
             ),
             (
                 "t_galaxies::DELETE",
-                none("a galaxy has no page of the dashboard yet"),
+                none("a galaxy is deleted with `openseat galaxy delete`"),
             ),
             (
                 "t_galaxies::PUT_MEMBER",
-                none("a galaxy has no page of the dashboard yet"),
+                Words::Of(Strong, &["galaxy_member"]),
             ),
-            (
-                "t_galaxies::DELETE_MEMBER",
-                none("a galaxy has no page of the dashboard yet"),
-            ),
+            ("t_galaxies::DELETE_MEMBER", Words::More("galaxy_member")),
             (
                 "t_galaxies::PUT_BOUNDS",
-                none("a galaxy has no page of the dashboard yet"),
+                Words::Of(Strong, &["galaxy_bounds"]),
             ),
             (
                 "t_galaxies::CREATE_SPACE",
-                none("a galaxy has no page of the dashboard yet"),
+                none("a space is made with `openseat deploy` or the CLI; it uploads code"),
             ),
-            (
-                "t_galaxies::ADOPT",
-                none("a galaxy has no page of the dashboard yet"),
-            ),
-            (
-                "t_galaxies::PUT_OFFER",
-                none("a galaxy has no page of the dashboard yet"),
-            ),
+            ("t_galaxies::ADOPT", Words::Of(Strong, &["space_move"])),
+            ("t_galaxies::PUT_OFFER", Words::More("space_move")),
             (
                 "t_galaxies::DELETE_OFFER",
-                none("a galaxy has no page of the dashboard yet"),
+                none("an offer is withdrawn with the CLI"),
             ),
-            (
-                "t_galaxies::ACCEPT",
-                none("a galaxy has no page of the dashboard yet"),
-            ),
+            ("t_galaxies::ACCEPT", Words::More("space_move")),
             (
                 "t_galaxies::DECLINE",
-                none("a galaxy has no page of the dashboard yet"),
+                none("an offer is declined with the CLI"),
             ),
         ]
     }
@@ -6101,7 +6235,7 @@ mod tests {
             .iter()
             .filter_map(|(_, w)| match w {
                 Words::Of(_, kinds) => Some(kinds.iter().copied()),
-                Words::None(_) => None,
+                Words::More(_) | Words::None(_) => None,
             })
             .flatten()
             .collect();
@@ -6119,8 +6253,10 @@ mod tests {
         for (name, w) in &changes {
             let row = table().iter().find(|e| e.name == *name).expect("a row");
             assert_eq!(row.dashboard, Dash::Review, "{name}");
-            if let Words::None(why) = w {
-                assert!(!why.is_empty(), "{name} says why it has no review");
+            match w {
+                Words::None(why) => assert!(!why.is_empty(), "{name} says why it has no review"),
+                Words::More(kind) => assert!(ALL_KINDS.contains(kind), "{name}: {kind}"),
+                Words::Of(..) => {}
             }
         }
     }
@@ -6544,6 +6680,7 @@ mod tests {
             "access" => Stored::Access {
                 visibility: Visibility::Private,
                 rules: Vec::new(),
+                end_bound: Vec::new(),
                 shown: Vec::new(),
                 noted: Vec::new(),
             },
@@ -6736,7 +6873,44 @@ mod tests {
                 members: 2,
                 member_ids: None,
             },
+            "galaxy_member" => galaxy_member(true),
+            "galaxy_bounds" => Stored::GalaxyBounds {
+                galaxy: a_who("analytics"),
+                revision: 1,
+                bounds: PutBounds::default(),
+                shown: Vec::new(),
+            },
+            "space_move" => space_move(galaxies::Destination::Galaxy { control: 1 }),
             _ => panic!("no sample of {kind}"),
+        }
+    }
+
+    fn a_who(name: &str) -> Who {
+        Who {
+            name: name.into(),
+            id: "i".into(),
+        }
+    }
+
+    fn galaxy_member(gets_a_role: bool) -> Stored {
+        Stored::GalaxyMember {
+            galaxy: a_who("analytics"),
+            principal_kind: PrincipalKind::User,
+            principal: a_who("anna"),
+            revision: 0,
+            was: None,
+            role: gets_a_role.then(|| noted("member")),
+            names: Vec::new(),
+            member_ids: None,
+            shown: Vec::new(),
+        }
+    }
+
+    fn space_move(to: galaxies::Destination) -> Stored {
+        Stored::SpaceMove {
+            to,
+            galaxy: a_who("analytics"),
+            shown: Vec::new(),
         }
     }
 
@@ -6802,6 +6976,12 @@ mod tests {
             }),
             "role_delete" => json!({ "role_kind": "space", "name": "deployer" }),
             "group_role" => json!({ "name": "team", "role": "ops" }),
+            "galaxy_member" => json!({
+                "galaxy": "analytics", "principal_kind": "user", "principal": "anna",
+                "role": "member"
+            }),
+            "galaxy_bounds" => json!({ "galaxy": "analytics", "bounds": { "max_spaces": 3 } }),
+            "space_move" => json!({ "to": { "galaxy": "analytics" } }),
             _ => panic!("no sample of {kind}"),
         };
         body["kind"] = json!(kind);
@@ -6840,6 +7020,8 @@ mod tests {
                 match (route_needs, needs) {
                     (Need::Space(a), ChangeNeed::Space(b)) => assert_eq!(a, b, "{name}"),
                     (Need::Server(a), ChangeNeed::Server(b)) => assert_eq!(a, b, "{name}"),
+                    // Asked by the row of the route itself.
+                    (_, ChangeNeed::Route(asked)) => assert_eq!(*asked, row.route, "{name}"),
                     // Four kinds ask something else than their routes: each
                     // is written out in the test after this one.
                     (Need::OwnerPerson { .. }, ChangeNeed::Owner(_)) => {
@@ -6879,6 +7061,57 @@ mod tests {
                 ChangeNeed::Owner(Perm::SpaceAccessManage)
             ]
         );
+    }
+
+    /// A kind that makes the acts of more than one route is asked by the row
+    /// of the one it makes, when it is prepared and when it is agreed to.
+    #[test]
+    fn a_change_of_a_galaxy_is_asked_by_the_route_of_its_act() {
+        use galaxies::Destination;
+        use types::galaxies as t;
+        let member = |role: serde_json::Value| {
+            let mut body = json!({
+                "kind": "galaxy_member", "galaxy": "analytics", "principal_kind": "user",
+                "principal": "anna"
+            });
+            body["role"] = role;
+            body
+        };
+        let moves = |to: serde_json::Value| json!({ "kind": "space_move", "to": to });
+        let me = Destination::Me {
+            by: "i".into(),
+            offered_at: 1,
+            comes: galaxies::Comes {
+                secrets: 0,
+                attachments: 0,
+                rules: 0,
+                source: false,
+            },
+        };
+        for (change, stored, route) in [
+            (member(json!("member")), galaxy_member(true), t::PUT_MEMBER),
+            (member(json!(null)), galaxy_member(false), t::DELETE_MEMBER),
+            (
+                moves(json!({ "galaxy": "analytics" })),
+                space_move(Destination::Galaxy { control: 1 }),
+                t::ADOPT,
+            ),
+            (
+                moves(json!({ "account": "anna" })),
+                space_move(Destination::Account(a_who("anna"))),
+                t::PUT_OFFER,
+            ),
+            (moves(json!("me")), space_move(me), t::ACCEPT),
+        ] {
+            let change: ReviewChange = serde_json::from_value(change).unwrap();
+            for need in [need_of(&change), needs_of_stored(&stored)[0]] {
+                let ChangeNeed::Route(asked) = need else {
+                    panic!("{change:?} needs {need:?}");
+                };
+                assert_eq!(*asked, route, "{change:?}");
+            }
+            assert_eq!(strength_of(&[stored]), Strength::Strong, "{change:?}");
+        }
     }
 
     /// Where the preparation of a review asks something else than the route

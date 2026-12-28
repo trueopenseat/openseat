@@ -3,12 +3,13 @@
 //! a page of the Hub's own, and made by the Hub as the person, by their
 //! session (`docs/designs/dashboard.md` section 5, DB-5).
 
-use super::access::AccessRule;
+use super::access::{AccessRule, PrincipalRef};
 use super::backends::BackendState;
+use super::galaxies::PutBounds;
 use super::hub_socket::AttachedAs;
 use super::integrations::{CreateIntegration, UpdateIntegration};
 use super::roles::{CreateRole, UpdateRole};
-use super::{Method, Route, Timestamp};
+use super::{Method, PrincipalKind, Route, Timestamp};
 use crate::id::SpaceName;
 use crate::permissions::RoleKind;
 use crate::project::Visibility;
@@ -68,6 +69,11 @@ pub enum ReviewChange {
     Access {
         visibility: Visibility,
         rules: Vec<AccessRule>,
+        /// The accounts and groups whose rule as a member of the galaxy ends,
+        /// as the route takes them; one that is not a member of the galaxy
+        /// any more has no other way to end.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        end_bound: Vec<PrincipalRef>,
     },
     /// The space's access to its own state over its Hub socket, on or off
     /// (`PATCH /spaces/{name}` with `self_access`). Strong. Made in the one
@@ -260,12 +266,47 @@ pub enum ReviewChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
     },
+    /// A member of a galaxy: an account or a group with its galaxy role, by
+    /// the role's name (`PUT /galaxies/{name}/members/{kind}/{member}`); with
+    /// `role` `null` or absent the member is taken out (`DELETE`). Strong. The
+    /// only change of its review, which names no space.
+    GalaxyMember {
+        galaxy: String,
+        principal_kind: PrincipalKind,
+        /// The name of the account or the group.
+        principal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    /// The bounds of a galaxy (`PUT /galaxies/{name}/bounds`): a bound that
+    /// is absent stays. Strong. The only change of its review, which names no
+    /// space.
+    GalaxyBounds { galaxy: String, bounds: PutBounds },
+    /// The space of the review gets another owner. Strong. The only change
+    /// of its review.
+    SpaceMove { to: SpaceMoveTo },
+}
+
+/// Where a space goes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceMoveTo {
+    /// A space of the person moves into the galaxy of this name (`POST
+    /// /galaxies/{name}/spaces/{space}/adopt`).
+    Galaxy(String),
+    /// A space of a galaxy is offered to the account of this name (`PUT
+    /// /galaxies/{name}/spaces/{space}/offer`). It moves when the account
+    /// accepts.
+    Account(String),
+    /// The person takes a space of a galaxy that was offered to them (`POST
+    /// /offers/{space}/accept`).
+    Me,
 }
 
 impl ReviewChange {
     /// Whether the change is to an account, a group, a role, an integration, a
-    /// backend or a node of the Hub, which a review of its own holds, and not to a
-    /// space (D4a, D4b).
+    /// backend or a node of the Hub or to a galaxy, which a review of its own
+    /// holds, and not to a space (D4a, D4b).
     pub fn is_administration(&self) -> bool {
         matches!(
             self,
@@ -286,6 +327,8 @@ impl ReviewChange {
                 | Self::RoleUpdate { .. }
                 | Self::RoleDelete { .. }
                 | Self::GroupRole { .. }
+                | Self::GalaxyMember { .. }
+                | Self::GalaxyBounds { .. }
         )
     }
 }
@@ -320,10 +363,15 @@ impl std::fmt::Debug for ReviewChange {
                 .field("name", name)
                 .field("force", force)
                 .finish(),
-            Self::Access { visibility, rules } => f
+            Self::Access {
+                visibility,
+                rules,
+                end_bound,
+            } => f
                 .debug_struct("Access")
                 .field("visibility", visibility)
                 .field("rules", rules)
+                .field("end_bound", end_bound)
                 .finish(),
             Self::SelfAccess { enabled } => f
                 .debug_struct("SelfAccess")
@@ -490,6 +538,24 @@ impl std::fmt::Debug for ReviewChange {
                 .field("name", name)
                 .field("role", role)
                 .finish(),
+            Self::GalaxyMember {
+                galaxy,
+                principal_kind,
+                principal,
+                role,
+            } => f
+                .debug_struct("GalaxyMember")
+                .field("galaxy", galaxy)
+                .field("principal_kind", principal_kind)
+                .field("principal", principal)
+                .field("role", role)
+                .finish(),
+            Self::GalaxyBounds { galaxy, bounds } => f
+                .debug_struct("GalaxyBounds")
+                .field("galaxy", galaxy)
+                .field("bounds", bounds)
+                .finish(),
+            Self::SpaceMove { to } => f.debug_struct("SpaceMove").field("to", to).finish(),
         }
     }
 }
@@ -499,8 +565,8 @@ impl std::fmt::Debug for ReviewChange {
 #[serde(deny_unknown_fields)]
 pub struct PrepareReview {
     /// The space every change is to. Absent for a review of an account, a
-    /// group or a role of the Hub (D4a), which holds one such change and names
-    /// no space; a review of a space names it.
+    /// group, a role or a galaxy of the Hub (D4a), which holds one such change
+    /// and names no space; a review of a space names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<SpaceName>,
     /// One to [`MAX_CHANGES`] changes, made in this order.
@@ -545,6 +611,7 @@ pub enum ObjectKind {
     Backend,
     Node,
     Role,
+    Galaxy,
 }
 
 /// The account, group or other object a review of administration is of, by kind and name.
@@ -918,6 +985,87 @@ mod tests {
             );
         }
         assert_eq!(serde_json::to_value(ObjectKind::Role).unwrap(), "role");
+    }
+
+    #[test]
+    fn a_change_of_a_galaxy_has_the_shape_of_its_route() {
+        let member = serde_json::json!({
+            "kind": "galaxy_member", "galaxy": "analytics", "principal_kind": "group",
+            "principal": "team", "role": "publisher"
+        });
+        let read = serde_json::from_value::<ReviewChange>(member.clone()).unwrap();
+        assert_eq!(
+            read,
+            ReviewChange::GalaxyMember {
+                galaxy: "analytics".to_owned(),
+                principal_kind: PrincipalKind::Group,
+                principal: "team".to_owned(),
+                role: Some("publisher".to_owned()),
+            }
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), member);
+        assert!(read.is_administration());
+        let mut out = member.clone();
+        out.as_object_mut().unwrap().remove("role");
+        let read = serde_json::from_value::<ReviewChange>(out.clone()).unwrap();
+        assert!(matches!(
+            read,
+            ReviewChange::GalaxyMember { role: None, .. }
+        ));
+        assert_eq!(serde_json::to_value(&read).unwrap(), out);
+
+        let bounds = serde_json::json!({
+            "kind": "galaxy_bounds", "galaxy": "analytics", "bounds": { "max_spaces": 5 }
+        });
+        let read = serde_json::from_value::<ReviewChange>(bounds.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), bounds);
+        assert!(read.is_administration());
+
+        for (to, want) in [
+            (
+                serde_json::json!({ "galaxy": "analytics" }),
+                SpaceMoveTo::Galaxy("analytics".to_owned()),
+            ),
+            (
+                serde_json::json!({ "account": "dana" }),
+                SpaceMoveTo::Account("dana".to_owned()),
+            ),
+            (serde_json::json!("me"), SpaceMoveTo::Me),
+        ] {
+            let body = serde_json::json!({ "kind": "space_move", "to": to });
+            let read = serde_json::from_value::<ReviewChange>(body.clone()).unwrap();
+            assert_eq!(read, ReviewChange::SpaceMove { to: want });
+            assert_eq!(serde_json::to_value(&read).unwrap(), body);
+            // It is a change of a space, which its review names.
+            assert!(!read.is_administration());
+        }
+
+        for odd in [
+            serde_json::json!({ "kind": "galaxy_member", "galaxy": "a", "principal_kind": "user" }),
+            serde_json::json!({ "kind": "galaxy_member", "galaxy": "a", "principal_kind": "user",
+                                "principal": "b", "x": 1 }),
+            serde_json::json!({ "kind": "galaxy_bounds", "galaxy": "a", "bounds": { "x": 1 } }),
+            serde_json::json!({ "kind": "space_move", "to": "you" }),
+            serde_json::json!({ "kind": "space_move", "to": { "galaxy": "a", "account": "b" } }),
+        ] {
+            assert!(
+                serde_json::from_value::<ReviewChange>(odd.clone()).is_err(),
+                "{odd}"
+            );
+        }
+        assert_eq!(serde_json::to_value(ObjectKind::Galaxy).unwrap(), "galaxy");
+    }
+
+    #[test]
+    fn an_access_change_ends_rules_of_the_galaxy_by_name() {
+        let plain = serde_json::json!({ "kind": "access", "visibility": "private", "rules": [] });
+        let read = serde_json::from_value::<ReviewChange>(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), plain);
+        let mut ending = plain;
+        ending["end_bound"] =
+            serde_json::json!([{ "principal_kind": "user", "principal": "dana" }]);
+        let read = serde_json::from_value::<ReviewChange>(ending.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), ending);
     }
 
     #[test]

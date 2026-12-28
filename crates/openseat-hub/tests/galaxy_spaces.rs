@@ -1588,40 +1588,6 @@ async fn a_review_of_a_galaxys_space_says_what_ends() {
     assert!(!said.contains("as a member of the galaxy ends"), "{said}");
 }
 
-/// A browser signed in as `who` opens the page of the review and agrees; the
-/// status and the page it is given.
-async fn agree(hub: &Hub, who: &str, (age, id): &(i64, String), space: &str) -> (u16, String) {
-    use http_body_util::BodyExt;
-    use openseat_auth::session::CookieKind;
-    use tower::ServiceExt;
-    let auth = &hub.app.auth;
-    // The session of the dashboard's token, which the review belongs to.
-    let signed_in = auth.sign_in(who, galaxy_world::PASSWORD, HERE).await;
-    let other = signed_in.unwrap().value;
-    let cookie = auth.cookies().set(CookieKind::Session, &other, false);
-    let session = format!("{:x>43}", format!("{who}-{age}"));
-    let cookie = cookie.unwrap().replace(other.as_str(), &session);
-    let password = galaxy_world::PASSWORD.replace(' ', "+");
-    let form = format!("password={password}&confirm={space}");
-    let mut request = axum::http::Request::builder()
-        .method("POST")
-        .uri(format!("/auth/review/{id}"))
-        .header("cookie", cookie.split(';').next().unwrap())
-        .header("origin", hub.app.hub_origin.clone())
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(axum::body::Body::from(form))
-        .unwrap();
-    request.extensions_mut().insert(openseat_hub::api::Ctx {
-        request_id: "test-request".to_owned(),
-        client: HERE,
-        https: false,
-    });
-    let answer = hub.router.clone().oneshot(request).await.unwrap();
-    let status = answer.status().as_u16();
-    let body = answer.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&body).into_owned())
-}
-
 /// What a review attaches for the viewers of a galaxy's space, and detaches,
 /// is done at the agreement, by who may do it then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1630,21 +1596,14 @@ async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
     let store = &hub.app.store;
     let github = integration("github");
     store.insert_integration(&github).await.unwrap();
-    let made_so_far = std::sync::atomic::AtomicI64::new(0);
     let prepare = async |who: &str, space: &str, attach: bool| {
-        // A session of its own for each review.
-        let age = MINUTE + made_so_far.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let token = hub.dashboard(who, age).await;
         let change = if attach {
             json!({"kind": "integration_attach", "integration": "github", "as": "viewer"})
         } else {
             json!({"kind": "integration_detach", "integration": "github"})
         };
-        let body = json!({"space": space, "return_to": "/", "changes": [change]});
-        let made = hub.send(&token, "POST", "/api/v1/reviews", None, Some(body));
-        let made = made.await;
-        assert_eq!(made.outcome(), (201, None), "{}", made.json());
-        (age, made.json()["id"].as_str().unwrap().to_owned())
+        let body = json!({"space": space, "changes": [change]});
+        hub.prepared(who, MINUTE, body).await
     };
     let attached = async |space: &str| {
         let id = stored(&hub, space).await.id;
@@ -1654,11 +1613,11 @@ async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
     let gpub = hub.id_of("gpub").await;
     let by_gpub = Some((AttachedAs::Viewer, gpub));
     let id = prepare("gpub", "board", true).await;
-    let (status, body) = agree(&hub, "gpub", &id, "board").await;
+    let (status, body) = hub.agree(&id, "board").await;
     assert_eq!(status, 303, "{body}");
     assert_eq!(attached("board").await, by_gpub);
     let id = prepare("gown", "board", false).await;
-    let (status, body) = agree(&hub, "gown", &id, "board").await;
+    let (status, body) = hub.agree(&id, "board").await;
     assert_eq!(status, 303, "{body}");
     assert_eq!(attached("board").await, None);
 
@@ -1673,7 +1632,7 @@ async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
         testing_galaxies::give_to_galaxy(store, id, analytics)
             .await
             .unwrap();
-        let (status, body) = agree(&hub, who, &to_attach, space).await;
+        let (status, body) = hub.agree(&to_attach, space).await;
         assert_eq!(status, want, "{who}: {body}");
         let done = want == 303;
         assert_eq!(attached(space).await, by.filter(|_| done), "{who}");
@@ -1694,7 +1653,7 @@ async fn a_review_attaches_and_detaches_for_a_galaxys_viewers() {
         testing_galaxies::give_to_galaxy(store, id, analytics)
             .await
             .unwrap();
-        let (status, body) = agree(&hub, who, &to_detach, space).await;
+        let (status, body) = hub.agree(&to_detach, space).await;
         assert_eq!(status, want, "{who}: {body}");
         assert_eq!(attached(space).await.is_none(), done, "{who}");
     }
