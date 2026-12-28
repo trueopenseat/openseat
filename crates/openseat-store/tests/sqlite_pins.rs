@@ -324,8 +324,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/placement.rs",
-        48,
-        "be80498b73e18188bba2194f0fc2e3f1cd00fd2acf640fa33f4f06378b872942",
+        49,
+        "1d517c2ade35c5f1fb04052c2ce98ea3c3f946f0868aed3b2e7e7e332ac81bdf",
     ),
     (
         "src/sqlite/providers.rs",
@@ -399,8 +399,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/volumes.rs",
-        22,
-        "8971ac47cfdb7e6daf6dfa4f04f5cb21569e351eeb2c91eaf90ab01c84eb5da7",
+        23,
+        "7ac81900b6dab1e911b62fa8adce4495b2dd0eca8a41c944aad3fcc012cf2d51",
     ),
 ];
 
