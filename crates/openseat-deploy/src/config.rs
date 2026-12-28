@@ -4,7 +4,7 @@ use crate::bundle::BundleLimits;
 use openseat_content::Platform;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
-use openseat_types::config::{BackendConfig, BackendKind, HubConfig, IdRange, RustConfig};
+use openseat_types::config::{HubConfig, IdRange, RustConfig};
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -452,17 +452,12 @@ impl DeployConfig {
 /// The groups for the volumes of each backend that has a range, by its
 /// name.
 fn volume_groups(config: &HubConfig) -> BTreeMap<String, IdRange> {
-    let range = |entry: &BackendConfig| match entry.kind {
-        BackendKind::Systemd => config.isolation.volume_gids,
-        BackendKind::Podman => {
-            let (first, last) = entry.podman_settings()?.volume_group_ids().ok()?;
-            Some([first, last])
-        }
-        _ => None,
-    };
     let ranges = config.backends.iter();
     ranges
-        .filter_map(|entry| Some((entry.name.clone(), range(entry)?)))
+        .filter_map(|entry| {
+            let range = entry.volume_groups(&config.isolation)?;
+            Some((entry.name.clone(), range))
+        })
         .collect()
 }
 

@@ -75,10 +75,6 @@ pub(crate) async fn check_volumes(
     }
 
     for (entry, backend) in made {
-        // A kind whose instances run elsewhere has none, and is not asked.
-        if entry.kind == BackendKind::Kubernetes {
-            continue;
-        }
         let asked = tokio::time::timeout(SUPPORT_LIMIT, backend.volume_support()).await;
         let line = match &asked {
             Err(_) => format!(
@@ -142,10 +138,8 @@ pub(crate) fn is_configured(config: &HubConfig) -> bool {
     !config.storage.is_default()
         || config.isolation.volume_gids.is_some()
         || config.backends.iter().any(|entry| {
-            entry.kind == BackendKind::Podman
-                && entry
-                    .podman_settings()
-                    .is_some_and(|podman| podman.volume_gids.is_some())
+            let podman = entry.podman_settings();
+            podman.is_some_and(|podman| podman.volume_gids.is_some())
         })
 }
 
@@ -340,10 +334,9 @@ fn groups_outside(config: &HubConfig, stored: &[Volume]) -> Vec<String> {
         let Some(group) = volume.group_id else {
             continue;
         };
-        let (key, range): (String, Option<IdRange>) = if volume.kind == BackendKind::Podman.as_str()
-        {
-            let name = volume.backend.as_deref().unwrap_or_default();
-            let entry = config.backends.iter().find(|entry| entry.name == name);
+        // Only a volume of a `podman` entry names its backend.
+        let (key, range): (String, Option<IdRange>) = if let Some(name) = &volume.backend {
+            let entry = config.backends.iter().find(|entry| entry.name == *name);
             // Of an entry that is gone nothing is known; the volume is kept.
             let Some(podman) = entry.and_then(|entry| entry.podman_settings()) else {
                 continue;
@@ -381,7 +374,6 @@ fn podman_users(config: &HubConfig) -> BTreeMap<String, String> {
     config
         .backends
         .iter()
-        .filter(|entry| entry.kind == BackendKind::Podman)
         .filter_map(|entry| {
             let user = entry.podman_settings()?.runtime_user.clone();
             Some((entry.name.clone(), user))

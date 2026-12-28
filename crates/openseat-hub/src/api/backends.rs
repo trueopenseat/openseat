@@ -455,16 +455,12 @@ async fn token_read(
 }
 
 /// What `entry` can do for volumes, asked of it within the limits; the outer
-/// `None` when it did not answer. A kind whose instances run elsewhere has
-/// none, and is not asked.
+/// `None` when it did not answer.
 async fn volumes_read(
     app: &App,
     reads: &Reads,
     entry: &openseat_types::config::BackendConfig,
 ) -> Option<Option<VolumesInfo>> {
-    if entry.kind == openseat_types::config::BackendKind::Kubernetes {
-        return Some(None);
-    }
     let (backends, name) = (app.backends.clone(), entry.name.clone());
     let support = reads
         .run_keyed(Role::Volumes, &entry.name, &["backends"], async move {

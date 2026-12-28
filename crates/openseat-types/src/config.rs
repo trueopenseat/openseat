@@ -1680,6 +1680,20 @@ impl BackendConfig {
         (self.kind == BackendKind::Podman).then(|| self.podman.clone().unwrap_or_default())
     }
 
+    /// The first and the last group id for the volumes of galaxies on this
+    /// backend: `isolation.volume_gids` for a `systemd` entry, and
+    /// [`PodmanConfig::volume_group_ids`] for a `podman` entry. `None` for a
+    /// kind whose volumes have no group, and where no range can be used.
+    pub fn volume_groups(&self, isolation: &IsolationConfig) -> Option<IdRange> {
+        match self.kind {
+            BackendKind::Systemd => isolation.volume_gids,
+            _ => {
+                let (first, last) = self.podman_settings()?.volume_group_ids().ok()?;
+                Some([first, last])
+            }
+        }
+    }
+
     /// The ids that own a space's files under this backend, as text, for
     /// the likeness of nodes (stage 5, §6): the subordinate ranges of a
     /// `podman` entry, the helper's range of a `systemd` entry, and
