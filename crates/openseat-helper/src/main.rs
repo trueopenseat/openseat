@@ -293,6 +293,9 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     for problem in helper.restore_accounts() {
         log.write(&Record::new(Event::Startup, format!("WARNING: {problem}")));
     }
+    for warning in helper.units_without_the_project_filter() {
+        log.write(&Record::new(Event::Startup, format!("WARNING: {warning}")));
+    }
     log.write(&Record::new(Event::Startup, format!("systemd {systemd}")));
     for (property, protection) in openseat_helper::unit::protections_missing(systemd) {
         log.write(&Record::new(

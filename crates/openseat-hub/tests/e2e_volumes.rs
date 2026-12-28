@@ -216,6 +216,8 @@ echo "place $PWD user $(id -u)"
 echo rows > rows; chmod 0640 rows
 echo secret > private; chmod 0600 private
 mkdir sub; echo below > sub/file
+mkdir modes; echo "kept: $(chmod 750 modes 2>&1 | sed 's/.*: //')"
+chmod 00750 modes && echo "taken: done"
 python3 - <<'PY'
 import sqlite3
 with sqlite3.connect("facts.db") as db:
@@ -276,11 +278,19 @@ print(db.execute("SELECT name FROM facts").fetchall())
             lines[0].split(' ').any(|group| group == lines[1]),
             "{groups}"
         );
+        // The bit that gives the group cannot be set by a program, so a
+        // `chmod` that would keep it on a directory is refused; one that
+        // takes it away is not (docs/galaxies.md, "Files and their modes").
+        assert!(
+            written.contains("kept: Operation not permitted"),
+            "{written}"
+        );
+        assert!(written.contains("taken: done"), "{written}");
         let private = world.ask("board", "cat /mnt/shared/private");
         assert!(private.contains("Permission denied"), "{private}");
         for write in [
             "echo x > new",
-            "echo x >> rows",
+            "echo x >> sub/file",
             "rm -f rows",
             "mkdir other",
         ] {
@@ -437,6 +447,9 @@ fn another_space_cannot_reach_the_volume() {
         .to_owned();
     let data = common::host_config().server.data_dir;
     let there = data.join("volumes/systemd").join(id);
+    const FIND: &str = "find / -path /proc -prune -o -name marker-of-analytics -print 2>/dev/null";
+    let seen = world.ask("holder", FIND);
+    assert_eq!(seen, "/mnt/shared/marker-of-analytics\n", "it can be found");
     for space in ["plain", "former", "sales", "own"] {
         let groups = world.ask(space, "id -G");
         assert!(
@@ -451,11 +464,14 @@ fn another_space_cannot_reach_the_volume() {
                 "cat '{0}/marker-of-analytics'; ls '{0}'; \
                  cat /proc/[0-9]*/root/mnt/shared/marker-of-analytics; \
                  cat /proc/[0-9]*/cwd/marker-of-analytics; \
-                 find / -xdev -name marker-of-analytics 2>/dev/null; echo tried",
+                 {FIND}; echo tried",
                 there.display()
             ),
         );
-        assert!(tried.ends_with("tried\n"), "{space}: {tried}");
+        assert!(
+            tried.lines().any(|line| line == "tried"),
+            "{space}: {tried}"
+        );
         assert!(
             !tried.lines().any(|line| line == "of-analytics"),
             "{space}: {tried}"
