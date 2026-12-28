@@ -80,8 +80,11 @@ where
 }
 
 /// The Hub's error for the helper's answer to a request about volumes. A
-/// code without one of its own is what it always was, `instance.lost`.
+/// code without one of its own is what it always was, `instance.lost`. The
+/// helper's words can name a device or a program of the host: they are for
+/// the log, and whoever asked gets a sentence of the Hub's.
 pub(crate) fn volume_error(error: HelperError) -> Error {
+    tracing::warn!("a request about a volume failed: {error}");
     if error.is_unsupported_version() {
         return Error::new(
             ErrorCode::VolumeUnsupported,
@@ -91,26 +94,50 @@ pub(crate) fn volume_error(error: HelperError) -> Error {
             ),
         );
     }
-    let HelperError::Refused { code, .. } = &error else {
-        return error.into();
+    let refused = match &error {
+        HelperError::Refused { code, .. } => Some(code),
+        _ => None,
     };
-    let code = match code {
-        // There are no groups for volumes, or every one is taken; the
-        // helper's words say which, and what to set.
-        HelperErrorCode::VolumeNoGid => ErrorCode::VolumeUnsupported,
-        HelperErrorCode::VolumeQuotaUnavailable => ErrorCode::VolumeQuotaUnavailable,
-        HelperErrorCode::VolumeTargetInvalid => ErrorCode::VolumePathInvalid,
-        HelperErrorCode::VolumeTooMany => ErrorCode::VolumeTooMany,
-        HelperErrorCode::Busy => return crate::error::busy("the volume", error.to_string()),
-        HelperErrorCode::VolumeUnknown => {
-            return crate::error::unknown_volume(error.to_string());
+    let (code, why) = match refused {
+        Some(HelperErrorCode::VolumeNoGid) => (
+            ErrorCode::VolumeUnsupported,
+            "this backend has no group for a volume now; ask an administrator of this Hub, who \
+             finds in its log what to set",
+        ),
+        Some(HelperErrorCode::VolumeQuotaUnavailable) => (
+            ErrorCode::VolumeQuotaUnavailable,
+            "the hard quota of the volume cannot be set on this backend now; ask an administrator \
+             of this Hub, who finds the reason in its log",
+        ),
+        Some(HelperErrorCode::VolumeTargetInvalid) => (
+            ErrorCode::VolumePathInvalid,
+            "a volume cannot be mounted at this path; choose another one under `/mnt`",
+        ),
+        Some(HelperErrorCode::VolumeTooMany) => (
+            ErrorCode::VolumeTooMany,
+            "the space has too many volumes for one start; unmount one",
+        ),
+        Some(HelperErrorCode::Busy) => {
+            return crate::error::busy(
+                "the volume",
+                "openseat-helper works on the volume or the app now; try again later",
+            );
         }
-        HelperErrorCode::VolumeExists => {
-            return crate::error::refused("the volume", error.to_string());
+        Some(HelperErrorCode::VolumeUnknown) => {
+            return crate::error::unknown_volume("this backend has no such volume");
         }
-        _ => return error.into(),
+        Some(HelperErrorCode::VolumeExists) => {
+            return crate::error::refused("the volume", "there is such a volume already");
+        }
+        _ => {
+            let mut other: Error = error.into();
+            other.message = "openseat-helper did not do what was asked for a volume; ask an \
+                             administrator of this Hub, who finds the reason in its log"
+                .to_owned();
+            return other;
+        }
     };
-    Error::new(code, error.to_string())
+    Error::new(code, why)
 }
 
 /// The error of a start with volumes. `tidy`: what the Hub had made for it
@@ -637,7 +664,7 @@ mod tests {
         for (name, answer) in everything(&host.backend).await {
             let e = answer.expect_err(name);
             assert_eq!(e.code, ErrorCode::DeployInProgress, "{name}: {e}");
-            assert!(e.message.contains("the helper's words"), "{name}: {e}");
+            assert!(!e.message.contains("the helper's words"), "{name}: {e}");
             if is_start(name) {
                 assert!(refused_before_start(&e), "{name}: {e:?}");
             } else {
@@ -675,7 +702,7 @@ mod tests {
             for (name, answer) in everything(&host.backend).await {
                 let e: Error = answer.expect_err(name);
                 assert_eq!(e.code, expected, "{name} {code:?}: {e}");
-                assert!(e.message.contains("the helper's words"), "{name}: {e}");
+                assert!(!e.message.contains("the helper's words"), "{name}: {e}");
                 if code == HelperErrorCode::VolumeUnknown && !is_start(name) {
                     let marked = Some(Marked::NotFound("the volume".into()));
                     assert_eq!(Marked::of(&e), marked, "{name}");
