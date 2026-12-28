@@ -2923,3 +2923,346 @@ fn the_log_shows_the_streams_that_are_chosen() {
     assert_eq!(seen["log_requests_seen"], 1, "{seen}");
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }
+
+/// Foreign text that the Hub takes as the title of a galaxy: markup, a script
+/// and a character that turns the text round.
+const GALAXY_TITLE: &str =
+    "<img src=x onerror=\"window.__pwned=1\"><script>window.__pwned=2</script> red \u{202e}gnp";
+
+/// Drives one part of the script of galaxies. The Hub has the galaxies
+/// `analytics` (gown its owner, gadm an admin, gpub a publisher, gmem and the
+/// group `team` members; it owns the space `board`) and `finance` (gadm its
+/// owner, with foreign text as its title), and `lone` is in none.
+fn galaxies(part: &str, more: usize) -> serde_json::Value {
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let mut cookies = serde_json::Map::new();
+    let mut gown = String::new();
+    for name in ["gown", "gadm", "gpub", "gmem", "lone", "newbie"] {
+        let person = hub.person(name, "publisher");
+        cookies.insert(name.into(), person.cookie.into());
+        if name == "gown" {
+            gown = person.token;
+        }
+    }
+    let old = cookie_aged(&hub, "admin", 20 * 60_000);
+    cookies.insert("admin".into(), old.into());
+    hub.group("team", &["newbie"]);
+    hub.add_space("board", "gown", Visibility::Private, None, "static", 1);
+    hub.add_space("mine", "gpub", Visibility::Private, None, "static", 1);
+    let ask = |method: &str, path: &str, token: &str, body: serde_json::Value| {
+        let answer = common::http(
+            hub.port,
+            method,
+            &hub.host(),
+            &format!("/api/v1/galaxies{path}"),
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Content-Type", "application/json"),
+                ("If-Match", "0"),
+            ],
+            Some(body.to_string().as_bytes()),
+        );
+        assert!(answer.status < 300, "{path}: {}", answer.text());
+    };
+    let admin = &hub.admin;
+    ask(
+        "POST",
+        "",
+        admin,
+        json!({"name": "analytics", "title": "Analytics", "description": "Reports of the data team.", "owner": "gown"}),
+    );
+    ask(
+        "POST",
+        "",
+        admin,
+        json!({"name": "finance", "title": GALAXY_TITLE, "description": GALAXY_TITLE, "owner": "gadm"}),
+    );
+    for (kind, name, role) in [
+        ("user", "gadm", "admin"),
+        ("user", "gpub", "publisher"),
+        ("user", "gmem", "member"),
+        ("group", "team", "member"),
+    ] {
+        ask(
+            "PUT",
+            &format!("/analytics/members/{kind}/{name}"),
+            admin,
+            json!({"role": role}),
+        );
+    }
+    ask("POST", "/analytics/spaces/board/adopt", &gown, json!({}));
+    for i in 0..more {
+        let name = format!("team-{i:03}");
+        ask("POST", "", admin, json!({"name": name, "owner": "gadm"}));
+    }
+    let seen = drive(
+        "dashboard_galaxies.cjs",
+        &json!({
+            "part": part,
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookies": cookies,
+            "password": plain_hub::PASSWORD,
+        }),
+        String::new,
+    );
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    // Every change is a review: nothing else is asked of the Hub.
+    for post in seen["posts"].as_array().unwrap() {
+        let post = post.as_str().unwrap();
+        assert!(
+            post == "POST /api/v1/reviews" || post.contains("/dashboard-token"),
+            "{post}"
+        );
+    }
+    seen
+}
+
+/// The row of a table whose first cell is `name`, without its actions.
+fn row_of(seen: &serde_json::Value, key: &str, name: &str) -> Option<Vec<String>> {
+    let rows = seen[key].as_array().unwrap();
+    let row = rows.iter().find(|r| r[0] == name)?;
+    let cells = row.as_array().unwrap().iter().take(3);
+    Some(cells.map(|c| c.as_str().unwrap().to_owned()).collect())
+}
+
+#[test]
+fn a_galaxys_members_and_spaces_change_by_reviews() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("changes", 0);
+    let text = |key: &str| text_of(&seen, key);
+    assert_eq!(
+        seen["parts"],
+        json!(["Spaces", "Members", "Events"]),
+        "{seen}"
+    );
+    assert_eq!(
+        row_of(&seen, "members", "team").unwrap(),
+        ["team", "group", "member"],
+        "{seen}"
+    );
+    // The owner's row has no button for an admin, who holds less, and the role
+    // `owner` cannot be given, with the reason said.
+    let controls = seen["controls"].as_array().unwrap();
+    assert!(!controls.contains(&json!("Remove gown")), "{seen}");
+    assert!(controls.contains(&json!("Remove gmem")), "{seen}");
+    assert_eq!(
+        seen["owner_choice"],
+        json!([true, "You do not hold galaxy.delete."]),
+        "{seen}"
+    );
+    // The page says what a role gives and whom it reaches.
+    for words in [
+        "counts in every space of the galaxy",
+        "everyone in the group",
+        "Everything in the galaxy but its deletion.",
+    ] {
+        assert!(text("view").contains(words), "{words}: {seen}");
+    }
+    assert_eq!(seen["asked_without_a_role"], json!([]), "{seen}");
+    for (key, words, back) in [
+        ("add_review", "newbie", "#/galaxies/analytics/members"),
+        ("role_review", "publisher", "#/galaxies/analytics/members"),
+        ("remove_review", "newbie", "#/galaxies/analytics/members"),
+        ("offer_review", "lone", "#/galaxies/analytics"),
+        ("accept_review", "board", "#/galaxies"),
+        ("move_review", "analytics", "#/galaxies/analytics"),
+    ] {
+        assert!(text(key).contains(words), "{key}: {seen}");
+        assert_eq!(seen[format!("{key}_back")], back, "{key}: {seen}");
+    }
+    assert_eq!(
+        row_of(&seen, "members_added", "newbie").unwrap(),
+        ["newbie", "user", "member"],
+        "{seen}"
+    );
+    assert_eq!(
+        row_of(&seen, "members_changed", "newbie").unwrap()[2],
+        "publisher",
+        "{seen}"
+    );
+    assert_eq!(row_of(&seen, "members_removed", "newbie"), None, "{seen}");
+    // The offer: the panel takes the keyboard, and the page says how an offer
+    // is withdrawn, which has no review.
+    assert_eq!(seen["offer_focus"], "Offer board to a person", "{seen}");
+    assert!(
+        text("offer_view").contains("openseat spaces withdraw"),
+        "{seen}"
+    );
+    let kinds: Vec<&str> = seen["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[1].as_str().unwrap())
+        .collect();
+    for kind in ["galaxy.created", "galaxy.member_changed", "space.offered"] {
+        assert!(kinds.contains(&kind), "{kind}: {seen}");
+    }
+    // Whom it is offered to sees it, who offers, what comes along, and how to
+    // decline.
+    for words in [
+        "Spaces offered to you",
+        "board",
+        "gadm",
+        "openseat spaces decline",
+        "You are in no galaxy.",
+    ] {
+        assert!(text("lone_list").contains(words), "{words}: {seen}");
+    }
+    assert!(!text("lone_after").contains("board"), "{seen}");
+    // A publisher moves a space in and offers none.
+    assert_eq!(
+        seen["gpub_controls"],
+        json!(["Move a space of yours into this galaxy"]),
+        "{seen}"
+    );
+    assert!(text("move_view").contains("mine"), "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn a_plain_member_of_a_galaxy_sees_no_button_and_a_stranger_no_galaxy() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("readers", 0);
+    let text = |key: &str| text_of(&seen, key);
+    let what = "A galaxy is a group of spaces that belongs to a team, not to one person.";
+    assert!(text("list").contains(what), "{seen}");
+    assert!(text("spaces").contains(what), "{seen}");
+    assert_eq!(
+        seen["list_title"], "Galaxies \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(seen["current"], "Galaxies", "{seen}");
+    assert_eq!(
+        seen["title"], "Spaces \u{b7} analytics \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(seen["focus"], "H1", "{seen}");
+    assert!(text("spaces").contains("1 of at most 100 spaces"), "{seen}");
+    assert!(text("spaces").contains("board"), "{seen}");
+    assert_eq!(seen["parts"], json!(["Spaces", "Members"]), "{seen}");
+    assert_eq!(seen["controls"], json!([]), "{seen}");
+    assert!(text("members").contains("gown"), "{seen}");
+    assert_eq!(seen["members_controls"], json!([]), "{seen}");
+    // Who may not do a thing is not told how.
+    for key in ["spaces", "members", "lone"] {
+        assert!(!text(key).contains("openseat "), "{key}: {seen}");
+    }
+    assert_eq!(seen["events_heading"], "Spaces", "{seen}");
+    assert!(
+        text("lone").contains("You are in no galaxy.")
+            && text("lone").contains("Ask an owner of a galaxy"),
+        "{seen}"
+    );
+    // A galaxy one may not open reads as one that is not there.
+    assert!(text("closed").contains("galaxy.not_found"), "{seen}");
+    assert_eq!(
+        text("closed").replace("analytics", "?"),
+        text("absent").replace("not-there", "?"),
+        "{seen}"
+    );
+    complaints_are(&seen, vec![refused("404 (Not Found)"); 2]);
+}
+
+#[test]
+fn an_administrator_signs_in_again_to_open_a_galaxy_and_change_its_limits() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("fresh", 0);
+    let text = |key: &str| text_of(&seen, key);
+    assert!(
+        text("stale_list").contains("Sign in again") && !text("stale_list").contains("Analytics"),
+        "{seen}"
+    );
+    assert!(
+        text("stale").contains("auth.fresh_signin_required"),
+        "{seen}"
+    );
+    assert_eq!(seen["back"], "#/galaxies/analytics", "{seen}");
+    assert_eq!(seen["limits"], json!(["100", "10", "200"]), "{seen}");
+    assert!(
+        text("limits_review").contains("100") && text("limits_review").contains('7'),
+        "{seen}"
+    );
+    assert!(
+        text("limits_view").contains("1 of at most 7 spaces"),
+        "{seen}"
+    );
+    assert!(
+        text("fresh_list").contains("Analytics") && !text("fresh_list").contains("Sign in again"),
+        "{seen}"
+    );
+    complaints_are(&seen, vec![refused("403 (Forbidden)")]);
+}
+
+#[test]
+fn a_member_of_a_galaxy_is_added_with_the_keyboard_alone() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("keyboard", 0);
+    assert_eq!(seen["chosen"], true, "{seen}");
+    assert!(text_of(&seen, "review").contains("newbie"), "{seen}");
+    assert_eq!(seen["unseen"], json!(null), "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn a_galaxys_foreign_text_is_text_and_a_long_list_and_a_narrow_screen_work() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("texts", 60);
+    assert_eq!(seen["first"], 50, "{seen}");
+    assert_eq!(seen["all"], 62, "{seen}");
+    assert_eq!(seen["more_hidden"], 0, "{seen}");
+    for key in ["list", "heading", "view"] {
+        let shown = text_of(&seen, key);
+        assert!(shown.contains("<img src=x onerror="), "{key}: {seen}");
+        assert!(
+            shown.contains("\u{27e8}202e\u{27e9}gnp") && !shown.contains('\u{202e}'),
+            "{key}: {seen}"
+        );
+    }
+    assert_eq!(seen["pwned"], "undefined", "{seen}");
+    assert_eq!(seen["elements"], 0, "{seen}");
+    for (hash, over) in seen["overflow"].as_object().unwrap() {
+        assert!(over.as_i64().unwrap() <= 0, "{hash}: {seen}");
+    }
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn a_review_of_a_galaxy_that_is_refused_or_lost_says_so_and_can_be_asked_again() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("trouble", 0);
+    assert!(
+        text_of(&seen, "refused").contains("galaxy.last_owner"),
+        "{seen}"
+    );
+    assert!(
+        text_of(&seen, "unknown").contains("request.not_found"),
+        "{seen}"
+    );
+    assert_eq!(
+        seen["lost"], "The Hub did not answer. Check your connection and try again.",
+        "{seen}"
+    );
+    assert_eq!(seen["kept"], "newbie", "{seen}");
+    complaints_are(
+        &seen,
+        vec![
+            refused("409 (Conflict)"),
+            refused("404 (Not Found)"),
+            "Failed to load resource: net::ERR_FAILED".to_owned(),
+        ],
+    );
+}

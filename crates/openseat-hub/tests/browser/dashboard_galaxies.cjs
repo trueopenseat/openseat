@@ -1,0 +1,292 @@
+// Drives a headless Chromium through the Galaxies screens: the list, a
+// galaxy's page with its spaces, members and events, and the reviews that
+// change them. One part of the script for each test in
+// e2e_dashboard_browser.rs, which decides from what this prints.
+//
+// Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
+//   part            which part to run
+//   hub, dashboard  the origins
+//   cookies         the session cookies by name
+//   password        everyone's password
+'use strict';
+
+const { run, watchConsole, enter } = require('./common.cjs');
+
+const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
+
+run([], async (browser, out, step) => {
+  out.posts = [];
+  const open = async (who, width = 1100) => {
+    const context = await browser.newContext({ viewport: { width, height: 900 } });
+    context.setDefaultTimeout(20000);
+    const cookie = input.cookies[who];
+    const eq = cookie.indexOf('=');
+    await context.addCookies([{ name: cookie.slice(0, eq), value: cookie.slice(eq + 1), url: input.hub }]);
+    const page = await context.newPage();
+    watchConsole(page, out);
+    page.on('pageerror', (e) => out.console_errors.push('pageerror: ' + String(e)));
+    page.on('request', (r) => {
+      if (r.url().includes('/api/') && !['GET', 'OPTIONS'].includes(r.method())) out.posts.push(r.method() + ' ' + new URL(r.url()).pathname);
+    });
+    return page;
+  };
+  const settled = (page) => page.waitForFunction(() => document.querySelector('#view h1, #view .problem') !== null && document.querySelector('#view [aria-busy]') === null);
+  const go = async (page, hash) => {
+    await enter(page, input.dashboard + '/' + hash);
+    // The address is put back once the sign-in has returned.
+    await page.waitForFunction((h) => window.location.hash === h, hash);
+    await settled(page);
+  };
+  const view = (page) => page.evaluate(() => document.getElementById('view').innerText);
+  const rows = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view tbody tr')).map((r) => Array.from(r.cells).map((c) => c.innerText)));
+  const controls = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view button:not([hidden]), #view summary')).map((b) => b.getAttribute('aria-label') || b.innerText));
+  const parts = (page) => page.locator('nav[aria-label="Parts of the galaxy"] a').allInnerTexts();
+  const form = (page, title) => page.locator('#view details').filter({ has: page.locator('summary', { hasText: title }) });
+  const review = (where) => where.getByRole('button', { name: 'Review the change' }).click();
+  // A strong review on the Hub's own page: the password and the name typed.
+  const agree = async (page, key, name) => {
+    await page.waitForURL(/\/auth\/review\//);
+    out[key] = await page.evaluate(() => document.body.innerText);
+    await page.locator('input[name=password]').fill(input.password);
+    await page.locator('input[name=confirm]').fill(name);
+    await page.getByRole('button', { name: 'Make these changes' }).click();
+    await page.waitForURL(input.dashboard + '/**');
+    await page.getByText('The change was made.').waitFor();
+    await settled(page);
+    out[key + '_back'] = new URL(page.url()).hash;
+  };
+  const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const MEMBERS = '#/galaxies/analytics/members';
+
+  const PARTS = {
+    // An admin of the galaxy adds, changes and removes a member, offers a space
+    // and moves one in; the person it is offered to accepts it.
+    async changes() {
+      const page = await open('gadm');
+      await go(page, MEMBERS);
+      out.parts = await parts(page);
+      out.controls = await controls(page);
+      out.members = await rows(page);
+      out.view = await view(page);
+      let add = form(page, 'Add a member');
+      await add.locator('summary').click();
+      out.owner_choice = await page.locator('[id="new-member-owner"]').evaluate((e) => [e.disabled, document.getElementById(e.getAttribute('aria-describedby')).innerText]);
+      // Without a role nothing is asked: a review without one takes a member out.
+      await page.locator('#new-member-name').fill('newbie');
+      const before = out.posts.length;
+      await review(add);
+      await add.getByText('Choose a role.').waitFor();
+      out.asked_without_a_role = out.posts.slice(before);
+      await page.locator('#new-member-member').check();
+      await review(add);
+      await agree(page, 'add_review', 'analytics');
+      out.members_added = await rows(page);
+      step('a member is added');
+
+      await page.getByRole('button', { name: 'Change the role of newbie', exact: true }).click();
+      await page.locator('#role-publisher').check();
+      await page.getByRole('button', { name: 'Review the role', exact: true }).click();
+      await agree(page, 'role_review', 'analytics');
+      out.members_changed = await rows(page);
+      await page.getByRole('button', { name: 'Remove newbie', exact: true }).click();
+      await agree(page, 'remove_review', 'analytics');
+      out.members_removed = await rows(page);
+      step('a member gets another role and is removed');
+
+      await go(page, '#/galaxies/analytics');
+      await page.getByRole('button', { name: 'Offer board to a person', exact: true }).click();
+      out.offer_focus = await page.evaluate(() => document.activeElement.innerText);
+      await page.locator('#offer-to').fill('lone');
+      await page.getByRole('button', { name: 'Review the offer', exact: true }).click();
+      await agree(page, 'offer_review', 'board');
+      out.offer_view = await view(page);
+      step('a space is offered');
+
+      await go(page, '#/galaxies/analytics/events');
+      await page.locator('#view tbody tr').first().waitFor();
+      out.events = await rows(page);
+
+      const lone = await open('lone');
+      await go(lone, '#/galaxies');
+      out.lone_list = await view(lone);
+      await lone.getByRole('button', { name: 'Review accepting board', exact: true }).click();
+      await agree(lone, 'accept_review', 'board');
+      out.lone_after = await view(lone);
+      step('the offer is accepted');
+
+      const pub = await open('gpub');
+      await go(pub, '#/galaxies/analytics');
+      out.gpub_controls = await controls(pub);
+      const move = form(pub, 'Move a space of yours');
+      await move.locator('summary').click();
+      await pub.locator('#move-space').fill('mine');
+      await review(move);
+      await agree(pub, 'move_review', 'mine');
+      out.move_view = await view(pub);
+      step('a space is moved in');
+    },
+
+    // A member who may only read, and an account in no galaxy.
+    async readers() {
+      const page = await open('gmem');
+      await go(page, '#/galaxies');
+      out.list = await view(page);
+      out.list_title = await page.title();
+      out.current = await page.locator('#top a[aria-current]').innerText();
+      await page.getByRole('link', { name: 'Analytics', exact: true }).click();
+      await page.getByRole('heading', { name: 'Analytics', level: 1 }).waitFor();
+      await settled(page);
+      out.focus = await page.evaluate(() => document.activeElement.tagName);
+      out.title = await page.title();
+      out.spaces = await view(page);
+      out.controls = await controls(page);
+      out.parts = await parts(page);
+      await go(page, MEMBERS);
+      out.members = await view(page);
+      out.members_controls = await controls(page);
+      // The events are not this person's: the address shows the first part.
+      await go(page, '#/galaxies/analytics/events');
+      out.events_heading = await page.locator('#view h2').first().innerText();
+      step('a member reads');
+
+      const lone = await open('lone');
+      await go(lone, '#/galaxies');
+      out.lone = await lone.locator('#view .empty').innerText();
+      await go(lone, '#/galaxies/analytics');
+      out.closed = await view(lone);
+      await go(lone, '#/galaxies/not-there');
+      out.absent = await view(lone);
+      step('an account in no galaxy');
+    },
+
+    // An administrator who signed in long ago.
+    async fresh() {
+      const page = await open('admin');
+      await go(page, '#/galaxies');
+      out.stale_list = await view(page);
+      await go(page, '#/galaxies/analytics');
+      out.stale = await view(page);
+      await page.getByRole('button', { name: 'Sign in again', exact: true }).click();
+      await page.waitForURL(/\/auth\/dashboard\/fresh/);
+      await page.locator('input[name=password]').fill(input.password);
+      await page.getByRole('button', { name: 'Sign in again', exact: true }).click();
+      await page.waitForURL(input.dashboard + '/**');
+      await page.getByRole('heading', { name: 'Analytics', level: 1 }).waitFor();
+      await settled(page);
+      out.back = new URL(page.url()).hash;
+      out.view = await view(page);
+      const limits = form(page, 'Change the limits');
+      await limits.locator('summary').click();
+      out.limits = await limits.locator('input').evaluateAll((all) => all.map((e) => e.value));
+      await review(limits);
+      await limits.getByText('Change one of the limits.').waitFor();
+      await page.locator('#limit-spaces').fill('many');
+      await review(limits);
+      await limits.getByText('A limit is a number').waitFor();
+      await page.locator('#limit-spaces').fill('7');
+      await review(limits);
+      await agree(page, 'limits_review', 'analytics');
+      out.limits_view = await view(page);
+      await go(page, '#/galaxies');
+      out.fresh_list = await view(page);
+      step('an administrator signs in again and changes a limit');
+    },
+
+    // A member is added with the keyboard alone.
+    async keyboard() {
+      const page = await open('gadm');
+      await go(page, '#/galaxies');
+      // Tab until the control with this name has the keyboard. Every stop must
+      // be seen: it has an outline or a frame of its own.
+      const reach = async (name) => {
+        for (let i = 0; i < 80; i += 1) {
+          await page.keyboard.press('Tab');
+          const at = await page.evaluate(() => {
+            const e = document.activeElement;
+            const label = e.labels && e.labels[0] ? e.labels[0].innerText.split('\n')[0] : '';
+            return { name: (e.getAttribute('aria-label') || label || e.innerText).trim(), seen: getComputedStyle(e).outlineStyle !== 'none' };
+          });
+          if (!at.seen) out.unseen = (out.unseen || []).concat(at.name);
+          if (at.name === name) return;
+        }
+        throw new Error('Tab does not reach ' + name);
+      };
+      await reach('Analytics');
+      await page.keyboard.press('Enter');
+      await page.getByRole('heading', { name: 'Analytics', level: 1 }).waitFor();
+      await settled(page);
+      await reach('Members');
+      await page.keyboard.press('Enter');
+      await page.locator('#new-member-member').waitFor({ state: 'attached' });
+      await settled(page);
+      await reach('Add a member');
+      await page.keyboard.press('Enter');
+      await reach('User or group name');
+      await page.keyboard.type('newbie');
+      await reach('It is a group');
+      // The roles are one stop; the arrows choose among them.
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Space');
+      for (let i = 0; i < 4 && !(await page.locator('#new-member-member').isChecked()); i += 1) await page.keyboard.press('ArrowDown');
+      out.chosen = await page.locator('#new-member-member').isChecked();
+      await reach('Review the change');
+      await page.keyboard.press('Enter');
+      await page.waitForURL(/\/auth\/review\//);
+      out.review = await page.evaluate(() => document.body.innerText);
+      step('the review is reached by keyboard');
+    },
+
+    // Foreign text, a long list, narrow screens.
+    async texts() {
+      const page = await open('gadm');
+      await go(page, '#/galaxies');
+      out.first = await page.locator('#view a.nm-link').count();
+      await page.getByRole('button', { name: 'Load more', exact: true }).click();
+      await page.waitForFunction((n) => document.querySelectorAll('#view a.nm-link').length > n, out.first);
+      out.all = await page.locator('#view a.nm-link').count();
+      out.more_hidden = await page.getByRole('button', { name: 'Load more', exact: true }).count();
+      out.list = await view(page);
+      await go(page, '#/galaxies/finance');
+      out.heading = await page.locator('#view h1').innerText();
+      out.view = await view(page);
+      out.pwned = await page.evaluate(() => String(window.__pwned));
+      out.elements = await page.locator('#view img, #view script').count();
+      out.overflow = {};
+      const narrow = await open('gadm', 320);
+      for (const hash of ['#/galaxies', '#/galaxies/finance', '#/galaxies/finance/members', '#/galaxies/finance/events', '#/galaxies/analytics']) {
+        await go(narrow, hash);
+        for (const summary of await narrow.locator('#view summary').all()) await summary.click();
+        out.overflow[hash] = await overflow(narrow);
+      }
+      step('foreign text and narrow screens');
+    },
+
+    // The Hub refuses a review, and does not answer.
+    async trouble() {
+      const page = await open('gown');
+      await go(page, MEMBERS);
+      await page.getByRole('button', { name: 'Remove gown', exact: true }).click();
+      await page.locator('#view .problem').waitFor();
+      out.refused = await page.locator('#view .problem').innerText();
+      const add = form(page, 'Add a member');
+      await add.locator('summary').click();
+      await page.locator('#new-member-name').fill('nobody-here');
+      await page.locator('#new-member-member').check();
+      await review(add);
+      await add.locator('.problem').waitFor();
+      out.unknown = await add.locator('.problem').innerText();
+      await page.route(input.hub + '/api/v1/reviews', (route) => route.abort());
+      await page.locator('#new-member-name').fill('newbie');
+      await review(add);
+      await add.locator('.problem', { hasText: 'did not answer' }).waitFor();
+      out.lost = await add.locator('.problem').innerText();
+      // What was typed is still there, and the same button works again.
+      out.kept = await page.locator('#new-member-name').inputValue();
+      await page.unroute(input.hub + '/api/v1/reviews');
+      await review(add);
+      await page.waitForURL(/\/auth\/review\//);
+      step('a refusal, a lost connection, and again');
+    },
+  };
+  await PARTS[input.part]();
+});
