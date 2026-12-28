@@ -404,10 +404,16 @@ fn restorable(volume: &Volume, now: Millis) -> Result<()> {
 }
 
 /// Whether `member` is an earlier member of the node that asks, which `me` is
-/// the member of now: what it ran, this process has adopted.
-fn earlier_of(me: Option<&Member>, member: &Member) -> bool {
+/// the member of now: what it ran, this process has adopted. The name alone
+/// does not say so, since a new host can take the name of one that was cut
+/// off and still runs; but where one node `alone` has the database (SQLite).
+/// After a restart of the host nothing proves that it is the same one.
+fn earlier_of(me: Option<&Member>, member: &Member, alone: bool) -> bool {
     me.is_some_and(|me| {
-        me.id != member.id && me.name == member.name && member.created_at < me.created_at
+        me.id != member.id
+            && me.name == member.name
+            && member.created_at < me.created_at
+            && (alone || member.host.is_same_host(&me.host))
     })
 }
 
@@ -421,13 +427,14 @@ fn earlier_of(me: Option<&Member>, member: &Member) -> bool {
 fn may_run_on<'a>(
     members: &'a [(Member, Option<Beat>)],
     me: &str,
+    alone: bool,
     now: Millis,
 ) -> Option<(&'a Member, &'static str, Option<Millis>)> {
     let after = |since: Millis, wait| since.saturating_add(millis(wait));
     let asks = members.iter().map(|(m, _)| m).find(|m| m.id.0 == me);
     let others = members
         .iter()
-        .filter(|(m, _)| m.id.0 != me && !earlier_of(asks, m));
+        .filter(|(m, _)| m.id.0 != me && !earlier_of(asks, m, alone));
     let found = others.filter_map(|(member, beat)| {
         let (why, until) = match (member.state, member.ended_why) {
             (MemberState::Gone, Some(EndedWhy::Succeeded))
@@ -2033,8 +2040,10 @@ impl<S: Store + 'static> Deployer<S> {
         let members = store.members().await?;
         let member = |node: &str| members.iter().map(|(m, _)| m).find(|m| m.id.0 == node);
         let gone = |node: &str| member(node).is_some_and(|m| m.state == MemberState::Gone);
-        let here =
-            |node: &str| node == me || member(node).is_some_and(|m| earlier_of(member(&me), m));
+        let alone = inner.config.one_member;
+        let here = |node: &str| {
+            node == me || member(node).is_some_and(|m| earlier_of(member(&me), m, alone))
+        };
         let place = entries.iter().find(|e| {
             let owner = e.owner.0.as_str();
             e.count > 0 && e.wanted <= former.wanted && !here(owner) && !gone(owner)
@@ -2081,7 +2090,7 @@ impl<S: Store + 'static> Deployer<S> {
                 minutes(kept)
             )));
         }
-        if let Some((member, why, until)) = may_run_on(&members, &me, now) {
+        if let Some((member, why, until)) = may_run_on(&members, &me, alone, now) {
             let node = &member.name;
             return Ok(Some(match until {
                 Some(until) => format!(

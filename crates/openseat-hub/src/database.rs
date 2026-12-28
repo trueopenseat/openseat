@@ -79,7 +79,7 @@ pub struct Opened {
 impl Opened {
     /// Gives the hold up and closes the store: the end of a command.
     pub async fn finish(self) {
-        self.holding.release().await;
+        self.holding.release(false).await;
         self.store.close().await;
     }
 }
@@ -599,7 +599,7 @@ async fn open_postgres(
         // Renewed from now on, also while the schema is migrated (C56).
         let holding = Holding::start(DatabaseKind::Postgres, hold);
         if let Err(why) = settle_and_migrate(&store).await {
-            holding.release().await;
+            holding.release(false).await;
             store.close().await;
             return Err(why);
         }
@@ -631,7 +631,7 @@ async fn open_postgres(
         };
         let holding = Holding::start(DatabaseKind::Postgres, hold);
         let migrated = settle_and_migrate(&store).await;
-        holding.release().await;
+        holding.release(false).await;
         // The release shut this store for good: it sends no write any
         // more, a join included. The Hub joins through a store opened
         // anew, as its next start would (C120(1)).
@@ -662,7 +662,7 @@ async fn open_postgres(
             )),
         };
         if let Err(why) = migrated {
-            holding.release().await;
+            holding.release(true).await;
             store.close().await;
             return Err(why);
         }
@@ -1993,7 +1993,7 @@ impl Holding {
     pub async fn leave(&self, running: bool) {
         match &self.member {
             Some(member) => member.leave(running).await,
-            None => self.release().await,
+            None => self.release(running).await,
         }
     }
 
@@ -2117,10 +2117,12 @@ impl Holding {
     }
 
     /// Gives the hold up, on a clean stop: the next Hub starts at once.
-    pub async fn release(&self) {
+    /// `running` says of a member whether something of its node may go on: a
+    /// start that is refused after it joined has adopted nothing, and does
+    /// not know. A command's lease has no node.
+    pub async fn release(&self, running: bool) {
         if let Some(member) = &self.member {
-            // A start that was refused, or a test's Hub: nothing runs.
-            member.leave(false).await;
+            member.leave(running).await;
             return;
         }
         for task in self.lock().drain(..) {

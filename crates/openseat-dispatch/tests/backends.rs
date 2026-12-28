@@ -882,6 +882,65 @@ async fn a_space_wanted_on_a_held_backend_keeps_its_places() {
     assert_eq!(places.of(&node.id, app.space), 1);
 }
 
+/// The clock of a dispatcher that is asked, each time it reads the hour,
+/// whether the space may run something unseen.
+struct Asks {
+    clock: FakeClock,
+    space: SpaceId,
+    of: std::sync::OnceLock<openseat_dispatch::Dispatcher>,
+    said: std::sync::Mutex<Vec<bool>>,
+}
+
+impl openseat_dispatch::Clock for Asks {
+    fn now(&self) -> u64 {
+        self.clock.now()
+    }
+
+    fn wall_ms(&self) -> i64 {
+        if let Some(of) = self.of.get() {
+            self.said
+                .lock()
+                .unwrap()
+                .push(of.may_run_unseen(self.space));
+        }
+        self.clock.wall_ms()
+    }
+
+    fn sleep(&self, duration: Duration) -> openseat_dispatch::clock::Sleep {
+        self.clock.sleep(duration)
+    }
+}
+
+/// While the instances of a held space get their spec, they are neither held
+/// nor counted yet: the space may run something unseen.
+#[tokio::test]
+async fn a_held_space_is_not_taken_for_empty_while_it_is_placed() {
+    let two = Two::new();
+    let (app, spec) = app_on("b");
+    existing(&two.b.fake, &app, "h");
+    let clock = Arc::new(Asks {
+        clock: FakeClock::new(),
+        space: app.space,
+        of: std::sync::OnceLock::new(),
+        said: std::sync::Mutex::default(),
+    });
+    let d = openseat_dispatch::Dispatcher::new(
+        two.set(),
+        clock.clone(),
+        Arc::new(common::EventLog::default()),
+        Arc::new(common::TestSigner::new(common::SIGNING_KEY)),
+        None,
+        DispatchOptions::default(),
+    );
+    d.adopt_with(Vec::new(), vec![app.space]).await.unwrap();
+    assert!(d.may_run_unseen(app.space));
+    assert!(clock.of.set(d.clone()).is_ok());
+    drop(d.set_spec(app.space, spec(&app, "next"), Gate::ReadyFirst));
+    assert_eq!(clock.said.lock().unwrap().first(), Some(&true));
+    assert_eq!(d.status(app.space).unwrap().instances.len(), 1);
+    assert!(!d.may_run_unseen(app.space));
+}
+
 /// Before the first adoption nothing is known of what runs.
 #[tokio::test]
 async fn before_the_adoption_anything_may_run() {
