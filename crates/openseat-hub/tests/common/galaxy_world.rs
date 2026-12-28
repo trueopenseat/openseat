@@ -103,7 +103,7 @@ impl Hub {
 
     /// [`Hub::start`] with this backend in the place of `testing`.
     #[allow(dead_code)]
-    pub async fn start_on(extra: &str, backend: Arc<dyn openseat_exec::KindBackend>) -> Hub {
+    pub async fn start_on(extra: &str, backend: Arc<dyn openseat_exec::set::KindBackend>) -> Hub {
         let dir = tempfile::Builder::new()
             .prefix("osh")
             .tempdir_in("/tmp")

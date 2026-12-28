@@ -12,6 +12,11 @@
 //! shim maint pack <tree> <archive> [--move] [<limits>]
 //! shim maint unpack <archive> <tree> <uid> <gid> [--move] [<limits>]
 //! shim maint measure <tree> <answer> [<limits>]
+//! shim maint make-volume <path> <gid> [--unconfirmed]
+//! shim maint confirm-volume <path>
+//! shim maint check-volumes <volumes> (<id> <gid>)...
+//! shim maint measure-volume <path> <gid> <answer>
+//! shim maint remove-volume <path>
 //! ```
 //!
 //! `<limits>` are `--max-bytes <n>`, `--max-entries <n>` and
@@ -79,8 +84,23 @@
 //! The space may still run: an entry that disappears while it is counted
 //! is left out. A tree the archive would refuse is answered 1, its refusal
 //! written into `refusal` beside `<answer>` as `pack` writes it.
+//!
+//! The volumes of galaxies (GX-27, `openseat_shim::volume`) belong to this
+//! container's own id and to the group `<gid>`. `make-volume` makes one,
+//! empty; anything there already is [`SOMETHING_ELSE`] and stays as it is.
+//! With `--unconfirmed` it waits for its hard quota: it counts as a volume
+//! only once `confirm-volume` said that the quota is set. `check-volumes`
+//! looks at up to [`MAX_VOLUMES`] of them and answers 0 when each is there
+//! and finished; else, for the first that is not, its place in the list
+//! (from 0) added to [`VOLUME_NOTHING`], [`VOLUME_ELSE`] or
+//! [`VOLUME_UNCONFIRMED`]. `measure-volume` writes what the volume holds
+//! into the new file `<answer>` (`Measured::to_text`) while apps write into
+//! it, and answers as `measure` does; [`NOTHING`] and [`SOMETHING_ELSE`]
+//! when there is no such volume. `remove-volume` removes the volume with
+//! what it holds, or what an earlier removal left of it, and answers
+//! [`NOTHING`] when nothing was there.
 
-use openseat_shim::{Limits, archive, walk};
+use openseat_shim::{Limits, archive, volume, walk};
 use rustix::fs::{FileType, Gid, Mode, OFlags, Uid};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, OwnedFd};
@@ -98,7 +118,10 @@ const USAGE: &str = "`maint` takes `empty <tree>`, `clear <tree> [<uid>]`, \
     `mkdir <path> <uid> <gid> <mode>`, `check-dir <path> <uid> <gid> <mode>`, \
     `owns <path> <uid> <gid> [<name> <uid> <gid>]...`, \
     `remove <parent> <name>`, `finish-build <tree>`, `pack <tree> <archive> [--move]` or \
-    `unpack <archive> <tree> <uid> <gid> [--move]` or `measure <tree> <answer>`";
+    `unpack <archive> <tree> <uid> <gid> [--move]` or `measure <tree> <answer>`, \
+    `make-volume <path> <gid> [--unconfirmed]`, `confirm-volume <path>`, \
+    `check-volumes <volumes> (<id> <gid>)...`, `measure-volume <path> <gid> <answer>` or \
+    `remove-volume <path>`";
 
 /// Splits `--move` off the front of the options.
 fn moving(rest: &[OsString]) -> (bool, &[OsString]) {
@@ -118,6 +141,15 @@ pub const SOMETHING_ELSE: u8 = 4;
 /// `check-dir`'s answer: the directory of that owner and group, with
 /// another mode.
 pub const OTHER_MODE: u8 = 5;
+
+/// How many volumes `check-volumes` looks at, at most.
+pub const MAX_VOLUMES: usize = 8;
+/// `check-volumes`: there is nothing at the place of the volume.
+pub const VOLUME_NOTHING: u8 = 16;
+/// `check-volumes`: what is there is no finished volume of that group.
+pub const VOLUME_ELSE: u8 = 32;
+/// `check-volumes`: the volume's hard quota was never confirmed.
+pub const VOLUME_UNCONFIRMED: u8 = 48;
 
 use openseat_shim::archive::{PACK_FAULT, PACK_NO_SPACE};
 
@@ -250,6 +282,42 @@ pub fn run(args: &[OsString]) -> u8 {
             return match measure(Path::new(tree), Path::new(out), limits) {
                 Ok(()) => 0,
                 Err((status, why)) => answer(status, why),
+            };
+        }
+        (Some("make-volume"), [path, gid, rest @ ..])
+            if rest.is_empty() || rest == ["--unconfirmed"] =>
+        {
+            return match make_volume(Path::new(path), gid, !rest.is_empty()) {
+                Ok(status) => status,
+                Err(why) => fail(why),
+            };
+        }
+        (Some("confirm-volume"), [path]) => {
+            parent_of(Path::new(path)).and_then(|(parent, name)| {
+                volume::confirm(parent.as_fd(), name).map_err(|e| e.to_string())
+            })
+        }
+        (Some("check-volumes"), [volumes, wanted @ ..])
+            if wanted.len() % 2 == 0 && (2..=2 * MAX_VOLUMES).contains(&wanted.len()) =>
+        {
+            return match check_volumes(Path::new(volumes), wanted) {
+                Ok(status) => status,
+                Err(why) => fail(why),
+            };
+        }
+        (Some("measure-volume"), [path, gid, out]) => {
+            return match measure_volume(Path::new(path), gid, Path::new(out)) {
+                Ok(()) => 0,
+                Err((status, why)) => answer(status, why),
+            };
+        }
+        (Some("remove-volume"), [path]) => {
+            return match parent_of(Path::new(path)).and_then(|(parent, name)| {
+                volume::remove(parent.as_fd(), name).map_err(|e| e.to_string())
+            }) {
+                Ok(true) => 0,
+                Ok(false) => NOTHING,
+                Err(why) => fail(why),
             };
         }
         _ => return usage("the operation or its arguments are not understood"),
@@ -626,6 +694,18 @@ fn measure(tree: &Path, answer_path: &Path, rest: &[OsString]) -> Result<(), (u8
             return Err((1, refusal.to_string()));
         }
     };
+    let line = format!("{} {}\n", summary.bytes, summary.entries);
+    write_answer(&parent, name, answer_path, &line)
+}
+
+/// Writes the answer of a measure into the new file `name` in `parent`.
+fn write_answer(
+    parent: &OwnedFd,
+    name: &OsStr,
+    path: &Path,
+    text: &str,
+) -> Result<(), (u8, String)> {
+    use openseat_shim::RefusalKind;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fault = |e: rustix::io::Errno| {
         let status = match RefusalKind::of_errno(e) {
@@ -634,19 +714,82 @@ fn measure(tree: &Path, answer_path: &Path, rest: &[OsString]) -> Result<(), (u8
         };
         (
             status,
-            format!("cannot write the answer {}: {e}", answer_path.display()),
+            format!("cannot write the answer {}: {e}", path.display()),
         )
     };
     let fd =
-        rustix::fs::openat(&parent, name, flags, Mode::from_bits_truncate(0o644)).map_err(fault)?;
+        rustix::fs::openat(parent, name, flags, Mode::from_bits_truncate(0o644)).map_err(fault)?;
     rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644)).map_err(fault)?;
-    let line = format!("{} {}\n", summary.bytes, summary.entries);
-    std::io::Write::write_all(&mut std::fs::File::from(fd), line.as_bytes()).map_err(|e| {
+    std::io::Write::write_all(&mut std::fs::File::from(fd), text.as_bytes()).map_err(|e| {
         (
             PACK_FAULT,
-            format!("cannot write the answer {}: {e}", answer_path.display()),
+            format!("cannot write the answer {}: {e}", path.display()),
         )
     })
+}
+
+/// This container's own id, which every volume belongs to.
+fn own_id() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn make_volume(path: &Path, gid: &OsString, unconfirmed: bool) -> Result<u8, String> {
+    let gid: u32 = number(gid, "the group")?;
+    let (parent, name) = parent_of(path)?;
+    match volume::make(parent.as_fd(), name, own_id(), gid, unconfirmed) {
+        Ok(true) => Ok(AS_ASKED),
+        Ok(false) => Ok(answer(
+            SOMETHING_ELSE,
+            format_args!("something is at {} already", path.display()),
+        )),
+        Err(e) => Err(format!("cannot make the volume {}: {e}", path.display())),
+    }
+}
+
+fn check_volumes(volumes: &Path, wanted: &[OsString]) -> Result<u8, String> {
+    let dir = open_dir(volumes)?;
+    for (at, pair) in (0u8..).zip(wanted.chunks_exact(2)) {
+        let gid: u32 = number(&pair[1], "the group")?;
+        let path = volumes.join(&pair[0]);
+        let (base, why) = match volume::look(dir.as_fd(), &pair[0], own_id(), gid)
+            .map_err(|e| format!("cannot look at {}: {e}", path.display()))?
+        {
+            volume::Found::Volume => continue,
+            volume::Found::Nothing => (VOLUME_NOTHING, "nothing is there"),
+            volume::Found::Else => (VOLUME_ELSE, "it is no finished volume of that group"),
+            volume::Found::Unconfirmed => (VOLUME_UNCONFIRMED, "its quota was never confirmed"),
+        };
+        return Ok(answer(base + at, format_args!("{}: {why}", path.display())));
+    }
+    Ok(AS_ASKED)
+}
+
+fn measure_volume(path: &Path, gid: &OsString, answer_path: &Path) -> Result<(), (u8, String)> {
+    use openseat_shim::RefusalKind;
+    let failed = |why: String| (1, why);
+    let gid: u32 = number(gid, "the group").map_err(failed)?;
+    let (volumes, name) = parent_of(path).map_err(failed)?;
+    let (parent, answer_name) = parent_of(answer_path).map_err(failed)?;
+    let none = |status, why: &str| (status, format!("{}: {why}", path.display()));
+    let look = |e: String| failed(format!("cannot look at {}: {e}", path.display()));
+    match volume::look(volumes.as_fd(), name, own_id(), gid).map_err(|e| look(e.to_string()))? {
+        volume::Found::Volume | volume::Found::Unconfirmed => {}
+        volume::Found::Nothing => return Err(none(NOTHING, "there is no volume")),
+        volume::Found::Else => return Err(none(SOMETHING_ELSE, "it is no volume of that group")),
+    }
+    let dir = rustix::fs::openat(&volumes, name, walk_dir_flags(), Mode::empty())
+        .map_err(|e| look(e.to_string()))?;
+    match volume::measure(dir, gid) {
+        Ok(measured) => write_answer(&parent, answer_name, answer_path, &measured.to_text()),
+        Err(refusal) => match refusal.kind {
+            RefusalKind::Io => Err((PACK_FAULT, refusal.to_string())),
+            RefusalKind::NoSpace => Err((PACK_NO_SPACE, refusal.to_string())),
+            RefusalKind::Content | RefusalKind::Limit => {
+                write_refusal(&parent, archive::REFUSED_LIMIT, &refusal);
+                Err((1, refusal.to_string()))
+            }
+        },
+    }
 }
 
 /// Unpacks the archive into the tree, giving every entry to `<uid>` and

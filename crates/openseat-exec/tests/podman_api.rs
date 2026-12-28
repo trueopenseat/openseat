@@ -21,8 +21,10 @@ use openseat_exec::podman::api::{
 use openseat_exec::podman::drift;
 use openseat_exec::podman::spec::{
     self, ContainerPlan, DATA_ROOT, DNS_ADDRESS, FIELDS, ImageEnv, Limits, MAINT_CAPABILITIES,
-    Mount, Net, PASTA_OPTIONS, RUN_ROOT, Role, SECCOMP_PATH, SHIM_PATH,
+    Mount, Net, PASTA_OPTIONS, PlannedVolume, RUN_ROOT, Role, SECCOMP_PATH, SHIM_PATH,
+    VOLUME_FIELDS, Volumes,
 };
+use openseat_types::id::VolumeId;
 use openseat_types::podman::{CONF_CANARY_KEY, CONF_CANARY_VALUE};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -484,6 +486,7 @@ fn instance_plan(image: &str) -> ContainerPlan {
             same(&format!("/run/openseat-ctr/h/{INSTANCE}"), true),
             same(&log, true),
         ],
+        volumes: Default::default(),
         tmp_bytes: 16 << 20,
         limits: Limits {
             memory_bytes: 512 << 20,
@@ -558,10 +561,44 @@ fn plan(role: Role) -> ContainerPlan {
     plan
 }
 
-/// Every plan a test should look at: each role, and each role that may
-/// have a network with one.
+/// The directory of the volumes of the plans, on the host.
+const VOLUMES: &str = "/srv/openseat-volumes/podman/containers";
+
+/// The volume `id` at `target` in `plan`, with its mount and its group, as
+/// the kind plans it.
+fn mount_volume(plan: &mut ContainerPlan, id: VolumeId, target: &str, read_only: bool, group: u32) {
+    plan.volumes.root = p(VOLUMES);
+    plan.volumes.volumes.push(PlannedVolume {
+        id,
+        target: p(target),
+        read_only,
+        group,
+    });
+    plan.mounts.push(Mount {
+        source: p(&format!("{VOLUMES}/{id}")),
+        target: p(target),
+        writable: !read_only,
+    });
+    let groups = plan.volumes.groups_arg();
+    match plan.shim_args.iter().position(|a| a == "--groups") {
+        Some(at) => plan.shim_args[at + 1] = groups,
+        None => {
+            let ids = format!("{}:{}", plan.user.0, plan.user.1);
+            let own = ["--groups".to_owned(), groups, "--as".to_owned(), ids];
+            plan.shim_args.splice(1..1, own);
+        }
+    }
+}
+
+/// Every plan a test should look at: each role, each role that may have a
+/// network with one, and those that may have volumes with one.
 fn every_plan() -> Vec<ContainerPlan> {
     let mut plans = Vec::new();
+    for role in [Role::Instance, Role::Run] {
+        let mut with = plan(role);
+        mount_volume(&mut with, VolumeId::new(), "/mnt/shared", false, 61_001);
+        plans.push(with);
+    }
     for role in Role::ALL {
         plans.push(plan(role));
         if role.may_have_network() {
@@ -1740,8 +1777,11 @@ async fn an_answer_over_four_mib_is_refused_without_reading_it() {
 #[test]
 fn every_body_holds_exactly_the_fields() {
     assert_eq!(FIELDS.len(), FIELDS.iter().collect::<BTreeSet<_>>().len());
-    let wanted: BTreeSet<&str> = FIELDS.iter().copied().collect();
     for plan in every_plan() {
+        let mut wanted: BTreeSet<&str> = FIELDS.iter().copied().collect();
+        if !plan.volumes.volumes.is_empty() {
+            wanted.extend(VOLUME_FIELDS);
+        }
         let body = body(&plan);
         let keys: BTreeSet<&str> = body
             .as_object()
@@ -1788,7 +1828,7 @@ fn every_body_holds_exactly_the_fields() {
         "selinux_opts",
         "rootfs_propagation",
     ] {
-        assert!(!wanted.contains(absent), "{absent}");
+        assert!(!FIELDS.contains(&absent), "{absent}");
     }
 }
 
@@ -1860,7 +1900,8 @@ fn the_images_configuration_is_not_in_force() {
         assert_eq!(b["terminal"], json!(false));
         assert_eq!(b["stdin"], json!(false));
         assert_eq!(b["remove"], json!(false));
-        assert_eq!(b["umask"], json!("0077"));
+        let shares = plan.volumes.volumes.iter().any(|v| !v.read_only);
+        assert_eq!(b["umask"], json!(if shares { "0007" } else { "0077" }));
         assert_eq!(b["image"], json!(plan.image_id));
         assert_eq!(b["name"], json!(plan.name));
         assert_eq!(b["work_dir"], json!(plan.work_dir.to_str().unwrap()));
@@ -1918,8 +1959,9 @@ fn the_mounts_are_the_plans_with_the_shim_and_tmp() {
     each_body(|plan, b| {
         let mounts = b["mounts"].as_array().unwrap();
         // After the shim, the roots' masks where the role has them
-        // (C116(1); maintenance since piece 4.3-M, `podman_maint.rs`).
-        let masks: Vec<Value> = if spec::masks_roots(plan.role) {
+        // (C116(1); maintenance since piece 4.3-M, `podman_maint.rs`), and
+        // that of the place of its volumes.
+        let mut masks: Vec<Value> = if spec::masks_roots(plan.role) {
             spec::ROOTS
                 .iter()
                 .map(|root| spec::root_mask(root))
@@ -1927,6 +1969,9 @@ fn the_mounts_are_the_plans_with_the_shim_and_tmp() {
         } else {
             Vec::new()
         };
+        if !plan.volumes.volumes.is_empty() {
+            masks.push(spec::root_mask("/mnt"));
+        }
         assert_eq!(mounts.len(), plan.mounts.len() + 2 + masks.len());
         assert_eq!(mounts[1..1 + masks.len()], masks[..], "{:?}", plan.role);
         for (mount, theirs) in plan.mounts.iter().zip(&mounts[1 + masks.len()..]) {
@@ -3748,6 +3793,11 @@ fn hostile_answers() -> Vec<(&'static str, &'static str, Change)> {
         ),
         ("umask", "the umask", set("/Config/Umask", json!("0022"))),
         (
+            "groups",
+            "the groups",
+            push("/HostConfig/GroupAdd", json!("61001")),
+        ),
+        (
             "userns",
             "the user namespace",
             set("/HostConfig/UsernsMode", json!("private")),
@@ -4147,6 +4197,7 @@ fn maint_plan(image: &str) -> ContainerPlan {
             target: p(&spaces),
             writable: true,
         }],
+        volumes: Default::default(),
         tmp_bytes: 1 << 20,
         limits: Limits {
             memory_bytes: 256 << 20,
@@ -5124,5 +5175,366 @@ fn check_image_keeps_the_value_longer_as_go_writes_it() {
     for (labels, config) in [(&angled, &plain), (&plain, &angled)] {
         let err = api::check_image(&image_with(json!(labels), json!(config))).unwrap_err();
         assert!(matches!(err, ApiError::ImageUnusable(_)), "{err:?}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// Volumes (GX-27)
+
+/// Why `plan` is refused, as its field and reason.
+fn why_refused(plan: &ContainerPlan) -> String {
+    match spec::check(plan) {
+        Ok(()) => panic!("accepted: {:?}", plan.mounts),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Something is mounted under `/mnt` only from the path computed from a
+/// volume of the plan, compared whole, and at that volume's target.
+/// Mutations caught: the source compared by its parent directory alone; a
+/// target without a volume let through; the mount's writability not looked
+/// at; the root of the volumes not told apart from the kind's trees.
+#[test]
+fn only_the_computed_source_may_go_to_mnt() {
+    let (id, other) = (VolumeId::new(), VolumeId::new());
+    let mut right = plan(Role::Instance);
+    mount_volume(&mut right, id, "/mnt/shared", false, 61_001);
+    spec::check(&right).unwrap();
+    let at = right.mounts.len() - 1;
+    assert_eq!(
+        right.volumes.mounts().collect::<Vec<_>>(),
+        right.mounts[at..],
+        "the plan's own mounts are the ones checked"
+    );
+
+    let own = format!("{VOLUMES}/{id}");
+    for source in [
+        format!("{VOLUMES}/{other}"),
+        format!("{DATA_ROOT}/data/spaces/{SPACE}"),
+        VOLUMES.to_owned(),
+        // What a link in the volume could name is another path like any.
+        "/etc/shadow".to_owned(),
+        format!("/srv/openseat-volumes/podman/others/{id}"),
+        format!("{own}/deeper"),
+        id.to_string(),
+    ] {
+        let mut plan = right.clone();
+        plan.mounts[at].source = p(&source);
+        let why = why_refused(&plan);
+        let relative = !source.starts_with('/');
+        let wanted = if relative {
+            "is not absolute".to_owned()
+        } else {
+            format!("is not the directory of the volume {id}")
+        };
+        assert!(why.contains(&wanted), "{source}: {why}");
+    }
+    for source in [
+        format!("{own}/.."),
+        format!("{own}/"),
+        format!("{VOLUMES}//{id}"),
+        format!("{VOLUMES}/./{id}"),
+    ] {
+        let mut plan = right.clone();
+        plan.mounts[at].source = p(&source);
+        let why = why_refused(&plan);
+        assert!(why.contains("empty, `.` or `..` component"), "{why}");
+    }
+
+    // An id that is not in the plan: nothing says where it may go.
+    let mut plan = right.clone();
+    plan.mounts.push(Mount {
+        source: p(&format!("{VOLUMES}/{other}")),
+        target: p("/mnt/other"),
+        writable: true,
+    });
+    let why = why_refused(&plan);
+    assert!(why.contains("no volume of this plan is at"), "{why}");
+    // Nor may anything of the kind's own trees, or a mask of `/mnt`.
+    for (source, target) in [
+        (own.as_str(), "/mnt"),
+        (own.as_str(), "/mnt/shared/deeper"),
+        ("/mnt/x", "/mnt/x"),
+    ] {
+        let mut plan = right.clone();
+        plan.mounts[at].source = p(source);
+        plan.mounts[at].target = p(target);
+        let why = why_refused(&plan);
+        assert!(why.contains("no volume of this plan is at"), "{why}");
+    }
+    // Elsewhere, the source of a volume is a path like any other.
+    let mut plan = right.clone();
+    plan.mounts[at].target = p("/data");
+    assert!(why_refused(&plan).contains("the same path inside as outside"));
+    let mut plan = right.clone();
+    plan.mounts[at].target = p("/mnt/../x");
+    assert!(why_refused(&plan).contains("empty, `.` or `..` component"));
+    // And in the plan of the volumes themselves.
+    for (target, why) in [
+        ("/mnt/../x", "is not a path under `/mnt`"),
+        ("/data", "is not a path under `/mnt`"),
+        ("/mnt/a/b/c/d/e", "is not a path under `/mnt`"),
+    ] {
+        let mut plan = right.clone();
+        plan.mounts[at].target = p(target);
+        plan.volumes.volumes[0].target = p(target);
+        let found = why_refused(&plan);
+        assert!(found.contains(why), "{target}: {found}");
+    }
+
+    // As writable as planned, and there at all.
+    let mut plan = right.clone();
+    plan.volumes.volumes[0].read_only = true;
+    assert!(why_refused(&plan).contains("is read-only in this plan"));
+    let mut plan = right.clone();
+    plan.mounts[at].writable = false;
+    assert!(why_refused(&plan).contains("is read-write in this plan"));
+    let mut plan = right.clone();
+    plan.mounts.remove(at);
+    assert!(why_refused(&plan).contains("has no mount"));
+    let mut plan = right.clone();
+    plan.mounts.push(plan.mounts[at].clone());
+    assert!(why_refused(&plan).contains("no mount lies inside another"));
+
+    // The directory of the volumes is none of the kind's.
+    for root in [
+        DATA_ROOT,
+        "/var/lib/openseat-podman/data/spaces",
+        "/run",
+        "/var/lib",
+    ] {
+        let mut plan = right.clone();
+        plan.volumes.root = p(root);
+        plan.mounts[at].source = p(&format!("{root}/{id}"));
+        let why = why_refused(&plan);
+        assert!(why.contains("the kind's trees are one"), "{root}: {why}");
+    }
+    // A group that would be another's.
+    for group in [0, right.user.1] {
+        let mut plan = right.clone();
+        plan.volumes.volumes[0].group = group;
+        assert!(why_refused(&plan).contains("is no volume's"), "{group}");
+    }
+}
+
+/// Builds, probes, self-tests and maintenance have no volume; maintenance
+/// alone sees the directory of the volumes, or one volume in it, at a place
+/// of its own. Mutations caught: the role not asked; the volume in the
+/// target not compared with the one in the source.
+#[test]
+fn only_instances_and_runs_have_volumes() {
+    let id = VolumeId::new();
+    for role in Role::ALL {
+        let mut plan = plan(role);
+        mount_volume(&mut plan, id, "/mnt/shared", false, 61_001);
+        match role {
+            Role::Instance | Role::Run => spec::check(&plan).unwrap(),
+            _ => assert!(why_refused(&plan).contains("has no volumes"), "{role:?}"),
+        }
+    }
+    let dir = spec::VOLUMES_DIR;
+    let with = |role: Role, source: &str, target: &str| {
+        let mut plan = plan(role);
+        plan.volumes = Volumes {
+            root: p(VOLUMES),
+            volumes: Vec::new(),
+        };
+        plan.mounts = vec![Mount {
+            source: p(source),
+            target: p(target),
+            writable: true,
+        }];
+        plan
+    };
+    let one = format!("{VOLUMES}/{id}");
+    let seen = format!("{dir}/{id}");
+    spec::check(&with(Role::Maint, VOLUMES, dir)).unwrap();
+    spec::check(&with(Role::Maint, &one, &seen)).unwrap();
+    for (source, target) in [
+        (VOLUMES, seen.as_str()),
+        (&one, dir),
+        (&one, &format!("{dir}/{}", VolumeId::new())),
+        ("/srv/openseat-volumes/podman", dir),
+        (&format!("{VOLUMES}/x"), &format!("{dir}/x")),
+        (&format!("{one}/x"), &format!("{seen}/x")),
+    ] {
+        let why = why_refused(&with(Role::Maint, source, target));
+        assert!(why.contains("nor one volume in it"), "{source}: {why}");
+    }
+    for role in [Role::Instance, Role::Run] {
+        let why = why_refused(&with(role, VOLUMES, dir));
+        assert!(why.contains("in maintenance containers only"), "{why}");
+    }
+    // Without the directory in the plan, there is none.
+    let mut none = with(Role::Maint, VOLUMES, dir);
+    none.volumes = Volumes::default();
+    assert!(why_refused(&none).contains("in maintenance containers only"));
+}
+
+/// A container without volumes has the body it had before there were any,
+/// to the byte, so that no upgrade replaces a running app. The fixture was
+/// written by the code before them. Mutation caught: an empty `groups`.
+#[test]
+fn a_body_without_volumes_is_the_one_of_before() {
+    let before = include_str!("fixtures/podman/bodies-before-volumes.jsonl");
+    let mut run = plan(Role::Run);
+    run.network = Net::Pasta;
+    let now = [plan(Role::Instance), run, plan(Role::Maint)];
+    assert_eq!(before.lines().count(), now.len());
+    for (before, plan) in before.lines().zip(&now) {
+        let made = body(plan);
+        assert_eq!(made.to_string(), before, "{:?}", plan.role);
+        assert_eq!(made.get("groups"), None);
+        assert_eq!(made["umask"], "0077");
+    }
+}
+
+/// The groups are those of the volumes, sorted; the mask lets the group in
+/// only where a volume can be written. `/mnt` is masked before a volume is
+/// mounted beneath it, so that what the image holds there is hidden.
+/// Mutations caught: the mask of a read-only volume 0007; the groups in the
+/// plan's order; `/mnt` not masked.
+#[test]
+fn groups_and_umask_follow_the_volumes() {
+    let (one, two) = (VolumeId::new(), VolumeId::new());
+    let mut read = plan(Role::Instance);
+    mount_volume(&mut read, one, "/mnt/read", true, 61_005);
+    let made = body(&read);
+    assert_eq!(
+        (&made["groups"], &made["umask"]),
+        (&json!(["61005"]), &json!("0077"))
+    );
+
+    let mut write = plan(Role::Run);
+    mount_volume(&mut write, one, "/mnt/write", false, 61_005);
+    let made = body(&write);
+    assert_eq!(
+        (&made["groups"], &made["umask"]),
+        (&json!(["61005"]), &json!("0007"))
+    );
+
+    let mut both = read.clone();
+    mount_volume(&mut both, two, "/mnt/write/deep", false, 61_001);
+    let made = body(&both);
+    assert_eq!(
+        (&made["groups"], &made["umask"]),
+        (&json!(["61001", "61005"]), &json!("0007"))
+    );
+    assert_eq!(made["user"], "10001:10001", "its own group stays first");
+    let mounts = made["mounts"].as_array().unwrap();
+    let place = |target: &str| {
+        mounts
+            .iter()
+            .position(|m| m["destination"] == target)
+            .unwrap_or_else(|| panic!("nothing at {target}"))
+    };
+    let mask = place("/mnt");
+    assert_eq!(mounts[mask], spec::root_mask("/mnt"));
+    assert!(mask < place("/mnt/read") && mask < place("/mnt/write/deep"));
+    assert_eq!(
+        mounts[place("/mnt/read")],
+        json!({
+            "destination": "/mnt/read", "type": "bind", "source": format!("{VOLUMES}/{one}"),
+            "options": ["ro", "nosuid", "nodev"],
+        })
+    );
+    // The shim compares its own groups with the plan's: always asked to.
+    for args in [
+        vec!["exec", "--"],
+        vec!["exec", "--groups", "61001", "--"],
+        vec![
+            "exec",
+            "--groups",
+            "61001,61005",
+            "--groups",
+            "61001,61005,1",
+            "--",
+        ],
+        // In the command it is the program's.
+        vec!["exec", "--", "--groups", "61001,61005"],
+    ] {
+        let mut plan = both.clone();
+        plan.shim_args = args.into_iter().map(str::to_owned).collect();
+        assert!(
+            why_refused(&plan).contains("--groups"),
+            "{:?}",
+            plan.shim_args
+        );
+    }
+    // And its own user and group.
+    for ids in [None, Some("0:0"), Some("61001:61001")] {
+        let mut plan = both.clone();
+        let at = plan.shim_args.iter().position(|a| a == "--as").unwrap();
+        match ids {
+            Some(ids) => plan.shim_args[at + 1] = ids.to_owned(),
+            None => drop(plan.shim_args.drain(at..at + 2)),
+        }
+        assert!(why_refused(&plan).contains("--as"), "{ids:?}");
+    }
+    let mut none = plan(Role::Instance);
+    none.shim_args.splice(1..1, ["--groups".into(), "0".into()]);
+    assert!(why_refused(&none).contains("--groups"));
+}
+
+/// The container that the runtime made has the plan's groups, no other,
+/// and the plan's mask. Mutations caught: `groups` left out of the
+/// comparison; the mask compared with a fixed value; the mask of `/mnt`
+/// not looked for.
+#[test]
+fn a_container_with_another_group_is_drift() {
+    let info = recorded_info();
+    let mut plan = plan_of("inspect");
+    mount_volume(&mut plan, VolumeId::new(), "/mnt/b", false, 61_005);
+    mount_volume(&mut plan, VolumeId::new(), "/mnt/a", true, 61_001);
+    let recorded = recorded_body("inspect");
+    let id = recorded["Id"].as_str().unwrap().to_owned();
+    let answer = assumed_inspect::assumed_inspect(&recorded, &body(&plan), &id);
+    let found = |change: Change| {
+        let mut answer = answer.clone();
+        change(&mut answer);
+        differs(&answer, &info, &plan, "inspect")
+    };
+    let none = Vec::<&str>::new();
+    assert_eq!(found(Box::new(|_| ())), none);
+    // In another order they are the same groups.
+    let groups = |list: Value| set("/HostConfig/GroupAdd", list);
+    assert_eq!(found(groups(json!(["61005", "61001"]))), none);
+    for other in [
+        json!(["61001", "61005", "61002"]),
+        json!(["61001", "61005", "61005"]),
+        json!(["61001"]),
+        json!([]),
+        json!(["61001", "video"]),
+        Value::Null,
+    ] {
+        assert_eq!(found(groups(other.clone())), ["the groups"], "{other}");
+    }
+    for mask in ["0022", "0077"] {
+        assert_eq!(found(set("/Config/Umask", json!(mask))), ["the umask"]);
+    }
+    let unmasked: Change = Box::new(|b| {
+        b["HostConfig"]["Tmpfs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("/mnt");
+    });
+    assert_eq!(found(unmasked), ["the memory-backed mounts"]);
+    let writable: Change = Box::new(|b| {
+        for mount in b["Mounts"].as_array_mut().unwrap() {
+            mount["RW"] = json!(true);
+        }
+    });
+    assert_eq!(found(writable), ["the mounts"]);
+
+    // A container without volumes: no group, however the answer says so.
+    let plain = plan_of("inspect");
+    for (said, wanted) in [
+        (json!([]), none.clone()),
+        (Value::Null, none.clone()),
+        (json!(["61001"]), vec!["the groups"]),
+    ] {
+        let mut answer = recorded.clone();
+        answer["HostConfig"]["GroupAdd"] = said;
+        assert_eq!(differs(&answer, &info, &plain, "inspect"), wanted);
     }
 }

@@ -1287,12 +1287,12 @@ pub fn remove_within(parent: BorrowedFd<'_>, name: &OsStr, bound: Bound) -> io::
             names::show(bytes)
         )));
     }
-    let mut moved = 0u64;
+    let mut moves = Moves::default();
     let mut bound = bound;
     // Emptied, then removed; what was added meanwhile is emptied again,
     // within the same bound (C122(6)).
     loop {
-        empty(top.as_fd(), top.as_fd(), device, 0, &mut moved, &mut bound)?;
+        empty(top.as_fd(), top.as_fd(), device, 0, &mut moves, &mut bound)?;
         match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
             Ok(()) | Err(Errno::NOENT) => return Ok(()),
             Err(Errno::NOTEMPTY | Errno::EXIST) => continue,
@@ -1309,15 +1309,17 @@ pub fn empty_dir(dir: BorrowedFd<'_>) -> io::Result<()> {
 /// [`empty_dir`], giving up at `bound`.
 pub fn empty_dir_within(dir: BorrowedFd<'_>, bound: Bound) -> io::Result<()> {
     let device = rustix::fs::fstat(dir)?.st_dev;
-    let mut moved = 0u64;
     let mut bound = bound;
-    empty(dir, dir, device, 0, &mut moved, &mut bound)
+    empty(dir, dir, device, 0, &mut Moves::default(), &mut bound)
 }
 
 /// How many names are read from a directory in one pass of a removal.
 const BATCH: usize = 4096;
 
-fn batch(dir: BorrowedFd<'_>) -> io::Result<Vec<OsString>> {
+/// The most that is read when none of the first could be removed.
+const WIDEST_BATCH: usize = 64 * BATCH;
+
+fn batch(dir: BorrowedFd<'_>, most: usize) -> io::Result<Vec<OsString>> {
     let mut out = Vec::new();
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
@@ -1326,11 +1328,22 @@ fn batch(dir: BorrowedFd<'_>) -> io::Result<Vec<OsString>> {
             continue;
         }
         out.push(OsString::from_vec(name.to_vec()));
-        if out.len() >= BATCH {
+        if out.len() >= most {
             break;
         }
     }
     Ok(out)
+}
+
+/// What a removal keeps of the directories it moves to the top.
+#[derive(Default)]
+struct Moves {
+    /// How many names were removed or moved, in the whole tree.
+    done: u64,
+    /// Why the last one that could not be moved was not, in this pass over
+    /// the whole tree: a quota that is used up, for example. The rest is
+    /// removed first, which may be what makes room.
+    refused: Option<io::Error>,
 }
 
 /// The algorithm of the helper's `files::remove_tree`, which this
@@ -1341,21 +1354,26 @@ fn empty(
     top: BorrowedFd<'_>,
     device: u64,
     depth: usize,
-    moved: &mut u64,
+    moves: &mut Moves,
     bound: &mut Bound,
 ) -> io::Result<()> {
     // Passes in a row that removed nothing: a tree that something keeps
     // filling is given up on.
     let mut stalled = 0;
     let mut passes = 0u64;
+    let mut most = BATCH;
     bound.enter()?;
     loop {
         bound.take(passes)?;
         passes += 1;
-        let names = batch(dir)?;
+        if depth == 0 {
+            moves.refused = None;
+        }
+        let names = batch(dir, most)?;
         if names.is_empty() {
             return Ok(());
         }
+        let before = moves.done;
         let mut progress = false;
         for name in &names {
             let bytes = names::os(name);
@@ -1366,7 +1384,7 @@ fn empty(
             };
             if file_type(&stat) != FileType::Directory {
                 match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
-                    Ok(()) => progress = true,
+                    Ok(()) => (progress, moves.done) = (true, moves.done + 1),
                     // Gone, or swapped for a directory: the next pass.
                     Err(Errno::NOENT | Errno::ISDIR) => {}
                     Err(e) => return Err(failed("remove", bytes, e)),
@@ -1376,6 +1394,7 @@ fn empty(
             match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
                 Ok(()) => {
                     progress = true;
+                    moves.done += 1;
                     continue;
                 }
                 Err(Errno::NOENT | Errno::NOTDIR) => continue,
@@ -1389,8 +1408,11 @@ fn empty(
                 )));
             }
             if depth >= MAX_REMOVE_DEPTH {
-                move_to_top(dir, name, top, moved)?;
-                progress = true;
+                match move_to_top(dir, name, top) {
+                    Ok(()) => (progress, moves.done) = (true, moves.done + 1),
+                    // The other names first.
+                    Err(e) => moves.refused = Some(e),
+                }
                 continue;
             }
             let child = match rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()) {
@@ -1405,16 +1427,27 @@ fn empty(
                     names::show(bytes)
                 )));
             }
-            empty(child.as_fd(), top, device, depth + 1, moved, bound)?;
+            empty(child.as_fd(), top, device, depth + 1, moves, bound)?;
             match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
-                Ok(()) => progress = true,
+                Ok(()) => (progress, moves.done) = (true, moves.done + 1),
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::NOTEMPTY | Errno::EXIST) => {}
                 Err(e) => return Err(failed("remove the directory", bytes, e)),
             }
         }
         if progress {
             stalled = 0;
+        } else if moves.refused.is_some() && names.len() >= most && most < WIDEST_BATCH {
+            // None of these: there are others.
+            most *= 4;
+        } else if moves.refused.is_some() && depth > 0 {
+            // The rest of the tree first; the top then comes here again.
+            return Ok(());
         } else {
+            if moves.done == before
+                && let Some(e) = moves.refused.take()
+            {
+                return Err(e);
+            }
             stalled += 1;
             if stalled > 8 {
                 return Err(Bound::given_up(
@@ -1425,18 +1458,14 @@ fn empty(
     }
 }
 
-fn move_to_top(
-    dir: BorrowedFd<'_>,
-    name: &OsStr,
-    top: BorrowedFd<'_>,
-    moved: &mut u64,
-) -> io::Result<()> {
-    for _ in 0..1024 {
-        *moved += 1;
-        let fresh = format!(".openseat-removing-{moved}");
-        match rustix::fs::renameat(dir, name, top, fresh.as_str()) {
+/// Moves the directory `name` of `dir` to the top. A program that wrote the
+/// tree may have made any name there before, so the new one is not to be
+/// known.
+fn move_to_top(dir: BorrowedFd<'_>, name: &OsStr, top: BorrowedFd<'_>) -> io::Result<()> {
+    for _ in 0..16 {
+        match rustix::fs::renameat(dir, name, top, removing_name().as_str()) {
             Ok(()) | Err(Errno::NOENT) => return Ok(()),
-            // The fresh name is taken: the next one.
+            // The new name is taken: another.
             Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR | Errno::ISDIR) => {}
             Err(e) => return Err(failed("move the directory", names::os(name), e)),
         }
@@ -1445,4 +1474,13 @@ fn move_to_top(
         "`{}` cannot be moved up to be removed",
         names::show(names::os(name))
     )))
+}
+
+/// A name that nobody can know before, for what a removal moves to the top
+/// of its tree. The keys of a [`RandomState`](std::hash::RandomState) come
+/// from the kernel's random numbers.
+pub fn removing_name() -> String {
+    use std::hash::BuildHasher;
+    let number = std::hash::RandomState::new().hash_one(0);
+    format!(".openseat-removing-{number:016x}")
 }

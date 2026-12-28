@@ -52,11 +52,16 @@ pub(crate) async fn check_volumes(
         crate::config::layout(config).database(),
     );
     let sqlite = config.database.kind == openseat_types::config::DatabaseKind::Sqlite;
-    let looked = crate::shared::once({
-        let dir = dir.clone();
-        move || look(&dir, &data, sqlite.then_some(database.as_path()))
-    })
-    .await;
+    // Each file system in its own threads: one that stands still says
+    // nothing of the other.
+    let on_data = crate::shared::once({
+        let data = data.clone();
+        move || look_at_data(&data, sqlite.then_some(database.as_path()))
+    });
+    let at_volumes = openseat_types::shared::volumes::look(move || Ok(look(&dir, &data)));
+    let (on_data, at_volumes) = tokio::join!(on_data, at_volumes);
+    // The report says elsewhere when the data directory does not answer.
+    let looked = at_volumes.map(|found| found.beside(on_data.unwrap_or_default()));
     match looked {
         Err(_) => problem(
             out,
@@ -160,6 +165,36 @@ struct Looked {
     /// database's file.
     with_data: bool,
     with_database: bool,
+    /// The device of the directory, or of where it will be.
+    device: Option<u64>,
+}
+
+/// What the volumes' directory is compared with.
+#[derive(Clone, Debug, Default)]
+struct DataLooked {
+    mount: Option<MountFacts>,
+    device: Option<u64>,
+    database_device: Option<u64>,
+}
+
+impl Looked {
+    fn beside(self, data: DataLooked) -> Self {
+        let same = |device: Option<u64>| device.is_some() && device == self.device;
+        Self {
+            with_data: same(data.device),
+            with_database: same(data.database_device),
+            data_mount: data.mount,
+            ..self
+        }
+    }
+}
+
+fn look_at_data(data: &Path, database: Option<&Path>) -> DataLooked {
+    DataLooked {
+        mount: crate::mounts::of(data),
+        device: device_of(data),
+        database_device: database.and_then(device_of),
+    }
 }
 
 /// The device of the path, or of the nearest directory above it that is
@@ -191,11 +226,11 @@ fn first_link(path: &Path, data: &Path) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
-fn look(dir: &Path, data: &Path, database: Option<&Path>) -> Looked {
+fn look(dir: &Path, data: &Path) -> Looked {
     let mut found = Looked {
         link: first_link(dir, data),
         mount: crate::mounts::of(dir),
-        data_mount: crate::mounts::of(data),
+        device: device_of(dir),
         ..Looked::default()
     };
     match std::fs::metadata(dir) {
@@ -206,10 +241,6 @@ fn look(dir: &Path, data: &Path, database: Option<&Path>) -> Looked {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => found.failed = Some(e.to_string()),
     }
-    let device = device_of(dir);
-    found.with_data = device.is_some() && device == device_of(data);
-    found.with_database =
-        database.is_some_and(|path| device.is_some() && device == device_of(path));
     found
 }
 

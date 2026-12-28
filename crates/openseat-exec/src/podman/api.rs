@@ -1444,6 +1444,9 @@ pub struct HostConfig {
     pub cpu_period: Option<u64>,
     #[serde(rename = "OomScoreAdj", default)]
     pub oom_score_adj: Option<i64>,
+    /// The groups besides the user's own, as the body gave them.
+    #[serde(rename = "GroupAdd", default)]
+    pub group_add: Option<Vec<String>>,
     /// `null` when there is none.
     #[serde(rename = "Ulimits", default)]
     pub ulimits: Option<Vec<Ulimit>>,

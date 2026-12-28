@@ -7,7 +7,7 @@ mod common;
 mod galaxy_world;
 
 use galaxy_world::{ANALYTICS, Answer, Hub, MINUTE, world_on, world_with};
-use openseat_exec::VolumeSupport;
+use openseat_exec::backend::VolumeSupport;
 use openseat_exec::fake::FakeBackend;
 use openseat_store::model::{
     HostMark, JoinRule, NewMember, NodeId, Principal as Member, Release, Space,
@@ -619,11 +619,9 @@ async fn only_an_administrator_is_told_a_path_of_the_host() {
         let made = hub.post(who, VOLUMES, body_of("second")).await;
         [counted, made]
     };
-    fake.set_volume_support(VolumeSupport {
-        volumes: false,
-        reason: Some(format!("`{HOST}` is on no file system for volumes")),
-        ..VolumeSupport::default()
-    });
+    fake.set_volume_support(VolumeSupport::none(format!(
+        "`{HOST}` is on no file system for volumes"
+    )));
     let (told, owner) = (ask("adm").await, ask("gown").await);
     for (told, owner) in told.iter().zip(&owner) {
         assert!(!told.status.is_success());
