@@ -268,7 +268,7 @@ async fn to_postgres(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<
     .await;
     // The lock and the lease are given up once the marker is final, or
     // once nothing was committed (C59(1)).
-    holding.release().await;
+    holding.release(false).await;
     target.close().await;
     if !export.finish().await.unwrap_or(false) {
         tracing::warn!("the SQLite files differ from those read when the copy began");
@@ -613,7 +613,7 @@ async fn to_sqlite(from: &HubConfig, to: &HubConfig, seams: &Seams) -> Result<St
     }
     // Given up once the marker is gone, or once nothing was put in place
     // (C59(1)).
-    holding.release().await;
+    holding.release(false).await;
     source.close().await;
     target.release();
     let keys = keys_said(from, to);

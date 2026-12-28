@@ -313,7 +313,7 @@ async fn init_admin(config: ConfigArg, username: &str, email: Option<&str>) -> R
     })?;
     let made = app.auth.init_admin(username, email).await;
     app.events.flush().await;
-    app.holding.release().await;
+    app.holding.release(false).await;
     app.store.close().await;
     let made = made.map_err(|e| e.message)?;
     eprintln!(

@@ -485,10 +485,7 @@ pub enum StartCase {
 /// ([`host_mark`]). The process number is not looked at: it proves
 /// nothing.
 fn proven(member: &Member, mark: &HostMark) -> bool {
-    !mark.boot_id.is_empty()
-        && member.host.boot_id == mark.boot_id
-        && member.host.lock_dev == mark.lock_dev
-        && member.host.lock_ino == mark.lock_ino
+    member.host.is_same_host(mark)
 }
 
 /// The case of a start, from the rows of the node's name, this host's
@@ -997,8 +994,9 @@ impl Membership {
             Err(refusal) => {
                 // The row this start made is ended again, so that the
                 // next start is not kept out by it; a store that is away
-                // leaves the row to time out.
-                if let Err(e) = hold.leave(false).await {
+                // leaves the row to time out. What the member before it
+                // left has not been adopted, and may run.
+                if let Err(e) = hold.leave(true).await {
                     tracing::warn!(
                         "the member of this start could not be ended after the refusal: {e}"
                     );
