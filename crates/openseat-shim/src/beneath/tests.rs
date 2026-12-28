@@ -161,7 +161,8 @@ fn only_what_was_asked_for_is_opened_and_never_a_pipe_a_socket_or_a_device() {
 #[test]
 fn a_name_swapped_after_the_look_does_not_change_what_is_opened() {
     let t = tree();
-    let put: [(&str, fn(&Tree)); 5] = [
+    type Put = fn(&Tree);
+    let put: [(&str, Put); 5] = [
         ("a link", |t| {
             symlink(t.base.join("outside/canary"), t.top.join("file")).unwrap();
         }),
