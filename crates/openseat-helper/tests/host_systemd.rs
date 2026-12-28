@@ -11,13 +11,14 @@
 //! and talks to systemd over the system bus exactly as the installed one
 //! does. Units are real transient units.
 
-use openseat_helper::files::Owner;
+use openseat_helper::files::{self, Owner};
 use openseat_helper::host::{self, Accounts};
 use openseat_helper::log::{Log, Record};
 use openseat_helper::probe;
 use openseat_helper::request::{Caller, Helper, Policy};
 use openseat_helper::systemd::Bus;
 use openseat_helper::unit::Host;
+use openseat_helper::volumes::{OWN_INODES, PodmanEntry};
 use openseat_types::config::{HubConfig, Protection};
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, ProbeOutcome,
@@ -40,6 +41,8 @@ const HUB: Owner = Owner {
     uid: 60001,
     gid: 60001,
 };
+/// The host's id of container id 1 of a world's `podman` entry.
+const SUBORDINATE: u32 = 1_500_000_000;
 const SECRET: &str = "s3cret-value-that-must-not-leak";
 
 fn should_run() -> bool {
@@ -240,6 +243,24 @@ impl World {
         )
         .unwrap();
         policy.uid_range = (first_id, last_id);
+        // Projects and a `podman` entry of the world's own. Nothing runs as
+        // these ids but what a test starts, so they need no account.
+        policy.project_ids = Some((name_id + 400_000, name_id + 400_009));
+        policy.podman_backends = vec![PodmanEntry {
+            name: "containers".into(),
+            runtime_user: "runtime".into(),
+            other_ids: [(10_000, 60_000), (9000, 9999)],
+            volume_gids: Some((61_000, 61_999)),
+        }];
+        policy.passwd = dir.path().join("passwd");
+        policy.subgid = dir.path().join("subgid");
+        let runtime = name_id + 400_010;
+        std::fs::write(
+            &policy.passwd,
+            format!("runtime:x:{runtime}:{runtime}::/:\n"),
+        )
+        .unwrap();
+        std::fs::write(&policy.subgid, format!("runtime:{SUBORDINATE}:65536\n")).unwrap();
         let (log, records) = Log::memory();
         let bus = Bus::connect(prefix.clone()).expect("the system bus of a host with systemd");
         Self {
@@ -2038,6 +2059,201 @@ fn a_volume_bind_swapped_before_the_start_is_refused() {
     );
 }
 
+/// The helper opens the directories of volumes in its own unit, whose
+/// settings take some calls away (`RestrictSUIDSGID=yes`: `openat2`). This
+/// test runs itself in a unit with the settings of the packaged one that
+/// concern calls, capabilities and `/proc`.
+#[test]
+fn the_directories_of_volumes_open_in_the_helpers_unit() {
+    const PLACE: &str = "OPENSEAT_TEST_OPEN_IN";
+    if let Some(place) = std::env::var_os(PLACE) {
+        let root = files::open_root(Path::new(&place)).unwrap();
+        assert_eq!(
+            rustix::fs::openat2(
+                &root,
+                "volume",
+                rustix::fs::OFlags::PATH,
+                rustix::fs::Mode::empty(),
+                rustix::fs::ResolveFlags::empty(),
+            )
+            .unwrap_err(),
+            rustix::io::Errno::NOSYS,
+            "this unit is not like the helper's"
+        );
+        let dir = files::open_dir_here(&root, "volume".as_ref())
+            .unwrap()
+            .unwrap();
+        assert!(!files::is_empty(&dir).unwrap());
+        assert!(
+            files::open_dir_here(files::open_root(Path::new("/")).unwrap(), "proc".as_ref())
+                .unwrap()
+                .is_none()
+        );
+        return;
+    }
+    if !should_run() {
+        return;
+    }
+    let packaged = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/openseat-helper.service"
+    );
+    let packaged = std::fs::read_to_string(packaged).unwrap();
+    let settings: Vec<String> = packaged
+        .lines()
+        .filter(|line| {
+            [
+                "Restrict",
+                "SystemCall",
+                "ProtectKernel",
+                "ProtectProc",
+                "ProcSubset",
+                "CapabilityBoundingSet",
+                "NoNewPrivileges",
+            ]
+            .iter()
+            .any(|start| line.starts_with(start))
+        })
+        .map(|line| format!("--property={line}"))
+        .collect();
+    assert!(settings.iter().any(|s| s.ends_with("RestrictSUIDSGID=yes")));
+    let place = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(place.path().join("volume/inside")).unwrap();
+    let output = std::process::Command::new("systemd-run")
+        .args(["--quiet", "--wait", "--pipe", "--collect"])
+        .args(&settings)
+        .arg(format!("--setenv={PLACE}={}", place.path().display()))
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "the_directories_of_volumes_open_in_the_helpers_unit",
+            "--nocapture",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("systemd-run");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// DL-17: the helper limits a volume that the maintenance container made,
+/// and changes neither its owner nor its mode. Whether the file system
+/// enforces it shows only where `/var/tmp` is on XFS or ext4 with
+/// `prjquota`; elsewhere the helper must say that there is no quota.
+#[test]
+fn a_podman_volume_gets_a_quota_that_holds() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(61_000, None, Vec::new());
+    let runtime = 61_000 + 400_010;
+    let group = SUBORDINATE + 60_999;
+    let id = VolumeId::new();
+    let volumes = world.data.join("volumes");
+    let around = volumes.join("podman/containers");
+    let dir = around.join(id.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::chown(&volumes, Some(HUB.uid), Some(HUB.gid)).unwrap();
+    std::os::unix::fs::chown(&around, Some(runtime), Some(runtime)).unwrap();
+    std::os::unix::fs::chown(&dir, Some(runtime), Some(group)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).unwrap();
+    let limit = |mib: u64| Operation::VolumeQuota {
+        backend: "containers".into(),
+        volume_id: id,
+        quota_bytes: mib << 20,
+    };
+    let first = world.call(limit(8));
+    let is_untouched = || {
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+            (runtime, group, 0o2770)
+        );
+    };
+    is_untouched();
+    match first {
+        Outcome::Ok { reply } => assert_eq!(reply, Reply::Done),
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::VolumeQuotaUnavailable, "{message}");
+            // Only for want of what the host has not, not for a failure.
+            assert!(
+                ["project quotas", "install the package", "no device"]
+                    .iter()
+                    .any(|word| message.contains(word))
+                    && !message.contains("the quota cannot be set"),
+                "{message}"
+            );
+            eprintln!("SKIPPED: a quota on a `podman` volume was not enforced here: {message}");
+            return;
+        }
+    }
+    // What an empty directory with a project counts, by the file system's own
+    // report: the steps stand on this number.
+    let counted = |project: u32| {
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{program}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let source = run(
+            "findmnt",
+            &["-n", "-o", "SOURCE", "-T", dir.to_str().unwrap()],
+        );
+        // A mount of a part of the file system has that part behind it.
+        let source = source.trim().split('[').next().unwrap();
+        let report = run(
+            "/usr/sbin/repquota",
+            &["-P", "-n", "-v", "-p", "-O", "csv", source],
+        );
+        let line = report
+            .lines()
+            .find(|line| line.starts_with(&format!("#{project},")))
+            .unwrap_or_else(|| panic!("project {project} is not in {report}"));
+        eprintln!("an empty volume: {line}");
+        line.split(',').nth(7).unwrap().parse::<u64>().unwrap()
+    };
+    assert_eq!(counted(61_000 + 400_000), OWN_INODES);
+    // As the runtime user: root is above every quota. The directories
+    // above are closed to it, so the shell gets the volume as its own.
+    let written = |name: &str, mib: u64| {
+        let status = std::process::Command::new("setpriv")
+            .args(["--reuid", &runtime.to_string()])
+            .args(["--regid", &group.to_string(), "--clear-groups"])
+            .args(["dd", "if=/dev/zero", "bs=1M", "conv=fsync"])
+            .args([format!("of={name}"), format!("count={mib}")])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        status.success()
+    };
+    assert!(written("small", 4));
+    assert!(!written("large", 8), "a write past the quota was done");
+    std::fs::remove_file(dir.join("large")).unwrap();
+    // Set again, with files in it: the new limit counts.
+    world.done(limit(32));
+    assert!(written("large", 8));
+    is_untouched();
+    // A volume of the other kind gets another project.
+    let other = VolumeId::new();
+    world.volumes.borrow_mut().push(other);
+    let Reply::Volume { project_id, .. } = world.done(Operation::VolumeCreate {
+        volume_id: other,
+        quota_bytes: 1 << 20,
+        hard: true,
+    }) else {
+        panic!("a volume was made")
+    };
+    assert_eq!(project_id, Some(61_000 + 400_001));
+    assert_eq!(counted(61_000 + 400_001), OWN_INODES);
+}
+
 /// GX-25: a volume mounted read-only is so for the unit, whatever the
 /// unit tries; the same volume mounted to be written in another unit is
 /// shared, by the group alone.
@@ -3729,8 +3945,7 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
 /// [5.2d3, C75] An instance's unit is given the same moving deadline as
 /// a run's and is stopped at it: a timer for the unit, then the unit gone
 /// within a second or two of the deadline. The program makes no mark, as an
-/// instance has no result directory. Written without a booted host and not
-/// run.
+/// instance has no result directory.
 #[test]
 fn an_instance_is_stopped_at_its_moving_deadline() {
     if !should_run() {
@@ -3816,11 +4031,20 @@ fn a_run_that_ends_by_itself_between_the_mark_and_the_stop_keeps_its_own_end() {
 /// one leaves two. The next arming leaves one, the newest.
 #[test]
 fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_timer_is_left() {
-    use openseat_helper::deadline::{SystemdTimers, TimerHost, TimerPlan};
+    use openseat_helper::deadline::{Armed, Budget, SystemdTimers, TimerHost, TimerPlan};
     /// The service manager's timers, with a helper that is killed before
     /// it stops the earlier timers.
     struct Killed;
     impl TimerHost for Killed {
+        fn manager_start(&self, budget: &Budget) -> Result<Duration, String> {
+            SystemdTimers.manager_start(budget)
+        }
+        fn armed(&self, plan: &TimerPlan, budget: &Budget) -> Result<Armed, String> {
+            SystemdTimers.armed(plan, budget)
+        }
+        fn discard(&self, unit: &str) {
+            SystemdTimers.discard(unit);
+        }
         fn timer_now(&self) -> Duration {
             SystemdTimers.timer_now()
         }
@@ -3996,4 +4220,104 @@ fn two_namespaces_with_overlapping_ranges_share_no_unit_and_no_user() {
         unit: unit_two,
         grace_ms: 0,
     });
+}
+
+/// Set for the part of the test below that runs in the packaged sandbox.
+const IN_PACKAGED_SANDBOX: &str = "OPENSEAT_TEST_IN_PACKAGED_SANDBOX";
+
+/// The other tests of a hand-over run the helper in this process, which has
+/// no sandbox of its own, and `scripts/host-tests.sh` starts its helpers as
+/// plain root units. The installed helper has what its unit file says, with
+/// the answer systemd gives to `openat2` under `RestrictSUIDSGID=yes`. So
+/// this test hands a document's output over in a unit with every setting of
+/// the packaged file that restricts it.
+#[test]
+fn an_output_is_handed_over_in_the_sandbox_of_the_packaged_helper() {
+    use openseat_helper::output;
+    if !should_run() {
+        return;
+    }
+    let name = std::ffi::OsStr::new("output");
+    if std::env::var_os(IN_PACKAGED_SANDBOX).is_some() {
+        // The sandbox is there: this is what the other tests do not have.
+        let asked = rustix::fs::openat2(
+            rustix::fs::CWD,
+            "/",
+            rustix::fs::OFlags::PATH,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::empty(),
+        );
+        assert_eq!(asked.unwrap_err(), rustix::io::Errno::NOSYS);
+        // The unit's own `/tmp`.
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join(name);
+        std::fs::create_dir_all(top.join("report_files")).unwrap();
+        std::fs::write(top.join("report.html"), "<p>page</p>").unwrap();
+        std::fs::write(top.join("report_files/style.css"), "p{}").unwrap();
+        let from = Owner {
+            uid: 60901,
+            gid: 60901,
+        };
+        chown_tree(&top, from);
+        let parent = std::fs::File::open(dir.path()).unwrap();
+        let limits = output::OutputLimits {
+            files: 100,
+            bytes: 1_000_000,
+        };
+        let counted = output::hand_over(&parent, name, from.uid, HUB, limits).unwrap();
+        assert_eq!((counted.files, counted.directories), (2, 1));
+        for file in ["report.html", "report_files/style.css"] {
+            let meta = std::fs::metadata(top.join(file)).unwrap();
+            assert_eq!((meta.uid(), meta.mode() & 0o7777), (HUB.uid, 0o400));
+        }
+        // And what is hostile is refused there too.
+        let next = dir.path().join("next");
+        std::fs::create_dir(&next).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", next.join("passwd")).unwrap();
+        chown_tree(&next, from);
+        let refused = output::hand_over(&parent, "next".as_ref(), from.uid, HUB, limits);
+        assert!(
+            matches!(&refused, Err(output::OutputError::Refused(why)) if why.contains("a symbolic link")),
+            "{refused:?}"
+        );
+        return;
+    }
+
+    // Where the unit can see it: not in a home directory.
+    let place = tempfile::Builder::new()
+        .prefix("openseat-host-test-")
+        .tempdir_in("/var/lib")
+        .unwrap();
+    let program = place.path().join("test");
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let packaged = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging");
+    let packaged = std::fs::read_to_string(packaged.join("openseat-helper.service")).unwrap();
+    let settings: Vec<&str> = packaged
+        .lines()
+        .filter(|line| {
+            let restricts = ["Protect", "Private", "Restrict", "SystemCall"];
+            restricts.iter().any(|key| line.starts_with(key))
+                || line.starts_with("CapabilityBoundingSet=")
+                || line.starts_with("NoNewPrivileges=")
+                || line.starts_with("LockPersonality=")
+                || line.starts_with("MemoryDenyWriteExecute=")
+        })
+        .collect();
+    assert!(settings.contains(&"RestrictSUIDSGID=yes"), "{settings:?}");
+    let ran = std::process::Command::new("systemd-run")
+        .args(["--quiet", "--wait", "--pipe", "--collect"])
+        .args(settings.iter().map(|line| format!("--property={line}")))
+        .arg(format!("--setenv={IN_PACKAGED_SANDBOX}=1"))
+        .arg(&program)
+        .args(["--exact", "--nocapture"])
+        .arg("an_output_is_handed_over_in_the_sandbox_of_the_packaged_helper")
+        .output()
+        .unwrap();
+    let said =
+        String::from_utf8_lossy(&ran.stdout).into_owned() + &String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{said}");
+    assert!(
+        said.contains("1 passed"),
+        "the part in the unit ran: {said}"
+    );
 }

@@ -2828,6 +2828,7 @@ dependencies = [
  "rcgen",
  "rustix",
  "rustls",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2986,9 +2987,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "openseat-dispatch",
+ "openseat-shim",
  "openseat-telemetry",
  "openseat-types",
  "rustix",
+ "seccompiler",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -3017,6 +3020,7 @@ version = "0.1.0"
 dependencies = [
  "nix 0.32.0",
  "rustix",
+ "seccompiler",
  "tempfile",
 ]
 

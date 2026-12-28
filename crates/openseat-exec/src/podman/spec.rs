@@ -94,12 +94,52 @@
 //! empty, read-only memory file system ([`root_mask`], C116(1)): a link
 //! the image holds below a root is then hidden before any bind beneath it
 //! is made. A link at a root's own place or at one of its parents is not.
+//!
+//! # Volumes (GX-27)
+//!
+//! A volume of a galaxy is the one mount whose target is not its source:
+//! `<volumes_dir>/podman/<backend>/<volume>` on the host is at
+//! `/mnt/<name>` in an instance or a run. Its rule is stricter instead:
+//! the source is computed here, from the id of a volume of the plan
+//! ([`Volumes`]) and the directory of the entry's volumes, and compared
+//! whole; the target is the one of that id, checked by the rule of the
+//! types crate; the mount is as writable as the plan says; and nothing else
+//! is ever mounted at or under [`VOLUMES_MOUNT`]. The directory of the
+//! volumes and every directory above it belong to root or to the runtime
+//! user, so no content can put a link into the path.
+//!
+//! A container with volumes has [`VOLUMES_MOUNT`] covered by a mask as the
+//! roots are, before a volume is mounted beneath it: what the image holds
+//! there, a link or a file at the volume's place too, is hidden, and the
+//! volume lands where the plan says. As for the roots, a link that the
+//! image has in place of `/mnt` itself is followed within the image's root.
+//! The mask then covers the directory that the link names, which the
+//! programs of the image may need, and the volume is in it: with a link to
+//! `/run`, `/mnt/shared` is `/run/shared`. Nothing outside the container is
+//! reached. That the volume does not then lie over the Hub's own things,
+//! whose directories have `openseat` in their names or are named `shim`, is
+//! the rule of the types crate: no component of a target is one of these
+//! names.
+//!
+//! Such a container has the groups of its volumes besides its own
+//! (`groups`), as numbers, and never one of the image's `/etc/group`:
+//! the user is written as `<uid>:<gid>`, with which Podman looks up no
+//! group of a user. It does look for a line of that file whose *name* is
+//! the number asked for, and would then give the group of that line; so
+//! the shim compares the groups that it has with those of the plan before
+//! it starts anything (its `--groups`, which [`check`] requires), and its
+//! user and group too (`--as`).
+//!
+//! A container without volumes has exactly the body that it had before
+//! there were volumes.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use openseat_types::id::VolumeId;
+use openseat_types::spec::VolumeMount;
 use serde_json::{Map, Value, json};
 
 /// Where the package installs the shim, and where every container sees it.
@@ -116,6 +156,13 @@ pub const DATA_ROOT: &str = "/var/lib/openseat-podman";
 /// The kind's tree of runtime directories (C89): `i`, `h` and `b` under
 /// it. The same as 4.3-E's `RUN_ROOT`.
 pub const RUN_ROOT: &str = "/run/openseat-ctr";
+
+/// Where a maintenance container sees the directory of the entry's volumes:
+/// under a masked root, whatever the directory's place on the host is.
+pub const VOLUMES_DIR: &str = "/var/lib/openseat-podman/volumes";
+
+/// The directory every volume is mounted beneath in an instance or a run.
+pub const VOLUMES_MOUNT: &str = "/mnt";
 
 /// The address pasta forwards DNS from, as on the `systemd` kind (C92).
 pub const DNS_ADDRESS: &str = "169.254.1.1";
@@ -205,10 +252,9 @@ pub const MAKER_LABEL: &str = "openseat.maker";
 //     [`MAX_IMAGE_LABEL_BYTES`], 16 KiB, as [`labels_len`] counts them
 //     (C113(4); the image is refused when it is admitted, `api::check_image`);
 // *   the destinations of its mounts: the plan's mounts take at most 8 KiB
-//     for sources and targets together, and a target equals its source, so
-//     at most 4 KiB; the shim, `/tmp`, the two roots' masks of a
-//     maintenance container ([`ROOTS`]) and the commas add less than 200
-//     bytes;
+//     for sources and targets together, and the targets alone at most
+//     4 KiB; the shim, `/tmp`, the masks ([`ROOTS`], [`VOLUMES_MOUNT`])
+//     and the commas add less than 200 bytes;
 // *   the fields of fixed size or bounded by the runtime (the ids, the name
 //     of at most 253 bytes, the image's name, the state, the times): 560
 //     bytes in the recorded answer, counted as 2 KiB with the 200 above.
@@ -240,6 +286,8 @@ pub const MAX_LABEL_BYTES: usize = 4 * 1024;
 pub const MAX_ENV_BYTES: usize = 4 * 1024;
 /// The plan's mounts: every source and target, as JSON strings.
 pub const MAX_MOUNT_BYTES: usize = 8 * 1024;
+/// The targets of the plan's mounts alone, as JSON strings.
+pub const MAX_TARGET_BYTES: usize = MAX_MOUNT_BYTES / 2;
 /// The whole body, as the Hub sends it.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 /// An image's labels, as [`labels_len`] counts them (C113(4)).
@@ -261,7 +309,7 @@ const _: () = assert!(
         + MAX_LABEL_BYTES
         + LABEL_PUNCTUATION
         + MAX_IMAGE_LABEL_BYTES
-        + MAX_MOUNT_BYTES / 2
+        + MAX_TARGET_BYTES
         + 2 * 1024
         <= MAX_LISTED_BYTES
 );
@@ -275,13 +323,17 @@ const _: () = assert!(
         + MAX_ENV_BYTES
         + MAX_PATH
         + 2 * MAX_MOUNT_BYTES
-        + 2 * (MAX_MOUNTS + 2 + ROOTS.len()) * INSPECT_MOUNT_FIXED
+        + 2 * (MAX_MOUNTS + 3 + ROOTS.len()) * INSPECT_MOUNT_FIXED
         + 64 * 1024
         <= MAX_INSPECTED_BYTES
 );
 const _: () = assert!(MAX_INSPECTED_BYTES <= super::api::MAX_BODY);
 
-/// The fields a create body holds: every one of them, and no other.
+/// The field that only the body of a container with volumes holds.
+pub const VOLUME_FIELDS: &[&str] = &["groups"];
+
+/// The fields a create body holds: every one of them, and no other but
+/// [`VOLUME_FIELDS`].
 pub const FIELDS: &[&str] = &[
     "name",
     "image",
@@ -403,12 +455,78 @@ pub struct ImageEnv {
 }
 
 /// One bind mount. The target must equal the source (§3 "Paths": each
-/// mount is at the same path inside as outside).
+/// mount is at the same path inside as outside), but for a volume's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
     pub source: PathBuf,
     pub target: PathBuf,
     pub writable: bool,
+}
+
+/// A volume of the plan: the one mount whose target is not its source
+/// (GX-27).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedVolume {
+    pub id: VolumeId,
+    /// `/mnt/<name>`.
+    pub target: PathBuf,
+    pub read_only: bool,
+    /// The container-side id of the volume's group.
+    pub group: u32,
+}
+
+/// The volumes of a plan. Empty for a container that has none; for
+/// maintenance on volumes, only `root` is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Volumes {
+    /// `<volumes_dir>/podman/<backend>` on the host.
+    pub root: PathBuf,
+    pub volumes: Vec<PlannedVolume>,
+}
+
+impl Volumes {
+    /// Where the volume `id` is on the host.
+    pub fn source(&self, id: VolumeId) -> PathBuf {
+        self.root.join(id.to_string())
+    }
+
+    /// The mounts of the volumes: what the plan's `mounts` hold for them.
+    pub fn mounts(&self) -> impl Iterator<Item = Mount> + '_ {
+        self.volumes.iter().map(|volume| Mount {
+            source: self.source(volume.id),
+            target: volume.target.clone(),
+            writable: !volume.read_only,
+        })
+    }
+
+    /// The groups the container has for its volumes, sorted, each once.
+    pub fn groups(&self) -> Vec<u32> {
+        let mut groups: Vec<u32> = self.volumes.iter().map(|v| v.group).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        groups
+    }
+
+    /// The groups as the shim's `--groups` takes them.
+    pub fn groups_arg(&self) -> String {
+        let groups: Vec<String> = self.groups().iter().map(u32::to_string).collect();
+        groups.join(",")
+    }
+}
+
+/// A user and a group as a container's body and the shim's `--as` have them.
+pub fn user_arg((uid, gid): (u32, u32)) -> String {
+    format!("{uid}:{gid}")
+}
+
+/// The mask the container starts with: files of a container that may write
+/// into a volume are its group's too (GX-27); of any other, its own alone.
+pub fn umask_of(plan: &ContainerPlan) -> &'static str {
+    if plan.volumes.volumes.iter().any(|v| !v.read_only) {
+        "0007"
+    } else {
+        "0077"
+    }
 }
 
 /// The kernel's limits of the container.
@@ -464,6 +582,8 @@ pub struct ContainerPlan {
     /// The mounts of §3 "Mounts of each container", without the shim and
     /// `/tmp`, which every container has.
     pub mounts: Vec<Mount>,
+    /// The volumes among `mounts` (GX-27): each has its mount there.
+    pub volumes: Volumes,
     /// The size of the memory-backed `/tmp`.
     pub tmp_bytes: u64,
     pub limits: Limits,
@@ -715,12 +835,15 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
     }
     let mut targets: Vec<String> = Vec::new();
     let (mut trees, mut transfers, mut logs) = (0, 0, 0);
-    let mut bytes = 0usize;
+    let (mut bytes, mut target_bytes) = (0usize, 0usize);
+    let volumes = VolumeRules::of(plan)?;
     for mount in &plan.mounts {
         let source = clean_path(&mount.source, "mounts")?;
         let target = clean_path(&mount.target, "mounts")?;
         bytes += go_json_len(&source) + go_json_len(&target);
-        if source != target {
+        target_bytes += go_json_len(&target);
+        let of_volumes = volumes.check(role, &source, &target, mount.writable)?;
+        if !of_volumes && source != target {
             return Err(refuse(
                 "mounts",
                 format!(
@@ -738,6 +861,14 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
                 ));
             }
         }
+        // The directory of the volumes, or one volume in it: maintenance's
+        // one tree, as a category is. A volume's own mount counts for none.
+        if of_volumes {
+            trees += 1;
+            apart(&target, &targets)?;
+            targets.push(target);
+            continue;
+        }
         // A category directory: maintenance only (C116(2), piece 4.3-M).
         if place_of(&source).is_none() && category_of(&source).is_some() {
             if role != Role::Maint {
@@ -750,19 +881,7 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
                 ));
             }
             trees += 1;
-            for other in &targets {
-                if within(&target, other) || within(other, &target) {
-                    return Err(refuse(
-                        "mounts",
-                        format!(
-                            "{} and {} are one inside the other (or the same); no mount lies \
-                             inside another",
-                            shown(&target),
-                            shown(other)
-                        ),
-                    ));
-                }
-            }
+            apart(&target, &targets)?;
             targets.push(target);
             continue;
         }
@@ -792,19 +911,7 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
             Place::Log => logs += 1,
             _ => trees += 1,
         }
-        for other in &targets {
-            if within(&target, other) || within(other, &target) {
-                return Err(refuse(
-                    "mounts",
-                    format!(
-                        "{} and {} are one inside the other (or the same); no mount lies \
-                         inside another",
-                        shown(&target),
-                        shown(other)
-                    ),
-                ));
-            }
-        }
+        apart(&target, &targets)?;
         targets.push(target);
     }
     if role == Role::Maint && (trees > 1 || transfers > 1 || logs > 1) {
@@ -820,7 +927,196 @@ fn check_mounts(plan: &ContainerPlan) -> Result<(), PlanError> {
             format!("the paths take more than {MAX_MOUNT_BYTES} bytes"),
         ));
     }
-    Ok(())
+    if target_bytes > MAX_TARGET_BYTES {
+        return Err(refuse(
+            "mounts",
+            format!("the paths in the container take more than {MAX_TARGET_BYTES} bytes"),
+        ));
+    }
+    volumes.all_mounted(&targets)
+}
+
+/// Refuses a target that is, holds or lies in one of `targets`.
+fn apart(target: &str, targets: &[String]) -> Result<(), PlanError> {
+    match targets
+        .iter()
+        .find(|other| within(target, other) || within(other, target))
+    {
+        None => Ok(()),
+        Some(other) => Err(refuse(
+            "mounts",
+            format!(
+                "{} and {} are one inside the other (or the same); no mount lies inside another",
+                shown(target),
+                shown(other)
+            ),
+        )),
+    }
+}
+
+/// The rules of the mounts of volumes (GX-27), made from the plan's
+/// volumes once these are checked themselves.
+struct VolumeRules<'a> {
+    volumes: &'a Volumes,
+    /// The directory of the volumes, clean; `None` for a plan without one.
+    root: Option<String>,
+}
+
+impl<'a> VolumeRules<'a> {
+    fn of(plan: &'a ContainerPlan) -> Result<VolumeRules<'a>, PlanError> {
+        let volumes = &plan.volumes;
+        if volumes.root.as_os_str().is_empty() && volumes.volumes.is_empty() {
+            return Ok(VolumeRules {
+                volumes,
+                root: None,
+            });
+        }
+        let role = plan.role;
+        match role {
+            Role::Instance | Role::Run => {}
+            // It sees the directory at a place of its own, and has no group
+            // of a volume's.
+            Role::Maint if volumes.volumes.is_empty() => {}
+            _ => {
+                return Err(refuse(
+                    "volumes",
+                    format!("a {} container has no volumes", role.as_str()),
+                ));
+            }
+        }
+        let root = clean_path(&volumes.root, "volumes")?;
+        if [DATA_ROOT, RUN_ROOT]
+            .iter()
+            .any(|kind| within(&root, kind) || within(kind, &root))
+        {
+            return Err(refuse(
+                "volumes",
+                format!(
+                    "the directory of the volumes, {}, and the kind's trees are one inside the \
+                     other",
+                    shown(&root)
+                ),
+            ));
+        }
+        let mounts: Vec<VolumeMount> = volumes
+            .volumes
+            .iter()
+            .map(|v| VolumeMount {
+                volume_id: v.id,
+                target: v.target.clone(),
+                read_only: v.read_only,
+            })
+            .collect();
+        openseat_types::spec::check_volume_mounts(&mounts)
+            .map_err(|why| refuse("volumes", why.to_string()))?;
+        for volume in &volumes.volumes {
+            if volume.group == 0 || volume.group == plan.user.1 {
+                return Err(refuse(
+                    "volumes",
+                    format!(
+                        "the group {} of {} is no volume's: it is the runtime user's or the \
+                         container's own",
+                        volume.group, volume.id
+                    ),
+                ));
+            }
+        }
+        Ok(VolumeRules {
+            volumes,
+            root: Some(root),
+        })
+    }
+
+    /// Whether the mount is one of volumes and is right: `false` for one
+    /// that the other rules are for.
+    fn check(
+        &self,
+        role: Role,
+        source: &str,
+        target: &str,
+        writable: bool,
+    ) -> Result<bool, PlanError> {
+        let refused = |why: String| Err(refuse("mounts", why));
+        if within(target, VOLUMES_DIR) {
+            let Some(root) = self.root.as_ref().filter(|_| role == Role::Maint) else {
+                return refused(format!(
+                    "{}: the directory of the volumes is mounted in maintenance containers only",
+                    shown(target)
+                ));
+            };
+            let right = match target.strip_prefix(VOLUMES_DIR) {
+                Some("") => source == root.as_str(),
+                Some(rest) => rest[1..].parse::<VolumeId>().is_ok_and(|id| {
+                    rest[1..] == id.to_string() && source == format!("{root}{rest}")
+                }),
+                None => false,
+            };
+            if !right {
+                return refused(format!(
+                    "{} at {} is not the directory of the volumes, {}, nor one volume in it",
+                    shown(source),
+                    shown(target),
+                    shown(root)
+                ));
+            }
+            return Ok(true);
+        }
+        if !(within(target, VOLUMES_MOUNT) || within(VOLUMES_MOUNT, target)) {
+            return Ok(false);
+        }
+        let Some(volume) = self
+            .volumes
+            .volumes
+            .iter()
+            .find(|v| v.target == Path::new(target))
+        else {
+            return refused(format!(
+                "no volume of this plan is at {}, and nothing else is mounted at or under \
+                 `{VOLUMES_MOUNT}`",
+                shown(target)
+            ));
+        };
+        // Whole: any other path, however close, is another directory.
+        let right = self.volumes.source(volume.id);
+        if source != right.to_string_lossy() {
+            return refused(format!(
+                "{} is not the directory of the volume {} ({}), which is to be at {}",
+                shown(source),
+                volume.id,
+                shown(&right.to_string_lossy()),
+                shown(target)
+            ));
+        }
+        if writable == volume.read_only {
+            return refused(format!(
+                "the volume {} is {} in this plan, and its mount is not",
+                volume.id,
+                if volume.read_only {
+                    "read-only"
+                } else {
+                    "read-write"
+                }
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Every volume of the plan has its mount: without it, the program
+    /// would write into the container's own file system.
+    fn all_mounted(&self, targets: &[String]) -> Result<(), PlanError> {
+        match self
+            .volumes
+            .volumes
+            .iter()
+            .find(|v| !targets.iter().any(|t| v.target == Path::new(t)))
+        {
+            None => Ok(()),
+            Some(volume) => Err(refuse(
+                "volumes",
+                format!("the volume {} has no mount", volume.id),
+            )),
+        }
+    }
 }
 
 // ---- Maintenance: category directories and the roots' masks (4.3-M) ----
@@ -902,6 +1198,19 @@ pub const ROOT_MASK_BYTES: u64 = 65_536;
 pub fn masks_roots(role: Role) -> bool {
     let _ = role;
     true
+}
+
+/// The places a container of the plan has masked: the roots, and where its
+/// volumes are, if it has any.
+pub fn masks_of(plan: &ContainerPlan) -> Vec<&'static str> {
+    let mut masks = Vec::new();
+    if masks_roots(plan.role) {
+        masks.extend(ROOTS);
+    }
+    if !plan.volumes.volumes.is_empty() {
+        masks.push(VOLUMES_MOUNT);
+    }
+    masks
 }
 
 /// The mask of one root: a memory file system mounted read-only, with
@@ -1124,6 +1433,32 @@ pub fn check(plan: &ContainerPlan) -> Result<(), PlanError> {
             ));
         }
     }
+    // The shim's own look at who it is: with volumes, and only then.
+    let own = plan
+        .shim_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(plan.shim_args.len());
+    let given = |option: &str| -> Vec<&str> {
+        plan.shim_args[..own]
+            .windows(2)
+            .filter(|pair| pair[0] == option)
+            .map(|pair| pair[1].as_str())
+            .collect()
+    };
+    let (groups, ids) = (plan.volumes.groups_arg(), user_arg(plan.user));
+    for (option, wanted) in [("--groups", groups.as_str()), ("--as", ids.as_str())] {
+        let right = match plan.volumes.volumes.is_empty() {
+            true => given(option).is_empty(),
+            false => given(option) == [wanted],
+        };
+        if !right {
+            return Err(refuse(
+                "command",
+                format!("the shim's `{option}` is not what the plan has for its volumes"),
+            ));
+        }
+    }
     let mut caps: Vec<&str> = plan.capabilities.clone();
     caps.sort_unstable();
     let mut wanted: Vec<&str> = if role == Role::Maint {
@@ -1196,9 +1531,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     labels.insert(ROLE_LABEL.into(), Value::String(plan.role.as_str().into()));
 
     let mut mounts = vec![bind(SHIM_PATH, SHIM_PATH, false)];
-    if masks_roots(plan.role) {
-        mounts.extend(ROOTS.iter().map(|root| root_mask(root)));
-    }
+    mounts.extend(masks_of(plan).into_iter().map(root_mask));
     for mount in &plan.mounts {
         // Checked as clean UTF-8 above.
         let source = mount.source.to_str().unwrap_or_default();
@@ -1239,7 +1572,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
         "env": env,
         "env_host": false,
         "httpproxy": false,
-        "user": format!("{}:{}", plan.user.0, plan.user.1),
+        "user": user_arg(plan.user),
         "work_dir": plan.work_dir.to_str().unwrap_or_default(),
         "cap_drop": ["ALL"],
         "cap_add": cap_add,
@@ -1250,7 +1583,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
         "oci_runtime": OCI_RUNTIME,
         "read_only_filesystem": true,
         "read_only_tmpfs": false,
-        "umask": "0077",
+        "umask": umask_of(plan),
         "userns": {"nsmode": "host"},
         "pidns": {"nsmode": "private"},
         "ipcns": {"nsmode": "shareable"},
@@ -1303,6 +1636,13 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
     });
     if let (Some(fields), Value::Object(rest)) = (body.as_object_mut(), rest) {
         fields.extend(rest);
+        // Only with volumes: a container without one keeps the body it had,
+        // so that no upgrade replaces it.
+        let groups = plan.volumes.groups();
+        if !groups.is_empty() {
+            let groups: Vec<String> = groups.iter().map(u32::to_string).collect();
+            fields.insert("groups".into(), json!(groups));
+        }
     }
     let size = serde_json::to_vec(&body)
         .map(|b| b.len())

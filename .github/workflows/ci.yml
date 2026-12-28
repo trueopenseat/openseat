@@ -420,7 +420,7 @@ jobs:
             --test e2e_mail --test e2e_variants --test e2e_params --test e2e_addresses
             --test e2e_sessions --test e2e_follow --test foreign_bundles --test integrations
             --test e2e_integrations --test e2e_fastapi --test e2e_postgres --test db_copy
-            --test members
+            --test members --test e2e_galaxies
       # The image's first start runs a server on its socket alone; the
       # server is ready when it answers on TCP.
       - name: Wait for the server
@@ -454,7 +454,7 @@ jobs:
             --test in_process --test sign_in --test e2e_jobs --test e2e_scheduler
             --test e2e_mail --test e2e_variants --test e2e_params --test e2e_addresses
             --test e2e_sessions --test e2e_follow --test foreign_bundles --test integrations
-            --test e2e_integrations --test e2e_fastapi
+            --test e2e_integrations --test e2e_fastapi --test e2e_galaxies
         run: |
           cargo test --locked -p openseat-hub $HUB_TESTS
           # The Hub's library tests of the database (C57(7), C58(5)).

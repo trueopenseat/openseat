@@ -1804,22 +1804,25 @@ not supported, and work that must run once for the cluster belongs in a
 scheduled job. See "A space on one node" in
 [cluster.md](./cluster.md#a-space-on-one-node).
 
-A node also answers this code for a space that a galaxy owns, or whose owner
-it cannot read, when its release does not know galaxies. The Hub's database
-was written by a newer release. This node shows such a space, its versions,
+A node also answers this code for a space whose owner it cannot read. The
+Hub's database was written by a newer release, which knows an owner that this
+one does not. In a cluster that is being upgraded, a node of the release
+before [galaxies](./galaxies.md) answers so for every space that a galaxy
+owns; a node of this release serves these spaces. The node that answers this
+code shows such a space, its versions,
 runs and logs, and does not serve it, change it, start work for it, or give a
 token to a unit of it. Who may not open the space gets the same answer as for
 a space that does not exist. Finish the upgrade, so that every node runs the
 newer release, and send the request again.
 
-What an administrator does for the whole Hub stays possible on this node,
+What an administrator does for the whole Hub stays possible on such a node,
 and reaches such a space too:
 
 - Deleting an account removes the access rules that name it, its grants, its
   connections and the run hooks it made, in every space. It also removes the
   Git source of a space if the account set the source: the space keeps its
   versions and no longer follows the repository. Somebody has to set the
-  source again. Look at the source of the galaxy's spaces before you delete
+  source again. Look at the source of a galaxy's spaces before you delete
   an account.
 - Deleting a group removes the access rules that name it.
 - Deleting an integration detaches it from every space, and removes the
@@ -2247,7 +2250,8 @@ The space has no integration of this name attached in a way that fits the
 request: it is not attached, it was detached or removed, or it is attached
 in another way (a `service` integration asked for as `viewer`, for
 example). The space's owner attaches it with `openseat integrations
-attach`.
+attach`; in a galaxy's space, whoever may deploy there does. A galaxy's space
+is never given an owner's token.
 
 An integration for viewers on a space in `host` mode also answers this
 while the space has no custom domain: its addresses then share one origin
@@ -2285,7 +2289,8 @@ the service refused to refresh the token. Send the viewer to the answer's
 HTTP 409. Fault: caller.
 
 The viewer has not agreed that this space may act as them, or their
-agreement lapsed: it was withdrawn, the space has a new owner, or the
+agreement lapsed: it was withdrawn, the space has a new owner, the members
+or the roles of the galaxy that owns the space changed, or the
 viewer connected another account or was granted other scopes. Send the
 viewer to the answer's `url`.
 
@@ -2462,7 +2467,7 @@ The volume holds more than its quota, or more than the quota you asked for. A ne
 
 HTTP 400. Fault: caller.
 
-The path of a mount is not one that is allowed. It lies under `/mnt` and has one to four parts of lower-case letters, digits, `.`, `_` and `-`, none of which starts with a `.`; for example `/mnt/shared`. Two mounts of a space cannot have the same path.
+The path of a mount is not one that is allowed. It lies under `/mnt` and has one to four parts of lower-case letters, digits, `.`, `_` and `-`, none of which starts with a `.` or is `openseat` or `shim`; for example `/mnt/shared`. Two mounts of a space cannot have the same path.
 
 ### `volume.too_many`
 
@@ -3728,3 +3733,30 @@ another unpacker (R's `untar`, Python's `tarfile`, `bsdtar` or `unzip`
 on an archive of the other format), or the `podman` kind, whose filter has no
 such rule. The restriction is kept on purpose: removing it for one tool
 would open it for every space.
+
+The Hub and its helper run under the same restriction and do not call
+`openat2` for what they need. Until that was repaired, an installed Hub on
+the `systemd` kind published no output: see the next entry.
+
+### A run ended and its output could not be taken over
+
+The run's log and the Hub's say `the run ended and its output could not be
+taken over after 5 tries`, with the cause. The run is kept with its output
+and tried again, at most a minute apart; `openseat runs cancel <ID>` gives
+the output up.
+
+*   `cannot open the output directory: Function not implemented (os error
+    38)`: the package is one from before the repair of the changelog's
+    "Published outputs on an installed Hub". Install a newer one. The Hub
+    then finishes the runs that wait.
+*   `cannot tell the mount of an entry (Linux 5.8 or later is needed)`: the
+    host's kernel is too old for published outputs.
+*   `/proc must be mounted`: the helper runs where `/proc` is hidden, which
+    its packaged unit does not do. Look for a drop-in of
+    `openseat-helper.service`.
+*   `Too many open files`, or an error of the disk: the host's.
+
+Where the Hub cannot read an output that was taken over, a viewer gets `404`
+with "The Hub could not read this page of the space's output", and the Hub's
+log has the error `a file of a space's output could not be served` with the
+cause.

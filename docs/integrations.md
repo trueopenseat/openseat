@@ -97,6 +97,14 @@ the integration's own token, or a job owner's token. See
 [hub-socket.md](./hub-socket.md), which also describes consent and how to
 withdraw it.
 
+A space that a [galaxy](./galaxies.md) owns uses integrations for its viewers
+and those of the service itself. It never gets the token of an owner, because
+a galaxy has no account at a service. Its scheduled jobs use a `service`
+integration or a [secret](./project-file.md) of the space. Who attaches what is
+in [hub-socket.md](./hub-socket.md#attaching-an-integration), and when a viewer
+is asked again in
+[In a galaxy's space](./hub-socket.md#in-a-galaxys-space).
+
 ## On a test installation
 
 A Hub with an *unprotected* backend holds no integration, connection or

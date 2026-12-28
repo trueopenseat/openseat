@@ -87,7 +87,8 @@ in the research runs, written down as a script.
 ## The set-up, step by step
 
 Install the package `openseat-hub` first. The set-up reads
-`isolation.uid_range`, `server.data_dir` and `server.keys_dir` from
+`isolation.uid_range`, `isolation.volume_gids`, `server.data_dir`,
+`server.keys_dir`, `storage.volumes_dir` and the `podman` entry from
 `/etc/openseat/hub.toml`; the rest of that file need not be finished yet.
 Then, as root:
 
@@ -119,10 +120,11 @@ the way to repair a step.
 | 6 | A drop-in for the user's own `podman.socket`: the socket at `/run/openseat-podman/podman.sock`, mode 0666, no group. Written as that user, in its home | The Hub's user connects to Podman's API. Its directory is the runtime user's and the group `openseat`'s, mode 0750: **every member of the group `openseat` can use Podman's API**, and so start containers as the runtime user. Add no one to that group | Tried (A7, A8) |
 | 7 | Checks the socket's directory: its name starts with `openseat-` and it lies directly under `/run`, and it does not exist yet or is the one this set-up made (named by the set-up's `tmpfiles.d` file). Then writes `/etc/tmpfiles.d/openseat-podman.conf` with the kind's directories (below), and runs `systemd-tmpfiles --create` of that file | The directories exist at every boot, with owners and modes that keep everyone else out. tmpfiles would hand any directory it names to the runtime user, so it may name no one else's | Tried (Z1, F8, A9); the check is C115(3) |
 | 8 | Clears `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the user manager's environment when they belong to another user, and names the file that set them | On the runners `/etc/environment` set them, and Podman's service then failed | Tried (U0) |
-| 9 | Writes `/etc/openseat/podman-containers.conf` (root's, 0644) with `base_hosts_file = "none"`, the one value of Ubuntu's own file (`default_sysctls`), `http_proxy = false`, `hooks_dir = []` and the annotation `io.openseat.containers-conf` (the set-up's version), and an empty `/etc/openseat/podman-mounts.conf` (root's, 0644). A drop-in for the runtime user's `podman.service` sets `Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf` and replaces `ExecStart` with `/usr/bin/podman --log-level=info --default-mounts-file=/etc/openseat/podman-mounts.conf system service`. Then checks the files' owners and modes, that the mounts file is empty, the service's environment (only `CONTAINERS_CONF` and Ubuntu's `LOGGING`), its command, that it has no environment file, and that the manager's environment has no `CONTAINERS_` variable. An API service that runs with another file, another command or another `CONTAINERS_` environment, or that ran before the file changed, is stopped (the socket starts it again; no container stops) | Podman's API reads this file and no other `containers.conf`, so no other file can add limits, annotations, volumes or devices to a container, or switch a protection off. Nothing of the host's `/etc/hosts` is copied into containers | C113. Planned; the research script tries it (CF) but has not been run since |
-| 10 | Writes the set-up's version to `/etc/openseat/podman-setup` | The Hub tests the protections again when the set-up changes | Planned |
+| 9 | Writes `/etc/openseat/podman-containers.conf` (root's, 0644) with `base_hosts_file = "none"`, the one value of Ubuntu's own file (`default_sysctls`), `http_proxy = false`, `hooks_dir = []` and the annotation `io.openseat.containers-conf` (`1`, the version of what this file holds), and an empty `/etc/openseat/podman-mounts.conf` (root's, 0644). A drop-in for the runtime user's `podman.service` sets `Environment=CONTAINERS_CONF=/etc/openseat/podman-containers.conf` and replaces `ExecStart` with `/usr/bin/podman --log-level=info --default-mounts-file=/etc/openseat/podman-mounts.conf system service`. Then checks the files' owners and modes, that the mounts file is empty, the service's environment (only `CONTAINERS_CONF` and Ubuntu's `LOGGING`), its command, that it has no environment file, and that the manager's environment has no `CONTAINERS_` variable. An API service that runs with another file, another command or another `CONTAINERS_` environment, or that ran before the file changed, is stopped (the socket starts it again; no container stops) | Podman's API reads this file and no other `containers.conf`, so no other file can add limits, annotations, volumes or devices to a container, or switch a protection off. Nothing of the host's `/etc/hosts` is copied into containers | C113. Planned; the research script tries it (CF) but has not been run since |
+| 13 | Makes the directory of the backend's volumes, `<storage.volumes_dir>/podman/<name of the entry>`: `openseat-runtime:openseat-runtime`, 0700, in a directory `podman` that is `root:root`, 0711. It makes neither when the configuration has no place for volumes, and says why in a WARNING ([below](#volumes)). A `storage.volumes_dir` that is not there, that a link leads to, or that is in the Hub's own directories is refused before any step installs anything | The volumes of galaxies on this backend | Planned |
+| 10 | Writes the set-up's version, `2`, to `/etc/openseat/podman-setup` | The Hub knows what the host has, and tests the protections again when the set-up changes | Planned |
 
-The steps run in the order 1, 11, 2, 4, 5, 12, 7, 3, 8, 9, 6, 10: the
+The steps run in the order 1, 11, 2, 4, 5, 12, 7, 3, 8, 9, 6, 13, 10: the
 drop-ins must be in place before the manager starts, the runtime root's
 tmpfs before the directories in it, and the socket's directory before the
 socket.
@@ -164,7 +166,8 @@ change what the unit mounts.
 **The subordinate range.** The range starts at 1,000,000, or 1,000,000
 plus a multiple of 65,536: the lowest such start where it overlaps no
 other user's range in `/etc/subuid` or `/etc/subgid`, no id of the helper
-(`isolation.uid_range`), and no user or group id of the host. When the
+(`isolation.uid_range`), no group the helper gives to volumes
+(`isolation.volume_gids`), and no user or group id of the host. When the
 user already has a range, the script keeps it if it is one range of
 65,536 ids, the same for users and groups, and overlaps none of those. Any
 other range is refused; remove it with `usermod --del-subuids
@@ -240,6 +243,13 @@ of them is a path of the package.
 | `/var/lib/openseat-podman/logs` | `openseat:openseat-runtime` | 0710 |
 | `/run/openseat-ctr` (its own tmpfs, step 12) and its `i`, `h`, `b` | `openseat:openseat-runtime` | 0710 |
 
+Step 13 makes these two, only where they are not there:
+
+| Path | Owner:group | Mode |
+| --- | --- | --- |
+| `<storage.volumes_dir>/podman` | `root:root` | 0711 |
+| `<storage.volumes_dir>/podman/<name of the entry>` | `openseat-runtime:openseat-runtime` | 0700 |
+
 The Hub's own directories (`/var/lib/openseat`, `/run/openseat`,
 `/etc/openseat` and the rest) are not opened to the runtime user in any
 way. A host test checks that every path of the package keeps the owner and
@@ -259,8 +269,10 @@ sets. Running the set-up again puts the file back as it prints it. The system's
 `--default-mounts-file` naming the empty file of the set-up. No OCI hook
 runs (`hooks_dir = []`), and no proxy variable of the host is passed into
 a container (`http_proxy = false`). Every container made through the API
-carries the annotation `io.openseat.containers-conf` with the set-up's
-version; one without it was not made under this file. Still read:
+carries the annotation `io.openseat.containers-conf` with the value `1`;
+one without it was not made under this file. The value changes only when
+what the file holds changes: version 2 of the set-up writes the same file
+as version 1, so containers that run stay as they are. Still read:
 `storage.conf` and `registries.conf` (the system's and the runtime
 user's), and `policy.json`. Do not add to them for `openseat-runtime`. A
 later piece compares each container with what the Hub asked for and
@@ -306,6 +318,176 @@ set-up again.
 
 **`/transfer` is sticky (3730).** The runtime user may create entries
 there, but may neither remove nor rename the Hub's, and cannot list it.
+
+## Volumes
+
+Volumes are the persistent directories of galaxies. The backend makes them,
+mounts them into instances and runs, measures and removes them. It was tried
+against the fake Podman only, see [below](#what-was-not-tried).
+
+**What they need.** Version 2 of the set-up, and three settings that fit:
+
+*   `storage.volumes_dir` names a directory outside the Hub's data
+    directory, its key directory and the kind's own directories. The
+    default, `volumes` in the data directory, does not do for this
+    backend: Podman's user cannot enter the Hub's data directory, and
+    must not. A file system of its own is best, so that a full volume does
+    not stop the Hub. Make the directory before you run the set-up, for
+    example:
+
+    ```bash
+    install -d -m 0711 -o openseat -g openseat /var/lib/openseat-volumes
+    ```
+
+    ```toml
+    [storage]
+    volumes_dir = "/var/lib/openseat-volumes"
+    ```
+
+    Name the directory itself: no part of its path may be a link. Every
+    directory on the way must let `openseat-runtime` pass (`o+x`).
+*   `volume_gids` in `[backends.podman]`, by default `[61000, 61999]`: the
+    group ids of volumes inside the containers, one for each volume. No
+    container runs as one of them, so the range meets neither
+    `space_uids` nor `build_uids`, nor the two ids the Hub's probe
+    containers run as (65532 and 65533 with the default ranges). An entry
+    whose `space_uids` or `build_uids` hold ids of the default has no
+    volumes until it sets `volume_gids`; everything else works.
+*   `isolation.volume_gids`, when it is set for a `systemd` backend, does
+    not meet the subordinate range of `openseat-runtime`.
+
+The Hub says when a host has no volumes, and what to change: in the note
+of the backend, which stands in the log at start, in `openseat-hub check`
+and in `openseat-hub admin status`. A deployment that asks for a volume is
+refused with `volume.unsupported`. Its message names no path of the host and
+sends the owner to an administrator. Nothing else of the backend depends on
+it.
+
+**From version 1 to version 2.** A host with version 1 of the set-up goes
+on as before after the upgrade of the Hub, without volumes. To get them:
+
+1.  Set `storage.volumes_dir` in `/etc/openseat/hub.toml` as above, and
+    make that directory.
+2.  Print the set-up again, read it, and run it as root:
+
+    ```bash
+    openseat-hub containers setup --print > podman-setup.sh
+    less podman-setup.sh
+    bash podman-setup.sh
+    ```
+
+3.  Restart the Hub, so that it reads the changed configuration.
+
+Apps that run go on. Over version 1 the set-up makes the two directories
+of step 13 and writes `2` into its record; every other step finds what it
+would write and leaves it. The next start of the Hub tests the protections
+once more, as after every change of the set-up. Run the set-up again also
+when you change `storage.volumes_dir` or the name of the entry later; it
+moves no volumes.
+
+A release of the Hub from before volumes refuses a host with version 2.
+To go back to such a release, take the keys it does not know
+(`volume_gids`, `storage.volumes_dir`) out of the configuration, install
+the old package, print its set-up and run it: it writes `1` again and
+leaves the volumes where they are. Stop the apps that have volumes first:
+that release does not know their containers.
+
+**On the host.** A volume is the directory
+`<storage.volumes_dir>/podman/<name of the entry>/<id>`, of
+`openseat-runtime` and of a group of its own from `volume_gids`, with mode
+2770. The Hub's user cannot read it: maintenance containers do all the work,
+and each mounts that one directory and nothing else of the host's but the
+Hub's shim. A file `<id>.unconfirmed` beside a volume says that its hard
+quota is not set yet. Leave these names to the Hub.
+
+**In a container.** An instance or a run gets the volumes that its
+deployment names, at most eight, each at a path of one to four parts under
+`/mnt`. No part is `openseat` or `shim`, which are names of the Hub's own
+directories in a container:
+
+*   The container gets the group of each volume, and those groups only. When
+    it writes to one of them its umask is `0007`, so that the other apps of
+    the galaxy can read and change its files; else it is `0077` as before.
+    The container's own group stays the space's id.
+*   A volume that is mounted read-only cannot be written, whatever the modes
+    of its files say. The app can still open the pipes and connect to the
+    sockets that others make in it, and lock its files.
+*   `/mnt` is a small read-only file system of the Hub's in a container with
+    volumes, so what the image holds under `/mnt` is not seen there. An
+    image that has its tools under `/mnt` does not work with volumes. Nor
+    does, as a rule, an image that has a link in place of `/mnt`: the
+    directory that the link names is hidden in place of `/mnt`, and the
+    volumes are in it.
+*   The image's `/etc/group` can give a container no other group. Podman
+    looks up a group by its name first, also when the name is a number: an
+    image with a group *named* `61001` could turn the volume's group into
+    another. The shim therefore compares the groups of the process with
+    those that the Hub planned before it starts the app, and its user and own
+    group too, and ends with the code 126 and a line in the log when they differ. Remove such a group
+    from the image.
+*   Builds, the self-tests of images and the Hub's probes get no volume.
+*   A container keeps the volumes it was started with. The label
+    `openseat.volumes` names their ids. A container without volumes is made
+    as before, so the upgrade replaces no app that runs.
+
+**Who can do what in a volume.** Whoever may write to a volume may delete,
+move and replace every file in it, also a private one of another space: that
+is the right of whoever may write to the directory. Only what is *read* is
+kept private by a file's mode. The private files of a space belong to its
+number (`uid_range`). When the space is deleted and its number is given to a
+new space of the same galaxy, they are the new space's.
+
+A start whose volume is not there, was half made or half removed, or waits
+for its quota is refused before anything is made for it, and does not count
+as a crash of the app.
+
+**Quotas.** A quota is measured or hard. A measured one is a number that the
+Hub compares with what the volume holds; it stops no program that writes. A
+hard one is enforced by the file system. `openseat-helper` sets it, also for
+this backend, so it must be installed and running, of the Hub's release, and
+`storage.project_ids` must be set ([configuration.md](./configuration.md)).
+Where a hard quota was asked for and cannot be set, no volume is made
+(`volume.quota_unavailable`). A Hub that ends between the making and the
+quota leaves a volume that is never mounted: set its quota again, or remove
+it.
+
+No part of the way from `storage.volumes_dir` to a volume may be a mount of
+its own; the helper sets no quota there. It also changes no quota while the
+volumes of another `podman` backend cannot all be read, or when the limit of
+the volume was changed by somebody else. The answer says which of these it
+is. The volume then keeps the limit it has.
+
+A hard quota holds for every app, whose container cannot change to which
+volume a file is counted. It does not hold for `openseat-runtime` itself on
+the host. That user should own nothing else on the file system of the
+volumes, and `user_allow_other` stays off in `/etc/fuse.conf`.
+
+**Measuring and removing.** Both walk the volume while apps may write to it.
+They follow no link and enter no other file system that is mounted in it.
+Each has 300 seconds, and a backend measures or removes one volume at a time:
+another one is answered with "try again later". A measure refuses a volume with directories more than
+512 levels deep in one another or with more than 1,048,576 files that have
+several names. It counts a file with several names once, and names up to 20
+entries that the volume's group cannot read and write. A volume is not
+removed while an instance or a run that has it still runs. A removal that was
+cut off leaves no volume that can be mounted, and the next one goes on with
+it. A directory that cannot be moved while the volume is over its quota is
+left for last, and the others are removed first.
+
+**When its disk is not mounted.** The Hub looks for the directory
+`<storage.volumes_dir>/podman/<name of the entry>` before each operation and
+never makes it. When it is not there, or does not answer in time as on a
+network file system whose server is gone, the operation is refused with
+`volume.unsupported`, and nothing is written to the disk below it. A look has
+five seconds and threads of its own, so everything without a volume goes on.
+
+The look is asked of the server itself and not of what the kernel remembers.
+A server that is lost between the look and the start of the container is not
+noticed: Podman then waits for it, and may hold a lock of that container for
+which the list of all containers waits too. The backend answers again when
+the server does. Where the server of a network file system can be gone for
+long, mount it with `softerr` or `soft`, so that waiting ends with an error,
+or keep the volumes on a disk of the host.
 
 ## The runtime root's limits
 
@@ -435,7 +617,8 @@ refusal is `backend.runtime_refused`, and a socket that does not answer
     and the user that serves it: the runtime user, never root and never
     the Hub's own user.
 2.  The runtime root, the kind's trees and their modes, the set-up's
-    files and version, the runtime user's groups.
+    files and version (1 or 2; with 1 there are no
+    [volumes](#volumes)), the runtime user's groups.
 3.  Podman's answers: rootless, cgroup v2 with the systemd manager, the
     `cpu`, `memory` and `pids` controllers, an id mapping that covers 1 to
     65,536, no enforcing SELinux, and Podman 4.9.x (another version only
@@ -1615,6 +1798,12 @@ every numeric id, so also when the user is already gone),
 `/etc/openseat/podman-setup` and `/etc/openseat/podman-setup.state`. Everything under
 `/var/lib/openseat-podman` is removed with it, the spaces' data included.
 
+The directory of the backend's volumes,
+`<storage.volumes_dir>/podman/<name of the entry>`, is removed only when it
+is empty. When it holds volumes it is left and named: copy what you need,
+and remove it before you remove the user `openseat-runtime`, whose
+subordinate ids own the files.
+
 It leaves the user `openseat-runtime`, its group, its home (with Podman's
 storage) and its subordinate ids, and names them: files may still be owned
 by them. To remove them as well:
@@ -1637,6 +1826,22 @@ In the research runs the undo, done by hand, left every path of the
 package as it was before the set-up (ZU1).
 
 ## What was not tried
+
+*   [Volumes](#volumes) on a real Podman. They were tried against the fake
+    Podman, which runs the shim's own code and the apps of the shared tests
+    as the test's user. Not shown by it: the ids and groups inside a
+    container, what Podman's inspect says of the groups, a mount that is
+    read-only, `/mnt` of the image hidden, an image with a group whose name
+    is a number, a network file system whose server is gone, and a hard
+    quota.
+*   Volumes with SELinux in enforcing mode. The Hub asks for no change of
+    labels. A container may then use a volume only when the directory of the
+    volumes has a label for the files of containers (`container_file_t`)
+    without categories, for example with a rule of `semanage fcontext` and
+    `restorecon`. Whether this is enough when the containers have different
+    categories was not tried.
+*   Whether crun can make the directories of the volumes in `/mnt`, which
+    the Hub mounts read-only before them.
 
 *   Images and environments (piece 4.3-G) on a real Podman: the
     self-test, a build with `uv` through the relay and the proxy,

@@ -58,9 +58,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "openseat-secrets",
         ],
     ),
+    // The shim's library: the rules for opening an entry of an output
+    // (`beneath`), which the helper takes over by the same ones.
     (
         "openseat-proxy",
-        &["openseat-types", "openseat-telemetry", "openseat-dispatch"],
+        &[
+            "openseat-types",
+            "openseat-telemetry",
+            "openseat-dispatch",
+            "openseat-shim",
+        ],
     ),
     (
         "openseat-deploy",
@@ -135,6 +142,14 @@ const RESTRICTED: &[(&str, &[&str])] = &[
     // installs one.
     ("seccompiler", &["openseat-helper"]),
 ];
+
+/// Crates of [`RESTRICTED`] that more workspace crates may use for their
+/// tests alone (dev-dependencies). The tests of what runs in the Hub's own
+/// units give `openat2` the answer systemd gives it there.
+const RESTRICTED_BUT_IN_TESTS: &[(&str, &[&str])] = &[(
+    "seccompiler",
+    &["openseat-exec", "openseat-proxy", "openseat-shim"],
+)];
 
 /// Workspace crates whose normal and build dependencies may be only the
 /// crates listed, each with the features listed: `None` means any
@@ -839,6 +854,10 @@ fn outside_violations(deps: &BTreeMap<String, Vec<Dep>>) -> Vec<String> {
         for dep in on {
             if let Some((_, allowed)) = RESTRICTED.iter().find(|(n, _)| *n == dep.name)
                 && !allowed.contains(&name.as_str())
+                && !(dep.kind.as_deref() == Some("dev")
+                    && RESTRICTED_BUT_IN_TESTS
+                        .iter()
+                        .any(|(n, on)| *n == dep.name && on.contains(&name.as_str())))
             {
                 problems.push(format!("crate `{name}` may not depend on `{}`", dep.name));
             }
@@ -1010,6 +1029,35 @@ mod tests {
         assert_eq!(
             outside_violations(&g),
             ["crate `openseat-auth` may not depend on `nonstick`"]
+        );
+    }
+
+    #[test]
+    fn the_filter_library_is_the_helpers_and_some_tests() {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "openseat-helper".to_owned(),
+            vec![dep("seccompiler", None, &[])],
+        );
+        g.insert(
+            "openseat-proxy".to_owned(),
+            vec![dep("seccompiler", Some("dev"), &[])],
+        );
+        assert!(outside_violations(&g).is_empty());
+        g.insert(
+            "openseat-proxy".to_owned(),
+            vec![dep("seccompiler", None, &[])],
+        );
+        g.insert(
+            "openseat-hub".to_owned(),
+            vec![dep("seccompiler", Some("dev"), &[])],
+        );
+        assert_eq!(
+            outside_violations(&g),
+            [
+                "crate `openseat-hub` may not depend on `seccompiler`",
+                "crate `openseat-proxy` may not depend on `seccompiler`",
+            ]
         );
     }
 

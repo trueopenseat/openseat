@@ -67,6 +67,8 @@ tempfile.workspace = true
 # `thread`: a test does the Hub's work on the volume as a thread without
 # root's rights (6.1-D3).
 rustix = { workspace = true, features = ["thread"] }
+# The answer systemd gives to `openat2` in the Hub's unit.
+seccompiler.workspace = true
 # The paused clock: a lost create's time limit passes without the wait.
 tokio = { workspace = true, features = ["test-util"] }
 

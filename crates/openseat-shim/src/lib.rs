@@ -15,6 +15,9 @@
 //! *   [`archive`]: the one archive format in which trees cross between
 //!     the Hub's ids and the runtime's (C77, C90);
 //! *   [`walk`]: the tree rules, and removing and finishing a tree;
+//! *   [`volume`]: making, measuring and removing a volume (GX-27);
+//! *   [`beneath`]: opening the entries of a tree somebody else wrote, one
+//!     name at a time, for the helper, the proxy and the executor;
 //! *   [`exit`]: the exit record, and its reading as claims (C94);
 //! *   [`relay`]: the relay of a build to its proxy, moved here from
 //!     `openseat-helper` behind a seam for the helper's own checks (C107);
@@ -48,6 +51,7 @@
 //! `process` (C82); the library holds no `unsafe`.
 
 pub mod archive;
+pub mod beneath;
 pub mod cargo_credential;
 pub mod deadline;
 pub mod envfile;
@@ -61,6 +65,7 @@ pub mod outlog;
 pub mod relay;
 pub mod signals;
 pub mod sweep;
+pub mod volume;
 pub mod walk;
 pub mod watch;
 pub mod wire;

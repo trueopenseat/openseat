@@ -656,6 +656,25 @@ impl HelperClient {
         }
     }
 
+    /// Sets the hard quota of a volume that the `podman` entry `backend`
+    /// made, the first or another one.
+    pub async fn volume_quota(
+        &self,
+        backend: &str,
+        volume_id: VolumeId,
+        quota_bytes: u64,
+    ) -> std::result::Result<(), HelperError> {
+        let operation = Operation::VolumeQuota {
+            backend: backend.to_owned(),
+            volume_id,
+            quota_bytes,
+        };
+        match self.call_within(operation, VOLUME_TIMEOUT).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected("volume_quota", &other)),
+        }
+    }
+
     /// Measures a volume.
     pub async fn measure_volume(
         &self,

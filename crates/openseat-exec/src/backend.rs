@@ -1320,7 +1320,8 @@ pub struct VolumeSupport {
     /// The creation of a volume with one can still answer
     /// `volume.quota_unavailable`: only then is a quota really set.
     pub hard_quota: bool,
-    /// Why not: why there are no volumes, or else why no hard quota.
+    /// Why not: why there are no volumes, or else why no hard quota. It can
+    /// name paths of the host: for the log and for administrators.
     pub reason: Option<String>,
 }
 
@@ -1756,7 +1757,7 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 /// Why a kind has no volumes, for [`VolumeSupport::reason`].
-fn no_volumes_of(kind: &str) -> String {
+pub(crate) fn no_volumes_of(kind: &str) -> String {
     format!("a backend of the kind `{kind}` has no volumes in this release")
 }
 

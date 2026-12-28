@@ -759,6 +759,7 @@ impl SelfTest<'_> {
             work_dir: PathBuf::from("/"),
             image_env,
             mounts: vec![same(&run_in), same(&log_in)],
+            volumes: Default::default(),
             tmp_bytes: 1 << 20,
             limits: SELFTEST_LIMITS,
             network: Net::None,

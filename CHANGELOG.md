@@ -9,6 +9,48 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Published outputs on an installed Hub
+
+- Fixed: the installed package could not publish an output. Its two services
+  run under `RestrictSUIDSGID=yes`, where systemd answers the call `openat2`
+  with an error, and the code had no other way. Affected was every Hub on the
+  `systemd` backend that runs from the packaged units: each document, each
+  space of type `static` and each job with an output of its own. The
+  deployment or the run ended with `run.output_refused: the run left no
+  output directory`, and the Hub served no file of an output. Services, and
+  scripts without an output, were not affected. Deploy or run again after the
+  upgrade: those outputs were not kept.
+- Fixed: a fault of the system while `openseat-helper` took over a run's
+  output lost the output, and the next try blamed the project for having left
+  none. Affected was every Hub on the `systemd` backend where such a fault
+  came up. The output now stays until it is taken over: the Hub tries again,
+  and after five tries the run's log and the Hub's log name the cause. An
+  output that was refused is refused with the same words when the Hub asks
+  again, also after a restart of the Hub.
+- Fixed: on a Hub installed in a container that runs systemd (LXC,
+  `systemd-nspawn`), the moving deadline of a run, a build or an instance came
+  late by as long as the host had been up when the container started. The
+  deadline stops what a node still runs after the other nodes gave it up
+  (`cluster.run_grace`), so affected were clusters with nodes in such
+  containers: the same run could go on twice. Hosts and virtual machines were
+  not affected. The helper now also asks systemd when each such timer will
+  fire, and a wrong time is an error in the Hub's log.
+- Fixed, for the same reason: an installed Hub did not find its host's C
+  library, and refused every uploaded Rust program that is linked against
+  glibc with `binary.libc_unsupported`. `openseat-hub check` in a shell found it.
+  A Rust space that is built from source on such a Hub gets a new environment
+  at its next deployment, since the C library is now part of its key.
+- An output that the system does not let the Hub read is now an error in the
+  Hub's log. It was a silent "no such page".
+- Published outputs need Linux 5.8 or later (before: 5.6).
+
+### Host tests
+
+- `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
+  longer changes kernel settings of the machine (it raised
+  `net.unix.max_dgram_qlen`), starts none of the machine's own daemons, keeps
+  its cgroups below one of its own, and has a command `stop`.
+
 ### Uploaded Rust programs
 
 - A Rust space may bring a finished program instead of source: `[runtime]
@@ -218,6 +260,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   cluster, upgrade every node first, and never start a node of the older
   release when there is a galaxy. `openseat-hub check` names a space or an
   alias that such a node gave a name kept for a galaxy.
+- In a galaxy's space, whoever may deploy there attaches integrations for
+  viewers, and nobody's own account is used for the space's jobs
+  (`space.galaxy_owned`). The page that asks a viewer names the galaxy and
+  who may change its code, and asks again when the members or the roles of
+  the galaxy change. The page of a person's space now also names who may
+  change the settings or the secrets. The mail entry `owner` reaches the
+  accounts that own the galaxy.
+- A space that gets another owner, by a move into a galaxy or out of one,
+  has its notification suspended and its access to its own state off.
 - Linking an identity of a sign-in provider to an account needs what every
   group in the provider's `group_map` gives (`role.not_held`), and removing
   the last link takes the account out of the provider's groups. **If your
