@@ -7261,15 +7261,13 @@ mod tests {
 
     #[test]
     fn what_may_have_been_made_is_not_said_to_be_not_made() {
-        let lines = |code| {
-            Failed {
-                error: Error::new(code, "it stopped"),
-                made: vec!["One.".into()],
-                begun: Vec::new(),
-                left: vec!["Two.".into()],
-            }
-            .lines()
+        let failed = |code| Failed {
+            error: Error::new(code, "it stopped"),
+            made: vec!["One.".into()],
+            begun: Vec::new(),
+            left: vec!["Two.".into()],
         };
+        let lines = |code| failed(code).lines();
         for code in [
             ErrorCode::StorageDatabaseUnavailable,
             ErrorCode::DeployInterrupted,
@@ -7281,6 +7279,19 @@ mod tests {
             );
         }
         assert!(lines(ErrorCode::AuthForbidden).ends_with("Not made: Two."));
+
+        // What is recorded says it too, and an error that knows better counts.
+        for code in [
+            ErrorCode::StorageDatabaseUnavailable,
+            ErrorCode::DeployInterrupted,
+        ] {
+            assert_eq!(failed(code).outcome(), format!("{} 1+/2", code.as_str()));
+            let mut known = failed(code);
+            known.error.detail = Some(serde_json::json!({ "made": false }));
+            assert_eq!(known.outcome(), format!("{} 1/2", code.as_str()));
+        }
+        let refused = failed(ErrorCode::AuthForbidden).outcome();
+        assert_eq!(refused, "auth.forbidden 1/2");
     }
 
     #[test]
