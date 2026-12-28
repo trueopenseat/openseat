@@ -6,13 +6,17 @@ mod common;
 #[path = "common/galaxy_world.rs"]
 mod galaxy_world;
 
-use galaxy_world::{ANALYTICS, Answer, Hub, MINUTE, world_with};
+use galaxy_world::{ANALYTICS, Answer, Hub, MINUTE, world_on, world_with};
+use openseat_exec::VolumeSupport;
+use openseat_exec::fake::FakeBackend;
 use openseat_store::model::{
     HostMark, JoinRule, NewMember, NodeId, Principal as Member, Release, Space,
 };
 use openseat_store::repo::{BackendRepo, GalaxyRepo, MemberRepo, SpaceRepo, VolumeRepo};
+use openseat_types::{Error, ErrorCode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 const VOLUMES: &str = "/api/v1/galaxies/analytics/volumes";
@@ -599,23 +603,36 @@ async fn a_dashboard_token_reads_the_volumes_and_changes_nothing() {
 /// What a backend says of the host's directories is for administrators.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_administrator_is_told_a_path_of_the_host() {
-    let hub = world().await;
-    // The tree is gone, so the count fails with its path.
-    let tree = tree(&hub, "shared").await;
-    std::fs::remove_dir_all(&tree).unwrap();
-    let path = format!("{SHARED}?measure=true");
-    let host = hub.app.config.server.data_dir.display().to_string();
-    let told = hub.get("adm", &path).await;
-    assert!(!told.status.is_success());
-    assert!(told.message().contains(&host), "{}", told.message());
-    let owner = hub.get("gown", &path).await;
-    assert_eq!(owner.outcome(), told.outcome());
-    assert!(!owner.message().contains(&host), "{}", owner.message());
-    assert!(
-        owner.message().contains("administrator"),
-        "{}",
-        owner.message()
+    const HOST: &str = "/data/volumes";
+    let fake = FakeBackend::new();
+    let hub = Hub::start_on(MEASURED, Arc::new(fake.clone())).await;
+    let hub = world_on(hub).await;
+    volume(&hub, "shared").await;
+    let failure = Error::new(
+        ErrorCode::VolumeQuotaUnavailable,
+        format!("`{HOST}` cannot be read"),
     );
+    fake.set_volume_error("measure_volume", Some(failure));
+    let count = format!("{SHARED}?measure=true");
+    let ask = async |who: &str| {
+        let counted = hub.get(who, &count).await;
+        let made = hub.post(who, VOLUMES, body_of("second")).await;
+        [counted, made]
+    };
+    fake.set_volume_support(VolumeSupport {
+        volumes: false,
+        reason: Some(format!("`{HOST}` is on no file system for volumes")),
+        ..VolumeSupport::default()
+    });
+    let (told, owner) = (ask("adm").await, ask("gown").await);
+    for (told, owner) in told.iter().zip(&owner) {
+        assert!(!told.status.is_success());
+        assert!(told.message().contains(HOST), "{}", told.message());
+        assert_eq!(owner.outcome(), told.outcome());
+        let message = owner.message();
+        assert!(!message.contains(HOST), "{message}");
+        assert!(message.contains("Ask an administrator"), "{message}");
+    }
 }
 
 /// `admin status` says how each backend keeps quotas, and `check` reads the
@@ -626,7 +643,6 @@ async fn only_an_administrator_is_told_a_path_of_the_host() {
 async fn the_status_and_the_check_say_how_volumes_are_kept() {
     use openseat_hub::api::admin::status_with;
     use openseat_hub::api::status_reads::{Probe, Role};
-    use std::sync::Arc;
     const STATUS: &str = "/api/v1/admin/status";
     let plain = world_with("").await;
     let status = plain.get("adm", STATUS).await.json();

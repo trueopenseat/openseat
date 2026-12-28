@@ -98,6 +98,28 @@ impl Hub {
         let mut config = config(dir.path(), extra);
         change(&mut config);
         let app = startup::build(config, None).await.unwrap();
+        Hub::of(dir, app).await
+    }
+
+    /// [`Hub::start`] with this backend in the place of `testing`.
+    #[allow(dead_code)]
+    pub async fn start_on(extra: &str, backend: Arc<dyn openseat_exec::KindBackend>) -> Hub {
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let app = startup::build_with_backends(
+            config(dir.path(), extra),
+            None,
+            Arc::new(openseat_auth::SystemClock),
+            openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
+            Arc::new(openseat_dispatch::SystemClock::new()),
+            vec![("testing".to_owned(), backend)],
+        );
+        Hub::of(dir, app.await.unwrap()).await
+    }
+
+    async fn of(dir: tempfile::TempDir, app: Arc<App>) -> Hub {
         startup::recover(&app).await.unwrap();
         let otp = app.auth.init_admin("adm", None).await.unwrap().password;
         let mut hub = Hub {
