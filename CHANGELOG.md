@@ -269,7 +269,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   the quotas and the groups of volumes, `openseat admin status` shows how
   each backend keeps quotas, and `openseat-hub backup` names the directory it
   leaves out. In a cluster, a node with other settings for volumes does not
-  join. An installation without volumes sees no change.
+  join. An installation without volumes sees no change. When
+  `storage.project_ids` is set, the helper's log names units of an earlier
+  helper, whose programs could leave a hard quota.
 - In a galaxy's space, whoever may deploy there attaches integrations for
   viewers, and nobody's own account is used for the space's jobs
   (`space.galaxy_owned`). The page that asks a viewer names the galaxy and

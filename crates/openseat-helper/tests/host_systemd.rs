@@ -2549,6 +2549,352 @@ print("ended", flush=True)
     assert!(dir.join("file").exists());
 }
 
+/// The name of the group `gid` of a volume.
+fn volume_group(world: &World, gid: u32) -> String {
+    format!("{}-v{gid}", world.prefix.name())
+}
+
+/// The program of an instance of these tests is Python with this text.
+fn python_program(world: &World, mut operation: Operation, text: &str) -> Operation {
+    let Operation::StartInstance { command, .. } = &mut operation else {
+        panic!("`{}` is no start of an instance", operation.name())
+    };
+    *command = vec![
+        world.python.to_str().unwrap().to_owned(),
+        "-c".to_owned(),
+        text.to_owned(),
+    ];
+    operation
+}
+
+fn at_shared(volume_id: VolumeId, read_only: bool) -> Vec<VolumeMount> {
+    vec![VolumeMount {
+        volume_id,
+        target: "/mnt/shared".into(),
+        read_only,
+    }]
+}
+
+/// G-4: the user of a space that does not mount a volume cannot open it from
+/// outside every sandbox either, not by its path, with the directories above
+/// open to everybody, and not through a process that mounts it. The user of a
+/// space that mounts it has its group in its units alone.
+#[test]
+fn no_user_of_a_space_opens_a_volume_outside_its_unit() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(58300, None, Vec::new());
+    let (volume, dir, gid) = world.volume("own-volume");
+    // Readable by all: the volume's directory alone keeps others out.
+    let marker = dir.join("marker");
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let start = |mounts: Vec<VolumeMount>| {
+        let (instance, space, operation) =
+            world.instance("id -u\necho up\nexec sleep 300\n", Network::Deny);
+        world.done(mounting(operation, mounts));
+        let log = world.wait_for_log(&instance, "up");
+        let uid: u32 = log.lines().next().unwrap().trim().parse().unwrap();
+        let unit = world.instance_unit(&instance);
+        let pid = systemctl(&["show", "--value", "--property=MainPID", &unit]);
+        (space, uid, pid.trim().parse::<u32>().unwrap())
+    };
+    let (_, holder, inside) = start(at_shared(volume, false));
+    let (_, other, _) = start(Vec::new());
+    assert_ne!(holder, other);
+    // Everything above the volume is opened, for this test alone.
+    let above = [
+        world.data.clone(),
+        world.data.join("volumes"),
+        world.data.join("volumes/systemd"),
+    ];
+    for dir in &above {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let reads = |uid: u32, groups: &[String], path: &Path| {
+        let output = std::process::Command::new("setpriv")
+            .args(["--reuid", &uid.to_string(), "--regid", &uid.to_string()])
+            .args(groups)
+            .arg("cat")
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout) == "own-volume\n"
+    };
+    let none = ["--clear-groups".to_owned()];
+    let within = PathBuf::from(format!("/proc/{inside}/root/mnt/shared/marker"));
+    assert!(within.exists(), "root sees the volume in the unit");
+    for path in [&marker, &within] {
+        assert!(!reads(other, &none, path), "{}", path.display());
+    }
+    assert!(!reads(holder, &none, &marker), "the group is the unit's");
+    // The way itself is open: only the group was missing.
+    let group = ["--groups".to_owned(), gid.to_string()];
+    assert!(reads(other, &group, &marker));
+}
+
+/// What a reboot leaves of a volume: `/run` is empty, and the directory is
+/// there. `restore-accounts`, as the early unit runs it, writes the group
+/// again, a new helper starts the unit, and it reads what was written before.
+/// A real boot is not tried here.
+#[test]
+fn the_volume_is_there_after_a_reboot() {
+    if !should_run() {
+        return;
+    }
+    let mut world = World::new(58200, None, Vec::new());
+    let (volume, dir, gid) = world.volume("own-volume");
+    let (instance, space, operation) = world.instance(
+        "echo before > /mnt/shared/kept && chmod 0640 /mnt/shared/kept && echo written\n",
+        Network::Deny,
+    );
+    world.done(mounting(operation, at_shared(volume, false)));
+    world.wait_for_log(&instance, "written");
+    let _ = world.call(Operation::Stop {
+        unit: world.instance_unit(&instance),
+        grace_ms: 0,
+    });
+    let owner = std::fs::metadata(dir.join("kept")).unwrap().uid();
+
+    // Everything of this world in `/run` goes; the names of another helper
+    // of the host stay.
+    let userdb = world.helper.policy().userdb.clone();
+    let group = format!("{}.group", volume_group(&world, gid));
+    let user = format!("{}.user", world.prefix.account_name(owner));
+    let records = [
+        userdb.join(&group),
+        userdb.join(format!("{gid}.group")),
+        userdb.join(&user),
+        userdb.join(format!("{owner}.user")),
+        userdb.join(format!("{}.group", world.prefix.account_name(owner))),
+        userdb.join(format!("{owner}.group")),
+    ];
+    let had: Vec<bool> = records
+        .iter()
+        .map(|path| path.symlink_metadata().is_ok())
+        .collect();
+    assert!(had[..4].iter().all(|had| *had), "{records:?} {had:?}");
+    for path in &records {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::remove_dir_all(&world.run).unwrap();
+
+    let config = world.dir.path().join("hub.toml");
+    std::fs::write(&config, &world.config).unwrap();
+    let restored = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-helper"))
+        .arg("restore-accounts")
+        .arg("--config")
+        .arg(&config)
+        .args(["--hub-user", "nobody"])
+        .output()
+        .unwrap();
+    assert!(restored.status.success(), "{restored:?}");
+    let has: Vec<bool> = records
+        .iter()
+        .map(|path| path.symlink_metadata().is_ok())
+        .collect();
+    assert_eq!(has, had, "{records:?}");
+    let named = std::process::Command::new("getent")
+        .args(["group", &gid.to_string()])
+        .output()
+        .unwrap();
+    let named = String::from_utf8_lossy(&named.stdout).into_owned();
+    let name = volume_group(&world, gid);
+    assert!(named.starts_with(&format!("{name}:")), "{named}");
+
+    // The packaged tmpfiles.d make the runtime directories again.
+    for sub in ["i", "r"] {
+        std::fs::create_dir_all(world.run.join(sub)).unwrap();
+    }
+    chown_tree(&world.run, HUB);
+    for dir in [&world.run, &world.run.join("i"), &world.run.join("r")] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+    }
+    let (log, records) = Log::memory();
+    let bus = Bus::connect(world.prefix.clone()).unwrap();
+    world.helper = Helper::new(world.helper.policy().clone(), Box::new(bus), log);
+    world.records = records;
+    let (instance, operation) = world.instance_in(
+        space,
+        "cat /mnt/shared/marker /mnt/shared/kept; echo after >> /mnt/shared/kept; echo read\n",
+        Network::Deny,
+    );
+    world.done(mounting(operation, at_shared(volume, false)));
+    let log = world.wait_for_log(&instance, "read");
+    assert!(log.contains("own-volume\nbefore\n"), "{log}");
+    let kept = std::fs::metadata(dir.join("kept")).unwrap();
+    assert_eq!((kept.uid(), kept.gid()), (owner, gid));
+}
+
+/// A file system in a file, mounted with project quotas where a world keeps
+/// its volumes. Unmounted when it is dropped.
+struct QuotaDisk {
+    at: PathBuf,
+}
+
+impl QuotaDisk {
+    /// Panics, with what is missing, where the machine cannot do it: a quota
+    /// that nobody tried is not one that holds.
+    fn new(world: &World, kind: &str) -> Self {
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program).args(args).output();
+            let output = output.unwrap_or_else(|e| {
+                panic!("a hard quota on {kind} cannot be tried here: `{program}`: {e}")
+            });
+            assert!(
+                output.status.success(),
+                "a hard quota on {kind} cannot be tried here: `{program}` failed: {}. It needs a \
+                 kernel with project quotas (`CONFIG_QFMT_V2` for ext4, `CONFIG_XFS_QUOTA`), and \
+                 the packages `quota`, `e2fsprogs` and `xfsprogs`",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        };
+        let image = world.dir.path().join(format!("{kind}.img"));
+        // The least size that `mkfs.xfs` accepts is 300 MiB.
+        let file = std::fs::File::create(&image).unwrap();
+        file.set_len(400 << 20).unwrap();
+        drop(file);
+        let image = image.to_str().unwrap();
+        match kind {
+            "ext4" => {
+                let project = [
+                    "-q",
+                    "-O",
+                    "project,quota",
+                    "-E",
+                    "quotatype=prjquota",
+                    image,
+                ];
+                run("mkfs.ext4", &project);
+            }
+            "xfs" => run("mkfs.xfs", &["-q", image]),
+            other => panic!("no such file system: {other}"),
+        }
+        let at = world.data.join("volumes");
+        std::fs::create_dir_all(&at).unwrap();
+        run(
+            "mount",
+            &["-o", "loop,prjquota", image, at.to_str().unwrap()],
+        );
+        let disk = Self { at };
+        std::os::unix::fs::chown(&disk.at, Some(HUB.uid), Some(HUB.gid)).unwrap();
+        std::fs::set_permissions(&disk.at, std::fs::Permissions::from_mode(0o700)).unwrap();
+        disk
+    }
+
+    /// The blocks of 1 KiB that the kernel counts for the project, and its
+    /// limit.
+    fn counted(&self, project: u32) -> (u64, u64) {
+        let output = std::process::Command::new("/usr/sbin/repquota")
+            .args(["-P", "-n", "-v", "-p", "-O", "csv"])
+            .arg(&self.at)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{output:?}");
+        let line = report
+            .lines()
+            .find(|line| line.starts_with(&format!("#{project},")))
+            .unwrap_or_else(|| panic!("project {project} is not in {report}"));
+        eprintln!("{line}");
+        let fields: Vec<&str> = line.split(',').collect();
+        (fields[3].parse().unwrap(), fields[5].parse().unwrap())
+    }
+}
+
+impl Drop for QuotaDisk {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount")
+            .arg("--lazy")
+            .arg(&self.at)
+            .status();
+    }
+}
+
+/// GX-26, GX-29: a program that fills its volume is stopped by the file
+/// system at the quota, with EDQUOT on ext4 and ENOSPC on XFS; it cannot get
+/// out by another project for its files; and the volume beside it is written
+/// on. Where the machine has no project quotas this fails: it does not skip.
+fn a_hard_quota_holds(name_id: u32, kind: &str, errno: i32) {
+    const QUOTA_MIB: u64 = 16;
+    const FILL: &str = r#"
+import os
+def fill(name, mib):
+    block = b"x" * (1 << 20)
+    fd = os.open(f"/mnt/shared/{name}", os.O_WRONLY | os.O_CREAT, 0o640)
+    for n in range(mib):
+        try:
+            os.write(fd, block)
+            os.fsync(fd)
+        except OSError as e:
+            print(name, "stopped", e.errno, n, flush=True)
+            return
+    print(name, "whole", flush=True)
+fill("large", 64)
+os.system("chattr -p 12345 /mnt/shared/large; chattr -P /mnt/shared; chattr -p 12345 /mnt/shared")
+fill("more", 4)
+print("ended", flush=True)
+"#;
+    const BESIDE: &str = r#"
+fd = open("/mnt/shared/beside", "wb")
+for n in range(8):
+    fd.write(b"y" * (1 << 20))
+fd.close()
+print("ended", flush=True)
+"#;
+    let world = World::new(name_id, None, Vec::new());
+    let disk = QuotaDisk::new(&world, kind);
+    let make = || {
+        let id = VolumeId::new();
+        world.volumes.borrow_mut().push(id);
+        let Reply::Volume { project_id, .. } = world.done(Operation::VolumeCreate {
+            volume_id: id,
+            quota_bytes: QUOTA_MIB << 20,
+            hard: true,
+        }) else {
+            panic!("a volume was made")
+        };
+        (id, project_id.expect("a hard quota has a project"))
+    };
+    let (full, project) = make();
+    let (beside, other) = make();
+    assert_ne!(project, other);
+    // A project with a limit and no use is in the report.
+    assert_eq!(disk.counted(project).1, QUOTA_MIB << 10);
+    let run = |volume: VolumeId, text: &str| {
+        let (instance, _, operation) = world.instance("", Network::Deny);
+        let operation = mounting(operation, at_shared(volume, false));
+        world.done(python_program(&world, operation, text));
+        world.wait_for_log(&instance, "ended")
+    };
+    let log = run(full, FILL);
+    assert!(log.contains(&format!("large stopped {errno} ")), "{log}");
+    assert!(log.contains(&format!("more stopped {errno} ")), "{log}");
+    assert_eq!(log.matches("Operation not permitted").count(), 3, "{log}");
+    let (used, limit) = disk.counted(project);
+    assert!(used <= limit && used > limit / 2, "{used} of {limit} KiB");
+    let log = run(beside, BESIDE);
+    assert!(!log.contains("Traceback"), "{log}");
+    assert_eq!(disk.counted(project).0, used, "nothing left the count");
+    assert!(disk.counted(other).0 >= 8 << 10);
+}
+
+#[test]
+fn a_hard_quota_stops_the_writer_on_ext4() {
+    const EDQUOT: i32 = 122;
+    if should_run() {
+        a_hard_quota_holds(58100, "ext4", EDQUOT);
+    }
+}
+
+#[test]
+fn a_hard_quota_stops_the_writer_on_xfs() {
+    const ENOSPC: i32 = 28;
+    if should_run() {
+        a_hard_quota_holds(58000, "xfs", ENOSPC);
+    }
+}
+
 #[test]
 fn a_directory_swapped_for_a_link_while_a_build_runs_never_shows_another_directory() {
     if !should_run() {
@@ -3581,9 +3927,14 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     let userdb = Path::new("/run/userdb");
     let record = userdb.join(format!("{}.user", world.prefix.account_name(id)));
     assert!(record.exists());
+    let (_, _, gid) = world.volume("own-volume");
+    let group = userdb.join(format!("{}.group", volume_group(&world, gid)));
+    assert!(group.exists());
     // As after a reboot: the accounts are gone, the data is there.
     openseat_helper::users::remove_account(userdb, &world.prefix, id);
     assert!(!record.exists());
+    std::fs::remove_file(&group).unwrap();
+    std::fs::remove_file(userdb.join(format!("{gid}.group"))).unwrap();
 
     let config = world.dir.path().join("hub.toml");
     std::fs::write(&config, &world.config).unwrap();
@@ -3699,6 +4050,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         record.exists(),
         "restore-accounts did not write the account"
     );
+    assert!(group.exists(), "nor the group of the volume");
     assert!(getent_passwd(id).starts_with(&format!("{}:", world.prefix.account_name(id))));
 
     // A service with a dynamic user, with the default dependencies, is

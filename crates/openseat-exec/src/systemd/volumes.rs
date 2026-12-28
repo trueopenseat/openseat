@@ -143,7 +143,16 @@ pub(crate) fn volume_error(error: HelperError) -> Error {
 /// The error of a start with volumes. `tidy`: what the Hub had made for it
 /// is removed. The helper looks at the volumes before it makes anything,
 /// so such a refusal has started nothing, and is no crash of the content.
-pub(super) fn start_error(error: HelperError, tidy: bool) -> Error {
+/// `volumes` are the ones of the start: an unknown one is named, since the
+/// space can have several.
+pub(super) fn start_error(error: HelperError, tidy: bool, volumes: &[VolumeId]) -> Error {
+    let unknown = match &error {
+        HelperError::Refused {
+            code: HelperErrorCode::VolumeUnknown,
+            message,
+        } => volumes.iter().find(|id| message.contains(&id.to_string())),
+        _ => None,
+    };
     let before = error.is_unsupported_version()
         || matches!(
             &error,
@@ -158,7 +167,10 @@ pub(super) fn start_error(error: HelperError, tidy: bool) -> Error {
                 ..
             }
         );
-    let coded = volume_error(error);
+    let mut coded = volume_error(error);
+    if let Some(id) = unknown {
+        coded.message = format!("this backend has no volume {id}");
+    }
     if before && tidy {
         mark_not_started(coded)
     } else {
@@ -715,6 +727,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A start with several volumes says which of them is not there, and
+    /// nothing else of the helper's words.
+    #[test]
+    fn a_start_names_the_volume_that_is_not_there() {
+        let ids = [VolumeId::new(), VolumeId::new()];
+        let refused = |message: String| {
+            let code = HelperErrorCode::VolumeUnknown;
+            start_error(HelperError::Refused { code, message }, true, &ids)
+        };
+        let e = refused(format!("volume {} is unknown: secret words", ids[1]));
+        assert!(e.message.contains(&ids[1].to_string()), "{e}");
+        assert!(!e.message.contains(&ids[0].to_string()), "{e}");
+        assert!(!e.message.contains("secret"), "{e}");
+        assert_eq!(e.code, ErrorCode::VolumeNotFound);
+        assert!(refused_before_start(&e));
+        let other = VolumeId::new();
+        let e = refused(format!("volume {other} is unknown"));
+        assert!(!e.message.contains(&other.to_string()), "{e}");
     }
 
     /// The Hub looks for project quotas as the helper does.

@@ -8180,8 +8180,14 @@ fn a_unit_of_an_earlier_helper_holds_a_hard_quota_back() {
             Some(uid),
         );
     };
-    // Another space's is none of this one's.
+    let named = || world.helper.units_without_the_project_filter();
+    assert_eq!(named(), Vec::<String>::new());
+    // Another space's is none of this one's, but the log names it.
     put(uid + 1);
+    let warnings = named();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&unit), "{warnings:?}");
+    assert!(warnings[0].contains("hard quota"), "{warnings:?}");
     world.done(starts(hard));
     put(uid);
     for state in [
@@ -8221,6 +8227,7 @@ fn a_unit_of_an_earlier_helper_holds_a_hard_quota_back() {
     // The units this helper starts, of every kind, do not hold it back.
     world.done(earlier.start());
     world.done(starts(hard));
+    assert_eq!(named(), Vec::<String>::new());
 }
 
 /// Two starts of one unit at the same time: the second is refused, and its

@@ -752,6 +752,81 @@ fn a_line_of_a_run_on_one_node_is_returned_by_another_on_a_local_directory_and_t
     runs_done(&cluster);
 }
 
+/// GX-33, G-4: two nodes keep the volumes of a galaxy in one directory. What
+/// a run on one node writes to a volume, a run on the other reads there, and
+/// both see the same owner and group on it. The nodes run content on
+/// `process`, which gives no group of its own; that each node writes the
+/// group of a `systemd` volume from the directory itself is tested in
+/// `openseat-helper` (`groups_come_back_at_boot`).
+#[test]
+fn a_file_of_one_node_is_read_on_the_other() {
+    if !can_run("a_file_of_one_node_is_read_on_the_other") {
+        return;
+    }
+    let cluster = cluster_of(2);
+    for node in cluster.nodes() {
+        let mut config = std::fs::read_to_string(node.config_path()).unwrap();
+        config.push_str("\n[storage]\nmeasured_quotas = true\n");
+        std::fs::write(node.config_path(), config).unwrap();
+    }
+    let token = cluster.first_admin(0);
+    cluster.node(1).start();
+    let done = |line: &str| {
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let ran = cluster.cli("admin", None, &args, None);
+        assert_eq!(ran.code, 0, "{line}: {}", ran.all());
+        ran.stdout
+    };
+    done("galaxy create analytics --owner admin");
+    done("admin galaxies bounds analytics --volume-quota 1GiB");
+    done("galaxy volume create analytics shared --size 50MiB --kind process");
+    let dir = cluster.dir().join("projects").join("ingest");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        "schema_version = 1\n\n[space]\nname = \"ingest\"\ntype = \"script-bash\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.sh"),
+        "set -eu\ncd \"${OPENSEAT_VOLUME_SHARED:-/nowhere}\"\ntouch written\n\
+         echo \"place $PWD $(stat -c %u:%g:%i .)\"\nsed 's/^/found /' written\n\
+         echo \"$OPENSEAT_RUN\" >> written\n",
+    )
+    .unwrap();
+    let deployed = cluster.cli(
+        "admin",
+        Some(&dir),
+        &["deploy", "--galaxy", "analytics"],
+        None,
+    );
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    done("galaxy volume mount analytics shared ingest");
+
+    // Which node starts a run is the nodes' choice, so runs are asked for
+    // until each has started one.
+    let mut runs: Vec<(usize, String, String)> = Vec::new();
+    while !(0..2).all(|index| runs.iter().any(|(by, ..)| *by == index)) {
+        assert!(runs.len() < 40, "one node starts every run: {runs:?}");
+        let run = asked_run(cluster.node(runs.len() % 2), &token, "ingest");
+        runs_done(&cluster);
+        let by = (0..2).find(|&index| started_by(cluster.node(index), &run));
+        let log = done(&format!("runs log {run}"));
+        runs.push((by.expect("a node started the run"), run, log));
+    }
+    let place = |log: &str| {
+        let line = log.lines().find(|line| line.starts_with("place "));
+        line.unwrap_or_else(|| panic!("no volume: {log}"))
+            .to_owned()
+    };
+    let (last, before) = runs.split_last().unwrap();
+    let (by, _, log) = last;
+    let (writer, wrote, first) = before.last().expect("another node had one before");
+    assert_ne!(by, writer);
+    assert!(log.contains(&format!("found {wrote}")), "{runs:?}");
+    assert_eq!(place(log), place(first), "one directory, one owner");
+}
+
 /// [5.2b1] With the directory standing still for every node: each
 /// answers `200` on `/ready` throughout, and each is shown as stuck. No
 /// node takes a run: one asked for waits until a directory answers.
