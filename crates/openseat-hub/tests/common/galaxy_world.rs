@@ -8,11 +8,12 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use openseat_auth::dashboard::challenge_of;
 use openseat_auth::galaxies::NewGalaxy;
-use openseat_hub::api::{self, Ctx, ErrorMark};
+use openseat_auth::session::CookieKind;
+use openseat_hub::api::{self, Ctx, ErrorMark, reviews};
 use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_store::model::{Principal as Member, Session};
-use openseat_store::repo::{GalaxyRepo, GroupRepo, SessionRepo, UserRepo};
+use openseat_store::repo::{GalaxyRepo, GroupRepo, ReviewRepo, SessionRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::config::HubConfig;
 use openseat_types::id::{SessionId, UserId};
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use tower::ServiceExt;
 
 pub const PASSWORD: &str = "a password of the test";
@@ -50,6 +52,17 @@ pub struct Hub {
     pub app: Arc<App>,
     pub router: axum::Router,
     pub tokens: BTreeMap<String, String>,
+    /// How many reviews were prepared: each has a session of its own.
+    reviews: AtomicI64,
+}
+
+/// A review that waits: who prepared it, how long ago the session signed in,
+/// and the id.
+pub struct Prepared {
+    pub who: String,
+    pub age: i64,
+    pub id: String,
+    pub answer: Value,
 }
 
 #[derive(Debug)]
@@ -104,6 +117,7 @@ impl Hub {
             router: api::router(Arc::clone(&app)),
             app,
             tokens: BTreeMap::new(),
+            reviews: AtomicI64::new(0),
             _dir: dir,
         };
         hub.first_sign_in("adm", &otp, true).await;
@@ -287,6 +301,80 @@ impl Hub {
             .await
             .unwrap()
             .value
+    }
+
+    /// Asks for a review with a token of the dashboard whose session signed
+    /// in about `age` ago, and its age.
+    pub async fn ask_review(&self, who: &str, age: i64, body: Value) -> (i64, Answer) {
+        let age = age + self.reviews.fetch_add(1, Ordering::Relaxed);
+        let token = self.dashboard(who, age).await;
+        let mut body = body;
+        body["return_to"] = json!("/");
+        let answer = self.send(&token, "POST", "/api/v1/reviews", None, Some(body));
+        (age, answer.await)
+    }
+
+    /// A review of the change, which the Hub prepares.
+    pub async fn prepared(&self, who: &str, age: i64, body: Value) -> Prepared {
+        let (age, made) = self.ask_review(who, age, body).await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        let answer = made.json();
+        Prepared {
+            who: who.to_owned(),
+            age,
+            id: answer["id"].as_str().unwrap().to_owned(),
+            answer,
+        }
+    }
+
+    /// What the page of the review says, a line for each.
+    pub async fn words(&self, review: &Prepared) -> Vec<String> {
+        let row = self.app.store.review(&review.id).await.unwrap().unwrap();
+        reviews::words(&reviews::stored_of(&row).unwrap())
+    }
+
+    /// The person agrees on the page of the Hub, with the password and the
+    /// name typed: the status and the page.
+    pub async fn agree(&self, review: &Prepared, name: &str) -> (u16, String) {
+        self.agree_with(review, PASSWORD, name).await
+    }
+
+    pub async fn agree_with(&self, review: &Prepared, password: &str, name: &str) -> (u16, String) {
+        let value = format!("{:x>43}", format!("{}-{}", review.who, review.age));
+        let cookies = self.app.auth.cookies();
+        let cookie = cookies.set(CookieKind::Session, &value, false).unwrap();
+        let form = format!("password={}&confirm={name}", password.replace(' ', "+"));
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/auth/review/{}", review.id))
+            .header(header::COOKIE, cookie.split(';').next().unwrap())
+            .header(header::ORIGIN, self.app.hub_origin.clone())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        request.extensions_mut().insert(Ctx {
+            request_id: "test-request".to_owned(),
+            client: HERE,
+            https: false,
+        });
+        let answer = self.router.clone().oneshot(request).await.unwrap();
+        let status = answer.status().as_u16();
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The person agrees, and the change is made.
+    pub async fn agreed(&self, review: &Prepared, name: &str) {
+        let (status, page) = self.agree(review, name).await;
+        assert_eq!(status, 303, "{page}");
+        assert_eq!(self.ended(review).await, "done", "{page}");
+    }
+
+    /// How the review ended: `done`, or the code of the refusal.
+    pub async fn ended(&self, review: &Prepared) -> String {
+        let row = self.app.store.review(&review.id).await.unwrap().unwrap();
+        let outcome = row.outcome.unwrap_or_default();
+        outcome.split(' ').next().unwrap_or_default().to_owned()
     }
 }
 

@@ -30,7 +30,10 @@ dashboard's token, and no review can be made for it.
 | `secret_delete` | The name of the secret | Confirm |
 | `settings` of the launch command, its environment, the network, the identity a space is given, what it passes on, the connect identity | The same words | Strong |
 | `self_access` | "The space's access to its own state … is switched on (it is off now)" | Strong |
-| `access` | The visibility, and each rule given, replaced or lost, each principal by name, kind and id | Strong |
+| `access` | The visibility, and each rule given, replaced or lost, each principal by name, kind and id; and each rule that someone has as a member of the galaxy and that ends | Strong |
+| `galaxy_member` | That the account or group becomes a member of the galaxy with a galaxy role, gets another one or is no member any more; what the role gives in the galaxy and in every space of it, or what is gained and lost; how many spaces there are, with the names of those the person may open; the rules that stop counting or count again, and the offers that end | Strong |
+| `galaxy_bounds` | Each bound that changes, as old and new, with what the galaxy has now | Strong |
+| `space_move` | Where the space goes, what the old and the new owner hold in it afterwards, what ends with the move and what goes along | Strong |
 | `address_add`, `address_remove`, `address_primary` | An alias or custom domain added, taken off, or made the name of the space | Strong |
 | `integration_attach`, `integration_detach` | The integration by name, kind and id, and as whom it acts (viewers, the service, the owner); for the owner, what changed in the space since the last approval | Strong |
 | `owner_approve` | That the owner approves the whole state, and what changed since the last approval: which part, who changed it, the version's number, the names | Strong |
@@ -84,10 +87,15 @@ answer is that there is no such space.
 | `role_create`, `role_update`, `role_delete` | `server.roles.manage` (the role `admin` only) |
 | `integration_create`, `integration_update`, `integration_delete` | `server.integrations.manage` |
 | `backend_state` | `server.backends.manage` |
+| `galaxy_member` | `galaxy.members.manage` in the galaxy |
+| `galaxy_bounds` | `server.galaxies.manage` |
+| `space_move` | into a galaxy: `galaxy.spaces.create` in it, and the space's owner with everything in the space; to an account: `galaxy.spaces.transfer` with everything in the space; `me`: the account the space is offered to |
 | `node_drain` | `server.nodes.manage` |
 
 The changes that need a server permission also need a sign-in by proof within
-the last 15 minutes (`auth.fresh_signin_required`). What a person may give to
+the last 15 minutes (`auth.fresh_signin_required`). A change of a galaxy needs
+one where the person has the power by their server role: what a role in the
+galaxy gives needs none. What a person may give to
 others is asked too: a role, an account, a group or an access rule that holds
 more than the person is refused when the review is prepared (`role.not_held`,
 `role.target_exceeds`), not after the password.
@@ -194,6 +202,11 @@ Hub's key, and the row's changes are emptied once the review ends.
   Otherwise the review makes nothing and says `auth.fresh_signin_required`
   (403).
 - The deletion of a space is the only change of its review.
+- `end_bound` in an `access` change names whose rule as a member of the galaxy
+  ends (`[{"principal_kind", "principal"}]`), as in the route. A name that has
+  no such rule, that is given twice or that has a rule in the same change is
+  refused (`request.invalid`). Each is noted by id, as the names of the rules
+  are. Such a rule that is not named stays.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.
 - An address, an integration and the owner's approval are named once each.
@@ -299,6 +312,51 @@ the space roles that a server or galaxy role names: each is noted by its key and
 revision. A `group_role` is refused too when the members of the group are other
 people than when it was prepared. The page
 lists at most 100 tokens and says how many more there are.
+
+### Reviews of galaxies
+
+**A member and the bounds.** `galaxy_member` and `galaxy_bounds` are the only
+change of their review and name no space; the review reads back with `object`,
+whose `kind` is `galaxy`, and the name to type is the galaxy's.
+
+- `{"kind": "galaxy_member", "galaxy": ..., "principal_kind": "user",
+  "principal": ..., "role": ...}`. `principal_kind` is `user` or `group`.
+  `null`, or no `role`, takes the member out.
+- `{"kind": "galaxy_bounds", "galaxy": ..., "bounds": {"max_spaces": ...,
+  "max_volumes": ..., "volume_quota": ...}}`, the body of the route: a bound
+  that is absent is kept.
+
+The Hub refuses when the review is prepared what the route refuses, with the
+same code: a role that holds more than the person (`role.not_held`), the last
+owner (`galaxy.last_owner`), a galaxy the person may not open
+(`galaxy.not_found`); and what changes nothing (`request.invalid`). The page
+names the spaces of the galaxy that the person may open and counts the others.
+At the agreement the Hub refuses the review (`review.object_changed`) and makes
+nothing when the galaxy, the account, the group or a role is another one than
+was noted, when the member has changed, left or come back, when the members of
+the group are other people, and, for the bounds, when the galaxy has changed.
+The spaces that the page names are those of the time the review was prepared:
+one that is made afterwards does not refuse it, and the page says that the role
+reaches it too.
+
+**A space gets another owner.** `space_move` is the only change of its review.
+The review names the space, and the name to type is the space's:
+
+- `{"space": ..., "changes": [{"kind": "space_move", "to": {"galaxy": ...}}]}`
+  moves the space of an account into the galaxy.
+- `{"to": {"account": ...}}` offers a space of a galaxy to the account. Nothing
+  moves until the account accepts.
+- `{"to": "me"}` accepts the offer made to the person. They may not open the
+  space yet, so the page says how many secrets, attached integrations and
+  access rules come with it, and none of their names.
+
+Each is asked by the check of its route and refused as the route refuses, when
+it is prepared. At the agreement the Hub refuses the review
+(`review.object_changed`) when the space changed or belongs to another owner,
+when the members of the galaxy it moves into changed, when the account's name
+stands for another one, when the space was offered to someone meanwhile, and,
+for the person who accepts, when the offer is another one or something else
+comes with the space. An offer is withdrawn or declined with the command line.
 
 ## The steps
 
