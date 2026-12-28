@@ -499,7 +499,8 @@ mod tests {
                  [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
                  [isolation]\n{isolation}\n\
                  [[backends]]\nname = \"units\"\nkind = \"systemd\"\ndefault = true\n\
-                 [[backends]]\nname = \"containers\"\nkind = \"podman\"\n"
+                 [[backends]]\nname = \"containers\"\nkind = \"podman\"\n\
+                 [[images]]\nname = \"python\"\nreference = \"localhost/test/python:1\"\n"
             );
             DeployConfig::from_hub(&HubConfig::parse(&text).unwrap(), "local")
         };

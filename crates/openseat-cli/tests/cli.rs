@@ -5978,7 +5978,7 @@ fn a_galaxy_is_shown_with_its_volumes_where_the_hub_has_them() {
     assert_eq!(shown["volumes"][0]["name"], "shared");
     // Any other failure is one.
     let mock = with(|| error(ErrorCode::AuthForbidden, "You may not see them."));
-    let ran = galaxy(&mock, &["show", "analytics"], "").expect(1);
+    let ran = galaxy(&mock, &["show", "analytics"], "").expect(3);
     assert!(ran.stderr.contains("auth.forbidden"), "{ran:#?}");
 }
 
