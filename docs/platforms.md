@@ -153,6 +153,9 @@ What they do not show:
 *   **Not those distributions' kernels.** The kernel was the host's
     (Ubuntu's in CI). A RHEL 9 kernel (5.14 with backports) was never
     used.
+    Published outputs and the look for the host's C library need Linux 5.8
+    or later, which says on which mount a file lies (`STATX_MNT_ID`). On an
+    older kernel the hand-over of an output fails and says so.
 *   **No resource limits.** The containers have no memory, pids or cpu
     controller for units. The probe reports `resource_limits` as missing
     there, which is true of the container and says nothing about a real

@@ -3526,10 +3526,7 @@ mod tests {
                 "openseat-deploy/src/output.rs",
                 &["choose_index", "measure"],
             ),
-            (
-                "openseat-proxy/src/static_output.rs",
-                &["open_beneath", "lookup"],
-            ),
+            ("openseat-proxy/src/static_output.rs", &["lookup", "found"]),
             ("openseat-hub/src/api/logs.rs", &[]),
             ("openseat-hub/src/api/runs.rs", &[]),
             ("openseat-hub/src/api/deployments.rs", &[]),
@@ -3575,13 +3572,15 @@ mod tests {
         // What is asked of the facts of a file that were read before
         // (`meta.is_dir()`), and the awaited look of an open file
         // (`file.metadata().await`, a guarded call), are not such.
-        const PLAIN: [&str; 12] = [
+        const PLAIN: [&str; 14] = [
             "tokio::fs::",
             "File::open(",
             "File::create(",
             "spawn_blocking(",
             "rustix::fs::open(",
             "openat(",
+            "beneath::hold(",
+            "beneath::open_",
             "read_dir(",
             ".is_dir()",
             ".is_file()",
