@@ -772,6 +772,29 @@ mod tests {
         assert!(enforced_names(&one, &ranges((10000, 19999), (30000, 30999))).is_empty());
     }
 
+    /// The groups of volumes too, by what they are: a node that writes the
+    /// default out, or whose release has no such key, is like the others.
+    #[test]
+    fn the_groups_of_volumes_of_a_podman_backend_are_in_its_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        use openseat_types::config::BackendKind::Podman;
+        let groups = |range: Option<[u32; 2]>| {
+            items_with(&keys, Podman, move |c| {
+                let podman = c.backends[0].podman.get_or_insert_with(Default::default);
+                podman.volume_gids = range;
+            })
+        };
+        let default = groups(None);
+        assert!(enforced_names(&default, &groups(Some([61_000, 61_999]))).is_empty());
+        for other in [[61_000, 61_998], [62_000, 62_999]] {
+            assert_eq!(
+                enforced_names(&default, &groups(Some(other))),
+                vec!["backend.testing"]
+            );
+        }
+    }
+
     #[test]
     fn a_process_backend_has_no_id_range_in_any_item() {
         let dir = tempfile::tempdir().unwrap();

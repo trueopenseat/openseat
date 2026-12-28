@@ -7,6 +7,7 @@
 //! the set-up script that `openseat-hub containers setup --print` prints,
 //! which root runs once (C70, C89).
 
+use crate::paths::lexical;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -28,10 +29,14 @@ pub const HUB_GROUP: &str = "openseat";
 /// The set-up's record: its version alone, one line (C83).
 pub const SETUP_FILE: &str = "/etc/openseat/podman-setup";
 /// The version of the set-up. A Hub establishes its protections again
-/// when the recorded version differs (C83). Still 1 although what it
-/// writes has changed since: no set-up has been released. Bump it, with
-/// [`CONF_CANARY_VALUE`], at the first change after a release.
-pub const SETUP_VERSION: u32 = 1;
+/// when the recorded version differs (C83). Version 2 makes the directory
+/// of the entry's volumes ([`volumes_root`], GX-27).
+pub const SETUP_VERSION: u32 = 2;
+/// The oldest set-up this release works with (DL-18). Version 1 has no
+/// volumes; everything else works as with version 2.
+pub const OLDEST_SETUP_VERSION: u32 = 1;
+/// The first set-up that has volumes.
+pub const VOLUMES_SETUP_VERSION: u32 = 2;
 /// The one `containers.conf` Podman reads (C113): root's, mode 0644,
 /// written by the set-up. The runtime user's `podman.service` sets
 /// `CONTAINERS_CONF` to it, so that Podman reads no other system or user
@@ -48,7 +53,12 @@ pub const MOUNTS_FILE: &str = "/etc/openseat/podman-mounts.conf";
 /// 4.3-F reads it back from a probe container's `inspect`: present with
 /// [`CONF_CANARY_VALUE`], the API read that file.
 pub const CONF_CANARY_KEY: &str = "io.openseat.containers-conf";
-/// The canary's value: [`SETUP_VERSION`], as text.
+/// The canary's value: the version of [`CONTAINERS_CONF`]'s own content,
+/// which is not [`SETUP_VERSION`]. Bump it only when what that file sets
+/// changes. A container keeps the value it was made with and is compared
+/// with this one, so another value here would turn every container that
+/// runs into one that is not the Hub's plan; and the set-up would write the
+/// file again and stop Podman's API service.
 pub const CONF_CANARY_VALUE: &str = "1";
 
 /// The address the DNS of a container with an allowed network comes
@@ -153,6 +163,15 @@ pub const TMPFILES_FILE: &str = "/etc/tmpfiles.d/openseat-podman.conf";
 pub const DEFAULT_SPACE_UIDS: (u32, u32) = (10000, 60000);
 /// Container-side ids of running builds, inclusive (`build_uids`).
 pub const DEFAULT_BUILD_UIDS: (u32, u32) = (9000, 9999);
+/// Container-side group ids of volumes, inclusive (`volume_gids`), when
+/// the entry gives none (GX-27).
+pub const DEFAULT_VOLUME_GIDS: (u32, u32) = (61000, 61999);
+/// The directory of the volumes of every `podman` entry in
+/// `storage.volumes_dir`; each entry has one directory in it.
+pub const VOLUMES_KIND_DIR: &str = "podman";
+/// The command that prints the set-up, as every message and the documents
+/// give it.
+pub const PRINT_SETUP: &str = "openseat-hub containers setup --print > podman-setup.sh";
 /// How many subordinate user and group ids the runtime user gets (C70).
 pub const SUBID_COUNT: u32 = 65536;
 /// Where the set-up starts to look for a free subordinate range: the
@@ -751,6 +770,116 @@ pub fn check_uid_range(first: u32, last: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The container-side id the kind's probes run as: one in neither range,
+/// below 65,534 (`nobody`) and from 1000, the highest such whose id below
+/// (the peer probe's "other space", C134(6), F20) is in neither range
+/// either. `None` when the two ranges leave no such pair.
+pub fn probe_id(space_uids: (u32, u32), build_uids: (u32, u32)) -> Option<u32> {
+    let held = |id: u32| {
+        (space_uids.0..=space_uids.1).contains(&id) || (build_uids.0..=build_uids.1).contains(&id)
+    };
+    (RESERVED_UIDS_BELOW + 1..NOBODY_UID)
+        .rev()
+        .find(|id| !held(*id) && !held(*id - 1))
+}
+
+/// A range of container-side group ids for volumes, beside the entry's
+/// other two (GX-27): inside 1000 to 65535, without 65534, and apart from
+/// the ids of spaces, of builds and of the probes, since a container with
+/// one of those would be in the group of a volume.
+pub fn check_volume_gids(
+    (first, last): (u32, u32),
+    space_uids: (u32, u32),
+    build_uids: (u32, u32),
+) -> Result<(), String> {
+    check_uid_range(first, last)?;
+    let meets = |(low, high): (u32, u32)| first <= high && low <= last;
+    for (name, other) in [("space_uids", space_uids), ("build_uids", build_uids)] {
+        if meets(other) {
+            return Err(format!(
+                "[{first}, {last}] meets {name} [{}, {}]: a container would run with the group \
+                 of a volume that is not its own. Give the volumes a range apart",
+                other.0, other.1
+            ));
+        }
+    }
+    if let Some(probe) = probe_id(space_uids, build_uids)
+        && meets((probe - 1, probe))
+    {
+        return Err(format!(
+            "[{first}, {last}] holds an id of {} and {probe}, which the Hub's probe containers \
+             run as. Give the volumes a range apart",
+            probe - 1
+        ));
+    }
+    Ok(())
+}
+
+/// The directory of one `podman` entry's volumes, as the configuration has
+/// it: `<volumes_dir>/podman/<backend>`, the runtime user's, 0700. `Err`,
+/// with what to change, when the runtime user could not reach it or it is
+/// no directory for volumes alone (DL-19). As the paths are written;
+/// the printed set-up and the kind also compare them as the host resolves
+/// them.
+pub fn volumes_root(config: &crate::config::HubConfig, backend: &str) -> Result<PathBuf, String> {
+    let entry = config
+        .backend(backend)
+        .and_then(crate::config::BackendConfig::podman_settings)
+        .ok_or_else(|| format!("the configuration has no backend `{backend}` of kind `podman`"))?;
+    volumes_root_in(
+        &config.server.data_dir,
+        &config.server.keys_dir,
+        &config.volumes_dir(),
+        &entry.socket,
+        backend,
+    )
+}
+
+/// [`volumes_root`] from its parts: the Hub's data and key directories,
+/// `storage.volumes_dir` or its default, and the runtime's socket.
+pub fn volumes_root_in(
+    data_dir: &Path,
+    keys_dir: &Path,
+    volumes_dir: &Path,
+    socket: &Path,
+    backend: &str,
+) -> Result<PathBuf, String> {
+    let root = volumes_dir.join(VOLUMES_KIND_DIR).join(backend);
+    plain_path(
+        &root,
+        "the directory of the backend's volumes in storage.volumes_dir,",
+    )?;
+    if backend.is_empty() || backend.contains('/') {
+        return Err(format!("`{backend}` is not the name of a backend"));
+    }
+    for hub in [data_dir, keys_dir] {
+        let hub = lexical(hub);
+        if root.starts_with(&hub) || hub.starts_with(&root) {
+            return Err(volumes_inside(volumes_dir, &hub));
+        }
+    }
+    for kind in kind_dirs(socket) {
+        if root.starts_with(kind) || kind.starts_with(&root) {
+            return Err(volumes_inside(volumes_dir, kind));
+        }
+    }
+    Ok(root)
+}
+
+/// Why an entry has no volumes when `storage.volumes_dir`, or the default
+/// in its place, and `other`, a directory of the Hub's or of the kind's,
+/// are inside one another.
+pub fn volumes_inside(volumes_dir: &Path, other: &Path) -> String {
+    format!(
+        "the volumes would lie in {} (`storage.volumes_dir`), and {} is not for them: Podman's \
+         user cannot enter the Hub's own directories, and the set-up's undo removes the podman \
+         kind's. Set `storage.volumes_dir` to a directory outside both, best a file system of \
+         its own, then print the set-up again (`{PRINT_SETUP}`) and run it",
+        volumes_dir.display(),
+        other.display()
+    )
+}
+
 /// A container-side id the store holds for a space, in use or being
 /// released.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1044,6 +1173,157 @@ mod rules_tests {
     }
 
     #[test]
+    fn the_probe_id_is_in_neither_range() {
+        assert_eq!(probe_id((10_000, 60_000), (9000, 9999)), Some(65_533));
+        assert_eq!(probe_id((1000, 65_533), (9000, 9999)), None);
+        assert_eq!(probe_id((60_000, 65_533), (1000, 59_999)), None);
+        // The peer's id, one below, is a space's: not this pair.
+        assert_eq!(probe_id((60_000, 65_532), (1000, 59_999)), None);
+        assert_eq!(probe_id((60_000, 65_531), (1000, 59_999)), Some(65_533));
+    }
+
+    /// GX-27: a container with an id of another range would be in the group
+    /// of a volume. Mutations caught: each of the refusals removed.
+    #[test]
+    fn the_range_of_groups_meets_no_other() {
+        let (spaces, builds) = (DEFAULT_SPACE_UIDS, DEFAULT_BUILD_UIDS);
+        let check = |range| check_volume_gids(range, spaces, builds);
+        for fine in [
+            DEFAULT_VOLUME_GIDS,
+            (1000, 8999),
+            (60_001, 65_531),
+            (65_535, 65_535),
+            (61_000, 61_000),
+        ] {
+            assert_eq!(check(fine), Ok(()), "{fine:?}");
+        }
+        for (range, why) in [
+            ((999, 1500), "within 1000 to 65535"),
+            ((65_535, 65_536), "within 1000 to 65535"),
+            ((62_000, 61_000), "the first not greater"),
+            ((65_534, 65_534), "holds 65534"),
+            ((60_001, 65_535), "holds 65534"),
+            // The first id, the last, the whole, a part.
+            ((60_000, 60_001), "meets space_uids [10000, 60000]"),
+            ((9_999, 10_000), "meets space_uids [10000, 60000]"),
+            ((20_000, 20_001), "meets space_uids [10000, 60000]"),
+            ((8_000, 9_000), "meets build_uids [9000, 9999]"),
+            ((9_500, 9_600), "meets build_uids [9000, 9999]"),
+            // The probes' id and the one below it.
+            ((65_533, 65_533), "65532 and 65533"),
+            ((61_000, 65_532), "65532 and 65533"),
+        ] {
+            let refused = check(range).expect_err(&format!("{range:?}"));
+            assert!(refused.contains(why), "{range:?}: {refused}");
+            assert!(
+                refused.contains(&format!("[{}, {}]", range.0, range.1)),
+                "{refused}"
+            );
+        }
+        // The probes' ids follow the other two ranges.
+        let refused = check_volume_gids((61_000, 61_999), (62_000, 65_533), builds).unwrap_err();
+        assert!(refused.contains("61998 and 61999"), "{refused}");
+    }
+
+    /// Without `volume_gids` the entry has the default, by the same rules:
+    /// where another range has a part of it there are no volumes, and
+    /// nothing else changes.
+    #[test]
+    fn the_default_range_of_groups_meets_no_other() {
+        let mut entry = crate::config::PodmanConfig::default();
+        assert_eq!(entry.volume_group_ids(), Ok(DEFAULT_VOLUME_GIDS));
+        entry.space_uids = (20_000, 61_000);
+        let why = entry.volume_group_ids().unwrap_err();
+        assert!(
+            why.contains("volume_gids") && why.contains("space_uids [20000, 61000]"),
+            "{why}"
+        );
+        entry.volume_gids = Some([62_000, 62_999]);
+        assert_eq!(entry.volume_group_ids(), Ok((62_000, 62_999)));
+        entry.space_uids = (62_500, 62_600);
+        assert!(entry.volume_group_ids().is_err());
+        let mut entry = crate::config::PodmanConfig {
+            build_uids: (61_999, 62_100),
+            ..Default::default()
+        };
+        assert!(entry.volume_group_ids().unwrap_err().contains("build_uids"));
+        entry.build_uids = (9000, 9999);
+        entry.space_uids = (62_000, 65_533);
+        assert!(entry.volume_group_ids().unwrap_err().contains("61999"));
+    }
+
+    /// DL-19: the data directory is the Hub's user's alone. Mutations
+    /// caught: each comparison left out.
+    #[test]
+    fn volumes_inside_the_data_directory_are_refused() {
+        let mut config = crate::config::HubConfig::default();
+        let with = |config: &mut crate::config::HubConfig, dir: &str| {
+            config.storage.volumes_dir = Some(dir.into());
+        };
+        let entry = crate::config::BackendConfig {
+            name: "containers".into(),
+            kind: crate::config::BackendKind::Podman,
+            ..config.backends[0].clone()
+        };
+        config.backends.push(entry);
+        // The default place.
+        let why = volumes_root(&config, "containers").unwrap_err();
+        for part in [
+            "storage.volumes_dir",
+            "/var/lib/openseat/volumes",
+            PRINT_SETUP,
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        with(&mut config, "/data/volumes");
+        assert_eq!(
+            volumes_root(&config, "containers"),
+            Ok(PathBuf::from("/data/volumes/podman/containers"))
+        );
+        // Also where the data directory is written with `..`.
+        config.server.data_dir = "/data/x/../volumes".into();
+        assert!(volumes_root(&config, "containers").is_err());
+        config.server.data_dir = "/data/volumes/podman".into();
+        assert!(volumes_root(&config, "containers").is_err());
+        config.server.data_dir = "/data/volumes/podman/containers/hub".into();
+        assert!(volumes_root(&config, "containers").is_err());
+        config.server.data_dir = "/var/lib/openseat".into();
+        for (dir, why) in [
+            ("/var/lib/openseat", "/var/lib/openseat"),
+            ("/var/lib/openseat/volumes/more", "/var/lib/openseat"),
+            ("/etc/openseat/keys/v", "/etc/openseat/keys"),
+            // The undo of the set-up removes the first; the second is in
+            // memory; the third is Podman's storage.
+            ("/var/lib/openseat-podman/volumes", DATA_ROOT),
+            ("/run/openseat-ctr/volumes", RUN_ROOT),
+            ("/var/lib/openseat-runtime/volumes", RUNTIME_HOME),
+            ("/run/openseat-podman/volumes", SOCKET_DIR),
+            // What a script and a mount cannot hold safely.
+            ("volumes", "plain absolute path"),
+            ("/data/../var/lib/openseat/volumes", "plain absolute path"),
+            ("/data/my volumes", "plain absolute path"),
+            ("/data/$(id)", "plain absolute path"),
+        ] {
+            with(&mut config, dir);
+            let refused = volumes_root(&config, "containers").expect_err(dir);
+            assert!(
+                refused.contains(why) && refused.contains("storage.volumes_dir"),
+                "{dir}: {refused}"
+            );
+        }
+        with(&mut config, "/data/volumes");
+        for name in ["default", "none"] {
+            let refused = volumes_root(&config, name).unwrap_err();
+            assert!(refused.contains(&format!("`{name}`")), "{refused}");
+        }
+        // The set-up reads the file before a name in it is checked.
+        for name in ["..", ".", "a/b", "", "/etc", "a b"] {
+            config.backends[1].name = name.into();
+            assert!(volumes_root(&config, name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
     fn an_image_reference_has_the_documented_forms_and_no_credentials() {
         let hex = "0123456789abcdef".repeat(4);
         for fine in [
@@ -1164,9 +1444,14 @@ mod tests {
         assert_eq!(format!("{}.mount", escape_path(RUN_ROOT)), RUN_ROOT_UNIT);
     }
 
+    /// The file is of version 1 of the set-up still, and so are the
+    /// containers that a host has: another value would make each of them
+    /// another than its plan (`openseat_exec::podman::drift`), and stop
+    /// Podman's API service when the set-up runs again.
     #[test]
-    fn the_canary_is_the_setup_version() {
-        assert_eq!(CONF_CANARY_VALUE, SETUP_VERSION.to_string());
+    fn a_new_set_up_changes_no_canary() {
+        assert_eq!(SETUP_VERSION, 2);
+        assert_eq!(CONF_CANARY_VALUE, "1");
     }
 
     #[test]

@@ -1688,7 +1688,16 @@ impl BackendConfig {
         match self.kind {
             BackendKind::Podman => {
                 let podman = self.podman.clone().unwrap_or_default();
-                format!("{:?} {:?}", podman.space_uids, podman.build_uids)
+                let mut text = format!("{:?} {:?}", podman.space_uids, podman.build_uids);
+                // The groups of volumes only when they are not the default,
+                // so that a node of a release before volumes, or one that
+                // writes the default out, is like the others.
+                if let Some([first, last]) = podman.volume_gids
+                    && (first, last) != crate::podman::DEFAULT_VOLUME_GIDS
+                {
+                    text.push_str(&format!(" volumes {:?}", (first, last)));
+                }
+                text
             }
             BackendKind::Systemd => format!("{:?}", isolation.uid_range),
             BackendKind::Kubernetes => format!(
@@ -1721,6 +1730,36 @@ pub struct PodmanConfig {
     /// writes it (C100). Without it such a version is refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accept_version: Option<String>,
+    /// The container-side group ids of volumes, first and last (GX-27).
+    /// [`PodmanConfig::volume_group_ids`] gives those in use.
+    #[serde(
+        deserialize_with = "two_numbers_if_set",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub volume_gids: Option<IdRange>,
+}
+
+impl PodmanConfig {
+    /// The container-side group ids the entry's volumes have, first and
+    /// last: `volume_gids`, or [`crate::podman::DEFAULT_VOLUME_GIDS`]. The
+    /// Hub and the helper both ask here. `Err`, with what to change, when
+    /// the range meets another of the entry: then it has no volumes. The
+    /// configuration refuses such a range where it is given; the default is
+    /// no reason to refuse an entry that worked without volumes.
+    pub fn volume_group_ids(&self) -> Result<(u32, u32), String> {
+        let (first, last) = match self.volume_gids {
+            Some([first, last]) => (first, last),
+            None => crate::podman::DEFAULT_VOLUME_GIDS,
+        };
+        match crate::podman::check_volume_gids((first, last), self.space_uids, self.build_uids) {
+            Ok(()) => Ok((first, last)),
+            Err(why) if self.volume_gids.is_some() => Err(format!("volume_gids {why}")),
+            Err(why) => Err(format!(
+                "the entry gives no `volume_gids`, and the default {why}, with `volume_gids` in \
+                 `[backends.podman]`"
+            )),
+        }
+    }
 }
 
 impl Default for PodmanConfig {
@@ -1732,6 +1771,7 @@ impl Default for PodmanConfig {
             build_uids: crate::podman::DEFAULT_BUILD_UIDS,
             api_timeout: Duration::from_secs(10),
             accept_version: None,
+            volume_gids: None,
         }
     }
 }
@@ -5740,6 +5780,12 @@ impl HubConfig {
                 spaces.0, spaces.1, builds.0, builds.1
             ),
         )?;
+        if let Some([first, last]) = settings.volume_gids {
+            rule(
+                &format!("{key}.volume_gids"),
+                crate::podman::check_volume_gids((first, last), spaces, builds),
+            )?;
+        }
         ensure(
             builds.1 - builds.0 + 1 >= self.builds.concurrent,
             &format!("{key}.build_uids"),
@@ -9230,6 +9276,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(settings.runtime_user, crate::podman::DEFAULT_RUNTIME_USER);
         assert_eq!(settings.space_uids, crate::podman::DEFAULT_SPACE_UIDS);
         assert_eq!(settings.build_uids, crate::podman::DEFAULT_BUILD_UIDS);
+        assert_eq!(settings.volume_gids, None);
         assert_eq!(settings.api_timeout, Duration::from_secs(10));
         assert_eq!(settings.accept_version, None);
         assert_eq!(config.backend("default").unwrap().podman_settings(), None);
@@ -9243,9 +9290,11 @@ path = "/usr/bin/python3.12"
         let config = HubConfig::parse(&podman_with(
             "socket = \"/run/openseat-other/podman.sock\"\nruntime_user = \"ctr\"\n\
              space_uids = [20000, 20100]\nbuild_uids = [1100, 1199]\napi_timeout = \"30s\"\n\
-             accept_version = \"5.4.2\"",
+             accept_version = \"5.4.2\"\nvolume_gids = [30000, 30099]",
         ))
         .unwrap();
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
         let settings = config
             .backend("containers")
             .unwrap()
@@ -9255,6 +9304,59 @@ path = "/usr/bin/python3.12"
         assert_eq!(settings.build_uids, (1100, 1199));
         assert_eq!(settings.api_timeout, Duration::from_secs(30));
         assert_eq!(settings.accept_version.as_deref(), Some("5.4.2"));
+        assert_eq!(settings.volume_gids, Some([30_000, 30_099]));
+    }
+
+    /// GX-27: a range that is given is refused by its key when it meets
+    /// another. The default is not: the entry worked before there were
+    /// volumes, and goes on without them.
+    #[test]
+    fn a_range_of_groups_that_meets_another_is_refused_where_it_is_given() {
+        let key = "backends[containers].podman.volume_gids";
+        for (lines, why) in [
+            ("volume_gids = [999, 2000]", "within 1000 to 65535"),
+            ("volume_gids = [65535, 65536]", "within 1000 to 65535"),
+            ("volume_gids = [61999, 61000]", "the first not greater"),
+            ("volume_gids = [65534, 65535]", "holds 65534"),
+            ("volume_gids = [60000, 61000]", "meets space_uids"),
+            ("volume_gids = [8000, 9000]", "meets build_uids"),
+            ("volume_gids = [65000, 65533]", "65532 and 65533"),
+            (
+                "space_uids = [30000, 40000]\nvolume_gids = [40000, 40001]",
+                "meets space_uids [30000, 40000]",
+            ),
+        ] {
+            refused(&podman_with(lines), key, why);
+        }
+        refused(
+            &podman_with("volume_gids = [61000]"),
+            "two numbers",
+            "found 1",
+        );
+        let config = HubConfig::parse(&podman_with("space_uids = [20000, 61500]")).unwrap();
+        let entry = config.backend("containers").unwrap();
+        assert!(
+            entry.podman_settings().unwrap().volume_group_ids().is_err(),
+            "the default range meets the spaces'"
+        );
+    }
+
+    /// The nodes of a cluster compare the range only when it is not the
+    /// default (DL-20): an entry without it has the text it had before.
+    #[test]
+    fn the_id_ranges_of_an_entry_name_other_groups_only() {
+        let text = |lines: &str| {
+            let config = HubConfig::parse(&podman_with(lines)).unwrap();
+            let entry = config.backend("containers").unwrap();
+            entry.id_range_text(&config.isolation)
+        };
+        let before = "(10000, 60000) (9000, 9999)";
+        assert_eq!(text(""), before);
+        assert_eq!(text("volume_gids = [61000, 61999]"), before);
+        assert_eq!(
+            text("volume_gids = [62000, 62999]"),
+            format!("{before} volumes (62000, 62999)")
+        );
     }
 
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -10115,7 +10217,17 @@ path = "/usr/bin/python3.12"
         );
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let entry = config.backend("containers").unwrap();
-        assert_eq!(entry.podman, Some(PodmanConfig::default()));
+        // The defaults, each written out: the default of the volumes'
+        // groups is not a value of the key's, but what is taken for none.
+        let written = PodmanConfig {
+            volume_gids: Some(crate::podman::DEFAULT_VOLUME_GIDS.into()),
+            ..PodmanConfig::default()
+        };
+        assert_eq!(entry.podman.as_ref(), Some(&written));
+        assert_eq!(
+            written.volume_group_ids(),
+            PodmanConfig::default().volume_group_ids()
+        );
         assert_eq!(config.images.len(), 1);
         assert_eq!(config.images[0].r[0].version, "4.4");
         assert_eq!(config.images[0].r_platform.as_deref(), Some("noble"));
