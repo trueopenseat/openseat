@@ -243,10 +243,11 @@ Checked on the files here without starting anything:
     `CAP_FOWNER`, `CAP_FSETID`, `CAP_DAC_OVERRIDE` and `CAP_SYS_ADMIN`,
     no network, and only `storage.volumes_dir` to write to. It ends at
     once. A `storage.volumes_dir` outside `/var/lib/openseat` must exist
-    and needs drop-ins: `ReadWritePaths=<it>` for
-    `openseat-helper.service`, and the same and
-    `ConditionDirectoryNotEmpty=|<it>/systemd` for
-    `openseat-helper-accounts.service`.
+    and needs drop-ins: `ReadWritePaths=<it>` and
+    `RequiresMountsFor=<it>` for `openseat-helper.service`, and
+    `ReadWritePaths=-<it>` and `ConditionDirectoryNotEmpty=|<it>/systemd`
+    for `openseat-helper-accounts.service`. `docs/galaxies.md`, "Setting
+    up a host for `systemd`", has them written out.
 *   A volume's quota that the filesystem enforces (`storage.project_ids`)
     needs XFS or ext4 (with the feature `project`) mounted with
     `prjquota`, `chattr` and `lsattr` (`e2fsprogs`), and `setquota` and

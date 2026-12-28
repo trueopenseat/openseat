@@ -1374,8 +1374,24 @@ fn a_secret_is_begun_not_made_when_the_review_ends_and_the_page_says_so() {
     let id = w.prepared(json!([{ "kind": "secret_set", "name": "K", "value": "v" }]));
     let done = agree(&w.hub, &w.alice.cookie, &id);
     assert_eq!(done.status, 303, "{}", done.text());
-    assert_eq!(w.review(&id).json()["state"], "begun");
+    let review = w.review(&id).json();
+    assert_eq!(review["state"], "begun");
+    assert_eq!(review["error"], Value::Null);
+    // The change to follow, which is one of the space.
+    let change = review["change_ids"][0].as_str().expect("a change");
+    assert_eq!(review["change_ids"].as_array().unwrap().len(), 1);
     let page = w.page(&id).text();
+    assert!(page.contains(change), "{page}");
+    let store = &w.hub.app.store;
+    let known = w
+        .hub
+        .runtime
+        .block_on(openseat_store::repo::DeploymentRepo::change(
+            store,
+            change.parse().unwrap(),
+        ));
+    let known = known.unwrap().expect("the change");
+    assert_eq!(format!("{:?}", known.kind), "Secrets");
     assert!(page.contains("is making them"), "{page}");
     assert!(!page.contains("its changes were made"), "{page}");
 }

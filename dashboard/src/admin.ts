@@ -57,10 +57,11 @@ function freshSignInButton(): HTMLElement {
 }
 
 // Prepares a review of one change to an account or a group, which names no
-// space, and sends the browser to the Hub's page for it.
-async function adminReview(change: object, at: string, message: HTMLElement): Promise<void> {
+// space, or to the owner of `space`, and sends the browser to the Hub's page for it.
+async function adminReview(change: object, at: string, message: HTMLElement, space?: string): Promise<void> {
   try {
     const review = await send<{ id?: unknown; page?: unknown }>("/api/v1/reviews", {
+      ...(space === undefined ? {} : { space }),
       changes: [change],
       return_to: "/",
     });
@@ -82,11 +83,11 @@ async function serverRoles(id: string, now: string, ...first: RoleData[]): Promi
 
 // A button that opens the picker for one account or group in the panel of `place`. `now` is
 // the role it has, and `change` makes the change of the review.
-function roleButton(label: string, name: string, now: string, first: RoleData[], change: (role: string) => object, place: Place): HTMLElement {
+function roleButton(label: string, name: string, now: string, pick: () => Promise<Picker>, change: (role: string) => object, place: Place): HTMLElement {
   const title = label + " of " + visible(cut(name, 60));
   const open = async (): Promise<void> => {
     try {
-      const picker = await serverRoles("role", now, ...first);
+      const picker = await pick();
       // With a dot, which no role's name has: the button of a role `note` is
       // `role-note`.
       const said = note("role.note");
@@ -195,8 +196,9 @@ async function pagedScreen<T>(
   part: string,
   form: ((place: Place) => HTMLElement) | null,
   drawn: (rows: T[], place: Place) => HTMLElement,
+  at: string = route("admin", part),
 ): Promise<void> {
-  const place: Place = { at: route("admin", part), panel: h("div", null), message: h("p", { "aria-live": "polite" }) };
+  const place: Place = { at, panel: h("div", null), message: h("p", { "aria-live": "polite" }) };
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const more = h("button", { type: "button", hidden: true }, "Load more");
   mount(body, h("h2", null, title), place.panel, holder, more, place.message, form && form(place));
@@ -273,7 +275,7 @@ function userActions(user: UserRow, place: Place): HTMLElement {
   return h(
     "div",
     { class: "actions" },
-    roleButton("Change the role", user.name, user.role, [], (role) => ({ kind: "user_role", name: user.name, role }), place),
+    roleButton("Change the role", user.name, user.role, () => serverRoles("role", user.role), (role) => ({ kind: "user_role", name: user.name, role }), place),
     user.disabled
       ? button("Enable", { kind: "user_enable", name: user.name })
       : button("Disable", { kind: "user_disable", name: user.name }),
@@ -380,7 +382,7 @@ function groupActions(group: GroupRow, place: Place): HTMLElement {
   return h(
     "span",
     null,
-    roleButton("Change the server role", group.name, group.role ?? NO_ROLE.name, [NO_ROLE], change, place),
+    roleButton("Change the server role", group.name, group.role ?? NO_ROLE.name, () => serverRoles("role", group.role ?? NO_ROLE.name, NO_ROLE), change, place),
     " ",
     h("label", null, "Add ", add),
     " ",

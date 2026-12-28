@@ -15,7 +15,8 @@ and out ([`openseat spaces`](./cli.md#openseat-spaces)) and manages
 [volumes](#volumes), the storage that the spaces of a galaxy share
 ([`openseat galaxy volume`](./cli.md#openseat-galaxy-volume)). The same is
 possible over the [HTTP API](./reference/http-routes.md#galaxies). The
-dashboard has no screens for galaxies.
+[dashboard](./dashboard.md#galaxies) shows galaxies with their volumes, and
+changes their members, their limits and the owner of a space.
 
 In a cluster, upgrade every node before you use galaxies: see
 [the upgrade guide](./upgrade.md#galaxies-in-a-cluster).
@@ -331,6 +332,78 @@ node with other settings for volumes does not join.
 
 `openseat-hub check` says under `volumes:` what is wrong and what to change.
 
+### Setting up a host for `systemd`
+
+The numbers are an example. Take ranges that nothing else on the host uses:
+look at `getent group`, `/etc/subgid` and `isolation.uid_range`.
+
+1.  Make a file system for the volumes and mount it with project quotas. For
+    ext4, `/etc/fstab` then has a line such as
+
+    ```text
+    /dev/sdb1  /var/lib/openseat-volumes  ext4  defaults,prjquota  0  2
+    ```
+
+    Make an ext4 file system with
+    `mkfs.ext4 -O project,quota -E quotatype=prjquota`. XFS needs only the
+    option `prjquota`, and takes it when it is mounted, not on a remount.
+    Install the packages `quota` and `e2fsprogs`. For quotas that are only
+    measured, neither the option nor the packages are needed.
+
+2.  Give the directory to the Hub's user, with nobody else let in:
+
+    ```bash
+    sudo chown openseat:openseat /var/lib/openseat-volumes
+    sudo chmod 0700 /var/lib/openseat-volumes
+    ```
+
+3.  Set in `/etc/openseat/hub.toml`:
+
+    ```toml
+    [isolation]
+    volume_gids = [70000, 70999]
+
+    [storage]
+    volumes_dir = "/var/lib/openseat-volumes"
+    project_ids = [500000, 500999]
+    ```
+
+    Each volume takes one group id and, with an enforced quota, one project
+    id. With these ranges the host can have 1000 volumes.
+
+4.  The units of the package may write to `/var/lib/openseat` alone, so a
+    directory elsewhere needs two drop-ins. With
+    `sudo systemctl edit openseat-helper.service`:
+
+    ```ini
+    [Unit]
+    RequiresMountsFor=/var/lib/openseat-volumes
+
+    [Service]
+    ReadWritePaths=/var/lib/openseat-volumes
+    ```
+
+    `RequiresMountsFor` keeps the helper from working in the empty directory
+    below a file system that is not mounted. With
+    `sudo systemctl edit openseat-helper-accounts.service`:
+
+    ```ini
+    [Unit]
+    ConditionDirectoryNotEmpty=|/var/lib/openseat-volumes/systemd
+
+    [Service]
+    ReadWritePaths=-/var/lib/openseat-volumes
+    ```
+
+    That unit writes the groups of the volumes again after a reboot, before
+    another service can get one of their ids.
+
+5.  Restart `openseat-helper.service` and `openseat-hub.service`, and read
+    the lines under `volumes:` of `sudo -u openseat openseat-hub check`.
+
+Do not move or narrow a range once there are volumes in it. A volume keeps
+its group, and `check` names one whose group is outside.
+
 ### Making and mounting one
 
 ```bash
@@ -353,9 +426,28 @@ also works on the `process` kind, where nothing is at `/mnt`. A mount replaces
 the instances of the space. A run that is going keeps the mounts it has. A
 volume is of one kind of backend, and only spaces on that kind mount it.
 
-A space writes files that the other spaces can use, unless its program makes
-them private: a file with mode `0600` stays private. `show` counts such files
-as `unshared`.
+### Files and their modes
+
+On `systemd` each space is a user of its own, and the spaces share a volume by
+its group. A new file gets that group and, unless the program says otherwise,
+mode `0660`; a new directory gets `2770`. The program decides more:
+
+*   A file with mode `0640` is read by the other spaces and changed by its
+    owner alone.
+*   A file with mode `0600` stays private. `show` counts such files as
+    `unshared`.
+*   A program cannot set the set-group-ID bit, which passes the group on to
+    what is made in a directory. `chmod 750 <directory>` keeps the bit that is
+    there, so it fails with "Operation not permitted" in a volume.
+    `chmod 00750 <directory>` works, and so does `os.chmod` of Python, but
+    both take the bit away: files made there afterwards have the group of
+    their space alone and are `unshared`. Leave the modes of directories as
+    they are, and copy trees without their modes (`cp -r`, not `cp -a`).
+
+A space that mounts a volume read-only cannot change what is in it. This is no
+barrier for programs that work together: a socket or a named pipe that the
+writer makes in the volume lets both talk. Mount a volume only in spaces that
+may know of each other.
 
 ### Quotas
 
@@ -364,7 +456,12 @@ each backend has:
 
 *   **Enforced** by the file system: a write above the quota fails. It needs
     XFS or ext4 mounted with `prjquota`, and
-    [`storage.project_ids`](./configuration.md#storage).
+    [`storage.project_ids`](./configuration.md#storage). The program gets
+    `EDQUOT` ("Disk quota exceeded") on ext4 and `ENOSPC` ("No space left on
+    device") on XFS. The number of files has a limit too: one for each 16 KiB
+    of the quota, at least 1024. No program of a space can give its files to
+    another project (`chattr -p`): the call is refused in every instance and
+    run. A network file system such as NFS keeps no such quota.
 *   **Only measured**: the Hub counts what the volume holds, every 10 minutes
     (`galaxies.volume_scan_interval`). A program can write more, and can fill
     the disk. Above the quota the volume is `over_quota`: it gets no new mount
