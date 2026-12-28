@@ -118,6 +118,16 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::GalaxyLastOwner => {
             "Make another account an owner first, with `openseat galaxy members add` or `role`."
         }
+        ErrorCode::VolumeNotFound => "See the galaxy's volumes with `openseat galaxy volume list`.",
+        ErrorCode::VolumeInUse => {
+            "Take it from each space first, with `openseat galaxy volume unmount`."
+        }
+        ErrorCode::VolumeWriterTaken => {
+            "Mount it with `--read-only`; or let several spaces write, if their programs can, with `openseat galaxy volume resize ... --shared-writers on`."
+        }
+        ErrorCode::VolumeOverQuota => {
+            "Delete files in it, or raise its quota with `openseat galaxy volume resize`."
+        }
         ErrorCode::DeployInProgress => {
             "Run `openseat deploy --wait` to queue behind the deployment in progress."
         }

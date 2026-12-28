@@ -38,7 +38,15 @@
 //! are given; but the Hub's user can rename `podman`, and the runtime user
 //! what is in it, so that a volume is not found. So the step also asks the
 //! file system, and gives no project that anything is still counted for:
-//! the directory of a volume alone is one file.
+//! the directory of a volume alone is one file ([`OWN_INODES`]). That is
+//! what counts. The directories of `podman` entries are looked at as far as
+//! that goes: nothing in them can keep others from their quotas.
+//!
+//! A step can be ended at any moment, also after it gave the project and
+//! before it looked whether the volume was still empty. Until it has
+//! looked, the project has the limit of [`PENDING`] files, which only root
+//! can change and no quota has. A volume with such a project is not taken
+//! for one that has its quota.
 
 use crate::deadline::run_limited;
 use crate::files::{self, FileError, Owner, VOLUME_MODE};
@@ -55,7 +63,7 @@ use openseat_types::paths::lexical;
 use openseat_types::spec::{VolumeMount, VolumeMountsError};
 use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -83,17 +91,36 @@ const QUOTA_ROUNDING_KIB: u64 = 64;
 /// failure is 1.
 pub const STEP_NO_QUOTA: u8 = 3;
 
-/// The step's exit status when something is counted for the project it was
-/// to give, so that it is another's. Nothing was changed.
-pub const STEP_PROJECT_USED: u8 = 4;
+/// The step's exit status when every project it could give is in use.
+/// Nothing was changed.
+pub const STEP_NO_PROJECT: u8 = 4;
 
 /// The step's exit status when the directory that was to get a project is
 /// not empty. It has none then.
 pub const STEP_NOT_EMPTY: u8 = 5;
 
-/// How many projects are tried for one volume when the file system says
-/// that they are in use although no volume has them.
-const MAX_PROJECT_TRIES: usize = 8;
+/// How many projects a step gives before it stops, when each turns out to
+/// be another's too: somebody took it at the same moment.
+const MAX_PROJECT_TRIES: usize = 3;
+
+/// What the file system counts for a project that only the empty directory
+/// of one volume has: the inode of the directory. The disk space says
+/// nothing: ext4 gives an empty directory a block, and XFS none. A step
+/// that finds another number gives no quota.
+pub const OWN_INODES: u64 = 1;
+
+/// The limit of inodes of a project whose volume was not yet seen to be
+/// empty with it: nothing can be made in it. It must be less than
+/// [`QUOTA_MIN_INODES`], which tells it from every quota. Exactly this, with
+/// no limit of the disk space, is the mark; anything else below a quota was
+/// set by somebody else.
+const PENDING: u64 = OWN_INODES;
+
+/// How long the programs of a step may take together until the project is
+/// given, and until what was done is undone: less than the unit has
+/// (`unit::VOLUME_STEP_TIME`, 10 s).
+const STEP_WORK: Duration = Duration::from_secs(5);
+const STEP_ALL: Duration = Duration::from_secs(8);
 
 /// The name of the directory of this kind's volumes in `volumes_dir`.
 const KIND_DIR: &str = "systemd";
@@ -133,6 +160,11 @@ pub struct VolumeLimits {
     /// How many files with several names a measure keeps in mind, to count
     /// each once.
     pub linked: usize,
+    /// How long the directories of the `podman` entries are looked at for
+    /// projects in use, and at how many names in them: all together for a
+    /// new project, and each for a change.
+    pub scan: Duration,
+    pub scanned: usize,
 }
 
 impl Default for VolumeLimits {
@@ -141,6 +173,8 @@ impl Default for VolumeLimits {
             walk: Duration::from_secs(300),
             step: Duration::from_secs(15),
             linked: 1 << 20,
+            scan: Duration::from_secs(3),
+            scanned: 4096,
         }
     }
 }
@@ -250,6 +284,8 @@ pub struct QuotaTools {
     pub lsattr: PathBuf,
     pub setquota: PathBuf,
     pub repquota: PathBuf,
+    /// When the programs must have ended, where they share a time.
+    pub until: Option<Instant>,
 }
 
 impl Default for QuotaTools {
@@ -260,6 +296,7 @@ impl Default for QuotaTools {
             lsattr: "/usr/bin/lsattr".into(),
             setquota: "/usr/sbin/setquota".into(),
             repquota: "/usr/sbin/repquota".into(),
+            until: None,
         }
     }
 }
@@ -324,6 +361,14 @@ fn volume_name(name: &OsStr) -> Option<&str> {
     text.parse::<VolumeId>().is_ok().then_some(text)
 }
 
+/// The project of a directory, and whether what is made in it gets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attributes {
+    pub project_id: u32,
+    pub inherit: bool,
+}
+
 /// What `repquota -Pnvp -O csv` says of a project.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Usage {
@@ -333,27 +378,29 @@ struct Usage {
     limits: (u64, u64),
 }
 
-/// The line of project `project`; all 0 where it has none.
-fn parse_usage(output: &str, project: u32) -> Option<Usage> {
-    let name = format!("#{project}");
-    let mut found = None;
+/// The projects of the report. A project without a line has nothing.
+fn parse_report(output: &str) -> Option<BTreeMap<u32, Usage>> {
+    let mut found = BTreeMap::new();
     for line in output.lines() {
         // Project, two states, blocks (used, soft, hard, grace), files
         // (the same).
-        let fields: Vec<&str> = line.split(',').collect();
-        if fields.first() != Some(&name.as_str()) {
+        let Some(line) = line.strip_prefix('#') else {
             continue;
-        }
-        if fields.len() != 11 || found.is_some() {
+        };
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields.len() != 11 {
             return None;
         }
         let number = |at: usize| fields[at].parse().ok();
-        found = Some(Usage {
+        let usage = Usage {
             used: (number(3)?, number(7)?),
             limits: (number(5)?, number(9)?),
-        });
+        };
+        if found.insert(fields[0].parse().ok()?, usage).is_some() {
+            return None;
+        }
     }
-    Some(found.unwrap_or_default())
+    Some(found)
 }
 
 /// The hard limits for a quota of `bytes`: KiB, rounded up, and inodes. A
@@ -382,6 +429,25 @@ fn command_in(program: &Path, dir: impl AsFd) -> Command {
 }
 
 impl QuotaTools {
+    /// These, with `limit` from `start` for all they do from now on.
+    fn within(&self, start: Instant, limit: Duration) -> Self {
+        Self {
+            until: Some(start + limit),
+            ..self.clone()
+        }
+    }
+
+    /// How long the next program may take.
+    fn wait(&self) -> Result<Duration, String> {
+        let Some(until) = self.until else {
+            return Ok(PROGRAM_WAIT);
+        };
+        match until.saturating_duration_since(Instant::now()) {
+            Duration::ZERO => Err("the programs of the quota took too long".to_owned()),
+            left => Ok(left.min(PROGRAM_WAIT)),
+        }
+    }
+
     /// The device of the open directory's file system, when a project
     /// quota can be set and enforced there.
     fn device(&self, dir: impl AsFd) -> Result<PathBuf, String> {
@@ -427,12 +493,12 @@ impl QuotaTools {
     /// The lines of `lsattr` for `names` in the open directory: exactly one
     /// for each, and none for anything else. A name that is gone meanwhile
     /// has none.
-    fn attributes(&self, parent: &OwnedFd, names: &[&str]) -> Result<Vec<(u32, String)>, String> {
+    fn attributes(&self, parent: &OwnedFd, names: &[&str]) -> Result<Vec<Attributes>, String> {
         let mut found = Vec::new();
         for batch in names.chunks(BATCH) {
             let mut command = command_in(&self.lsattr, parent);
             command.args(["-dp", "--"]).args(batch);
-            let (_, output) = run_limited(&mut command, PROGRAM_WAIT)?;
+            let (_, output) = run_limited(&mut command, self.wait()?)?;
             let odd = |name: &str| {
                 format!(
                     "`{}` does not tell the project id of `{name}`",
@@ -447,7 +513,10 @@ impl QuotaTools {
                 match (of.next(), of.next()) {
                     (Some((id, flags, _)), None) => {
                         used += 1;
-                        found.push((*id, (*flags).to_owned()));
+                        found.push(Attributes {
+                            project_id: *id,
+                            inherit: flags.contains('P'),
+                        });
                     }
                     (None, _) if matches!(files::stat_at(parent, OsStr::new(name)), Ok(None)) => {}
                     _ => return Err(odd(name)),
@@ -463,71 +532,105 @@ impl QuotaTools {
     /// The project ids of `names`, directories in `parent`.
     fn projects(&self, parent: &OwnedFd, names: &[&str]) -> Result<BTreeSet<u32>, String> {
         let found = self.attributes(parent, names)?;
-        Ok(found.into_iter().map(|(id, _)| id).collect())
+        Ok(found.into_iter().map(|found| found.project_id).collect())
+    }
+
+    /// The attributes of the open directory itself.
+    fn own_attributes(&self, dir: &OwnedFd) -> Result<Attributes, String> {
+        match self.attributes(dir, &["."])?.as_slice() {
+            [own] => Ok(*own),
+            _ => Err("the directory is gone".to_owned()),
+        }
     }
 
     /// Runs one program that changes something.
-    fn run(command: &mut Command) -> Result<(), String> {
+    fn run(&self, command: &mut Command) -> Result<(), String> {
         let program = command.get_program().to_string_lossy().into_owned();
-        match run_limited(command, PROGRAM_WAIT)? {
+        match run_limited(command, self.wait()?)? {
             (status, _) if status.success() => Ok(()),
             (status, _) => Err(format!("`{program}` failed: {status}")),
         }
     }
 
-    /// Gives the open, empty directory the project `project`, for itself
-    /// and for all that is made in it.
-    fn assign(&self, dir: &OwnedFd, project: u32) -> Result<(), String> {
+    /// Gives the open directory a project, for itself and, with the flag,
+    /// for all that is made in it.
+    fn assign(&self, dir: &OwnedFd, wanted: Attributes) -> Result<(), String> {
         let mut command = command_in(&self.chattr, dir);
-        command.args(["-p", &project.to_string(), "+P", "."]);
-        Self::run(&mut command)?;
+        let flag = if wanted.inherit { "+P" } else { "-P" };
+        command.args(["-p", &wanted.project_id.to_string(), flag, "."]);
+        self.run(&mut command)?;
         // Without the flag what is made in it would count for nobody.
-        match self.attributes(dir, &["."])?.as_slice() {
-            [(id, flags)] if *id == project && flags.contains('P') => Ok(()),
-            _ => Err(format!(
-                "`{}` ended well and the directory has not project {project}",
-                self.chattr.display()
-            )),
+        if self.own_attributes(dir)? == wanted {
+            return Ok(());
         }
+        Err(format!(
+            "`{}` ended well and the directory has not project {}",
+            self.chattr.display(),
+            wanted.project_id
+        ))
     }
 
-    /// Takes the project of the open directory away again. What was made in
-    /// it meanwhile keeps the project, which is then in use.
-    fn unassign(&self, dir: &OwnedFd) -> Result<(), String> {
-        let mut command = command_in(&self.chattr, dir);
-        command.args(["-p", "0", "-P", "."]);
-        Self::run(&mut command)
+    /// Takes a project away again: the open directory gets back what it had
+    /// `before`, unless it has that. The limit goes too, but only once the
+    /// directory has not the project any more, and nothing else has it.
+    fn undo(
+        &self,
+        dir: &OwnedFd,
+        device: &Path,
+        project: u32,
+        before: Attributes,
+    ) -> Result<(), String> {
+        if self.own_attributes(dir)? != before {
+            self.assign(dir, before)?;
+        }
+        self.lift(device, project)
     }
 
-    /// What the file system on `device` says of `project`.
-    fn usage(&self, device: &Path, project: u32) -> Result<Usage, String> {
+    /// Takes the limit of `project` away, unless anything is counted for it:
+    /// a volume that was not found among the directories keeps its limit.
+    fn lift(&self, device: &Path, project: u32) -> Result<(), String> {
+        let usage = self.usage(device, project)?;
+        if usage.used != (0, 0) || usage.limits == (0, 0) {
+            return Ok(());
+        }
+        self.limit(device, project, (0, 0)).map(|_| ())
+    }
+
+    /// What the file system on `device` says of its projects.
+    fn report(&self, device: &Path) -> Result<BTreeMap<u32, Usage>, String> {
         let mut command = Command::new(&self.repquota);
         command
             .env_clear()
             .env("LC_ALL", "C")
             .args(["-P", "-n", "-v", "-p", "-O", "csv"])
             .arg(device);
-        let (status, output) = run_limited(&mut command, PROGRAM_WAIT)?;
-        parse_usage(&String::from_utf8_lossy(&output), project)
+        let (status, output) = run_limited(&mut command, self.wait()?)?;
+        parse_report(&String::from_utf8_lossy(&output))
             .filter(|_| status.success())
             .ok_or_else(|| {
                 format!(
-                    "`{}` does not tell the limits of project {project}",
+                    "`{}` does not tell the limits of the projects",
                     self.repquota.display()
                 )
             })
     }
 
-    /// Whether anything is counted for `project`: a volume that was not
-    /// found among the directories, or files that left one.
-    fn in_use(&self, device: &Path, project: u32) -> Result<bool, String> {
-        Ok(self.usage(device, project)?.used != (0, 0))
+    fn usage(&self, device: &Path, project: u32) -> Result<Usage, String> {
+        Ok(self
+            .report(device)?
+            .get(&project)
+            .copied()
+            .unwrap_or_default())
     }
 
-    /// Limits `project` on `device` to `bytes` and to the inodes that go
-    /// with them; 0 takes the limits away.
-    fn limit(&self, device: &Path, project: u32, bytes: u64) -> Result<(), String> {
-        let (blocks, inodes) = hard_limits(bytes);
+    /// Limits `project` on `device` to so many KiB and inodes; 0 is no
+    /// limit. Returns what the file system says of the project then.
+    fn limit(
+        &self,
+        device: &Path,
+        project: u32,
+        (blocks, inodes): (u64, u64),
+    ) -> Result<Usage, String> {
         let mut command = Command::new(&self.setquota);
         command
             .env_clear()
@@ -536,9 +639,10 @@ impl QuotaTools {
             .arg(blocks.to_string())
             .args(["0", &inodes.to_string()])
             .arg(device);
-        Self::run(&mut command)?;
-        let read = self.usage(device, project)?.limits;
-        let rounding = if bytes == 0 { 0 } else { QUOTA_ROUNDING_KIB };
+        self.run(&mut command)?;
+        let usage = self.usage(device, project)?;
+        let read = usage.limits;
+        let rounding = if blocks == 0 { 0 } else { QUOTA_ROUNDING_KIB };
         if read.1 != inodes || read.0 < blocks || read.0 > blocks + rounding {
             return Err(format!(
                 "`{}` ended well and the limits of project {project} are {} KiB and {} files, \
@@ -548,7 +652,7 @@ impl QuotaTools {
                 read.1
             ));
         }
-        Ok(())
+        Ok(usage)
     }
 }
 
@@ -594,7 +698,26 @@ pub struct StepPodman {
     pub inode: u64,
     pub uid: u32,
     pub gid: u32,
-    pub quota: StepQuota,
+    pub work: PodmanWork,
+}
+
+/// What a step does with a volume of a `podman` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PodmanWork {
+    /// Set a quota. `before` is what the directory had when the helper
+    /// opened it.
+    Quota {
+        quota: StepQuota,
+        before: Attributes,
+    },
+    /// Give back `before`, after a step that did not come to its end. The
+    /// limit of the project goes when it is one of `first` to `last`.
+    Undo {
+        before: Attributes,
+        first: u32,
+        last: u32,
+    },
 }
 
 /// The step that takes a limit away.
@@ -609,36 +732,214 @@ pub struct StepRelease {
 }
 
 /// The quota a step sets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StepQuota {
-    pub project_id: u32,
-    pub bytes: u64,
-    /// Whether the directory gets the project id now, or has it.
-    pub assign: bool,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum StepQuota {
+    /// The directory gets a project now.
+    New(NewProject),
+    /// It has this one, and gets another limit.
+    Change { project_id: u32, bytes: u64 },
 }
 
-/// Ends the step that was to give `project` when it is in use.
-fn refuse_used(tools: &QuotaTools, device: &Path, project: u32) -> Result<(), (u8, String)> {
-    match tools.in_use(device, project) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err((
-            STEP_PROJECT_USED,
-            format!("files that are in no volume are counted for project {project}"),
-        )),
-        Err(why) => Err((STEP_NO_QUOTA, format!("the quota cannot be set: {why}"))),
+/// Which project a directory may get: the lowest of `first` to `last` that
+/// nothing is counted for. The step chooses it, for only the step may ask
+/// the file system.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewProject {
+    pub first: u32,
+    pub last: u32,
+    /// Those of the volumes that were found, as first and last.
+    pub taken: Vec<(u32, u32)>,
+    pub bytes: u64,
+}
+
+impl NewProject {
+    fn is_taken(&self, project: u32) -> bool {
+        self.taken
+            .iter()
+            .any(|(first, last)| (first..=last).contains(&&project))
+    }
+
+    /// The project to give. Fails with how many are in use although no
+    /// volume was found with them.
+    fn choose(&self, report: &BTreeMap<u32, Usage>) -> Result<u32, usize> {
+        let in_use = |project: &u32| {
+            report
+                .get(project)
+                .is_some_and(|usage| usage.used != (0, 0))
+        };
+        (self.first..=self.last)
+            .find(|project| *project != 0 && !self.is_taken(*project) && !in_use(project))
+            .ok_or_else(|| {
+                report
+                    .range(self.first..=self.last)
+                    .filter(|(project, _)| in_use(project) && !self.is_taken(**project))
+                    .count()
+            })
     }
 }
 
-/// Sets the quota of a volume of a `podman` entry. Its owner and its mode
-/// are looked at and stay as they are.
-fn podman_step(step: &StepPodman, tools: &QuotaTools) -> Result<(), (u8, String)> {
+/// Why a step gave no quota: the status to exit with, and what happened.
+type StepError = (u8, String);
+
+fn step_no_quota(why: String) -> StepError {
+    (STEP_NO_QUOTA, format!("the quota cannot be set: {why}"))
+}
+
+/// Ends the step unless the open directory is empty: what was in it before
+/// it has the project would count for nobody.
+fn refuse_files(dir: &OwnedFd) -> Result<(), StepError> {
+    match files::is_empty(dir) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((STEP_NOT_EMPTY, "the volume is not empty".to_owned())),
+        Err(e) => Err((1, e.to_string())),
+    }
+}
+
+/// Whether only the volume's own directory is counted for `project`, which
+/// it has. More is of another volume, or of files that left one. Nothing at
+/// all means that the count says nothing about who has a project.
+fn is_alone(tools: &QuotaTools, device: &Path, project: u32) -> Result<bool, StepError> {
+    match tools.usage(device, project).map_err(step_no_quota)?.used.1 {
+        OWN_INODES => Ok(true),
+        0 => Err(step_no_quota(format!(
+            "the file system does not count the directory for project {project}"
+        ))),
+        _ => Ok(false),
+    }
+}
+
+/// Gives the open, empty directory a project of its own and the limit; it
+/// had `before`. A failure leaves it as it was, or says that it could not.
+fn give_project(
+    tools: &QuotaTools,
+    dir: &OwnedFd,
+    new: &NewProject,
+    before: Attributes,
+) -> Result<(), StepError> {
+    let start = Instant::now();
+    let (work, undo) = (
+        tools.within(start, STEP_WORK),
+        tools.within(start, STEP_ALL),
+    );
+    refuse_files(dir)?;
+    let device = work.device(dir).map_err(step_no_quota)?;
+    for _ in 0..MAX_PROJECT_TRIES {
+        let report = work.report(&device).map_err(step_no_quota)?;
+        let project = new.choose(&report).map_err(|without| {
+            (
+                STEP_NO_PROJECT,
+                format!(
+                    "every id of `storage.project_ids` is in use, {without} of them without a \
+                     volume that was found: files that left a volume, or are none of ours"
+                ),
+            )
+        })?;
+        let had = report.get(&project).copied().unwrap_or_default().limits;
+        let stays = |why: &str, e: String| {
+            step_no_quota(format!(
+                "{why}; what was set of project {project} stays: {e}"
+            ))
+        };
+        // For when the volume has not the project, or not any more: what is
+        // counted for it then is another's, who took it since the report. It
+        // keeps the limit it had, and the next id is tried.
+        let give_back = |usage: Usage| -> Result<bool, String> {
+            let taken = usage.used != (0, 0);
+            if taken {
+                undo.limit(&device, project, had)?;
+            }
+            Ok(taken)
+        };
+        // The limit before the project: the directory never has a project
+        // without a limit. The quota itself comes last.
+        let usage = match work.limit(&device, project, (0, PENDING)) {
+            Ok(usage) => usage,
+            Err(why) => {
+                undo.undo(dir, &device, project, before)
+                    .map_err(|e| stays(&why, e))?;
+                return Err(step_no_quota(why));
+            }
+        };
+        if give_back(usage).map_err(|e| stays("it is another's", e))? {
+            continue;
+        }
+        let wanted = Attributes {
+            project_id: project,
+            inherit: true,
+        };
+        if let Err(why) = work.assign(dir, wanted) {
+            // Also when the limit is used up: by another, then.
+            let taken = undo
+                .undo(dir, &device, project, before)
+                .and_then(|()| undo.usage(&device, project))
+                .and_then(give_back)
+                .map_err(|e| stays(&why, e))?;
+            if taken {
+                continue;
+            }
+            return Err(step_no_quota(why));
+        }
+        let given = is_alone(&work, &device, project).and_then(|alone| {
+            if alone {
+                confirm(&work, dir, &device, project, new.bytes)?;
+            }
+            Ok(alone)
+        });
+        if let Ok(true) = given {
+            return Ok(());
+        }
+        let undone = undo.undo(dir, &device, project, before);
+        match given {
+            // Another's too.
+            Ok(_) => {
+                undone
+                    .and_then(|()| undo.usage(&device, project))
+                    .and_then(give_back)
+                    .map_err(|e| stays("it is another's too", e))?;
+            }
+            Err((status, why)) => {
+                let why = match undone {
+                    Ok(()) => why,
+                    Err(e) => stays(&why, e).1,
+                };
+                return Err((status, why));
+            }
+        }
+    }
+    Err(step_no_quota(format!(
+        "{MAX_PROJECT_TRIES} projects were each given to something else at the same moment"
+    )))
+}
+
+/// Gives the project the limit of the quota, once the volume is seen to be
+/// empty with it. What is made from then on counts, and the file system
+/// lets nothing that does not count be moved or linked into it.
+fn confirm(
+    tools: &QuotaTools,
+    dir: &OwnedFd,
+    device: &Path,
+    project: u32,
+    bytes: u64,
+) -> Result<(), StepError> {
+    refuse_files(dir)?;
+    tools
+        .limit(device, project, hard_limits(bytes))
+        .map(|_| ())
+        .map_err(step_no_quota)
+}
+
+/// Sets the quota of a volume of a `podman` entry, or undoes that. Its owner
+/// and its mode are looked at and stay as they are.
+fn podman_step(step: &StepPodman, tools: &QuotaTools) -> Result<(), StepError> {
     let failed = |e: FileError| (1, e.to_string());
-    let no_quota = |e: String| (STEP_NO_QUOTA, format!("the quota cannot be set: {e}"));
     let id = step.volume_id.to_string();
     let mut dir = files::open_root(&step.root).map_err(failed)?;
     for part in [PODMAN_DIR, &step.backend, &id] {
-        dir = files::open_dir(&dir, OsStr::new(part)).map_err(failed)?;
+        dir = files::open_dir_here(&dir, OsStr::new(part))
+            .map_err(failed)?
+            .ok_or_else(|| (1, format!("`{part}` is a mount of its own")))?;
     }
     let stat = files::stat_fd(&dir).map_err(failed)?;
     if (stat.st_dev, stat.st_ino, stat.st_uid, stat.st_gid)
@@ -650,52 +951,75 @@ fn podman_step(step: &StepPodman, tools: &QuotaTools) -> Result<(), (u8, String)
             "the directory of the step is not the one the helper opened".to_owned(),
         ));
     }
-    let StepQuota {
-        project_id,
-        bytes,
-        assign,
-    } = step.quota;
-    let device = tools.device(&dir).map_err(no_quota)?;
-    if !assign {
-        if tools.projects(&dir, &["."]).map_err(no_quota)? != BTreeSet::from([project_id]) {
-            return Err((
-                1,
-                "the directory of the step has another project".to_owned(),
-            ));
-        }
-        return tools.limit(&device, project_id, bytes).map_err(no_quota);
-    }
-    // What was in it before would count for nobody.
-    let empty = || match files::is_empty(&dir) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err((STEP_NOT_EMPTY, "the volume is not empty".to_owned())),
-        Err(e) => Err(failed(e)),
-    };
-    empty()?;
-    refuse_used(tools, &device, project_id)?;
-    let given = tools
-        .limit(&device, project_id, bytes)
-        .and_then(|()| tools.assign(&dir, project_id))
-        .map_err(no_quota)
-        // Again: whoever owns the directory can have made a file since. What
-        // is made from now on counts, and the file system lets nothing that
-        // does not count be moved or linked into it.
-        .and_then(|()| empty());
-    given.map_err(|(status, mut why)| {
-        for undone in [tools.unassign(&dir), tools.limit(&device, project_id, 0)] {
-            if let Err(e) = undone {
-                why.push_str(&format!("; what was set of it stays: {e}"));
+    let tools = tools.within(Instant::now(), STEP_ALL);
+    match &step.work {
+        PodmanWork::Quota {
+            quota: StepQuota::New(new),
+            before,
+        } => give_project(&tools, &dir, new, *before),
+        PodmanWork::Quota {
+            quota: StepQuota::Change { project_id, bytes },
+            ..
+        } => {
+            let project = *project_id;
+            let own = Attributes {
+                project_id: project,
+                inherit: true,
+            };
+            if tools.own_attributes(&dir).map_err(step_no_quota)? != own {
+                return Err((
+                    1,
+                    "the directory of the step has another project".to_owned(),
+                ));
             }
+            let device = tools.device(&dir).map_err(step_no_quota)?;
+            let limits = tools.usage(&device, project).map_err(step_no_quota)?.limits;
+            if limits.1 >= QUOTA_MIN_INODES {
+                return tools
+                    .limit(&device, project, hard_limits(*bytes))
+                    .map(|_| ())
+                    .map_err(step_no_quota);
+            }
+            if limits != (0, PENDING) {
+                return Err(step_no_quota(format!(
+                    "the limit of project {project} was changed or lost outside the helper: it is \
+                     {} KiB and {} files now, and no quota has less than {QUOTA_MIN_INODES} \
+                     files. An administrator can check what has the project and set a limit \
+                     again (`setquota -P {project} 0 <KiB> 0 <files> {}`); then ask again",
+                    limits.0,
+                    limits.1,
+                    device.display()
+                )));
+            }
+            // The step that gave the project did not come to its end.
+            if !is_alone(&tools, &device, project)? {
+                return Err(step_no_quota(format!("project {project} is another's too")));
+            }
+            confirm(&tools, &dir, &device, project, *bytes)
         }
-        (status, why)
-    })
+        PodmanWork::Undo {
+            before,
+            first,
+            last,
+        } => {
+            let now = tools.own_attributes(&dir).map_err(step_no_quota)?;
+            if now == *before {
+                return Ok(());
+            }
+            tools.assign(&dir, *before).map_err(step_no_quota)?;
+            if !(first..=last).contains(&&now.project_id) {
+                return Ok(());
+            }
+            let device = tools.device(&dir).map_err(step_no_quota)?;
+            tools.lift(&device, now.project_id).map_err(step_no_quota)
+        }
+    }
 }
 
 /// Does one step; see [`Step`]. Fails with the status to exit with and
 /// what happened.
 pub fn run_step(json: &str, tools: &QuotaTools) -> Result<(), (u8, String)> {
     let failed = |e: FileError| (1, e.to_string());
-    let no_quota = |e: String| (STEP_NO_QUOTA, format!("the quota cannot be set: {e}"));
     let step: Step =
         serde_json::from_str(json).map_err(|e| (1, format!("the step cannot be read: {e}")))?;
     let same = |dir: &OwnedFd, device: u64, inode: u64| {
@@ -714,33 +1038,29 @@ pub fn run_step(json: &str, tools: &QuotaTools) -> Result<(), (u8, String)> {
         Step::Release(step) => {
             let root = files::open_root(&step.root).map_err(failed)?;
             same(&root, step.device, step.inode)?;
-            // A volume that was not found among the directories keeps its
-            // limit.
+            let tools = tools.within(Instant::now(), STEP_ALL);
             return tools
                 .device(&root)
-                .and_then(|device| match tools.in_use(&device, step.project_id)? {
-                    true => Ok(()),
-                    false => tools.limit(&device, step.project_id, 0),
-                })
-                .map_err(no_quota);
+                .and_then(|device| tools.lift(&device, step.project_id))
+                .map_err(step_no_quota);
         }
     };
     let name = OsString::from(step.volume_id.to_string());
     let root = files::open_root(&step.root).map_err(failed)?;
     let dir = files::open_dir(&root, &name).map_err(failed)?;
     same(&dir, step.device, step.inode)?;
-    if let Some(quota) = step.quota {
-        // The limit before the project id: the directory never has a
-        // project without a limit.
-        let device = tools.device(&dir).map_err(no_quota)?;
-        if quota.assign {
-            refuse_used(tools, &device, quota.project_id)?;
+    match &step.quota {
+        None => {}
+        Some(StepQuota::New(new)) => {
+            let before = tools.own_attributes(&dir).map_err(step_no_quota)?;
+            give_project(tools, &dir, new, before)?;
         }
-        tools
-            .limit(&device, quota.project_id, quota.bytes)
-            .map_err(no_quota)?;
-        if quota.assign {
-            tools.assign(&dir, quota.project_id).map_err(no_quota)?;
+        Some(StepQuota::Change { project_id, bytes }) => {
+            let tools = tools.within(Instant::now(), STEP_ALL);
+            tools
+                .device(&dir)
+                .and_then(|device| tools.limit(&device, *project_id, hard_limits(*bytes)))
+                .map_err(step_no_quota)?;
         }
     }
     // Last: the owner and the mode are what makes it a volume, so a step
@@ -896,6 +1216,44 @@ fn unknown(id: VolumeId, why: &str) -> Refusal {
         HelperErrorCode::VolumeUnknown,
         format!("volume {id} is not one this helper made: {why}"),
     )
+}
+
+/// How much of the directories of `podman` entries is still looked at.
+struct Budget {
+    tools: QuotaTools,
+    names: usize,
+}
+
+/// What of a `podman` entry was not looked at.
+#[derive(Default)]
+struct Missed {
+    /// The first reason.
+    why: Option<String>,
+    /// Whether a project of this file system may be among it.
+    unknown: bool,
+}
+
+impl Missed {
+    fn unknown(&mut self, why: String) {
+        self.why.get_or_insert(why);
+        self.unknown = true;
+    }
+
+    /// Adds a directory that is a mount (`Ok`), is gone, or cannot be read.
+    fn add(&mut self, looked: files::Result<()>) {
+        match looked {
+            Ok(()) => {
+                self.why
+                    .get_or_insert("there is a mount of its own".to_owned());
+            }
+            Err(FileError::NotFound(_)) => {}
+            Err(e) => self.unknown(e.to_string()),
+        }
+    }
+}
+
+fn many(limit: usize) -> String {
+    format!("there are {limit} names or more")
 }
 
 fn no_quota(why: impl std::fmt::Display) -> Refusal {
@@ -1224,12 +1582,12 @@ impl<'a> Volumes<'a> {
         if files::stat_at(&root, &name)?.is_some() {
             return Err(exists());
         }
-        let mut quota = match hard {
-            true => Some(StepQuota {
-                project_id: self.free_project(&root, Some(&root), &BTreeSet::new())?,
-                bytes: quota,
-                assign: true,
-            }),
+        let quota = match hard {
+            true => Some(StepQuota::New(self.new_project(
+                &root,
+                Some(&root),
+                quota,
+            )?)),
             false => None,
         };
         let gid = self.free_group(&root, self.root.is_some())?;
@@ -1245,63 +1603,49 @@ impl<'a> Volumes<'a> {
                 });
             }
         };
-        match self.finish(&root, &dir, id, gid, &mut quota) {
-            Ok(()) => Ok(Made {
-                gid,
-                project_id: quota.map(|q| q.project_id),
-            }),
+        match self.finish(&root, &dir, id, gid, quota) {
+            Ok(project_id) => Ok(Made { gid, project_id }),
             Err(mut refusal) => {
+                // The step takes back what it gave, unless it was ended.
+                let project = files::stat_fd(&dir)
+                    .ok()
+                    .filter(|_| hard)
+                    .and_then(|stat| self.project_of(&root, id, &stat));
                 if let Err(e) = files::remove_tree(&root, &name) {
                     refusal
                         .message
                         .push_str(&format!("; what was made of it is still there: {e}"));
                 }
                 self.forget_group(&root, gid);
-                if let Some(quota) = quota {
-                    self.release(&root, id, quota.project_id);
+                if let Some(project) = project {
+                    self.release(&root, id, project);
                 }
                 Err(refusal)
             }
         }
     }
 
-    /// Makes the empty directory the volume of `gid`, and checks it. `quota`
-    /// has the project it got in the end.
+    /// Makes the empty directory the volume of `gid`, and checks it. Returns
+    /// the project it got.
     fn finish(
         &self,
         root: &OwnedFd,
         dir: &OwnedFd,
         id: VolumeId,
         gid: u32,
-        quota: &mut Option<StepQuota>,
-    ) -> Done<()> {
-        match quota {
-            None => self.step_on(dir, id, Some(gid), None)?,
-            Some(quota) => self.give_project(dir, Some(root), id, quota, |quota| {
-                self.volume_step(dir, id, Some(gid), Some(quota))
-            })?,
-        }
+        quota: Option<StepQuota>,
+    ) -> Done<Option<u32>> {
+        let hard = quota.is_some();
+        self.step_on(dir, id, Some(gid), quota)?;
         if volume_group(&self.helper.policy, &files::stat_fd(dir)?) != Some(gid) {
             return Err(Refusal::failed(format!(
                 "the step of volume {id} ended and its directory is not {gid}'s with mode 2770"
             )));
         }
-        if let Some(quota) = quota {
-            // Read by the helper itself, whatever the step said.
-            let name = id.to_string();
-            let found = self
-                .helper
-                .policy
-                .quota_tools
-                .projects(root, &[&name])
-                .map_err(no_quota)?;
-            if found != BTreeSet::from([quota.project_id]) {
-                return Err(no_quota(format!(
-                    "the step of volume {id} ended and its directory has not project {}",
-                    quota.project_id
-                )));
-            }
-        }
+        let project = match hard {
+            true => Some(self.given_project(id, dir)?),
+            false => None,
+        };
         // Two nodes of a cluster can choose the same group at once: each
         // sees the other's directory now, and neither keeps it.
         let name = OsString::from(id.to_string());
@@ -1321,7 +1665,22 @@ impl<'a> Volumes<'a> {
             .helper
             .lock_accounts(&format!("writing the group of volume group {gid}"))?;
         users::ensure_volume_group(&policy.userdb, policy.layout.prefix(), gid)
-            .map_err(Refusal::failed)
+            .map_err(Refusal::failed)?;
+        Ok(project)
+    }
+
+    /// The project the step gave the open directory: read by the helper
+    /// itself, whatever the step said.
+    fn given_project(&self, id: VolumeId, dir: &OwnedFd) -> Done<u32> {
+        let policy = &self.helper.policy;
+        let own = policy.quota_tools.own_attributes(dir).map_err(no_quota)?;
+        if own.inherit && policy.is_volume_project(own.project_id) {
+            return Ok(own.project_id);
+        }
+        Err(no_quota(format!(
+            "the step of volume {id} ended and its directory has no project of \
+             `storage.project_ids`"
+        )))
     }
 
     /// Sets another quota on a volume that has a project quota.
@@ -1346,10 +1705,9 @@ impl<'a> Volumes<'a> {
             &dir,
             id,
             None,
-            Some(StepQuota {
+            Some(StepQuota::Change {
                 project_id: project,
                 bytes: quota,
-                assign: false,
             }),
         )
     }
@@ -1507,66 +1865,79 @@ impl<'a> Volumes<'a> {
             ));
         };
         let _taken = self.take(id)?;
-        let _making = lock(&self.helper.volume_work.making);
         let (dir, stat) = self.open_podman(entry, id)?;
         let tools = &policy.quota_tools;
         tools.device(&dir).map_err(no_quota)?;
-        if policy.project_ids.is_none() {
+        let Some((first, last)) = policy.project_ids else {
             return Err(no_quota(NO_PROJECT_IDS));
-        }
-        let attributes = tools.attributes(&dir, &["."]).map_err(no_quota)?;
+        };
+        let _making = lock(&self.helper.volume_work.making);
+        let before = tools.own_attributes(&dir).map_err(no_quota)?;
+        let run = |work| {
+            self.step(
+                id,
+                &Step::Podman(StepPodman {
+                    root: policy.layout.volumes_dir(),
+                    backend: backend.to_owned(),
+                    volume_id: id,
+                    device: stat.st_dev,
+                    inode: stat.st_ino,
+                    uid: stat.st_uid,
+                    gid: stat.st_gid,
+                    work,
+                }),
+            )
+        };
         // Without the flag what is made in it does not count: a step that
         // was ended in between left it so.
-        let held = attributes
-            .iter()
-            .find(|(project, flags)| policy.is_volume_project(*project) && flags.contains('P'))
-            .map(|(project, _)| *project);
-        let mut quota = StepQuota {
-            project_id: 0,
-            bytes: quota,
-            assign: held.is_none(),
-        };
-        let step = |quota| {
-            Ok(Step::Podman(StepPodman {
-                root: policy.layout.volumes_dir(),
-                backend: backend.to_owned(),
-                volume_id: id,
-                device: stat.st_dev,
-                inode: stat.st_ino,
-                uid: stat.st_uid,
-                gid: stat.st_gid,
-                quota,
-            }))
-        };
-        if let Some(project) = held {
+        if before.inherit && policy.is_volume_project(before.project_id) {
             // Whoever owns the directory may give it any project: the limit
             // of another volume is not changed through it.
-            let others =
-                self.used_projects(self.root.as_ref(), Some((stat.st_dev, stat.st_ino)))?;
-            if others.contains(&project) {
+            let others = self.used_projects(
+                self.root.as_ref(),
+                Some((backend, (stat.st_dev, stat.st_ino))),
+            )?;
+            if others.contains(&before.project_id) {
                 return Err(Refusal::refused(format!(
                     "the project id of volume {id} is not its own, so its quota is not changed; \
                      make a new volume and move the files"
                 )));
             }
-            quota.project_id = project;
-            self.step(id, &step(quota)?)?;
-        } else {
-            if !files::is_empty(&dir)? {
-                return Err(not_empty(id));
+            run(PodmanWork::Quota {
+                quota: StepQuota::Change {
+                    project_id: before.project_id,
+                    bytes: quota,
+                },
+                before,
+            })?;
+            return self.given_project(id, &dir).map(|_| ());
+        }
+        // The step asks this too, and that is what counts.
+        if !files::is_empty(&dir)? {
+            return Err(not_empty(id));
+        }
+        let new = self.new_project(&dir, self.root.as_ref(), quota)?;
+        let given = run(PodmanWork::Quota {
+            quota: StepQuota::New(new),
+            before,
+        });
+        if given.is_err() && tools.own_attributes(&dir).ok() != Some(before) {
+            // It was ended before it could take back what it gave. Should
+            // this not work either, the limit still says that the quota was
+            // never set (`PENDING`).
+            if let Err(refusal) = run(PodmanWork::Undo {
+                before,
+                first,
+                last,
+            }) {
+                self.note_failed(format!(
+                    "volume {id} keeps the project of a step that failed: {}",
+                    refusal.message
+                ));
             }
-            quota.project_id = self.free_project(&dir, self.root.as_ref(), &BTreeSet::new())?;
-            self.give_project(&dir, self.root.as_ref(), id, &mut quota, step)?;
         }
-        // Read by the helper itself, whatever the step said.
-        let found = tools.projects(&dir, &["."]).map_err(no_quota)?;
-        if found != BTreeSet::from([quota.project_id]) {
-            return Err(no_quota(format!(
-                "the step of volume {id} ended and its directory has not project {}",
-                quota.project_id
-            )));
-        }
-        Ok(())
+        given?;
+        self.given_project(id, &dir).map(|_| ())
     }
 
     /// The volume `id` of the `podman` entry, open: a directory of the
@@ -1577,17 +1948,28 @@ impl<'a> Volumes<'a> {
     fn open_podman(&self, entry: &PodmanEntry, id: VolumeId) -> Done<(OwnedFd, Stat)> {
         let policy = &self.helper.policy;
         let ids = policy.podman_ids(entry).map_err(Refusal::refused)?;
-        let opened = || -> files::Result<(OwnedFd, Stat)> {
+        let mount = |place: &str| {
+            no_quota(format!(
+                "`{place}` in it is a mount of its own, and only `storage.volumes_dir` itself may \
+                 be one"
+            ))
+        };
+        let opened = || -> files::Result<Done<(OwnedFd, Stat)>> {
             let not = |what: &str| FileError::Refused(what.to_owned());
             let volumes = open_volumes_dir(policy, false)?
                 .ok_or_else(|| not("there is no `storage.volumes_dir`"))?;
-            let podman = files::open_dir(&volumes, OsStr::new(PODMAN_DIR))?;
-            let around = files::open_dir(&podman, OsStr::new(&entry.name))?;
+            let Some(podman) = files::open_dir_here(&volumes, OsStr::new(PODMAN_DIR))? else {
+                return Ok(Err(mount(PODMAN_DIR)));
+            };
+            let Some(around) = files::open_dir_here(&podman, OsStr::new(&entry.name))? else {
+                return Ok(Err(mount(&format!("{PODMAN_DIR}/{}", entry.name))));
+            };
             let stat = files::stat_fd(&around)?;
             if stat.st_uid != ids.uid || stat.st_mode & 0o022 != 0 {
                 return Err(not("the directory of the backend is not its user's alone"));
             }
-            let dir = files::open_dir(&around, OsStr::new(&id.to_string()))?;
+            let dir = files::open_dir_here(&around, OsStr::new(&id.to_string()))?
+                .ok_or_else(|| not("the directory is a mount of its own"))?;
             let stat = files::stat_fd(&dir)?;
             if stat.st_uid != ids.uid || !ids.is_volume_group(stat.st_gid) {
                 return Err(not("the directory is not of the ids of the backend"));
@@ -1595,24 +1977,26 @@ impl<'a> Volumes<'a> {
             if stat.st_mode & 0o7777 != VOLUME_MODE {
                 return Err(not("the directory has not mode 2770"));
             }
-            Ok((dir, stat))
+            Ok(Ok((dir, stat)))
         };
-        opened().map_err(|e| match e {
-            FileError::NotFound(why) | FileError::Refused(why) => {
-                self.note_failed(format!(
-                    "volume {id} of backend `{}` is unknown: {why}",
-                    entry.name
-                ));
-                Refusal::new(
-                    HelperErrorCode::VolumeUnknown,
-                    format!(
-                        "backend `{}` has no volume {id}: a volume is a directory of the \
-                         backend's own ids with mode 2770",
+        opened().unwrap_or_else(|e| {
+            Err(match e {
+                FileError::NotFound(why) | FileError::Refused(why) => {
+                    self.note_failed(format!(
+                        "volume {id} of backend `{}` is unknown: {why}",
                         entry.name
-                    ),
-                )
-            }
-            e => e.into(),
+                    ));
+                    Refusal::new(
+                        HelperErrorCode::VolumeUnknown,
+                        format!(
+                            "backend `{}` has no volume {id}: a volume is a directory of the \
+                         backend's own ids with mode 2770",
+                            entry.name
+                        ),
+                    )
+                }
+                e => e.into(),
+            })
         })
     }
 
@@ -1707,90 +2091,193 @@ impl<'a> Volumes<'a> {
         users::remove_volume_group(&policy.userdb, policy.layout.prefix(), gid);
     }
 
-    /// Runs the step that gives the project of `quota`, and the next one
-    /// with another project for as long as the file system says that the
-    /// project is in use. `dir` is any directory of the file system. Call
-    /// while no other volume is made.
-    fn give_project(
-        &self,
-        dir: &OwnedFd,
-        root: Option<&OwnedFd>,
-        id: VolumeId,
-        quota: &mut StepQuota,
-        step: impl Fn(StepQuota) -> Done<Step>,
-    ) -> Done<()> {
-        let mut tried = BTreeSet::new();
-        while let Ended::ProjectUsed = self.end_of_step(id, &step(*quota)?)? {
-            tried.insert(quota.project_id);
-            if tried.len() >= MAX_PROJECT_TRIES {
-                return Err(no_quota(PROJECTS_IN_USE));
-            }
-            quota.project_id = self.free_project(dir, root, &tried)?;
-        }
-        Ok(())
-    }
-
-    /// The lowest id of `storage.project_ids` that no volume has, of any
-    /// kind, and that is not in `tried`. `dir` is any directory of the file
-    /// system, `root` that of this kind's volumes. Call while no other
-    /// volume is made.
-    fn free_project(
-        &self,
-        dir: &OwnedFd,
-        root: Option<&OwnedFd>,
-        tried: &BTreeSet<u32>,
-    ) -> Done<u32> {
+    /// What a step needs to give a project of `storage.project_ids`. `dir` is
+    /// any directory of the file system, `root` that of this kind's volumes.
+    /// Call while no other volume is made.
+    fn new_project(&self, dir: &OwnedFd, root: Option<&OwnedFd>, bytes: u64) -> Done<NewProject> {
         let policy = &self.helper.policy;
         let Some((first, last)) = policy.project_ids else {
             return Err(no_quota(NO_PROJECT_IDS));
         };
         policy.quota_tools.device(dir).map_err(no_quota)?;
-        let mut used = self.used_projects(root, None)?;
-        used.extend(tried);
-        (first..=last)
-            .find(|project| *project != 0 && !used.contains(project))
-            .ok_or_else(|| no_quota(PROJECTS_IN_USE))
+        let mut taken: Vec<(u32, u32)> = Vec::new();
+        for project in self.used_projects(root, None)?.range(first..=last) {
+            match taken.last_mut() {
+                Some((_, end)) if *end + 1 == *project => *end = *project,
+                _ => taken.push((*project, *project)),
+            }
+        }
+        Ok(NewProject {
+            first,
+            last,
+            taken,
+            bytes,
+        })
     }
 
-    /// The project ids of every volume of `volumes_dir`: of this kind and
-    /// of `podman/<backend>/<volume>`; but not of the directory with the
-    /// device and inode `besides`, whatever its name is by now.
+    /// The project ids of the volumes of `volumes_dir`: of every one of this
+    /// kind, and of those of `podman/<backend>/<volume>` that are found.
+    ///
+    /// `change` is the volume whose quota is to be changed, by its backend and
+    /// by its device and inode, for it can have another name by now. It is
+    /// left out itself. Its limit would be another volume's if that had the
+    /// same project, so every other backend must be read whole.
     fn used_projects(
         &self,
         root: Option<&OwnedFd>,
-        besides: Option<(u64, u64)>,
+        change: Option<(&str, (u64, u64))>,
     ) -> Done<BTreeSet<u32>> {
         let policy = &self.helper.policy;
-        let names = |dir: &OwnedFd| -> Done<Vec<OsString>> {
-            Ok(files::entries(dir)?
-                .into_iter()
+        let mut used = BTreeSet::new();
+        if let Some(root) = root {
+            let entries = files::entries(root)?;
+            let volumes: Vec<&str> = entries
+                .iter()
                 .filter(|(_, stat)| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
-                .filter(|(_, stat)| besides != Some((stat.st_dev, stat.st_ino)))
-                .map(|(name, _)| name)
-                .collect())
-        };
-        let projects = |dir: &OwnedFd| -> Done<BTreeSet<u32>> {
-            let names = names(dir)?;
-            let volumes: Vec<&str> = names.iter().filter_map(|name| volume_name(name)).collect();
+                .filter_map(|(name, _)| volume_name(name))
+                .collect();
             // What is wrong with another volume is for the log.
-            policy.quota_tools.projects(dir, &volumes).map_err(|why| {
+            used = policy.quota_tools.projects(root, &volumes).map_err(|why| {
                 self.note_failed(format!("the projects of the volumes are not known: {why}"));
                 no_quota("the project ids in use cannot be read; the helper's log says why")
-            })
-        };
-        let mut used = root.map(projects).transpose()?.unwrap_or_default();
-        if let Some(volumes) = open_volumes_dir(policy, false)? {
-            match files::open_dir(&volumes, OsStr::new(PODMAN_DIR)) {
-                Ok(podman) => {
-                    for backend in names(&podman)? {
-                        used.extend(projects(&files::open_dir(&podman, &backend)?)?);
-                    }
-                }
-                Err(FileError::NotFound(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
+            })?;
+        }
+        if let Some(volumes) = open_volumes_dir(policy, false)?
+            && !self.podman_projects(&volumes, change, &mut used)
+            && change.is_some()
+        {
+            return Err(no_quota(
+                "the volumes of another `podman` backend could not all be read, and one of them may \
+                 have the project of this one, so the quota is not changed; the helper's log says \
+                 which and why",
+            ));
         }
         Ok(used)
+    }
+
+    /// Adds the projects of the volumes of `podman` entries, as many as are
+    /// found in time ([`VolumeLimits::scan`]). Others choose what is there:
+    /// links, file systems that never answer, any number of names. So each
+    /// is opened without entering another file system, and what is asked is
+    /// asked of the open directory. What was left out is for the log.
+    ///
+    /// Returns whether every backend but that of `change` was read whole. A
+    /// mount does not count: another file system has projects of its own.
+    /// For a new project it does not matter: the file system refuses what is
+    /// missed here ([`NewProject::choose`]).
+    fn podman_projects(
+        &self,
+        volumes: &OwnedFd,
+        change: Option<(&str, (u64, u64))>,
+        used: &mut BTreeSet<u32>,
+    ) -> bool {
+        let limits = self.helper.policy.volume_limits;
+        let note = |place: &str, why: String| {
+            self.note_failed(format!(
+                "volumes of `{place}` were not looked at for their projects: {why}"
+            ));
+        };
+        let looked = files::open_dir_here(volumes, OsStr::new(PODMAN_DIR)).and_then(|podman| {
+            let Some(podman) = podman else {
+                return Ok(None);
+            };
+            let names = files::names(podman.as_fd(), limits.scanned)?;
+            Ok(Some((podman, names)))
+        });
+        let (podman, mut backends) = match looked {
+            Ok(Some(looked)) => looked,
+            Ok(None) => {
+                note(PODMAN_DIR, "it is a mount of its own".to_owned());
+                return true;
+            }
+            Err(FileError::NotFound(_)) => return true,
+            Err(e) => {
+                note(PODMAN_DIR, e.to_string());
+                return false;
+            }
+        };
+        let mut whole = backends.len() < limits.scanned;
+        if !whole {
+            note(PODMAN_DIR, many(limits.scanned));
+        }
+        let is_own = |name: &OsStr| change.is_some_and(|(own, _)| name == own);
+        // The volume's own comes last.
+        backends.sort_by_key(|name| is_own(name));
+        let budget = || Budget {
+            tools: self
+                .helper
+                .policy
+                .quota_tools
+                .within(Instant::now(), limits.scan),
+            names: limits.scanned,
+        };
+        let mut left = budget();
+        for backend in backends {
+            if change.is_some() {
+                left = budget();
+            }
+            let mut missed = Missed::default();
+            let besides = change.map(|(_, own)| own);
+            self.backend_projects(&podman, &backend, besides, &mut left, used, &mut missed);
+            whole &= !missed.unknown || is_own(&backend);
+            if let Some(why) = missed.why {
+                note(&format!("{PODMAN_DIR}/{}", backend.to_string_lossy()), why);
+            }
+        }
+        whole
+    }
+
+    /// Adds the projects of the volumes of one `podman` entry.
+    fn backend_projects(
+        &self,
+        podman: &OwnedFd,
+        backend: &OsStr,
+        besides: Option<(u64, u64)>,
+        left: &mut Budget,
+        used: &mut BTreeSet<u32>,
+        missed: &mut Missed,
+    ) {
+        let around = match files::open_dir_here(podman, backend) {
+            Ok(Some(around)) => around,
+            other => return missed.add(other.map(|_| ())),
+        };
+        let names = match files::names(around.as_fd(), left.names) {
+            // It gives one name at least.
+            Ok(names) if names.len() < left.names => names,
+            Ok(names) => {
+                missed.unknown(many(self.helper.policy.volume_limits.scanned));
+                names
+            }
+            Err(e) => return missed.add(Err(e)),
+        };
+        left.names = left.names.saturating_sub(names.len());
+        for name in names.iter().filter(|name| volume_name(name).is_some()) {
+            // The time is over.
+            if let Err(why) = left.tools.wait() {
+                return missed.unknown(why);
+            }
+            let dir = match files::open_dir_here(&around, name) {
+                Ok(Some(dir)) => dir,
+                other => {
+                    missed.add(other.map(|_| ()));
+                    continue;
+                }
+            };
+            match files::stat_fd(&dir) {
+                Ok(stat) if besides == Some((stat.st_dev, stat.st_ino)) => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    missed.add(Err(e));
+                    continue;
+                }
+            }
+            match left.tools.own_attributes(&dir) {
+                Ok(own) => {
+                    used.insert(own.project_id);
+                }
+                Err(why) => missed.unknown(why),
+            }
+        }
     }
 
     /// Runs `volume-step` on the open directory of a volume.
@@ -1822,18 +2309,10 @@ impl<'a> Volumes<'a> {
         }))
     }
 
-    /// Runs a step that gives no project.
-    fn step(&self, id: VolumeId, step: &Step) -> Done<()> {
-        match self.end_of_step(id, step)? {
-            Ended::Done => Ok(()),
-            Ended::ProjectUsed => Err(no_quota(PROJECTS_IN_USE)),
-        }
-    }
-
     /// Runs one step in a unit of its own and waits for its end. However
     /// this ends, the unit is stopped and gone, or was given the time to:
     /// what the caller undoes next, no step does again.
-    fn end_of_step(&self, id: VolumeId, step: &Step) -> Done<Ended> {
+    fn step(&self, id: VolumeId, step: &Step) -> Done<()> {
         let policy = &self.helper.policy;
         let systemd = &*self.helper.systemd;
         let json = serde_json::to_string(step)
@@ -1860,7 +2339,7 @@ impl<'a> Volumes<'a> {
         let status = loop {
             let record = systemd.status(&unit.name)?;
             match record.as_ref().map(|r| r.info.state) {
-                Some(UnitState::Exited) => return Ok(Ended::Done),
+                Some(UnitState::Exited) => return Ok(()),
                 Some(UnitState::Failed) => break record.and_then(|r| r.info.exit_code),
                 None => break None,
                 Some(_) if Instant::now() >= deadline => {
@@ -1882,7 +2361,10 @@ impl<'a> Volumes<'a> {
             .rfind(|line| line.starts_with("openseat-helper: "));
         let why = said.unwrap_or_else(|| format!("`journalctl -u {}` says why", unit.name));
         match status.and_then(|status| u8::try_from(status).ok()) {
-            Some(STEP_PROJECT_USED) => Ok(Ended::ProjectUsed),
+            Some(STEP_NO_PROJECT) => {
+                self.note_failed(why);
+                Err(no_quota(PROJECTS_IN_USE))
+            }
             Some(STEP_NO_QUOTA) => Err(no_quota(why)),
             Some(STEP_NOT_EMPTY) => Err(not_empty(id)),
             _ => Err(Refusal::failed(format!(
@@ -1890,14 +2372,6 @@ impl<'a> Volumes<'a> {
             ))),
         }
     }
-}
-
-/// How a step ended that did not fail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ended {
-    Done,
-    /// The project it was to give is in use; nothing was changed.
-    ProjectUsed,
 }
 
 /// Stops a step's unit when dropped, waits until it is gone, and makes
@@ -2093,9 +2567,12 @@ mod tests {
         let head = "Project,BlockStatus,FileStatus,BlockUsed,BlockSoftLimit,BlockHardLimit,\
                     BlockGrace,FileUsed,FileSoftLimit,FileHardLimit,FileGrace\n";
         let line = "#7,ok,ok,4,0,977,0,1,0,1024,0\n";
-        let limits = |text: &str, project| parse_usage(text, project).map(|usage| usage.limits);
+        let limits = |text: &str, project| {
+            let usage = parse_report(text)?.get(&project).copied();
+            Some(usage.unwrap_or_default().limits)
+        };
         assert_eq!(limits(&format!("{head}{line}"), 7), Some((977, 1024)));
-        assert_eq!(parse_usage(line, 7).unwrap().used, (4, 1));
+        assert_eq!(parse_report(line).unwrap()[&7].used, (4, 1));
         assert_eq!(limits(&format!("{head}{line}"), 77), Some((0, 0)));
         assert_eq!(limits(&format!("{line}{line}"), 7), None);
         assert_eq!(limits("#7,ok,ok,4,0,977,0", 7), None);

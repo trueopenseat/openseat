@@ -9,6 +9,26 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Published outputs on an installed Hub
+
+- Fixed: the installed package could not publish an output. Its two services
+  run under `RestrictSUIDSGID=yes`, where systemd answers the call `openat2`
+  with an error, and the code had no other way. Affected was every Hub on the
+  `systemd` backend that runs from the packaged units: each document, each
+  space of type `static` and each job with an output of its own. The
+  deployment or the run did not end, its log said `the run ended and its
+  output could not be taken over`, and the Hub served no file of an output.
+  Services, and scripts without an output, were not affected. A run that
+  still waits to be finished is finished after the upgrade.
+- Fixed, for the same reason: an installed Hub did not find its host's C
+  library, and refused every uploaded Rust program that is linked against
+  glibc with `binary.libc_unsupported`. `openseat-hub check` in a shell found it.
+  A Rust space that is built from source on such a Hub gets a new environment
+  at its next deployment, since the C library is now part of its key.
+- An output that the system does not let the Hub read is now an error in the
+  Hub's log. It was a silent "no such page".
+- Published outputs need Linux 5.8 or later (before: 5.6).
+
 ### Uploaded Rust programs
 
 - A Rust space may bring a finished program instead of source: `[runtime]
@@ -218,6 +238,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   cluster, upgrade every node first, and never start a node of the older
   release when there is a galaxy. `openseat-hub check` names a space or an
   alias that such a node gave a name kept for a galaxy.
+- In a galaxy's space, whoever may deploy there attaches integrations for
+  viewers, and nobody's own account is used for the space's jobs
+  (`space.galaxy_owned`). The page that asks a viewer names the galaxy and
+  who may change its code, and asks again when the members or the roles of
+  the galaxy change. The page of a person's space now also names who may
+  change the settings or the secrets. The mail entry `owner` reaches the
+  accounts that own the galaxy.
+- A space that gets another owner, by a move into a galaxy or out of one,
+  has its notification suspended and its access to its own state off.
 - Linking an identity of a sign-in provider to an account needs what every
   group in the provider's `group_map` gives (`role.not_held`), and removing
   the last link takes the account out of the provider's groups. **If your

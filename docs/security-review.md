@@ -1557,3 +1557,131 @@ specification's request for a second reader is not met here.
     rules. The Hub makes no galaxy while one is in the cluster, but does not
     keep one from starting later. The guard is the
     [upgrade guide](./upgrade.md#galaxies-in-a-cluster).
+
+## Galaxies: spaces that a galaxy owns (galaxies, GX2)
+
+What was read: who gets power over a space that has no person as its owner,
+what a move takes along and ends, and whose accounts the code may use. It was
+read by its author and by automated reviews, not by a person who did not
+write it.
+
+*   **A person who leaves takes nothing along.** The rule that the maker of a
+    space gets counts only while the account is a member of the galaxy, and
+    saving the access list keeps it so. The application goes on serving and
+    the schedule goes on firing. Tests:
+    `a_team_keeps_its_spaces_when_people_leave`,
+    `a_bound_rule_counts_only_for_a_member`,
+    `saving_the_access_list_keeps_a_rule_bound`.
+*   **A rule does not make an owner.** Only the account that owns a space, or
+    a full administrator, moves it into a galaxy. Whoever moves or offers a
+    space must hold every permission in it, for the next owner gets them all.
+    Tests: `who_may_move_a_space`, `a_move_gives_no_more_than_its_actor_holds`.
+*   **An offer is as good as its maker.** When it is read and when it is
+    accepted, the Hub asks whether the account that made it may still make it.
+    It ends when the account is removed from the galaxy. To anyone but the
+    account it is made to, there is no offer. Tests:
+    `an_offer_stands_while_its_maker_may_make_it`,
+    `an_offer_is_seen_by_its_account_alone`,
+    `the_maker_is_removed_while_the_offer_is_stored_or_accepted`.
+*   **A move ends what was given to the former owner.** In one transaction:
+    the viewers' agreements, the owner's approval, the sessions at the space,
+    the notification, and the space's access to its own state. A deployment
+    that was allowed before the move does not count after it. Tests:
+    `a_space_that_moved_asks_its_viewers_again`,
+    `a_space_moves_into_a_galaxy`,
+    `a_deployment_allowed_under_the_former_owner_ends_before_it_begins`,
+    `the_proxy_decides_on_the_new_owner_after_a_move`.
+*   **No owner's token.** A galaxy has no account at a service. No integration
+    is attached as the owner's, a space with one cannot move in, and a job of
+    a galaxy is told `integration.not_attached`, also when it moves while the
+    service makes the token. Tests: `a_galaxys_space_gets_no_owners_token`,
+    `the_owners_personal_acts_on_a_galaxys_space`.
+*   **A viewer agrees to those who control the code.** The consent page names
+    the galaxy and lists who may deploy or change the settings or the secrets:
+    by galaxy role, by group and by rule, and how many administrators the Hub
+    has. A change of the members, of a role that is held there, or of the space
+    role that it gives ends the agreement. It is compared when the viewer
+    agrees, when a token is asked for, and once more before the token leaves
+    the Hub. Tests: `a_grant_ends_when_the_galaxys_control_changes`,
+    `a_grant_ends_when_a_space_role_gives_more_in_the_galaxy`,
+    `what_ends_a_grant_while_its_token_is_made_keeps_the_token`,
+    `a_form_without_the_controllers_is_no_agreement`.
+
+Known limits:
+
+*   **The members of a group** (DL-11). When only the members of a group
+    change, no viewer is asked again, also when the group is a member of the
+    galaxy. So a person whom the viewer never heard of can control code that
+    uses the viewer's account. The page names the groups and says this.
+    Whoever adds the account must hold what the group's galaxy role gives, and
+    the event log has it. The members that a sign-in provider sets are its own
+    decision. Give accounts, not groups, a role in a galaxy whose viewers must
+    know everyone.
+*   **The rules of the space.** A new rule does not ask the viewers again, on a
+    galaxy's space as on a person's. Whoever adds it holds what it gives.
+*   **An older node.** A node of the release before galaxies gives no token to a
+    galaxy's space and does not serve it. But it does not check who may change a
+    group that is a member of a galaxy, nor keep a galaxy's names. The Hub makes
+    no galaxy and moves no space into one while such a node is alive; it does
+    not keep one from starting later. The guard is the
+    [upgrade guide](./upgrade.md#galaxies-in-a-cluster).
+*   **An offer made again between the question and the yes.** `openseat spaces
+    accept` shows how much comes with the space and asks. The yes names the
+    space and not the offer that was shown. So the galaxy can add a secret, a
+    rule or an integration in between, or withdraw the offer and make another.
+    The account gets what is there when it accepts, and is told the names
+    then. Nothing of the account's own is given to the galaxy by this, but a
+    rule that stays lets its holder into the space: look at the rules first.
+*   **What the galaxy's people know stays known.** After a move, the values of
+    secrets that a former member set are the same as before.
+
+## Opening files of a tree somebody else wrote, without `openat2` (2026-12-28)
+
+The hand-over of a run's output (the helper, as root), the output served to
+viewers and the look for a sandbox's C library (both the Hub) opened files
+with `openat2` and its resolve flags. systemd answers that call with ENOSYS
+in every unit with `RestrictSUIDSGID=yes`, which all packaged services have,
+so none of the three worked in an installed Hub. They failed closed: nothing
+was handed over or served that should not have been. The host tests did not
+show it, because `scripts/host-tests.sh` starts the helper as a plain root
+unit and the Hub as a plain process, and `tests/e2e/install.sh`, which starts
+the packaged units, deployed no space with an output.
+
+The setting stays. The code now has one way, `openseat_shim::beneath`, which
+runs everywhere, so that what the tests run is what an installed Hub runs:
+
+| Flag of `openat2` | Now |
+|---|---|
+| `RESOLVE_BENEATH` | One plain name at a time (no `/`, `.`, `..`, empty name) in a directory that is held open. |
+| `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS` | The entry is held with `O_PATH \| O_NOFOLLOW` and refused when it is a link. |
+| `RESOLVE_NO_XDEV` | The mount id of the held entry (`statx`, `STATX_MNT_ID`) must be its directory's; a bind mount of the same file system differs too. A kernel that does not say the id is an error. |
+| `RESOLVE_IN_ROOT` (the C library) | Links are followed in the program, name by name, at most 40 and at most 128 directories deep. `..` is the directory before, held open, and is never asked of the kernel. No link in a `/proc` is followed. Mounts are entered, as before. |
+
+The held entry is then opened through `/proc/self/fd/<n>`, and only if it is
+a regular file or a directory. This is what to check in it:
+
+*   **Swapped names.** The run's user can change its tree at any moment.
+    After the hold no name is asked for again: what was judged is what is
+    opened. The type of a file does not change, and a held descriptor pins
+    its mount, so the id is not used again for another.
+*   **Pipes and devices.** They are never opened, not even with
+    `O_NONBLOCK`. `openat2` opened them, and the caller refused them after.
+*   **Rights.** `O_PATH` gives no right to read. The opening through `/proc`
+    checks the file's rights at that moment.
+*   **A lease** of the run's user on its own file makes the opening fail at
+    once (`O_NONBLOCK`), and the output is refused.
+*   The owner, the number of links and the set-id bits are checked by the
+    helper on the open file, as before.
+
+The new files of a copy are made with `openat` and `O_CREAT | O_EXCL |
+O_NOFOLLOW` in a directory of root's that no other user can enter.
+
+A refusal of the system (no `/proc`, too many open files, no permission) is
+an error with its cause in the log, not "not found". Two places still ask for
+`openat2` first and have another way: `podman/transfer.rs`, whose other way
+an installed Hub always takes, and the shim's probe. A test of
+`crates/openseat-helper/tests/packaging.rs` fails when a further file calls it.
+
+Not run: the host test in the packaged helper's sandbox (`host_systemd.rs`)
+and the published page of `tests/e2e/install.sh`, which need a booted
+systemd. The other tests give `openat2` the same answer with a seccomp filter.

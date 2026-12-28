@@ -187,7 +187,8 @@ does this, or an administrator, and needs
 account that is `owner` by a rule cannot do it.
 
 What stays: the name and the addresses, the active version, the secrets, the
-rules, the Git source and the integrations. What changes:
+rules, the Git source, the integrations and the
+[mail settings](./mail.md#a-space-of-a-galaxy). What changes:
 
 *   The galaxy owns the space. The account that owned it gets the role
     `collaborator`, for as long as it is a member of the galaxy.
@@ -229,9 +230,33 @@ This takes two steps, because the account that gets the space must agree.
     ```
 
 Bob then owns the space. The rules that counted for members of the galaxy end;
-the other rules stay, so look at them. The rest is as when a space is moved
-in. The offer does not count while the account that made it may not make it
+the other rules stay, so look at them, and at the mail settings, which the
+command does not name. The rest is as when a space is moved
+in: also the variables of the galaxy are gone from the program. The offer does not count while the account that made it may not make it
 any more, and it ends when that account is removed from the galaxy.
+
+The numbers in the offer are those of the moment when it is read. Until Bob
+says yes, the galaxy can still change the space, or withdraw the offer and
+make it again; he is not asked again. What the command names after he has
+accepted is what he has.
+
+### When somebody leaves
+
+Remove the account from the galaxy, or from the group that is a member. Its
+rights in the galaxy and in all its spaces end, also those of the rule it got
+as the maker of a space. The spaces, their versions, schedules, secrets and
+integrations stay, and go on without it. Three things need a look:
+
+*   A space that [follows a Git
+    source](./deploy-from-git.md#following-a-branch) uses the account that
+    turned following on. When this account may not deploy any more, following
+    stops, and the version that is active goes on. Somebody else sets the
+    source again.
+*   A rule that somebody wrote into a space for this account, or for a group
+    it is in, does not end with the membership. `openseat access show` lists
+    them.
+*   The account may know the values of secrets that it set. Replace them if
+    that matters.
 
 ### What no person can do there
 
@@ -243,7 +268,12 @@ Integrations for viewers are attached by whoever may deploy to the space. A
 viewer is asked before the space may use the viewer's account; the page says
 who controls the code. The viewer is asked again when a member or a role of
 the galaxy changes, but not when only the members of a group change, and not
-when the space's own rules change.
+when the space's own rules change. See
+[In a galaxy's space](./hub-socket.md#in-a-galaxys-space).
+
+A run that the space starts itself names no account. The mail entry `owner`
+means the accounts that are owners of the galaxy themselves
+([mail](./mail.md#a-space-of-a-galaxy)).
 
 ## Bounds
 

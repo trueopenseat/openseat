@@ -40,13 +40,17 @@
 //! The copy needs the space of the output a second time until the run's
 //! tree is removed.
 //!
-//! Every directory is opened relative to its already open parent with
-//! `openat2` and `RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV`,
-//! so no link is followed and no mount is crossed, whatever is swapped in
-//! while the walks run.
+//! Every entry is opened by its one name in its already open parent, by
+//! the rules of `openseat_shim::beneath`: held first and looked at, and
+//! opened only when it is a regular file or a directory of the parent's
+//! mount. So no link is followed, no mount is crossed and no pipe or
+//! device is opened, whatever is swapped in while the walks run.
+//! `openat2`, which has flags for the same, is not used: systemd answers it
+//! with ENOSYS in the helper's own unit (`RestrictSUIDSGID=yes`).
 
 use crate::files::Owner;
-use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Stat, Uid};
+use openseat_shim::beneath::{self, OpenError};
+use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, Stat, Uid};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -54,11 +58,6 @@ use std::os::unix::ffi::OsStringExt;
 
 /// The deepest tree accepted.
 pub const MAX_DEPTH: usize = 128;
-
-const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
-    .union(ResolveFlags::NO_SYMLINKS)
-    .union(ResolveFlags::NO_MAGICLINKS)
-    .union(ResolveFlags::NO_XDEV);
 
 /// The modes of a published output: nothing in it can be changed, also
 /// not by the Hub's own user without changing the mode first.
@@ -137,16 +136,6 @@ fn shown(path: &[OsString]) -> String {
     }
 }
 
-fn open_in(dir: BorrowedFd<'_>, name: &OsStr, flags: OFlags) -> rustix::io::Result<OwnedFd> {
-    rustix::fs::openat2(
-        dir,
-        name,
-        flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-        RESOLVE,
-    )
-}
-
 fn failed(what: &str, at: &[OsString], e: Errno) -> OutputError {
     let message = format!("cannot {what} `{}`: {e}", shown(at));
     if no_space(e) {
@@ -171,7 +160,6 @@ const CHANGED: &str = "changed while the output was taken over";
 /// failure of the helper.
 fn from_tree(what: &str, at: &[OsString], e: Errno) -> OutputError {
     match e {
-        Errno::XDEV => refused(at, "is a mount point"),
         Errno::NOENT
         | Errno::NOTDIR
         | Errno::LOOP
@@ -181,6 +169,20 @@ fn from_tree(what: &str, at: &[OsString], e: Errno) -> OutputError {
         | Errno::ACCESS
         | Errno::PERM => refused(at, CHANGED),
         e => failed(what, at, e),
+    }
+}
+
+/// As [`from_tree`], for an entry that was not opened.
+fn not_opened(what: &str, at: &[OsString], e: OpenError) -> OutputError {
+    match e {
+        OpenError::MountPoint => refused(at, "is a mount point"),
+        OpenError::Absent | OpenError::Link | OpenError::Kind(_) => refused(at, CHANGED),
+        OpenError::System { errno, .. } => match errno {
+            // `AGAIN`: a process of the run's user holds a lease of the
+            // file, which it must give up first.
+            Errno::STALE | Errno::ACCESS | Errno::PERM | Errno::AGAIN => refused(at, CHANGED),
+            _ => OutputError::Failed(format!("cannot {what} `{}`: {e}", shown(at))),
+        },
     }
 }
 
@@ -298,13 +300,14 @@ impl Walk {
         to: Owner,
         at: &[OsString],
     ) -> Verdict<()> {
+        // `name` is one name, read from a directory. `EXCL` makes a new
+        // file or fails: no link and no mount can be behind the name.
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
-        let target = rustix::fs::openat2(
+        let target = rustix::fs::openat(
             dest,
             name,
             flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::from_bits_truncate(0o600),
-            RESOLVE,
         )
         .map_err(|e| failed("create the copy of", at, e))?;
         let mut buffer = vec![0u8; 256 * 1024];
@@ -362,13 +365,9 @@ impl Walk {
             self.at_moment(Moment::Seen, at);
             match FileType::from_raw_mode(hint.st_mode) {
                 FileType::Directory => {
-                    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
-                    let child = open_in(dir, &name, flags)
-                        .map_err(|e| from_tree("open the directory", at, e))?;
+                    let child = beneath::open_dir(dir, &name)
+                        .map_err(|e| not_opened("open the directory", at, e))?;
                     let stat = rustix::fs::fstat(&child).map_err(|e| failed("look at", at, e))?;
-                    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                        return Err(refused(at, CHANGED));
-                    }
                     self.owned(&stat, at)?;
                     self.seen.directories += 1;
                     self.within()?;
@@ -377,8 +376,12 @@ impl Walk {
                             // Root's, and nobody else's, until it is full.
                             rustix::fs::mkdirat(dest, &name, Mode::from_bits_truncate(0o700))
                                 .map_err(|e| failed("create the copy of", at, e))?;
-                            let made = open_in(dest, &name, flags)
-                                .map_err(|e| failed("open the copy of", at, e))?;
+                            let made = beneath::open_dir(dest, &name).map_err(|e| {
+                                OutputError::Failed(format!(
+                                    "cannot open the copy of `{}`: {e}",
+                                    shown(at)
+                                ))
+                            })?;
                             self.directory(child.as_fd(), Some(made.as_fd()), at)?;
                             change(&made, to, DIR_MODE, at)?;
                         }
@@ -387,16 +390,10 @@ impl Walk {
                 }
                 FileType::RegularFile => match (dest, self.to) {
                     (Some(dest), Some(to)) => {
-                        // `NONBLOCK`, so that a pipe swapped in cannot
-                        // hold the helper.
-                        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY;
-                        let file =
-                            open_in(dir, &name, flags).map_err(|e| from_tree("open", at, e))?;
+                        let file = beneath::open_file(dir, &name)
+                            .map_err(|e| not_opened("open", at, e))?;
                         let stat =
                             rustix::fs::fstat(&file).map_err(|e| failed("look at", at, e))?;
-                        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-                            return Err(refused(at, CHANGED));
-                        }
                         // The same rules again, now on the open file.
                         self.file_rules(&stat, at)?;
                         self.seen.files += 1;
@@ -433,12 +430,13 @@ fn change(file: &OwnedFd, to: Owner, mode: u32, at: &[OsString]) -> Verdict<()> 
 }
 
 fn open_top(parent: BorrowedFd<'_>, name: &OsStr) -> Verdict<(OwnedFd, Stat)> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
-    let top = open_in(parent, name, flags).map_err(|e| match e {
-        Errno::LOOP | Errno::NOTDIR => {
+    let top = beneath::open_dir(parent, name).map_err(|e| match e {
+        OpenError::Link | OpenError::Kind(_) => {
             OutputError::Refused("the output directory is a link or not a directory".to_owned())
         }
-        Errno::XDEV => OutputError::Refused("the output directory is a mount point".to_owned()),
+        OpenError::MountPoint => {
+            OutputError::Refused("the output directory is a mount point".to_owned())
+        }
         e => OutputError::Failed(format!("cannot open the output directory: {e}")),
     })?;
     let stat = rustix::fs::fstat(&top)
@@ -506,9 +504,8 @@ pub fn copy(
     let top = open_owned_top(parent, name, from)?;
     rustix::fs::mkdirat(parent, &staging, Mode::from_bits_truncate(0o700))
         .map_err(|e| on_copy("create the copy of the output", e))?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK;
-    let made =
-        open_in(parent, &staging, flags).map_err(|e| system("open the copy of the output", e))?;
+    let made = beneath::open_dir(parent, &staging)
+        .map_err(|e| system("open the copy of the output", e))?;
     let mut walk = Walk::new(limits, from, Some(to));
     walk.directory(top.as_fd(), Some(made.as_fd()), &mut Vec::new())?;
     // Last: a top that is the Hub's is a copy that is complete.
@@ -559,7 +556,12 @@ pub fn hand_over(
 }
 
 #[cfg(test)]
+#[path = "../../openseat-shim/tests/support/no_openat2.rs"]
+mod no_openat2;
+
+#[cfg(test)]
 mod tests {
+    use super::no_openat2::without_openat2;
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
@@ -599,6 +601,21 @@ mod tests {
 
     fn run(tree: &Tree) -> Verdict<Counted> {
         hand_over(&tree.parent, OsStr::new("output"), me().uid, me(), LIMITS)
+    }
+
+    /// The helper's own unit has `RestrictSUIDSGID=yes`, under which
+    /// systemd answers `openat2` with ENOSYS.
+    #[test]
+    fn an_output_is_handed_over_where_the_system_has_no_openat2() {
+        let tree = tree();
+        let counted = without_openat2(|| run(&tree)).unwrap();
+        assert_eq!((counted.files, counted.directories), (2, 1));
+        assert_eq!(mode(&tree.top), TOP_MODE);
+        assert_eq!(mode(&tree.top.join("site_libs/a.js")), FILE_MODE);
+        assert_eq!(
+            std::fs::read_to_string(tree.top.join("site_libs/a.js")).unwrap(),
+            "1;"
+        );
     }
 
     fn mode(path: &Path) -> u32 {
@@ -967,6 +984,102 @@ mod tests {
         // The fault is used once: the next hand-over works.
         run(&tree).unwrap();
         assert_eq!(mode(&tree.top), TOP_MODE);
+    }
+
+    /// The run's user puts a pipe where a file was looked at: it is not
+    /// opened, so nothing waits, and the output is refused.
+    #[test]
+    fn a_pipe_swapped_in_for_a_file_is_refused_without_waiting() {
+        let held = tree();
+        let top = held.top.clone();
+        meddle(Moment::Seen, "index.html", move || {
+            std::fs::remove_file(top.join("index.html")).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                top.join("index.html"),
+                FileType::Fifo,
+                Mode::from_bits_truncate(0o666),
+                0,
+            )
+            .unwrap();
+        });
+        let copied = copy(&held.parent, OsStr::new("output"), me().uid, me(), LIMITS);
+        assert_changed(copied, "a pipe");
+    }
+
+    struct Mounted(std::path::PathBuf);
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let mut umount = std::process::Command::new("umount");
+            let _ = umount.arg("-l").arg(&self.0).status();
+        }
+    }
+
+    #[test]
+    fn a_mount_in_the_tree_is_refused_also_one_of_the_same_file_system() {
+        if !rustix::process::getuid().is_root() {
+            eprintln!("skipped: a bind mount needs root");
+            return;
+        }
+        for at in ["site_libs", "index.html"] {
+            let tree = tree();
+            let outside = tree.top.with_file_name("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::write(outside.join("canary"), "canary").unwrap();
+            let (from, to) = match at {
+                "site_libs" => (outside.clone(), tree.top.join(at)),
+                _ => (outside.join("canary"), tree.top.join(at)),
+            };
+            let mut mount = std::process::Command::new("mount");
+            let status = mount.arg("--bind").args([&from, &to]).status().unwrap();
+            assert!(status.success());
+            let _mounted = Mounted(to);
+            let error = run(&tree).unwrap_err();
+            assert!(
+                matches!(&error, OutputError::Refused(m) if m.contains("is a mount point")),
+                "{at}: {error:?}"
+            );
+        }
+        // The output itself.
+        let tree = tree();
+        let mut mount = std::process::Command::new("mount");
+        let status = mount.arg("--bind").args([&tree.top; 2]).status().unwrap();
+        assert!(status.success());
+        let _mounted = Mounted(tree.top.clone());
+        let error = run(&tree).unwrap_err();
+        assert!(
+            matches!(&error, OutputError::Refused(m) if m.contains("is a mount point")),
+            "{error:?}"
+        );
+    }
+
+    /// What the tree cannot cause is the helper's failure, which the Hub
+    /// logs and tries again; what it can cause refuses the output.
+    #[test]
+    fn an_opening_the_system_refuses_is_not_the_outputs_fault() {
+        let at = [OsString::from("a")];
+        let system = |errno| OpenError::System {
+            what: "open",
+            errno,
+        };
+        for errno in [
+            Errno::NOSYS,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::IO,
+            Errno::NOENT,
+        ] {
+            let error = not_opened("open", &at, system(errno));
+            assert!(
+                matches!(&error, OutputError::Failed(m) if m.contains("cannot open `a`")),
+                "{error:?}"
+            );
+        }
+        for errno in [Errno::AGAIN, Errno::ACCESS, Errno::STALE] {
+            let error = not_opened("open", &at, system(errno));
+            assert!(matches!(&error, OutputError::Refused(_)), "{error:?}");
+        }
     }
 
     /// Runs `change` once, at `moment` of the entry `entry`, in the next

@@ -20,6 +20,7 @@ use object::read::ReadCache;
 use object::read::ReadRef;
 use object::read::StringTable;
 use object::read::elf::FileHeader;
+use openseat_shim::beneath::{self, OpenError};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -676,12 +677,16 @@ const LIBC_MAX: u64 = 16 * 1024 * 1024;
 /// glibc version it defines. `None` when there is none, or when it defines
 /// no `GLIBC_2.x` (a musl system).
 ///
-/// Each candidate is opened with `openat2` and `RESOLVE_IN_ROOT` relative
-/// to `root`, so every link on the way, a directory link and `..` included,
-/// is followed as the sandbox would follow it and can never leave `root`.
-/// A kernel before 5.6 has no `openat2` (`ENOSYS`): then nothing is found.
-/// There is no fallback to a walk of the path, because that walk could read
-/// the host's library and report the host's version.
+/// Each candidate is opened by [`beneath::open_in_root`], so every link on
+/// the way, a directory link and `..` included, is followed as the sandbox
+/// would follow it and can never leave `root`: the kernel is never asked
+/// for more than one name in a directory below `root`. An ordinary walk of
+/// the path could read the host's library and report the host's version;
+/// `openat2` with `RESOLVE_IN_ROOT` could not, but systemd answers it with
+/// ENOSYS in the Hub's own unit (`RestrictSUIDSGID=yes`).
+///
+/// A candidate that the system does not let the Hub read is passed over
+/// like one that is not there, and the Hub's log says so.
 pub fn sandbox_glibc(root: &Path, arch: &str) -> Option<(PathBuf, GlibcVersion)> {
     let root_fd = open_root(root)?;
     for dir in library_dirs(arch) {
@@ -702,22 +707,30 @@ fn open_root(root: &Path) -> Option<std::os::fd::OwnedFd> {
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
+    .map_err(|e| not_read(root, &e))
     .ok()
+}
+
+/// Says that something of the sandbox could not be looked at. What follows
+/// from it is that a program is refused for a library that may be there.
+fn not_read(path: &Path, error: &dyn fmt::Display) {
+    tracing::warn!(
+        path = %path.display(),
+        "the C library and the libraries of the sandbox could not be looked at: {error}"
+    );
 }
 
 /// A regular file beneath `root`, opened as [`sandbox_glibc`] says.
 fn open_in_root(root: &impl std::os::fd::AsFd, relative: &Path) -> Option<std::fs::File> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags};
-    let fd = rustix::fs::openat2(
-        root,
-        relative,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
-    )
-    .ok()?;
-    let file = std::fs::File::from(fd);
-    file.metadata().ok()?.is_file().then_some(file)
+    match beneath::open_in_root(root, relative) {
+        Ok(file) => Some(file.into()),
+        Err(error) => {
+            if matches!(error, OpenError::System { .. }) {
+                not_read(relative, &error);
+            }
+            None
+        }
+    }
 }
 
 fn read_in_root(root: &impl std::os::fd::AsFd, relative: &Path, max: u64) -> Option<Vec<u8>> {
