@@ -10217,7 +10217,17 @@ path = "/usr/bin/python3.12"
         );
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let entry = config.backend("containers").unwrap();
-        assert_eq!(entry.podman, Some(PodmanConfig::default()));
+        // The defaults, each written out: the default of the volumes'
+        // groups is not a value of the key's, but what is taken for none.
+        let written = PodmanConfig {
+            volume_gids: Some(crate::podman::DEFAULT_VOLUME_GIDS.into()),
+            ..PodmanConfig::default()
+        };
+        assert_eq!(entry.podman.as_ref(), Some(&written));
+        assert_eq!(
+            written.volume_group_ids(),
+            PodmanConfig::default().volume_group_ids()
+        );
         assert_eq!(config.images.len(), 1);
         assert_eq!(config.images[0].r[0].version, "4.4");
         assert_eq!(config.images[0].r_platform.as_deref(), Some("noble"));
