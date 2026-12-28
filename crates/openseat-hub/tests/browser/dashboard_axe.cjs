@@ -218,6 +218,7 @@ run([], async (browser, out, step) => {
         await page.getByRole('button', { name: 'Review the change: Add a member', exact: true }).click();
         await page.locator('#view details .problem').waitFor();
         await axe('#/galaxies/analytics/members (add, refused)');
+        await seen('#/galaxies/analytics/volumes');
         await seen('#/galaxies/analytics/events');
         await seen('#/galaxies/not-there');
         await seen('#/nowhere');

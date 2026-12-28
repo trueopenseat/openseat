@@ -110,6 +110,12 @@ td > .actions { margin: 0; }
 .gx h2 { margin-top: 18px; }
 .gx ul.card { margin: 8px 0 16px; }
 .gx .li:first-child { border-top: 0; }
+.card.volume { padding-top: 14px; }
+.volume .actions { margin: 0; align-items: center; }
+.volume h3 { margin: 0; }
+.card.volume :is(.note, .problem) { margin: 10px 0; }
+.card.volume dl { padding: 0; margin-top: 12px; }
+.card.volume dd { text-align: left; }
 .about { grid-column: 3 / -1; color: var(--os-app-mute); font-size: 14px; }
 .offer { flex-wrap: wrap; }
 .li.offer > .x { flex: 1 1 260px; }
@@ -171,11 +177,11 @@ details.deploy > .card p + p { margin-top: 8px; }
   background: var(--os-state-ok-bg); color: var(--os-state-ok-fg);
 }
 .state[data-state="starting"], .state[data-state="queued"], .state[data-state="running"], .state[data-state="draining"],
-.state[data-state="stopping"], .state[data-state="at_capacity"] {
+.state[data-state="stopping"], .state[data-state="at_capacity"], .state[data-state="creating"], .state[data-state="deleting"], .state[data-state="removing"] {
   background: var(--os-state-busy-bg); color: var(--os-state-busy-fg);
 }
 .state[data-state="crash_loop"], .state[data-state="failed"], .state[data-state="crashed"], .state[data-state="timed_out"],
-.state[data-state="lost"], .state[data-state="paused"], .state[data-state="platform_changed"] {
+.state[data-state="lost"], .state[data-state="paused"], .state[data-state="platform_changed"], .state[data-state="over_quota"] {
   background: var(--os-state-bad-bg); color: var(--os-state-bad-fg);
 }
 

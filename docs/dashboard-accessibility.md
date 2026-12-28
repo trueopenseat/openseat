@@ -20,7 +20,7 @@ the screens of the dashboard in Chromium, with the tags `wcag2a`, `wcag2aa`,
     with the Hub's refusal under its button;
 *   the choice of a role, for an access rule and for an account;
 *   the person's tokens, with what one of them can do now;
-*   the list of galaxies, with an offer in it and with nothing; the three parts
+*   the list of galaxies, with an offer in it and with nothing; the four parts
     of a galaxy, with their forms open, the panel that offers a space, and the
     Hub's refusal of a new member under its button;
 *   the page for an address that is no screen, and the refusal of a space and

@@ -15,8 +15,8 @@ and out ([`openseat spaces`](./cli.md#openseat-spaces)) and manages
 [volumes](#volumes), the storage that the spaces of a galaxy share
 ([`openseat galaxy volume`](./cli.md#openseat-galaxy-volume)). The same is
 possible over the [HTTP API](./reference/http-routes.md#galaxies). The
-[dashboard](./dashboard.md#galaxies) shows galaxies and changes their members,
-their limits and the owner of a space.
+[dashboard](./dashboard.md#galaxies) shows galaxies with their volumes, and
+changes their members, their limits and the owner of a space.
 
 In a cluster, upgrade every node before you use galaxies: see
 [the upgrade guide](./upgrade.md#galaxies-in-a-cluster).

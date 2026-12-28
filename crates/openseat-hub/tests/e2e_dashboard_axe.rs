@@ -11,6 +11,8 @@
 #[path = "common/browser.rs"]
 mod browser;
 mod common;
+#[path = "common/galaxy_volumes.rs"]
+mod galaxy_volumes;
 #[path = "common/plain_hub.rs"]
 mod plain_hub;
 
@@ -33,7 +35,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         return;
     }
     require_playwright();
-    let hub = PlainHub::start(ON);
+    let hub = PlainHub::start(&format!("{ON}{}", galaxy_volumes::ROOM));
     let admin = hub.person("alice", "admin");
     let reader = hub.person("bob", "viewer");
     let id = hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
@@ -153,6 +155,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         );
         assert!(made.status < 300, "{path}: {}", made.text());
     }
+    galaxy_volumes::add_volumes(&hub, ["given", "board"]);
     let offered = hub.api(
         "PUT",
         "/api/v1/galaxies/analytics/spaces/given/offer",
@@ -185,6 +188,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         "#/galaxies",
         "#/galaxies/analytics",
         "#/galaxies/analytics/members",
+        "#/galaxies/analytics/volumes",
         "#/galaxies/analytics/events",
     ] {
         assert!(addresses.contains(&json!(new)), "{new}: {seen}");

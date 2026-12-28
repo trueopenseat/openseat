@@ -20,6 +20,8 @@
 #[path = "common/browser.rs"]
 mod browser;
 mod common;
+#[path = "common/galaxy_volumes.rs"]
+mod galaxy_volumes;
 #[path = "common/plain_hub.rs"]
 mod plain_hub;
 
@@ -2935,7 +2937,10 @@ const GALAXY_TITLE: &str =
 /// owner, with foreign text as its title), and `lone` is in none.
 fn galaxies(part: &str, more: usize) -> serde_json::Value {
     require_playwright();
-    let hub = PlainHub::start(ON);
+    let hub = PlainHub::start(&match part {
+        "volumes" => format!("{ON}{}", galaxy_volumes::ROOM),
+        _ => ON.to_owned(),
+    });
     let mut cookies = serde_json::Map::new();
     let mut gown = String::new();
     for name in ["gown", "gadm", "gpub", "gmem", "lone", "newbie"] {
@@ -3006,6 +3011,16 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
             json!({"name": name, "owner": "gadm"}),
         );
     }
+    if part == "volumes" {
+        hub.add_space("ingest", "gown", Visibility::Private, None, "static", 1);
+        ask(
+            "POST",
+            "/galaxies/analytics/spaces/ingest/adopt",
+            &gown,
+            json!({}),
+        );
+        galaxy_volumes::add_volumes(&hub, ["ingest", "board"]);
+    }
     // A role of this Hub's own, which gives nothing in the spaces.
     ask(
         "POST",
@@ -3034,6 +3049,95 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
         );
     }
     seen
+}
+
+#[test]
+fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("volumes", 0);
+    assert_eq!(
+        seen["parts"],
+        json!(["Spaces", "Members", "Volumes"]),
+        "{seen}"
+    );
+    let text = |key: &str| text_of(&seen, key);
+    for words in [
+        "A volume is storage that the spaces of the galaxy share.",
+        "6 of at most 10 volumes",
+        "70 GiB of 200 GiB",
+    ] {
+        assert!(text("view").contains(words), "{words}: {seen}");
+    }
+    for (name, words) in [
+        (
+            "shared",
+            &[
+                "ready",
+                "20.5 GiB of 50 GiB, measured 2026-12-23",
+                "Not enforced",
+                "3 files",
+                "One space at a time",
+                "ingest writes to it at /mnt/shared",
+                "board only reads it at /mnt/shared",
+            ][..],
+        ),
+        (
+            "fast",
+            &[
+                "ready",
+                "Not measured yet",
+                "10 GiB",
+                "Enforced: a write above it fails.",
+                "Several spaces at once",
+                "No space uses it.",
+            ],
+        ),
+        (
+            "full",
+            &[
+                "over quota",
+                "1.5 GiB of 1 GiB",
+                "holds more than its quota",
+            ],
+        ),
+        ("blind", &["over quota", "could not be measured"]),
+        ("new", &["creating", "being made"]),
+        ("old", &["deleting", "2100-01-01", "removed for good"]),
+    ] {
+        let shown = seen["volumes"][name].as_str().unwrap();
+        for word in words {
+            assert!(shown.contains(word), "{name}, {word}: {seen}");
+        }
+    }
+    // Only what is wrong is a warning.
+    assert_eq!(seen["warned"], json!(["blind", "full", "shared"]), "{seen}");
+    // Who may not manage volumes is told of no command and sees no button.
+    assert!(!text("view").contains("openseat "), "{seen}");
+    assert_eq!(seen["controls"], json!([]), "{seen}");
+    assert!(
+        text("manager").contains("openseat galaxy volume create"),
+        "{seen}"
+    );
+    // An empty galaxy says what a volume is and what comes next.
+    assert!(
+        text("none").contains("The galaxy has no volumes."),
+        "{seen}"
+    );
+    assert!(
+        text("none").contains("openseat galaxy volume create"),
+        "{seen}"
+    );
+    assert_eq!(seen["overflow"], 0, "{seen}");
+    // Where the host keeps them is nobody's to read here.
+    for key in ["view", "manager", "none"] {
+        assert!(
+            !text(key).replace("/mnt/shared", "").contains(" /"),
+            "{key}: {seen}"
+        );
+    }
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }
 
 /// The row of a table whose first cell is `name`, without its actions.
@@ -3165,7 +3269,11 @@ fn a_plain_member_of_a_galaxy_sees_no_button_and_a_stranger_no_galaxy() {
     assert_eq!(seen["focus"], "H1", "{seen}");
     assert!(text("spaces").contains("1 of at most 100 spaces"), "{seen}");
     assert!(text("spaces").contains("board"), "{seen}");
-    assert_eq!(seen["parts"], json!(["Spaces", "Members"]), "{seen}");
+    assert_eq!(
+        seen["parts"],
+        json!(["Spaces", "Members", "Volumes"]),
+        "{seen}"
+    );
     assert_eq!(seen["controls"], json!([]), "{seen}");
     assert!(text("members").contains("gown"), "{seen}");
     assert_eq!(seen["members_controls"], json!([]), "{seen}");

@@ -276,6 +276,23 @@ run([], async (browser, out, step) => {
     },
 
     // The Hub refuses a review, and does not answer.
+    async volumes() {
+      const page = await open('gmem');
+      await go(page, '#/galaxies/analytics/volumes');
+      out.parts = await parts(page);
+      out.view = await view(page);
+      out.controls = await controls(page);
+      const cards = page.locator('#view section');
+      out.volumes = Object.fromEntries(await cards.evaluateAll((all) => all.map((e) => [e.querySelector('h3').innerText, e.innerText])));
+      out.warned = await cards.filter({ has: page.locator('.note, .problem') }).locator('h3').allInnerTexts();
+      const manager = await open('gadm', 320);
+      await go(manager, '#/galaxies/analytics/volumes');
+      out.manager = await view(manager);
+      out.overflow = await overflow(manager);
+      await go(manager, '#/galaxies/finance/volumes');
+      out.none = await view(manager);
+      step('the volumes of a galaxy');
+    },
     async trouble() {
       const page = await open('gown');
       await go(page, MEMBERS);

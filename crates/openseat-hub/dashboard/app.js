@@ -3457,6 +3457,7 @@ function offerRow(offer, message) {
 const GALAXY_PARTS = [
     ["spaces", "Spaces", "galaxy.open"],
     ["members", "Members", "galaxy.open"],
+    ["volumes", "Volumes", "galaxy.open"],
     ["events", "Events", "galaxy.events.read"],
 ];
 async function galaxyScreen(mine, name, tab) {
@@ -3484,6 +3485,9 @@ async function galaxyScreen(mine, name, tab) {
     mount(view, back, h("div", { class: "top" }, h("div", { class: "head" }, tile(galaxy.title, name), h("div", null, h("h1", null, bdi(galaxy.title || name)), h("p", { class: "sub" }, galaxy.title ? h("span", { class: "m" }, bdi(name)) : null, galaxy.title && galaxy.description ? " · " : null, h("bdi", null, visible(galaxy.description)))))), h("nav", { "aria-label": "Parts of the galaxy" }, h("div", { class: "tabs" }, ...parts.map(([part, text]) => h("a", { href: part === "spaces" ? route("galaxies", name) : route("galaxies", name, part), "aria-current": part === key && "page" }, text)))), body);
     if (key === "members") {
         await galaxyMembers(mine, body, galaxy, path);
+    }
+    else if (key === "volumes") {
+        await galaxyVolumes(mine, body, galaxy, path);
     }
     else if (key === "events") {
         await eventsScreen(mine, body, path + "/events", "Events", "What the Hub recorded of this galaxy, its members and its spaces.");
@@ -3590,6 +3594,54 @@ function memberForm(roles, lacks, change, at) {
         const who = valueOf(name.input);
         return who === "" ? "Give the name of the user or the group." : role === null ? "Choose a role." : [change({ kind: group.checked ? "group" : "user", name: who, role }, role), at];
     });
+}
+async function galaxyVolumes(mine, body, galaxy, path) {
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    mount(body, h("h2", null, "Volumes"), h("p", null, "A volume is storage that the spaces of the galaxy share. What is in it stays when a space is deployed again or deleted. Its quota is the most it may hold."), holder);
+    try {
+        const volumes = await call("/api/v1/" + path + "/volumes");
+        if (stale(mine)) {
+            return;
+        }
+        const manages = within(galaxy, "galaxy.volumes.manage");
+        const { max_volumes, volume_quota } = galaxy.bounds;
+        mount(holder, h("p", null, `The galaxy has ${galaxy.counts.volumes} of at most ${count(max_volumes, "volume", "volumes")}. Their quotas together take ${size(galaxy.counts.quota_used)} of ${size(volume_quota)}.`), ...(volumes.length === 0
+            ? [emptyState("The galaxy has no volumes.", volume_quota === 0 ? "An administrator of the Hub first gives the galaxy storage for them." : manages ? "Make one with the command below." : "A member who may manage volumes makes the first one.")]
+            : volumes.map(volumeCard)), ...(manages
+            ? [h("p", null, command("openseat galaxy volume create"), " makes a volume."), h("p", null, command("openseat galaxy volume mount"), " gives one to a space.")]
+            : []));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            stopped(holder, e);
+        }
+    }
+}
+function volumeCard(volume) {
+    const { state, used, unshared_files: unshared } = volume;
+    const measured = volume.measured_at ? ", measured " + whenShort(volume.measured_at) : "";
+    const over = state === "over_quota" || (used ?? 0) > volume.quota;
+    const said = [
+        state === "creating" ? "Its storage is being made." : null,
+        state === "deleting" ? `It is deleted. Until ${whenShort(volume.delete_after)} an administrator of the Hub can bring it back; then its files are removed for good.` : null,
+        state === "removing" ? "Its files are being removed." : null,
+    ].filter((words) => words !== null);
+    const warned = [
+        ["problem", over ? (used === null ? "What it holds could not be measured, so it counts as over its quota." : "It holds more than its quota.") + " No other space can start to write to it." : null],
+        ["note", unshared ? count(unshared, "file", "files") + " in it cannot be used by the other spaces: the program that wrote them keeps them private." : null],
+    ];
+    return h("section", { class: "card panel volume", "aria-label": "Volume " + visible(volume.name) }, h("div", { class: "actions" }, h("h3", null, bdi(volume.name)), stateMark(state)), ...said.map((words) => h("p", null, words)), ...warned.map(([kind, words]) => (words === null ? null : h("p", { class: kind }, words))), h("dl", null, ...fact("Holds", used === null ? (measured ? "Unknown" + measured : `Not measured yet; the quota is ${size(volume.quota)}`) : `${size(used)} of ${size(volume.quota)}${measured}`), ...fact("Quota", volume.method === "hard" ? "Enforced: a write above it fails." : volume.method === "measured" ? "Not enforced: the Hub only measures now and then, and a space can write more." : "Kept in a way this page does not know."), ...fact("Writers", volume.shared_writers ? "Several spaces at once" : "One space at a time"), ...fact("Backend", bdi(volume.kind + (volume.backend ? ", " + volume.backend : ""))), ...fact("Used by", volume.mounts.length === 0
+        ? "No space uses it."
+        : h("ul", null, ...volume.mounts.map((m) => h("li", null, bdi(m.space), m.read_only ? " only reads it at " : " writes to it at ", h("code", null, visible(m.path))))))));
+}
+function size(bytes) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let unit = 0;
+    let n = bytes;
+    for (; n >= 1024 && unit < 4; unit += 1) {
+        n /= 1024;
+    }
+    return Math.round(n * 10) / 10 + " " + units.slice(unit)[0];
 }
 function givesNow({ entry, held, spaces, spaces_more: more }) {
     const places = more > 0 ? [...spaces, `${more} not named here`] : spaces;

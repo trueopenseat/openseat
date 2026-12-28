@@ -307,6 +307,7 @@ A galaxy's page (`#/galaxies/<name>`) has these parts:
 | | | **Move a space of yours into this galaxy** (`space_move`) | `galaxy.spaces.create`, for the space's owner |
 | | | **Change the limits** (`galaxy_bounds`) | `server.galaxies.manage` |
 | Members | each account and group with its galaxy role, and what each role gives | **Add a member**, **Change the role**, **Remove** (`galaxy_member`) | `galaxy.members.manage` |
+| Volumes | the storage that its spaces share: what each volume holds of its quota and when that was measured, whether the quota is enforced, its state, which spaces use it, and what is wrong | nothing yet: `openseat galaxy volume` | `galaxy.open` |
 | Events | what the Hub recorded of the galaxy, its members and its spaces | nothing | `galaxy.events.read` |
 
 A button is drawn for a permission the person has in this galaxy
