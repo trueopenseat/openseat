@@ -757,21 +757,16 @@ impl NewProject {
             .any(|(first, last)| (first..=last).contains(&&project))
     }
 
-    /// The project to give; not one of `shared`, which were tried. Fails
-    /// with how many are in use although no volume was found with them.
-    fn choose(&self, report: &BTreeMap<u32, Usage>, shared: &BTreeSet<u32>) -> Result<u32, usize> {
+    /// The project to give. Fails with how many are in use although no
+    /// volume was found with them.
+    fn choose(&self, report: &BTreeMap<u32, Usage>) -> Result<u32, usize> {
         let in_use = |project: &u32| {
             report
                 .get(project)
                 .is_some_and(|usage| usage.used != (0, 0))
         };
         (self.first..=self.last)
-            .find(|project| {
-                *project != 0
-                    && !self.is_taken(*project)
-                    && !shared.contains(project)
-                    && !in_use(project)
-            })
+            .find(|project| *project != 0 && !self.is_taken(*project) && !in_use(project))
             .ok_or_else(|| {
                 report
                     .range(self.first..=self.last)
@@ -826,10 +821,9 @@ fn give_project(
     );
     refuse_files(dir)?;
     let device = work.device(dir).map_err(step_no_quota)?;
-    let mut shared = BTreeSet::new();
-    while shared.len() < MAX_PROJECT_TRIES {
+    for _ in 0..MAX_PROJECT_TRIES {
         let report = work.report(&device).map_err(step_no_quota)?;
-        let project = new.choose(&report, &shared).map_err(|without| {
+        let project = new.choose(&report).map_err(|without| {
             (
                 STEP_NO_PROJECT,
                 format!(
@@ -864,9 +858,8 @@ fn give_project(
         }
         let undone = undo.undo(dir, &device, project, before);
         match (given, undone) {
-            (Ok(_), Ok(())) => {
-                shared.insert(project);
-            }
+            // Another's too, and in use from now on.
+            (Ok(_), Ok(())) => {}
             (Err(error), Ok(())) => return Err(error),
             (given, Err(e)) => {
                 let (status, why) = given.err().unwrap_or_else(|| {
@@ -945,7 +938,6 @@ fn podman_step(step: &StepPodman, tools: &QuotaTools) -> Result<(), StepError> {
                     .map_err(step_no_quota);
             }
             // The step that gave the project did not come to its end.
-            refuse_files(&dir)?;
             if !is_alone(&tools, &device, project)? {
                 return Err(step_no_quota(format!("project {project} is another's too")));
             }

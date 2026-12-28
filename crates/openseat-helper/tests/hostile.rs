@@ -9827,7 +9827,7 @@ fn project_file(tools: &Path, dir: &Path) -> PathBuf {
 
 fn project_of(tools: &Path, dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(project_file(tools, dir)).ok()?;
-    Some(text.trim().to_owned())
+    text.split_whitespace().next().map(str::to_owned)
 }
 
 /// What the stand-ins were told to limit so far.
@@ -10259,6 +10259,9 @@ fn no_podman_directory_stops_the_quotas_of_others() {
 fn a_file_system_that_counts_no_directory_gets_no_quota() {
     let tools = tempfile::tempdir().unwrap();
     let world = quota_world(tools.path());
+    let first = VolumeId::new();
+    podman_volume(&world, first);
+    world.done(quota_of(first, 1));
     std::fs::write(tools.path().join("uncounted"), b"").unwrap();
     let quota = HelperErrorCode::VolumeQuotaUnavailable;
     let id = VolumeId::new();
@@ -10266,8 +10269,17 @@ fn a_file_system_that_counts_no_directory_gets_no_quota() {
     let word = "does not count the directory";
     world.refused(quota_of(id, 1), quota, word);
     assert_eq!(project_of(tools.path(), &dir), None);
-    assert!(!is_limited(tools.path(), 500_000));
+    assert!(!is_limited(tools.path(), 500_001));
     world.refused(create(VolumeId::new(), true), quota, word);
+    // The project of a volume that was found is not even tried.
+    let given = std::fs::read_to_string(tools.path().join("limit-500000")).unwrap();
+    assert!(given.ends_with(",1024,0\n"), "{given}");
+    // While the directory keeps the project its limit stays, whatever the
+    // file system counts.
+    std::fs::write(tools.path().join("undo-fails"), b"").unwrap();
+    world.refused(quota_of(id, 1), quota, word);
+    assert_eq!(project_of(tools.path(), &dir).unwrap(), "500001");
+    assert!(is_limited(tools.path(), 500_001));
 }
 
 /// The programs of a step share a time that leaves some to undo what they
@@ -10525,6 +10537,13 @@ fn a_step_ended_in_the_middle_is_not_taken_for_done() {
         }
         // Empty, it can have what it asks for.
         std::fs::remove_file(dir.join("late")).unwrap();
+        if !undo_works {
+            let extra = tools.path().join("extra-500000");
+            std::fs::write(&extra, "1").unwrap();
+            let quota = HelperErrorCode::VolumeQuotaUnavailable;
+            world.refused(quota_of(id, 1), quota, "another's too");
+            std::fs::remove_file(extra).unwrap();
+        }
         assert_eq!(world.done(quota_of(id, 1 << 30)), Reply::Done);
         assert!(limits_of(tools.path()).ends_with("-P 500000 0 1048576 0 65536 /dev/vda\n"));
     }
@@ -10761,15 +10780,21 @@ fn a_step_that_ends_early_leaves_no_volume() {
             .open(id)
             .map_err(|refusal| refusal.code)
     };
-    for part in [
-        "setquota-fails",
-        "setquota-idle",
-        "chattr-fails",
-        "chattr-idle",
-        "no-flag",
+    // The step itself puts back the project the directory had.
+    let project = project_file(tools.path(), &dir);
+    std::fs::write(&project, "7\n").unwrap();
+    for (part, status) in [
+        ("setquota-fails", 3),
+        ("setquota-idle", 3),
+        ("chattr-fails", 3),
+        ("chattr-idle", 3),
+        ("chattr-late", 5),
+        ("no-flag", 3),
     ] {
         std::fs::write(tools.path().join(part), b"").unwrap();
-        assert_eq!(run().unwrap_err().0, 3, "{part}");
+        assert_eq!(run().unwrap_err().0, status, "{part}");
+        assert_eq!(project_of(tools.path(), &dir).unwrap(), "7", "{part}");
+        let _ = std::fs::remove_file(dir.join("late"));
         assert_eq!(owner_group_mode(&dir), (0, 0, 0o700), "{part}");
         assert_eq!(open().unwrap_err(), HelperErrorCode::VolumeUnknown);
         std::fs::remove_file(tools.path().join(part)).unwrap();
