@@ -11,6 +11,8 @@
 #[path = "common/browser.rs"]
 mod browser;
 mod common;
+#[path = "common/galaxy_volumes.rs"]
+mod galaxy_volumes;
 #[path = "common/plain_hub.rs"]
 mod plain_hub;
 
@@ -33,7 +35,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         return;
     }
     require_playwright();
-    let hub = PlainHub::start(ON);
+    let hub = PlainHub::start(&format!("{ON}{}", galaxy_volumes::ROOM));
     let admin = hub.person("alice", "admin");
     let reader = hub.person("bob", "viewer");
     let id = hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
@@ -132,6 +134,35 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         done.finished_at = Some(plain_hub::T0 + 20);
         hub.app.store.insert_run(&done).await.unwrap();
     });
+    // A galaxy of the administrator with a space in it, and an offer to them.
+    for (path, body) in [
+        (
+            "/galaxies",
+            json!({"name": "analytics", "title": "Analytics", "description": "Reports.", "owner": "alice"}),
+        ),
+        ("/galaxies/analytics/spaces/board/adopt", json!({})),
+        ("/galaxies/analytics/spaces/given/adopt", json!({})),
+    ] {
+        if path.ends_with("/adopt") {
+            let name = path.split('/').nth(4).unwrap();
+            hub.add_space(name, "alice", Visibility::Private, None, "static", 1);
+        }
+        let made = hub.api(
+            "POST",
+            &format!("/api/v1{path}"),
+            Some(&hub.admin),
+            Some(&body.to_string()),
+        );
+        assert!(made.status < 300, "{path}: {}", made.text());
+    }
+    galaxy_volumes::add_volumes(&hub, ["given", "board"]);
+    let offered = hub.api(
+        "PUT",
+        "/api/v1/galaxies/analytics/spaces/given/offer",
+        Some(&hub.admin),
+        Some(&json!({"to_user": "alice"}).to_string()),
+    );
+    assert_eq!(offered.status, 200, "{}", offered.text());
     let seen = drive(
         "dashboard_axe.cjs",
         &json!({
@@ -154,6 +185,11 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         "#/admin/roles",
         "#/admin/roles/space/viewer",
         "#/admin/roles/server/admin",
+        "#/galaxies",
+        "#/galaxies/analytics",
+        "#/galaxies/analytics/members",
+        "#/galaxies/analytics/volumes",
+        "#/galaxies/analytics/events",
     ] {
         assert!(addresses.contains(&json!(new)), "{new}: {seen}");
     }

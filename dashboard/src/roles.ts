@@ -111,17 +111,26 @@ const FIXED = new Map([["space.open", " Every space role holds it."], ["server.r
 
 // A part that opens: the command that does the same, the fields, and the button
 // that prepares the review, with the words of a refusal right under it.
-// `change` answers the change and the screen to come back to.
-function rolePart(title: string, same: HTMLElement, fields: Kid[], change: () => [object, string]): HTMLElement {
+// `change` answers the change, the screen to come back to and the space it is
+// for, if it is one; or, in words, what is still missing.
+function rolePart(title: string, same: HTMLElement, fields: Kid[], change: () => [object, string, string?] | string): HTMLElement {
   const message = h("p", { "aria-live": "polite" });
-  const review = on(h("button", { type: "button" }, "Review the change"), { click: () => void adminReview(...change(), message) });
+  const ask = (): void => {
+    const asked = change();
+    if (typeof asked === "string") {
+      mount(message, asked);
+    } else {
+      void adminReview(asked[0], asked[1], message, asked[2]);
+    }
+  };
+  const review = on(h("button", { type: "button", "aria-label": "Review the change: " + title }, "Review the change"), { click: ask });
   return h("details", null, h("summary", null, title), h("p", null, "Or with ", same), ...fields, review, message);
 }
 
 // Makes a role (`now` is null) or changes one. The browser comes back to the
 // role's page after a change, and to the list after a new role and a new name.
 // The Hub checks what is asked, and its refusal stands under the button.
-function roleForm(kind: "server" | "space", now: RoleData | null, spaceRoles: RoleData[], all: PermissionData[]): HTMLElement {
+function roleForm(kind: RoleKind, now: RoleData | null, spaceRoles: RoleData[], all: PermissionData[]): HTMLElement {
   const name = control("Name", kind + "-role-name", "text", "Letters a to z, digits and -, at most 32.", now?.name);
   const description = control("Description", kind + "-role-description", "text", null, now?.description);
   const boxes: HTMLInputElement[] = [];

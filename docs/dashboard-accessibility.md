@@ -20,8 +20,11 @@ the screens of the dashboard in Chromium, with the tags `wcag2a`, `wcag2aa`,
     with the Hub's refusal under its button;
 *   the choice of a role, for an access rule and for an account;
 *   the person's tokens, with what one of them can do now;
-*   the page for an address that is no screen, and the refusal of a space that
-    is not there, with its code and link.
+*   the list of galaxies, with an offer in it and with nothing; the four parts
+    of a galaxy, with their forms open, the panel that offers a space, and the
+    Hub's refusal of a new member under its button;
+*   the page for an address that is no screen, and the refusal of a space and
+    of a galaxy that is not there, with its code and link.
 
 The test fails on any finding, and on any page that scrolls sideways. A finding
 may be accepted only as a row of the constant `EXCEPTIONS` in that file, with
