@@ -2,14 +2,14 @@
 
 use super::follow;
 use super::sse::{self, Sender};
-use super::{ApiResult, Caller, Query, invalid, not_found, ok, user_name};
+use super::{ApiResult, Caller, Query, invalid, not_found, ok};
 use crate::state::{App, now_ms};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use openseat_exec::InstanceRef;
 use openseat_exec::logs::{instance_log, tail_start};
-use openseat_store::repo::SpaceRepo;
+use openseat_store::repo::{SpaceRepo, UserRepo};
 use openseat_types::api::logs::{
     EventsQuery, HubEvent, HubEventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent,
 };
@@ -203,26 +203,31 @@ pub async fn logs(
 /// Turns stored events into what the API shows. The address a request
 /// came from stays in the database.
 struct EventView {
-    names: HashMap<UserId, String>,
+    /// The name of each account that was read; none for one that is deleted.
+    names: HashMap<UserId, Option<String>>,
 }
 
 impl EventView {
     async fn out(&mut self, app: &App, event: Event) -> SpaceEvent {
-        let actor = match event.actor_id {
-            Some(id) => {
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.names.entry(id) {
-                    entry.insert(user_name(app, id).await);
+        let (mut actor, mut actor_gone) = (None, false);
+        if let Some(id) = event.actor_id {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.names.entry(id) {
+                // An account that could not be read is not said to be deleted.
+                if let Ok(user) = app.store.user(id).await {
+                    entry.insert(user.map(|user| user.name));
                 }
-                self.names.get(&id).filter(|n| !n.is_empty()).cloned()
             }
-            None => None,
-        };
+            let read = self.names.get(&id);
+            actor = read.cloned().flatten();
+            actor_gone = matches!(read, Some(None));
+        }
         SpaceEvent {
             id: event.id,
             at: Timestamp::from_millis(event.created_at),
             kind: event.kind,
             reason: event.reason,
             actor,
+            actor_gone,
             detail: without_addresses(event.detail),
         }
     }
@@ -295,6 +300,7 @@ pub(super) async fn hub_event_items(app: &App, rows: Vec<Event>) -> ApiResult<Ve
             kind: event.kind,
             reason: event.reason,
             actor: event.actor,
+            actor_gone: event.actor_gone,
             space,
             space_gone,
             detail: event.detail,

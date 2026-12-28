@@ -159,6 +159,10 @@ pub struct HubEvent {
     pub kind: String,
     pub reason: Option<ErrorCode>,
     pub actor: Option<String>,
+    /// The account that caused it has been deleted since: `actor` is then
+    /// empty, as for an event of the Hub's own, and this says which.
+    #[serde(default)]
+    pub actor_gone: bool,
     pub space: Option<String>,
     /// The event concerns a space that has been deleted since: `space` is
     /// then empty, as for an event of the Hub's own, and this says which.
@@ -178,6 +182,9 @@ pub struct SpaceEvent {
     pub reason: Option<ErrorCode>,
     /// The name of the user who caused it, if a user did.
     pub actor: Option<String>,
+    /// As [`HubEvent::actor_gone`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub actor_gone: bool,
     pub detail: serde_json::Value,
 }
 
@@ -255,6 +262,7 @@ mod tests {
             kind: "instance.crashed".into(),
             reason: Some(ErrorCode::InstanceOomKilled),
             actor: None,
+            actor_gone: false,
             detail: json!({"instance": "k3v7abcd2345"}),
         };
         round_trip(
@@ -277,6 +285,19 @@ mod tests {
         // A log line is not an event, and the other way round.
         assert_eq!(SpaceEvent::from_frame(&line().to_frame()).unwrap(), None);
         assert_eq!(LogLine::from_frame(&frame).unwrap(), None);
+    }
+
+    #[test]
+    fn an_event_says_that_its_account_is_deleted_and_an_older_node_does_not() {
+        let mut said = json!({
+            "id": "0193a5b0-0000-7000-8000-000000000070", "at": "2026-11-29T12:00:00.000Z",
+            "kind": "galaxy.created", "actor": null, "space": null, "detail": null,
+        });
+        let older: HubEvent = serde_json::from_value(said.clone()).unwrap();
+        assert!(!older.actor_gone);
+        said["actor_gone"] = json!(true);
+        let newer: HubEvent = serde_json::from_value(said).unwrap();
+        assert!(newer.actor_gone);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use crate::galaxy_roles::GalaxySets;
 use crate::permissions::may_give_space;
 use crate::{Auth, Principal, access, db};
 use openseat_store::model::{
-    Galaxy, GalaxyMember, OFFER_LASTS_MS, OfferEnd, Owner, Principal as RulePrincipal, RoleRow,
-    Space, SpaceOffer, SpaceRole, User,
+    AccessRule, Galaxy, GalaxyMember, OFFER_LASTS_MS, OfferEnd, Owner, Principal as RulePrincipal,
+    RoleRow, Space, SpaceOffer, SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::galaxies::PutBounds;
@@ -25,6 +25,9 @@ use openseat_types::permissions::{Perm, PermSet, RoleKind};
 use openseat_types::release::GALAXIES_SERIAL;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::{Value, json};
+
+/// An offer that stands, its space, and the rules of the space's access.
+pub type StandingOffer = (SpaceOffer, Space, Vec<AccessRule>);
 
 /// A galaxy to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -873,23 +876,31 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// none, and it is valid again, within its seven days, when its maker has
     /// the power again. The removal of the maker from the galaxy ends it, and
     /// so do its withdrawal, its time and a new offer of the space.
-    async fn offer_stands(&self, offer: &SpaceOffer, space: &Space) -> Result<bool> {
+    ///
+    /// The answer is the rules of the space's access, which were read for it;
+    /// `None` where the offer does not stand.
+    async fn offer_stands(
+        &self,
+        offer: &SpaceOffer,
+        space: &Space,
+    ) -> Result<Option<Vec<AccessRule>>> {
         let Owner::Galaxy(galaxy) = space.owner else {
-            return Ok(false);
+            return Ok(None);
         };
         let store = &self.inner.store;
         let maker = store.user(offer.by_user).await.map_err(db)?;
         let Some(maker) = maker.filter(|maker| !maker.disabled) else {
-            return Ok(false);
+            return Ok(None);
         };
         let maker = crate::subject_of(store, &maker, self.roles()?).await?;
         if !access::galaxy_permissions(&maker, galaxy).contains(Perm::GalaxySpacesTransfer) {
-            return Ok(false);
+            return Ok(None);
         }
         let rules = store.list_access_rules(space.id).await.map_err(db)?;
         let held = access::space_permissions(&maker, &SpaceAccess::of(space, &rules));
         let everything = maker.roles.set_of_rule_role(SpaceRole::Owner);
-        Ok(offer.space_id == space.id && may_give_space(held, everything).is_ok())
+        let stands = offer.space_id == space.id && may_give_space(held, everything).is_ok();
+        Ok(stands.then_some(rules))
     }
 
     /// Whether the actor may accept the offer of `space`, the row read
@@ -907,7 +918,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         offer: &SpaceOffer,
         space: &Space,
     ) -> Result<()> {
-        if offer.to_user != actor.user.id || !self.offer_stands(offer, space).await? {
+        if offer.to_user != actor.user.id || self.offer_stands(offer, space).await?.is_none() {
             return Err(no_offer());
         }
         require(actor, Perm::ServerSpacesCreate)?;
@@ -923,7 +934,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let offer = self.inner.store.offer(space.id).await.map_err(db)?;
         Ok(match offer {
             Some(offer)
-                if offer.to_user == actor.user.id && self.offer_stands(&offer, space).await? =>
+                if offer.to_user == actor.user.id
+                    && self.offer_stands(&offer, space).await?.is_some() =>
             {
                 Some(offer)
             }
@@ -935,26 +947,30 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// still make them, the oldest first, each with its space.
     pub async fn offers_to(&self, actor: &Principal) -> Result<Vec<(SpaceOffer, Space)>> {
         let to = self.inner.store.offers_to(actor.user.id, self.now()).await;
-        self.standing(to.map_err(db)?).await
+        let standing = self.standing(to.map_err(db)?).await?;
+        Ok(standing
+            .into_iter()
+            .map(|(offer, space, _)| (offer, space))
+            .collect())
     }
 
     /// The offers of the galaxy's spaces that are live and whose maker may
-    /// still make them, the oldest first, each with its space. Who may read
-    /// them is the caller's to ask.
-    pub async fn offers_in(&self, galaxy: GalaxyId) -> Result<Vec<(SpaceOffer, Space)>> {
+    /// still make them, the oldest first, each with its space and the rules of
+    /// its access. Who may read them is the caller's to ask.
+    pub async fn offers_in(&self, galaxy: GalaxyId) -> Result<Vec<StandingOffer>> {
         let made = self.inner.store.offers_in(galaxy, self.now()).await;
         self.standing(made.map_err(db)?).await
     }
 
-    async fn standing(&self, offers: Vec<SpaceOffer>) -> Result<Vec<(SpaceOffer, Space)>> {
+    async fn standing(&self, offers: Vec<SpaceOffer>) -> Result<Vec<StandingOffer>> {
         let store = &self.inner.store;
         let mut standing = Vec::new();
         for offer in offers {
             let space = store.space(offer.space_id).await.map_err(db)?;
             if let Some(space) = space
-                && self.offer_stands(&offer, &space).await?
+                && let Some(rules) = self.offer_stands(&offer, &space).await?
             {
-                standing.push((offer, space));
+                standing.push((offer, space, rules));
             }
         }
         Ok(standing)
@@ -1014,7 +1030,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         let why = if there.expires_at <= self.now() {
             OfferEnd::Expired
-        } else if self.offer_stands(&there, space).await? {
+        } else if self.offer_stands(&there, space).await?.is_some() {
             return Err(offered_already(space));
         } else {
             OfferEnd::MakerMayNot

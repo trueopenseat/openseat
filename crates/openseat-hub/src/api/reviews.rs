@@ -2036,9 +2036,13 @@ pub async fn create(
                 visibility,
                 rules,
                 end_bound,
+                revision,
             } => {
                 if access.is_some() {
                     return Err(bad("a review changes the access of a space once").into());
+                }
+                if revision.is_some_and(|seen| seen != space.revision) {
+                    return Err(openseat_store::repo::StoreError::Conflict.into());
                 }
                 access = Some(
                     access_stored(

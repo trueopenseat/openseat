@@ -2416,6 +2416,7 @@ fn logs_events_rollback_and_restart_speak_the_api() {
                     kind: "deployment.failed".into(),
                     reason: Some(ErrorCode::RestorePackageBuildFailed),
                     actor: Some("alice".into()),
+                    actor_gone: false,
                     detail: serde_json::json!({"phase": "restore"}),
                 }]),
             );

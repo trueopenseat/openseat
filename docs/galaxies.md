@@ -271,8 +271,9 @@ there ([`space.galaxy_owned`](./troubleshooting.md#spacegalaxy_owned)).
 Integrations for viewers are attached by whoever may deploy to the space. A
 viewer is asked before the space may use the viewer's account; the page says
 who controls the code. The viewer is asked again when a member or a role of
-the galaxy changes, but not when only the members of a group change, and not
-when the space's own rules change. See
+the galaxy changes, but not when only the members of a group change, not
+when the space's own rules change, and not when a disabled account is enabled
+again. See
 [In a galaxy's space](./hub-socket.md#in-a-galaxys-space).
 
 A run that the space starts itself names no account. The mail entry `owner`

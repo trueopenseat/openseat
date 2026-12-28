@@ -141,7 +141,8 @@ Galaxies:
 *   No integration uses one person's account in a galaxy's space, so a job
     there works with a `service` integration or a secret.
 *   A viewer who let a space use an account is not asked again when the
-    members of a group change, also a group that is a member of the galaxy
+    members of a group change, also a group that is a member of the galaxy,
+    or when a member that was disabled is enabled again
     ([docs/hub-socket.md](./hub-socket.md#in-a-galaxys-space)).
 *   An offer can be withdrawn and made again, and the space changed, while the
     other account reads what comes with it. The account sees what it got

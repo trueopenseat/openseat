@@ -828,6 +828,32 @@ async fn a_bound_rule_ends_by_a_review() {
     refused_as_changed(&hub, &review, "board", "another account").await;
 }
 
+/// A change of the access that says which revision its person saw is prepared
+/// at that revision alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_the_access_as_it_was_before_is_not_prepared() {
+    let hub = with_board().await;
+    let opening = |revision: Value| {
+        json!({"space": "board", "changes": [{
+            "kind": "access", "visibility": "all_users", "rules": [], "revision": revision,
+        }]})
+    };
+    let path = "/api/v1/spaces/board/access";
+    let seen = hub.get("gown", path).await.json()["revision"].clone();
+    // Somebody else gives a rule, which the page of this person does not show.
+    let rules = json!([{"principal_kind": "user", "principal": "pub-plain", "role": "viewer"}]);
+    let list = json!({"visibility": "private", "rules": rules});
+    changed(&hub, "PUT", path, Some(list)).await;
+    let (_, answer) = hub.ask_review("gown", STALE, opening(seen)).await;
+    refused(&answer, 409, "conflict.revision", "changed since");
+    // Read again, it is.
+    let now = hub.get("gown", path).await.json()["revision"].clone();
+    let review = hub.prepared("gown", STALE, opening(now)).await;
+    hub.agreed(&review, "board").await;
+    let read = hub.get("gown", path).await.json();
+    assert_eq!(read["visibility"], "all_users");
+}
+
 /// The dashboard's token makes none of these changes itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_token_of_the_dashboard_makes_a_change_of_a_galaxy_itself() {

@@ -13,7 +13,7 @@ use openseat_types::api::PrincipalKind;
 use openseat_types::api::access::{Access, AccessRule, AccessSource, PutAccess};
 use openseat_types::id::GalaxyId;
 use openseat_types::project::Visibility;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The name of a space role, by the roles now.
@@ -104,20 +104,34 @@ async fn access_to(
 ) -> ApiResult<Access> {
     let store = &app.store;
     let galaxy = caller.opened_galaxy(app, space).map(|(id, _)| id);
-    let mut asleep = Vec::new();
-    for rule in rules.iter().filter(|rule| rule.galaxy_bound) {
-        if let (Some(galaxy), Principal::User(id)) = (galaxy, rule.principal) {
+    let (mut asleep, mut off) = (HashSet::new(), HashSet::new());
+    for rule in &rules {
+        let Principal::User(id) = rule.principal else {
+            continue;
+        };
+        let Some(user) = store.user(id).await? else {
+            continue;
+        };
+        if let Some(galaxy) = galaxy.filter(|_| rule.galaxy_bound) {
             let held = store.galaxy_roles_of_user(id).await?;
             if held.iter().all(|(of, _)| *of != galaxy) {
-                asleep.extend(store.user(id).await?.map(|user| user.name));
+                asleep.insert(user.name.clone());
             }
         }
+        if user.disabled {
+            off.insert(user.name);
+        }
     }
+    // A group may have the name of an account.
+    let disabled = |rule: &AccessRule| {
+        rule.principal_kind == PrincipalKind::User && off.contains(&rule.principal)
+    };
     let mut access = access_out(app, space, rules).await?;
     let own = access.rules.iter().map(|rule| AccessSource::Rule {
         principal_kind: rule.principal_kind,
         principal: rule.principal.clone(),
         space_role: rule.role.clone(),
+        disabled: disabled(rule),
     });
     let bound = access
         .galaxy_bound
@@ -127,6 +141,7 @@ async fn access_to(
             principal: rule.principal.clone(),
             space_role: rule.role.clone(),
             asleep: asleep.contains(&rule.principal),
+            disabled: disabled(rule),
         });
     let mut sources: Vec<_> = own.chain(bound).collect();
     if let Some(galaxy) = galaxy {
@@ -143,10 +158,16 @@ async fn access_to(
 }
 
 /// What the members of the galaxy hold in its spaces: each galaxy role with
-/// the number of the accounts that have it by themselves, then the groups,
-/// both by name. A role that gives nothing in a space is left out.
+/// the number of the accounts that have it by themselves and are not disabled,
+/// then the groups, both by name. A role that gives nothing in a space is left
+/// out.
 async fn of_members(app: &App, galaxy: GalaxyId) -> ApiResult<Vec<AccessSource>> {
     let roles = app.auth.roles()?;
+    // Read once, not for each member.
+    let users = app.store.list_users().await?;
+    let enabled: HashSet<_> = users.iter().filter(|u| !u.disabled).map(|u| u.id).collect();
+    let named = app.store.list_groups().await?;
+    let named: HashMap<_, _> = named.into_iter().map(|g| (g.id, g.name)).collect();
     let mut accounts: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut groups = BTreeMap::new();
     for member in app.store.galaxy_members(galaxy).await? {
@@ -158,10 +179,14 @@ async fn of_members(app: &App, galaxy: GalaxyId) -> ApiResult<Vec<AccessSource>>
         };
         let role = (entry.name.clone(), gives.name.clone());
         match member.principal {
-            Principal::User(_) => *accounts.entry(role).or_default() += 1,
+            Principal::User(id) => {
+                if enabled.contains(&id) {
+                    *accounts.entry(role).or_default() += 1;
+                }
+            }
             Principal::Group(id) => {
-                if let Some(group) = app.store.group(id).await? {
-                    groups.insert(group.name, role);
+                if let Some(group) = named.get(&id) {
+                    groups.insert(group.clone(), role);
                 }
             }
         }
