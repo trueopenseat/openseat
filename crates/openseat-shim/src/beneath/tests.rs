@@ -298,7 +298,15 @@ fn a_name_that_is_swapped_all_the_time_never_leads_out() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let t = tree();
     let over = AtomicBool::new(false);
+    /// Ends the other thread also when this one fails.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     std::thread::scope(|scope| {
+        let _over = Over(&over);
         scope.spawn(|| {
             let (link, name) = (t.top.join("link"), t.top.join("sub"));
             symlink(t.base.join("outside"), &link).unwrap();
@@ -329,7 +337,6 @@ fn a_name_that_is_swapped_all_the_time_never_leads_out() {
                 }
             }
         }
-        over.store(true, Ordering::Relaxed);
         assert!(links > 0 && opened > 0, "{links} {opened}");
     });
 }
@@ -345,6 +352,7 @@ fn in_a_root_links_are_followed_and_never_lead_out() {
     link("absolute", "twice");
     symlink("../file", t.top.join("sub/up")).unwrap();
     symlink("..", t.top.join("sub/parent")).unwrap();
+    symlink("/sub/below", t.top.join("sub/from-the-top")).unwrap();
     let find = |path: &str| open_in_root(&t.dir, Path::new(path)).map(text);
     for (path, found) in [
         ("file", "text"),
@@ -356,6 +364,7 @@ fn in_a_root_links_are_followed_and_never_lead_out() {
         ("climbs", "below"),
         ("climbs-from-the-top", "below"),
         ("sub/up", "text"),
+        ("sub/from-the-top", "below"),
         // `..` after a link is the parent of where the link led.
         ("absolute/up", "text"),
         ("relative/parent/file", "text"),

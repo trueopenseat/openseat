@@ -493,6 +493,28 @@ loose=$(read_only /var/lib/openseat/envs -mindepth 1)
 loose=$(read_only /var/lib/openseat/bundles -mindepth 2)
 [ -z "$loose" ] || fail "a bundle is not the Hub's and read-only: $loose"
 
+say "a published output is taken over by the helper and served by the Hub, each in its packaged unit"
+# The type `static` needs no tool: its deployment is a run whose output is
+# handed over as a rendered document's is. The host tests run the helper and
+# the Hub outside their packaged units, so what those units refuse, such as
+# openat2, is met here alone.
+pages=install-e2e-pages
+mkdir -p "$work/$pages/parts"
+printf 'schema_version = 1\n\n[space]\nname = "%s"\ntype = "static"\n' "$pages" >"$work/$pages/openseat.toml"
+printf '<p>install-e2e page</p>\n' >"$work/$pages/index.html"
+printf 'p { color: black }\n' >"$work/$pages/parts/style.css"
+(cd "$work/$pages" && timeout 300 openseat deploy) || fail "the deployment of finished pages failed"
+# page PATH: a file of that space through the Hub.
+page() {
+    curl --silent --fail --max-time 10 -H "Host: $pages.$content_domain:$port" \
+        -H "Authorization: Bearer $token" "http://127.0.0.1:$port$1"
+}
+[ "$(page /)" = '<p>install-e2e page</p>' ] || fail "the published page is not served"
+[ "$(page /parts/style.css)" = 'p { color: black }' ] || fail "a file below the published page is not served"
+loose=$(read_only /var/lib/openseat/outputs -mindepth 3)
+[ -z "$loose" ] || fail "a published output is not the Hub's and read-only: $loose"
+(cd "$work/$pages" && openseat delete --yes)
+
 # ---------------------------------------------------------------------------
 step "5. Restart the Hub, back up, delete, remove the package"
 

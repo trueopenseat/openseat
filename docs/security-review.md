@@ -1634,3 +1634,54 @@ Known limits:
     rule that stays lets its holder into the space: look at the rules first.
 *   **What the galaxy's people know stays known.** After a move, the values of
     secrets that a former member set are the same as before.
+
+## Opening files of a tree somebody else wrote, without `openat2` (2026-12-28)
+
+The hand-over of a run's output (the helper, as root), the output served to
+viewers and the look for a sandbox's C library (both the Hub) opened files
+with `openat2` and its resolve flags. systemd answers that call with ENOSYS
+in every unit with `RestrictSUIDSGID=yes`, which all packaged services have,
+so none of the three worked in an installed Hub. They failed closed: nothing
+was handed over or served that should not have been. The host tests did not
+show it, because `scripts/host-tests.sh` starts the helper as a plain root
+unit and the Hub as a plain process, and `tests/e2e/install.sh`, which starts
+the packaged units, deployed no space with an output.
+
+The setting stays. The code now has one way, `openseat_shim::beneath`, which
+runs everywhere, so that what the tests run is what an installed Hub runs:
+
+| Flag of `openat2` | Now |
+|---|---|
+| `RESOLVE_BENEATH` | One plain name at a time (no `/`, `.`, `..`, empty name) in a directory that is held open. |
+| `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS` | The entry is held with `O_PATH \| O_NOFOLLOW` and refused when it is a link. |
+| `RESOLVE_NO_XDEV` | The mount id of the held entry (`statx`, `STATX_MNT_ID`) must be its directory's; a bind mount of the same file system differs too. A kernel that does not say the id is an error. |
+| `RESOLVE_IN_ROOT` (the C library) | Links are followed in the program, name by name, at most 40 and at most 128 directories deep. `..` is the directory before, held open, and is never asked of the kernel. No link in a `/proc` is followed. Mounts are entered, as before. |
+
+The held entry is then opened through `/proc/self/fd/<n>`, and only if it is
+a regular file or a directory. This is what to check in it:
+
+*   **Swapped names.** The run's user can change its tree at any moment.
+    After the hold no name is asked for again: what was judged is what is
+    opened. The type of a file does not change, and a held descriptor pins
+    its mount, so the id is not used again for another.
+*   **Pipes and devices.** They are never opened, not even with
+    `O_NONBLOCK`. `openat2` opened them, and the caller refused them after.
+*   **Rights.** `O_PATH` gives no right to read. The opening through `/proc`
+    checks the file's rights at that moment.
+*   **A lease** of the run's user on its own file makes the opening fail at
+    once (`O_NONBLOCK`), and the output is refused.
+*   The owner, the number of links and the set-id bits are checked by the
+    helper on the open file, as before.
+
+The new files of a copy are made with `openat` and `O_CREAT | O_EXCL |
+O_NOFOLLOW` in a directory of root's that no other user can enter.
+
+A refusal of the system (no `/proc`, too many open files, no permission) is
+an error with its cause in the log, not "not found". Two places still ask for
+`openat2` first and have another way: `podman/transfer.rs`, whose other way
+an installed Hub always takes, and the shim's probe. A test of
+`crates/openseat-helper/tests/packaging.rs` fails when a further file calls it.
+
+Not run: the host test in the packaged helper's sandbox (`host_systemd.rs`)
+and the published page of `tests/e2e/install.sh`, which need a booted
+systemd. The other tests give `openat2` the same answer with a seccomp filter.
