@@ -78,6 +78,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libnss-systemd passt libpam0g-dev
+      # The tests of a hard quota mount an ext4 and an XFS with project quotas
+      # in a file, and fail where the kernel has none (GX-26). The runner's
+      # kernel has the format of ext4's quotas in a package of its own.
+      - name: Install what project quotas need
+        run: |
+          sudo apt-get install -y --no-install-recommends quota e2fsprogs xfsprogs \
+            "linux-modules-extra-$(uname -r)"
+          sudo modprobe quota_v2
+          sudo modprobe xfs
       - name: Install Python 3.13
         run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
       - name: Let other users into the checkout
@@ -169,9 +178,14 @@ jobs:
           else
             echo "no such profile here"
           fi
+      # A container cannot load what the kernel needs for project quotas, so
+      # the two tests of a hard quota are left out here by name. The jobs on
+      # the runner's own kernel run them: `host` of ci.yml and `aarch64`
+      # above, which install the kernel's modules first.
       - name: Host tests in a systemd booted in namespaces
         run: >
           env OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_SKIP_RUST_TESTS=1
+          "OPENSEAT_LEAVE_OUT_TESTS=a_hard_quota_stops_the_writer_on_ext4 a_hard_quota_stops_the_writer_on_xfs"
           "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"
           scripts/host-tests.sh
       - name: Logs

@@ -559,6 +559,10 @@ fn empty_host_data(data: &Path) {
                 // The probe runs' own, owned by their users: the Hub's user
                 // can neither open nor remove it.
                 continue;
+            } else if is_dir && name == "volumes" {
+                // Root's, on this kind. The volumes of an earlier test are
+                // in no database, and stand for what others left.
+                continue;
             } else if is_dir {
                 // Environments and bundles are read-only.
                 let _ = Command::new("chmod")
