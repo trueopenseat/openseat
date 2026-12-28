@@ -191,7 +191,7 @@ run([], async (browser, out, step) => {
         await page.getByText('Create a space role', { exact: true }).click();
         const form = page.locator('#view details').filter({ has: page.locator('#space-role-name') });
         await page.locator('#space-role-name').fill('Deployer');
-        await form.getByRole('button', { name: 'Review the change', exact: true }).click();
+        await form.getByRole('button', { name: 'Review the change: Create a space role', exact: true }).click();
         await form.locator('.problem').waitFor();
         await axe('#/admin/roles (create a space role, refused)');
         // The pickers: the role of an access rule, and the role of an account.
@@ -215,7 +215,7 @@ run([], async (browser, out, step) => {
         await page.getByText('Add a member', { exact: true }).click();
         await page.locator('#new-member-name').fill('nobody-here');
         await page.locator('#new-member-member').check();
-        await page.getByRole('button', { name: 'Review the change', exact: true }).click();
+        await page.getByRole('button', { name: 'Review the change: Add a member', exact: true }).click();
         await page.locator('#view details .problem').waitFor();
         await axe('#/galaxies/analytics/members (add, refused)');
         await seen('#/galaxies/analytics/events');

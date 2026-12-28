@@ -155,7 +155,7 @@ function rolePicker(id: string, legend: string, roles: RoleData[], now: string |
         radio,
         h("span", null, h("span", { class: "nm" }, bdi(role.name)), h("span", { class: "help" }, bdi(role.description))),
       ),
-      no ? h("p", { class: "help why", id: why }, "You do not hold " + missing.slice(0, 3).join(", ") + more + ".") : null,
+      no ? h("p", { class: "help why", id: why }, "This role can do more than you can: " + missing.slice(0, 3).join(", ") + more + ".") : null,
     );
   });
   return {

@@ -16,7 +16,7 @@ type Tag = (typeof TAGS)[number];
 const ATTRIBUTES = [
   "aria-busy", "aria-current", "aria-describedby", "aria-hidden", "aria-invalid", "aria-label", "aria-live",
   "aria-selected", "checked", "class", "disabled", "hidden", "href", "id", "name", "open", "placeholder",
-  "readonly", "rel", "role", "scope", "tabindex", "title", "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
+  "readonly", "rel", "role", "scope", "tabindex", "title", "type", "value", "data-state", "data-name", "autocomplete", "data-1p-ignore", "data-lpignore",
 ] as const;
 type AttributeName = (typeof ATTRIBUTES)[number];
 
