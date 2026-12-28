@@ -291,10 +291,10 @@ run([], async (browser, out, step) => {
     // changes while somebody else changes them too.
     async access() {
       const AT = '#/spaces/ingest/access';
-      const api = async (method, path, body, revision) => {
+      const api = async (method, path, body, revision, who = 'gown') => {
         const answer = await fetch(input.hub + '/api/v1' + path, {
           method,
-          headers: { authorization: 'Bearer ' + input.tokens.gown, 'content-type': 'application/json', ...(revision ? { 'if-match': String(revision) } : {}) },
+          headers: { authorization: 'Bearer ' + input.tokens[who], 'content-type': 'application/json', ...(revision ? { 'if-match': String(revision) } : {}) },
           body: body && JSON.stringify(body),
         });
         if (!answer.ok) throw new Error(method + ' ' + path + ': ' + (await answer.text()));
@@ -320,7 +320,11 @@ run([], async (browser, out, step) => {
       // Somebody gives a rule after the page was drawn.
       const now = await api('GET', '/spaces/ingest/access');
       await api('PUT', '/spaces/ingest/access', { visibility: now.visibility, rules: [...now.rules, { principal_kind: 'user', principal: 'newbie', role: 'viewer' }] }, now.revision);
-      await page.getByRole('button', { name: 'Take away the rule of lone', exact: true }).click();
+      const away = page.getByRole('button', { name: 'Take away the rule of lone', exact: true });
+      await away.click();
+      await page.getByText('Somebody changed this space').waitFor();
+      out.conflict = { at: page.url().startsWith(input.dashboard), rows: await rows(page), focus: await page.evaluate(() => document.activeElement.innerText), after: await api('GET', '/spaces/ingest/access') };
+      await away.click();
       await agree(page, 'away_review', 'ingest');
       out.after = await api('GET', '/spaces/ingest/access');
       step('a rule is taken away, and the others stay');
@@ -355,9 +359,41 @@ run([], async (browser, out, step) => {
       await go(page, '#/spaces/left/access');
       out.newer = await rows(page);
       step('a rule of somebody who left');
+
+      // An account is disabled, and the space is public.
+      const lone_now = await api('GET', '/users/lone', undefined, undefined, 'admin');
+      await api('PATCH', '/users/lone', { disabled: true }, lone_now.revision, 'admin');
+      const open_now = await api('GET', '/spaces/shown/access');
+      await api('PUT', '/spaces/shown/access', { visibility: 'public', rules: [{ principal_kind: 'user', principal: 'lone', role: 'viewer' }] }, open_now.revision);
+      await go(page, '#/spaces/shown/access');
+      out.public = await rows(page);
+      out.public_view = await view(page);
+      // An older node says no sources: the rules and the visibility do.
+      await page.route(input.hub + '/api/v1/spaces/shown/access', async (route) => {
+        const real = await route.fetch();
+        const access = await real.json();
+        out.older_had = access.sources.length;
+        delete access.sources;
+        return route.fulfill({ response: real, json: access });
+      });
+      await go(page, '#/spaces/ingest/access');
+      await go(page, '#/spaces/shown/access');
+      out.older = await rows(page);
+      step('a disabled account, a public space and an older node');
     },
 
-    // The Hub refuses a review, and does not answer.
+    // The event log of the server, of what the Hub recorded.
+    async events() {
+      const page = await open('admin');
+      await go(page, '#/admin/events');
+      await page.locator('#view tbody tr').first().waitFor();
+      out.events = await rows(page);
+      await page.locator('#event-search').fill('An account since deleted');
+      out.found = await rows(page);
+      step('the events are told in sentences');
+    },
+
+    // The volumes of a galaxy, and what is wrong with them.
     async volumes() {
       const page = await open('gmem');
       await go(page, '#/galaxies/analytics/volumes');
@@ -379,6 +415,8 @@ run([], async (browser, out, step) => {
       out.mounts_overflow = await overflow(owner);
       step('the volumes of a galaxy');
     },
+
+    // The Hub refuses a review, and does not answer.
     async trouble() {
       const page = await open('gown');
       await go(page, MEMBERS);

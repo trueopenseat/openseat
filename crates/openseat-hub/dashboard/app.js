@@ -2018,7 +2018,7 @@ async function showReviewOutcome(id, mine) {
     }
     focusNode(place);
 }
-async function reviewChange(space, change, at, message) {
+async function reviewChange(space, change, at, message, changed) {
     try {
         const review = await send("/api/v1/reviews", {
             space,
@@ -2030,6 +2030,10 @@ async function reviewChange(space, change, at, message) {
         }
     }
     catch (e) {
+        if (changed !== undefined && e.code === "conflict.revision") {
+            changed();
+            return;
+        }
         mount(message, ...failureParts(e));
     }
 }
@@ -2741,7 +2745,15 @@ function visibilityWords(visibility) {
     const found = VISIBILITIES.find(([key]) => key === visibility);
     return found === undefined ? words(visibility) : found[1] + ". " + found[2];
 }
-async function accessTab(mine, body, space, name) {
+function sourcesOf(data) {
+    const from = (source, rules) => rules.map((r) => ({ source, principal_kind: r.principal_kind, principal: r.principal, space_role: r.role }));
+    return (data.sources ?? [
+        ...from("rule", data.rules),
+        ...from("bound_rule", data.galaxy_bound ?? []),
+        ...(data.visibility === "private" ? [] : [{ source: "visibility", visibility: data.visibility, space_role: "viewer" }]),
+    ]);
+}
+async function accessTab(mine, body, space, name, said = "") {
     const at = route("spaces", name, "access");
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     const message = h("p", { "aria-live": "polite" });
@@ -2770,25 +2782,21 @@ async function accessTab(mine, body, space, name) {
         const held = new Set(space.my_permissions);
         const lacks = (role) => lacking(role, held, all);
         const closed = data.visibility === "private";
-        const sources = (data.sources ?? []).filter((s) => sourceWords(s).length > 0);
+        const sources = sourcesOf(data).filter((s) => sourceWords(s).length > 0);
         const fixed = roles.some((role) => role.name === "viewer" && lacks(role).length > 0);
         const ask = (edit) => {
-            void (async () => {
-                try {
-                    const fresh = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/access");
-                    const next = edit(fresh);
-                    if (typeof next === "string") {
-                        mount(message, next);
-                        return;
-                    }
-                    await reviewChange(name, { kind: "access", ...next }, at, message);
+            const next = edit(data);
+            if (typeof next === "string") {
+                mount(message, next);
+                return;
+            }
+            void reviewChange(name, { kind: "access", ...next, revision: data.revision }, at, message, () => {
+                if (!stale(mine)) {
+                    void accessTab(mine, body, space, name, "Somebody changed this space since the page was shown, so no review was prepared. The access is shown as it is now: look at it and choose again.");
                 }
-                catch (e) {
-                    mount(message, failed(e));
-                }
-            })();
+            });
         };
-        mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, ownerOf(space), space.galaxy ? ". Its members use the space with the role they have in the galaxy." : " has every role, with no rule.")), !manages
+        mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, ownerOf(space), space.galaxy ? ". Its members have what their role in the galaxy gives in its spaces." : " has every role, with no rule.")), !manages
             ? h("p", null, notLet("change this"))
             : h("div", { class: "actions" }, ...VISIBILITIES.filter(([key]) => key !== data.visibility && !(fixed && (key === "private") !== closed)).map(([key, label]) => on(h("button", { type: "button", "aria-label": "Make it " + label.toLowerCase() + ": review making the space " + label }, "Make it " + label.toLowerCase()), {
                 click: () => ask((now) => ({ visibility: key, rules: now.rules })),
@@ -2796,13 +2804,17 @@ async function accessTab(mine, body, space, name) {
             ? emptyState("No rule gives a user or a group a role.", ...(manages ? ["Give one here, or with ", command("openseat access grant"), "."] : []))
             : table(["Who", "Why", "Role", ...(manages ? ["Action"] : [])], sources.map((s, i) => [
                 ...sourceWords(s),
-                bdi(s.space_role ?? ""),
+                s.visibility === "public" ? "can only open it" : bdi(s.space_role ?? ""),
                 ...(manages ? [s.principal === undefined ? "" : ruleActions("access-rule-" + String(i), s, roles, lacks, ask, message)] : []),
-            ]), true), data.every_space_roles?.[0] ? h("p", null, "On this Hub, these server roles reach every space: ", bdi(data.every_space_roles.join(", ")), ".") : null, !manages
+            ]), true), sources.length === 0 ? null : h("p", null, "What a user may do is also limited by their server role."), data.every_space_roles?.[0] ? h("p", null, "On this Hub, these server roles reach every space: ", bdi(data.every_space_roles.join(", ")), ".") : null, !manages
             ? null
             : unread === null
                 ? ruleForm(roles, lacks, ask, message)
                 : h("div", null, h("p", null, "No role can be given here now: the Hub's roles could not be read."), failed(unread)));
+        if (said !== "") {
+            mount(message, said);
+            focusNode(message);
+        }
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2811,17 +2823,18 @@ async function accessTab(mine, body, space, name) {
     }
 }
 function sourceWords(s) {
+    const off = s.disabled ? ". The account is disabled, so it gives nothing." : "";
     switch (s.source) {
         case "rule":
-            return [bdi(s.principal ?? ""), `A rule for this ${words(s.principal_kind ?? "")}`];
+            return [bdi(s.principal ?? ""), `A rule for this ${words(s.principal_kind ?? "")}` + off];
         case "bound_rule":
-            return [bdi(s.principal ?? ""), "A rule for this user, which counts only while they are a member of the galaxy" + (s.asleep ? ". They are not a member now, so it gives nothing." : "")];
+            return [bdi(s.principal ?? ""), "A rule for this user, which counts only while they are a member of the galaxy" + (off || (s.asleep ? ". They are not a member now, so it gives nothing." : ""))];
         case "galaxy_role":
             return [count(s.holders ?? 0, "user", "users"), h("span", null, "Their role in the galaxy is ", bdi(s.galaxy_role ?? ""))];
         case "group":
             return [bdi(s.group ?? ""), h("span", null, "This group has the role ", bdi(s.galaxy_role ?? ""), " in the galaxy")];
         case "visibility":
-            return s.visibility === "public" ? ["Everybody", "The space is public"] : ["Everyone with an account", "The space is open to all users"];
+            return s.visibility === "public" ? ["Anyone, without signing in", h("span", null, "The space is public. Everyone with an account has the role ", bdi(s.space_role ?? ""))] : ["Everyone with an account", "The space is open to all users"];
         default:
             return [];
     }
@@ -4455,12 +4468,16 @@ async function eventsScreen(mine, body, path = "events", title = "Event log", wh
     await load(true);
 }
 function eventText(e) {
-    return [e.kind, eventWords(e) ?? "", e.actor ?? "", e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+    return [e.kind, eventWords(e) ?? "", e.actor ?? nobodyNamed(e), e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+}
+function nobodyNamed(e) {
+    return e.actor_gone === true ? "An account since deleted" : "The Hub";
 }
 function eventWords(e) {
     const d = (e.detail ?? {});
-    const by = e.actor ?? "The Hub";
+    const by = e.actor ?? nobodyNamed(e);
     const galaxy = d.galaxy ?? "";
+    const member = (d.kind === "group" ? "the group " : "") + (d.name ?? "");
     const volume = "the volume " + (d.volume?.name ?? "");
     const was = d.role_old?.name ?? d.role_old?.key;
     const is = d.role_new?.name ?? d.role_new?.key;
@@ -4476,7 +4493,7 @@ function eventWords(e) {
         case "galaxy.ownerless":
             return `${galaxy} has no owner now: ${d.user} was the last one.`;
         case "galaxy.member_changed":
-            return is === undefined ? `${by} removed ${d.name} from ${galaxy}.` : was === undefined ? `${by} made ${d.name} a member of ${galaxy}, with the role ${is}.` : `${by} changed the role of ${d.name} in ${galaxy} from ${was} to ${is}.`;
+            return is === undefined ? `${by} removed ${member} from ${galaxy}.` : was === undefined ? `${by} made ${member} a member of ${galaxy}, with the role ${is}.` : `${by} changed the role of ${member} in ${galaxy} from ${was} to ${is}.`;
         case "volume.created":
             return `${by} made ${volume}.`;
         case "volume.create_failed":
@@ -4520,7 +4537,7 @@ function eventsTable(rows) {
         when(e.at),
         bdi(e.kind),
         e.space === null || e.space === undefined ? (e.space_gone === true ? "A space since deleted" : "") : bdi(e.space),
-        e.actor === null || e.actor === undefined ? "The Hub" : bdi(e.actor),
+        e.actor === null || e.actor === undefined ? nobodyNamed(e) : bdi(e.actor),
         e.reason === null || e.reason === undefined ? "" : bdi(e.reason),
         eventDetail(e),
     ]), true);
