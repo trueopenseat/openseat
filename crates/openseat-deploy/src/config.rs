@@ -496,6 +496,7 @@ mod tests {
                 "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
                  data_dir = \"/data\"\nkeys_dir = \"/keys\"\nallow_insecure_cookies = true\n\
                  [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
                  [isolation]\n{isolation}\n\
                  [[backends]]\nname = \"units\"\nkind = \"systemd\"\ndefault = true\n\
                  [[backends]]\nname = \"containers\"\nkind = \"podman\"\n"

@@ -5774,6 +5774,10 @@ fn a_galaxy(name: &str, title: &str, revision: i64) -> serde_json::Value {
 fn galaxy_mock() -> Mock {
     Mock::start(|r| {
         const MEMBERS: &str = "/api/v1/galaxies/analytics/members";
+        // A Hub of the release before volumes.
+        if r.path == VOLUMES {
+            return None;
+        }
         if r.is("GET", "/api/v1/galaxies") {
             // Two pages.
             let (item, next) = if r.query.contains("after=") {

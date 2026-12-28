@@ -464,7 +464,8 @@ mod tests {
                      "runs": {"state": "partial", "limit": "unbounded"}, "required": false}
                 ],
                 "established_at": "2026-12-05T10:00:00.000Z",
-                "spaces": 3, "instances": 2, "publishers": []
+                "spaces": 3, "instances": 2, "publishers": [],
+                "volumes": {"quota": "measured", "reason": "no project quotas"}
             }),
         );
     }
