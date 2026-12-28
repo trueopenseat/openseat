@@ -4024,6 +4024,13 @@ pub trait GalaxyRepo: Send + Sync {
         user: UserId,
         now: Millis,
     ) -> impl Future<Output = StoreResult<Vec<SpaceOffer>>> + Send;
+    /// The offers of the spaces of a galaxy that are live at `now`, the
+    /// oldest first.
+    fn offers_in(
+        &self,
+        galaxy: GalaxyId,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Vec<SpaceOffer>>> + Send;
 }
 
 /// The volumes of galaxies, and the spaces that mount them (§5 of the design

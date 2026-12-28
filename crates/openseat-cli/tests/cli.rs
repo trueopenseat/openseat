@@ -91,6 +91,7 @@ fn space(revision: i64, active_version: Option<u32>) -> Space {
         container_uid: None,
         note: None,
         mounts: None,
+        my_galaxy_permissions: Vec::new(),
         my_permissions: Vec::new(),
         nodes: Vec::new(),
     }
@@ -2217,6 +2218,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
                     rules: vec![rule("bob", "viewer")],
                     galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
+                    sources: Vec::new(),
                     revision: 4,
                 },
             );
@@ -2231,6 +2233,7 @@ fn access_is_changed_with_the_revision_that_was_read() {
                     rules: body.rules,
                     galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
+                    sources: Vec::new(),
                     revision: 5,
                 },
             );
@@ -2290,6 +2293,7 @@ fn newer_hub_mock() -> Mock {
                 rules: vec![],
                 galaxy_bound: Vec::new(),
                 every_space_roles: Vec::new(),
+                sources: Vec::new(),
                 revision: 4,
             })
             .unwrap();
@@ -2307,6 +2311,7 @@ fn newer_hub_mock() -> Mock {
                     rules: body.rules,
                     galaxy_bound: Vec::new(),
                     every_space_roles: Vec::new(),
+                    sources: Vec::new(),
                     revision: 5,
                 },
             );
@@ -7669,6 +7674,18 @@ fn the_offers_to_you_are_listed() {
     );
     let offers: serde_json::Value = spaces(&mock, &["offers", "--json"], "").expect(0).parse();
     assert_eq!(offers, serde_json::json!([the_offer()]));
+    // Those of a galaxy, for who gives its spaces away.
+    let mock = Mock::start(|r| {
+        let theirs = r.is("GET", "/api/v1/galaxies/analytics/offers");
+        theirs.then(|| json(200, &[the_offer()])).flatten()
+    });
+    let ran = spaces(&mock, &["offers", "--galaxy", "analytics"], "").expect(0);
+    assert_eq!(
+        words_of(&ran.stdout, "SPACE"),
+        ["SPACE", "TO", "BY", "UNTIL"]
+    );
+    let line = flat(ran.stdout.lines().nth(1).unwrap());
+    assert!(line.starts_with("demo alice go"), "{line}");
     let ran = spaces(&Mock::start(|_| None), &["offers"], "").expect(1);
     assert!(ran.stderr.contains("this Hub has no galaxies"), "{ran:#?}");
 }
@@ -7872,6 +7889,7 @@ fn rules_bound_to_the_galaxy_are_shown_apart_and_ended_by_name() {
             rules: vec![rule(group, "gpub")],
             galaxy_bound: vec![rule(user, "gpub"), rule(user, "bob")],
             every_space_roles: Vec::new(),
+            sources: Vec::new(),
             revision: 4,
         };
         if r.is("PUT", "/api/v1/spaces/demo/access") {

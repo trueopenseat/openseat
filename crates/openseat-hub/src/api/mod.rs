@@ -832,6 +832,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_galaxies::ADOPT, galaxy_spaces::adopt)
         .mount(&t_galaxies::PUT_OFFER, galaxy_spaces::put_offer)
         .mount(&t_galaxies::DELETE_OFFER, galaxy_spaces::delete_offer)
+        .mount(&t_galaxies::SPACE_OFFERS, galaxy_spaces::offers_made)
         .mount(&t_galaxies::OFFERS, galaxy_spaces::offers)
         .mount(&t_galaxies::ACCEPT, galaxy_spaces::accept)
         .mount(&t_galaxies::DECLINE, galaxy_spaces::decline)

@@ -1,15 +1,19 @@
 //! Who may open and change a space.
 
 use super::reviews::another_object;
+use super::route_table::check::Granted;
 use super::spaces::check_visibility;
 use super::{ApiResult, Caller, IfMatch, Json, invalid, ok, unknown_role};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model::{self, Principal, SpaceRole as StoredRole};
-use openseat_store::repo::{AccessRepo, GroupRepo, StoreError, UserRepo};
+use openseat_store::repo::{AccessRepo, GalaxyRepo, GroupRepo, StoreError, UserRepo};
 use openseat_types::api::PrincipalKind;
-use openseat_types::api::access::{Access, AccessRule, PutAccess};
+use openseat_types::api::access::{Access, AccessRule, AccessSource, PutAccess};
+use openseat_types::id::GalaxyId;
+use openseat_types::project::Visibility;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The name of a space role, by the roles now.
@@ -83,8 +87,101 @@ pub(super) async fn access_out(
         rules: listed,
         galaxy_bound,
         every_space_roles,
+        sources: Vec::new(),
         revision: space.revision,
     })
+}
+
+/// The access with its sources, as the answer to the caller. Who the members
+/// of the galaxy are is for who may open it (`galaxy.open`): to every other
+/// reader of the access it says nothing of them, nor whether the account of a
+/// bound rule is one.
+async fn access_to(
+    app: &App,
+    caller: &Caller,
+    space: &model::Space,
+    rules: Vec<model::AccessRule>,
+) -> ApiResult<Access> {
+    let store = &app.store;
+    let galaxy = caller.opened_galaxy(app, space).map(|(id, _)| id);
+    let mut asleep = Vec::new();
+    for rule in rules.iter().filter(|rule| rule.galaxy_bound) {
+        if let (Some(galaxy), Principal::User(id)) = (galaxy, rule.principal) {
+            let held = store.galaxy_roles_of_user(id).await?;
+            if held.iter().all(|(of, _)| *of != galaxy) {
+                asleep.extend(store.user(id).await?.map(|user| user.name));
+            }
+        }
+    }
+    let mut access = access_out(app, space, rules).await?;
+    let own = access.rules.iter().map(|rule| AccessSource::Rule {
+        principal_kind: rule.principal_kind,
+        principal: rule.principal.clone(),
+        space_role: rule.role.clone(),
+    });
+    let bound = access
+        .galaxy_bound
+        .iter()
+        .map(|rule| AccessSource::BoundRule {
+            principal_kind: rule.principal_kind,
+            principal: rule.principal.clone(),
+            space_role: rule.role.clone(),
+            asleep: asleep.contains(&rule.principal),
+        });
+    let mut sources: Vec<_> = own.chain(bound).collect();
+    if let Some(galaxy) = galaxy {
+        sources.extend(of_members(app, galaxy).await?);
+    }
+    if access.visibility != Visibility::Private {
+        sources.push(AccessSource::Visibility {
+            visibility: access.visibility,
+            space_role: space_name(app, StoredRole::Viewer)?,
+        });
+    }
+    access.sources = sources;
+    Ok(access)
+}
+
+/// What the members of the galaxy hold in its spaces: each galaxy role with
+/// the number of the accounts that have it by themselves, then the groups,
+/// both by name. A role that gives nothing in a space is left out.
+async fn of_members(app: &App, galaxy: GalaxyId) -> ApiResult<Vec<AccessSource>> {
+    let roles = app.auth.roles()?;
+    let mut accounts: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    for member in app.store.galaxy_members(galaxy).await? {
+        let Some(entry) = roles.galaxy(&member.role) else {
+            continue;
+        };
+        let Some(gives) = entry.space_role.as_ref().and_then(|key| roles.space(key)) else {
+            continue;
+        };
+        let role = (entry.name.clone(), gives.name.clone());
+        match member.principal {
+            Principal::User(_) => *accounts.entry(role).or_default() += 1,
+            Principal::Group(id) => {
+                if let Some(group) = app.store.group(id).await? {
+                    groups.insert(group.name, role);
+                }
+            }
+        }
+    }
+    let accounts =
+        accounts.into_iter().map(
+            |((galaxy_role, space_role), holders)| AccessSource::GalaxyRole {
+                galaxy_role,
+                holders,
+                space_role,
+            },
+        );
+    let groups = groups
+        .into_iter()
+        .map(|(group, (galaxy_role, space_role))| AccessSource::Group {
+            group,
+            galaxy_role,
+            space_role,
+        });
+    Ok(accounts.chain(groups).collect())
 }
 
 pub async fn get(
@@ -94,7 +191,8 @@ pub async fn get(
 ) -> ApiResult<Response> {
     // A read: the scope `read` is enough (DB-35); the owner role is still needed.
     let granted = caller.space(&app, &name).await?;
-    Ok(ok(&access_out(&app, &granted.space, granted.rules).await?))
+    let Granted { space, rules } = granted;
+    Ok(ok(&access_to(&app, &caller, &space, rules).await?))
 }
 
 pub async fn put(
@@ -205,5 +303,5 @@ pub async fn put_noting(
         .await?;
     app.space_changed(&space);
     let stored = app.store.list_access_rules(space.id).await?;
-    Ok(ok(&access_out(app, &space, stored).await?))
+    Ok(ok(&access_to(app, caller, &space, stored).await?))
 }

@@ -12,7 +12,7 @@ use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::Method;
 use openseat_types::api::galaxies::{
     self, Accepted, Galaxy, NoFields, Offer, PutOffer, Stays, accept_path, adopt_path,
-    decline_path, galaxy_path, offer_path,
+    decline_path, galaxy_path, offer_path, space_offers_path,
 };
 use openseat_types::api::sources::Source;
 use openseat_types::api::spaces::{Space, space_path};
@@ -57,7 +57,12 @@ enum SpacesCommand {
     },
     /// List the spaces that are offered to you, with how much comes with
     /// each.
-    Offers,
+    Offers {
+        /// List the offers of this galaxy's spaces instead, to whom each is
+        /// made and by whom.
+        #[arg(long, value_name = "GALAXY")]
+        galaxy: Option<GalaxyName>,
+    },
     /// Accept a space that is offered to you. Shows what comes with it and
     /// asks first; names it afterwards.
     Accept {
@@ -308,6 +313,26 @@ fn yes_or_no(value: Option<bool>) -> &'static str {
     }
 }
 
+/// The offers that the galaxy made.
+fn offers_of(ctx: &Ctx, client: &Client, galaxy: &GalaxyName) -> Result<()> {
+    let offers: Vec<Offer> = client.get(&space_offers_path(galaxy))?;
+    ctx.out.emit(&offers, || {
+        let rows: Vec<_> = offers
+            .iter()
+            .map(|o| {
+                vec![
+                    o.space.to_string(),
+                    o.to_user.clone(),
+                    o.by_user.clone(),
+                    o.expires_at.to_string(),
+                ]
+            })
+            .collect();
+        table(&["SPACE", "TO", "BY", "UNTIL"], &rows);
+    });
+    Ok(())
+}
+
 fn offers(ctx: &Ctx, client: &Client) -> Result<()> {
     let offers: Vec<Offer> = client.get(galaxies::OFFERS.path)?;
     ctx.out.emit(&offers, || {
@@ -531,7 +556,10 @@ pub fn run(ctx: &Ctx, args: SpacesArgs) -> Result<()> {
         } => move_in(ctx, &client, &space, &to_galaxy, yes),
         SpacesCommand::Offer { space, to } => offer(ctx, &client, &space, to),
         SpacesCommand::Withdraw { space } => withdraw(ctx, &client, &space),
-        SpacesCommand::Offers => offers(ctx, &client),
+        SpacesCommand::Offers { galaxy: None } => offers(ctx, &client),
+        SpacesCommand::Offers {
+            galaxy: Some(galaxy),
+        } => offers_of(ctx, &client, &galaxy),
         SpacesCommand::Accept { space, yes } => accept(ctx, &client, &space, yes),
         SpacesCommand::Decline { space } => decline(ctx, &client, &space),
     };

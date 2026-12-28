@@ -934,13 +934,22 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The offers to the actor's account that are live and whose maker may
     /// still make them, the oldest first, each with its space.
     pub async fn offers_to(&self, actor: &Principal) -> Result<Vec<(SpaceOffer, Space)>> {
+        let to = self.inner.store.offers_to(actor.user.id, self.now()).await;
+        self.standing(to.map_err(db)?).await
+    }
+
+    /// The offers of the galaxy's spaces that are live and whose maker may
+    /// still make them, the oldest first, each with its space. Who may read
+    /// them is the caller's to ask.
+    pub async fn offers_in(&self, galaxy: GalaxyId) -> Result<Vec<(SpaceOffer, Space)>> {
+        let made = self.inner.store.offers_in(galaxy, self.now()).await;
+        self.standing(made.map_err(db)?).await
+    }
+
+    async fn standing(&self, offers: Vec<SpaceOffer>) -> Result<Vec<(SpaceOffer, Space)>> {
         let store = &self.inner.store;
         let mut standing = Vec::new();
-        for offer in store
-            .offers_to(actor.user.id, self.now())
-            .await
-            .map_err(db)?
-        {
+        for offer in offers {
             let space = store.space(offer.space_id).await.map_err(db)?;
             if let Some(space) = space
                 && self.offer_stands(&offer, &space).await?

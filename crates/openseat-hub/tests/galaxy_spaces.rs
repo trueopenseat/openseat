@@ -753,6 +753,174 @@ async fn a_bound_rule_ends_by_name() {
     assert!(!may.contains(&json!("space.deploy")), "{left}");
 }
 
+/// Why each may use a space, as `GET /access` lists it: whoever reads the
+/// access is told of the rules; the members of the galaxy are told only to
+/// who may open it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sources_of_a_spaces_access() {
+    let hub = with_board().await;
+    let path = format!("{BOARD}/access");
+    let revision = stored(&hub, "board").await.revision;
+    let body = json!({"visibility": "all_users", "rules": [
+        {"principal_kind": "group", "principal": "team", "role": "viewer"},
+        {"principal_kind": "user", "principal": "pub-plain", "role": "owner"},
+    ]});
+    let put = hub.change("gown", "PUT", &path, revision, Some(body)).await;
+    assert_eq!(put.outcome(), (200, None), "{}", put.json());
+    let rule = |source: &str, kind: &str, name: &str, role: &str| json!({"source": source, "principal_kind": kind, "principal": name, "space_role": role});
+    let holders = |role: &str, gives: &str| json!({"source": "galaxy_role", "galaxy_role": role, "holders": 1, "space_role": gives});
+    let team = rule("rule", "group", "team", "viewer");
+    let plain = rule("rule", "user", "pub-plain", "owner");
+    let maker = rule("bound_rule", "user", "gpub", "collaborator");
+    let everyone =
+        json!({"source": "visibility", "visibility": "all_users", "space_role": "viewer"});
+    let all = json!([
+        plain,
+        team,
+        maker,
+        holders("admin", "owner"),
+        holders("member", "viewer"),
+        holders("owner", "owner"),
+        holders("publisher", "viewer"),
+        {"source": "group", "group": "team", "galaxy_role": "member", "space_role": "viewer"},
+        everyone,
+    ]);
+    assert_eq!(put.json()["sources"], all);
+    // An administrator opens every galaxy; a member may open this one.
+    for who in ["adm", "gown", "gadm"] {
+        let read = hub.get(who, &path).await.json();
+        assert_eq!(read["sources"], all, "{who}");
+    }
+
+    // The owner by a rule is no member: the rules and the visibility.
+    let outside = json!([plain, team, maker, everyone]);
+    let read = hub.get("pub-plain", &path).await.json();
+    assert_eq!(read["sources"], outside);
+    for word in ["gown", "gadm", "gmem", "galaxy_role", "holders"] {
+        assert!(!read.to_string().contains(word), "{word}: {read}");
+    }
+    // Nor does a token that gives nothing in the galaxy.
+    let token = narrow(&hub, "gown", &["space.open", "space.access.read"]).await;
+    let read = hub.send(&token, "GET", &path, None, None).await.json();
+    assert_eq!(read["sources"], outside);
+    // The space says what one may do in its galaxy, in the same way.
+    let mine = |space: &Value| space["my_galaxy_permissions"].clone();
+    let space = hub.get("gmem", BOARD).await.json();
+    assert_eq!(mine(&space), json!(["galaxy.open"]), "{space}");
+    let space = hub.get("pub-plain", BOARD).await.json();
+    assert_eq!(space["galaxy"], "analytics");
+    assert!(mine(&space).is_null(), "{space}");
+    let space = hub.send(&token, "GET", BOARD, None, None).await.json();
+    assert!(mine(&space).is_null(), "{space}");
+
+    // The maker leaves: the rule stays and counts for nobody, which only who
+    // may know the members is told.
+    let member = format!("{ANALYTICS}/members/user/gpub");
+    let revision = hub.member_revision("user", "gpub").await;
+    let left = hub.change("gown", "DELETE", &member, revision, None).await;
+    assert!(left.status.is_success(), "{}", left.message());
+    let mut asleep = maker.clone();
+    asleep["asleep"] = json!(true);
+    let read = hub.get("gown", &path).await.json();
+    assert_eq!(read["sources"][2], asleep, "{read}");
+    assert!(!read["sources"].to_string().contains("publisher"), "{read}");
+    let read = hub.get("pub-plain", &path).await.json();
+    assert_eq!(read["sources"], outside);
+
+    // A personal space has rules alone, and a private one no visibility.
+    personal(&hub, "pub-plain", "desk").await;
+    let path = "/api/v1/spaces/desk/access";
+    let read = hub.get("pub-plain", path).await.json();
+    assert!(read.get("sources").is_none(), "{read}");
+    let body = json!({"visibility": "private", "rules": [
+        {"principal_kind": "user", "principal": "gmem", "role": "viewer"},
+    ]});
+    let put = hub.change("pub-plain", "PUT", path, 1, Some(body)).await;
+    let want = json!([rule("rule", "user", "gmem", "viewer")]);
+    assert_eq!(put.json()["sources"], want, "{}", put.json());
+    assert!(mine(&hub.get("pub-plain", "/api/v1/spaces/desk").await.json()).is_null());
+}
+
+/// The offers of a galaxy's spaces, to whoever may give its spaces away:
+/// those that stand, of the spaces that the caller may open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_offers_that_a_galaxy_made() {
+    let hub = with_board().await;
+    let path = format!("{ANALYTICS}/offers");
+    let listed = async |who: &str| hub.get(who, &path).await;
+    assert_eq!(listed("gown").await.json(), json!([]));
+    // A space called `offers` is there beside the list.
+    let made = hub.post("gown", SPACES, json!({"name": "offers"})).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let first = offer(&hub, "gown", "pub-plain").await.json();
+    let body = Some(json!({"to_user": "gmem"}));
+    let other = format!("{SPACES}/offers/offer");
+    let second = hub.send(hub.token("gadm"), "PUT", &other, None, body).await;
+    assert_eq!(second.outcome(), (200, None), "{}", second.json());
+    let both = json!([first, second.json()]);
+    for who in ["adm", "gown", "gadm"] {
+        assert_eq!(listed(who).await.json(), both, "{who}");
+    }
+    let space = hub.get("gown", "/api/v1/spaces/offers").await;
+    assert_eq!(space.json()["name"], "offers");
+    // A member without the power is told so, also the one that a space is
+    // offered to; for the rest there is no such galaxy.
+    for who in ["gpub", "gmem", "vwr"] {
+        let answer = listed(who).await;
+        assert_eq!(answer.outcome(), (403, Some("auth.forbidden")), "{who}");
+    }
+    for who in ["mgr", "pub-plain"] {
+        let answer = listed(who).await;
+        assert_eq!(answer.outcome(), (404, Some("galaxy.not_found")), "{who}");
+        let missing = hub.get(who, "/api/v1/galaxies/nosuch/offers").await;
+        same(&missing, &answer, who);
+    }
+    // Of another galaxy, none.
+    let finance = hub.get("adm2", "/api/v1/galaxies/finance/offers").await;
+    assert_eq!(finance.json(), json!([]));
+    // Who may give away and opens no space is told of none.
+    let role = json!({
+        "kind": "galaxy", "name": "blind",
+        "permissions": ["galaxy.open", "galaxy.spaces.transfer"],
+    });
+    let made = hub.post("adm", "/api/v1/roles", role).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let hold = async |who: &str, role: &str| {
+        let member = format!("{ANALYTICS}/members/user/{who}");
+        let revision = hub.member_revision("user", who).await;
+        let body = Some(json!({"role": role}));
+        let put = hub.change("adm", "PUT", &member, revision, body).await;
+        assert!(put.status.is_success(), "{}", put.json());
+    };
+    hold("gmem", "blind").await;
+    let blind = listed("gmem").await;
+    assert_eq!(blind.outcome(), (200, None), "{}", blind.json());
+    assert_eq!(blind.json(), json!([]));
+    // The word `read` gives no power to change the galaxy, nor what hangs on
+    // it.
+    let token = narrow(&hub, "gown", &["read"]).await;
+    let read = hub.send(&token, "GET", &path, None, None).await;
+    assert_eq!(read.outcome(), (403, Some("auth.forbidden")));
+    // One whose maker may not make it any more does not stand.
+    hold("gadm", "member").await;
+    assert_eq!(listed("gown").await.json(), json!([first]));
+    hold("gadm", "admin").await;
+    assert_eq!(listed("gown").await.json(), both);
+    // Nor does one that is withdrawn, or past its time.
+    let token = hub.token("gown");
+    let gone = hub.send(token, "DELETE", &other, None, None).await;
+    assert_eq!(gone.status, 204, "{}", gone.message());
+    assert_eq!(listed("gown").await.json(), json!([first]));
+    let store = &hub.app.store;
+    let board = stored(&hub, "board").await;
+    let mut old = store.offer(board.id).await.unwrap().unwrap();
+    store.delete_offer(board.id, None).await.unwrap();
+    old.created_at -= 8 * 24 * 60 * MINUTE;
+    old.expires_at = hub.app.now() - 1;
+    store.put_offer(&old).await.unwrap();
+    assert_eq!(listed("gown").await.json(), json!([]));
+}
+
 /// An offer from its making to its end: who hears of it and what they hear.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_is_seen_by_its_account_alone() {
@@ -1514,7 +1682,8 @@ async fn an_offer_ends_with_its_time_and_its_maker() {
 async fn a_token_of_the_dashboard_moves_no_space() {
     let hub = with_board().await;
     let token = hub.dashboard("gown", MINUTE).await;
-    for path in [SPACES, "/api/v1/offers"] {
+    let made = format!("{ANALYTICS}/offers");
+    for path in [SPACES, "/api/v1/offers", &made] {
         let answer = hub.send(&token, "GET", path, None, None).await;
         assert_eq!(answer.outcome(), (200, None), "{path}");
     }
@@ -1797,6 +1966,11 @@ fn the_command_line_makes_moves_and_offers_spaces() {
     run("gown", &offer).ok();
     refused(run("gown", &offer), 1, "openseat spaces withdraw board");
     assert_eq!(offers()[0]["secret_count"], 1);
+    // The galaxy's side sees what it offered, and to whom.
+    let theirs = ["--json", "spaces", "offers", "--galaxy", "analytics"];
+    let made = read(run("gown", &theirs));
+    assert_eq!(made[0]["to_user"], "pub-plain", "{made}");
+    refused(run("gpub", &theirs), 3, "auth.forbidden");
     run("pub-plain", &["spaces", "decline", "board"]).ok();
     assert_eq!(offers(), json!([]));
     run("gown", &offer).ok();
