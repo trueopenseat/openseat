@@ -2838,6 +2838,31 @@ async fn a_grant_ends_when_the_galaxys_control_changes() {
     assert!(!later.contains("gpub"), "{page}");
 }
 
+/// An account that is disabled is not counted among those who control the
+/// galaxy's space, and the page says that nobody is asked when it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disabled_member_is_not_said_to_control_the_galaxys_space() {
+    let t = Team::start().await;
+    let spaces = "/api/v1/galaxies/analytics/spaces";
+    let board = t.space("gpub", spaces, "board").await;
+    t.connect("vwr").await;
+    let admin = "<li>The galaxy role <strong>admin</strong>: 1 person</li>";
+    let page = t.page("vwr", &board).await;
+    assert!(page.contains(admin), "{page}");
+    let path = "/api/v1/users/gadm";
+    let revision = t.hub.get("adm", path).await.json()["revision"].as_i64();
+    let off = Some(serde_json::json!({"disabled": true}));
+    let done = t
+        .hub
+        .change("adm", "PATCH", path, revision.unwrap(), off)
+        .await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    let page = t.page("vwr", &board).await;
+    assert!(!page.contains("role <strong>admin</strong>"), "{page}");
+    assert!(page.contains("role <strong>owner</strong>: 1 person"));
+    assert!(page.contains("when an account that is disabled now is enabled"));
+}
+
 /// GX-62, DL-11: the permissions of the space role that a galaxy role gives
 /// change, and the viewers are asked again; the members of a group change, and
 /// they are not.

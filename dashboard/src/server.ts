@@ -1121,6 +1121,7 @@ interface HubEventData {
   actor?: string | null;
   space?: string | null;
   space_gone?: boolean;
+  actor_gone?: boolean;
   detail: unknown;
 }
 
@@ -1207,7 +1208,7 @@ async function eventsScreen(mine: number, body: HTMLElement, path = "events", ti
 }
 
 function eventText(e: HubEventData): string {
-  return [e.kind, eventWords(e) ?? "", e.actor ?? "", e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+  return [e.kind, eventWords(e) ?? "", e.actor ?? nobodyNamed(e), e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
 }
 
 // What an event of a galaxy, a volume or an owner tells beside its kind.
@@ -1215,6 +1216,7 @@ interface EventDetail {
   galaxy?: string;
   owner?: string;
   user?: string;
+  kind?: string;
   name?: string;
   role_old?: { key: string; name?: string | null } | null;
   role_new?: { key: string; name?: string | null } | null;
@@ -1226,11 +1228,17 @@ interface EventDetail {
   to?: { name?: string };
 }
 
+// Who caused an event that names no account.
+function nobodyNamed(e: HubEventData): string {
+  return e.actor_gone === true ? "An account since deleted" : "The Hub";
+}
+
 // The event in a sentence, or null where its kind and its details must do.
 function eventWords(e: HubEventData): string | null {
   const d = (e.detail ?? {}) as EventDetail;
-  const by = e.actor ?? "The Hub";
+  const by = e.actor ?? nobodyNamed(e);
   const galaxy = d.galaxy ?? "";
+  const member = (d.kind === "group" ? "the group " : "") + (d.name ?? "");
   const volume = "the volume " + (d.volume?.name ?? "");
   const was = d.role_old?.name ?? d.role_old?.key;
   const is = d.role_new?.name ?? d.role_new?.key;
@@ -1246,7 +1254,7 @@ function eventWords(e: HubEventData): string | null {
     case "galaxy.ownerless":
       return `${galaxy} has no owner now: ${d.user} was the last one.`;
     case "galaxy.member_changed":
-      return is === undefined ? `${by} removed ${d.name} from ${galaxy}.` : was === undefined ? `${by} made ${d.name} a member of ${galaxy}, with the role ${is}.` : `${by} changed the role of ${d.name} in ${galaxy} from ${was} to ${is}.`;
+      return is === undefined ? `${by} removed ${member} from ${galaxy}.` : was === undefined ? `${by} made ${member} a member of ${galaxy}, with the role ${is}.` : `${by} changed the role of ${member} in ${galaxy} from ${was} to ${is}.`;
     case "volume.created":
       return `${by} made ${volume}.`;
     case "volume.create_failed":
@@ -1294,7 +1302,7 @@ function eventsTable(rows: HubEventData[]): HTMLElement {
       when(e.at),
       bdi(e.kind),
       e.space === null || e.space === undefined ? (e.space_gone === true ? "A space since deleted" : "") : bdi(e.space),
-      e.actor === null || e.actor === undefined ? "The Hub" : bdi(e.actor),
+      e.actor === null || e.actor === undefined ? nobodyNamed(e) : bdi(e.actor),
       e.reason === null || e.reason === undefined ? "" : bdi(e.reason),
       eventDetail(e),
     ]),

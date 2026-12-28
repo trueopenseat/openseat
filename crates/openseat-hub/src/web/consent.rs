@@ -31,7 +31,7 @@ use openseat_types::id::{AddressId, GalaxyId, GrantId, GroupId, SpaceId, UserId}
 use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 pub const CONNECT_ROUTE: &str = CONNECT_PAGE_PATH;
@@ -325,7 +325,8 @@ struct RoleHolders {
     groups: Vec<String>,
 }
 
-/// The members of the galaxy that control the code of its spaces, by their role.
+/// The members of the galaxy that control the code of its spaces, by their
+/// role. An account that is disabled holds nothing and is not counted.
 /// Read after the galaxy, whose control revision is then not newer than what
 /// is shown.
 async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolders>, Error> {
@@ -335,8 +336,13 @@ async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolder
         .galaxy_members(galaxy.id)
         .await
         .map_err(Error::from)?;
+    let users = app.store.list_users().await.map_err(Error::from)?;
+    let disabled: HashSet<UserId> = users.iter().filter(|u| u.disabled).map(|u| u.id).collect();
     let mut found: BTreeMap<String, RoleHolders> = BTreeMap::new();
     for member in members {
+        if matches!(member.principal, RulePrincipal::User(id) if disabled.contains(&id)) {
+            continue;
+        }
         let role = roles.galaxy(&member.role);
         // A role this node does not know may let its holders do anything.
         if role.is_some_and(|r| !controls_code(r.space_perms)) {
@@ -528,7 +534,8 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
          may deploy or change its settings or secrets controls its code, and so what it does \
          with your account. These may:</p><ul>{sources}</ul>{left}<p>You are asked again when \
          the members or the roles of the galaxy change, and when the space gets another owner. \
-         You are not asked again when the space's own rules or the members of a group change.</p>",
+         You are not asked again when the space's own rules or the members of a group change, or \
+         when an account that is disabled now is enabled.</p>",
         escape(galaxy)
     )
 }

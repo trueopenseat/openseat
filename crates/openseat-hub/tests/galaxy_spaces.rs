@@ -841,6 +841,98 @@ async fn the_sources_of_a_spaces_access() {
     assert!(mine(&hub.get("pub-plain", "/api/v1/spaces/desk").await.json()).is_null());
 }
 
+/// The sources say no more than people have: who is disabled, whose galaxy role
+/// gives nothing in a space, and a member through a group alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sources_say_no_more_than_people_have() {
+    let hub = with_board().await;
+    let path = format!("{BOARD}/access");
+    let revision = stored(&hub, "board").await.revision;
+    let owner = |name: &str| json!({"principal_kind": "user", "principal": name, "role": "owner"});
+    let rules = json!([owner("adm"), owner("pub-plain"), owner("vwr")]);
+    let body = json!({"visibility": "public", "rules": rules});
+    let put = hub.change("gown", "PUT", &path, revision, Some(body)).await;
+    assert_eq!(put.outcome(), (200, None), "{}", put.json());
+    let sources = async |token: &str| {
+        let read = hub.send(token, "GET", &path, None, None).await;
+        assert_eq!(read.outcome(), (200, None), "{}", read.json());
+        read.json()["sources"].as_array().unwrap().clone()
+    };
+    let gown = hub.token("gown");
+    let of = |all: &[Value], field: &str, name: &str| {
+        let found = all.iter().find(|s| s[field] == name);
+        found.cloned().unwrap_or(Value::Null)
+    };
+    let all = sources(gown).await;
+    let public = json!({"source": "visibility", "visibility": "public", "space_role": "viewer"});
+    assert_eq!(all.last(), Some(&public));
+
+    // The rule says `owner`; the server role of the account keeps it from more
+    // than a viewer may.
+    assert_eq!(of(&all, "principal", "vwr")["space_role"], "owner");
+    let mine = hub.get("vwr", BOARD).await.json()["my_permissions"].to_string();
+    assert!(mine.contains("space.open"), "{mine}");
+    assert!(!mine.contains("space.deploy"), "{mine}");
+
+    // An administrator who is no member opens every galaxy, on the dashboard
+    // only after a fresh sign-in.
+    let fresh = sources(&hub.dashboard("adm", MINUTE).await).await;
+    assert_eq!(of(&fresh, "galaxy_role", "owner")["holders"], 1);
+    let stale = sources(&hub.dashboard("adm", 40 * MINUTE).await).await;
+    assert_eq!(of(&stale, "principal", "adm")["space_role"], "owner");
+    assert_eq!(of(&stale, "galaxy_role", "owner"), Value::Null);
+
+    // A galaxy role of this Hub that gives no role in the spaces.
+    let role = json!({"kind": "galaxy", "name": "watcher", "permissions": ["galaxy.open"]});
+    let made = hub.post("adm", "/api/v1/roles", role).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let member = format!("{ANALYTICS}/members/user/gmem");
+    let revision = hub.member_revision("user", "gmem").await;
+    let body = Some(json!({"role": "watcher"}));
+    let put = hub.change("adm", "PUT", &member, revision, body).await;
+    assert_eq!(put.outcome(), (200, None), "{}", put.json());
+    let all = sources(gown).await;
+    assert_eq!(of(&all, "galaxy_role", "watcher"), Value::Null);
+    let member = all.iter().find(|s| s["galaxy_role"] == "member");
+    assert_eq!(member.unwrap()["source"], "group", "{all:?}");
+
+    // The maker is a member through a group alone: the rule counts.
+    let member = format!("{ANALYTICS}/members/user/gpub");
+    let revision = hub.member_revision("user", "gpub").await;
+    let left = hub.change("gown", "DELETE", &member, revision, None).await;
+    assert!(left.status.is_success(), "{}", left.message());
+    let bound = async || {
+        let all = sources(gown).await;
+        let found = all.iter().find(|s| s["source"] == "bound_rule");
+        found.expect("the bound rule").clone()
+    };
+    assert_eq!(bound().await["asleep"], true);
+    let group = "/api/v1/groups/team";
+    let revision = hub.get("adm", group).await.json()["revision"].as_i64();
+    let body = Some(json!({"name": "team", "members": ["vwr", "gpub"]}));
+    let put = hub
+        .change("adm", "PUT", group, revision.unwrap(), body)
+        .await;
+    assert_eq!(put.outcome(), (200, None), "{}", put.json());
+    assert!(bound().await["asleep"].is_null());
+
+    // Who is disabled has nothing: their rules say so, and they hold no role.
+    for name in ["gadm", "gpub", "pub-plain"] {
+        let revision = hub.app.store.user_by_name(name).await.unwrap();
+        let revision = revision.unwrap().revision;
+        let path = format!("/api/v1/users/{name}");
+        let off = Some(json!({"disabled": true}));
+        let done = hub.change("adm", "PATCH", &path, revision, off).await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    }
+    let all = sources(gown).await;
+    assert_eq!(of(&all, "principal", "pub-plain")["disabled"], true);
+    assert_eq!(of(&all, "principal", "gpub")["disabled"], true);
+    assert!(of(&all, "principal", "vwr")["disabled"].is_null());
+    assert_eq!(of(&all, "galaxy_role", "admin"), Value::Null);
+    assert_eq!(of(&all, "galaxy_role", "owner")["holders"], 1);
+}
+
 /// The offers of a galaxy's spaces, to whoever may give its spaces away:
 /// those that stand, of the spaces that the caller may open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

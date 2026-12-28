@@ -74,6 +74,11 @@ pub enum ReviewChange {
         /// any more has no other way to end.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         end_bound: Vec<PrincipalRef>,
+        /// The revision of the [`Access`](super::access::Access) that the
+        /// person saw. With another one now the review is not prepared, and
+        /// the answer is `conflict.revision`. Absent, nothing is compared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
     },
     /// The space's access to its own state over its Hub socket, on or off
     /// (`PATCH /spaces/{name}` with `self_access`). Strong. Made in the one
@@ -367,11 +372,13 @@ impl std::fmt::Debug for ReviewChange {
                 visibility,
                 rules,
                 end_bound,
+                revision,
             } => f
                 .debug_struct("Access")
                 .field("visibility", visibility)
                 .field("rules", rules)
                 .field("end_bound", end_bound)
+                .field("revision", revision)
                 .finish(),
             Self::SelfAccess { enabled } => f
                 .debug_struct("SelfAccess")
@@ -1068,6 +1075,7 @@ mod tests {
         let mut ending = plain;
         ending["end_bound"] =
             serde_json::json!([{ "principal_kind": "user", "principal": "dana" }]);
+        ending["revision"] = 7.into();
         let read = serde_json::from_value::<ReviewChange>(ending.clone()).unwrap();
         assert_eq!(serde_json::to_value(&read).unwrap(), ending);
     }

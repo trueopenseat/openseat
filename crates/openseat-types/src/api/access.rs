@@ -50,6 +50,9 @@ pub enum AccessSource {
         principal_kind: PrincipalKind,
         principal: String,
         space_role: String,
+        /// The account is disabled, so the rule gives nothing now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disabled: bool,
     },
     /// A rule that counts only while its principal is a member of the galaxy.
     BoundRule {
@@ -60,8 +63,12 @@ pub enum AccessSource {
         /// Said only to who may open the galaxy.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         asleep: bool,
+        /// The account is disabled, so the rule gives nothing now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disabled: bool,
     },
     /// A role in the galaxy, and how many accounts hold it by themselves.
+    /// One that is disabled is not counted.
     GalaxyRole {
         galaxy_role: String,
         holders: u64,
@@ -73,7 +80,8 @@ pub enum AccessSource {
         galaxy_role: String,
         space_role: String,
     },
-    /// The visibility: every account of the Hub, or everybody.
+    /// The visibility: every account of the Hub has the role. Of a public
+    /// space, who is not signed in can only open it and has no role.
     Visibility {
         visibility: Visibility,
         space_role: String,
@@ -222,6 +230,7 @@ mod tests {
             principal: "bob".into(),
             space_role: "collaborator".into(),
             asleep,
+            disabled: false,
         };
         let json = json!({"source": "bound_rule", "principal_kind": "user", "principal": "bob",
             "space_role": "collaborator"});
@@ -229,6 +238,16 @@ mod tests {
         let mut asleep = json;
         asleep["asleep"] = json!(true);
         round_trip(&bound(true), asleep);
+        round_trip(
+            &AccessSource::Rule {
+                principal_kind: PrincipalKind::User,
+                principal: "bob".into(),
+                space_role: "viewer".into(),
+                disabled: true,
+            },
+            json!({"source": "rule", "principal_kind": "user", "principal": "bob",
+                "space_role": "viewer", "disabled": true}),
+        );
         round_trip(
             &AccessSource::GalaxyRole {
                 galaxy_role: "admin".into(),

@@ -348,8 +348,7 @@ pub async fn offers_made(
 ) -> ApiResult<Response> {
     let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &name).await?;
     let mut out = Vec::new();
-    for (offer, space) in app.auth.offers_in(galaxy.id).await? {
-        let rules = app.store.list_access_rules(space.id).await?;
+    for (offer, space, rules) in app.auth.offers_in(galaxy.id).await? {
         let of = Granted { space, rules };
         if caller.holds_in(&app, &of, Perm::SpaceOpen) {
             out.push(offer_out(&app, &offer, &of.space).await?);

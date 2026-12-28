@@ -332,8 +332,9 @@ the page is shown again. If it happens while the Hub renews the viewer's
 token, the token stays in the Hub.
 
 **The viewer is not asked again when only the members of a group change**,
-also when that group is a member of the galaxy, and not when the space's own
-rules change. Whoever adds an account to a group that is a member must hold
+also when that group is a member of the galaxy, not when the space's own
+rules change, and not when an account that was disabled is enabled again: while
+it is disabled, the page does not count it. Whoever adds an account to a group that is a member must hold
 what the group's galaxy role gives, and whoever adds a rule must hold what it
 gives; but the viewer is not told. The page says so. If the viewers of a
 space must know of every person, make accounts members of the galaxy and not

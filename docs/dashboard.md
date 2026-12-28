@@ -212,8 +212,7 @@ admit the person) and the version that serves already; the dashboard shows the
 code and message. The Hub makes the rollback as a change of the space, which
 the review's outcome says is begun, not made: its end is on the Deployments
 part. It is refused with `review.object_changed` when another change of the
-space is not over. The Access tab reads the rules again when a button is
-clicked and applies only that button's action to them. The review is the only change of its page.
+space is not over. The review is the only change of its page.
 
 ### Settings
 
@@ -257,7 +256,12 @@ user or a group a role in it. The owner has every role with no rule. The list
 **Who can use this space, and why** has a line for each rule and one for a
 space that is not private. For a space of a galaxy it also has a line for each
 role of the galaxy, with how many people hold it, and for each of its groups;
-only a person who may open the galaxy sees those. A person
+only a person who may open the galaxy sees those. An account that is disabled
+is not counted there, and its own rule says that it gives nothing. A public
+space has a line for who is not signed in, who can only open it. What a user
+may do is also limited by their server role, which the page says under the
+list. A Hub of an older release does not say why somebody may use the space:
+then the list has the rules and the visibility. A person
 with `space.access.read` sees the part; one with `space.access.manage` also has
 its buttons:
 
@@ -281,7 +285,9 @@ If the Hub's roles cannot be read, the part says so, and rules can only be
 taken away.
 
 Each button prepares a strong review that carries the whole list as it would
-be: the Hub's page lists the
+be, and the revision at which the page read it. If somebody changed the space
+since, no review is prepared (`conflict.revision`): the page says so and shows
+the access as it is now. The Hub's page lists the
 visibility and each rule given, replaced or lost, each person by name, kind and
 id, and asks for the password and the name of the space. The review is made on
 the revision the space had when it was prepared, and refused if the space, or
@@ -548,7 +554,9 @@ and is read with `server.status.read` and a fresh sign-in only); why the Hub's m
     galaxy do the same. A
     client address is never shown in an event's detail, and an event of a space
     that has been deleted says "A space since deleted" (`space_gone`) where the
-    Hub's own events show no space.
+    Hub's own events show no space. In the same way an event of an account that
+    has been deleted says "An account since deleted" (`actor_gone`), and not
+    "The Hub".
 
 A space's **Status** lists, for an instance on a `kubernetes` backend, its pod:
 the name, the phase, the restarts of its containers, when the cluster made it,
