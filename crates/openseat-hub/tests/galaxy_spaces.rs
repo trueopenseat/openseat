@@ -849,7 +849,12 @@ async fn the_sources_say_no_more_than_people_have() {
     let path = format!("{BOARD}/access");
     let revision = stored(&hub, "board").await.revision;
     let owner = |name: &str| json!({"principal_kind": "user", "principal": name, "role": "owner"});
-    let rules = json!([owner("adm"), owner("pub-plain"), owner("vwr")]);
+    // A group with the name of an account, which is disabled below.
+    let body = json!({"name": "pub-plain", "members": ["gmem"]});
+    let made = hub.post("adm", "/api/v1/groups", body).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let group = json!({"principal_kind": "group", "principal": "pub-plain", "role": "viewer"});
+    let rules = json!([owner("adm"), owner("pub-plain"), owner("vwr"), group]);
     let body = json!({"visibility": "public", "rules": rules});
     let put = hub.change("gown", "PUT", &path, revision, Some(body)).await;
     assert_eq!(put.outcome(), (200, None), "{}", put.json());
@@ -929,6 +934,9 @@ async fn the_sources_say_no_more_than_people_have() {
     assert_eq!(of(&all, "principal", "pub-plain")["disabled"], true);
     assert_eq!(of(&all, "principal", "gpub")["disabled"], true);
     assert!(of(&all, "principal", "vwr")["disabled"].is_null());
+    let group = of(&all, "principal_kind", "group");
+    assert_eq!(group["principal"], "pub-plain");
+    assert!(group["disabled"].is_null(), "{group}");
     assert_eq!(of(&all, "galaxy_role", "admin"), Value::Null);
     assert_eq!(of(&all, "galaxy_role", "owner")["holders"], 1);
 }

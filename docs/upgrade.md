@@ -922,6 +922,8 @@ If a node of the older release runs beside galaxies nevertheless:
     and closes their WebSockets, within a few seconds.
 *   A run of the space that it finds at its start is left as it is. A drain
     does not wait for it, and the deadline does not stop it.
+*   It refuses a change that is made on the Access tab of the dashboard
+    (`request.invalid`), because it does not know the field `revision`.
 
 Stop that node, upgrade it, and start it again.
 
