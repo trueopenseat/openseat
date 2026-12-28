@@ -349,6 +349,35 @@ impl Backend for Scripted {
     async fn room_for_move(&self, bytes: u64) -> Result<()> {
         Backend::room_for_move(&self.fake, bytes).await
     }
+    async fn volume_support(&self) -> openseat_exec::backend::VolumeSupport {
+        Backend::volume_support(&self.fake).await
+    }
+    async fn create_volume(
+        &self,
+        volume: openseat_types::id::VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> Result<openseat_exec::backend::MadeVolume> {
+        Backend::create_volume(&self.fake, volume, quota, hard, group).await
+    }
+    async fn resize_volume(
+        &self,
+        volume: openseat_types::id::VolumeId,
+        quota: u64,
+        hard: bool,
+    ) -> Result<()> {
+        Backend::resize_volume(&self.fake, volume, quota, hard).await
+    }
+    async fn measure_volume(
+        &self,
+        volume: openseat_types::id::VolumeId,
+    ) -> Result<openseat_exec::backend::VolumeUse> {
+        Backend::measure_volume(&self.fake, volume).await
+    }
+    async fn remove_volume(&self, volume: openseat_types::id::VolumeId) -> Result<bool> {
+        Backend::remove_volume(&self.fake, volume).await
+    }
     fn move_refusal(
         &self,
         asked: &str,
@@ -756,6 +785,7 @@ pub fn config() -> DeployConfig {
         domains_upstream: false,
         publishers: Default::default(),
         rust: Default::default(),
+        volumes: openseat_deploy::VolumeRules::in_dir("/tmp"),
     }
 }
 
