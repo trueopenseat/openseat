@@ -30,11 +30,11 @@ use openseat_exec::conformance::{Harness, lifecycle, volumes};
 use openseat_exec::podman::PodmanBackend;
 use openseat_exec::podman::establish::Target;
 use openseat_exec::podman::kind::{ALLOW_REFUSED, Settings};
-use openseat_exec::set::MemoryRecords;
+use openseat_exec::set::{MemoryRecords, Records, StoredUid};
 use openseat_types::config::{BackendKind, HubConfig};
 use openseat_types::helper_protocol::ProbeOutcome;
-use openseat_types::id::{InstanceId, SpaceId};
-use openseat_types::spec::RunStatus;
+use openseat_types::id::{InstanceId, SpaceId, VolumeId};
+use openseat_types::spec::{RunEnd, RunSpec, RunStatus, VolumeMount};
 
 #[path = "support/with_image.rs"]
 mod with_image;
@@ -758,7 +758,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runs_on_the_real_podman() {
     use openseat_exec::conformance::runs;
-    use openseat_types::spec::{OutputTree, RunEnd};
+    use openseat_types::spec::OutputTree;
     let Some(real) = Real::read() else {
         return;
     };
@@ -1197,7 +1197,6 @@ impl Gates {
 /// script never waits on a test that went away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn living_with_images_on_the_real_podman() {
-    use openseat_exec::set::Records;
     let Some(real) = Real::read() else {
         return;
     };
@@ -1483,4 +1482,473 @@ async fn living_with_images_on_the_real_podman() {
     let _ = backend.housekeeping().await;
     gates.open("done", "");
     assert!(failed.is_empty(), "the checks that failed: {failed:?}");
+}
+
+/// A run in `space` on `image` (the first of the configuration without one)
+/// that mounts `volumes`, each `(volume, name below /mnt, read-only)`.
+fn run_in(
+    harness: &Harness,
+    space: SpaceId,
+    image: Option<&str>,
+    volumes: &[(VolumeId, &str, bool)],
+    script: &str,
+) -> RunSpec {
+    let mut spec = harness.run_spec(script);
+    let bundle = harness.spec_in(space, &[]);
+    spec.space_id = space;
+    spec.bundle_path = bundle.bundle_path;
+    spec.space_data_path = bundle.space_data_path;
+    spec.image = image.map(str::to_owned);
+    // `/bin/sh` of the image finds its Python too.
+    let path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    spec.env.insert("PATH".to_owned(), path.to_owned());
+    for (volume_id, name, read_only) in volumes {
+        spec.volumes.push(VolumeMount {
+            volume_id: *volume_id,
+            target: format!("/mnt/{name}").into(),
+            read_only: *read_only,
+        });
+    }
+    spec
+}
+
+/// Waits for the run, removes it, and answers its end and what it printed.
+async fn told(
+    backend: &WithImage,
+    harness: &Harness,
+    run: &RunRef,
+) -> std::result::Result<(RunStatus, String), String> {
+    use openseat_exec::conformance::runs;
+    let status = runs::wait_ended(backend, run, Duration::from_secs(90)).await;
+    // The log is whole once the run is finished.
+    let finished = backend.finish_run(run, false).await;
+    let log = openseat_exec::runs::run_log(harness.layout(), run.run_id);
+    let log = std::fs::read(log).unwrap_or_default();
+    let removed = backend.remove_run(run).await;
+    let log = String::from_utf8_lossy(&log).into_owned();
+    finished.map_err(|e| format!("finish: {e}; {status:?}; {log}"))?;
+    removed.map_err(|e| format!("remove: {e}; {status:?}; {log}"))?;
+    Ok((status, log))
+}
+
+/// Runs the script to its end and answers what it printed; an end that is
+/// no success is an error.
+async fn said(
+    backend: &WithImage,
+    harness: &Harness,
+    spec: RunSpec,
+) -> std::result::Result<String, String> {
+    let run = backend.start_run(spec).await;
+    let run = run.map_err(|e| format!("the run did not start: {e}"))?;
+    let (status, log) = told(backend, harness, &run).await?;
+    match status {
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            ..
+        } => Ok(log),
+        other => Err(format!("the run ended {other:?}; it printed: {log}")),
+    }
+}
+
+async fn new_volume(backend: &WithImage) -> std::result::Result<(VolumeId, u32), String> {
+    let id = VolumeId::new();
+    let made = backend.create_volume(id, 64 << 20, false, None).await;
+    let made = made.map_err(|e| format!("no volume was made: {e}"))?;
+    let group = made.group_id.ok_or("the volume has no group")?;
+    Ok((id, group))
+}
+
+/// What a line `<name> <rest>` of the output says.
+fn line<'a>(log: &'a str, name: &str) -> std::result::Result<&'a str, String> {
+    log.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .ok_or_else(|| format!("no line `{name}` in: {log}"))
+}
+
+fn expect<T: PartialEq + std::fmt::Debug>(
+    what: &str,
+    got: T,
+    wanted: T,
+) -> std::result::Result<(), String> {
+    if got == wanted {
+        return Ok(());
+    }
+    Err(format!("{what}: {got:?}, not {wanted:?}"))
+}
+
+/// [GX4] Volumes on a real Podman, for the section `VOLUMES` of
+/// `tests/research/podman-43f.sh`: each check prints its `F43-CHECK` or
+/// `F43-FAILED` line, and the next goes on. They need no limit of a control
+/// group, so they are apart from the suite, which wants every protection.
+///
+/// `OPENSEAT_PODMAN_VOLUME_IMAGES` names three images made from the test
+/// image, with spaces between them: one with files in `/mnt`, one where
+/// `/mnt` is a link to `/srv/real`, and one whose `/etc/group` has groups
+/// *named* like the ids of volumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volumes_on_the_real_podman() {
+    let Some(real) = Real::read() else {
+        return;
+    };
+    let images = std::env::var("OPENSEAT_PODMAN_VOLUME_IMAGES").unwrap_or_default();
+    let images: Vec<&str> = images.split_whitespace().collect();
+    let [filled, linked, named] = images[..] else {
+        eprintln!(
+            "skipped: OPENSEAT_PODMAN_VOLUME_IMAGES does not name three images \
+             (tests/research/podman-43f.sh VOLUMES sets it)"
+        );
+        return;
+    };
+    let backend = real.backend();
+    let established = backend.establish().await;
+    established.expect("the backend is established");
+    let support = backend.volume_support().await;
+    assert!(support.volumes, "this host has volumes: {support:?}");
+    let harness = real.harness();
+    let (one, other) = (SpaceId::new(), SpaceId::new());
+    let mut failed = Vec::new();
+
+    checked("VOL-CASES", &mut failed, async {
+        volumes::run_all(&backend, &harness, true).await;
+        Ok("the shared cases of volumes passed, read-only enforced".to_owned())
+    })
+    .await;
+
+    checked("VOL-IDS", &mut failed, async {
+        const IDS: &str = "echo ids $(id -u) $(id -g); \
+             echo groups $(id -G | tr ' ' '\\n' | sort -n | tr '\\n' ' '); echo umask $(umask); \
+             echo top $(stat -c '%u %g %a' /mnt/a)";
+        let (a, a_group) = new_volume(&backend).await?;
+        let (b, b_group) = new_volume(&backend).await?;
+        let both = [(a, "a", false), (b, "deep/er/b", true)];
+        let script = format!(
+            "{IDS}; echo x > /mnt/a/file; mkdir /mnt/a/dir; \
+             echo file $(stat -c '%g %a' /mnt/a/file); echo dir $(stat -c '%g %a' /mnt/a/dir)"
+        );
+        let log = said(
+            &backend,
+            &harness,
+            run_in(&harness, one, None, &both, &script),
+        )
+        .await?;
+        let own = line(&log, "ids")?.to_owned();
+        let (uid, gid) = own.split_once(' ').ok_or("no ids")?;
+        expect("its user and group are one id", uid, gid)?;
+        let wanted = format!("{gid} {a_group} {b_group}");
+        expect("its groups", line(&log, "groups")?.trim(), &wanted)?;
+        expect("the umask of a writer", line(&log, "umask")?, "0007")?;
+        let top = format!("0 {a_group} 2770");
+        expect("the volume", line(&log, "top")?, &top)?;
+        let file = format!("{a_group} 660");
+        expect("a file made in it", line(&log, "file")?, &file)?;
+        let dir = format!("{a_group} 2770");
+        expect("a directory made in it", line(&log, "dir")?, &dir)?;
+        let only = [(a, "a", true)];
+        let log = said(&backend, &harness, run_in(&harness, one, None, &only, IDS)).await?;
+        expect("the umask of a reader", line(&log, "umask")?, "0007")?;
+        let wanted = format!("{gid} {a_group}");
+        expect(
+            "the groups of a reader",
+            line(&log, "groups")?.trim(),
+            &wanted,
+        )?;
+        for id in [a, b] {
+            let removed = backend.remove_volume(id).await;
+            removed.map_err(|e| format!("remove: {e}"))?;
+        }
+        Ok(format!(
+            "user and group {own}; groups {wanted} and {b_group} with the second volume; the \
+             umask is 0007 for a writer and a reader"
+        ))
+    })
+    .await;
+
+    checked("VOL-READ-ONLY", &mut failed, async {
+        let (id, _) = new_volume(&backend).await?;
+        const TRY: &str = "t() { n=$1; shift; echo \"$n $(\"$@\" 2>&1 && echo DONE)\"; }; \
+             t append sh -c 'echo more >> /mnt/a/open/file'; t create touch /mnt/a/open/new; \
+             t mode chmod 700 /mnt/a/open/file; t gone rm /mnt/a/open/file; \
+             t again mount -o remount,rw /mnt/a; t away umount /mnt/a; t beside touch /mnt/x; true";
+        let open = "umask 0; mkdir /mnt/a/open; echo x > /mnt/a/open/file";
+        let writer = run_in(&harness, one, None, &[(id, "a", false)], open);
+        said(&backend, &harness, writer).await?;
+        let reader = run_in(&harness, other, None, &[(id, "a", true)], TRY);
+        let log = said(&backend, &harness, reader).await?;
+        for what in ["append", "create", "mode", "gone", "beside"] {
+            let answer = line(&log, what)?;
+            if !answer.contains("Read-only file system") {
+                return Err(format!("{what} through a read-only mount: {answer}"));
+            }
+        }
+        for what in ["again", "away"] {
+            let answer = line(&log, what)?;
+            if answer.contains("DONE") {
+                return Err(format!("{what}: a container changed its mount: {answer}"));
+            }
+        }
+        // The same script does it all where it may write.
+        let owner = run_in(&harness, one, None, &[(id, "a", false)], TRY);
+        let log = said(&backend, &harness, owner).await?;
+        for what in ["append", "create", "mode", "gone"] {
+            if !line(&log, what)?.contains("DONE") {
+                return Err(format!("the control: a writer could not {what}: {log}"));
+            }
+        }
+        backend
+            .remove_volume(id)
+            .await
+            .map_err(|e| format!("remove: {e}"))?;
+        Ok("a reader cannot write, create, change a mode, remove, mount again or unmount".into())
+    })
+    .await;
+
+    checked("VOL-SOCKET", &mut failed, async {
+        // Documented, not wanted: a read-only mount is no wall between two
+        // programs that both want to talk.
+        let (id, _) = new_volume(&backend).await?;
+        let serve = "python3 -c 'import os, socket\n\
+             os.mkfifo(\"/mnt/a/pipe\")\n\
+             s = socket.socket(socket.AF_UNIX); s.bind(\"/mnt/a/socket\"); s.listen()\n\
+             print(\"heard\", s.accept()[0].recv(9).decode(), flush=True)\n\
+             print(\"piped\", open(\"/mnt/a/pipe\").read(), flush=True)'";
+        let writer = run_in(&harness, one, None, &[(id, "a", false)], serve);
+        let writer = backend.start_run(writer).await;
+        let writer = writer.map_err(|e| format!("the run did not start: {e}"))?;
+        let ask = "for i in $(seq 100); do [ -S /mnt/a/socket ] && break; sleep 0.1; done; \
+             python3 -c 'import socket\n\
+             s = socket.socket(socket.AF_UNIX); s.connect(\"/mnt/a/socket\"); s.sendall(b\"hello\"); s.close()\n\
+             open(\"/mnt/a/pipe\", \"w\").write(\"there\")'";
+        let reader = run_in(&harness, other, None, &[(id, "a", true)], ask);
+        let reader = said(&backend, &harness, reader).await;
+        if reader.is_err() {
+            let _ = backend.stop_run(&writer, Duration::from_secs(1)).await;
+        }
+        let (status, log) = told(&backend, &harness, &writer).await?;
+        reader.map_err(|e| format!("the reader: {e}; the writer {status:?}: {log}"))?;
+        expect("the socket", line(&log, "heard")?, "hello")?;
+        expect("the pipe", line(&log, "piped")?, "there")?;
+        backend
+            .remove_volume(id)
+            .await
+            .map_err(|e| format!("remove: {e}"))?;
+        Ok("a socket and a pipe in a volume join a writer and a reader, as documented; the \
+            volume with both was removed"
+            .to_owned())
+    })
+    .await;
+
+    checked("VOL-MNT-HIDDEN", &mut failed, async {
+        let (id, _) = new_volume(&backend).await?;
+        let list = "echo mnt $(ls -A /mnt | tr '\\n' ' ')";
+        let plain = run_in(&harness, one, Some(filled), &[], list);
+        let plain = said(&backend, &harness, plain).await?;
+        expect(
+            "the control: /mnt of the image",
+            line(&plain, "mnt")?.trim(),
+            "of-the-image",
+        )?;
+        let with = run_in(&harness, one, Some(filled), &[(id, "a", false)], list);
+        let log = said(&backend, &harness, with).await?;
+        expect("/mnt with a volume", line(&log, "mnt")?.trim(), "a")?;
+        backend
+            .remove_volume(id)
+            .await
+            .map_err(|e| format!("remove: {e}"))?;
+        Ok("what the image has in /mnt is not seen by a container with a volume".to_owned())
+    })
+    .await;
+
+    checked("VOL-MNT-LINK", &mut failed, async {
+        // Podman gives the place that the link leads to as the mount's, so
+        // the container is not the one that was asked for.
+        let (id, _) = new_volume(&backend).await?;
+        let script = "echo mnt $(ls -A /mnt/ | tr '\\n' ' ')";
+        let plain = run_in(&harness, one, Some(linked), &[], script);
+        let plain = said(&backend, &harness, plain).await?;
+        let of_the_image = line(&plain, "mnt")?.trim();
+        expect("the control: the link", of_the_image, "of-the-image")?;
+        let with = run_in(&harness, one, Some(linked), &[(id, "a", false)], script);
+        let refused = match backend.start_run(with).await {
+            Err(e) => e,
+            Ok(run) => {
+                let told = told(&backend, &harness, &run).await?;
+                return Err(format!("the run started: {told:?}"));
+            }
+        };
+        let code = openseat_types::error::ErrorCode::BackendRuntimeRefused;
+        expect("the refusal", refused.code, code)?;
+        if !refused.message.contains("deleted before it started") {
+            return Err(format!("the refusal: {refused}"));
+        }
+        let removed = backend.remove_volume(id).await;
+        removed.map_err(|e| format!("remove: {e}"))?;
+        Ok(format!(
+            "an image with a link in place of /mnt starts nothing with a volume: {refused}"
+        ))
+    })
+    .await;
+
+    checked("VOL-GROUP-NAME", &mut failed, async {
+        let (id, group) = new_volume(&backend).await?;
+        let spec = run_in(
+            &harness,
+            one,
+            Some(named),
+            &[(id, "a", false)],
+            "echo RAN $(id -G)",
+        );
+        let run = backend.start_run(spec).await;
+        let run = run.map_err(|e| format!("the run did not start: {e}"))?;
+        let (status, log) = told(&backend, &harness, &run).await?;
+        let refused = matches!(
+            status,
+            RunStatus::Ended {
+                exit_code: Some(126),
+                ..
+            }
+        );
+        if !refused || log.contains("RAN") {
+            return Err(format!("the program was started: {status:?}: {log}"));
+        }
+        backend
+            .remove_volume(id)
+            .await
+            .map_err(|e| format!("remove: {e}"))?;
+        Ok(format!(
+            "an image with a group named `{group}` starts nothing: {}",
+            log.trim()
+        ))
+    })
+    .await;
+
+    checked("VOL-DEADLINE", &mut failed, async {
+        let (id, _) = new_volume(&backend).await?;
+        let script = "echo before > /mnt/a/file; echo started; sleep 300";
+        let run = run_in(&harness, one, None, &[(id, "a", false)], script);
+        let run = backend.start_run(run).await;
+        let run = run.map_err(|e| format!("the run did not start: {e}"))?;
+        let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let at = Duration::from_secs(u64::try_from(boot.tv_sec).unwrap_or(0) + 5);
+        let set = backend
+            .move_run_deadline(&run, at, Duration::from_secs(5))
+            .await;
+        set.map_err(|e| format!("the deadline was not taken: {e}"))?;
+        let (status, log) = told(&backend, &harness, &run).await?;
+        let ended = matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::Deadline,
+                ..
+            }
+        );
+        if !ended {
+            return Err(format!("it ended {status:?}: {log}"));
+        }
+        let holds = backend.measure_volume(id).await;
+        let holds = holds.map_err(|e| format!("measure: {e}"))?;
+        expect("the files it left", holds.files, 1)?;
+        let removed = backend.remove_volume(id).await;
+        expect(
+            "the volume was removed",
+            removed.map_err(|e| format!("remove: {e}"))?,
+            true,
+        )?;
+        Ok(
+            "a run with a volume ended at its deadline, and the volume was free after it"
+                .to_owned(),
+        )
+    })
+    .await;
+
+    for space in [one, other] {
+        let _ = backend.remove_space(space).await;
+    }
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// [GX4] A host whose set-up is of version 1 (`OPENSEAT_PODMAN_UPGRADE` is
+/// `before`): apps run, a volume is refused, and the reason names the
+/// command. The instance is left running, its reference in the file that
+/// `OPENSEAT_PODMAN_UPGRADE_NOTE` names. After the set-up was run again
+/// (`after`) the same instance answers, and the host has volumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_up_of_before_volumes_is_raised_with_an_app_running() {
+    use openseat_exec::conformance::{http_get, wait_ready};
+    let (Some(real), Ok(step), Some(note)) = (
+        Real::read(),
+        std::env::var("OPENSEAT_PODMAN_UPGRADE"),
+        std::env::var_os("OPENSEAT_PODMAN_UPGRADE_NOTE"),
+    ) else {
+        eprintln!("skipped: OPENSEAT_PODMAN_UPGRADE is not set");
+        return;
+    };
+    let backend = real.backend();
+    let established = backend.establish().await;
+    established.expect("the backend is established");
+    let support = backend.volume_support().await;
+    let harness = real.harness();
+    let mut failed = Vec::new();
+    if step == "before" {
+        checked("VOL-UPGRADE-BEFORE", &mut failed, async {
+            let why = support.reason.clone().unwrap_or_default();
+            if support.volumes || !why.contains("containers setup --print") {
+                return Err(format!("the host has no volumes and says why: {support:?}"));
+            }
+            let refused = backend
+                .create_volume(VolumeId::new(), 1 << 20, false, None)
+                .await;
+            let code = refused.err().map(|e| e.code);
+            let wanted = Some(openseat_types::error::ErrorCode::VolumeUnsupported);
+            expect("the refusal", code, wanted)?;
+            let spec = harness.spec(&[]);
+            let space = spec.space_id;
+            let instance = backend.start(spec).await;
+            let instance = instance.map_err(|e| format!("an app does not start: {e}"))?;
+            wait_ready(&backend, &instance, Duration::from_secs(30)).await;
+            // What the Hub's store keeps of the space.
+            let uid = real.records.container_uid(space).await;
+            let uid = uid.ok().flatten().ok_or("the space has no id")?;
+            std::fs::write(&note, format!("{space} {uid} {}", instance.instance_id))
+                .map_err(|e| format!("the note: {e}"))?;
+            Ok(format!("an app runs, and a volume is refused: {why}"))
+        })
+        .await;
+    } else {
+        checked("VOL-UPGRADE-AFTER", &mut failed, async {
+            let left = std::fs::read_to_string(&note).map_err(|e| format!("the note: {e}"))?;
+            let [space, uid, id] = left.split(' ').collect::<Vec<_>>()[..] else {
+                return Err(format!("the note is not whole: {left}"));
+            };
+            let space: SpaceId = space.parse().map_err(|_| "the note's space")?;
+            real.records.add_space(space);
+            real.records.set_container_uid(&StoredUid {
+                space,
+                uid: uid.parse().map_err(|_| "the note's id")?,
+                releasing: false,
+            });
+            let listed = backend.list().await.map_err(|e| format!("list: {e}"))?;
+            let found = listed
+                .iter()
+                .find(|l| l.instance.instance_id.as_str() == id)
+                .ok_or_else(|| format!("the app of before is gone: {listed:?}"))?;
+            let answer = http_get(&backend, &found.instance, "/").await?;
+            expect("the app of before", answer.0, 200)?;
+            let (volume, _) = new_volume(&backend).await?;
+            let spec = run_in(
+                &harness,
+                SpaceId::new(),
+                None,
+                &[(volume, "a", false)],
+                "echo x > /mnt/a/file",
+            );
+            said(&backend, &harness, spec).await?;
+            let removed = backend.remove_volume(volume).await;
+            removed.map_err(|e| format!("remove: {e}"))?;
+            let stopped = backend.stop(&found.instance, Duration::from_secs(5)).await;
+            stopped.map_err(|e| format!("stop: {e}"))?;
+            Ok("the app of before the set-up still answered, and a run used a volume".to_owned())
+        })
+        .await;
+    }
+    assert!(failed.is_empty(), "failed: {failed:?}");
 }

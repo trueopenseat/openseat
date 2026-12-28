@@ -1218,7 +1218,10 @@ separate step that root runs only when it wants the backend
 version (`/etc/openseat/podman-setup`) changes: print the set-up again and
 run it; it keeps what is already right. Version 2 adds the directory of
 the volumes of galaxies. A host with version 1 goes on as before without
-volumes, and the Hub says so with the command that upgrades it. An older
+volumes, and the Hub says so with the command that upgrades it. For volumes,
+set `storage.volumes_dir` to a directory outside the Hub's data directory
+first, then print and run the set-up again. Apps that run go on, in the
+containers they have. An older
 release refuses a host with version 2; the way back is in
 [podman.md](./podman.md#volumes).
 

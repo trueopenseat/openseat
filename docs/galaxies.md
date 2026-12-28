@@ -316,7 +316,11 @@ needs the following:
     ([Quotas](#quotas)).
 *   `podman`: see [podman.md](./podman.md#volumes). A volume belongs to one
     `[[backends]]` entry of this kind, which `create` takes as `--backend`, and
-    only spaces on that entry mount it.
+    only spaces on that entry mount it; to any other the mount is refused with
+    `volume.backend_mismatch`. The operator sets `storage.volumes_dir` to a
+    directory outside the Hub's data directory, and runs the set-up of the
+    backend again when the host has version 1 of it. The groups come from
+    `volume_gids` of the entry, by default 61000 to 61999.
 *   `process`: `storage.measured_quotas = true`, because this kind enforces no
     quota. It is for testing only and separates nothing.
 *   `kubernetes` has no volumes.
@@ -411,6 +415,8 @@ openseat galaxy volume mount analytics shared ingest
 openseat galaxy volume mount analytics shared board --read-only
 openseat galaxy volume show analytics shared
 ```
+
+For spaces on `podman`, name the backend too: `--kind podman --backend pod`.
 
 Who holds `galaxy.volumes.manage` (`admin` and `owner`) makes a volume. To
 mount it in a space, one needs that and `space.settings.edit` in the space.

@@ -37,7 +37,10 @@ Two kinds of statements are on this page. Each says which it is.
 
 The set-up script itself, as the Hub prints it, has not yet been run on a
 real host. Until it has, every step below is a step that was tried by hand
-in the research runs, written down as a script.
+in the research runs, written down as a script. In a systemd in namespaces
+the printed script ran up to the check of the controllers and stopped there,
+as it must on a machine without them. With that check taken out it ran to
+its end, and a second time.
 
 ## Supported platforms
 
@@ -322,8 +325,8 @@ there, but may neither remove nor rename the Hub's, and cannot list it.
 ## Volumes
 
 Volumes are the persistent directories of galaxies. The backend makes them,
-mounts them into instances and runs, measures and removes them. It was tried
-against the fake Podman only, see [below](#what-was-not-tried).
+mounts them into instances and runs, measures and removes them. What was
+tried on a real Podman, and what was not, is [below](#what-was-not-tried).
 
 **What they need.** Version 2 of the set-up, and three settings that fit:
 
@@ -406,19 +409,22 @@ deployment names, at most eight, each at a path of one to four parts under
 `/mnt`. No part is `shim` or begins with `openseat`, as the names of the
 Hub's own directories in a container do:
 
-*   The container gets the group of each volume, and those groups only. When
-    it writes to one of them its umask is `0007`, so that the other apps of
-    the galaxy can read and change its files; else it is `0077` as before.
-    The container's own group stays the space's id.
+*   The container gets the group of each volume, and those groups only. The
+    container's own group stays the space's id.
+*   An app starts with the umask `0007`, with volumes or without. So the
+    other apps of the galaxy can read and change the files that it makes in a
+    volume. Outside volumes its files are for its own group, which no other
+    space has.
 *   A volume that is mounted read-only cannot be written, whatever the modes
     of its files say. The app can still open the pipes and connect to the
     sockets that others make in it, and lock its files.
 *   `/mnt` is a small read-only file system of the Hub's in a container with
     volumes, so what the image holds under `/mnt` is not seen there. An
     image that has its tools under `/mnt` does not work with volumes. Nor
-    does, as a rule, an image that has a link in place of `/mnt`: the
-    directory that the link names is hidden in place of `/mnt`, and the
-    volumes are in it.
+    does an image that has a link in place of `/mnt`: Podman mounts at the
+    place that the link names, the Hub sees another mount than it asked for,
+    and the start is refused with `backend.runtime_refused`. Without volumes
+    such an image works.
 *   The image's `/etc/group` can give a container no other group. Podman
     looks up a group by its name first, also when the name is a number: an
     image with a group *named* `61001` could turn the volume's group into
@@ -1833,23 +1839,33 @@ package as it was before the set-up (ZU1).
 
 ## What was not tried
 
-*   [Volumes](#volumes) on a real Podman. They were tried against the fake
-    Podman, which runs the shim's own code and the apps of the shared tests
-    as the test's user. Not shown by it: the ids and groups inside a
-    container, what Podman's inspect says of the groups, a mount that is
-    read-only, `/mnt` of the image hidden, an image with a group whose name
-    is a number, a network file system whose server is gone, and a hard
-    quota, with it the removal of a volume that is over its quota and holds
-    nothing but directories too deep to be removed in place: the refusal of
-    the moves was simulated.
+*   [Volumes](#volumes) on a host as it ships. They were tried on a real
+    Podman 4.9.3 with crun 1.14.1 on Ubuntu 24.04, x86_64, in a systemd that
+    ran in namespaces of a machine without cgroup v2 controllers. For that
+    run the check of the controllers was taken out of the printed set-up, the
+    limits for memory, CPU and processes and the setting of
+    `ping_group_range` out of the containers, and the metadata addresses of
+    IPv6 did not count, because that machine has no IPv6. Shown there: what
+    the section `VOLUMES` of `tests/research/podman-43f.sh` checks (`VOL-*`
+    lines): the ids and groups inside a container, what Podman's inspect says
+    of the groups, a mount that is read-only, `/mnt` of the image hidden, an
+    image with a link in place of `/mnt` or with a group whose name is a
+    number, a socket and a pipe, a deadline, and the way from version 1 to
+    version 2 with an app running. Through a whole Hub, jobs shared a volume,
+    and a volume of this backend was refused to a space on a `systemd`
+    backend. The section `VOLUMES` has not yet run with nothing taken out.
+*   Not shown for volumes on any host: applications with an environment that
+    is fetched (the FastAPI spaces of `e2e_volumes`), a hard quota on this
+    backend, a network file system whose server is gone, a volume with some
+    million files against the 300 seconds, and the removal of a volume that
+    is over its quota and holds nothing but directories too deep to be
+    removed in place: the refusal of the moves was simulated.
 *   Volumes with SELinux in enforcing mode. The Hub asks for no change of
     labels. A container may then use a volume only when the directory of the
     volumes has a label for the files of containers (`container_file_t`)
     without categories, for example with a rule of `semanage fcontext` and
     `restorecon`. Whether this is enough when the containers have different
     categories was not tried.
-*   Whether crun can make the directories of the volumes in `/mnt`, which
-    the Hub mounts read-only before them.
 
 *   Images and environments (piece 4.3-G) on a real Podman: the
     self-test, a build with `uv` through the relay and the proxy,
@@ -1907,7 +1923,7 @@ package as it was before the set-up (ZU1).
     sources of liveness and the cgroup paths Podman reports included.
     `scripts/podman-tests.sh` (and `tests/research/podman-43f.sh`) holds
     the checks that need a real one; neither has run yet.
-*   This script, as printed, on any host. The research script runs it
+*   This script, as printed, to its end on any host. The research script runs it
     (section Z, twice, and ZU), but has not yet been run since. Until
     the CI job `podman` of piece 4.3-F exists, the set-up runs only in
     the research job, not in `scripts/host-tests.sh`.
@@ -1924,6 +1940,9 @@ package as it was before the set-up (ZU1).
 *   The metadata addresses but AWS's and the link-local ones: no runner
     of another provider.
 *   A real reboot of a host with the backend.
+*   A host whose kernel has no IPv6, with `network = "allow"`: the probe of
+    the allowed network cannot judge the metadata addresses of IPv6 there
+    (`EAFNOSUPPORT`), and the Hub refuses `allow`.
 *   IPv6 address rules; a firewall; a real local network.
 *   SELinux; Debian 13 and Podman 5; hosts of the RHEL family.
 *   `hidepid` on `/proc`.

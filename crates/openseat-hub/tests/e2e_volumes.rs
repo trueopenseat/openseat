@@ -9,7 +9,8 @@
 //! and the tests also ask for what only that kind promises: the mount below
 //! `/mnt`, read-only for who mounts it so, and closed to every other space.
 //!
-//! It does not run on `podman` yet.
+//! With `OPENSEAT_TEST_BACKEND=podman` (`scripts/podman-tests.sh NEUTRAL`)
+//! each space has containers of its own, and the tests ask for the same.
 //!
 //! What needs root, such as a hard quota and the start after a reboot, is in
 //! `host_systemd.rs` of `openseat-helper`.
@@ -20,6 +21,7 @@
 mod common;
 
 use common::{ADMIN_PASSWORD, Hub, Ran, TestBackend, test_backend};
+use openseat_types::config::{BackendConfig, BackendKind};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -73,9 +75,36 @@ fn on_systemd() -> bool {
     test_backend() == TestBackend::Systemd
 }
 
+/// Whether the kind keeps the spaces apart: each is a user of its own, and
+/// a volume is a mount below `/mnt`.
+fn confined() -> bool {
+    test_backend() != TestBackend::Process
+}
+
 /// The kind of the backend, as `openseat galaxy volume create` takes it.
 fn kind() -> &'static str {
-    if on_systemd() { "systemd" } else { "process" }
+    match test_backend() {
+        TestBackend::Process => "process",
+        TestBackend::Systemd => "systemd",
+        TestBackend::Podman => "podman",
+    }
+}
+
+/// The name of the entry of the kind `podman`, whose volumes are its own.
+fn podman_entry() -> String {
+    let of_podman = |b: &BackendConfig| b.kind == BackendKind::Podman;
+    let mut backends = common::host_config().backends.into_iter();
+    let entry = backends.find(of_podman);
+    entry.expect("an entry of the kind `podman`").name
+}
+
+/// The directory of this kind's volumes on the host.
+fn kept_in() -> PathBuf {
+    let volumes = common::host_config().volumes_dir().join(kind());
+    match test_backend() {
+        TestBackend::Podman => volumes.join(podman_entry()),
+        _ => volumes,
+    }
 }
 
 /// A started Hub with volumes whose quota is only measured, and its
@@ -87,8 +116,13 @@ struct World {
 impl World {
     fn new() -> World {
         let mut hub = Hub::new();
-        let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
-        config.push_str("\n[storage]\nmeasured_quotas = true\n");
+        let config = std::fs::read_to_string(hub.config_path()).unwrap();
+        // The configuration of a `podman` host names its volumes' directory.
+        let mut table: toml::Table = config.parse().unwrap();
+        let storage = table.entry("storage").or_insert(toml::Table::new().into());
+        let storage = storage.as_table_mut().unwrap();
+        storage.insert("measured_quotas".into(), true.into());
+        let mut config = toml::to_string(&table).unwrap();
         if on_systemd() {
             let [first, last] = common::host_config()
                 .isolation
@@ -134,8 +168,12 @@ impl World {
     fn galaxy(&self, name: &str) {
         self.done(&format!("galaxy create {name} --owner admin"));
         self.done(&format!("admin galaxies bounds {name} --volume-quota 1GiB"));
+        let backend = match test_backend() {
+            TestBackend::Podman => format!(" --backend {}", podman_entry()),
+            _ => String::new(),
+        };
         self.done(&format!(
-            "galaxy volume create {name} shared --size 50MiB --kind {}",
+            "galaxy volume create {name} shared --size 50MiB --kind {}{backend}",
             kind()
         ));
     }
@@ -260,7 +298,7 @@ print(db.execute("SELECT name FROM facts").fetchall())
         "cd \"$OPENSEAT_VOLUME_SHARED\" && stat -c '%n %a' rows private sub/file",
     );
     assert!(modes.contains("rows 640\nprivate 600\n"), "{modes}");
-    if on_systemd() {
+    if confined() {
         let user = world.ask("board", "id -u");
         assert!(written.contains("place /mnt/shared user "), "{written}");
         assert!(
@@ -304,7 +342,7 @@ print(db.execute("SELECT name FROM facts").fetchall())
     }
     let shown = world.data("galaxy volume show analytics shared --measure");
     // Only a kind that gives volumes a group can say what is outside it.
-    let unshared = u64::from(on_systemd());
+    let unshared = u64::from(confined());
     assert_eq!(shown["unshared_files"], unshared, "{shown}");
 
     std::fs::write(board.join("main.py"), format!("{PROBE}\n# again\n")).unwrap();
@@ -314,7 +352,7 @@ print(db.execute("SELECT name FROM facts").fetchall())
     reads("rolled back");
 }
 
-/// Two spaces, so on `systemd` two users, change one file by its group once
+/// Two spaces, so two users where the kind has them, change one file by its group once
 /// the owner of the volume says that several write.
 #[test]
 fn two_spaces_change_one_file() {
@@ -337,7 +375,7 @@ fn two_spaces_change_one_file() {
     assert_eq!(add("left"), "left\n");
     assert_eq!(add("right"), "left\nright\n");
     assert_eq!(add("left"), "left\nright\nleft\n");
-    if on_systemd() {
+    if confined() {
         assert_ne!(world.ask("left", "id -u"), world.ask("right", "id -u"));
     }
 }
@@ -439,7 +477,7 @@ fn another_space_cannot_reach_the_volume() {
     }
     let listed = world.ask("sales", "ls -A \"$OPENSEAT_VOLUME_SHARED\"");
     assert_eq!(listed, "", "the volume of finance is another one");
-    if !on_systemd() {
+    if !confined() {
         // `process` keeps nothing apart (DL-23): the variable is all it has.
         return;
     }
@@ -447,8 +485,7 @@ fn another_space_cannot_reach_the_volume() {
         .as_str()
         .unwrap()
         .to_owned();
-    let data = common::host_config().server.data_dir;
-    let there = data.join("volumes/systemd").join(id);
+    let there = kept_in().join(id);
     const FIND: &str = "find / -path /proc -prune -o -name marker-of-analytics -print 2>/dev/null";
     let seen = world.ask("holder", FIND);
     assert_eq!(seen, "/mnt/shared/marker-of-analytics\n", "it can be found");
@@ -487,9 +524,82 @@ fn another_space_cannot_reach_the_volume() {
     }
 }
 
+/// One job writes, another reads, and a third, which mounts nothing, finds
+/// nothing. Jobs of bash only, so nothing is fetched from a package index.
+#[test]
+fn one_job_writes_and_another_reads() {
+    let world = World::new();
+    world.galaxy("analytics");
+    const WRITE: &str = "set -eu\ncd \"$OPENSEAT_VOLUME_SHARED\"\necho rows > rows\n\
+                         echo \"writer $(id -u) $(stat -c %a rows)\"\necho \"of $(stat -c %g .)\"\n";
+    const READ: &str = "set -eu\ncat \"$OPENSEAT_VOLUME_SHARED/rows\"\necho \"reader $(id -u)\"\n\
+                        touch \"$OPENSEAT_VOLUME_SHARED/new\" || echo refused\n";
+    world.job("ingest", Some("analytics"), WRITE);
+    world.job("board", Some("analytics"), READ);
+    let id = world.data("galaxy volume show analytics shared")["id"].clone();
+    let there = kept_in().join(id.as_str().unwrap());
+    let plain = format!(
+        "env | grep ^OPENSEAT_VOLUME; ls -A /mnt 2>&1; echo \"groups $(id -G)\"\n\
+         cat '{0}/rows' 2>&1; ls '{0}' 2>&1\n\
+         cat /proc/[0-9]*/root/mnt/shared/rows 2>/dev/null\n\
+         find / -path /proc -prune -o -name rows -print 2>/dev/null; echo tried\n",
+        there.display()
+    );
+    world.job("plain", Some("analytics"), &plain);
+    world.done("galaxy volume mount analytics shared ingest");
+    world.done("galaxy volume mount analytics shared board --read-only");
+    let wrote = world.run_job("ingest");
+    let read = world.run_job("board");
+    assert!(read.contains("rows\n"), "{read}");
+    if !confined() {
+        return;
+    }
+    assert!(read.contains("Read-only file system"), "{read}");
+    assert!(read.contains("refused\n"), "{read}");
+    // A file that a program makes is for the volume's group.
+    assert!(wrote.contains(" 660\n"), "{wrote}");
+    let user = |said: &str, who: &str| {
+        let line = said.lines().find_map(|l| l.split_once(who));
+        let id = line.and_then(|(_, rest)| rest.split_whitespace().next());
+        id.unwrap_or_else(|| panic!("no `{who}`: {said}"))
+            .to_owned()
+    };
+    assert_ne!(user(&wrote, "writer "), user(&read, "reader "));
+    let found = world.run_job("plain");
+    assert!(found.contains("tried\n"), "{found}");
+    for of_the_volume in ["OPENSEAT_VOLUME", "/rows\n", "\nrows\n", "shared\n"] {
+        // The path that was tried is in the refusals only.
+        let seen = found.lines().filter(|line| !line.contains("No such file"));
+        let seen: String = seen.map(|line| format!("\n{line}\n")).collect();
+        assert!(!seen.contains(of_the_volume), "{of_the_volume}: {found}");
+    }
+    let groups = found.lines().find_map(|l| l.split_once("groups "));
+    let (_, groups) = groups.unwrap_or_else(|| panic!("no groups: {found}"));
+    let group = user(&wrote, "of ");
+    assert!(!groups.split(' ').any(|have| have == group), "{found}");
+}
+
+/// The same for a job alone, which needs nothing from a package index.
+#[test]
+fn a_job_cannot_change_the_project_of_its_files() {
+    let world = World::new();
+    world.galaxy("analytics");
+    let script = format!("python3 - <<'PY'\n{PROJECT}\nPY\n");
+    world.job("ingest", Some("analytics"), &script);
+    world.done("galaxy volume mount analytics shared ingest");
+    let said = world.run_job("ingest");
+    for call in ["fssetxattr", "setflags", "file_setattr"] {
+        // That the calls were made is seen; nothing is refused on `process`.
+        assert_eq!(said.matches(&format!("{call} ")).count(), 2, "{said}");
+        let done = said.matches(&format!("{call} done")).count();
+        assert!(!confined() || done == 0, "{call}: {said}");
+    }
+}
+
 /// GX-29: no program of a space changes the project of its files, which is
 /// what a hard quota counts by: not the application, not its child, and not
-/// a run. The filter answers, whether the file system has projects or not.
+/// a run. On `systemd` the filter answers, on `podman` the kernel, whether
+/// the file system has projects or not.
 #[test]
 fn a_program_cannot_change_the_project_of_its_files() {
     let world = World::new();
@@ -517,10 +627,20 @@ fn a_program_cannot_change_the_project_of_its_files() {
         ),
     );
     let run = world.run_job("ingest");
-    if !on_systemd() {
+    if !confined() {
         // Nothing is refused on `process`; that the calls were made is seen.
         for said in [application.as_str().unwrap(), &child, &run] {
             assert_eq!(said.matches("fssetxattr ").count(), 2, "{said}");
+        }
+        return;
+    }
+    if test_backend() == TestBackend::Podman {
+        // The kernel lets nobody in another user namespace than the host's
+        // change a project, and the filter does not know `file_setattr`.
+        for said in [application.as_str().unwrap(), &child, &run] {
+            assert_eq!(said.matches("fssetxattr 22\n").count(), 2, "EINVAL: {said}");
+            assert_eq!(said.matches("file_setattr ").count(), 2, "{said}");
+            assert!(!said.contains("file_setattr done"), "{said}");
         }
         return;
     }
