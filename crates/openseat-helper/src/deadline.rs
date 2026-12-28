@@ -10,6 +10,15 @@
 //! arms the timer the research made, on the clock that stops in a
 //! suspension. A suspension while the timer is armed is what the trial
 //! decides; this function does not.
+//!
+//! systemd takes no absolute time on that clock, only a time after an event.
+//! `OnBootSec=` would do on a host, where the clock starts at zero; in a
+//! container systemd counts it from its own start, and the timer would come
+//! late by as long as the host had been up by then. So the time is given
+//! after systemd's own start (`OnStartupSec=`), which systemd itself names on
+//! the same clock, on a host and in a container alike. After each arming
+//! systemd is asked when the timer will elapse, and a timer with another time
+//! than the one asked for is an error ([`check_armed`]).
 
 use openseat_types::paths::Prefix;
 use std::collections::BTreeMap;
@@ -100,7 +109,10 @@ pub fn unit_kind(prefix: &Prefix, name: &str) -> Option<UnitKind> {
 /// these arguments, when it chooses another mechanism.
 pub struct TimerPlan {
     pub unit: String,
-    pub on_boot_secs: u64,
+    /// When it is to elapse, on the timer's clock.
+    pub at: Duration,
+    /// The same, counted from the start of the service manager.
+    pub after_start: Duration,
     pub service: String,
     /// What the timer starts: the helper's program `deadline` (C101), which
     /// makes the mark beside a run's result and then stops the unit.
@@ -130,14 +142,17 @@ pub fn deadline_program(
 
 pub fn timer_plan(
     service: &str,
+    manager_start: Duration,
     timer_now: Duration,
     left: Duration,
     generation: u64,
     program: Vec<String>,
 ) -> TimerPlan {
+    let at = Duration::from_secs(on_timer_clock(timer_now, left));
     TimerPlan {
         unit: timer_unit(service, generation),
-        on_boot_secs: on_timer_clock(timer_now, left),
+        at,
+        after_start: at.saturating_sub(manager_start),
         service: service.to_owned(),
         program,
     }
@@ -152,13 +167,103 @@ pub fn systemd_run_args(plan: &TimerPlan) -> Vec<String> {
     let mut args = vec![
         "--collect".to_owned(),
         format!("--unit={}", plan.unit),
-        format!("--on-boot={}s", plan.on_boot_secs),
+        format!("--on-startup={}us", plan.after_start.as_micros()),
         "--timer-property=AccuracySec=100ms".to_owned(),
         format!("--timer-property=BindsTo={}", plan.service),
         format!("--timer-property=After={}", plan.service),
     ];
     args.extend(plan.program.iter().cloned());
     args
+}
+
+/// What the service manager says of a timer that was started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Armed {
+    /// It waits, and elapses at this time on the timer's clock.
+    At(Duration),
+    /// It does not wait: it elapsed, or it is not there.
+    NotWaiting(String),
+}
+
+/// How much later than asked a timer may elapse.
+const LATE_LIMIT: Duration = Duration::from_secs(1);
+
+/// Whether the timer of `plan` is armed as it was asked to be, `now` being
+/// the timer's clock after systemd was asked. One that no longer waits is
+/// right only if its time has come: it did its work.
+pub fn check_armed(plan: &TimerPlan, now: Duration, armed: &Armed) -> Result<(), String> {
+    match armed {
+        Armed::At(at) if *at >= plan.at && *at <= plan.at.saturating_add(LATE_LIMIT) => Ok(()),
+        Armed::At(at) => Err(format!(
+            "systemd would let the timer `{}` elapse at {} s on its clock, not at {} s as it was \
+             asked to",
+            plan.unit,
+            at.as_secs_f64(),
+            plan.at.as_secs_f64()
+        )),
+        Armed::NotWaiting(_) if now >= plan.at => Ok(()),
+        Armed::NotWaiting(state) => Err(format!(
+            "the timer `{}` is not waiting ({state})",
+            plan.unit
+        )),
+    }
+}
+
+/// Reads a time as `systemctl show` prints it: microseconds as a number, or
+/// a span such as `22h 58min 27.000345s`. Nothing for zero and `infinity`,
+/// which say that there is no time, and for anything else.
+pub fn read_span(text: &str) -> Option<Duration> {
+    let micros = |number: &str, unit: u64| -> Option<u64> {
+        let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if whole.is_empty() || !digits(whole) || !digits(part) || part.len() > 6 {
+            return None;
+        }
+        let part: u64 = format!("{part:0<6}").parse().ok()?;
+        whole
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(unit)?
+            .checked_add(part.checked_mul(unit)? / 1_000_000)
+    };
+    let mut total = 0u64;
+    for word in text.split_whitespace() {
+        let end = word
+            .find(|c: char| c.is_ascii_alphabetic())
+            .unwrap_or(word.len());
+        let (number, unit) = word.split_at(end);
+        // As systemd prints them; a month and a year are parts of 365.25 days.
+        let unit = match unit {
+            "" | "us" => 1,
+            "ms" => 1_000,
+            "s" => 1_000_000,
+            "min" => 60_000_000,
+            "h" => 3_600_000_000,
+            "d" => 86_400_000_000,
+            "w" => 604_800_000_000,
+            "month" => 2_629_800_000_000,
+            "y" => 31_557_600_000_000,
+            _ => return None,
+        };
+        total = total.checked_add(micros(number, unit)?)?;
+    }
+    (total > 0).then(|| Duration::from_micros(total))
+}
+
+/// What `systemctl show` printed of a timer's `ActiveState` and
+/// `NextElapseUSecMonotonic`.
+fn read_armed(text: &str) -> Armed {
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or("")
+            .trim()
+    };
+    let (state, next) = (value("ActiveState"), value("NextElapseUSecMonotonic"));
+    match read_span(next) {
+        Some(at) if state == "active" => Armed::At(at),
+        _ => Armed::NotWaiting(format!("state `{state}`, next `{next}`")),
+    }
 }
 
 /// What [`arm_deadline`] needs from the service manager.
@@ -172,8 +277,15 @@ pub trait TimerHost: Send + Sync {
     }
     /// A new number for this service's next timer.
     fn generation(&self, service: &str) -> u64;
-    /// Starts the timer and returns once it is active.
+    /// When the service manager started, on the timer's clock.
+    fn manager_start(&self, budget: &Budget) -> Result<Duration, String>;
+    /// Starts the timer.
     fn start_timer(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String>;
+    /// What the service manager says of the timer.
+    fn armed(&self, plan: &TimerPlan, budget: &Budget) -> Result<Armed, String>;
+    /// Stops the timer of an arming that failed, as far as it can be done in
+    /// a moment.
+    fn discard(&self, unit: &str);
     /// Stops every timer of `service` that is older than `keep` (its
     /// generation is lower), leaving `keep` and any newer one.
     fn stop_earlier(&self, service: &str, keep: &str, budget: &Budget) -> Result<(), String>;
@@ -287,16 +399,28 @@ pub fn arm_deadline_waiting(
     let budget = Budget::new(budget);
     let wait = wait.min(budget.left());
     let _one_at_a_time = UnitLock::take(service, wait)?;
+    let manager_start = host.manager_start(&budget).map_err(ArmError::Failed)?;
     let now_ms = u64::try_from(host.boot_now().as_millis()).unwrap_or(u64::MAX);
     let left = time_left(deadline_ms, now_ms);
     let plan = timer_plan(
         service,
+        manager_start,
         host.timer_now(),
         left,
         host.generation(service),
         program,
     );
-    host.start_timer(&plan, &budget)
+    let started = host
+        .start_timer(&plan, &budget)
+        .and_then(|()| host.armed(&plan, &budget))
+        .and_then(|armed| check_armed(&plan, host.timer_now(), &armed));
+    if started.is_err() {
+        // A command that was killed may have left the timer behind, and one
+        // with a wrong time is there: a newer timer than the one that stands
+        // would take its place at the next arming. The earlier one stands.
+        host.discard(&plan.unit);
+    }
+    started
         .and_then(|()| host.stop_earlier(service, &plan.unit, &budget))
         .map_err(ArmError::Failed)
 }
@@ -477,33 +601,15 @@ pub fn run_limited(
 pub struct SystemdTimers;
 
 impl SystemdTimers {
-    fn start_and_check(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String> {
-        let (status, _) = run_limited(
-            Command::new("systemd-run").args(systemd_run_args(plan)),
+    fn show(what: &[&str], budget: &Budget) -> Result<String, String> {
+        let (status, shown) = run_limited(
+            Command::new("systemctl").arg("show").args(what),
             budget.cap(COMMAND_LIMIT)?,
         )?;
         if !status.success() {
-            return Err(format!("systemd-run did not arm the timer `{}`", plan.unit));
+            return Err("systemd did not answer `systemctl show`".to_owned());
         }
-        let (_, shown) = run_limited(
-            Command::new("systemctl").args([
-                "show",
-                "--property=ActiveState",
-                "--value",
-                &plan.unit,
-            ]),
-            budget.cap(COMMAND_LIMIT)?,
-        )?;
-        let state = String::from_utf8_lossy(&shown);
-        if state.trim() == "active" {
-            Ok(())
-        } else {
-            Err(format!(
-                "the timer `{}` is not active ({})",
-                plan.unit,
-                state.trim()
-            ))
-        }
+        Ok(String::from_utf8_lossy(&shown).into_owned())
     }
 }
 
@@ -516,18 +622,44 @@ impl TimerHost for SystemdTimers {
         next_generation(monotonic_now(), &LAST_GENERATION)
     }
 
+    fn manager_start(&self, budget: &Budget) -> Result<Duration, String> {
+        let shown = Self::show(
+            &["--property=UserspaceTimestampMonotonic", "--value"],
+            budget,
+        )?;
+        read_span(&shown)
+            .ok_or_else(|| format!("systemd does not say when it started (`{}`)", shown.trim()))
+    }
+
     fn start_timer(&self, plan: &TimerPlan, budget: &Budget) -> Result<(), String> {
-        let started = self.start_and_check(plan, budget);
-        if started.is_err() {
-            // A command that was killed may have left the timer behind,
-            // and a newer timer than the one that stands would fire in its
-            // place: stop it, as far as it can be done in a moment.
-            let _ = run_limited(
-                Command::new("systemctl").args(["stop", &plan.unit]),
-                CLEANUP_LIMIT,
-            );
+        let (status, _) = run_limited(
+            Command::new("systemd-run").args(systemd_run_args(plan)),
+            budget.cap(COMMAND_LIMIT)?,
+        )?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("systemd-run did not arm the timer `{}`", plan.unit))
         }
-        started
+    }
+
+    fn armed(&self, plan: &TimerPlan, budget: &Budget) -> Result<Armed, String> {
+        let shown = Self::show(
+            &[
+                "--property=ActiveState",
+                "--property=NextElapseUSecMonotonic",
+                &plan.unit,
+            ],
+            budget,
+        )?;
+        Ok(read_armed(&shown))
+    }
+
+    fn discard(&self, unit: &str) {
+        let _ = run_limited(
+            Command::new("systemctl").args(["stop", unit]),
+            CLEANUP_LIMIT,
+        );
     }
 
     fn stop_earlier(&self, service: &str, keep: &str, budget: &Budget) -> Result<(), String> {
@@ -621,10 +753,16 @@ fn clock(id: rustix::time::ClockId) -> Duration {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
     struct Fake {
         now: Duration,
+        /// When its systemd started, and what it adds to a time asked for.
+        manager_start: Duration,
+        wrong_by: Duration,
         started: std::sync::Mutex<Vec<String>>,
+        elapses: std::sync::Mutex<Duration>,
         stopped: std::sync::Mutex<Vec<String>>,
+        discarded: std::sync::Mutex<Vec<String>>,
     }
 
     impl TimerHost for Fake {
@@ -637,9 +775,20 @@ mod tests {
         fn generation(&self, _service: &str) -> u64 {
             7
         }
+        fn manager_start(&self, _budget: &Budget) -> Result<Duration, String> {
+            Ok(self.manager_start)
+        }
+        /// As systemd does with `OnStartupSec=`: its own start and the time.
         fn start_timer(&self, plan: &TimerPlan, _budget: &Budget) -> Result<(), String> {
             self.started.lock().unwrap().push(plan.unit.clone());
+            *self.elapses.lock().unwrap() = self.manager_start + plan.after_start + self.wrong_by;
             Ok(())
+        }
+        fn armed(&self, _plan: &TimerPlan, _budget: &Budget) -> Result<Armed, String> {
+            Ok(Armed::At(*self.elapses.lock().unwrap()))
+        }
+        fn discard(&self, unit: &str) {
+            self.discarded.lock().unwrap().push(unit.to_owned());
         }
         fn stop_earlier(&self, _service: &str, keep: &str, _budget: &Budget) -> Result<(), String> {
             self.stopped.lock().unwrap().push(keep.to_owned());
@@ -673,15 +822,16 @@ mod tests {
         );
         let plan = timer_plan(
             "openseat-r-1.service",
+            Duration::from_micros(7_000_001),
             now,
             Duration::from_secs(30),
             7,
             program,
         );
         assert_eq!(plan.unit, "dl-openseat-r-1-7.timer");
-        assert_eq!(plan.on_boot_secs, 130);
+        assert_eq!(plan.at, Duration::from_secs(130));
         let args = systemd_run_args(&plan);
-        assert!(args.iter().any(|a| a == "--on-boot=130s"));
+        assert!(args.iter().any(|a| a == "--on-startup=122999999us"));
         // The program makes the mark and stops the unit; nothing else
         // stops it first.
         assert!(!args.iter().any(|a| a.contains("Conflicts")));
@@ -721,8 +871,7 @@ mod tests {
     fn arming_starts_the_new_timer_before_it_stops_the_earlier_ones() {
         let host = Fake {
             now: Duration::from_secs(10),
-            started: std::sync::Mutex::new(Vec::new()),
-            stopped: std::sync::Mutex::new(Vec::new()),
+            ..Fake::default()
         };
         arm_deadline(
             &host,
@@ -735,6 +884,110 @@ mod tests {
         let stopped = host.stopped.lock().unwrap().clone();
         assert_eq!(started, vec!["dl-openseat-i-1-7.timer".to_owned()]);
         assert_eq!(stopped, started);
+    }
+
+    /// In a container systemd starts long after the clock did.
+    #[test]
+    fn a_timer_elapses_at_the_deadline_wherever_systemd_started() {
+        for manager_start in [
+            Duration::from_micros(3),
+            Duration::from_micros(82_277_788_561),
+        ] {
+            let host = Fake {
+                now: Duration::from_secs(82_600),
+                manager_start,
+                ..Fake::default()
+            };
+            arm_deadline(&host, "openseat-i-2.service", 82_612_000, vec![]).unwrap();
+            assert_eq!(*host.elapses.lock().unwrap(), Duration::from_secs(82_612));
+            assert_eq!(host.stopped.lock().unwrap().len(), 1);
+            assert!(host.discarded.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A timer that systemd would let elapse at another time is taken away
+    /// again, the arming fails, and the earlier timer stands.
+    #[test]
+    fn a_timer_with_another_time_than_asked_is_an_error_and_the_earlier_one_stands() {
+        let host = Fake {
+            now: Duration::from_secs(82_600),
+            wrong_by: Duration::from_secs(82_277),
+            ..Fake::default()
+        };
+        let failed = arm_deadline(&host, "openseat-i-3.service", 82_612_000, vec![]).unwrap_err();
+        assert!(failed.to_string().contains("164889 s"), "{failed}");
+        assert!(host.stopped.lock().unwrap().is_empty());
+        assert_eq!(
+            *host.discarded.lock().unwrap(),
+            *host.started.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_timer_is_armed_right_when_it_elapses_in_the_second_asked_for_or_has() {
+        let plan = timer_plan(
+            "openseat-r-1.service",
+            Duration::ZERO,
+            Duration::from_secs(100),
+            Duration::from_secs(30),
+            7,
+            vec![],
+        );
+        let at = |ms: u64| Armed::At(Duration::from_millis(ms));
+        let gone = Armed::NotWaiting("state `inactive`".to_owned());
+        let now = Duration::from_secs(100);
+        assert!(check_armed(&plan, now, &at(130_000)).is_ok());
+        assert!(check_armed(&plan, now, &at(131_000)).is_ok());
+        assert!(check_armed(&plan, now, &at(129_999)).is_err(), "early");
+        assert!(check_armed(&plan, now, &at(131_001)).is_err(), "late");
+        assert!(check_armed(&plan, Duration::from_millis(129_999), &gone).is_err());
+        assert!(check_armed(&plan, Duration::from_secs(130), &gone).is_ok());
+    }
+
+    #[test]
+    fn the_times_systemctl_prints_are_read() {
+        for (text, micros) in [
+            ("82277788561\n", 82_277_788_561),
+            ("22h 58min 27.000345s", 82_707_000_345),
+            (
+                "1month 2w 3d 1min",
+                2_629_800_000_000 + 1_209_600_000_000 + 259_260_000_000,
+            ),
+            ("1y", 31_557_600_000_000),
+            ("5.02s", 5_020_000),
+            ("12ms", 12_000),
+            ("1.5ms", 1_500),
+            ("7us", 7),
+        ] {
+            assert_eq!(
+                read_span(text),
+                Some(Duration::from_micros(micros)),
+                "{text}"
+            );
+        }
+        for nothing in [
+            "",
+            "0",
+            "infinity",
+            "[not set]",
+            "-3s",
+            "5 parsecs",
+            "1.s2",
+            ".5s",
+        ] {
+            assert_eq!(read_span(nothing), None, "{nothing}");
+        }
+        assert_eq!(
+            read_armed("NextElapseUSecMonotonic=2min\nActiveState=active\n"),
+            Armed::At(Duration::from_secs(120))
+        );
+        for not in [
+            "NextElapseUSecMonotonic=infinity\nActiveState=active\n",
+            "NextElapseUSecMonotonic=2min\nActiveState=inactive\n",
+            "",
+        ] {
+            assert!(matches!(read_armed(not), Armed::NotWaiting(_)), "{not}");
+        }
     }
 
     #[test]
@@ -857,8 +1110,7 @@ mod tests {
     fn the_locks_of_units_are_not_kept_after_their_armings() {
         let host = Fake {
             now: Duration::from_secs(5),
-            started: Default::default(),
-            stopped: Default::default(),
+            ..Fake::default()
         };
         for n in 0..50 {
             arm_deadline(&host, &format!("openseat-r-9-{n}.service"), 0, vec![]).unwrap();
