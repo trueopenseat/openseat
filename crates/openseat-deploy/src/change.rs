@@ -484,7 +484,12 @@ impl<S: Store + 'static> Deployer<S> {
                 let number = self.changing_mounts(space.id);
                 if let Some(spec) = self.wanted_spec(space.id).await? {
                     let startup = spec.settings.startup_timeout.as_std();
-                    let handle = inner.dispatcher.set_spec(space.id, spec, Gate::ReadyFirst);
+                    let gate = if self.users_have_other_volumes(space.id, &spec).await? {
+                        Gate::Force
+                    } else {
+                        Gate::ReadyFirst
+                    };
+                    let handle = inner.dispatcher.set_spec(space.id, spec, gate);
                     self.rollout(space.id, handle, startup).await?;
                 }
                 if let Some(number) = number {
