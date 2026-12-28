@@ -262,11 +262,7 @@ pub fn table() -> &'static [Row] {
             Need::Galaxy(Perm::GalaxyMembersManage),
             Dash::Review
         ),
-        row!(
-            t_galaxies::EVENTS,
-            Need::Galaxy(Perm::GalaxyEventsRead),
-            Dash::Read
-        ),
+        row!(t_galaxies::EVENTS, Need::Galaxy(Perm::GalaxyEventsRead), Dash::Read, also: &[Perm::ServerStatusRead]),
         row!(
             t_galaxies::PUT_BOUNDS,
             Need::Server(Perm::ServerGalaxiesManage),
@@ -305,26 +301,10 @@ pub fn table() -> &'static [Row] {
         row!(t_galaxies::VOLUME, Need::Galaxy(Perm::GalaxyOpen), Dash::Read, cases: &[Case::beside(MEASURE_NOW, Need::Galaxy(Perm::GalaxyVolumesManage))], also: &[Perm::ServerStatusRead]),
         row!(t_galaxies::CREATE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(t_galaxies::UPDATE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
-        row!(
-            t_galaxies::DELETE_VOLUME,
-            Need::Galaxy(Perm::GalaxyVolumesManage),
-            Dash::Review
-        ),
-        row!(
-            t_galaxies::RESTORE_VOLUME,
-            Need::Server(Perm::ServerGalaxiesManage),
-            Dash::Review
-        ),
-        row!(
-            t_galaxies::PUT_MOUNT,
-            Need::GalaxySpace(Perm::GalaxyVolumesManage, Perm::SpaceSettingsEdit),
-            Dash::Review
-        ),
-        row!(
-            t_galaxies::DELETE_MOUNT,
-            Need::GalaxySpace(Perm::GalaxyVolumesManage, Perm::SpaceSettingsEdit),
-            Dash::Review
-        ),
+        row!(t_galaxies::DELETE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::RESTORE_VOLUME, Need::Server(Perm::ServerGalaxiesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::PUT_MOUNT, Need::GalaxySpace(Perm::GalaxyVolumesManage, Perm::SpaceSettingsEdit), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::DELETE_MOUNT, Need::GalaxySpace(Perm::GalaxyVolumesManage, Perm::SpaceSettingsEdit), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(t_mail::ME, Need::Account(Perm::AccountEdit), Dash::Review),
         row!(
             t_integrations::DISCONNECT_MINE,
@@ -1082,9 +1062,14 @@ mod tests {
                 types::spaces::GET,
                 &[SpaceSettingsRead, SpaceLogsRead, ServerStatusRead],
             ),
+            (types::galaxies::EVENTS, &[ServerStatusRead]),
             (types::galaxies::VOLUME, &[ServerStatusRead]),
             (types::galaxies::CREATE_VOLUME, &[ServerStatusRead]),
             (types::galaxies::UPDATE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::DELETE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::RESTORE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::PUT_MOUNT, &[ServerStatusRead]),
+            (types::galaxies::DELETE_MOUNT, &[ServerStatusRead]),
             (types::spaces::CREATE, &[ServerStatusRead]),
             (
                 types::spaces::UPDATE,

@@ -8910,6 +8910,59 @@ fn a_mount_at_a_name_that_is_kept_asks_for_a_path() {
     assert!(!flat(&ran.stderr).contains(advice), "{ran:#?}");
 }
 
+/// The answer to a creation was lost, and the volume is being removed: it was
+/// not made.
+#[test]
+fn a_volume_that_is_removed_after_a_lost_answer_was_not_made() {
+    let removing = volume_with("removing", serde_json::json!({}));
+    let mock = volume_mock(None, vec![Some(removing)], |_| {
+        error(ErrorCode::InstanceLost, "the backend went away")
+    });
+    let line = [
+        "create",
+        "analytics",
+        "shared",
+        "--size",
+        "1GiB",
+        "--kind",
+        "process",
+    ];
+    let ran = volume(&mock, &line, "").expect(1);
+    let said = flat(&ran.stderr);
+    assert!(said.contains("volume `shared` was not made"), "{ran:#?}");
+    assert!(said.contains("volume.create_failed"), "{ran:#?}");
+    assert!(!said.contains("Do not create it again"), "{ran:#?}");
+}
+
+/// A Hub of the release that has galaxies and no volumes.
+#[test]
+fn a_hub_without_volumes_is_said() {
+    let mock = Mock::start(|r| {
+        let list = serde_json::json!({"items": [], "next": null});
+        r.is("GET", "/api/v1/galaxies")
+            .then(|| json(200, &list))
+            .flatten()
+    });
+    let create = [
+        "create",
+        "analytics",
+        "shared",
+        "--size",
+        "1GiB",
+        "--kind",
+        "process",
+    ];
+    for line in [
+        &["list", "analytics"][..],
+        &["show", "analytics", "shared"],
+        &create,
+        &["mount", "analytics", "shared", "demo"],
+    ] {
+        let ran = volume(&mock, line, "").expect(1);
+        assert!(flat(&ran.stderr).contains("has no volumes"), "{ran:#?}");
+    }
+}
+
 #[test]
 fn a_volume_or_a_galaxy_that_is_not_there_is_said() {
     let mock = Mock::start(|r| {

@@ -11,6 +11,7 @@ use crate::mounts::MountFacts;
 use crate::startup::Made;
 use openseat_store::model::{QuotaMethod, Volume};
 use openseat_types::config::{BackendKind, HubConfig, IdRange};
+use openseat_types::shared::volumes::Looks;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,20 @@ const SUPPORT_LIMIT: Duration = Duration::from_secs(10);
 /// Writes the `volumes:` lines. `stored` are the volumes of the database
 /// that are not being removed, or why they could not be read.
 pub(crate) async fn check_volumes(
+    out: &mut String,
+    config: &HubConfig,
+    made: &[Made],
+    stored: Result<Vec<Volume>, String>,
+    problems: &mut u32,
+) {
+    let by = (&Looks::of_process(), SUPPORT_LIMIT);
+    check_volumes_by(by, out, config, made, stored, problems).await;
+}
+
+/// [`check_volumes`] with these threads for the directory, and this limit
+/// for each backend.
+async fn check_volumes_by(
+    (looks, support_limit): (&Looks, Duration),
     out: &mut String,
     config: &HubConfig,
     made: &[Made],
@@ -58,7 +73,7 @@ pub(crate) async fn check_volumes(
         let data = data.clone();
         move || look_at_data(&data, sqlite.then_some(database.as_path()))
     });
-    let at_volumes = openseat_types::shared::volumes::look(move || Ok(look(&dir, &data)));
+    let at_volumes = looks.look(move || Ok(look(&dir, &data)));
     let (on_data, at_volumes) = tokio::join!(on_data, at_volumes);
     // The report says elsewhere when the data directory does not answer.
     let looked = at_volumes.map(|found| found.beside(on_data.unwrap_or_default()));
@@ -80,23 +95,40 @@ pub(crate) async fn check_volumes(
     }
 
     for (entry, backend) in made {
-        let asked = tokio::time::timeout(SUPPORT_LIMIT, backend.volume_support()).await;
+        let asked = tokio::time::timeout(support_limit, backend.volume_support()).await;
         let line = match &asked {
             Err(_) => format!(
                 "not known: it did not answer within {} seconds; look at its service, and run \
                  `check` again",
-                SUPPORT_LIMIT.as_secs()
+                support_limit.as_secs()
             ),
             Ok(support) => support_text(support, config.storage.measured_quotas),
         };
         let _ = writeln!(out, "  backend `{}`: {line}", entry.name);
+        let of_it: Vec<&Volume> = known
+            .iter()
+            .filter(|v| is_of(v, &entry.name, entry.kind))
+            .collect();
+        let why = match &asked {
+            Err(_) => Some("does not answer"),
+            Ok(support) if !support.volumes => Some("has no volumes now"),
+            Ok(_) => None,
+        };
+        if let (Some(why), [first, ..]) = (why, &of_it[..]) {
+            let text = format!(
+                "backend `{}` {why}, and keeps {} volume(s) of the database, such as {}: no space \
+                 with one of them starts. Put right what the line above names",
+                entry.name,
+                of_it.len(),
+                named(first)
+            );
+            problem(out, &text);
+        }
         if let Ok(support) = &asked
             && support.volumes
             && !support.hard_quota
         {
-            let hard = known
-                .iter()
-                .filter(|v| v.method == QuotaMethod::Hard && is_of(v, &entry.name, entry.kind));
+            let hard = of_it.iter().filter(|v| v.method == QuotaMethod::Hard);
             for volume in hard {
                 let text = format!(
                     "the volume {} was made with a quota that the file system keeps, and backend \
@@ -108,6 +140,10 @@ pub(crate) async fn check_volumes(
                 problem(out, &text);
             }
         }
+    }
+
+    for text in without_backend(config, known) {
+        problem(out, &text);
     }
 
     if let Some(range) = config.isolation.volume_gids {
@@ -355,6 +391,34 @@ fn named(volume: &Volume) -> String {
 
 fn is_of(volume: &Volume, entry: &str, kind: BackendKind) -> bool {
     volume.kind == kind.as_str() && volume.backend.as_deref().is_none_or(|name| name == entry)
+}
+
+/// The stored volumes that no entry of the configuration keeps, by the kind
+/// and the entry that kept them.
+fn without_backend(config: &HubConfig, stored: &[Volume]) -> Vec<String> {
+    let mut left: BTreeMap<(&str, Option<&str>), Vec<&Volume>> = BTreeMap::new();
+    for volume in stored {
+        let mut entries = config.backends.iter();
+        if !entries.any(|entry| is_of(volume, &entry.name, entry.kind)) {
+            let kept_by = (volume.kind.as_str(), volume.backend.as_deref());
+            left.entry(kept_by).or_default().push(volume);
+        }
+    }
+    left.into_iter()
+        .map(|((kind, name), volumes)| {
+            let entry = match name {
+                Some(name) => format!("backend `{name}` of the kind `{kind}`"),
+                None => format!("backend of the kind `{kind}`"),
+            };
+            format!(
+                "the database has {} volume(s), such as {}, of a {entry}, and the configuration \
+                 has none: they are neither mounted nor removed. Put its `[[backends]]` entry \
+                 back, or delete the volumes while it is there",
+                volumes.len(),
+                named(volumes[0])
+            )
+        })
+        .collect()
 }
 
 /// The stored volumes whose group lies outside the range that the
@@ -660,7 +724,8 @@ mod tests {
         assert!(out.contains("range that holds 3000001000"), "{out}");
         config.isolation.volume_gids = None;
         let (out, problems) = said(&config, vec![inside, stored("process", None)]).await;
-        assert_eq!(problems, 1, "{out}");
+        assert_eq!(problems, 2, "{out}");
+        assert!(out.contains("of the kind `process`, and the conf"), "{out}");
         assert!(out.contains("is not set"), "{out}");
         // Of a `podman` entry, its own range counts.
         config.backends[0].kind = BackendKind::Podman;
@@ -724,6 +789,81 @@ mod tests {
         let (out, problems) = said(&config, vec![]).await;
         assert!(out.contains("is made with the first volume"), "{out}");
         assert_eq!(problems, 0, "{out}");
+    }
+
+    /// Volumes that are stored, with a backend that keeps none now, does not
+    /// answer or is not configured any more; and without any that is stored.
+    #[tokio::test]
+    async fn stored_volumes_without_a_backend_that_keeps_them_are_a_problem() {
+        use openseat_exec::fake::FakeBackend;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data/volumes")).unwrap();
+        let mut config = config(dir.path(), UNITS);
+        config.storage.measured_quotas = true;
+        let fake = FakeBackend::new();
+        let made: Vec<Made> = vec![(config.backends[0].clone(), Arc::new(fake.clone()))];
+        let ask = async |config: &HubConfig, stored: Vec<Volume>| {
+            let (mut out, mut problems) = (String::new(), 0);
+            let by = (&Looks::of_process(), Duration::from_millis(300));
+            check_volumes_by(by, &mut out, config, &made, Ok(stored), &mut problems).await;
+            (out, problems)
+        };
+        let one = || vec![stored("systemd", Some(5))];
+        config.isolation.volume_gids = None;
+        // Its group is a problem of its own.
+        let (out, problems) = ask(&config, one()).await;
+        assert_eq!(problems, 1, "{out}");
+
+        fake.set_volume_support(VolumeSupport::none("no helper"));
+        let (out, problems) = ask(&config, one()).await;
+        assert_eq!(problems, 2, "{out}");
+        let says = "PROBLEM: backend `units` has no volumes now, and keeps 1 volume(s)";
+        assert!(out.contains(says), "{out}");
+        assert_eq!(ask(&config, vec![]).await.1, 0);
+
+        fake.hold_volume_call("volume_support", true);
+        let (out, problems) = ask(&config, one()).await;
+        assert_eq!(problems, 2, "{out}");
+        assert!(
+            out.contains("PROBLEM: backend `units` does not answer"),
+            "{out}"
+        );
+        assert_eq!(ask(&config, vec![]).await.1, 0);
+        fake.hold_volume_call("volume_support", false);
+
+        let mut gone = stored("podman", Some(61_000));
+        gone.backend = Some("containers".into());
+        fake.set_volume_support(VolumeSupport {
+            volumes: true,
+            hard_quota: true,
+            reason: None,
+        });
+        let (out, problems) = ask(&config, vec![gone]).await;
+        assert_eq!(problems, 1, "{out}");
+        assert!(
+            out.contains("of a backend `containers` of the kind `podman`"),
+            "{out}"
+        );
+        assert!(out.contains("`[[backends]]` entry back"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_file_system_that_hangs_costs_a_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), PROCESS);
+        let looks = Looks::new(Duration::from_millis(200));
+        looks
+            .threads()
+            .set_before(|| std::thread::sleep(Duration::from_secs(3)));
+        let (mut out, mut problems) = (String::new(), 0);
+        let stored = Ok(vec![stored("process", None)]);
+        let began = std::time::Instant::now();
+        let by = (&looks, SUPPORT_LIMIT);
+        check_volumes_by(by, &mut out, &config, &[], stored, &mut problems).await;
+        assert!(began.elapsed() < Duration::from_secs(3), "it waited");
+        assert_eq!(problems, 1, "{out}");
+        assert!(out.contains("directory does not answer"), "{out}");
     }
 
     #[test]

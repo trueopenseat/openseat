@@ -1764,10 +1764,7 @@ async fn build_app(
             open_addresses: Arc::default(),
             follows: Arc::default(),
             detects: Arc::default(),
-            looks_after_volumes: Arc::default(),
-            measures: Arc::new(tokio::sync::Semaphore::new(
-                crate::api::volumes::MAX_MEASURES,
-            )),
+            measures: Arc::default(),
             checker,
             safeguards: observer.decided(),
             holding,
@@ -1953,6 +1950,11 @@ pub async fn recover(app: &App) -> Result<(), String> {
     let held = adopt(app, specs.wanted, held_spaces, &unplaced)
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
+    // Only now: before the adoption a volume looks unused while the instance
+    // that writes to it still runs. A backend that is held does not wait for
+    // this: what may run unseen on it keeps the volumes it had, and the
+    // volumes of the other backends are looked after.
+    app.deployer.start_volumes();
     // What was adopted has its places asked for now: those that find none
     // are stopped, newest first (C99), and the poll for spaces below
     // their minimum begins.
@@ -1964,19 +1966,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
         app.deployer
             .start_converging(app.config.cluster.poll_interval.as_std());
     }
-    // Only now: before the adoption a volume looks unused while the instance
-    // that writes to it still runs, and could be removed under it. That is so
-    // for a backend that did not list, too, until it does.
-    let look_after_volumes = {
-        let (deployer, started) = (app.deployer.clone(), app.looks_after_volumes.clone());
-        move || {
-            started.store(true, std::sync::atomic::Ordering::SeqCst);
-            deployer.start_volumes();
-        }
-    };
-    if held.is_empty() {
-        look_after_volumes();
-    } else {
+    if !held.is_empty() {
         let dispatcher = app.dispatcher.clone();
         let sockets: Vec<_> = app
             .socket_backends
@@ -1993,7 +1983,6 @@ pub async fn recover(app: &App) -> Result<(), String> {
                 }
                 if dispatcher.held_backends().is_empty() {
                     tracing::info!(spaces = report.spaces, "instances adopted");
-                    look_after_volumes();
                     for sockets in &sockets {
                         sweep_hub_sockets(sockets, &unplaced).await;
                     }

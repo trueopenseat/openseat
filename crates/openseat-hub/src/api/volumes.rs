@@ -24,18 +24,81 @@ use openseat_types::config::BackendKind;
 use openseat_types::galaxies::VolumeName;
 use openseat_types::id::{GalaxyId, SpaceId, SpaceName, VolumeId};
 use openseat_types::permissions::Perm;
+use openseat_types::spec::check_mount_target;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How many volumes this node counts at once because somebody asked. The
-/// scans of the Hub itself do not count.
+/// How many volumes of one backend this node counts at once because somebody
+/// asked. The scans of the Hub itself do not count.
 pub const MAX_MEASURES: usize = 2;
 
 /// How long a request waits for its count. A backend that does not answer
-/// keeps its place among the [`MAX_MEASURES`], and nothing else.
+/// keeps its own places and that of the galaxy, and nothing else.
 const MEASURE_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// The counts that somebody asked for and that go on: one of each galaxy,
+/// and [`MAX_MEASURES`] of each backend.
+#[derive(Debug)]
+pub struct Measures {
+    going: Mutex<Vec<(GalaxyId, String)>>,
+    limit: Mutex<Duration>,
+}
+
+impl Default for Measures {
+    fn default() -> Self {
+        Self {
+            going: Mutex::default(),
+            limit: Mutex::new(MEASURE_LIMIT),
+        }
+    }
+}
+
+fn locked<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Measures {
+    /// A place for a count of the galaxy on the backend, until it is dropped;
+    /// or why there is none now.
+    pub fn begin(self: &Arc<Self>, galaxy: GalaxyId, backend: &str) -> Result<Place, String> {
+        let mut going = locked(&self.going);
+        if going.iter().any(|(id, _)| *id == galaxy) {
+            return Err("A volume of this galaxy is being counted already.".to_owned());
+        }
+        if going.iter().filter(|(_, on)| on == backend).count() >= MAX_MEASURES {
+            return Err(format!(
+                "This Hub counts {MAX_MEASURES} volumes of the same backend already, and no more \
+                 at once."
+            ));
+        }
+        let of = (galaxy, backend.to_owned());
+        going.push(of.clone());
+        Ok(Place(Arc::clone(self), of))
+    }
+
+    /// How many counts go on.
+    pub fn going(&self) -> usize {
+        locked(&self.going).len()
+    }
+
+    /// How long a request waits for its count, for a test.
+    pub fn set_limit(&self, limit: Duration) {
+        *locked(&self.limit) = limit;
+    }
+}
+
+/// A place among the [`Measures`].
+#[derive(Debug)]
+pub struct Place(Arc<Measures>, (GalaxyId, String));
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        // A galaxy has one place at most.
+        locked(&self.0.going).retain(|of| *of != self.1);
+    }
+}
 
 fn by(caller: &Caller) -> By {
     By {
@@ -48,24 +111,39 @@ fn broken(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::DeployInterrupted, message)
 }
 
-/// Whether the text names a path of the host. Where a space sees a volume,
-/// below `/mnt`, is none.
-fn names_a_path(text: &str) -> bool {
+/// The words of the text that are paths. The host may keep volumes below
+/// `/mnt` too, so a path there is one like any other.
+fn paths_in(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || "`'\"(),;:=".contains(c))
-        .any(|word| word.len() > 1 && word.starts_with('/') && !word.starts_with("/mnt/"))
+        .filter(|word| word.len() > 1 && word.starts_with('/'))
+}
+
+/// The text without what names a path of the host, or `None` when nothing
+/// does. What stands before the reason is kept: it says what was done.
+pub(super) fn without_paths(text: &str) -> Option<String> {
+    const ASK: &str = "ask an administrator, who finds the reason in the log of the Hub and in \
+                       `openseat admin status`";
+    let first = paths_in(text).next()?;
+    // The path is a part of the text.
+    let at = first.as_ptr() as usize - text.as_ptr() as usize;
+    Some(match text[..at].rfind(": ") {
+        Some(end) => format!("{}: {ASK}", &text[..end]),
+        None => format!("the backend cannot do this for a volume now; {ASK}"),
+    })
 }
 
 /// What a backend says of its volumes, for this caller: where the host keeps
 /// them is for who may read the status of the server. Everybody else is told
 /// who can say more, and the log has the whole text.
 fn said_to(caller: &Caller, text: String) -> String {
-    if !names_a_path(&text) || caller.holds(Perm::ServerStatusRead) {
+    let Some(shown) = without_paths(&text) else {
+        return text;
+    };
+    if caller.holds(Perm::ServerStatusRead) {
         return text;
     }
     tracing::warn!("a backend said of its volumes: {text}");
-    "The backend cannot do this for a volume now. Ask an administrator: `openseat admin status` \
-     and the log of the Hub say why."
-        .to_owned()
+    shown
 }
 
 /// An error of the deployer, as this caller is told it.
@@ -74,6 +152,39 @@ fn told(caller: &Caller) -> impl FnOnce(Error) -> Error {
         error.message = said_to(caller, error.message);
         error
     }
+}
+
+/// The refusal of a mount, as this caller is told it. It may name where the
+/// space mounts its volumes, which the caller knows, and no other path.
+async fn mount_refused(
+    app: &App,
+    caller: &Caller,
+    space: SpaceId,
+    path: &str,
+    mut error: Error,
+) -> Error {
+    if caller.holds(Perm::ServerStatusRead) {
+        return error;
+    }
+    let mut known = vec![path.to_owned(), "/mnt".to_owned()];
+    // Where they cannot be read, less is told.
+    let mounts = app.store.mounts_of_space(space).await.unwrap_or_default();
+    known.extend(mounts.into_iter().map(|(mount, _)| mount.path));
+    // One that is no path for a mount was only compared with the rules.
+    let of_the_rules = check_mount_target(std::path::Path::new(path)).is_err();
+    if of_the_rules || paths_in(&error.message).all(|named| known.iter().any(|k| k == named)) {
+        return error;
+    }
+    error.message = if error.code == ErrorCode::VolumePathInvalid {
+        tracing::warn!("a mount was refused: {}", error.message);
+        format!(
+            "the mount path `{path}` meets a directory that the Hub or a program uses; choose \
+             another path under `/mnt`"
+        )
+    } else {
+        said_to(caller, error.message)
+    };
+    error
 }
 
 /// The volume with this name in the galaxy. A text that is no volume's name
@@ -202,19 +313,21 @@ pub async fn get(
 /// hangs.
 async fn measure(app: &Arc<App>, caller: &Caller, volume: &model::Volume) -> ApiResult<()> {
     let busy = |message: String| Error::new(ErrorCode::DeployInProgress, message);
-    let place = Arc::clone(&app.measures).try_acquire_owned().map_err(|_| {
+    let backend = volume.backend.as_deref().unwrap_or(&volume.kind);
+    let place = app.measures.begin(volume.galaxy_id, backend);
+    let place = place.map_err(|why| {
         busy(format!(
-            "This Hub counts {MAX_MEASURES} volumes already, and no more at once. Try again when \
-             one of them has ended; without `measure` the answer is the last count."
+            "{why} Try again when that has ended; without `measure` the answer is the last count."
         ))
     })?;
+    let limit = *locked(&app.measures.limit);
     let (deployer, id): (_, VolumeId) = (app.deployer.clone(), volume.id);
     let counting = tokio::spawn(async move {
         let counted = deployer.measure_volume(id).await;
         drop(place);
         counted
     });
-    match tokio::time::timeout(MEASURE_LIMIT, counting).await {
+    match tokio::time::timeout(limit, counting).await {
         Ok(Ok(counted)) => {
             counted.map_err(told(caller))?;
             Ok(())
@@ -224,7 +337,7 @@ async fn measure(app: &Arc<App>, caller: &Caller, volume: &model::Volume) -> Api
             "The volume `{}` is still being counted after {} minutes. Look at it again later: \
              the count is stored when it ends.",
             volume.name,
-            MEASURE_LIMIT.as_secs() / 60
+            limit.as_secs() / 60
         ))
         .into()),
     }
@@ -289,7 +402,8 @@ pub async fn delete(
     let deleted = app
         .deployer
         .delete_volume(volume.id, revision, by(&caller))
-        .await?;
+        .await
+        .map_err(told(&caller))?;
     Ok(ok(&changed(&app, deleted, Vec::new()).await?))
 }
 
@@ -304,7 +418,8 @@ pub async fn restore(
     let restored = app
         .deployer
         .restore_volume(volume.id, volume.revision, by(&caller))
-        .await?;
+        .await
+        .map_err(told(&caller))?;
     Ok(ok(&changed(&app, restored, Vec::new()).await?))
 }
 
@@ -329,6 +444,25 @@ async fn mounted(
     Ok(accepted(&shown))
 }
 
+/// Runs a change of the space's mounts to its end, also when the client goes
+/// away, and forgets then what this Hub keeps of the space. That on every
+/// outcome: an error does not say that nothing was stored.
+async fn whole<T: Send + 'static>(
+    app: &Arc<App>,
+    space: &model::Space,
+    act: impl Future<Output = Result<T, Error>> + Send + 'static,
+) -> Result<T, Error> {
+    let (app, space) = (Arc::clone(app), space.clone());
+    let acting = tokio::spawn(async move {
+        let done = act.await;
+        app.space_changed(&space);
+        done
+    });
+    acting
+        .await
+        .unwrap_or_else(|e| Err(broken(format!("the change of the mount stopped: {e}"))))
+}
+
 pub async fn put_mount(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -345,13 +479,19 @@ pub async fn put_mount(
         volume: volume.id,
         space: space.id,
         revision: space.revision,
-        path: body.path,
+        path: body.path.clone(),
         read_only: body.read_only,
     };
-    let done = app.deployer.mount(mount, by(&caller)).await;
-    // On every outcome: an error does not say that nothing was stored.
-    app.space_changed(&space);
-    let (change, warnings) = done?;
+    let (deployer, by) = (app.deployer.clone(), by(&caller));
+    let done = whole(&app, &space, async move { deployer.mount(mount, by).await }).await;
+    let (change, warnings) = match done {
+        Ok(done) => done,
+        Err(e) => {
+            return Err(mount_refused(&app, &caller, space.id, &body.path, e)
+                .await
+                .into());
+        }
+    };
     mounted(&app, &volume, &space, change, warnings).await
 }
 
@@ -363,34 +503,61 @@ pub async fn delete_mount(
     let (GrantedGalaxy { galaxy, .. }, Granted { space, .. }) =
         caller.galaxy_space(&app, &name, &space).await?;
     let volume = volume_named(&app, galaxy.id, &volume).await?;
-    let done = app
-        .deployer
-        .unmount(volume.id, space.id, space.revision, by(&caller))
-        .await;
-    app.space_changed(&space);
-    mounted(&app, &volume, &space, done?, Vec::new()).await
+    let (deployer, by) = (app.deployer.clone(), by(&caller));
+    let (of, at, revision) = (volume.id, space.id, space.revision);
+    let done = whole(&app, &space, async move {
+        deployer.unmount(of, at, revision, by).await
+    });
+    let change = done.await.map_err(told(&caller))?;
+    mounted(&app, &volume, &space, change, Vec::new()).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::names_a_path;
+    use super::{Measures, without_paths};
+    use openseat_types::id::GalaxyId;
+    use std::sync::Arc;
 
     #[test]
-    fn a_path_of_the_host_is_told_from_other_words() {
-        for text in [
-            "`/data/volumes` has no hard quotas",
-            "cannot read (/proc/self/mountinfo)",
-            "volumes_dir=/data",
+    fn a_path_of_the_host_is_left_out_with_its_reason_only() {
+        for (text, kept) in [
+            ("`/data/volumes` has no hard quotas", "the backend cannot"),
+            ("volumes_dir=/data", "the backend cannot"),
+            (
+                "cannot measure: read (/proc/self)",
+                "cannot measure: ask an",
+            ),
+            (
+                "the new quota is stored, and is tried again: `/mnt/pool/x`: full",
+                "the new quota is stored, and is tried again: ask an administrator",
+            ),
         ] {
-            assert!(names_a_path(text), "{text}");
+            let shown = without_paths(text).expect(text);
+            assert!(shown.starts_with(kept), "{shown}");
+            assert!(!shown.contains('/'), "{shown}");
         }
         for text in [
             "read and/or write",
-            "`/mnt/shared` is no place",
             "`openseat-hub` / helper",
             "set `storage.measured_quotas = true`",
         ] {
-            assert!(!names_a_path(text), "{text}");
+            assert_eq!(without_paths(text), None, "{text}");
         }
+    }
+
+    /// One of each galaxy, so that none holds every place, and two of each
+    /// backend, so that one that hangs holds back no other.
+    #[test]
+    fn the_places_are_of_the_galaxy_and_of_the_backend() {
+        let measures = Arc::new(Measures::default());
+        let [a, b, c] = [(); 3].map(|()| GalaxyId::new());
+        let first = measures.begin(a, "one").unwrap();
+        assert!(measures.begin(a, "two").unwrap_err().contains("galaxy"));
+        let _second = measures.begin(b, "one").unwrap();
+        assert!(measures.begin(c, "one").unwrap_err().contains("backend"));
+        drop(measures.begin(c, "two").unwrap());
+        assert_eq!(measures.going(), 2);
+        drop(first);
+        measures.begin(c, "one").unwrap();
     }
 }

@@ -18,7 +18,7 @@ use openseat_types::api::galaxies::{
     mount_path, restore_volume_path, volume_path, volumes_path,
 };
 use openseat_types::config::BackendKind;
-use openseat_types::error::{Error, ErrorCode};
+use openseat_types::error::{Error, ErrorCode, Fault};
 use openseat_types::galaxies::{GalaxyName, VolumeName};
 use openseat_types::id::SpaceName;
 use openseat_types::units::ByteSize;
@@ -417,16 +417,15 @@ fn show(ctx: &Ctx, client: &Client, at: &VolumeArg, measure: bool) -> Result<()>
 
 // ---- making and changing ----
 
+const NOT_MADE: &str = "The event `volume.create_failed` among the galaxy's events has the \
+                        reason. When that is put right, create the volume again.";
+
 fn not_made(at: &VolumeArg) -> Failure {
     Failure::from(Error::new(
         ErrorCode::VolumeNotFound,
         format!("The volume `{}` could not be made.", at.volume),
     ))
-    .advised(
-        "The event `volume.create_failed` among the galaxy's events has the reason. When that is \
-         put right, create the volume again."
-            .to_owned(),
-    )
+    .advised(NOT_MADE.to_owned())
 }
 
 /// Reads a volume that is being made until it is there.
@@ -474,6 +473,10 @@ fn create(
         .and_then(|reply| answered(&reply))
         .map_err(|failure| {
             looked_up(client, at, failure, "created", |now| match now {
+                Some(volume) if volume.state == VolumeState::Removing => Found::Done(format!(
+                    "The volume `{}` was not made. {NOT_MADE}",
+                    at.volume
+                )),
                 Some(volume) => Found::Done(format!(
                     "There is a volume `{}` now, in the state `{}`. Do not create it again; {} \
                      shows how it goes on.",
@@ -794,7 +797,42 @@ fn unmount(
     })
 }
 
+/// What a refusal says when the Hub has galaxies and is older than volumes: it
+/// answers `request.not_found` at every address of them. A space that is not
+/// there has that code too, so the list is asked for first.
+fn explain(client: &Client, galaxy: &GalaxyName, failure: Failure) -> Failure {
+    let absent = |f: &Failure| matches!(f, Failure::Api(e) if e.code == ErrorCode::RequestNotFound);
+    if !absent(&failure) {
+        return failure;
+    }
+    match volumes_of(client, galaxy) {
+        Err(Failure::Api(mut body)) if body.code == ErrorCode::RequestNotFound => {
+            body.message = "this Hub has no volumes: its release is older than they are, so its \
+                            operator has to upgrade it"
+                .into();
+            body.fault = Fault::Operator;
+            Failure::Api(body)
+        }
+        _ => failure,
+    }
+}
+
 pub(super) fn run(ctx: &Ctx, client: &Client, command: VolumeCommand) -> Result<()> {
+    let galaxy = match &command {
+        VolumeCommand::List { galaxy } => galaxy,
+        VolumeCommand::Show { at, .. }
+        | VolumeCommand::Create { at, .. }
+        | VolumeCommand::Resize { at, .. }
+        | VolumeCommand::Delete { at, .. }
+        | VolumeCommand::Restore(at)
+        | VolumeCommand::Mount { at, .. }
+        | VolumeCommand::Unmount { at, .. } => &at.galaxy,
+    };
+    let galaxy = galaxy.clone();
+    dispatch(ctx, client, command).map_err(|failure| explain(client, &galaxy, failure))
+}
+
+fn dispatch(ctx: &Ctx, client: &Client, command: VolumeCommand) -> Result<()> {
     match command {
         VolumeCommand::List { galaxy } => {
             let volumes: Vec<Volume> = volumes_of(client, &galaxy)?;

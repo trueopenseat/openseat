@@ -101,9 +101,14 @@ impl Hub {
         Hub::of(dir, app).await
     }
 
-    /// [`Hub::start`] with this backend in the place of `testing`.
+    /// [`Hub::start`] with these backends in the place of `testing` and of
+    /// the entries of the kind `test` in `extra`, and with this clock.
     #[allow(dead_code)]
-    pub async fn start_on(extra: &str, backend: Arc<dyn openseat_exec::set::KindBackend>) -> Hub {
+    pub async fn start_on(
+        extra: &str,
+        given: Vec<(String, Arc<dyn openseat_exec::set::KindBackend>)>,
+        clock: Arc<dyn openseat_dispatch::Clock>,
+    ) -> Hub {
         let dir = tempfile::Builder::new()
             .prefix("osh")
             .tempdir_in("/tmp")
@@ -115,8 +120,8 @@ impl Hub {
             None,
             Arc::new(openseat_auth::SystemClock),
             openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
-            Arc::new(openseat_dispatch::SystemClock::new()),
-            vec![("testing".to_owned(), backend)],
+            clock,
+            given,
         );
         Hub::of(dir, app.await.unwrap()).await
     }

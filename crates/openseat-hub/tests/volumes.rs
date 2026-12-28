@@ -7,12 +7,16 @@ mod common;
 mod galaxy_world;
 
 use galaxy_world::{ANALYTICS, Answer, Hub, MINUTE, world_on, world_with};
+use openseat_dispatch::{Clock, SystemClock};
 use openseat_exec::backend::VolumeSupport;
 use openseat_exec::fake::FakeBackend;
+use openseat_exec::set::KindBackend;
 use openseat_store::model::{
     HostMark, JoinRule, NewMember, NodeId, Principal as Member, Release, Space,
 };
 use openseat_store::repo::{BackendRepo, GalaxyRepo, MemberRepo, SpaceRepo, VolumeRepo};
+use openseat_types::id::GalaxyId;
+use openseat_types::{Error, ErrorCode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -560,17 +564,29 @@ async fn a_mixed_cluster_makes_no_volume() {
     assert_eq!(ended.outcome(), (200, None), "{}", ended.json());
 }
 
-/// A count can take minutes: two at once and no more, and what holds the
-/// places holds back nothing else.
+/// A count can take minutes: one of a galaxy and two of a backend at once,
+/// and what holds the places holds back nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn few_volumes_are_counted_at_once() {
     let hub = world().await;
-    let places = hub.app.measures.available_permits();
-    assert_eq!(places, 2);
-    let taken = hub.app.measures.try_acquire_many(2).unwrap();
+    let measures = &hub.app.measures;
     let path = format!("{SHARED}?measure=true");
+    let galaxy = hub.app.store.galaxy_by_name("analytics").await.unwrap();
+    let own = measures.begin(galaxy.unwrap().id, "another").unwrap();
     let refused = hub.get("gown", &path).await;
-    has(&refused, "deploy.in_progress", &["Try again"]);
+    has(
+        &refused,
+        "deploy.in_progress",
+        &["of this galaxy", "Try again"],
+    );
+    drop(own);
+    let taken = [(); 2].map(|()| measures.begin(GalaxyId::new(), "process").unwrap());
+    let refused = hub.get("gown", &path).await;
+    has(
+        &refused,
+        "deploy.in_progress",
+        &["same backend", "Try again"],
+    );
     assert_eq!(refused.status, 409);
     for path in [SHARED, VOLUMES] {
         assert_eq!(hub.get("gown", path).await.outcome(), (200, None));
@@ -579,7 +595,7 @@ async fn few_volumes_are_counted_at_once() {
     let counted = hub.get("gown", &path).await;
     assert_eq!(counted.outcome(), (200, None), "{}", counted.json());
     // Each place is given back.
-    assert_eq!(hub.app.measures.available_permits(), places);
+    assert_eq!(measures.going(), 0);
 }
 
 /// The dashboard reads the volumes, and changes nothing but by a review; a
@@ -599,22 +615,333 @@ async fn a_dashboard_token_reads_the_volumes_and_changes_nothing() {
     }
 }
 
-/// What a backend says of the host's directories is for administrators.
+/// A connection of the test's own to the database of this Hub.
+enum Direct {
+    Postgres(sqlx::PgConnection),
+    Sqlite(sqlx::SqliteConnection),
+}
+
+impl Direct {
+    async fn to(hub: &Hub) -> Direct {
+        use sqlx::Connection;
+        let config = &hub.app.config.database;
+        if config.kind == openseat_types::config::DatabaseKind::Sqlite {
+            let file = hub.app.layout.database();
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(file)
+                .busy_timeout(Duration::from_secs(10));
+            let made = sqlx::SqliteConnection::connect_with(&options).await;
+            return Direct::Sqlite(made.unwrap());
+        }
+        let mut options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
+            .host(config.host.as_deref().unwrap())
+            .port(config.port)
+            .username(&config.user)
+            .database(&config.name)
+            .options([("search_path", &config.schema)]);
+        options = match &config.tls_ca_file {
+            Some(ca) => options
+                .ssl_mode(sqlx::postgres::PgSslMode::VerifyCa)
+                .ssl_root_cert(ca),
+            None => options.ssl_mode(sqlx::postgres::PgSslMode::Disable),
+        };
+        if let Some(file) = &config.password_file {
+            options = options.password(std::fs::read_to_string(file).unwrap().trim());
+        }
+        let made = sqlx::PgConnection::connect_with(&options).await;
+        Direct::Postgres(made.unwrap())
+    }
+
+    async fn run(&mut self, sql: &str) {
+        use sqlx::Executor;
+        match self {
+            Direct::Postgres(at) => drop(at.execute(sqlx::raw_sql(sql)).await.unwrap()),
+            Direct::Sqlite(at) => drop(at.execute(sqlx::raw_sql(sql)).await.unwrap()),
+        }
+    }
+
+    /// Holds every write of a mount back until `COMMIT`.
+    async fn hold_mounts(&mut self) {
+        let begin = match self {
+            Direct::Postgres(_) => "BEGIN; LOCK TABLE volume_mounts IN EXCLUSIVE MODE",
+            Direct::Sqlite(_) => "BEGIN IMMEDIATE",
+        };
+        self.run(begin).await;
+    }
+}
+
+/// The fake as the backend `testing`, whose volumes the store takes for those
+/// of the kind `process`: it stores none of the kind `test`.
+async fn world_of(fake: &FakeBackend, extra: &str) -> Hub {
+    let given: Arc<dyn KindBackend> = Arc::new(fake.clone());
+    let given = vec![("testing".to_owned(), given)];
+    let hub = Hub::start_on(extra, given, Arc::new(SystemClock::new())).await;
+    let hub = world_on(hub).await;
+    as_process(&hub).await;
+    hub
+}
+
+async fn as_process(hub: &Hub) {
+    let mut direct = Direct::to(hub).await;
+    direct
+        .run("UPDATE backends SET kind = 'process' WHERE name = 'testing'")
+        .await;
+}
+
+async fn until(what: &str, seconds: u64, done: impl AsyncFn() -> bool) {
+    let began = std::time::Instant::now();
+    while !done().await {
+        let waited = began.elapsed();
+        assert!(waited < Duration::from_secs(seconds), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const STORAGE: &str = "[galaxies.default_bounds]\nvolume_quota = \"1GiB\"\n";
+
+fn fails_at(path: &str) -> Option<Error> {
+    let said = format!("cannot open `{path}`: denied");
+    Some(Error::new(ErrorCode::InstanceLost, said))
+}
+
+/// What a backend says of the host's directories is for administrators: in
+/// the refusals, in the warnings and in the events, also where the host keeps
+/// volumes below `/mnt`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_administrator_is_told_a_path_of_the_host() {
-    const HOST: &str = "/data/volumes";
+    const HOST: &str = "/mnt/pool/volumes";
     let fake = FakeBackend::new();
-    let hub = Hub::start_on(MEASURED, Arc::new(fake.clone())).await;
-    let hub = world_on(hub).await;
-    fake.set_volume_support(VolumeSupport::none(format!(
-        "`{HOST}` is on no file system for volumes"
-    )));
-    let body = json!({"name": "shared", "kind": "test", "quota": 50 * MIB});
-    let told = hub.post("adm", VOLUMES, body.clone()).await;
-    has(&told, "volume.unsupported", &[HOST]);
-    let owner = hub.post("gown", VOLUMES, body).await;
-    has(&owner, "volume.unsupported", &["Ask an administrator"]);
-    assert!(!owner.message().contains(HOST), "{}", owner.message());
+    let extra = format!("[storage]\nvolumes_dir = \"{HOST}\"\n{STORAGE}");
+    let hub = world_of(&fake, &extra).await;
+
+    fake.set_volume_error("create_volume", fails_at(HOST));
+    let told = hub.post("adm", VOLUMES, body_of("shared")).await;
+    has(&told, "instance.lost", &[HOST]);
+    let owner = hub.post("gown", VOLUMES, body_of("shared")).await;
+    has(&owner, "instance.lost", &["ask an administrator"]);
+    assert!(!owner.message().contains("/mnt"), "{}", owner.message());
+    fake.set_volume_error("create_volume", None);
+    volume(&hub, "shared").await;
+
+    // The new quota is stored, and that is said to both.
+    fake.set_volume_error("resize_volume", fails_at(HOST));
+    for (who, quota, sees) in [("adm", 40, true), ("gown", 41, false)] {
+        let revision = hub.get(who, SHARED).await.json()["revision"].as_i64();
+        let body = json!({"quota": quota * MIB});
+        let changed = hub
+            .change(who, "PATCH", SHARED, revision.unwrap(), Some(body))
+            .await;
+        assert_eq!(changed.outcome(), (200, None), "{}", changed.json());
+        let warnings = changed.json()["warnings"].to_string();
+        assert!(warnings.contains("quota is stored"), "{warnings}");
+        assert!(warnings.contains("is tried again"), "{warnings}");
+        assert_eq!(warnings.contains(HOST), sees, "{who}: {warnings}");
+        assert_eq!(warnings.contains("ask an administrator"), !sees);
+    }
+
+    // The volume of each was not counted a moment ago.
+    for (who, name, sees) in [("adm", "one", true), ("gown", "two", false)] {
+        volume(&hub, name).await;
+        fake.set_volume_error("measure_volume", fails_at(HOST));
+        let count = format!("{VOLUMES}/{name}?measure=true");
+        let counted = hub.get(who, &count).await;
+        assert_eq!(counted.code.as_deref(), Some("instance.lost"));
+        assert_eq!(counted.message().contains(HOST), sees, "{who}");
+        fake.set_volume_error("measure_volume", None);
+    }
+
+    // A mount that meets the directory: the path that was asked for is the
+    // caller's own word, and the directory is not.
+    placed_space(&hub, "ingest").await;
+    for (who, sees) in [("adm", true), ("gown", false)] {
+        let body = json!({"path": "/mnt/pool", "read_only": true});
+        let path = mount_path("shared", "ingest");
+        let token = hub.token(who);
+        let refused = hub.send(token, "PUT", &path, None, Some(body)).await;
+        let says = ["`/mnt/pool`", "choose another path"];
+        has(&refused, "volume.path_invalid", &says);
+        assert_eq!(refused.message().contains(HOST), sees, "{who}");
+    }
+
+    let events = format!("{ANALYTICS}/events");
+    for (who, sees) in [("adm", true), ("gown", false)] {
+        let shown = hub.get(who, &events).await.json();
+        let items = shown["items"].as_array().unwrap();
+        let failed: Vec<_> = items
+            .iter()
+            .filter(|e| e["kind"] == "volume.create_failed")
+            .collect();
+        assert_eq!(failed.len(), 2, "{shown}");
+        for event in failed {
+            let said = event["detail"]["message"].as_str().unwrap();
+            assert_eq!(said.contains(HOST), sees, "{who}: {said}");
+            assert_eq!(said.contains("ask an administrator"), !sees, "{said}");
+        }
+    }
+}
+
+/// A count goes on without the client that asked for it, and keeps its place
+/// until it ends: so does one that takes longer than the request waits. One
+/// that finds the backend at work stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_count_outlives_the_request_and_a_busy_backend_is_asked_later() {
+    let fake = FakeBackend::new();
+    let hub = world_of(&fake, STORAGE).await;
+    volume(&hub, "shared").await;
+    let count = format!("{SHARED}?measure=true");
+    let measured_at = async || hub.get("gown", SHARED).await.json()["measured_at"].clone();
+
+    fake.busy_volume("measure_volume", 1);
+    let busy = hub.get("gown", &count).await;
+    assert_eq!(busy.outcome(), (409, Some("deploy.in_progress")));
+    assert_eq!(measured_at().await, Value::Null);
+
+    fake.hold_volume_call("measure_volume", true);
+    let asked = tokio::time::timeout(Duration::from_secs(1), hub.get("gown", &count));
+    assert!(asked.await.is_err(), "the client went away");
+    assert_eq!(hub.app.measures.going(), 1);
+    let refused = hub.get("gown", &count).await;
+    has(&refused, "deploy.in_progress", &["of this galaxy"]);
+    fake.hold_volume_call("measure_volume", false);
+    until("the count is stored", 10, async || {
+        measured_at().await != Value::Null && hub.app.measures.going() == 0
+    })
+    .await;
+
+    volume(&hub, "slow").await;
+    fake.hold_volume_call("measure_volume", true);
+    hub.app.measures.set_limit(Duration::from_millis(200));
+    let slow = format!("{VOLUMES}/slow");
+    let late = hub.get("gown", &format!("{slow}?measure=true")).await;
+    has(
+        &late,
+        "deploy.in_progress",
+        &["still being counted", "later"],
+    );
+    assert_eq!(hub.app.measures.going(), 1);
+    fake.hold_volume_call("measure_volume", false);
+    until("the late count is stored", 10, async || {
+        hub.get("gown", &slow).await.json()["measured_at"] != Value::Null
+    })
+    .await;
+}
+
+/// The mount is made to its end without the client, and what the Hub kept of
+/// the space is forgotten then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_outlives_its_request() {
+    use openseat_proxy::{Resolved, SpaceResolver};
+    let hub = world().await;
+    let ingest = space(&hub, "ingest").await.id;
+    let mut direct = Direct::to(&hub).await;
+    direct.hold_mounts().await;
+    let kept = hub.app.resolver.resolve("ingest").await;
+    assert!(matches!(kept, Resolved::Found(_)));
+    let asked = mount(&hub, "gown", "shared", "ingest", false);
+    let asked = tokio::time::timeout(Duration::from_secs(1), asked).await;
+    assert!(asked.is_err(), "the client went away");
+    // What the Hub keeps of the address is now of before.
+    direct
+        .run("UPDATE addresses SET value = 'moved' WHERE value = 'ingest'; COMMIT")
+        .await;
+    until("the mount is stored", 10, async || {
+        let mounts = hub.app.store.mounts_of_space(ingest).await.unwrap();
+        !mounts.is_empty()
+    })
+    .await;
+    until("the space is forgotten", 2, async || {
+        let now = hub.app.resolver.resolve("ingest").await;
+        matches!(now, Resolved::NotFound)
+    })
+    .await;
+}
+
+/// The clock of the machine, on which the next look after the volumes comes
+/// at once.
+struct NoWait(SystemClock);
+
+impl Clock for NoWait {
+    fn now(&self) -> u64 {
+        self.0.now()
+    }
+
+    fn wall_ms(&self) -> i64 {
+        self.0.wall_ms()
+    }
+
+    fn sleep(&self, duration: Duration) -> openseat_dispatch::clock::Sleep {
+        let look = duration == openseat_deploy::volumes::LOOK_EVERY;
+        self.0.sleep(if look {
+            Duration::from_millis(50)
+        } else {
+            duration
+        })
+    }
+}
+
+/// A backend that does not list what it runs keeps no volume of another one
+/// from being looked after, but what may run on it keeps the volumes it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volumes_are_looked_after_while_another_backend_is_held() {
+    let (fake, held) = (FakeBackend::new(), FakeBackend::new());
+    fake.set_volume_support(VolumeSupport {
+        volumes: true,
+        hard_quota: false,
+        reason: None,
+    });
+    held.fail_list(fails_at("/run/runtime"));
+    let given: Vec<(String, Arc<dyn KindBackend>)> = vec![
+        ("testing".to_owned(), Arc::new(fake.clone())),
+        ("held".to_owned(), Arc::new(held.clone())),
+    ];
+    let extra = format!("[[backends]]\nname = \"held\"\nkind = \"test\"\n{MEASURED}");
+    let clock = Arc::new(NoWait(SystemClock::new()));
+    let hub = world_on(Hub::start_on(&extra, given, clock).await).await;
+    as_process(&hub).await;
+    assert_eq!(hub.app.dispatcher.held_backends(), ["held"]);
+
+    volume(&hub, "shared").await;
+    until("the volume is measured", 20, async || {
+        hub.get("gown", SHARED).await.json()["measured_at"] != Value::Null
+    })
+    .await;
+
+    // Two that are deleted: a space had the one, and none the other.
+    placed_space(&hub, "ingest").await;
+    volume(&hub, "used").await;
+    volume(&hub, "unused").await;
+    let mounted = mount(&hub, "gown", "used", "ingest", false).await;
+    assert_eq!(mounted.outcome(), (200, None), "{}", mounted.json());
+    let ended = unmount(&hub, "gown", "used", "ingest").await;
+    assert_eq!(ended.outcome(), (200, None), "{}", ended.json());
+    for name in ["used", "unused"] {
+        let path = format!("{VOLUMES}/{name}");
+        let revision = hub.get("gown", &path).await.json()["revision"].as_i64();
+        let deleted = hub.change("gown", "DELETE", &path, revision.unwrap(), None);
+        let deleted = deleted.await;
+        assert_eq!(deleted.outcome(), (200, None), "{}", deleted.json());
+    }
+    let mut direct = Direct::to(&hub).await;
+    direct
+        .run("UPDATE galaxy_volumes SET delete_after = 1 WHERE state = 'deleting'")
+        .await;
+    let is_there = async |name: &str| {
+        let shown = hub.get("gown", &format!("{VOLUMES}/{name}")).await;
+        shown.status == 200
+    };
+    until("the unused one is removed", 20, async || {
+        !is_there("unused").await
+    })
+    .await;
+    // Some looks more.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(is_there("used").await, "something may still run with it");
+    assert_eq!(hub.app.dispatcher.held_backends(), ["held"]);
+    held.fail_list(None);
+    until("the used one is removed", 60, async || {
+        !is_there("used").await
+    })
+    .await;
 }
 
 /// `admin status` says how each backend keeps quotas, and `check` reads the

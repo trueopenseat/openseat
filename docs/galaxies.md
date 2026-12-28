@@ -310,9 +310,15 @@ needs the following:
 
 *   `systemd`: a range of group ids for volumes in
     [`isolation.volume_gids`](./configuration.md#isolation). Nothing else on
-    the host may use an id of it. There is no default.
-*   `podman`: see [podman.md](./podman.md#volumes).
-*   `process`: nothing. This kind is for testing only and separates nothing.
+    the host may use an id of it. There is no default. It also needs a way to
+    keep quotas: [`storage.project_ids`](./configuration.md#storage) on a file
+    system with project quotas, or `storage.measured_quotas = true`
+    ([Quotas](#quotas)).
+*   `podman`: see [podman.md](./podman.md#volumes). A volume belongs to one
+    `[[backends]]` entry of this kind, which `create` takes as `--backend`, and
+    only spaces on that entry mount it.
+*   `process`: `storage.measured_quotas = true`, because this kind enforces no
+    quota. It is for testing only and separates nothing.
 *   `kubernetes` has no volumes.
 
 Give the volumes a file system of their own and name its directory in
@@ -414,5 +420,11 @@ deleted volume counts until its data is removed
 who holds `galaxy.events.read` (`admin` and `owner`): `galaxy.created`,
 `galaxy.updated`, `galaxy.bounds_changed`, `galaxy.member_changed`,
 `galaxy.ownerless`, spaces made in it, spaces moved in and out, and offers.
+Those of its volumes are `volume.created`, `volume.create_failed`,
+`volume.resized`, `volume.mounted`, `volume.unmounted`, `volume.over_quota`,
+`volume.deleted`, `volume.restored`, `volume.removed` and, for one whose
+removal waits for more than a day, `volume.removal_delayed`.
+When the reason names a directory of the host, only accounts with
+`server.status.read` see it.
 `galaxy.deleted` is in the event log of the server only, because the galaxy is
 gone.
