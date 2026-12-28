@@ -380,7 +380,10 @@ it:
 *   reports `empty`, which `admin nodes` shows as `draining (empty)`, when
     it has no instance, run or build. A node that is empty may be stopped
     without losing anything; its one-node spaces are then free for
-    another node to take.
+    another node to take. A node that may run something it cannot see is
+    not empty: a backend has not answered since the Hub started, or
+    instances run whose space it cannot read. `admin nodes` (as a warning of
+    the node), the dashboard and the Hub's log say which, and what to do.
 
 A space that already has its `max_instances`, as one with a minimum equal
 to its maximum has, is replaced all the same: the other nodes start up to
@@ -408,7 +411,12 @@ have no replacement and may not start one: they refuse new visitors with
 With `--deadline`, what is left at the deadline is stopped: the
 instances, with their WebSockets, and the runs of this node; the stops are
 asked again at every look until nothing is left. Without a deadline the
-drain waits for ever. An instance that crashed counts as left until its
+drain waits for ever. What the node cannot see it cannot stop: after the
+deadline it still is not `empty`, and the warning says that the deadline is
+over. Make the backend answer, and the node adopts and stops what it finds. Or
+stop the Hub: its instances go on, the node leaves as `stopped_running`, and
+[volumes](#who-may-still-use-a-volume) wait for it; then switch the host off.
+Until then the node's one-node spaces are not free either. An instance that crashed counts as left until its
 stop is confirmed, and a held space is freed only when the node has
 nothing of it counted.
 

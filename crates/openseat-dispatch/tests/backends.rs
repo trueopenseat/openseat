@@ -6,7 +6,9 @@
 mod common;
 
 use common::{App, Hub, Places, Scripted, secs};
-use openseat_dispatch::{Acquired, DispatchOptions, FakeClock, Gate, InstanceState, Request};
+use openseat_dispatch::{
+    Acquired, DispatchOptions, FakeClock, Gate, InstanceState, NotSeen, Request,
+};
 use openseat_exec::InstanceRef;
 use openseat_exec::backend::{Capacity, Established, Protection};
 use openseat_exec::fake::{Call, FakeBackend};
@@ -830,11 +832,17 @@ async fn only_the_places_of_what_is_held_are_kept() {
     assert_eq!(places.of(&node.id, app.space), 1, "the space is held");
     assert_eq!(places.of(&node.id, other.space), 0);
     assert!(h.d.runs_unseen());
+    let named = NotSeen {
+        spaces: vec![app.space],
+        ..NotSeen::default()
+    };
+    assert_eq!(h.d.not_seen(), named);
     // It runs and drains without a place.
     h.d.adopt_spaces(vec![(app.space, spec(&app, "next"))])
         .await;
     h.d.compare_places().await.unwrap();
     assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(h.d.not_seen(), NotSeen::default(), "it is counted");
     // That is what no place shows, until it is over.
     assert!(!h.d.may_run_unseen(app.space));
     assert!(h.d.runs_unseen());
@@ -947,6 +955,7 @@ async fn before_the_adoption_anything_may_run() {
     let two = Two::new();
     let h = two.hub(FakeClock::new(), DispatchOptions::default());
     assert!(h.d.may_run_unseen(SpaceId::new()) && h.d.runs_unseen());
+    assert!(h.d.not_seen().adopting);
     let places = Places::default();
     let node = h.join_before_adoption(&places, None);
     let (app, _) = app_on("a");

@@ -1123,7 +1123,8 @@ To upgrade:
     binary would not join or would not start.
 2.  Drain the first node (`openseat admin nodes drain`, see
     [Draining a node](./cluster.md#draining-a-node)), wait for it to be
-    empty, install the new release and start it. It applies the migrations
+    empty (`openseat admin nodes` says what a node that does not get empty
+    waits for), install the new release and start it. It applies the migrations
     of its release, under the migration lock, beside the nodes that still
     serve.
 3.  Repeat for each node, one at a time. Do not start a release more than

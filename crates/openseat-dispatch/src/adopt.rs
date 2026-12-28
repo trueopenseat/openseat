@@ -251,7 +251,7 @@ impl Dispatcher {
         Unseen { spaces, backends }
     }
 
-    fn held_spaces(
+    pub(crate) fn held_spaces(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<SpaceId, Vec<(String, ListedInstance)>>> {
         self.ctx
