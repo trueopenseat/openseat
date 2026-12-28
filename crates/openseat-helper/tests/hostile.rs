@@ -9665,7 +9665,7 @@ fn quota_tools(dir: &Path, data: &Path) -> QuotaTools {
     };
     // The project of a directory is in `project-<key>`, with `-` behind it
     // when it has not the flag. No directory gets a project whose limit of
-    // files is reached, as on ext4; `chattr-taken` lets another file take the
+    // files is reached, as on ext4, unless `chattr-lenient` is there; `chattr-taken` lets another file take the
     // last one, once. `chattr-late` makes a file right before a
     // project is given, `chattr-slow` waits there, `chattr-shares` lets another file count for it from
     // then on, `chattr-once` does so once, and `chattr-dies` ends all right
@@ -9679,7 +9679,7 @@ case $3 in
     [ ! -e $T/chattr-slow ] || sleep 12
     [ ! -e $T/chattr-late ] || echo x > late
     [ ! -e $T/chattr-taken ] || { rm $T/chattr-taken; echo 1 > $T/extra-$2; }
-    $T/repquota -P -n -v -p -O csv /dev/vda | awk -F, -v p="#$2" '
+    [ -e $T/chattr-lenient ] || $T/repquota -P -n -v -p -O csv /dev/vda | awk -F, -v p="#$2" '
         $1 == p && $10 > 0 && $8 + 1 > $10 { exit 1 }' || exit 1 ;;
 -P) flag=-
     [ ! -e $T/undo-fails ] || exit 1 ;;
@@ -10313,15 +10313,23 @@ fn a_program_that_hangs_leaves_time_to_undo() {
 /// volume has it: it keeps the limit it had, and the volume gets the next.
 #[test]
 fn a_project_taken_at_the_last_moment_keeps_its_limit() {
-    for when in ["setquota-taken", "chattr-taken"] {
+    // A file system that lets root pass every limit must not matter.
+    for (when, lenient) in [
+        ("setquota-taken", false),
+        ("setquota-taken", true),
+        ("chattr-taken", false),
+    ] {
         for systemd in [false, true] {
             for had in ["0,0,0,0,0,0,0,0", "0,0,5000,0,0,0,2000,0"] {
-                let what = format!("{when} {systemd} {had}");
+                let what = format!("{when} {lenient} {systemd} {had}");
                 let tools = tempfile::tempdir().unwrap();
                 let world = quota_world(tools.path());
                 let limit = tools.path().join("limit-500000");
                 std::fs::write(&limit, format!("#500000,ok,ok,{had}\n")).unwrap();
                 std::fs::write(tools.path().join(when), b"").unwrap();
+                if lenient {
+                    std::fs::write(tools.path().join("chattr-lenient"), b"").unwrap();
+                }
                 if systemd {
                     let made = world.done(create(VolumeId::new(), true));
                     assert!(
@@ -10439,7 +10447,11 @@ fn quota_in(backend: &str, volume_id: VolumeId, quota_bytes: u64) -> Operation {
 
 /// Names of volumes, more than the helper looks at in [`two_entries`]' tests.
 fn crowd(around: &Path) {
-    for _ in 0..80 {
+    crowd_by(around, 80);
+}
+
+fn crowd_by(around: &Path, count: usize) {
+    for _ in 0..count {
         std::fs::create_dir(around.join(VolumeId::new().to_string())).unwrap();
     }
 }
@@ -10460,6 +10472,11 @@ fn a_crowded_entry_hides_no_volume_of_another() {
         world.done(quota_in(other, victim, 1 << 30));
         world.done(quota_in(own, id, 1));
         crowd(around_of(&dir));
+        // Each other entry may have as many names as are looked at.
+        crowd_by(&world.data.join("volumes/podman").join(other), 30);
+        let third = world.data.join("volumes/podman/third");
+        std::fs::create_dir(&third).unwrap();
+        crowd_by(&third, 30);
         // Its own project: what is in its own directory stops nothing.
         assert_eq!(world.done(quota_in(own, id, 1 << 20)), Reply::Done);
         let before = limits_of(tools.path());
@@ -10477,10 +10494,10 @@ fn a_crowded_entry_hides_no_volume_of_another() {
 /// then. A new one is given all the same.
 #[test]
 fn no_quota_is_changed_when_another_entry_cannot_be_read() {
-    for what in ["names", "time", "project"] {
+    for what in ["names", "entries", "time", "project", "link"] {
         let tools = tempfile::tempdir().unwrap();
         let world = two_entries(tools.path(), |policy| match what {
-            "names" => policy.volume_limits.scanned = 50,
+            "names" | "entries" => policy.volume_limits.scanned = 50,
             "time" => policy.volume_limits.scan = Duration::ZERO,
             _ => {}
         });
@@ -10492,7 +10509,15 @@ fn no_quota_is_changed_when_another_entry_cannot_be_read() {
                 crowd(around_of(&bad));
                 "50 names or more"
             }
+            "entries" => {
+                crowd(around_of(around_of(&bad)));
+                "50 names or more"
+            }
             "time" => "took too long",
+            "link" => {
+                symlink(&bad, around_of(&bad).join(VolumeId::new().to_string())).unwrap();
+                "is a link"
+            }
             _ => {
                 std::fs::write(project_file(tools.path(), &bad), "x y\n").unwrap();
                 "does not tell the project id"
@@ -10509,7 +10534,8 @@ fn no_quota_is_changed_when_another_entry_cannot_be_read() {
         let said = world.events(Event::Failed);
         assert!(
             said.iter()
-                .any(|r| r.message.contains(word) && r.message.contains(OTHER)),
+                .any(|r| r.message.contains(word)
+                    && (what == "entries" || r.message.contains(OTHER))),
             "{what}: {said:?}"
         );
     }
@@ -10649,6 +10675,32 @@ fn a_mount_beneath_the_directory_of_volumes_is_named() {
         ));
         run("umount", &[place.as_ref()]);
     }
+    // One that comes and goes while the directory is opened.
+    let (around, name) = (around_of(&dir), dir.file_name().unwrap());
+    let device = std::fs::metadata(&dir).unwrap().dev();
+    let mut child = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "for n in $(seq 100); do mount -t tmpfs none \"$0\" && umount -l \"$0\"; done",
+        ])
+        .arg(&dir)
+        .spawn()
+        .unwrap();
+    let parent = openseat_helper::files::open_root(around).unwrap();
+    let (mut opened, mut mounts) = (0, 0);
+    while child.try_wait().unwrap().is_none() {
+        for _ in 0..200 {
+            match openseat_helper::files::open_dir_here(&parent, name).unwrap() {
+                Some(dir) => {
+                    opened += 1;
+                    let stat = openseat_helper::files::stat_fd(&dir).unwrap();
+                    assert_eq!(stat.st_dev, device);
+                }
+                None => mounts += 1,
+            }
+        }
+    }
+    assert!(opened > 0 && mounts > 0, "{opened} {mounts}");
     // Others' mounts: of the whole entry, and of one volume.
     for place in [around_of(&other), &other] {
         run(
