@@ -724,6 +724,7 @@ async fn a_space_is_offered_and_taken_by_reviews() {
         says_not(&words, hidden);
     }
     // Withdrawn, and offered again: it is another offer.
+    let of_the_first = hub.prepared("pub-plain", STALE, take()).await;
     let offered = "/api/v1/galaxies/analytics/spaces/board/offer";
     let withdrawn = hub.send(hub.token("gown"), "DELETE", offered, None, None);
     assert!(withdrawn.await.status.is_success());
@@ -731,11 +732,22 @@ async fn a_space_is_offered_and_taken_by_reviews() {
     let again = json!({"to_user": "pub-plain"});
     let again = hub.send(hub.token("gown"), "PUT", offered, None, Some(again));
     assert_eq!(again.await.outcome(), (200, None));
+    refused_as_changed(&hub, &of_the_first, "board", "another offer").await;
+    // An attached integration does not move the space's revision.
     let review = hub.prepared("pub-plain", STALE, take()).await;
-    let more = json!({"value": "w"});
-    let path = "/api/v1/spaces/board/secrets/ANOTHER";
-    let set = hub.send(hub.token("gown"), "PUT", path, None, Some(more));
-    assert!(set.await.status.is_success());
+    let before = stored(&hub, "board").await;
+    let github = integration("github");
+    store.insert_integration(&github).await.unwrap();
+    let attachment = Attachment {
+        space_id: board,
+        integration_id: github.id,
+        attached_as: AttachedAs::Viewer,
+        attached_by: hub.id_of("gown").await,
+        attached_at: hub.app.now(),
+    };
+    let attached = store.put_attachment(&attachment, before.owner).await;
+    attached.unwrap();
+    assert_eq!(stored(&hub, "board").await.revision, before.revision);
     refused_as_changed(&hub, &review, "board", "more comes with it").await;
 
     let review = hub.prepared("pub-plain", STALE, take()).await;
