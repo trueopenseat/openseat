@@ -30,8 +30,11 @@ run([], async (browser, out, step) => {
     });
     return page;
   };
-  const settled = (page) => page.waitForFunction(() => document.querySelector('#view h1, #view .problem') !== null && document.querySelector('#view [aria-busy]') === null);
+  // The frame is drawn once the sign-in has returned; a screen that is about to
+  // go has the mark that `go` left on it.
+  const settled = (page) => page.waitForFunction(() => document.querySelector('#top nav') !== null && document.querySelector('#view h1') !== null && document.querySelector('#view [aria-busy], #view [data-old]') === null);
   const go = async (page, hash) => {
+    await page.evaluate(() => document.querySelector('#view > *')?.setAttribute('data-old', ''));
     await enter(page, input.dashboard + '/' + hash);
     // The address is put back once the sign-in has returned.
     await page.waitForFunction((h) => window.location.hash === h, hash);
@@ -39,7 +42,7 @@ run([], async (browser, out, step) => {
   };
   const view = (page) => page.evaluate(() => document.getElementById('view').innerText);
   const rows = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view tbody tr')).map((r) => Array.from(r.cells).map((c) => c.innerText)));
-  const controls = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view button:not([hidden]), #view summary')).map((b) => b.getAttribute('aria-label') || b.innerText));
+  const controls = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view button:not([hidden]), #view summary')).map((b) => b.getAttribute('aria-label') || b.innerText).filter((name) => name !== ''));
   const parts = (page) => page.locator('nav[aria-label="Parts of the galaxy"] a').allInnerTexts();
   const form = (page, title) => page.locator('#view details').filter({ has: page.locator('summary', { hasText: title }) });
   const review = (where) => where.getByRole('button', { name: 'Review the change' }).click();

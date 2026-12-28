@@ -107,6 +107,10 @@ function titleOf(parts: string[]): string[] {
     // A part the space does not show is the status (see `spaceScreen`).
     return [label === undefined ? "Status" : label[1], name];
   }
+  if (first === "galaxies") {
+    // The page of a galaxy names its part when it knows what it shows.
+    return name === undefined ? ["Galaxies"] : ["Galaxy", name];
+  }
   return [first === "tokens" ? "Tokens" : "Spaces"];
 }
 
@@ -359,7 +363,8 @@ async function listScreen(mine: number): Promise<void> {
   await load();
 }
 
-function spacesList(rows: SpaceRow[]): HTMLElement {
+// `action` adds a button to the end of a row, for the rows that have one.
+function spacesList(rows: SpaceRow[], action?: (space: SpaceRow) => HTMLElement | null): HTMLElement {
   return h(
     "ul",
     { class: "card" },
@@ -367,7 +372,7 @@ function spacesList(rows: SpaceRow[]): HTMLElement {
       const open = addressLink(s.url) === null ? null : openButton(s);
       return h(
         "li",
-        { class: "row" },
+        { class: action ? "row wide" : "row" },
         tile(s.title, s.name),
         h(
           "div",
@@ -382,7 +387,7 @@ function spacesList(rows: SpaceRow[]): HTMLElement {
           h("span", { class: "nm" }, s.active_version === null ? "Nothing deployed" : "Version " + String(s.active_version)),
           h("span", { class: "mt" }, "Changed " + when(s.updated_at).slice(0, 10)),
         ),
-        h("div", null, open),
+        h("div", null, open, action?.(s)),
       );
     }),
   );
@@ -1290,8 +1295,8 @@ async function show(): Promise<void> {
   }
   const parts = routeParts();
   // An address the dashboard has no screen for is no screen. The first part
-  // is empty (the list), `spaces`, `admin` or `tokens`.
-  if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin", "tokens"].includes(parts[0]))) {
+  // is empty (the list), `spaces`, `galaxies`, `admin` or `tokens`.
+  if (parts === null || (parts[0] !== undefined && !["", "spaces", "galaxies", "admin", "tokens"].includes(parts[0]))) {
     notFound();
     focusHeading();
     return;
@@ -1302,6 +1307,8 @@ async function show(): Promise<void> {
     await adminScreen(mine, parts.slice(1));
   } else if (first === "tokens") {
     await tokensScreen(mine);
+  } else if (first === "galaxies") {
+    await (name ? galaxyScreen(mine, name, tab) : galaxiesScreen(mine));
   } else if (first === "spaces" && name !== undefined) {
     await spaceScreen(mine, name, tab ?? "status", id ?? null);
   } else {

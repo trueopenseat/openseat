@@ -1131,7 +1131,8 @@ const EVENT_WINDOWS: [string, number][] = [
   ["All", 0],
 ];
 
-async function eventsScreen(mine: number, body: HTMLElement): Promise<void> {
+// The events of the Hub, or of one galaxy: `path` is their address in the API.
+async function eventsScreen(mine: number, body: HTMLElement, path = "events", title = "Event log", what = "What the Hub recorded, of every space and of its own."): Promise<void> {
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const more = h("button", { type: "button", hidden: true }, "Load more");
   const note = h("p", { "aria-live": "polite" });
@@ -1146,7 +1147,7 @@ async function eventsScreen(mine: number, body: HTMLElement): Promise<void> {
     mount(
       holder,
       rows.length === 0
-        ? emptyState("There are no events in this window.", "Choose an earlier time.")
+        ? emptyState("There are no events in this window.", next === null ? "Choose an earlier time." : "The Hub has not looked through all of them: load more.")
         : h("div", null, h("p", null, String(shown.length) + " of " + String(rows.length) + " events loaded, oldest first."), eventsTable(shown)),
     );
     more.hidden = next === null;
@@ -1161,7 +1162,7 @@ async function eventsScreen(mine: number, body: HTMLElement): Promise<void> {
       const [, span] = EVENT_WINDOWS[window_] ?? EVENT_WINDOWS[1] ?? ["", 0];
       const since = span === 0 ? "" : "&since=" + encodeURIComponent(new Date(Date.now() - span).toISOString());
       const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-      const answer = await call<Page<HubEventData>>("/api/v1/events?limit=100" + since + after);
+      const answer = await call<Page<HubEventData>>("/api/v1/" + path + "?limit=100" + since + after);
       if (stale(mine)) {
         return;
       }
@@ -1194,8 +1195,8 @@ async function eventsScreen(mine: number, body: HTMLElement): Promise<void> {
   });
   mount(
     body,
-    h("h2", null, "Event log"),
-    h("p", null, "What the Hub recorded, of every space and of its own. Searching looks only at the events loaded."),
+    h("h2", null, title),
+    h("p", null, what + " Searching looks only at the events loaded."),
     bar,
     h("div", { class: "field" }, h("label", null, "Search ", search)),
     holder,

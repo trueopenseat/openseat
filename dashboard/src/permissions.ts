@@ -43,6 +43,15 @@ type ServerPermission =
   | "server.roles.manage"
   | "server.galaxies.create"
   | "server.galaxies.manage";
+type GalaxyPermission =
+  | "galaxy.open"
+  | "galaxy.events.read"
+  | "galaxy.spaces.create"
+  | "galaxy.members.manage"
+  | "galaxy.volumes.manage"
+  | "galaxy.spaces.transfer"
+  | "galaxy.settings.edit"
+  | "galaxy.delete";
 
 interface PermissionData {
   name: string;
@@ -60,7 +69,7 @@ interface RoleHolders {
 }
 
 interface RoleData {
-  kind: "space" | "server";
+  kind: "space" | "server" | "galaxy";
   name: string;
   description: string;
   permissions: string[];
@@ -69,6 +78,8 @@ interface RoleData {
   revision: number;
   reach?: string | null;
   every_space?: string | null;
+  // What a galaxy role gives in every space of the galaxy.
+  space_role?: string | null;
   // Both only after a fresh sign-in, for a person who may read them.
   holders?: RoleHolders;
   followers?: { id: string; user: string; label: string }[];
@@ -89,7 +100,7 @@ function can(space: { my_permissions?: string[] }, perm: SpacePermission): boole
 }
 
 // The Hub answers all of them at once: neither list has a second page.
-async function rolesOf(kind: "space" | "server"): Promise<RoleData[]> {
+async function rolesOf(kind: RoleData["kind"]): Promise<RoleData[]> {
   return (await call<Page<RoleData>>("/api/v1/roles?kind=" + kind)).items;
 }
 

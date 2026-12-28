@@ -200,6 +200,8 @@ async function request<T>(method: "GET" | "POST", path: string, body: unknown): 
     credentials: "omit",
     headers,
     body: body === null ? null : JSON.stringify(body),
+  }).catch(() => {
+    throw failure(0, { message: "The Hub did not answer. Check your connection and try again." });
   });
   const answer = await readBody(response);
   if (response.status === 401) {

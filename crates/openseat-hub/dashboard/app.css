@@ -105,6 +105,17 @@ td > .actions { margin: 0; }
 .row a.nm-link:hover .nm { text-decoration: underline; }
 .row > div { min-width: 0; }
 .row .btn { justify-content: center; }
+.row > div:last-child:has(.btn) { display: flex; gap: 8px; }
+.lead { margin: 0 0 16px; }
+@media (min-width: 821px) { .row.wide { grid-template-columns: 42px minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1.1fr) 130px; } }
+.gx h2 { margin-top: 18px; }
+.gx ul.card { margin: 8px 0 16px; }
+.gx .li:first-child { border-top: 0; }
+.about { grid-column: 3 / -1; color: var(--os-app-mute); font-size: 14px; }
+.offer { flex-wrap: wrap; }
+.li.offer > .x { flex: 1 1 260px; }
+.gx td:first-child { white-space: nowrap; }
+.gx p code { display: inline-block; }
 details.deploy { position: relative; margin: 0; padding: 0; background: none; border: 0; }
 details.deploy > summary { list-style: none; }
 details.deploy > summary::-webkit-details-marker { display: none; }
@@ -240,7 +251,7 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 .find input:focus-visible { outline: none; }
 .find:has(input:focus-visible) { outline: 3px solid var(--os-focus); outline-offset: 2px; }
 nav > .seg { margin: 8px 0 12px; display: inline-flex; }
-#tab > h2:first-child { margin-bottom: 6px; }
+#tab > h2:first-child { margin: 0 0 6px; }
 .scroll table { min-width: 36rem; }
 td, th { min-width: auto; }
 .seg, nav > .seg { overflow-x: auto; max-width: 100%; }

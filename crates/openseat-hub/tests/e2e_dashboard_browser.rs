@@ -3185,7 +3185,7 @@ fn an_administrator_signs_in_again_to_open_a_galaxy_and_change_its_limits() {
         "{seen}"
     );
     assert_eq!(seen["back"], "#/galaxies/analytics", "{seen}");
-    assert_eq!(seen["limits"], json!(["100", "10", "200"]), "{seen}");
+    assert_eq!(seen["limits"], json!(["100", "10", "0"]), "{seen}");
     assert!(
         text("limits_review").contains("100") && text("limits_review").contains('7'),
         "{seen}"

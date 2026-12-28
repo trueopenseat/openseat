@@ -145,6 +145,10 @@ const ICONS = {
         ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.5 }],
         ["rect", { x: 14, y: 14, width: 7, height: 7, rx: 1.5 }],
     ],
+    galaxy: [
+        ["circle", { cx: 12, cy: 12, r: 5 }],
+        ["path", { d: "M16.5 9.5c3.5-1.2 5.7-1.3 6-.3.5 1.4-3.7 4-9.5 5.9S2 17.4 1.500 16c-.3-1 1.8-2.6 5-4.2" }],
+    ],
     users: [
         ["circle", { cx: 9, cy: 8, r: 3.5 }],
         ["path", { d: "M2.5 20c.6-3.6 3-5.5 6.5-5.5s5.9 1.9 6.5 5.5M16 5a3.2 3.2 0 0 1 0 6M18.5 14.8c1.8.8 2.8 2.5 3 5" }],
@@ -480,6 +484,8 @@ async function request(method, path, body) {
         credentials: "omit",
         headers,
         body: body === null ? null : JSON.stringify(body),
+    }).catch(() => {
+        throw failure(0, { message: "The Hub did not answer. Check your connection and try again." });
     });
     const answer = await readBody(response);
     if (response.status === 401) {
@@ -882,6 +888,9 @@ function titleOf(parts) {
         const label = TABS.find(([key]) => key === (tab ?? "status"));
         return [label === undefined ? "Status" : label[1], name];
     }
+    if (first === "galaxies") {
+        return name === undefined ? ["Galaxies"] : ["Galaxy", name];
+    }
     return [first === "tokens" ? "Tokens" : "Spaces"];
 }
 function codeLink(code) {
@@ -1059,10 +1068,10 @@ async function listScreen(mine) {
     markFilters();
     await load();
 }
-function spacesList(rows) {
+function spacesList(rows, action) {
     return h("ul", { class: "card" }, ...rows.map((s) => {
         const open = addressLink(s.url) === null ? null : openButton(s);
-        return h("li", { class: "row" }, tile(s.title, s.name), h("div", null, h("a", { href: route("spaces", s.name), class: "nm-link" }, h("span", { class: "nm" }, bdi(s.title === null || s.title === "" ? s.name : s.title))), h("span", { class: "mt" }, words(s.type), " · ", bdi(s.name))), h("div", null, stateMark(s.state)), h("div", { class: "h" }, h("span", { class: "nm" }, s.active_version === null ? "Nothing deployed" : "Version " + String(s.active_version)), h("span", { class: "mt" }, "Changed " + when(s.updated_at).slice(0, 10))), h("div", null, open));
+        return h("li", { class: action ? "row wide" : "row" }, tile(s.title, s.name), h("div", null, h("a", { href: route("spaces", s.name), class: "nm-link" }, h("span", { class: "nm" }, bdi(s.title === null || s.title === "" ? s.name : s.title))), h("span", { class: "mt" }, words(s.type), " · ", bdi(s.name))), h("div", null, stateMark(s.state)), h("div", { class: "h" }, h("span", { class: "nm" }, s.active_version === null ? "Nothing deployed" : "Version " + String(s.active_version)), h("span", { class: "mt" }, "Changed " + when(s.updated_at).slice(0, 10))), h("div", null, open, action?.(s)));
     }));
 }
 function openButton(space) {
@@ -1671,7 +1680,7 @@ async function show() {
         stopCurrent = null;
     }
     const parts = routeParts();
-    if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin", "tokens"].includes(parts[0]))) {
+    if (parts === null || (parts[0] !== undefined && !["", "spaces", "galaxies", "admin", "tokens"].includes(parts[0]))) {
         notFound();
         focusHeading();
         return;
@@ -1683,6 +1692,9 @@ async function show() {
     }
     else if (first === "tokens") {
         await tokensScreen(mine);
+    }
+    else if (first === "galaxies") {
+        await (name ? galaxyScreen(mine, name, tab) : galaxiesScreen(mine));
     }
     else if (first === "spaces" && name !== undefined) {
         await spaceScreen(mine, name, tab ?? "status", id ?? null);
@@ -2989,9 +3001,10 @@ function freshSignInButton() {
         },
     });
 }
-async function adminReview(change, at, message) {
+async function adminReview(change, at, message, space) {
     try {
         const review = await send("/api/v1/reviews", {
+            ...(space === undefined ? {} : { space }),
             changes: [change],
             return_to: "/",
         });
@@ -3007,11 +3020,11 @@ async function serverRoles(id, now, ...first) {
     const [roles, all] = await Promise.all([rolesOf("server"), catalogue()]);
     return rolePicker(id, "Server role", [...first, ...roles], now, (role) => lacking(role, mine, all));
 }
-function roleButton(label, name, now, first, change, place) {
+function roleButton(label, name, now, pick, change, place) {
     const title = label + " of " + visible(cut(name, 60));
     const open = async () => {
         try {
-            const picker = await serverRoles("role", now, ...first);
+            const picker = await pick();
             const said = note("role.note");
             const review = on(h("button", { type: "button", class: "p" }, "Review the role"), {
                 click: () => {
@@ -3093,8 +3106,8 @@ async function adminScreen(mine, rest) {
             await usersScreen(mine, body);
     }
 }
-async function pagedScreen(mine, body, title, part, form, drawn) {
-    const place = { at: route("admin", part), panel: h("div", null), message: h("p", { "aria-live": "polite" }) };
+async function pagedScreen(mine, body, title, part, form, drawn, at = route("admin", part)) {
+    const place = { at, panel: h("div", null), message: h("p", { "aria-live": "polite" }) };
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     const more = h("button", { type: "button", hidden: true }, "Load more");
     mount(body, h("h2", null, title), place.panel, holder, more, place.message, form && form(place));
@@ -3152,7 +3165,7 @@ function userActions(user, place) {
             void adminReview(change, place.at, place.message);
         },
     });
-    return h("div", { class: "actions" }, roleButton("Change the role", user.name, user.role, [], (role) => ({ kind: "user_role", name: user.name, role }), place), user.disabled
+    return h("div", { class: "actions" }, roleButton("Change the role", user.name, user.role, () => serverRoles("role", user.role), (role) => ({ kind: "user_role", name: user.name, role }), place), user.disabled
         ? button("Enable", { kind: "user_enable", name: user.name })
         : button("Disable", { kind: "user_disable", name: user.name }), button("Reset password", { kind: "user_reset_password", name: user.name }));
 }
@@ -3216,7 +3229,7 @@ function memberList(group, manage, place) {
 function groupActions(group, place) {
     const change = (role) => ({ kind: "group_role", name: group.name, role: role === NO_ROLE.name ? null : role });
     const add = h("input", { type: "text", "aria-label": "Users to add to " + visible(cut(group.name, 60)) });
-    return h("span", null, roleButton("Change the server role", group.name, group.role ?? NO_ROLE.name, [NO_ROLE], change, place), " ", h("label", null, "Add ", add), " ", on(h("button", { type: "button" }, "Add members"), {
+    return h("span", null, roleButton("Change the server role", group.name, group.role ?? NO_ROLE.name, () => serverRoles("role", group.role ?? NO_ROLE.name, NO_ROLE), change, place), " ", h("label", null, "Add ", add), " ", on(h("button", { type: "button" }, "Add members"), {
         click: () => {
             const names = namesOf(add);
             if (names.length === 0) {
@@ -3309,7 +3322,16 @@ function permissionGroups(names, all) {
 const FIXED = new Map([["space.open", " Every space role holds it."], ["server.roles.manage", " Only the role admin holds it."]]);
 function rolePart(title, same, fields, change) {
     const message = h("p", { "aria-live": "polite" });
-    const review = on(h("button", { type: "button" }, "Review the change"), { click: () => void adminReview(...change(), message) });
+    const ask = () => {
+        const asked = change();
+        if (typeof asked === "string") {
+            mount(message, asked);
+        }
+        else {
+            void adminReview(asked[0], asked[1], message, asked[2]);
+        }
+    };
+    const review = on(h("button", { type: "button" }, "Review the change"), { click: ask });
     return h("details", null, h("summary", null, title), h("p", null, "Or with ", same), ...fields, review, message);
 }
 function roleForm(kind, now, spaceRoles, all) {
@@ -3365,6 +3387,203 @@ function deleteForm(role, server, space) {
         { kind: "role_delete", role_kind: role.kind, name: role.name, replace_with: move.chosen() },
         ROLES_AT,
     ]);
+}
+const GALAXIES_AT = route("galaxies");
+const GALAXY_IS = "A galaxy is a group of spaces that belongs to a team, not to one person. Its members share the spaces, and nobody who leaves takes one along.";
+const GIB = 2 ** 30;
+function within(galaxy, perm) {
+    return galaxy.my_galaxy_permissions?.includes(perm) ?? false;
+}
+async function galaxiesScreen(mine) {
+    const offers = h("div", { class: "gx" });
+    const old = h("div", null);
+    const body = h("div", { class: "gx" });
+    mount(root(), h("h1", null, "Galaxies"), h("p", { class: "sub" }, GALAXY_IS), old, offers, body);
+    await Promise.all([
+        offersPart(mine, offers),
+        oldSignIn(mine, old),
+        pagedScreen(mine, body, "Galaxies you may open", "galaxies", null, (rows) => rows.length === 0
+            ? emptyState("You are in no galaxy.", ...(may("server.galaxies.create")
+                ? ["Create one with ", command("openseat galaxy create"), "."]
+                : ["Ask an owner of a galaxy to add you, or an administrator of the Hub to create one."]))
+            : h("ul", { class: "card" }, ...rows.map(galaxyRow))),
+    ]);
+}
+function galaxyRow(galaxy) {
+    return h("li", { class: "row" }, tile(galaxy.title, galaxy.name), h("div", null, h("a", { href: route("galaxies", galaxy.name), class: "nm-link" }, h("span", { class: "nm" }, bdi(galaxy.title || galaxy.name))), h("span", { class: "mt" }, bdi(galaxy.name), " · " + count(galaxy.counts.spaces, "space", "spaces"))), h("div", { class: "h about" }, bdi(galaxy.description)));
+}
+async function oldSignIn(mine, place) {
+    if (!may("server.galaxies.manage")) {
+        return;
+    }
+    const roles = await rolesOf("server").catch(() => []);
+    if (!stale(mine) && !roles[0]?.holders) {
+        mount(place, h("p", { class: "note" }, "Galaxies you are not a member of are listed only for 15 minutes after you sign in. ", freshSignInButton()));
+    }
+}
+async function offersPart(mine, place) {
+    try {
+        const offers = await call("/api/v1/offers");
+        if (stale(mine) || offers.length === 0) {
+            return;
+        }
+        const message = h("p", { "aria-live": "polite" });
+        mount(place, h("h2", null, "Spaces offered to you"), h("p", null, "If you accept one, you own it, and the members of its galaxy lose what the galaxy gave them there."), h("ul", { class: "card" }, ...offers.map((offer) => offerRow(offer, message))), message);
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            stopped(place, e);
+        }
+    }
+}
+function offerRow(offer, message) {
+    const along = [
+        count(offer.secret_count ?? 0, "secret", "secrets"),
+        count(offer.attachment_count ?? 0, "integration", "integrations"),
+        count(offer.rule_count ?? 0, "access rule", "access rules"),
+        ...(offer.has_source ? ["a Git source"] : []),
+    ];
+    return h("li", { class: "li offer" }, h("div", { class: "x" }, h("span", { class: "nm" }, bdi(offer.space)), h("span", { class: "mt" }, "From the galaxy ", bdi(offer.galaxy), ", offered by ", bdi(offer.by_user), " until " + whenShort(offer.expires_at)), h("span", { class: "mt" }, "Comes with " + along.join(", ")), may("server.spaces.create")
+        ? h("span", { class: "mt" }, "Or decline it with ", command("openseat spaces decline"))
+        : h("span", { class: "mt" }, "Your role on this Hub does not let you own a space, so you cannot accept it.")), may("server.spaces.create")
+        ? on(h("button", { type: "button", "aria-label": "Review accepting " + visible(cut(offer.space, 60)) }, "Review accepting it"), {
+            click: () => void adminReview({ kind: "space_move", to: "me" }, GALAXIES_AT, message, offer.space),
+        })
+        : null);
+}
+const GALAXY_PARTS = [
+    ["spaces", "Spaces", "galaxy.open"],
+    ["members", "Members", "galaxy.open"],
+    ["events", "Events", "galaxy.events.read"],
+];
+async function galaxyScreen(mine, name, tab) {
+    const view = root();
+    const back = h("a", { href: GALAXIES_AT, class: "crumb" }, icon("back"), "All galaxies");
+    const path = "galaxies/" + encodeURIComponent(name);
+    mount(view, h("p", { "aria-busy": "true" }, "Loading."));
+    let galaxy;
+    try {
+        galaxy = await call("/api/v1/" + path);
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            stopped(view, e, back, h("h1", null, "Galaxy"));
+        }
+        return;
+    }
+    if (stale(mine)) {
+        return;
+    }
+    const parts = GALAXY_PARTS.filter(([, , perm]) => within(galaxy, perm));
+    const [key, label] = parts.find(([part]) => part === tab) ?? ["spaces", "Spaces"];
+    setTitle(label, name);
+    const body = h("div", { id: "tab", class: "gx" });
+    mount(view, back, h("div", { class: "top" }, h("div", { class: "head" }, tile(galaxy.title, name), h("div", null, h("h1", null, bdi(galaxy.title || name)), h("p", { class: "sub" }, galaxy.title ? h("span", { class: "m" }, bdi(name)) : null, galaxy.title && galaxy.description ? " · " : null, h("bdi", null, visible(galaxy.description)))))), h("p", { class: "sub lead" }, GALAXY_IS), h("nav", { "aria-label": "Parts of the galaxy" }, h("div", { class: "tabs" }, ...parts.map(([part, text]) => h("a", { href: part === "spaces" ? route("galaxies", name) : route("galaxies", name, part), "aria-current": part === key && "page" }, text)))), body);
+    if (key === "members") {
+        await galaxyMembers(mine, body, galaxy, path);
+    }
+    else if (key === "events") {
+        await eventsScreen(mine, body, path + "/events", "Events", "What the Hub recorded of this galaxy, its members and its spaces.");
+    }
+    else {
+        await galaxySpaces(mine, body, galaxy, path);
+    }
+}
+async function galaxySpaces(mine, body, galaxy, path) {
+    const at = route("galaxies", galaxy.name);
+    const creates = within(galaxy, "galaxy.spaces.create");
+    const gives = within(galaxy, "galaxy.spaces.transfer");
+    const { spaces } = galaxy.counts;
+    const forms = h("div", null, creates ? h("p", null, command("openseat deploy --galaxy"), " makes a new space in it.") : null, gives ? h("p", null, command("openseat spaces withdraw"), " takes back an offer. The events of the galaxy say which offers were made.") : null, creates ? moveForm(galaxy.name, at) : null, may("server.galaxies.manage") ? limitsForm(galaxy, at) : null);
+    await pagedScreen(mine, body, "Spaces", path + "/spaces", () => forms, (rows, place) => h("div", null, h("p", null, `The galaxy has ${spaces} of at most ${count(galaxy.bounds.max_spaces, "space", "spaces")}. You see those you may open.`), rows.length === 0
+        ? emptyState(spaces === 0 ? "The galaxy has no spaces." : "You may open none of the galaxy's spaces.", spaces > 0 ? "Ask an owner of the galaxy for access." : creates ? "Make one with the command below, or move one of yours in." : "A member who may create spaces makes the first one.")
+        :
+            spacesList(rows, gives ? (space) => (can(space, "space.delete") ? offerButton(space.name, place) : null) : undefined)), at);
+}
+function offerButton(space, place) {
+    const title = "Offer " + visible(cut(space, 60)) + " to a person";
+    const button = on(h("button", { type: "button", class: "btn s", "aria-label": title }, "Offer"), {
+        click: () => {
+            const to = control("User name", "offer-to", "text", "They have seven days to accept. Until then nothing changes. If they accept, they own the space, and the galaxy's members lose what the galaxy gave them there.");
+            const said = note("offer-note");
+            const review = on(h("button", { type: "button", class: "p" }, "Review the offer"), {
+                click: () => {
+                    const account = valueOf(to.input);
+                    if (account === "") {
+                        mount(said, "Give the name of the user.");
+                        return;
+                    }
+                    void adminReview({ kind: "space_move", to: { account } }, place.at, said, space);
+                },
+            });
+            const close = on(h("button", { type: "button" }, "Close"), { click: () => closePanel(place.panel, button) });
+            openPanel(place.panel, h("section", { class: "card panel", "aria-label": title }, h("h3", null, title), to.box, h("p", { class: "actions" }, review, close), said));
+        },
+    });
+    return button;
+}
+function moveForm(galaxy, at) {
+    const space = control("Name of the space", "move-space", "text", "A space that you own.");
+    return rolePart("Move a space of yours into this galaxy", command("openseat spaces move"), [h("p", null, "The galaxy owns it from then on: its owners and admins may change it, give it away and delete it. You can still deploy to it while you are a member."), space.box], () => {
+        const name = valueOf(space.input);
+        return name === "" ? "Give the name of the space." : [{ kind: "space_move", to: { galaxy } }, at, name];
+    });
+}
+function limitsForm(galaxy, at) {
+    const { max_spaces, max_volumes, volume_quota } = galaxy.bounds;
+    const fields = [
+        ["max_spaces", 1, control("Spaces", "limit-spaces", "text", null, String(max_spaces))],
+        ["max_volumes", 1, control("Volumes", "limit-volumes", "text", "Volumes are storage that spaces of the galaxy share.", String(max_volumes))],
+        ["volume_quota", GIB, control("Room of all volumes together, in GiB", "limit-quota", "text", null, String(volume_quota / GIB))],
+    ];
+    return rolePart("Change the limits", command("openseat admin galaxies bounds"), [h("p", null, "The most the galaxy may have. A limit below what it has takes nothing away; it only stops more."), ...fields.map(([, , field]) => field.box)], () => {
+        const changed = fields.filter(([, , { input }]) => input.value.trim() !== input.defaultValue);
+        const bounds = Object.fromEntries(changed.map(([key, unit, { input }]) => [key, input.value.trim() === "" ? NaN : Math.round(Number(input.value) * unit)]));
+        return changed.length === 0
+            ? "Change one of the limits."
+            : Object.values(bounds).some((n) => !Number.isSafeInteger(n) || n < 0)
+                ? "A limit is a number, 0 or more."
+                : [{ kind: "galaxy_bounds", galaxy: galaxy.name, bounds }, at];
+    });
+}
+async function galaxyMembers(mine, body, galaxy, path) {
+    const place = { at: route("galaxies", galaxy.name, "members"), panel: h("div", null), message: h("p", { "aria-live": "polite" }) };
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    mount(body, h("h2", null, "Members"), h("p", null, "The role of a member counts in every space of the galaxy, also in one that is made later. The role of a group is held by everyone in the group."), place.panel, holder, place.message);
+    try {
+        const [members, roles, all] = await Promise.all([call("/api/v1/" + path + "/members"), rolesOf("galaxy"), catalogue()]);
+        if (stale(mine)) {
+            return;
+        }
+        const held = new Set(galaxy.my_galaxy_permissions);
+        const lacks = (role) => lacking(role, held, all);
+        const worded = roles.map((role) => ({ ...role, description: `${role.description} ${role.space_role ? "In every space: the role " + role.space_role + "." : "No role in its spaces."}` }));
+        const manages = within(galaxy, "galaxy.members.manage");
+        const change = (member, role) => ({ kind: "galaxy_member", galaxy: galaxy.name, principal_kind: member.kind, principal: member.name, role });
+        const actions = (member) => roles.some((role) => role.name === member.role && lacks(role).length > 0)
+            ? h("span", { class: "help" }, "This role holds more than you do.")
+            : h("div", { class: "actions" }, roleButton("Change the role", member.name, member.role, () => Promise.resolve(rolePicker("role", "Galaxy role", worded, member.role, lacks)), (role) => change(member, role), place), on(h("button", { type: "button", "aria-label": "Remove " + visible(cut(member.name, 60)) }, "Remove"), {
+                click: () => void adminReview(change(member, null), place.at, place.message),
+            }));
+        mount(holder, members.length === 0
+            ? emptyState("The galaxy has no members.", manages ? "Add one below." : "An administrator of the Hub names an owner.")
+            : table(["Name", "Kind", "Role", ...(manages ? ["Actions"] : [])], members.map((m) => [bdi(m.name), words(m.kind), bdi(m.role), ...(manages ? [actions(m)] : [])])), manages ? memberForm(worded, lacks, change, place.at) : null, h("h3", null, "What each role gives"), h("dl", null, ...worded.flatMap((role) => fact(visible(role.name), bdi(role.description)))));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            stopped(holder, e);
+        }
+    }
+}
+function memberForm(roles, lacks, change, at) {
+    const name = control("User or group name", "new-member-name", "text", null);
+    const group = h("input", { type: "checkbox", id: "new-member-group" });
+    const picker = rolePicker("new-member", "Role", roles, null, lacks);
+    return rolePart("Add a member", command("openseat galaxy members add"), [name.box, h("div", { class: "field" }, h("label", null, group, "It is a group")), picker.element], () => {
+        const role = picker.chosen();
+        const who = valueOf(name.input);
+        return who === "" ? "Give the name of the user or the group." : role === null ? "Choose a role." : [change({ kind: group.checked ? "group" : "user", name: who, role }, role), at];
+    });
 }
 function givesNow({ entry, held, spaces, spaces_more: more }) {
     const places = more > 0 ? [...spaces, `${more} not named here`] : spaces;
@@ -4065,7 +4284,7 @@ const EVENT_WINDOWS = [
     ["The last 7 days", 7 * 86_400_000],
     ["All", 0],
 ];
-async function eventsScreen(mine, body) {
+async function eventsScreen(mine, body, path = "events", title = "Event log", what = "What the Hub recorded, of every space and of its own.") {
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     const more = h("button", { type: "button", hidden: true }, "Load more");
     const note = h("p", { "aria-live": "polite" });
@@ -4078,7 +4297,7 @@ async function eventsScreen(mine, body) {
         const needle = valueOf(search).toLowerCase();
         const shown = needle === "" ? rows : rows.filter((e) => eventText(e).toLowerCase().includes(needle));
         mount(holder, rows.length === 0
-            ? emptyState("There are no events in this window.", "Choose an earlier time.")
+            ? emptyState("There are no events in this window.", next === null ? "Choose an earlier time." : "The Hub has not looked through all of them: load more.")
             : h("div", null, h("p", null, String(shown.length) + " of " + String(rows.length) + " events loaded, oldest first."), eventsTable(shown)));
         more.hidden = next === null;
     };
@@ -4092,7 +4311,7 @@ async function eventsScreen(mine, body) {
             const [, span] = EVENT_WINDOWS[window_] ?? EVENT_WINDOWS[1] ?? ["", 0];
             const since = span === 0 ? "" : "&since=" + encodeURIComponent(new Date(Date.now() - span).toISOString());
             const after = next === null ? "" : "&after=" + encodeURIComponent(next);
-            const answer = await call("/api/v1/events?limit=100" + since + after);
+            const answer = await call("/api/v1/" + path + "?limit=100" + since + after);
             if (stale(mine)) {
                 return;
             }
@@ -4121,7 +4340,7 @@ async function eventsScreen(mine, body) {
             void load(false);
         },
     });
-    mount(body, h("h2", null, "Event log"), h("p", null, "What the Hub recorded, of every space and of its own. Searching looks only at the events loaded."), bar, h("div", { class: "field" }, h("label", null, "Search ", search)), holder, more, note);
+    mount(body, h("h2", null, title), h("p", null, what + " Searching looks only at the events loaded."), bar, h("div", { class: "field" }, h("label", null, "Search ", search)), holder, more, note);
     await load(true);
 }
 function eventText(e) {
@@ -4228,7 +4447,7 @@ function frame(user) {
                 focusNode(main);
             }
         },
-    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), sideLink(route("tokens"), "link", "Tokens"), admin[0] ? h("p", { class: "label" }, "Administration") : null, ...admin.map(([key, name, text]) => sideLink(route("admin", key), name, text))), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
+    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), sideLink(route("galaxies"), "galaxy", "Galaxies"), sideLink(route("tokens"), "link", "Tokens"), admin[0] ? h("p", { class: "label" }, "Administration") : null, ...admin.map(([key, name, text]) => sideLink(route("admin", key), name, text))), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
     markSide();
 }
 function problem(text, retry) {
