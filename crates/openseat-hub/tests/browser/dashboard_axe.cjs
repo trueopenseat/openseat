@@ -219,6 +219,11 @@ run([], async (browser, out, step) => {
         await page.locator('#view details .problem').waitFor();
         await axe('#/galaxies/analytics/members (add, refused)');
         await seen('#/galaxies/analytics/volumes');
+        await page.getByText('Make a volume', { exact: true }).click();
+        await page.getByRole('button', { name: 'Connect shared to a space', exact: true }).click();
+        await axe('#/galaxies/analytics/volumes (make, connect)');
+        await page.getByRole('button', { name: 'Change the limit of shared', exact: true }).click();
+        await axe('#/galaxies/analytics/volumes (change)');
         await seen('#/galaxies/analytics/events');
         await seen('#/spaces/board');
         await seen('#/spaces/board/access');

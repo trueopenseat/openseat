@@ -368,6 +368,140 @@ run([], async (browser, out, step) => {
       out.mounts_overflow = await overflow(owner);
       step('the volumes of a galaxy');
     },
+    // The forms of the volumes, against made-up answers of the Hub.
+    async volume_forms() {
+      const page = await open('gadm');
+      const VOLUMES = '#/galaxies/analytics/volumes';
+      const headers = { 'access-control-allow-origin': input.dashboard };
+      const json = (route, body, status = 200) => route.fulfill({ status, headers, contentType: 'application/json', body: JSON.stringify(body) });
+      out.asked = {};
+      let last = null;
+      // An answer that names no page leaves the person where they are.
+      let answer = {};
+      await page.route(input.hub + '/api/v1/reviews', (route) => {
+        last = route.request().postDataJSON();
+        return json(route, answer, 201);
+      });
+      await page.route(input.hub + '/api/v1/users/me', async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const real = await route.fetch();
+        const me = await real.json();
+        me.permissions = me.permissions.concat(input.manages ? ['server.galaxies.manage'] : []);
+        return route.fulfill({ response: real, json: me });
+      });
+      const button = (name) => page.getByRole('button', { name, exact: true });
+      const panel = page.locator('#view section.panel:not(.volume)');
+      // Presses the button of the panel; what was sent, or what the page says.
+      const sent = async (place, key) => {
+        last = null;
+        await place.getByRole('button', { name: 'Review the change' }).click();
+        await place.locator('[aria-live]').filter({ hasText: /./ }).waitFor();
+        out.asked[key] = last ?? (await place.locator('[aria-live]').innerText());
+      };
+      await go(page, VOLUMES);
+      out.view = await view(page);
+      out.controls = await controls(page);
+
+      await button('Connect shared to a space').click();
+      out.heading = await page.evaluate(() => document.activeElement.innerText);
+      out.connect = await panel.innerText();
+      out.folder = await page.locator('#connect-path').inputValue();
+      await sent(panel, 'no_space');
+      await page.locator('#connect-space-board').check();
+      await sent(panel, 'connect');
+      await page.locator('#connect-mode-write').check();
+      await page.locator('#connect-path').fill('/mnt/data');
+      await sent(panel, 'connect_write');
+      await panel.getByRole('button', { name: 'Close' }).click();
+      out.focus = await page.evaluate(() => document.activeElement.getAttribute('aria-label'));
+
+      await button('Disconnect ingest from shared').click();
+      out.disconnect = await panel.innerText();
+      await sent(panel, 'disconnect');
+
+      await button('Change the limit of fast').click();
+      await sent(panel, 'same');
+      await page.locator('#volume-limit').fill('ten');
+      await sent(panel, 'no_number');
+      await page.locator('#volume-limit').fill('0');
+      await sent(panel, 'nothing');
+      await page.locator('#volume-limit').fill('12.5');
+      await sent(panel, 'limit');
+      await page.locator('#volume-limit').fill('10');
+      await page.locator('#volume-writers').uncheck();
+      await sent(panel, 'writers');
+
+      await button('Delete fast').click();
+      out.delete = await panel.innerText();
+      await sent(panel, 'delete');
+      if (input.manages) {
+        await button('Restore old').click();
+        await sent(panel, 'restore');
+      }
+
+      const make = form(page, 'Make a volume');
+      await make.locator('summary').click();
+      await sent(make, 'no_name');
+      await page.locator('#new-volume-name').fill('models');
+      await sent(make, 'no_limit');
+      await page.locator('#new-volume-limit').fill('5');
+      await page.locator('#new-volume-kind-systemd').check();
+      out.backend_hidden = await page.locator('#new-volume-backend').isHidden();
+      await sent(make, 'make');
+      await page.locator('#new-volume-kind-podman').check();
+      await sent(make, 'no_backend');
+      await page.locator('#new-volume-backend').fill('pod-main');
+      await page.locator('#new-volume-writers').check();
+      await sent(make, 'make_podman');
+      out.overflow = await overflow(page);
+      step('what each form asks');
+
+      // A galaxy without a volume, and one that may have no more.
+      await go(page, '#/galaxies/finance/volumes');
+      out.none = await view(page);
+      out.none_controls = await controls(page);
+      await page.route(input.hub + '/api/v1/galaxies/analytics', async (route) => {
+        const real = await route.fetch();
+        const galaxy = await real.json();
+        galaxy.bounds.max_volumes = galaxy.counts.volumes;
+        return route.fulfill({ response: real, json: galaxy });
+      });
+      await go(page, VOLUMES);
+      out.full = await view(page);
+      out.full_controls = await controls(page);
+      step('no room');
+
+      // How a review ended: with a warning, and with a change that goes on.
+      const back = async (id, review) => {
+        answer = { id, page: '/auth/review/' + id };
+        await page.route(input.hub + '/auth/review/' + id, (route) => route.fulfill({ contentType: 'text/html', body: '<h1>Review</h1>' }));
+        await page.route(input.hub + '/api/v1/reviews/' + id, (route) => json(route, { id, ...review }));
+        await button('Delete fast').click();
+        await panel.getByRole('button', { name: 'Review the change' }).click();
+        await page.waitForURL(input.hub + '/auth/review/' + id);
+        await enter(page, input.dashboard + '/');
+        await page.locator('#note p').first().waitFor();
+        await settled(page);
+        return page.locator('#note').innerText();
+      };
+      out.noted = await back('one', { state: 'done', note: 'The quota is \u202enot in force yet.' });
+      out.noted_warns = await page.locator('#note .warn').count();
+      out.back = new URL(page.url()).hash;
+      out.begun = await back('two', { state: 'begun', change_ids: ['0193a5b0-0000-7000-8000-000000000050'] });
+      let change = { state: 'starting', error: null };
+      await page.route(input.hub + '/api/v1/changes/*', (route) => json(route, change));
+      const look = button('See how it stands');
+      const looked = async (words) => {
+        await look.click();
+        await page.locator('#note').getByText(words).waitFor();
+        return page.locator('#note').innerText();
+      };
+      out.starting = await looked('are starting');
+      change = { state: 'failed', error: { code: 'volume.writer_taken', message: 'ingest writes to it.' } };
+      out.failed = await looked('did not work');
+      out.look_again = await look.isVisible();
+      step('how a review ended');
+    },
     async trouble() {
       const page = await open('gown');
       await go(page, MEMBERS);

@@ -38,9 +38,20 @@ function scheduleStateWords(state: string): string {
   }
 }
 
+interface ReviewData {
+  state?: string;
+  error?: string | null;
+  changes_made?: number | null;
+  changes_total?: number | null;
+  // What the Hub warned of when it made the change.
+  note?: string;
+  // Of a review that is `begun`: the changes that go on.
+  change_ids?: string[];
+}
+
 // The words a review's outcome is shown in, after the Hub's page sent the
 // browser back.
-function reviewWords(review: { state?: string; error?: string | null; changes_made?: number | null; changes_total?: number | null }): string {
+function reviewWords(review: ReviewData): string {
   switch (review.state) {
     case "done":
       return "The change was made.";
@@ -64,6 +75,32 @@ function reviewWords(review: { state?: string; error?: string | null; changes_ma
   }
 }
 
+// A change that the Hub took and that ends later. The page has no timer, so the
+// person asks how it stands.
+function begunChange(id: string): HTMLElement {
+  const said = h("span", null, "The space is being brought to the change. ");
+  const look = on(h("button", { type: "button", class: "btn s" }, "See how it stands"), {
+    click: () => {
+      void (async () => {
+        try {
+          const { state, error, note } = await call<{ state: string; error: { message?: string } | null; note?: string }>("/api/v1/changes/" + encodeURIComponent(id));
+          const words = new Map([
+            ["queued", "It waits for another change of the space. "],
+            ["starting", "The new instances are starting. "],
+            ["succeeded", "It is done: the space runs with the change. "],
+            ["failed", "It did not work. "],
+          ]);
+          mount(said, words.get(state) ?? "The Hub did not say how it stands. ", visible(cut(error?.message ?? note ?? "", 400)), " ");
+          look.hidden = state === "succeeded" || state === "failed";
+        } catch (e) {
+          mount(said, ...failureParts(e), " ");
+        }
+      })();
+    },
+  });
+  return h("p", { "aria-live": "polite" }, said, look);
+}
+
 // Shows how the review the browser came back from ended, in the place the
 // frame keeps for notes.
 async function showReviewOutcome(id: string, mine: number): Promise<void> {
@@ -72,13 +109,11 @@ async function showReviewOutcome(id: string, mine: number): Promise<void> {
     return;
   }
   try {
-    const review = await call<{ state?: string; error?: string | null; changes_made?: number | null; changes_total?: number | null }>(
-      "/api/v1/reviews/" + encodeURIComponent(id),
-    );
+    const review = await call<ReviewData>("/api/v1/reviews/" + encodeURIComponent(id));
     if (stale(mine)) {
       return;
     }
-    mount(place, h("p", { class: "note" }, reviewWords(review)));
+    mount(place, h("p", { class: "note" }, reviewWords(review)), review.note ? h("p", { class: "warn" }, visible(cut(review.note, 400))) : null, ...(review.change_ids ?? []).map(begunChange));
   } catch (e) {
     if (stale(mine)) {
       return;

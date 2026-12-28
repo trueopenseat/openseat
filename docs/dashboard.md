@@ -319,8 +319,17 @@ A galaxy's page (`#/galaxies/<name>`) has these parts:
 | | | **Move a space of yours into this galaxy** (`space_move`) | `galaxy.spaces.create`, for the space's owner |
 | | | **Change the limits** (`galaxy_bounds`) | `server.galaxies.manage` |
 | Members | each account and group with its galaxy role, and what each role gives | **Add a member**, **Change the role**, **Remove** (`galaxy_member`) | `galaxy.members.manage` |
-| Volumes | the storage that its spaces share: what each volume holds of its quota and when that was measured, whether the quota is enforced, its state, which spaces use it, and what is wrong | nothing yet: `openseat galaxy volume` | `galaxy.open` |
+| Volumes | the storage that its spaces share: what each volume holds of its storage limit (its quota) and when that was measured, whether the limit is enforced, its state, which spaces use it, and what is wrong | **Make a volume** (`volume_create`), **Change the limit** and who may write (`volume_update`), **Delete** (`volume_delete`) | `galaxy.volumes.manage` |
+| | | **Connect to a space**, **Disconnect** (`volume_mount`) | `galaxy.volumes.manage`, and `space.settings.edit` in the space |
+| | | **Restore** a deleted volume (`volume_restore`) | `galaxy.volumes.manage` to see the buttons, and `server.galaxies.manage` |
 | Events | what the Hub recorded of the galaxy, its members and its spaces | nothing | `galaxy.events.read` |
+
+Each form of a volume says before the review what happens: connecting and
+disconnecting replace the running instances of the space, and a deleted
+volume keeps its files until the date the page then shows. A volume that a
+space uses has no **Delete**. Back from the Hub's page, a warning of the Hub
+stands under the outcome, and a change that is still going on has the button
+**See how it stands**: the page asks the Hub only when it is pressed.
 
 A button is drawn for a permission the person has in this galaxy
 (`my_galaxy_permissions`), and the Hub decides again. A role that holds more

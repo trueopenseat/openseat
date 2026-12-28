@@ -2938,7 +2938,9 @@ const GALAXY_TITLE: &str =
 fn galaxies(part: &str, more: usize) -> serde_json::Value {
     require_playwright();
     let hub = PlainHub::start(&match part {
-        "volumes" => format!("{ON}{}", galaxy_volumes::ROOM),
+        "volumes" | "volume_forms" | "volume_forms_admin" => {
+            format!("{ON}{}", galaxy_volumes::ROOM)
+        }
         _ => ON.to_owned(),
     });
     let mut cookies = serde_json::Map::new();
@@ -3013,7 +3015,7 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
             json!({"name": name, "owner": "gadm"}),
         );
     }
-    if part == "volumes" {
+    if part.starts_with("volume") {
         hub.add_space("ingest", "gown", Visibility::Private, None, "static", 1);
         ask(
             "POST",
@@ -3045,7 +3047,8 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
     let seen = drive(
         "dashboard_galaxies.cjs",
         &json!({
-            "part": part,
+            "part": part.trim_end_matches("_admin"),
+            "manages": part.ends_with("_admin"),
             "hub": hub.origin(),
             "dashboard": format!("http://dash.localhost:{}", hub.port),
             "cookies": cookies,
@@ -3114,7 +3117,7 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
             &[
                 "over quota",
                 "1.5 GiB of 1 GiB",
-                "holds more than its quota",
+                "holds more than its storage limit",
             ],
         ),
         ("blind", &["over quota", "could not be measured"]),
@@ -3129,10 +3132,11 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
     // Only what is wrong is a warning.
     assert_eq!(seen["warned"], json!(["blind", "full", "shared"]), "{seen}");
     // Who may not manage volumes is told of no command and sees no button.
+    assert!(!text("view").contains("Quota"), "{seen}");
     assert!(!text("view").contains("openseat "), "{seen}");
     assert_eq!(seen["controls"], json!([]), "{seen}");
     assert!(
-        text("manager").contains("openseat galaxy volume create"),
+        text("manager").contains("first disconnect it from every space"),
         "{seen}"
     );
     // An empty galaxy says what a volume is and what comes next.
@@ -3141,7 +3145,7 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
         "{seen}"
     );
     assert!(
-        text("none").contains("openseat galaxy volume create"),
+        text("none").contains("Make a volume"),
         "{seen}"
     );
     assert_eq!(seen["overflow"], 0, "{seen}");
@@ -3159,6 +3163,173 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
         );
     }
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn the_forms_of_a_volume_say_what_happens_and_ask_for_it() {
+    if skipped() {
+        return;
+    }
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let seen = galaxies("volume_forms_admin", 0);
+    // A volume that a space uses is not deleted, one that is being made takes
+    // no change, and one that is deleted only comes back.
+    let of = |name: &str| -> Vec<&str> {
+        let controls = seen["controls"].as_array().unwrap().iter();
+        let named = controls.map(|c| c.as_str().unwrap());
+        named
+            .filter(|c| c.split(' ').any(|word| word == name))
+            .collect()
+    };
+    assert_eq!(
+        of("shared"),
+        [
+            "Disconnect board from shared",
+            "Disconnect ingest from shared",
+            "Connect shared to a space",
+            "Change the limit of shared",
+        ],
+        "{seen}"
+    );
+    assert_eq!(
+        of("fast"),
+        [
+            "Connect fast to a space",
+            "Change the limit of fast",
+            "Delete fast"
+        ],
+        "{seen}"
+    );
+    assert_eq!(of("new"), [""; 0], "{seen}");
+    assert_eq!(of("old"), ["Restore old"], "{seen}");
+
+    // What happens is said before the review, and the keyboard is where the
+    // person is.
+    assert_eq!(seen["heading"], "Connect shared to a space", "{seen}");
+    assert_eq!(seen["focus"], "Connect shared to a space", "{seen}");
+    assert_eq!(seen["folder"], "/mnt/shared", "{seen}");
+    for (key, words) in [
+        ("connect", "replaces the running instances"),
+        ("connect", "It uses the volume now."),
+        ("connect", "Only one space at a time may write"),
+        ("disconnect", "They stay in the volume."),
+        ("disconnect", "replaces the running instances"),
+        ("delete", "Its files are kept for 24 hours"),
+        ("delete", "shows until when"),
+    ] {
+        assert!(
+            text_of(&seen, key).contains(words),
+            "{key}, {words}: {seen}"
+        );
+    }
+
+    // One change for each review, in the shape the Hub reads, and the space
+    // only where the change is of one.
+    let mount = |mount: serde_json::Value| json!({"kind": "volume_mount", "galaxy": "analytics", "volume": "shared", "mount": mount});
+    let update = |update: serde_json::Value| json!({"kind": "volume_update", "galaxy": "analytics", "volume": "fast", "update": update});
+    let make = |volume: serde_json::Value| json!({"kind": "volume_create", "galaxy": "analytics", "volume": volume});
+    for (key, space, change) in [
+        (
+            "connect",
+            Some("board"),
+            mount(json!({"path": "/mnt/shared", "read_only": true})),
+        ),
+        (
+            "connect_write",
+            Some("board"),
+            mount(json!({"path": "/mnt/data", "read_only": false})),
+        ),
+        ("disconnect", Some("ingest"), mount(json!(null))),
+        ("limit", None, update(json!({"quota": 25 * GIB / 2}))),
+        ("writers", None, update(json!({"shared_writers": false}))),
+        (
+            "delete",
+            None,
+            json!({"kind": "volume_delete", "galaxy": "analytics", "volume": "fast"}),
+        ),
+        (
+            "restore",
+            None,
+            json!({"kind": "volume_restore", "galaxy": "analytics", "volume": "old"}),
+        ),
+        (
+            "make",
+            None,
+            make(
+                json!({"name": "models", "kind": "systemd", "quota": 5 * GIB, "shared_writers": false}),
+            ),
+        ),
+        (
+            "make_podman",
+            None,
+            make(
+                json!({"name": "models", "kind": "podman", "backend": "pod-main", "quota": 5 * GIB, "shared_writers": true}),
+            ),
+        ),
+    ] {
+        let asked = &seen["asked"][key];
+        assert_eq!(asked["changes"], json!([change]), "{key}: {seen}");
+        assert_eq!(asked.get("space").and_then(|s| s.as_str()), space, "{key}");
+    }
+    // What is missing is said, and nothing is asked of the Hub.
+    for (key, words) in [
+        ("no_space", "Choose a space."),
+        ("same", "Change the limit, or who may write."),
+        ("no_number", "more than 0"),
+        ("nothing", "more than 0"),
+        ("no_name", "Give the volume a name."),
+        ("no_limit", "more than 0"),
+        ("no_backend", "Give the name of the Podman backend."),
+    ] {
+        let said = seen["asked"][key].as_str();
+        assert!(said.is_some_and(|s| s.contains(words)), "{key}: {seen}");
+    }
+    assert_eq!(seen["backend_hidden"], true, "{seen}");
+    assert_eq!(seen["overflow"], 0, "{seen}");
+
+    // Without room there is no form, and the page says who can make some.
+    assert!(text_of(&seen, "none").contains("Make one below."), "{seen}");
+    assert_eq!(seen["none_controls"], json!(["Make a volume"]), "{seen}");
+    assert!(
+        text_of(&seen, "full").contains("may not have another volume"),
+        "{seen}"
+    );
+    let full = seen["full_controls"].as_array().unwrap();
+    assert!(!full.contains(&json!("Make a volume")), "{seen}");
+
+    // A warning of the Hub is a warning here, and a change that goes on can be
+    // followed until it ends.
+    assert!(
+        text_of(&seen, "noted").contains("The change was made."),
+        "{seen}"
+    );
+    assert!(
+        text_of(&seen, "noted").contains("not in force yet."),
+        "{seen}"
+    );
+    assert!(!text_of(&seen, "noted").contains('\u{202e}'), "{seen}");
+    assert_eq!(seen["noted_warns"], 1, "{seen}");
+    assert_eq!(seen["back"], "#/galaxies/analytics/volumes", "{seen}");
+    assert!(
+        text_of(&seen, "begun").contains("See how it stands"),
+        "{seen}"
+    );
+    assert!(
+        text_of(&seen, "starting").contains("See how it stands"),
+        "{seen}"
+    );
+    assert!(
+        text_of(&seen, "failed").contains("ingest writes to it."),
+        "{seen}"
+    );
+    assert_eq!(seen["look_again"], false, "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+
+    // Only an administrator of the Hub restores one.
+    let seen = galaxies("volume_forms", 0);
+    let controls = seen["controls"].as_array().unwrap();
+    assert!(!controls.contains(&json!("Restore old")), "{seen}");
+    assert!(controls.contains(&json!("Delete fast")), "{seen}");
 }
 
 /// The row of a table whose first cell is `name`, without its actions.
