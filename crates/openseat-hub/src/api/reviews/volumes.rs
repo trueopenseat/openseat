@@ -21,12 +21,12 @@ use crate::api::volumes::{
 };
 use axum::response::Response;
 use openseat_auth::access as rules;
+use openseat_deploy::volumes::WITHOUT_SEPARATION;
 use openseat_deploy::{NewMount, NewVolume, VolumeChange};
 use openseat_store::model::{Galaxy, Space, SpaceKind, Volume};
 use openseat_store::repo::{AccessRepo, GalaxyRepo, SpaceRepo, StoreError, VolumeRepo};
 use openseat_types::api::Timestamp;
 use openseat_types::api::galaxies::{CreateVolume, PutMount, QuotaMethod, UpdateVolume};
-use openseat_types::config::BackendKind;
 use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
 use openseat_types::units::{ByteSize, Duration};
@@ -124,7 +124,7 @@ fn sentence(text: &str) -> String {
 
 /// Said of the kind that keeps no program from the files of a volume.
 fn separates_nothing(kind: &str) -> Option<String> {
-    (kind == BackendKind::Process.as_str()).then(|| {
+    (kind == WITHOUT_SEPARATION).then(|| {
         "This kind is for testing: it separates nothing, and the programs of every space on it can \
          read and write the files."
             .to_owned()

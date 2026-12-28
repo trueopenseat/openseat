@@ -120,7 +120,7 @@ const QUOTA_TRIES: usize = 8;
 const KEPT_BY_ONE_BACKEND: &str = "podman";
 
 /// The kind that shows a program every file as its own user sees it.
-const WITHOUT_SEPARATION: &str = "process";
+pub const WITHOUT_SEPARATION: &str = "process";
 
 const SEVERAL_WRITERS: &str = "several processes may write to the volume at once: SQLite and \
      other databases in files need one writer and a file system with working locks, and the Hub \
