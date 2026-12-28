@@ -6971,8 +6971,6 @@ mod tests {
         galaxies::Destination::Galaxy {
             control: 1,
             groups: Vec::new(),
-            roles: Vec::new(),
-            names: Vec::new(),
         }
     }
 

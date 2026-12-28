@@ -46,18 +46,14 @@ const MAX_NAMED: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Destination {
-    /// Into the galaxy, whose members were those of this control revision.
+    /// Into the galaxy, whose members were those of this control revision. A
+    /// change of what a role of a member gives moves it too.
     Galaxy {
         control: i64,
         /// The groups among the members, with the accounts in them, which
         /// change without the galaxy.
         #[serde(default)]
         groups: Vec<NotedGroup>,
-        /// The galaxy roles of the members, and the space roles those give.
-        #[serde(default)]
-        roles: Vec<NotedRole>,
-        #[serde(default)]
-        names: Vec<NotedRole>,
     },
     /// Offered to the account.
     Account(Who),
@@ -714,8 +710,6 @@ async fn prepare_adoption(
         to: Destination::Galaxy {
             control: galaxy.control_revision,
             groups: members.groups,
-            roles: members.roles,
-            names: members.names,
         },
         galaxy: galaxy_who(&galaxy),
         shown,
@@ -728,8 +722,6 @@ async fn prepare_adoption(
 struct Members {
     lines: Vec<String>,
     groups: Vec<NotedGroup>,
-    roles: Vec<NotedRole>,
-    names: Vec<NotedRole>,
 }
 
 /// What the members of the galaxy hold in a space that comes into it, a line
@@ -757,8 +749,6 @@ async fn members_of(app: &App, galaxy: &Galaxy) -> Result<Members, Error> {
     let mut members = Members {
         lines: Vec::new(),
         groups: Vec::new(),
-        roles: Vec::new(),
-        names: Vec::new(),
     };
     for (key, (accounts, mut groups)) in held {
         let Some(role) = store.role(RoleKind::Galaxy, &key).await? else {
@@ -791,8 +781,6 @@ async fn members_of(app: &App, galaxy: &Galaxy) -> Result<Members, Error> {
             visible(&role.name),
             by.join(", and ")
         ));
-        members.roles.push(NotedRole::of(&role));
-        members.names.extend(roles_named_by(app, &role).await?);
         members.groups.extend(groups);
     }
     Ok(members)
@@ -1104,19 +1092,7 @@ pub(super) async fn perform_move(
         offer: None,
     };
     let done = match to {
-        Destination::Galaxy {
-            control,
-            groups,
-            roles,
-            names,
-        } => {
-            let galaxy_roles = roles.iter().map(|role| (RoleKind::Galaxy, role));
-            let space_roles = names.iter().map(|role| (RoleKind::Space, role));
-            for (kind, role) in galaxy_roles.chain(space_roles) {
-                if role_as_noted(app, kind, role).await?.is_none() {
-                    return Err(changed(&format!("The role {}", visible(&role.name))));
-                }
-            }
+        Destination::Galaxy { control, groups } => {
             for noted in groups {
                 let now = match noted.group.id.parse() {
                     Ok(id) => app.store.group(id).await?,
