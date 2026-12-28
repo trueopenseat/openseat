@@ -456,7 +456,7 @@ pub(super) async fn create_noting(
     };
     let made = app.deployer.create_volume(new, by(caller)).await;
     let made = made.map_err(told(caller))?;
-    answered(app, made, Vec::new(), noted.is_some(), |v| created(v)).await
+    answered(app, made, Vec::new(), noted.is_some(), created).await
 }
 
 pub async fn update(
@@ -496,7 +496,7 @@ pub(super) async fn update_noting(
         .await
         .map_err(told(caller))?;
     let warnings = warnings.into_iter().map(|w| said_to(caller, w)).collect();
-    answered(app, volume, warnings, noted.is_some(), |v| ok(v)).await
+    answered(app, volume, warnings, noted.is_some(), ok).await
 }
 
 pub async fn delete(
@@ -524,7 +524,7 @@ pub(super) async fn delete_noting(
         .delete_volume(volume.id, revision, by(caller))
         .await
         .map_err(told(caller))?;
-    answered(app, deleted, Vec::new(), noted.is_some(), |v| ok(v)).await
+    answered(app, deleted, Vec::new(), noted.is_some(), ok).await
 }
 
 pub async fn restore(
@@ -552,7 +552,7 @@ pub(super) async fn restore_noting(
         .restore_volume(volume.id, volume.revision, by(caller))
         .await
         .map_err(told(caller))?;
-    answered(app, restored, Vec::new(), noted.is_some(), |v| ok(v)).await
+    answered(app, restored, Vec::new(), noted.is_some(), ok).await
 }
 
 /// The answer to a change of a mount: the change that replaces the instances
