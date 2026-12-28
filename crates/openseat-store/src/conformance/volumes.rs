@@ -1182,7 +1182,7 @@ pub async fn a_mount_that_ends_leaves_its_former_user<S: Store>(store: &S) {
     put(store, &moved).await.unwrap();
     assert_eq!(number().await, before + 1);
     let narrowed = row(&data, true, before, T0 + 5, MountEnd::ReadOnly);
-    assert_eq!(of(&data).await, [narrowed.clone()]);
+    assert_eq!(of(&data).await, std::slice::from_ref(&narrowed));
 
     // Unmounted: the readers of before are a row of their own. Another
     // volume of the space has none.
