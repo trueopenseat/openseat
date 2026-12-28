@@ -58,6 +58,14 @@
 //! [`OTHER_RESERVE`] (24) are for the probes and self-tests, which 4.3-F
 //! keeps within that number.
 //!
+//! **Volumes** (GX-27). The directory of the backend's volumes is the only
+//! tree at another path inside the container than outside:
+//! [`spec::VOLUMES_DIR`], for on the host it is where the operator put it.
+//! An operation on one volume mounts that directory and touches one name in
+//! it; only a measure mounts the volume alone, read-only. What an app in
+//! the volume's group writes meanwhile is met by the shim's own walks
+//! (`openseat_shim::volume`).
+//!
 //! **What its callers hold.** A category directory (`data`, `data/spaces`,
 //! `data/bundles`, `data/runs`) holds the trees of every space, and
 //! running instances write beneath it; maintenance on a category touches
@@ -91,7 +99,7 @@ use tokio::time::Instant;
 
 use openseat_shim::Limits;
 use openseat_shim::exit::{self, ExitRecord};
-use openseat_types::id::SpaceId;
+use openseat_types::id::{SpaceId, VolumeId};
 
 use crate::podman::api::{ApiError, Call, Client, Info};
 use crate::podman::drift::{self, Difference, ServiceLimits};
@@ -185,6 +193,13 @@ pub mod status {
     pub const SOMETHING_ELSE: i32 = 4;
     /// The directory of that owner and group, with another mode.
     pub const OTHER_MODE: i32 = 5;
+    /// [`super::MaintOp::CheckVolumes`]: the first volume that is not as
+    /// asked, by its place in the list added to one of these: nothing is
+    /// there, no finished volume of that group is, or its quota was never
+    /// confirmed.
+    pub const VOLUME_NOTHING: i32 = 16;
+    pub const VOLUME_ELSE: i32 = 32;
+    pub const VOLUME_UNCONFIRMED: i32 = 48;
 }
 
 /// What the comparison of a maintenance container needs of the runtime:
@@ -256,6 +271,10 @@ pub enum Tree {
     /// `<DATA_ROOT>/transfer/<op-…>`: an operation directory the Hub could
     /// not empty, handed to maintenance by the housekeeping (C122(6)).
     OpDir(String),
+    /// The directory of the backend's volumes, by its path on the host.
+    Volumes(PathBuf),
+    /// One volume in that directory.
+    Volume(PathBuf, VolumeId),
 }
 
 /// Whether `name` can be one entry's name: letters, digits, `_`, `-` and
@@ -270,7 +289,25 @@ pub fn is_name(name: &str) -> bool {
 }
 
 impl Tree {
-    /// The tree's path, the same inside the container as outside.
+    /// The tree's path on the host, where it is not the one inside.
+    fn volumes_root(&self) -> Option<&Path> {
+        match self {
+            Tree::Volumes(root) | Tree::Volume(root, _) => Some(root),
+            _ => None,
+        }
+    }
+
+    /// The tree's path on the host.
+    pub fn source(&self) -> PathBuf {
+        match self {
+            Tree::Volumes(root) => root.clone(),
+            Tree::Volume(root, id) => root.join(id.to_string()),
+            _ => self.path(),
+        }
+    }
+
+    /// The tree's path inside the container; the same as outside, but for
+    /// volumes.
     pub fn path(&self) -> PathBuf {
         let data = |rest: String| PathBuf::from(format!("{DATA_ROOT}/data/{rest}"));
         match self {
@@ -286,12 +323,18 @@ impl Tree {
             )),
             Tree::RunDir(id) => PathBuf::from(format!("{RUN_ROOT}/i/{id}")),
             Tree::OpDir(name) => PathBuf::from(format!("{DATA_ROOT}/transfer/{name}")),
+            Tree::Volumes(_) => PathBuf::from(spec::VOLUMES_DIR),
+            Tree::Volume(_, id) => PathBuf::from(format!("{}/{id}", spec::VOLUMES_DIR)),
         }
     }
 
     fn names(&self) -> Vec<&str> {
         match self {
-            Tree::Category(_) | Tree::Space(_) | Tree::Bundles(_) => Vec::new(),
+            Tree::Category(_)
+            | Tree::Space(_)
+            | Tree::Bundles(_)
+            | Tree::Volumes(_)
+            | Tree::Volume(..) => Vec::new(),
             Tree::Bundle(_, bundle) => vec![bundle],
             Tree::Env(name)
             | Tree::Run(name)
@@ -382,6 +425,28 @@ pub enum MaintOp {
     /// mounted read-only, the operation directory read-write (4.3-K,
     /// C142(3), (6)).
     Measure { limits: Limits },
+    /// Makes the volume `id` of the group `gid`, empty; `unconfirmed`: it
+    /// waits for its hard quota ([`MaintOp::ConfirmVolume`]).
+    /// [`status::SOMETHING_ELSE`] when anything is there. This and the
+    /// other operations on volumes but the measure act on one name in
+    /// [`Tree::Volumes`].
+    MakeVolume {
+        id: VolumeId,
+        gid: u32,
+        unconfirmed: bool,
+    },
+    /// The quota of the volume `id` is set.
+    ConfirmVolume { id: VolumeId },
+    /// Whether each of these volumes, with its group, is there and
+    /// finished; else the first that is not, as [`status`] has it. The tree
+    /// is mounted read-only.
+    CheckVolumes { volumes: Vec<(VolumeId, u32)> },
+    /// Measures the volume of [`Tree::Volume`], of the group `gid`, mounted
+    /// read-only, into the operation directory.
+    MeasureVolume { gid: u32 },
+    /// Removes the volume `id` with what it holds, or what an earlier
+    /// removal left; [`status::NOTHING`] when nothing is there.
+    RemoveVolume { id: VolumeId },
 }
 
 impl MaintOp {
@@ -400,6 +465,11 @@ impl MaintOp {
             MaintOp::Pack { .. } => "pack",
             MaintOp::Unpack { .. } => "unpack",
             MaintOp::Measure { .. } => "measure",
+            MaintOp::MakeVolume { .. } => "make-volume",
+            MaintOp::ConfirmVolume { .. } => "confirm-volume",
+            MaintOp::CheckVolumes { .. } => "check-volumes",
+            MaintOp::MeasureVolume { .. } => "measure-volume",
+            MaintOp::RemoveVolume { .. } => "remove-volume",
         }
     }
 
@@ -412,6 +482,8 @@ impl MaintOp {
                 | MaintOp::IsEmpty
                 | MaintOp::Pack { .. }
                 | MaintOp::Measure { .. }
+                | MaintOp::CheckVolumes { .. }
+                | MaintOp::MeasureVolume { .. }
         )
     }
 
@@ -432,26 +504,41 @@ impl MaintOp {
                 | MaintOp::Pack { .. }
                 | MaintOp::Unpack { .. }
                 | MaintOp::Measure { .. }
+                | MaintOp::MeasureVolume { .. }
+                | MaintOp::RemoveVolume { .. }
         )
     }
 
-    /// What the operation acts on in `tree`: the one name it looks at,
-    /// makes or removes, or else the tree itself.
-    pub fn target(&self, tree: &Tree) -> PathBuf {
-        match self {
+    /// What the operation acts on in `tree`: the names it looks at, makes or
+    /// removes (one, but for volumes looked at together), or else the tree
+    /// itself.
+    pub fn targets(&self, tree: &Tree) -> Vec<PathBuf> {
+        let one = match self {
+            MaintOp::CheckVolumes { volumes } => {
+                return volumes
+                    .iter()
+                    .map(|(id, _)| tree.path().join(id.to_string()))
+                    .collect();
+            }
+            MaintOp::MakeVolume { id, .. }
+            | MaintOp::ConfirmVolume { id }
+            | MaintOp::RemoveVolume { id } => tree.path().join(id.to_string()),
             MaintOp::Mkdir { name, .. }
             | MaintOp::Remove { name }
             | MaintOp::HasDir { name, .. }
             | MaintOp::Owns { name, .. } => tree.path().join(name),
             _ => tree.path(),
-        }
+        };
+        vec![one]
     }
 
     /// Whether the operation needs an operation directory, and whether it
     /// writes there: `Some(true)` for `Pack`, `Some(false)` for `Unpack`.
     pub fn op_dir(&self) -> Option<bool> {
         match self {
-            MaintOp::Pack { .. } | MaintOp::Measure { .. } => Some(true),
+            MaintOp::Pack { .. } | MaintOp::Measure { .. } | MaintOp::MeasureVolume { .. } => {
+                Some(true)
+            }
             // Read-write: a refusal is written beside the archive (C142(5)).
             MaintOp::Unpack { .. } => Some(true),
             _ => None,
@@ -497,6 +584,31 @@ pub fn shim_args(
                 ))
             })
     };
+    let answer = || -> Result<String, MaintError> {
+        op_dir
+            .map(|op| op.size_path().to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                MaintError::Plan(format!(
+                    "`maint {}` needs an operation directory",
+                    op.word()
+                ))
+            })
+    };
+    // The operations on volumes, and no other, are on the trees of volumes.
+    let fits = match op {
+        MaintOp::MakeVolume { .. }
+        | MaintOp::ConfirmVolume { .. }
+        | MaintOp::CheckVolumes { .. }
+        | MaintOp::RemoveVolume { .. } => matches!(tree, Tree::Volumes(_)),
+        MaintOp::MeasureVolume { .. } => matches!(tree, Tree::Volume(..)),
+        _ => tree.volumes_root().is_none(),
+    };
+    if !fits {
+        return Err(MaintError::Plan(format!(
+            "`maint {}` is not for the tree {tree_path}",
+            op.word()
+        )));
+    }
     let mut args = vec!["maint".to_owned(), op.word().to_owned()];
     match op {
         MaintOp::Mkdir {
@@ -568,13 +680,30 @@ pub fn shim_args(
             args.extend(limit_args(limits));
         }
         MaintOp::Measure { limits } => {
-            let size = op_dir
-                .map(|op| op.size_path().to_string_lossy().into_owned())
-                .ok_or_else(|| {
-                    MaintError::Plan("`maint measure` needs an operation directory".to_owned())
-                })?;
-            args.extend([tree_path, size]);
+            args.extend([tree_path, answer()?]);
             args.extend(limit_args(limits));
+        }
+        MaintOp::MakeVolume {
+            id,
+            gid,
+            unconfirmed,
+        } => {
+            args.extend([format!("{tree_path}/{id}"), gid.to_string()]);
+            if *unconfirmed {
+                args.push("--unconfirmed".to_owned());
+            }
+        }
+        MaintOp::ConfirmVolume { id } | MaintOp::RemoveVolume { id } => {
+            args.push(format!("{tree_path}/{id}"));
+        }
+        MaintOp::CheckVolumes { volumes } => {
+            args.push(tree_path);
+            for (id, gid) in volumes {
+                args.extend([id.to_string(), gid.to_string()]);
+            }
+        }
+        MaintOp::MeasureVolume { gid } => {
+            args.extend([tree_path, gid.to_string(), answer()?]);
         }
     }
     if op.op_dir().is_none() && op_dir.is_some() {
@@ -1049,7 +1178,7 @@ impl Maint {
         let shim_args = shim_args(op, tree, op_dir)?;
         let path = tree.path();
         let mut mounts = vec![Mount {
-            source: path.clone(),
+            source: tree.source(),
             target: path,
             writable: op.writes_tree(),
         }];
@@ -1076,7 +1205,10 @@ impl Maint {
             work_dir: PathBuf::from("/"),
             image_env: self.image.env.clone(),
             mounts,
-            volumes: Default::default(),
+            volumes: spec::Volumes {
+                root: tree.volumes_root().map(PathBuf::from).unwrap_or_default(),
+                volumes: Vec::new(),
+            },
             tmp_bytes: self.limits.tmp_bytes,
             limits: spec::Limits {
                 memory_bytes: self.limits.memory_bytes,
@@ -1092,12 +1224,12 @@ impl Maint {
     }
 
     /// Admits an operation whose container is `name`, which acts on
-    /// `target` and walks it if `walks`, or says why it is busy (C120(2),
+    /// `targets` and walks them if `walks`, or says why it is busy (C120(2),
     /// C127(5)). `busy` is what it keeps busy while it may run.
     fn admit(
         &self,
         name: &str,
-        target: &Path,
+        targets: &[PathBuf],
         walks: bool,
         busy: Vec<PathBuf>,
     ) -> Result<Running<'_>, MaintError> {
@@ -1119,17 +1251,19 @@ impl Maint {
         // beneath what it acts on; one that looks at or makes one name only
         // for a busy tree at or above that name.
         let waits = |t: &PathBuf| {
-            if walks {
-                overlaps(t, target)
-            } else {
-                target.starts_with(t)
-            }
+            targets.iter().find(|target| {
+                if walks {
+                    overlaps(t, target)
+                } else {
+                    target.starts_with(t)
+                }
+            })
         };
-        if let Some((other, busy)) = state
-            .left
-            .iter()
-            .find_map(|(other, left)| left.busy.iter().find(|t| waits(t)).map(|t| (other, t)))
-        {
+        if let Some((other, busy, target)) = state.left.iter().find_map(|(other, left)| {
+            left.busy
+                .iter()
+                .find_map(|t| waits(t).map(|target| (other, t, target)))
+        }) {
             return Err(MaintError::Busy {
                 why: format!(
                     "a maintenance container that may still run has {} or a tree {} it mounted; \
@@ -1179,10 +1313,10 @@ impl Maint {
         limit: Duration,
     ) -> Result<ExitRecord, MaintError> {
         let plan = self.plan(op, tree, op_dir)?;
-        let target = op.target(tree);
-        let mut busy = vec![target.clone()];
+        let targets = op.targets(tree);
+        let mut busy = targets.clone();
         busy.extend(op_dir.map(OpDir::path));
-        let mut running = self.admit(&plan.name, &target, op.walks(), busy.clone())?;
+        let mut running = self.admit(&plan.name, &targets, op.walks(), busy.clone())?;
         // Every call before the delete gets at most what is left of
         // `limit` (A1); the delete keeps its own limit, once.
         let end = tokio::time::Instant::now().checked_add(limit);
@@ -1548,6 +1682,31 @@ impl Maint {
         finish(op_dir, done).await
     }
 
+    /// What the volume `id` in `root`, of the group `gid`, holds: measured by
+    /// maintenance as [`Maint::measure`] measures. A volume that cannot be
+    /// measured (`openseat_shim::volume` has the bounds) is
+    /// [`TransferError::Refused`].
+    pub async fn measure_volume(
+        &self,
+        root: &Path,
+        id: VolumeId,
+        gid: u32,
+        limit: Duration,
+    ) -> Result<openseat_shim::volume::Measured, MaintError> {
+        let op_dir = self.op_dir().await?;
+        let tree = Tree::Volume(root.to_path_buf(), id);
+        let done = match self
+            .run_ok(&MaintOp::MeasureVolume { gid }, &tree, Some(&op_dir), limit)
+            .await
+        {
+            Ok(()) => op_dir
+                .read_volume_size()
+                .map_err(|e| MaintError::Transfer(TransferError::Io(e))),
+            Err(e) => Err(typed(&op_dir, e)),
+        };
+        finish(op_dir, done).await
+    }
+
     /// Removes every maintenance container of this Hub's (by the labels
     /// [`HUB_LABEL`] and `openseat.role`) that this object made or whose
     /// maker is gone ([`MAKER_LABEL`], C134(4)), but those of operations
@@ -1662,7 +1821,7 @@ impl Maint {
 /// Whether a container in the state `list` gives may still run: any state
 /// but one in which it has not started or has ended (an unknown state
 /// may).
-fn may_run(state: Option<&str>) -> bool {
+pub(super) fn may_run(state: Option<&str>) -> bool {
     !matches!(
         state,
         Some("created" | "configured" | "initialized" | "exited" | "stopped")
@@ -1670,7 +1829,8 @@ fn may_run(state: Option<&str>) -> bool {
 }
 
 /// The trees of the kind a container that may run keeps busy: the targets
-/// of its mounts under `data`, `transfer` and the runtime root; every tree
+/// of its mounts under `data`, `transfer`, the runtime root and the volumes'
+/// directory; every tree
 /// of the kind when it names none (C122(5): not known is all).
 fn busy_trees(mounts: &[String]) -> Vec<PathBuf> {
     let ours: Vec<PathBuf> = mounts
@@ -1680,9 +1840,11 @@ fn busy_trees(mounts: &[String]) -> Vec<PathBuf> {
                 format!("{DATA_ROOT}/data/"),
                 format!("{DATA_ROOT}/transfer/"),
                 format!("{RUN_ROOT}/"),
+                format!("{}/", spec::VOLUMES_DIR),
             ]
             .iter()
             .any(|root| m.starts_with(root.as_str()))
+                || m.as_str() == spec::VOLUMES_DIR
         })
         .map(PathBuf::from)
         .collect();
@@ -1691,6 +1853,7 @@ fn busy_trees(mounts: &[String]) -> Vec<PathBuf> {
             PathBuf::from(format!("{DATA_ROOT}/data")),
             PathBuf::from(format!("{DATA_ROOT}/transfer")),
             PathBuf::from(RUN_ROOT),
+            PathBuf::from(spec::VOLUMES_DIR),
         ]
     } else {
         ours
@@ -1714,9 +1877,13 @@ fn busy_of_listed(command: &[String], mounts: &[String]) -> Vec<PathBuf> {
     let parent = |i: usize| path(i).and_then(|p| p.parent().map(Path::to_path_buf));
     let targets: Option<Vec<PathBuf>> = match command.get(..2) {
         Some([maint, op]) if maint == "maint" => match op.as_str() {
-            "mkdir" | "check-dir" | "owns" | "empty" | "clear" | "finish-build" => {
-                path(2).map(|p| vec![p])
-            }
+            "mkdir" | "check-dir" | "owns" | "empty" | "clear" | "finish-build" | "make-volume"
+            | "confirm-volume" | "remove-volume" => path(2).map(|p| vec![p]),
+            "check-volumes" => path(2).map(|volumes| {
+                let ids = command.iter().skip(3).step_by(2);
+                ids.map(|id| volumes.join(id)).collect()
+            }),
+            "measure-volume" => path(2).zip(parent(4)).map(|(t, a)| vec![t, a]),
             "remove" => match (path(2), command.get(3)) {
                 (Some(tree), Some(name)) if is_name(name) => Some(vec![tree.join(name)]),
                 _ => None,

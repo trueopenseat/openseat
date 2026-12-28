@@ -8,12 +8,15 @@ use crate::backend::{MadeVolume, VolumeSupport, VolumeUse};
 use crate::error::mark_not_started;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::VolumeId;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
 
 /// The first pause before a busy helper is asked again, and the longest.
 const BUSY_PAUSE: (Duration, Duration) = (Duration::from_millis(200), Duration::from_secs(1));
+
+/// How long a request that the helper answers "busy" is asked again.
+pub(crate) const BUSY_FOR: Duration = Duration::from_secs(10);
 
 /// What the configuration says of volumes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,7 +30,7 @@ pub struct VolumeSettings {
 #[derive(Debug)]
 pub(super) struct Volumes {
     settings: VolumeSettings,
-    /// How long a request that the helper answers "busy" is asked again.
+    /// [`BUSY_FOR`], but in tests.
     busy_for: Duration,
 }
 
@@ -35,15 +38,12 @@ impl Default for Volumes {
     fn default() -> Self {
         Self {
             settings: VolumeSettings::default(),
-            busy_for: Duration::from_secs(10),
+            busy_for: BUSY_FOR,
         }
     }
 }
 
 impl Volumes {
-    /// Asks until the helper is not busy, for a bounded time. It answers
-    /// "busy" before it changed anything: another request works on the
-    /// volume or the unit, or a process that used the volume is ending.
     pub(super) async fn when_free<T, F>(
         &self,
         ask: impl Fn() -> F,
@@ -51,23 +51,36 @@ impl Volumes {
     where
         F: Future<Output = std::result::Result<T, HelperError>>,
     {
-        let until = Instant::now() + self.busy_for;
-        let (mut pause, longest) = BUSY_PAUSE;
-        loop {
-            let answer = ask().await;
-            let busy = answer.as_ref().is_err_and(HelperError::is_busy);
-            if !busy || Instant::now() + pause > until {
-                return answer;
-            }
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(longest);
+        when_free(self.busy_for, ask).await
+    }
+}
+
+/// Asks until the helper is not busy, for a bounded time. It answers
+/// "busy" before it changed anything: another request works on the
+/// volume or the unit, or a process that used the volume is ending.
+pub(crate) async fn when_free<T, F>(
+    busy_for: Duration,
+    ask: impl Fn() -> F,
+) -> std::result::Result<T, HelperError>
+where
+    F: Future<Output = std::result::Result<T, HelperError>>,
+{
+    let until = Instant::now() + busy_for;
+    let (mut pause, longest) = BUSY_PAUSE;
+    loop {
+        let answer = ask().await;
+        let busy = answer.as_ref().is_err_and(HelperError::is_busy);
+        if !busy || Instant::now() + pause > until {
+            return answer;
         }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(longest);
     }
 }
 
 /// The Hub's error for the helper's answer to a request about volumes. A
 /// code without one of its own is what it always was, `instance.lost`.
-pub(super) fn volume_error(error: HelperError) -> Error {
+pub(crate) fn volume_error(error: HelperError) -> Error {
     if error.is_unsupported_version() {
         return Error::new(
             ErrorCode::VolumeUnsupported,
@@ -175,6 +188,28 @@ fn device_of(path: &Path) -> std::io::Result<u64> {
     }
 }
 
+/// Why a volume in `dir` cannot have a hard quota, as far as the Hub sees.
+pub(crate) async fn no_hard_quota(project_ids: bool, dir: PathBuf) -> Option<String> {
+    if !project_ids {
+        return Some(
+            "`storage.project_ids` is not set, so there are no projects for hard quotas".to_owned(),
+        );
+    }
+    let shown = dir.display().to_string();
+    let seen = openseat_types::shared::files::call(move || {
+        let device = device_of(&dir)?;
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+        Ok(project_quotas(&mounts, device))
+    })
+    .await;
+    let why = match seen {
+        Ok(Ok(())) => return None,
+        Ok(Err(why)) => why,
+        Err(e) => format!("its file system could not be looked at: {e}"),
+    };
+    Some(format!("`{shown}` has no hard quotas: {why}"))
+}
+
 impl SystemdBackend {
     /// Says what the configuration has for volumes; without it the kind
     /// says that it has none.
@@ -200,36 +235,13 @@ impl SystemdBackend {
                  range nothing on this host uses, for example [70000, 70999]",
             );
         }
-        let reason = self.no_hard_quota().await;
+        let reason =
+            no_hard_quota(self.volumes.settings.project_ids, self.layout.volumes_dir()).await;
         VolumeSupport {
             volumes: true,
             hard_quota: reason.is_none(),
             reason,
         }
-    }
-
-    /// Why a volume here cannot have a hard quota, as far as the Hub sees.
-    async fn no_hard_quota(&self) -> Option<String> {
-        if !self.volumes.settings.project_ids {
-            return Some(
-                "`storage.project_ids` is not set, so there are no projects for hard quotas"
-                    .to_owned(),
-            );
-        }
-        let dir = self.layout.volumes_dir();
-        let shown = dir.display().to_string();
-        let seen = openseat_types::shared::files::call(move || {
-            let device = device_of(&dir)?;
-            let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
-            Ok(project_quotas(&mounts, device))
-        })
-        .await;
-        let why = match seen {
-            Ok(Ok(())) => return None,
-            Ok(Err(why)) => why,
-            Err(e) => format!("its file system could not be looked at: {e}"),
-        };
-        Some(format!("`{shown}` has no hard quotas: {why}"))
     }
 
     pub(super) async fn make_volume(

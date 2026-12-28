@@ -38,6 +38,9 @@
 //!     shaped as an instance, with the run's working copy and output in
 //!     `data/runs/<run>`, its log through a socket the Hub listens on, and
 //!     its end decided from Podman's state and the Hub's notes.
+//!
+//! *   **Volumes** ([`volumes`], GX4): made, measured and removed by
+//!     maintenance, and mounted into instances and runs.
 
 #[path = "build.rs"]
 pub mod build;
@@ -45,12 +48,14 @@ pub mod build;
 pub mod moving;
 #[path = "runs.rs"]
 pub mod runs;
+#[path = "volumes.rs"]
+pub mod volumes;
 
 use crate::backend::{
     Backend, BoxStream, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
     ExitReason, FileWork, FoundImage, HubSocketPlace, InstanceRef, LastEstablished, ListedInstance,
-    ListenMode, Location, LogSink, Output, ProbeResult, ProtectionReport, RunRef, Status, Storage,
-    VolumeSupport, io_error, unknown_instance,
+    ListenMode, Location, LogSink, MadeVolume, Output, ProbeResult, ProtectionReport, RunRef,
+    Status, Storage, VolumeSupport, VolumeUse, io_error, unknown_instance,
 };
 use crate::connect::{self, Owner};
 use crate::logs::{self, LogStream};
@@ -71,7 +76,7 @@ use crate::set::Records;
 use openseat_types::config::{ImageConfig, PodmanConfig};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::ProbeCheck;
-use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::id::{InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::{HUB_SOCKET_NAME, Layout, SOCKET_NAME};
 use openseat_types::podman::{check_stored_uids, socket_dir};
 use openseat_types::settings::Network;
@@ -533,6 +538,7 @@ pub struct PodmanBackend {
     maker: String,
     /// The builds under way (4.3-G).
     builds: Arc<build::Builds>,
+    volumes: volumes::State,
     /// `check --again` (C138(6)): every image id is examined again.
     examine_again: std::sync::atomic::AtomicBool,
     /// The ids whose configuration now differs from their record, said
@@ -682,6 +688,7 @@ impl PodmanBackend {
             probes: Mutex::new(establish::ProbeBook::default()),
             maker: maint::new_maker(),
             builds: Arc::new(build::Builds::default()),
+            volumes: volumes::State::default(),
             examine_again: std::sync::atomic::AtomicBool::new(false),
             said: Mutex::new(BTreeSet::new()),
             run_logs: Mutex::new(HashMap::new()),
@@ -2000,6 +2007,7 @@ impl PodmanBackend {
         let mut test = self.refusal_gate()?;
         self.may_start(live, spec.space_id).await?;
         self.id_unused(live, spec).await?;
+        let (volumes, _held) = self.start_volumes(live, &spec.volumes).await?;
         if spec.command.is_empty() {
             return Err(Error::new(
                 ErrorCode::InstanceExitedAtStart,
@@ -2152,7 +2160,7 @@ impl PodmanBackend {
             }
         };
         let image_env = image_env(&found_image.config.env);
-        let plan = self.instance_plan(
+        let mut plan = self.instance_plan(
             spec,
             &live.hub_label,
             &found_image.id,
@@ -2160,6 +2168,7 @@ impl PodmanBackend {
             uid,
             has_socket_dir,
         );
+        volumes::add_to_plan(&mut plan, volumes);
         if let Err(e) = self.not_removing(spec.space_id) {
             self.undo_start(live, spec, None).await;
             return Err(e);
@@ -3712,13 +3721,30 @@ impl Backend for PodmanBackend {
         caps
     }
 
-    /// Until volumes are mounted (GX4), a host that is ready for them has
-    /// none either; one that is not says first what it lacks.
     async fn volume_support(&self) -> VolumeSupport {
-        VolumeSupport::none(match self.volumes_here().await {
-            Ok(_) => crate::backend::no_volumes_of(KIND),
-            Err(why) => why,
-        })
+        self.volume_support_here().await
+    }
+
+    async fn create_volume(
+        &self,
+        id: VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> Result<MadeVolume> {
+        self.make_volume(id, quota, hard, group).await
+    }
+
+    async fn resize_volume(&self, id: VolumeId, quota: u64, hard: bool) -> Result<()> {
+        self.set_volume_quota(id, quota, hard).await
+    }
+
+    async fn measure_volume(&self, id: VolumeId) -> Result<VolumeUse> {
+        self.volume_use(id).await
+    }
+
+    async fn remove_volume(&self, id: VolumeId) -> Result<bool> {
+        self.take_volume_away(id).await
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
@@ -3727,7 +3753,6 @@ impl Backend for PodmanBackend {
     }
 
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
-        crate::error::refuse_volumes(&spec.volumes, "podman")?;
         let live = self.live()?;
         let name = container_name(&spec.instance_id);
         {

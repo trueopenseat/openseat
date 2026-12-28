@@ -365,10 +365,17 @@ pub fn make(
         ),
         // The kind's settings, its images and the Hub's limits of a
         // bundle; the host as installed (piece 4.3-F).
-        BackendKind::Podman => Arc::new(crate::podman::PodmanBackend::installed(
-            podman_settings(config, entry, layout, builds, slots, observe, run_log_limit)?,
-            records,
-        )),
+        BackendKind::Podman => Arc::new(
+            crate::podman::PodmanBackend::installed(
+                podman_settings(config, entry, layout, builds, slots, observe, run_log_limit)?,
+                records,
+            )
+            // The helper sets the hard quotas of its volumes, and only them.
+            .with_volume_quotas(
+                HelperClient::for_prefix(layout.prefix()),
+                config.storage.project_ids.is_some(),
+            ),
+        ),
         // Pods of a cluster, each reached through its agent (stage 6).
         BackendKind::Kubernetes => {
             builds.backend = "kubernetes".to_owned();
