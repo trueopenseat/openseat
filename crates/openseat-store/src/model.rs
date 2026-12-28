@@ -1032,7 +1032,7 @@ impl Volume {
     }
 
     /// Refuses a space on the backend `name` of `kind`, or on none.
-    pub(crate) fn refuse_backend(
+    pub fn refuse_backend(
         &self,
         name: Option<&str>,
         kind: Option<&str>,

@@ -146,7 +146,7 @@ pub(super) fn member_route(gets_a_role: bool) -> &'static Route {
 /// What an account holds by its server role alone counts only after a fresh
 /// sign-in (DB-25 (3)), and the acts of a galaxy are refused without one. To
 /// accept an offer is the act of the account it is made to.
-fn person_for(app: &App, caller: &Caller, route: &'static Route) -> ApiResult<Caller> {
+pub(super) fn person_for(app: &App, caller: &Caller, route: &'static Route) -> ApiResult<Caller> {
     let accepts = route.path == types::galaxies::ACCEPT.path;
     if !accepts && effective_subject(app, &caller.p).limited {
         return Err(Error::new(
@@ -159,7 +159,7 @@ fn person_for(app: &App, caller: &Caller, route: &'static Route) -> ApiResult<Ca
     of_person(caller.p.as_the_person(), caller.ctx.clone(), route)
 }
 
-fn galaxy_who(galaxy: &Galaxy) -> Who {
+pub(super) fn galaxy_who(galaxy: &Galaxy) -> Who {
     Who {
         name: galaxy.name.to_string(),
         id: galaxy.id.to_string(),
@@ -934,7 +934,7 @@ async fn prepare_acceptance(
     Ok((stored, space))
 }
 
-fn changed(what: &str) -> Error {
+pub(super) fn changed(what: &str) -> Error {
     Error::new(
         ErrorCode::ReviewObjectChanged,
         format!(
@@ -947,12 +947,13 @@ fn changed(what: &str) -> Error {
 /// The refusal of a handler as the review answers it: `what` changed, where
 /// something it noted is not there any more or is another. A galaxy the
 /// person may not open any more is there, and the refusal is of the person.
-async fn refusal(app: &App, error: Error, what: &str, galaxy: &Who) -> Error {
+pub(super) async fn refusal(app: &App, error: Error, what: &str, galaxy: &Who) -> Error {
     match error.code {
         ErrorCode::ConflictRevision
         | ErrorCode::RequestNotFound
         | ErrorCode::RoleNotFound
         | ErrorCode::OfferNotFound
+        | ErrorCode::VolumeNotFound
         | ErrorCode::ReviewObjectChanged => changed(what),
         ErrorCode::GalaxyNotFound => {
             let gone = match galaxy.id.parse::<GalaxyId>() {

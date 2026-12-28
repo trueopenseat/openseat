@@ -951,6 +951,67 @@ pub async fn break_container_uid(store: &HubStore, space: SpaceId) -> StoreResul
     changed(rows.map_err(failed)?)
 }
 
+/// Records the backend as one of this kind, for a backend of a test.
+pub async fn write_backend_kind(store: &HubStore, name: &str, kind: &str) -> StoreResult<()> {
+    let rows = match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query("UPDATE backends SET kind = ? WHERE name = ?")
+            .bind(kind)
+            .bind(name)
+            .execute(s.writer_pool())
+            .await
+            .map(|d| d.rows_affected()),
+        HubStore::Postgres(s) => {
+            writing(
+                s.pool_for_tests(),
+                sqlx::query("UPDATE backends SET kind = $1 WHERE name = $2")
+                    .bind(kind)
+                    .bind(name),
+            )
+            .await
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    };
+    changed(rows.map_err(failed)?)
+}
+
+/// Makes the version the active one of its space, with an instance of it on
+/// a node that no member is.
+pub async fn write_running(
+    store: &HubStore,
+    space: SpaceId,
+    version: openseat_types::id::VersionId,
+) -> StoreResult<()> {
+    let (space, version) = (space.to_string(), version.to_string());
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            for sql in [
+                "UPDATE spaces SET active_version_id = ?2 WHERE id = ?1",
+                "INSERT INTO placement_entries
+                    (space_id, owner_kind, owner_id, version_id, wanted, count)
+                 VALUES (?1, 'node', 'another', ?2, 1, 1)",
+            ] {
+                let done = sqlx::query(sql).bind(&space).bind(&version);
+                let done = done.execute(s.writer_pool()).await.map_err(failed)?;
+                changed(done.rows_affected())?;
+            }
+        }
+        HubStore::Postgres(s) => {
+            for sql in [
+                "UPDATE spaces SET active_version_id = $2 WHERE id = $1",
+                "INSERT INTO placement_entries
+                    (space_id, owner_kind, owner_id, version_id, wanted, count)
+                 VALUES ($1, 'node', 'another', $2, 1, 1)",
+            ] {
+                let done = sqlx::query(sql).bind(&space).bind(&version);
+                let done = writing(s.pool_for_tests(), done).await.map_err(failed)?;
+                changed(done)?;
+            }
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    }
+    Ok(())
+}
+
 /// The row of a space held by another writer, until it is dropped.
 pub struct HeldSpace {
     _tx: Box<dyn Send>,

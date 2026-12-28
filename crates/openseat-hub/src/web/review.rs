@@ -163,6 +163,7 @@ fn object_word(kind: openseat_types::api::reviews::ObjectKind) -> &'static str {
         openseat_types::api::reviews::ObjectKind::Node => "node",
         openseat_types::api::reviews::ObjectKind::Role => "role",
         openseat_types::api::reviews::ObjectKind::Galaxy => "galaxy",
+        openseat_types::api::reviews::ObjectKind::Volume => "volume",
     }
 }
 
@@ -216,7 +217,10 @@ pub async fn show(
         // A review of an account or a group has no space and no secret.
         let administration = named_thing(&row) != "space";
         let note = match &row.outcome {
-            Some(done) if done == "done" && administration => {
+            Some(outcome) if let Some(Some(warned)) = reviews::made(outcome) => {
+                format!("This review was agreed to and its changes were made in the Hub. {warned}")
+            }
+            Some(outcome) if reviews::made(outcome).is_some() && administration => {
                 "This review was agreed to and its changes were made in the Hub. A one-time \
                  password, if it made one, was shown once and is not kept."
                     .to_owned()
@@ -234,7 +238,7 @@ pub async fn show(
                      page shows how it ends."
                 )
             }
-            Some(done) if done == "done" => {
+            Some(outcome) if reviews::made(outcome).is_some() => {
                 "This review was agreed to and its changes were made in the Hub. A secret's new \
                  value reaches an instance as the deployer replaces it."
                     .to_owned()
@@ -500,6 +504,17 @@ pub async fn decide(
             &format!(
                 "<p>{}</p>{}",
                 escape(&ownerless_words(&left)),
+                back_link(&app, &row, "Back to the dashboard")
+            ),
+        ),
+        Ok(reviews::Done::Warned(warnings)) => plain(
+            &app,
+            &ctx,
+            StatusCode::OK,
+            Note::Info("The changes were made."),
+            &format!(
+                "<p>{}</p>{}",
+                escape(&warnings.join(" ")),
                 back_link(&app, &row, "Back to the dashboard")
             ),
         ),

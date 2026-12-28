@@ -34,6 +34,9 @@ dashboard's token, and no review can be made for it.
 | `galaxy_member` | That the account or group becomes a member of the galaxy with a galaxy role, gets another one or is no member any more; what the role gives in the galaxy and in every space of it, or what is gained and lost; how many spaces there are, with the names of those the person may open; the rules that stop counting or count again, and the offers that end | Strong |
 | `galaxy_bounds` | Each bound that changes, as old and new, with what the galaxy has now | Strong |
 | `space_move` | Where the space goes, what the old and the new owner hold in it afterwards, what ends with the move and what goes along | Strong |
+| `volume_create`, `volume_update` | The quota, as old and new, and how it is kept; whether several spaces may write to the volume, with what to beware of then; which spaces mount it | Strong |
+| `volume_delete`, `volume_restore` | That no space mounts the volume, and for how long its files stay and it can be restored; or that it comes back, and when its files would be removed without that | Strong |
+| `volume_mount` | The volume, the path and whether the space only reads, as old and new; what the space may do with the files; the other spaces that mount the volume; what to beware of (several writers, NFS, a backend that does not keep a program from writing); that the instances are replaced | Strong |
 | `address_add`, `address_remove`, `address_primary` | An alias or custom domain added, taken off, or made the name of the space | Strong |
 | `integration_attach`, `integration_detach` | The integration by name, kind and id, and as whom it acts (viewers, the service, the owner); for the owner, what changed in the space since the last approval | Strong |
 | `owner_approve` | That the owner approves the whole state, and what changed since the last approval: which part, who changed it, the version's number, the names | Strong |
@@ -90,6 +93,9 @@ answer is that there is no such space.
 | `galaxy_member` | `galaxy.members.manage` in the galaxy |
 | `galaxy_bounds` | `server.galaxies.manage` |
 | `space_move` | into a galaxy: `galaxy.spaces.create` in it, and the space's owner with everything in the space; to an account: `galaxy.spaces.transfer` with everything in the space; `me`: the account the space is offered to |
+| `volume_create`, `volume_update`, `volume_delete` | `galaxy.volumes.manage` in the galaxy |
+| `volume_restore` | `server.galaxies.manage` |
+| `volume_mount` | `galaxy.volumes.manage` in the galaxy, and `space.settings.edit` in the space |
 | `node_drain` | `server.nodes.manage` |
 
 The changes that need a server permission also need a sign-in by proof within
@@ -367,6 +373,35 @@ one of their roles changed, when the account's name
 stands for another one, when the space was offered to someone meanwhile, and,
 for the person who accepts, when the offer is another one or something else
 comes with the space. An offer is withdrawn or declined with the command line.
+
+**Volumes.** Each is the only change of its review. The first four name no
+space; the review reads back with `object`, whose `kind` is `volume`, and the
+name to type is the volume's:
+
+- `{"kind": "volume_create", "galaxy": ..., "volume": {"name": ..., "kind":
+  ..., "backend": ..., "quota": ..., "shared_writers": ...}}`, the body of the
+  route. To make the storage can take minutes: the review is `running` until
+  then, and is made once however often the person presses the button.
+- `{"kind": "volume_update", "galaxy": ..., "volume": ..., "update": {"quota":
+  ..., "shared_writers": ...}}`: what is absent is kept.
+- `{"kind": "volume_delete", "galaxy": ..., "volume": ...}` and
+  `{"kind": "volume_restore", ...}` with the same fields.
+
+A mount is a review of the space, whose name is typed:
+
+- `{"space": ..., "changes": [{"kind": "volume_mount", "galaxy": ...,
+  "volume": ..., "mount": {"path": ..., "read_only": ...}}]}`. `null`, or no
+  `mount`, ends the mount. Where instances run the review ends `begun`, with
+  the change that replaces them in `change_ids`.
+
+What the route refuses is refused when the review is prepared, with the same
+code, but for the room on the disk and for what is under way in the space,
+which are looked at with the write. At the agreement the Hub refuses the
+review (`review.object_changed`) when the volume is another one, or was changed
+or deleted, when another space mounts it or mounts it in another way, when the
+space of a mount changed, and when a volume to be restored was deleted again
+since. What the Hub warns of only afterwards, such as a quota that is not in
+force yet, stands in the `note` of a review that is `done`.
 
 ## The steps
 
