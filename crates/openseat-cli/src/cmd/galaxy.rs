@@ -49,7 +49,7 @@ enum GalaxyCommand {
     /// List the galaxies you may open.
     List,
     /// Show one galaxy: its bounds and what it has, what you may do in it,
-    /// and its members.
+    /// its members and its volumes.
     Show {
         #[arg(value_name = "GALAXY")]
         name: GalaxyName,
@@ -339,11 +339,23 @@ fn dispatch(ctx: &Ctx, client: &Client, command: GalaxyCommand) -> Result<()> {
         GalaxyCommand::Show { name } => {
             let galaxy: Galaxy = client.get(&path(GALAXY, &[name.as_str()])?)?;
             let members = members_of(client, &name)?;
-            let shown = serde_json::json!({ "galaxy": galaxy, "members": members });
+            // A Hub of an earlier release has no volumes to list.
+            let volumes = match volume::volumes_of(client, &name) {
+                Err(Failure::Api(e)) if e.code == ErrorCode::RequestNotFound => None,
+                read => Some(read?),
+            };
+            let mut shown = serde_json::json!({ "galaxy": galaxy, "members": members });
+            if let Some(volumes) = &volumes {
+                shown["volumes"] = serde_json::json!(volumes);
+            }
             ctx.out.emit(&shown, || {
                 print_galaxy(&galaxy);
                 println!("members:");
                 print_members(&members);
+                if let Some(volumes) = volumes.as_ref().filter(|v| !v.is_empty()) {
+                    println!("volumes:");
+                    volume::print_volumes(volumes);
+                }
             });
             return Ok(());
         }

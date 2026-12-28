@@ -84,6 +84,60 @@ fn sums_from(row: &SqliteRow) -> StoreResult<VolumeSums> {
     })
 }
 
+async fn volumes_in(pool: &sqlx::SqlitePool, states: &[VolumeState]) -> StoreResult<Vec<Volume>> {
+    let states: Vec<&str> = states
+        .iter()
+        .copied()
+        .filter_map(volume_state_text)
+        .collect();
+    fetch_list(
+        sqlx::query(
+            "SELECT * FROM galaxy_volumes WHERE state IN (SELECT value FROM json_each(?))
+             ORDER BY created_at, id",
+        )
+        .bind(serde_json::json!(states).to_string()),
+        pool,
+        volume_from,
+    )
+    .await
+}
+
+impl SqliteStore {
+    /// [`VolumeRepo::volumes_in`] of the database at `path`, which is only
+    /// read: none for a database that does not exist or that has no volumes
+    /// yet.
+    pub async fn read_volumes_in(
+        path: &std::path::Path,
+        states: &[VolumeState],
+    ) -> StoreResult<Vec<Volume>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let has_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                 AND name = 'galaxy_volumes'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(map_error)?;
+            if has_table == 0 {
+                return Ok(Vec::new());
+            }
+            volumes_in(&pool, states).await
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
+    }
+}
+
 impl VolumeRepo for SqliteStore {
     async fn insert_volume(&self, volume: &Volume, room: Option<u64>) -> StoreResult<()> {
         volume.refuse_not_new()?;
@@ -185,21 +239,7 @@ impl VolumeRepo for SqliteStore {
     }
 
     async fn volumes_in(&self, states: &[VolumeState]) -> StoreResult<Vec<Volume>> {
-        let states: Vec<&str> = states
-            .iter()
-            .copied()
-            .filter_map(volume_state_text)
-            .collect();
-        fetch_list(
-            sqlx::query(
-                "SELECT * FROM galaxy_volumes WHERE state IN (SELECT value FROM json_each(?))
-                 ORDER BY created_at, id",
-            )
-            .bind(serde_json::json!(states).to_string()),
-            &self.readers,
-            volume_from,
-        )
-        .await
+        volumes_in(&self.readers, states).await
     }
 
     async fn step_volume(

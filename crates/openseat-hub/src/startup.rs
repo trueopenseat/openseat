@@ -1764,6 +1764,9 @@ async fn build_app(
             open_addresses: Arc::default(),
             follows: Arc::default(),
             detects: Arc::default(),
+            measures: Arc::new(tokio::sync::Semaphore::new(
+                crate::api::volumes::MAX_MEASURES,
+            )),
             checker,
             safeguards: observer.decided(),
             holding,
@@ -1922,6 +1925,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
     app.deployer.start_outbox();
     app.deployer.start_notifier();
     app.deployer.start_follower();
+    app.deployer.start_volumes();
     start_janitor(app).await;
     let specs = app
         .deployer

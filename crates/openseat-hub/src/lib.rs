@@ -14,6 +14,7 @@ pub mod backup;
 pub mod certs;
 pub mod check;
 pub mod check_cluster;
+mod check_volumes;
 pub mod config;
 pub mod containers;
 pub mod content_dir;

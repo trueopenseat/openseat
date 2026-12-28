@@ -13,7 +13,7 @@
 
 use crate::mounts::MountFacts;
 use openseat_secrets::Keys;
-use openseat_types::config::HubConfig;
+use openseat_types::config::{GalaxiesConfig, HubConfig, IdRange, StorageConfig};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -42,12 +42,25 @@ pub fn fingerprints(
     platform: &str,
 ) -> BTreeMap<String, String> {
     let mut found = keys.likeness();
-    let mut put = |item: &str, value: String| {
+    for (item, value) in items(config, mount, platform) {
         // Keyed under the cluster's secret key (C142(3)); without a
         // secret-encryption key nothing is recorded for the item.
-        if let Some(fingerprint) = keys.likeness_of(item, &value) {
-            found.insert(item.to_owned(), fingerprint);
+        if let Some(fingerprint) = keys.likeness_of(&item, &value) {
+            found.insert(item, fingerprint);
         }
+    }
+    found
+}
+
+/// The items and their values, before the values are made fingerprints.
+fn items(
+    config: &HubConfig,
+    mount: Option<&MountFacts>,
+    platform: &str,
+) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut put = |item: &str, value: String| {
+        found.insert(item.to_owned(), value);
     };
     put("platform", platform.to_owned());
     put(
@@ -102,6 +115,7 @@ pub fn fingerprints(
     if !config.rust.is_default() {
         put("rust.binary", json(&config.rust));
     }
+    volume_items(config, &mut put);
     // Whether a space is limited to one node is decided alike on every
     // node (C157): the installation's default, and the operator's content
     // type definitions as a whole (C158(1)).
@@ -150,6 +164,69 @@ pub fn fingerprints(
         rest_of_configuration(config),
     );
     found
+}
+
+/// What the nodes must read alike of galaxies and their volumes (galaxies,
+/// part A §9): a volume that one node makes is found, counted, kept and
+/// removed by another. Each only when it is not the default, so that the
+/// items of an installation without volumes are unchanged. The groups of a
+/// `podman` entry are in the item of that backend, and in none here.
+fn volume_items(config: &HubConfig, put: &mut impl FnMut(&str, String)) {
+    let (galaxies, usual) = (&config.galaxies, GalaxiesConfig::default());
+    let mut differs = |item: &str, value: String, default: String| {
+        if value != default {
+            put(item, value);
+        }
+    };
+    differs("galaxies.max", json(&galaxies.max), json(&usual.max));
+    differs(
+        "galaxies.reserved_names",
+        json(&galaxies.reserved_names),
+        json(&usual.reserved_names),
+    );
+    differs(
+        "galaxies.volume_scan_interval",
+        json(&galaxies.volume_scan_interval),
+        json(&usual.volume_scan_interval),
+    );
+    differs(
+        "galaxies.volume_hold",
+        json(&galaxies.volume_hold),
+        json(&usual.volume_hold),
+    );
+    differs(
+        "galaxies.default_bounds",
+        json(&galaxies.default_bounds),
+        json(&usual.default_bounds),
+    );
+    let (storage, usual) = (&config.storage, StorageConfig::default());
+    // The directory in use, so that the default written out is no difference.
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    differs(
+        "storage.volumes_dir",
+        text(&config.volumes_dir()),
+        text(
+            &config
+                .server
+                .data_dir
+                .join(openseat_types::paths::VOLUMES_DIR_NAME),
+        ),
+    );
+    differs(
+        "storage.measured_quotas",
+        json(&storage.measured_quotas),
+        json(&usual.measured_quotas),
+    );
+    differs(
+        "storage.project_ids",
+        json(&storage.project_ids),
+        json(&usual.project_ids),
+    );
+    differs(
+        "isolation.volume_gids",
+        json(&config.isolation.volume_gids),
+        json(&None::<IdRange>),
+    );
 }
 
 /// The name of the item for the operator's content type definitions.
@@ -304,7 +381,11 @@ fn rest_of_configuration(config: &HubConfig) -> String {
         part("extensions", &config.extensions, &[]),
         part("integrations", &config.integrations, &[]),
         // `namespace` names the units and paths of this node alone (C156).
-        part("isolation", &config.isolation, &["uid_range", "namespace"]),
+        part(
+            "isolation",
+            &config.isolation,
+            &["uid_range", "namespace", "volume_gids"],
+        ),
         part("limits", &config.limits, &[]),
         part("repositories", &config.repositories, &[]),
         part("retention", &config.retention, &[]),
@@ -707,6 +788,107 @@ mod tests {
             deadlines_of(&config).lines().next(),
             Some(format!("{name} yes").as_str())
         );
+    }
+
+    /// An upgraded node beside one of the release before galaxies: what an
+    /// installation without volumes records is what it always was. The values
+    /// were written down from the code before the items of volumes came.
+    #[test]
+    fn the_fingerprint_without_volumes_is_the_one_of_before() {
+        let mut found = items(&config(), None, "p");
+        assert_eq!(
+            found.remove("shown.release").as_deref(),
+            Some(openseat_types::VERSION)
+        );
+        // The rest is shown and not enforced; other keys may join it. No key
+        // of galaxies and volumes does.
+        let rest = found.remove("shown.configuration").unwrap();
+        for word in ["volume", "galax", "storage", "quota"] {
+            assert!(!rest.contains(word), "{word}: {rest}");
+        }
+        // What tools the release pins is no part of this.
+        assert!(found.remove("shown.tools").is_some());
+        let want = [
+            ("backend.testing", "\"process\" "),
+            ("cluster.balancer_cookie", "null"),
+            ("cluster.node_timeout", "\"30s\""),
+            ("cluster.run_grace", "\"5m\""),
+            ("content.domain", "\"apps.test\""),
+            ("content.host", "null"),
+            ("content.mode", "\"subdomain\""),
+            ("content_types.files", "{}"),
+            ("data_dir", "/srv/data"),
+            ("defaults.capacity.nodes", "\"any\""),
+            ("filesystem.kind", "unknown"),
+            ("filesystem.nfs_major", ""),
+            ("notifications.allow_hosts", "[]"),
+            ("notifications.allow_private_hosts", "[]"),
+            ("notifications.enabled", "false"),
+            ("platform", "p"),
+            ("shown.deadlines", "testing no"),
+            ("shown.images", ""),
+            (
+                "shown.interpreters",
+                "{\"python\":[{\"version\":\"3.1\",\"path\":\"/nonexistent/python3\"}],\"r\":[]}",
+            ),
+            ("shown.mount_options", ""),
+        ];
+        let want = want.map(|(item, value)| (item.to_owned(), value.to_owned()));
+        assert_eq!(found, BTreeMap::from(want));
+    }
+
+    /// Each key of galaxies and volumes is an item of its own, enforced, and
+    /// changes no other.
+    #[test]
+    fn each_key_of_volumes_is_enforced_and_its_default_adds_no_item() {
+        use openseat_types::units::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let kind = openseat_types::config::BackendKind::Systemd;
+        let plain = items_with(&keys, kind, |_| ());
+        type Change = fn(&mut HubConfig);
+        let changes: [(&str, Change); 9] = [
+            ("galaxies.max", |c| c.galaxies.max = 5),
+            ("galaxies.reserved_names", |c| {
+                c.galaxies.reserved_names = vec!["legal".to_owned()];
+            }),
+            ("galaxies.volume_scan_interval", |c| {
+                c.galaxies.volume_scan_interval = Duration::from_mins(20);
+            }),
+            ("galaxies.volume_hold", |c| {
+                c.galaxies.volume_hold = Duration::from_mins(60);
+            }),
+            ("galaxies.default_bounds", |c| {
+                c.galaxies.default_bounds.volume_quota = ByteSize::from_bytes(1);
+            }),
+            ("storage.volumes_dir", |c| {
+                c.storage.volumes_dir = Some("/srv/volumes".into());
+            }),
+            ("storage.measured_quotas", |c| {
+                c.storage.measured_quotas = true
+            }),
+            ("storage.project_ids", |c| {
+                c.storage.project_ids = Some([70_000, 70_999]);
+            }),
+            ("isolation.volume_gids", |c| {
+                c.isolation.volume_gids = Some([80_000, 80_999]);
+            }),
+        ];
+        for (item, change) in changes {
+            assert!(!plain.contains_key(item), "{item}");
+            let other = items_with(&keys, kind, change);
+            let found = differences(&other, &plain);
+            let want = Difference {
+                item: item.to_owned(),
+                enforced: true,
+            };
+            assert_eq!(found, [want]);
+        }
+        // The directory that is used without the key, written out.
+        let written = items_with(&keys, kind, |c| {
+            c.storage.volumes_dir = Some(c.volumes_dir());
+        });
+        assert_eq!(written, plain);
     }
 
     /// The items of a configuration whose first backend is of `kind`,

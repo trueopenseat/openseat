@@ -4,7 +4,7 @@ use crate::bundle::BundleLimits;
 use openseat_content::Platform;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
-use openseat_types::config::{HubConfig, IdRange, RustConfig};
+use openseat_types::config::{BackendConfig, BackendKind, HubConfig, IdRange, RustConfig};
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -181,9 +181,10 @@ pub struct VolumeRules {
     pub scan_interval: Duration,
     /// How long a deleted volume can be restored (GX-30).
     pub hold: Duration,
-    /// The container-side ids for the groups of the volumes of each
-    /// `podman` backend, by its name (GX-27). One without a range makes no
-    /// volume.
+    /// The first and the last group id for the volumes of each backend, by
+    /// its name (GX-27): `volume_gids` of a `podman` entry, inside its
+    /// containers, and `isolation.volume_gids` for `systemd`, whose helper
+    /// chooses among them. A `podman` entry without a range makes no volume.
     pub groups: BTreeMap<String, IdRange>,
     /// The directories of the interpreters and the tools of the host, where
     /// no volume is mounted.
@@ -440,11 +441,29 @@ impl DeployConfig {
                 measured_quotas: config.storage.measured_quotas,
                 scan_interval: config.galaxies.volume_scan_interval.as_std(),
                 hold: config.galaxies.volume_hold.as_std(),
+                groups: volume_groups(config),
                 host_dirs: host_dirs(config),
                 ..VolumeRules::in_dir(config.volumes_dir())
             },
         }
     }
+}
+
+/// The groups for the volumes of each backend that has a range, by its
+/// name.
+fn volume_groups(config: &HubConfig) -> BTreeMap<String, IdRange> {
+    let range = |entry: &BackendConfig| match entry.kind {
+        BackendKind::Systemd => config.isolation.volume_gids,
+        BackendKind::Podman => {
+            let (first, last) = entry.podman_settings()?.volume_group_ids().ok()?;
+            Some([first, last])
+        }
+        _ => None,
+    };
+    let ranges = config.backends.iter();
+    ranges
+        .filter_map(|entry| Some((entry.name.clone(), range(entry)?)))
+        .collect()
 }
 
 /// The directories of the operator's interpreters and tools; those of the
@@ -466,6 +485,32 @@ fn host_dirs(config: &HubConfig) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each backend that has a range for the groups of its volumes, by its
+    /// name: a `podman` entry has the default, and `systemd` has none until
+    /// the operator sets it.
+    #[test]
+    fn the_groups_of_volumes_are_those_of_each_backend() {
+        let config = |isolation: &str| {
+            let text = format!(
+                "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+                 data_dir = \"/data\"\nkeys_dir = \"/keys\"\nallow_insecure_cookies = true\n\
+                 [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [isolation]\n{isolation}\n\
+                 [[backends]]\nname = \"units\"\nkind = \"systemd\"\ndefault = true\n\
+                 [[backends]]\nname = \"containers\"\nkind = \"podman\"\n"
+            );
+            DeployConfig::from_hub(&HubConfig::parse(&text).unwrap(), "local")
+        };
+        let (first, last) = openseat_types::podman::DEFAULT_VOLUME_GIDS;
+        let mut groups = BTreeMap::from([("containers".to_owned(), [first, last])]);
+        assert_eq!(config("").volumes.groups, groups);
+        groups.insert("units".to_owned(), [70_000, 70_999]);
+        assert_eq!(
+            config("volume_gids = [70000, 70999]").volumes.groups,
+            groups
+        );
+    }
 
     #[test]
     fn addresses_follow_the_content_mode() {

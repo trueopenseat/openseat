@@ -1,6 +1,7 @@
 //! The backends of the Hub (stage 4): where content runs, their state and
 //! their protections.
 
+use super::galaxies::QuotaMethod;
 use super::{Method, Route, Timestamp, path};
 use crate::config::Protection;
 use serde::{Deserialize, Serialize};
@@ -314,6 +315,18 @@ pub struct KubernetesInfo {
     pub stood_down: Option<String>,
 }
 
+/// What a backend can do for the volumes of galaxies now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumesInfo {
+    /// How the quota of a new volume is kept; `null`: no volume can be made
+    /// on it now.
+    pub quota: Option<QuotaMethod>,
+    /// Why no volume can be made, or why the file system does not enforce
+    /// the quotas, with what to change; left out when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendInfo {
@@ -356,11 +369,16 @@ pub struct BackendInfo {
     /// How the Hub reaches a `kubernetes` entry; left out for any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesInfo>,
+    /// Whether it can keep volumes of galaxies, and how their quotas are
+    /// kept. Only in `admin status`, and only where the configuration says
+    /// something of volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<VolumesInfo>,
     /// The parts of this entry that the Hub did not read, because a read
     /// of the data directory or the database did not answer in time or the
     /// gate of `hub.lock` is shut (`database`: the state, the spaces, the
     /// instances and when the protections were recorded; `api_token`: the
-    /// credential file). They are shown as not known (state `unknown`, 0
+    /// credential file; `volumes`: what it can do for them). They are shown as not known (state `unknown`, 0
     /// spaces) and never as absent. Left out when everything was read.
     ///
     /// When `database` is named, the list may also lack the entries the
@@ -425,6 +443,10 @@ mod tests {
                 sweep: None,
                 api_token: None,
                 kubernetes: None,
+                volumes: Some(VolumesInfo {
+                    quota: Some(QuotaMethod::Measured),
+                    reason: Some("no project quotas".into()),
+                }),
                 unknown: Vec::new(),
                 unknown_why: Vec::new(),
             },

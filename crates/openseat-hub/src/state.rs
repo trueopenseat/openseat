@@ -73,6 +73,8 @@ pub struct App {
     pub held_uploads: Arc<crate::api::uploads::Uploads>,
     /// Who may ask for a detection now.
     pub detects: Arc<crate::api::content_types::DetectGate>,
+    /// The places for counting a volume because somebody asked.
+    pub measures: Arc<tokio::sync::Semaphore>,
     /// Checks a submitted content type definition in a process of its
     /// own.
     pub checker: crate::eval_child::Checker,
