@@ -452,7 +452,10 @@ async fn a_review_of_a_volume_is_of_the_one_it_showed() {
     refused_as(&hub, &resize, "shared", CHANGED, "another volume").await;
     refused_as(&hub, &end, "shared", CHANGED, "another volume").await;
     refused_as(&hub, &onto, "board", CHANGED, "another volume").await;
-    assert_eq!(stored(&hub, "shared").await, Some(second));
+    // The Hub may have measured it since, which changes no revision.
+    let of = |v: &Volume| (v.id, v.revision, v.state, v.quota_bytes);
+    let now = stored(&hub, "shared").await.unwrap();
+    assert_eq!(of(&now), of(&second));
 
     let mut new = create(body_of("new"));
     new["changes"][0]["galaxy"] = json!("finance");
