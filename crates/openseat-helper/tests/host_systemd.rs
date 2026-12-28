@@ -3945,8 +3945,7 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
 /// [5.2d3, C75] An instance's unit is given the same moving deadline as
 /// a run's and is stopped at it: a timer for the unit, then the unit gone
 /// within a second or two of the deadline. The program makes no mark, as an
-/// instance has no result directory. Written without a booted host and not
-/// run.
+/// instance has no result directory.
 #[test]
 fn an_instance_is_stopped_at_its_moving_deadline() {
     if !should_run() {
@@ -4032,11 +4031,20 @@ fn a_run_that_ends_by_itself_between_the_mark_and_the_stop_keeps_its_own_end() {
 /// one leaves two. The next arming leaves one, the newest.
 #[test]
 fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_timer_is_left() {
-    use openseat_helper::deadline::{SystemdTimers, TimerHost, TimerPlan};
+    use openseat_helper::deadline::{Armed, Budget, SystemdTimers, TimerHost, TimerPlan};
     /// The service manager's timers, with a helper that is killed before
     /// it stops the earlier timers.
     struct Killed;
     impl TimerHost for Killed {
+        fn manager_start(&self, budget: &Budget) -> Result<Duration, String> {
+            SystemdTimers.manager_start(budget)
+        }
+        fn armed(&self, plan: &TimerPlan, budget: &Budget) -> Result<Armed, String> {
+            SystemdTimers.armed(plan, budget)
+        }
+        fn discard(&self, unit: &str) {
+            SystemdTimers.discard(unit);
+        }
         fn timer_now(&self) -> Duration {
             SystemdTimers.timer_now()
         }
