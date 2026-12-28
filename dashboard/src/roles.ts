@@ -123,7 +123,7 @@ function rolePart(title: string, same: HTMLElement, fields: Kid[], change: () =>
       void adminReview(asked[0], asked[1], message, asked[2]);
     }
   };
-  const review = on(h("button", { type: "button" }, "Review the change"), { click: ask });
+  const review = on(h("button", { type: "button", "aria-label": "Review the change: " + title }, "Review the change"), { click: ask });
   return h("details", null, h("summary", null, title), h("p", null, "Or with ", same), ...fields, review, message);
 }
 

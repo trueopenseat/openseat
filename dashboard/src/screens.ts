@@ -188,15 +188,17 @@ function failed(e: unknown): HTMLElement {
   return h("p", { class: "problem" }, ...failureParts(e), ...again);
 }
 
-function table(head: string[], rows: Kid[][]): HTMLElement {
+// With `stack` a row is a block of its own on a narrow screen, where the cells
+// carry their names and nothing waits beside the screen.
+function table(head: string[], rows: Kid[][], stack = false): HTMLElement {
   return h(
     "div",
-    { class: "scroll", role: "region", "aria-label": "Table", tabindex: "0" },
+    { class: stack ? "scroll stack" : "scroll", role: "region", "aria-label": "Table", tabindex: "0" },
     h(
       "table",
       null,
       h("thead", null, h("tr", null, ...head.map((name) => h("th", { scope: "col" }, name)))),
-      h("tbody", null, ...rows.map((cells) => h("tr", null, ...cells.map((cell) => h("td", null, cell))))),
+      h("tbody", null, ...rows.map((cells) => h("tr", null, ...cells.map((cell, i) => h("td", { "data-name": stack && i > 0 && (head[i] ?? "") }, cell))))),
     ),
   );
 }

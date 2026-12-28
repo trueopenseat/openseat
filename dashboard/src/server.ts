@@ -1221,6 +1221,7 @@ function eventsTable(rows: HubEventData[]): HTMLElement {
       e.reason === null || e.reason === undefined ? "" : bdi(e.reason),
       e.detail === null || e.detail === undefined ? "" : h("code", null, visible(cut(JSON.stringify(e.detail), 300))),
     ]),
+    true,
   );
 }
 

@@ -42,7 +42,7 @@ run([], async (browser, out, step) => {
   };
   const view = (page) => page.evaluate(() => document.getElementById('view').innerText);
   const rows = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view tbody tr')).map((r) => Array.from(r.cells).map((c) => c.innerText)));
-  const controls = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view button:not([hidden]), #view summary')).map((b) => b.getAttribute('aria-label') || b.innerText).filter((name) => name !== ''));
+  const controls = (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view button, #view summary')).filter((b) => b.checkVisibility()).map((b) => b.getAttribute('aria-label') || b.innerText).filter((name) => name !== ''));
   const parts = (page) => page.locator('nav[aria-label="Parts of the galaxy"] a').allInnerTexts();
   const form = (page, title) => page.locator('#view details').filter({ has: page.locator('summary', { hasText: title }) });
   const review = (where) => where.getByRole('button', { name: 'Review the change' }).click();
@@ -74,6 +74,7 @@ run([], async (browser, out, step) => {
       let add = form(page, 'Add a member');
       await add.locator('summary').click();
       out.owner_choice = await page.locator('[id="new-member-owner"]').evaluate((e) => [e.disabled, document.getElementById(e.getAttribute('aria-describedby')).innerText]);
+      out.choices = await page.locator('#view input[name=new-member]').evaluateAll((all) => all.map((e) => e.id.slice('new-member-'.length)));
       // Without a role nothing is asked: a review without one takes a member out.
       await page.locator('#new-member-name').fill('newbie');
       const before = out.posts.length;
@@ -147,6 +148,7 @@ run([], async (browser, out, step) => {
       await go(page, MEMBERS);
       out.members = await view(page);
       out.members_controls = await controls(page);
+      out.roles = await page.locator('#view dl dt').allInnerTexts();
       // The events are not this person's: the address shows the first part.
       await go(page, '#/galaxies/analytics/events');
       out.events_heading = await page.locator('#view h2').first().innerText();
@@ -230,9 +232,9 @@ run([], async (browser, out, step) => {
       // The roles are one stop; the arrows choose among them.
       await page.keyboard.press('Tab');
       await page.keyboard.press('Space');
-      for (let i = 0; i < 4 && !(await page.locator('#new-member-member').isChecked()); i += 1) await page.keyboard.press('ArrowDown');
+      for (let i = 0; i < 5 && !(await page.locator('#new-member-member').isChecked()); i += 1) await page.keyboard.press('ArrowDown');
       out.chosen = await page.locator('#new-member-member').isChecked();
-      await reach('Review the change');
+      await reach('Review the change: Add a member');
       await page.keyboard.press('Enter');
       await page.waitForURL(/\/auth\/review\//);
       out.review = await page.evaluate(() => document.body.innerText);
@@ -260,6 +262,15 @@ run([], async (browser, out, step) => {
         await go(narrow, hash);
         for (const summary of await narrow.locator('#view summary').all()) await summary.click();
         out.overflow[hash] = await overflow(narrow);
+      }
+      // On a phone nothing of a member or an event waits beside the screen, nor
+      // a link of the bar at the top.
+      const phone = await open('gadm', 360);
+      out.beside = {};
+      for (const hash of ['#/galaxies/analytics/members', '#/galaxies/analytics/events']) {
+        await go(phone, hash);
+        await phone.locator('#view tbody tr').first().waitFor();
+        out.beside[hash] = await phone.evaluate(() => Array.from(document.querySelectorAll('#view .scroll, #view td, #view td button, #top a')).filter((e) => e.scrollWidth > e.clientWidth + 1 && e.matches('.scroll') || e.getBoundingClientRect().right > window.innerWidth).map((e) => e.className + ' ' + e.innerText));
       }
       step('foreign text and narrow screens');
     },

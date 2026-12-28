@@ -617,6 +617,7 @@ fn the_constructor_has_a_fixed_list_of_tags_and_attributes() {
         "type",
         "value",
         "data-state",
+        "data-name",
         "autocomplete",
         "data-1p-ignore",
         "data-lpignore",

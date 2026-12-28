@@ -31,7 +31,7 @@ interface OfferData {
 }
 
 const GALAXIES_AT = route("galaxies");
-const GALAXY_IS = "A galaxy is a group of spaces that belongs to a team, not to one person. Its members share the spaces, and nobody who leaves takes one along.";
+const GALAXY_IS = "A galaxy is a group of spaces that belongs to a team instead of one person. Members share its spaces, and the spaces stay when somebody leaves.";
 const GIB = 2 ** 30;
 
 function within(galaxy: GalaxyData, perm: GalaxyPermission): boolean {
@@ -184,7 +184,6 @@ async function galaxyScreen(mine: number, name: string, tab: string | undefined)
         h("div", null, h("h1", null, bdi(galaxy.title || name)), h("p", { class: "sub" }, galaxy.title ? h("span", { class: "m" }, bdi(name)) : null, galaxy.title && galaxy.description ? " · " : null, h("bdi", null, visible(galaxy.description)))),
       ),
     ),
-    h("p", { class: "sub lead" }, GALAXY_IS),
     h(
       "nav",
       { "aria-label": "Parts of the galaxy" },
@@ -278,12 +277,12 @@ function limitsForm(galaxy: GalaxyData, at: string): HTMLElement {
   const fields: [string, number, Ctl][] = [
     ["max_spaces", 1, control("Spaces", "limit-spaces", "text", null, String(max_spaces))],
     ["max_volumes", 1, control("Volumes", "limit-volumes", "text", "Volumes are storage that spaces of the galaxy share.", String(max_volumes))],
-    ["volume_quota", GIB, control("Room of all volumes together, in GiB", "limit-quota", "text", null, String(volume_quota / GIB))],
+    ["volume_quota", GIB, control("Total storage for all volumes, in GiB", "limit-quota", "text", null, String(volume_quota / GIB))],
   ];
   return rolePart(
     "Change the limits",
     command("openseat admin galaxies bounds"),
-    [h("p", null, "The most the galaxy may have. A limit below what it has takes nothing away; it only stops more."), ...fields.map(([, , field]) => field.box)],
+    [h("p", null, "The most the galaxy may have. If you set a limit below what the galaxy already has, nothing is removed; it just cannot get more."), ...fields.map(([, , field]) => field.box)],
     () => {
       const changed = fields.filter(([, , { input }]) => input.value.trim() !== input.defaultValue);
       const bounds = Object.fromEntries(changed.map(([key, unit, { input }]) => [key, input.value.trim() === "" ? NaN : Math.round(Number(input.value) * unit)]));
@@ -318,12 +317,15 @@ async function galaxyMembers(mine: number, body: HTMLElement, galaxy: GalaxyData
     // space role of a galaxy role holds is not compared here.
     const held = new Set(galaxy.my_galaxy_permissions);
     const lacks = (role: RoleData): string[] => lacking(role, held, all);
-    const worded = roles.map((role) => ({ ...role, description: `${role.description} ${role.space_role ? "In every space: the role " + role.space_role + "." : "No role in its spaces."}` }));
+    // From most to least: the roles that come with the Hub by how much they
+    // give, then the Hub's own by name.
+    const gives = (role: RoleData): number => (role.locked ? Infinity : role.seeded ? role.permissions.length : 0);
+    const worded = [...roles].sort((a, b) => gives(b) - gives(a) || (a.name < b.name ? -1 : 1)).map((role) => ({ ...role, description: `${role.description} ${role.space_role ? "In every space: the role " + role.space_role + "." : "No role in its spaces."}` }));
     const manages = within(galaxy, "galaxy.members.manage");
     const change = (member: GalaxyMemberData, role: string | null): object => ({ kind: "galaxy_member", galaxy: galaxy.name, principal_kind: member.kind, principal: member.name, role });
     const actions = (member: GalaxyMemberData): HTMLElement =>
       roles.some((role) => role.name === member.role && lacks(role).length > 0)
-        ? h("span", { class: "help" }, "This role holds more than you do.")
+        ? h("span", { class: "help" }, "This role can do more than you can.")
         : h(
             "div",
             { class: "actions" },
@@ -336,10 +338,10 @@ async function galaxyMembers(mine: number, body: HTMLElement, galaxy: GalaxyData
       holder,
       members.length === 0
         ? emptyState("The galaxy has no members.", manages ? "Add one below." : "An administrator of the Hub names an owner.")
-        : table(["Name", "Kind", "Role", ...(manages ? ["Actions"] : [])], members.map((m) => [bdi(m.name), words(m.kind), bdi(m.role), ...(manages ? [actions(m)] : [])])),
-      manages ? memberForm(worded, lacks, change, place.at) : null,
-      h("h3", null, "What each role gives"),
-      h("dl", null, ...worded.flatMap((role) => fact(visible(role.name), bdi(role.description)))),
+        : table(["Name", "Kind", "Role", ...(manages ? ["Actions"] : [])], members.map((m) => [h("span", { class: "nm" }, bdi(m.name)), words(m.kind), bdi(m.role), ...(manages ? [actions(m)] : [])]), true),
+      ...(manages
+        ? [memberForm(worded, lacks, change, place.at)]
+        : [h("h3", null, "What each role gives"), h("dl", null, ...worded.flatMap((role) => fact(visible(role.name), bdi(role.description))))]),
     );
   } catch (e) {
     if (!stale(mine)) {

@@ -2955,7 +2955,7 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
             hub.port,
             method,
             &hub.host(),
-            &format!("/api/v1/galaxies{path}"),
+            &format!("/api/v1{path}"),
             &[
                 ("Authorization", &format!("Bearer {token}")),
                 ("Content-Type", "application/json"),
@@ -2968,13 +2968,13 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
     let admin = &hub.admin;
     ask(
         "POST",
-        "",
+        "/galaxies",
         admin,
         json!({"name": "analytics", "title": "Analytics", "description": "Reports of the data team.", "owner": "gown"}),
     );
     ask(
         "POST",
-        "",
+        "/galaxies",
         admin,
         json!({"name": "finance", "title": GALAXY_TITLE, "description": GALAXY_TITLE, "owner": "gadm"}),
     );
@@ -2986,16 +2986,33 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
     ] {
         ask(
             "PUT",
-            &format!("/analytics/members/{kind}/{name}"),
+            &format!("/galaxies/analytics/members/{kind}/{name}"),
             admin,
             json!({"role": role}),
         );
     }
-    ask("POST", "/analytics/spaces/board/adopt", &gown, json!({}));
+    ask(
+        "POST",
+        "/galaxies/analytics/spaces/board/adopt",
+        &gown,
+        json!({}),
+    );
     for i in 0..more {
         let name = format!("team-{i:03}");
-        ask("POST", "", admin, json!({"name": name, "owner": "gadm"}));
+        ask(
+            "POST",
+            "/galaxies",
+            admin,
+            json!({"name": name, "owner": "gadm"}),
+        );
     }
+    // A role of this Hub's own, which gives nothing in the spaces.
+    ask(
+        "POST",
+        "/roles",
+        admin,
+        json!({"kind": "galaxy", "name": "a-watcher", "description": "Sees the galaxy.", "permissions": ["galaxy.open"]}),
+    );
     let seen = drive(
         "dashboard_galaxies.cjs",
         &json!({
@@ -3051,17 +3068,20 @@ fn a_galaxys_members_and_spaces_change_by_reviews() {
     assert!(controls.contains(&json!("Remove gmem")), "{seen}");
     assert_eq!(
         seen["owner_choice"],
-        json!([true, "You do not hold galaxy.delete."]),
+        json!([true, "This role can do more than you can: galaxy.delete."]),
         "{seen}"
     );
     // The page says what a role gives and whom it reaches.
     for words in [
         "counts in every space of the galaxy",
         "everyone in the group",
-        "Everything in the galaxy but its deletion.",
     ] {
         assert!(text("view").contains(words), "{words}: {seen}");
     }
+    // The form says what each role gives; the page does not say it twice.
+    assert!(!text("view").contains("What each role gives"), "{seen}");
+    let choices = json!(["owner", "admin", "publisher", "member", "a-watcher"]);
+    assert_eq!(seen["choices"], choices, "{seen}");
     assert_eq!(seen["asked_without_a_role"], json!([]), "{seen}");
     for (key, words, back) in [
         ("add_review", "newbie", "#/galaxies/analytics/members"),
@@ -3130,9 +3150,9 @@ fn a_plain_member_of_a_galaxy_sees_no_button_and_a_stranger_no_galaxy() {
     }
     let seen = galaxies("readers", 0);
     let text = |key: &str| text_of(&seen, key);
-    let what = "A galaxy is a group of spaces that belongs to a team, not to one person.";
+    let what = "A galaxy is a group of spaces that belongs to a team instead of one person.";
     assert!(text("list").contains(what), "{seen}");
-    assert!(text("spaces").contains(what), "{seen}");
+    assert!(!text("spaces").contains(what), "{seen}");
     assert_eq!(
         seen["list_title"], "Galaxies \u{b7} OpenSeat dashboard",
         "{seen}"
@@ -3149,6 +3169,11 @@ fn a_plain_member_of_a_galaxy_sees_no_button_and_a_stranger_no_galaxy() {
     assert_eq!(seen["controls"], json!([]), "{seen}");
     assert!(text("members").contains("gown"), "{seen}");
     assert_eq!(seen["members_controls"], json!([]), "{seen}");
+    // Who has no form reads what each role gives, from most to least.
+    let roles = json!(["owner", "admin", "publisher", "member", "a-watcher"]);
+    assert_eq!(seen["roles"], roles, "{seen}");
+    let gives = "Everything in the galaxy but its deletion.";
+    assert!(text("members").contains(gives), "{seen}");
     // Who may not do a thing is not told how.
     for key in ["spaces", "members", "lone"] {
         assert!(!text(key).contains("openseat "), "{key}: {seen}");
@@ -3234,6 +3259,9 @@ fn a_galaxys_foreign_text_is_text_and_a_long_list_and_a_narrow_screen_work() {
     assert_eq!(seen["elements"], 0, "{seen}");
     for (hash, over) in seen["overflow"].as_object().unwrap() {
         assert!(over.as_i64().unwrap() <= 0, "{hash}: {seen}");
+    }
+    for (hash, beside) in seen["beside"].as_object().unwrap() {
+        assert_eq!(*beside, json!([]), "{hash}");
     }
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }
