@@ -536,16 +536,6 @@ fn one_job_writes_and_another_reads() {
                         touch \"$OPENSEAT_VOLUME_SHARED/new\" || echo refused\n";
     world.job("ingest", Some("analytics"), WRITE);
     world.job("board", Some("analytics"), READ);
-    let id = world.data("galaxy volume show analytics shared")["id"].clone();
-    let there = kept_in().join(id.as_str().unwrap());
-    let plain = format!(
-        "env | grep ^OPENSEAT_VOLUME; ls -A /mnt 2>&1; echo \"groups $(id -G)\"\n\
-         cat '{0}/rows' 2>&1; ls '{0}' 2>&1\n\
-         cat /proc/[0-9]*/root/mnt/shared/rows 2>/dev/null\n\
-         find / -path /proc -prune -o -name rows -print 2>/dev/null; echo tried\n",
-        there.display()
-    );
-    world.job("plain", Some("analytics"), &plain);
     world.done("galaxy volume mount analytics shared ingest");
     world.done("galaxy volume mount analytics shared board --read-only");
     let wrote = world.run_job("ingest");
@@ -565,6 +555,16 @@ fn one_job_writes_and_another_reads() {
             .to_owned()
     };
     assert_ne!(user(&wrote, "writer "), user(&read, "reader "));
+    let id = world.data("galaxy volume show analytics shared")["id"].clone();
+    let there = kept_in().join(id.as_str().unwrap());
+    let plain = format!(
+        "env | grep ^OPENSEAT_VOLUME; ls -A /mnt 2>&1; echo \"groups $(id -G)\"\n\
+         cat '{0}/rows' 2>&1; ls '{0}' 2>&1\n\
+         cat /proc/[0-9]*/root/mnt/shared/rows 2>/dev/null\n\
+         find / -path /proc -prune -o -name rows -print 2>/dev/null; echo tried\n",
+        there.display()
+    );
+    world.job("plain", Some("analytics"), &plain);
     let found = world.run_job("plain");
     assert!(found.contains("tried\n"), "{found}");
     for of_the_volume in ["OPENSEAT_VOLUME", "/rows\n", "\nrows\n", "shared\n"] {
