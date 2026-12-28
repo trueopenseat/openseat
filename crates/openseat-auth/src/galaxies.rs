@@ -36,6 +36,18 @@ pub struct NewGalaxy {
     pub owner: Option<UserId>,
 }
 
+/// A change of a member of a galaxy, found to be one that the actor may make.
+#[derive(Clone, Debug)]
+pub struct MemberChange {
+    pub galaxy: Galaxy,
+    /// The member as it is, if it is one.
+    pub before: Option<GalaxyMember>,
+    /// The role it gets; `None` where the member is taken out.
+    pub role: Option<RoleRow>,
+    kind: &'static str,
+    name: String,
+}
+
 /// The galaxies that an act on an account left without an owner, for the
 /// answer to the actor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -288,12 +300,37 @@ impl<S: Store + Clone + 'static> Auth<S> {
         revision: i64,
         bounds: PutBounds,
     ) -> Result<Galaxy> {
+        let (was, mut becomes) = self
+            .check_galaxy_bounds(actor, id, Some(revision), bounds)
+            .await?;
+        becomes.updated_at = self.now();
+        let stored = self.write_galaxy(&becomes).await?;
+        self.record(self.event_by("galaxy.bounds_changed", actor).detail(detail(
+            id,
+            &stored.name,
+            json!({ "old": bounds_detail(&was.bounds), "new": bounds_detail(&stored.bounds) }),
+        )));
+        Ok(stored)
+    }
+
+    /// The checks of [`Auth::set_galaxy_bounds`], which write nothing: the
+    /// galaxy as it is and as it would be. Without `revision` it is asked of
+    /// the galaxy as it is now.
+    pub async fn check_galaxy_bounds(
+        &self,
+        actor: &Principal,
+        id: GalaxyId,
+        revision: Option<i64>,
+        bounds: PutBounds,
+    ) -> Result<(Galaxy, Galaxy)> {
         // Who holds this opens every galaxy (GX-7).
         require(actor, Perm::ServerGalaxiesManage)?;
         self.require_fresh_power(actor)?;
         let galaxy = self.inner.store.galaxy(id).await.map_err(db)?;
         let was = galaxy.ok_or_else(galaxy_not_found)?;
-        at_revision(was.revision, revision)?;
+        if let Some(revision) = revision {
+            at_revision(was.revision, revision)?;
+        }
         let mut becomes = was.clone();
         let now = &mut becomes.bounds;
         now.max_spaces = bounds.max_spaces.unwrap_or(now.max_spaces);
@@ -305,14 +342,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                  higher."
             )));
         }
-        becomes.updated_at = self.now();
-        let stored = self.write_galaxy(&becomes).await?;
-        self.record(self.event_by("galaxy.bounds_changed", actor).detail(detail(
-            id,
-            &stored.name,
-            json!({ "old": bounds_detail(&was.bounds), "new": bounds_detail(&stored.bounds) }),
-        )));
-        Ok(stored)
+        Ok((was, becomes))
     }
 
     async fn write_galaxy(&self, galaxy: &Galaxy) -> Result<Galaxy> {
@@ -418,40 +448,35 @@ impl<S: Store + Clone + 'static> Auth<S> {
         role: &str,
         expected: i64,
     ) -> Result<GalaxyMember> {
-        const ACT: &str = "galaxy.member";
-        let galaxy = self
-            .galaxy_to_change(actor, galaxy, Perm::GalaxyMembersManage)
+        self.put_galaxy_member_as(actor, galaxy, principal, (role, None), expected)
+            .await
+    }
+
+    /// [`Auth::put_galaxy_member`] with the role as somebody was shown it:
+    /// its name, and the key and the revision that it had then. When the name
+    /// stands for another role, or the role was changed, it is refused with
+    /// `conflict.revision` and nothing is written.
+    pub async fn put_galaxy_member_as(
+        &self,
+        actor: &Principal,
+        galaxy: GalaxyId,
+        principal: RulePrincipal,
+        (role, shown): (&str, Option<(&str, i64)>),
+        expected: i64,
+    ) -> Result<GalaxyMember> {
+        let (planned, new) = self
+            .plan_member(actor, galaxy, principal, role, Some(expected))
             .await?;
-        let (kind, name) = self.member_name(principal).await?;
-        let before = self.galaxy_member(galaxy.id, principal).await?;
-        if before.as_ref().map_or(0, |m| m.revision) != expected {
-            return Err(member_changed(&name, before.is_some(), expected));
-        }
-        let new = self.galaxy_role_row(role).await?;
-        let Some(gives) = self.galaxy_sets(&new).await? else {
-            return Err(crate::galaxy_roles::lost_space_role(role));
-        };
-        // The actor is held to the role as this node read it. The store
-        // writes only on the revision of the row read here, so both must
-        // give the same.
-        if let Some(known) = actor.roles.galaxy(&new.key)
-            && GalaxySets::of(known) != gives
-        {
+        if shown.is_some_and(|shown| shown != (new.key.as_str(), new.revision)) {
             return Err(role_changed(role));
         }
-        if let Some(before) = &before {
-            self.require_give_galaxy(actor, galaxy.id, &before.role, ACT, &name)?;
-        }
-        self.require_give_galaxy(actor, galaxy.id, &new.key, ACT, &name)?;
-        let joining = match principal {
-            RulePrincipal::User(id) => vec![id],
-            RulePrincipal::Group(id) => {
-                let members = self.inner.store.list_group_members(id).await;
-                members.map_err(db)?.into_iter().map(|u| u.id).collect()
-            }
-        };
-        self.require_wake_rules(actor, galaxy.id, &joining, ACT, &name)
-            .await?;
+        let MemberChange {
+            galaxy,
+            before,
+            kind,
+            name,
+            ..
+        } = planned;
         let now = self.now();
         let member = GalaxyMember {
             id: GalaxyMemberId::new(),
@@ -485,6 +510,144 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(stored)
     }
 
+    /// The checks of a role that an account or a group gets in a galaxy.
+    /// Without `expected` they are asked of the member as it is now.
+    async fn plan_member(
+        &self,
+        actor: &Principal,
+        galaxy: GalaxyId,
+        principal: RulePrincipal,
+        role: &str,
+        expected: Option<i64>,
+    ) -> Result<(MemberChange, RoleRow)> {
+        const ACT: &str = "galaxy.member";
+        let galaxy = self
+            .galaxy_to_change(actor, galaxy, Perm::GalaxyMembersManage)
+            .await?;
+        let (kind, name) = self.member_name(principal).await?;
+        let before = self.galaxy_member(galaxy.id, principal).await?;
+        if let Some(expected) = expected
+            && before.as_ref().map_or(0, |m| m.revision) != expected
+        {
+            return Err(member_changed(&name, before.is_some(), expected));
+        }
+        let new = self.galaxy_role_row(role).await?;
+        let Some(gives) = self.galaxy_sets(&new).await? else {
+            return Err(crate::galaxy_roles::lost_space_role(role));
+        };
+        // The actor is held to the role as this node read it. The store
+        // writes only on the revision of the row read here, so both must
+        // give the same.
+        if let Some(known) = actor.roles.galaxy(&new.key)
+            && GalaxySets::of(known) != gives
+        {
+            return Err(role_changed(role));
+        }
+        if let Some(before) = &before {
+            self.require_give_galaxy(actor, galaxy.id, &before.role, ACT, &name)?;
+        }
+        self.require_give_galaxy(actor, galaxy.id, &new.key, ACT, &name)?;
+        let joining = match principal {
+            RulePrincipal::User(id) => vec![id],
+            RulePrincipal::Group(id) => {
+                let members = self.inner.store.list_group_members(id).await;
+                members.map_err(db)?.into_iter().map(|u| u.id).collect()
+            }
+        };
+        self.require_wake_rules(actor, galaxy.id, &joining, ACT, &name)
+            .await?;
+        let planned = MemberChange {
+            galaxy,
+            before,
+            role: Some(new.clone()),
+            kind,
+            name,
+        };
+        Ok((planned, new))
+    }
+
+    /// The checks of the end of a membership, as [`Auth::plan_member`] makes
+    /// them for a role.
+    async fn plan_member_end(
+        &self,
+        actor: &Principal,
+        galaxy: GalaxyId,
+        principal: RulePrincipal,
+        expected: Option<i64>,
+    ) -> Result<(MemberChange, GalaxyMember)> {
+        let galaxy = self
+            .galaxy_to_change(actor, galaxy, Perm::GalaxyMembersManage)
+            .await?;
+        let (kind, name) = self.member_name(principal).await?;
+        let Some(member) = self.galaxy_member(galaxy.id, principal).await? else {
+            return Err(no_member(&galaxy, &name));
+        };
+        if let Some(expected) = expected
+            && member.revision != expected
+        {
+            return Err(member_changed(&name, true, expected));
+        }
+        self.require_give_galaxy(actor, galaxy.id, &member.role, "galaxy.member", &name)?;
+        let planned = MemberChange {
+            galaxy,
+            before: Some(member.clone()),
+            role: None,
+            kind,
+            name,
+        };
+        Ok((planned, member))
+    }
+
+    /// Whether the actor may give the account or group the galaxy role of
+    /// this name, or take it out of the galaxy without one: every refusal of
+    /// [`Auth::put_galaxy_member`] and [`Auth::remove_galaxy_member`], those
+    /// of the store too. Nothing is written.
+    pub async fn check_galaxy_member(
+        &self,
+        actor: &Principal,
+        galaxy: GalaxyId,
+        principal: RulePrincipal,
+        role: Option<&str>,
+    ) -> Result<MemberChange> {
+        let planned = match role {
+            Some(role) => {
+                let planned = self.plan_member(actor, galaxy, principal, role, None);
+                planned.await?.0
+            }
+            None => {
+                let planned = self.plan_member_end(actor, galaxy, principal, None);
+                planned.await?.0
+            }
+        };
+        let store = &self.inner.store;
+        let members = store.galaxy_members(galaxy).await.map_err(db)?;
+        if planned.before.is_none() && members.len() >= MAX_GALAXY_MEMBERS as usize {
+            return Err(full_of_members(&planned.galaxy));
+        }
+        let stays = planned.role.as_ref().is_some_and(|new| new.key == "owner");
+        if planned.before.as_ref().is_some_and(|m| m.direct_owner) && !stays {
+            let mut others = 0;
+            let mut enabled = false;
+            for owner in members.iter().filter(|m| m.direct_owner) {
+                let RulePrincipal::User(id) = owner.principal else {
+                    continue;
+                };
+                let account = store.user(id).await.map_err(db)?;
+                if account.is_some_and(|user| !user.disabled) {
+                    if owner.principal == principal {
+                        enabled = true;
+                    } else {
+                        others += 1;
+                    }
+                }
+            }
+            if enabled && others == 0 {
+                return Err(last_owner(&planned.galaxy));
+            }
+        }
+        Ok(planned)
+    }
+
     /// What the store's refusal of a member means: it answers the same for a
     /// galaxy, an account or group and a role, so each is read again.
     async fn why_not_put(
@@ -504,11 +667,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         match e {
             StoreError::LastOwner => last_owner(galaxy),
-            StoreError::TooMany => at_limit(format!(
-                "The galaxy `{}` has {MAX_GALAXY_MEMBERS} members, as many as a galaxy may \
-                 have. Remove one, or make a group a member.",
-                galaxy.name
-            )),
+            StoreError::TooMany => full_of_members(galaxy),
             StoreError::NotFound | StoreError::Conflict => match read.await {
                 Err(gone) => gone,
                 Ok((name, now)) if now.as_ref().map_or(0, |m| m.revision) != expected => {
@@ -532,17 +691,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
         principal: RulePrincipal,
         expected: i64,
     ) -> Result<()> {
-        let galaxy = self
-            .galaxy_to_change(actor, galaxy, Perm::GalaxyMembersManage)
+        let (planned, member) = self
+            .plan_member_end(actor, galaxy, principal, Some(expected))
             .await?;
-        let (kind, name) = self.member_name(principal).await?;
-        let Some(member) = self.galaxy_member(galaxy.id, principal).await? else {
-            return Err(no_member(&galaxy, &name));
-        };
-        if member.revision != expected {
-            return Err(member_changed(&name, true, expected));
-        }
-        self.require_give_galaxy(actor, galaxy.id, &member.role, "galaxy.member", &name)?;
+        let MemberChange {
+            galaxy, kind, name, ..
+        } = planned;
         let store = &self.inner.store;
         let ended = store
             .delete_galaxy_member(galaxy.id, principal, expected, self.now())
@@ -807,18 +961,11 @@ impl<S: Store + Clone + 'static> Auth<S> {
         space: &Space,
         to: &User,
     ) -> Result<SpaceOffer> {
-        self.may_offer(actor, space).await?;
+        let there = self.check_offer(actor, space).await?;
         let store = &self.inner.store;
         let now = self.now();
         let galaxy = space.owner.galaxy();
-        if let Some(there) = store.offer(space.id).await.map_err(db)? {
-            let why = if there.expires_at <= now {
-                OfferEnd::Expired
-            } else if self.offer_stands(&there, space).await? {
-                return Err(offered_already(space));
-            } else {
-                OfferEnd::MakerMayNot
-            };
+        if let Some((there, why)) = there {
             let ended = store.delete_offer(space.id, Some(&there)).await;
             if ended.map_err(db)?.is_some() {
                 self.record_offer(actor, &there, galaxy, Some(why));
@@ -841,6 +988,29 @@ impl<S: Store + Clone + 'static> Auth<S> {
         })?;
         self.record_offer(actor, &offer, galaxy, None);
         Ok(offer)
+    }
+
+    /// Whether the actor may offer the galaxy's space now, which nothing is
+    /// written for: [`Auth::may_offer`], and no live offer of it is in the
+    /// way. Answers one that is not and that a new one ends, with why.
+    pub async fn check_offer(
+        &self,
+        actor: &Principal,
+        space: &Space,
+    ) -> Result<Option<(SpaceOffer, OfferEnd)>> {
+        self.may_offer(actor, space).await?;
+        let there = self.inner.store.offer(space.id).await.map_err(db)?;
+        let Some(there) = there else {
+            return Ok(None);
+        };
+        let why = if there.expires_at <= self.now() {
+            OfferEnd::Expired
+        } else if self.offer_stands(&there, space).await? {
+            return Err(offered_already(space));
+        } else {
+            OfferEnd::MakerMayNot
+        };
+        Ok(Some((there, why)))
     }
 
     /// Withdraws the offer of the galaxy's space, whoever made it: whoever
@@ -977,6 +1147,14 @@ fn offered_already(space: &Space) -> Error {
             space.name
         ),
     )
+}
+
+fn full_of_members(galaxy: &Galaxy) -> Error {
+    at_limit(format!(
+        "The galaxy `{}` has {MAX_GALAXY_MEMBERS} members, as many as a galaxy may have. Remove \
+         one, or make a group a member.",
+        galaxy.name
+    ))
 }
 
 fn last_owner(galaxy: &Galaxy) -> Error {
