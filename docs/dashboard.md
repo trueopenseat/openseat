@@ -290,6 +290,37 @@ refuses it with `conflict.revision` if the state moved. An attachment for the
 service needs `server.integrations.manage`, as the route does, and the Hub's
 refusal is shown. Registering an integration needs `server.integrations.manage` (Administration).
 
+## Galaxies
+
+**Galaxies** (`#/galaxies`), under Spaces in the frame, lists the
+[galaxies](galaxies.md) the signed-in person may open, and above them the
+spaces that are offered to the person: from which galaxy, by whom, until when,
+and how many secrets, integrations and access rules come along. An
+administrator who signed in more than 15 minutes ago sees only the galaxies
+they are a member of; the screen says so and offers to sign in again.
+
+A galaxy's page (`#/galaxies/<name>`) has these parts:
+
+| Part | Shows | Changes, each by a strong review | Permission |
+| --- | --- | --- | --- |
+| Spaces | the spaces of the galaxy that the person may open, and how many there are and may be | **Offer** a space to a person (`space_move`) | `galaxy.spaces.transfer`, and everything in the space |
+| | | **Move a space of yours into this galaxy** (`space_move`) | `galaxy.spaces.create`, for the space's owner |
+| | | **Change the limits** (`galaxy_bounds`) | `server.galaxies.manage` |
+| Members | each account and group with its galaxy role, and what each role gives | **Add a member**, **Change the role**, **Remove** (`galaxy_member`) | `galaxy.members.manage` |
+| Volumes | the storage that its spaces share: what each volume holds of its quota and when that was measured, whether the quota is enforced, its state, which spaces use it, and what is wrong | nothing yet: `openseat galaxy volume` | `galaxy.open` |
+| Events | what the Hub recorded of the galaxy, its members and its spaces | nothing | `galaxy.events.read` |
+
+A button is drawn for a permission the person has in this galaxy
+(`my_galaxy_permissions`), and the Hub decides again. A role that holds more
+than the person does cannot be chosen, and a member who has one has no
+buttons. A galaxy the person may not open reads as one that does not exist.
+
+**Not here.** The command line makes a galaxy, changes its title and
+description, deletes it, and makes a space in it (`openseat deploy --galaxy`).
+An offer is withdrawn with `openseat spaces withdraw` and declined with
+`openseat spaces decline`: neither has a review. The Hub has no list of the
+offers that a galaxy made; its events tell of each.
+
 ## Tokens
 
 **Tokens** (`#/tokens`), under Spaces in the frame, lists the signed-in person's

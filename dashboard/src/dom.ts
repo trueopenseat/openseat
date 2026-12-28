@@ -16,7 +16,7 @@ type Tag = (typeof TAGS)[number];
 const ATTRIBUTES = [
   "aria-busy", "aria-current", "aria-describedby", "aria-hidden", "aria-invalid", "aria-label", "aria-live",
   "aria-selected", "checked", "class", "disabled", "hidden", "href", "id", "name", "open", "placeholder",
-  "readonly", "rel", "role", "scope", "tabindex", "title", "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
+  "readonly", "rel", "role", "scope", "tabindex", "title", "type", "value", "data-state", "data-name", "autocomplete", "data-1p-ignore", "data-lpignore",
 ] as const;
 type AttributeName = (typeof ATTRIBUTES)[number];
 
@@ -202,6 +202,10 @@ const ICONS = {
     ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }],
     ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.5 }],
     ["rect", { x: 14, y: 14, width: 7, height: 7, rx: 1.5 }],
+  ],
+  galaxy: [
+    ["circle", { cx: 12, cy: 12, r: 5 }],
+    ["path", { d: "M16.5 9.5c3.5-1.2 5.7-1.3 6-.3.5 1.4-3.7 4-9.5 5.9S2 17.4 1.500 16c-.3-1 1.8-2.6 5-4.2" }],
   ],
   users: [
     ["circle", { cx: 9, cy: 8, r: 3.5 }],

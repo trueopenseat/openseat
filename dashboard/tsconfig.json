@@ -36,6 +36,7 @@
     "src/integrations.ts",
     "src/admin.ts",
     "src/roles.ts",
+    "src/galaxies.ts",
     "src/tokens.ts",
     "src/server.ts",
     "src/main.ts"

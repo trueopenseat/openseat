@@ -1,5 +1,6 @@
 //! Who may open and change a space.
 
+use super::reviews::another_object;
 use super::spaces::check_visibility;
 use super::{ApiResult, Caller, IfMatch, Json, invalid, ok, unknown_role};
 use crate::state::App;
@@ -12,7 +13,7 @@ use openseat_types::api::access::{Access, AccessRule, PutAccess};
 use std::sync::Arc;
 
 /// The name of a space role, by the roles now.
-fn space_name(app: &App, role: StoredRole) -> ApiResult<String> {
+pub(super) fn space_name(app: &App, role: StoredRole) -> ApiResult<String> {
     let roles = app.auth.roles()?;
     Ok(role
         .key()
@@ -141,10 +142,26 @@ fn principal_id(principal: &Principal) -> String {
     }
 }
 
-/// [`put`] for a review: each name of a rule that the review noted by id is
-/// resolved once, and the id it resolves to is compared with the noted one
-/// and is the one written, so that the check and the write are one step
-/// (DB-31 (5)). A name that now stands for another id is refused with
+/// The user or group with this name, which is the one a review noted under it.
+async fn as_noted(
+    app: &App,
+    kind: PrincipalKind,
+    name: &str,
+    noted: &[super::reviews::Noted],
+) -> ApiResult<Principal> {
+    let principal = principal_named(app, kind, name).await?;
+    if let Some(n) = noted.iter().find(|n| n.kind == kind && n.name == name)
+        && principal.as_ref().map(principal_id).as_deref() != Some(n.id.as_str())
+    {
+        return Err(another_object().into());
+    }
+    principal.ok_or_else(|| no_principal(kind, name))
+}
+
+/// [`put`] for a review: each name that the review noted by id, of a rule and
+/// of a rule that ends, is resolved once, and the id it resolves to is
+/// compared with the noted one and is the one written, so that the check and
+/// the write are one step (DB-31 (5)). A name that now stands for another id is refused with
 /// `review.object_changed` and nothing is written.
 pub async fn put_noting(
     app: &Arc<App>,
@@ -168,27 +185,12 @@ pub async fn put_noting(
         .await?;
     let mut rules = Vec::with_capacity(body.rules.len());
     for rule in &body.rules {
-        let principal = principal_named(app, rule.principal_kind, &rule.principal).await?;
-        if let Some(n) = noted
-            .iter()
-            .find(|n| n.kind == rule.principal_kind && n.name == rule.principal)
-            && principal.as_ref().map(principal_id).as_deref() != Some(n.id.as_str())
-        {
-            return Err(openseat_types::error::Error::new(
-                openseat_types::error::ErrorCode::ReviewObjectChanged,
-                "a name of this review stands for another account than it did",
-            )
-            .into());
-        }
-        let principal =
-            principal.ok_or_else(|| no_principal(rule.principal_kind, &rule.principal))?;
+        let principal = as_noted(app, rule.principal_kind, &rule.principal, noted).await?;
         rules.push((principal, space_named(app, &rule.role)?));
     }
     let mut end_bound = Vec::with_capacity(body.end_bound.len());
     for ended in &body.end_bound {
-        let principal = principal_named(app, ended.principal_kind, &ended.principal).await?;
-        end_bound
-            .push(principal.ok_or_else(|| no_principal(ended.principal_kind, &ended.principal))?);
+        end_bound.push(as_noted(app, ended.principal_kind, &ended.principal, noted).await?);
     }
     let space = app
         .auth
