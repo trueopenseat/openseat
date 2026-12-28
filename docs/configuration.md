@@ -880,6 +880,10 @@ Where the volumes of galaxies are kept. The table is optional. See
 | `measured_quotas` | boolean | `false` | Whether a volume may be made whose quota is only measured. Such a quota does not stop a program that writes, so the volume can fill its disk. |
 | `project_ids` | two integers | absent | The first and the last project id the helper may give to volumes. Quotas that the file system enforces need it, and the packages `quota` and `e2fsprogs`. An ext4 file system needs the feature `project` (`tune2fs -O project,quota`, unmounted) and the mount option `prjquota`; XFS needs `prjquota` when it is mounted, a remount does not turn it on. The first must not be higher than the last, and the range must not include 0 or 4294967295. No other project on the file system of `volumes_dir` may use an id of the range: the helper sets and removes the limits of these ids. |
 
+Only `volumes_dir` itself may be a mount. A quota is refused for a volume of a
+`podman` backend when `podman`, or the backend's directory in it, is a mount of
+its own.
+
 ## `[galaxies]`
 
 [Galaxies](./galaxies.md): groups of spaces with members and volumes of their

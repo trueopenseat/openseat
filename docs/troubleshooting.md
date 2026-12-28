@@ -3727,3 +3727,30 @@ another unpacker (R's `untar`, Python's `tarfile`, `bsdtar` or `unzip`
 on an archive of the other format), or the `podman` kind, whose filter has no
 such rule. The restriction is kept on purpose: removing it for one tool
 would open it for every space.
+
+The Hub and its helper run under the same restriction and do not call
+`openat2` for what they need. Until that was repaired, an installed Hub on
+the `systemd` kind published no output: see the next entry.
+
+### A run ended and its output could not be taken over
+
+The run's log and the Hub's say `the run ended and its output could not be
+taken over after 5 tries`, with the cause. The run is kept with its output
+and tried again, at most a minute apart; `openseat runs cancel <ID>` gives
+the output up.
+
+*   `cannot open the output directory: Function not implemented (os error
+    38)`: the package is one from before the repair of the changelog's
+    "Published outputs on an installed Hub". Install a newer one. The Hub
+    then finishes the runs that wait.
+*   `cannot tell the mount of an entry (Linux 5.8 or later is needed)`: the
+    host's kernel is too old for published outputs.
+*   `/proc must be mounted`: the helper runs where `/proc` is hidden, which
+    its packaged unit does not do. Look for a drop-in of
+    `openseat-helper.service`.
+*   `Too many open files`, or an error of the disk: the host's.
+
+Where the Hub cannot read an output that was taken over, a viewer gets `404`
+with "The Hub could not read this page of the space's output", and the Hub's
+log has the error `a file of a space's output could not be served` with the
+cause.

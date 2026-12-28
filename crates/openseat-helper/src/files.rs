@@ -26,7 +26,7 @@
 use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, Stat, Uid, XattrFlags};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -141,6 +141,47 @@ pub fn open_dir(parent: impl AsFd, name: &OsStr) -> Result<OwnedFd> {
         Errno::LOOP | Errno::NOTDIR => refused(name, "is a link or not a directory"),
         e => failed("open the directory", name, e),
     })
+}
+
+/// As [`open_dir`], but `None` when something is mounted there: nothing is
+/// asked of its file system, which may never answer.
+///
+/// Not with `openat2`: the helper's unit has `RestrictSUIDSGID=yes`, and with
+/// that systemd answers the call with ENOSYS.
+pub fn open_dir_here(parent: impl AsFd, name: &OsStr) -> Result<Option<OwnedFd>> {
+    if !is_single_name(name) {
+        return Err(refused(name, "is not a single name"));
+    }
+    let open = |dir: BorrowedFd<'_>, name: &OsStr, flags| {
+        rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| match e {
+            Errno::LOOP | Errno::NOTDIR => refused(name, "is a link or not a directory"),
+            e => failed("open the directory", name, e),
+        })
+    };
+    let parent = parent.as_fd();
+    // Only a place: the file system it is on is not asked to open it.
+    let place = open(parent, name, DIR_FLAGS | OFlags::PATH)?;
+    if mount_of(place.as_fd())? != mount_of(parent)? {
+        return Ok(None);
+    }
+    // The same directory, whatever has the name by now; `.` enters no mount
+    // that was put on it since.
+    open(place.as_fd(), OsStr::new("."), DIR_FLAGS).map(Some)
+}
+
+/// The id of the mount an open file was reached through. The kernel answers
+/// this itself, and gives the id to no other mount while the file is open.
+fn mount_of(fd: BorrowedFd<'_>) -> Result<u64> {
+    let unknown = |why: &dyn std::fmt::Display| {
+        FileError::Failed(format!(
+            "cannot read the mount of a directory: {why}; the helper needs `/proc` mounted"
+        ))
+    };
+    std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+        .map_err(|e| unknown(&e))?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| unknown(&"there is no `mnt_id`"))
 }
 
 /// Opens the directory at `relative` beneath `root`, one part at a time,
@@ -288,7 +329,7 @@ pub fn ensure_dir(parent: impl AsFd, name: &OsStr, owner: Owner, mode: u32) -> R
 }
 
 /// The names in a directory, at most `limit` of them.
-fn names(dir: BorrowedFd<'_>, limit: usize) -> Result<Vec<OsString>> {
+pub(crate) fn names(dir: BorrowedFd<'_>, limit: usize) -> Result<Vec<OsString>> {
     let read = |e: Errno| FileError::Failed(format!("cannot read a directory: {e}"));
     let mut out = Vec::new();
     for entry in Dir::read_from(dir).map_err(read)? {

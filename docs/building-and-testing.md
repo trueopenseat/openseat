@@ -75,7 +75,9 @@ is there: its units, sockets and directories are those of the namespaces
 the user `ostest-hub`, and it fails if the default prefix's units or
 `/run/openseat` changed. Without an argument it boots
 systemd in private PID and mount namespaces (`scripts/boot-systemd-ns.sh`),
-for machines whose own PID 1 is not systemd; with `--on-host` it uses a
+for machines whose own PID 1 is not systemd, and leaves it running for the
+next run (`OPENSEAT_NS_DIR=target/host-tests scripts/boot-systemd-ns.sh stop`
+ends it); with `--on-host` it uses a
 normally booted test host. Where the kernel's list of control-group
 controllers lacks memory, pids or cpu, the tests print that limits were
 not verified, and do not count them as passed. They have run in the
