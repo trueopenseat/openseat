@@ -876,7 +876,7 @@ reads and checks it; volumes come with a later part of the galaxies work.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `volumes_dir` | path | `volumes` in `server.data_dir` | The directory of every volume. A file system of its own is best, so that a full volume does not stop the Hub. It must not contain `..`, must not be or hold `server.data_dir`, `server.keys_dir` or `server.state_dir`, and must not lie in `server.keys_dir` or, unless that holds `server.data_dir`, in `server.state_dir`. Inside `server.data_dir` it can only be `volumes` or a directory below that. The paths are compared after `..` in the other keys is resolved in the text. The helper follows no link on the way to it: name the directory itself. |
+| `volumes_dir` | path | `volumes` in `server.data_dir` | The directory of every volume. A file system of its own is best, so that a full volume does not stop the Hub. It must not contain `..`, must not be or hold `server.data_dir`, `server.keys_dir` or `server.state_dir`, and must not lie in `server.keys_dir` or, unless that holds `server.data_dir`, in `server.state_dir`. Inside `server.data_dir` it can only be `volumes` or a directory below that. The paths are compared after `..` in the other keys is resolved in the text. The helper follows no link on the way to it: name the directory itself. A `podman` backend has volumes only when this is a directory outside `server.data_dir`, see [podman.md](./podman.md#volumes). |
 | `measured_quotas` | boolean | `false` | Whether a volume may be made whose quota is only measured. Such a quota does not stop a program that writes, so the volume can fill its disk. |
 | `project_ids` | two integers | absent | The first and the last project id the helper may give to volumes. Quotas that the file system enforces need it, and the packages `quota` and `e2fsprogs`. An ext4 file system needs the feature `project` (`tune2fs -O project,quota`, unmounted) and the mount option `prjquota`; XFS needs `prjquota` when it is mounted, a remount does not turn it on. The first must not be higher than the last, and the range must not include 0 or 4294967295. No other project on the file system of `volumes_dir` may use an id of the range: the helper sets and removes the limits of these ids. |
 
@@ -1101,10 +1101,11 @@ container-side ids its containers run under. Every key is optional.
 | `runtime_user` | user name | `"openseat-runtime"` | The user that runs Podman and serves the socket: lower-case letters, digits, `-` and `_`, starting with a letter or `_`, at most 32 characters. Not `root`, not the Hub's own user `openseat` and not `nobody`. |
 | `space_uids` | two integers | `[10000, 60000]` | The container-side ids of spaces, first and last, both included. Each space gets the lowest free one the first time anything is prepared for it, and keeps it. When the space is deleted its id is being released: it is given to no other space until everything the id owns has been removed from the host, and only then is it free again. |
 | `build_uids` | two integers | `[9000, 9999]` | The container-side ids of running builds, first and last. |
+| `volume_gids` | two integers | `[61000, 61999]` | The container-side group ids of the volumes of galaxies, first and last: each volume has one of its own. It must meet neither `space_uids` nor `build_uids`, nor the two ids the Hub's probe containers run as: the highest two next to each other that are in neither of those ranges and below 65534, so 65532 and 65533 with the defaults. When the key is absent and the default meets one of them, the Hub starts and this backend has no volumes until you set it. Volumes here also need `storage.volumes_dir` outside `server.data_dir` and version 2 of the set-up, see [podman.md](./podman.md#volumes). Read and checked in this release; volumes come later. |
 | `api_timeout` | duration | `"10s"` | The time limit of one call of Podman's API: from 1 second to 10 minutes. |
 | `accept_version` | text | unset | A Podman version outside 4.9.x to run on anyway, exactly as `podman version` writes it. |
 
-Both ranges must lie within 1,000 to 65,535, must not hold 65,534
+The three ranges must lie within 1,000 to 65,535, must not hold 65,534
 (`nobody` in most images; images give the ids below 1,000 to their own
 system users), and must not overlap. The configuration applies the
 set-up's own rules when the file is read, by the same functions: the
@@ -1113,7 +1114,9 @@ it, and the Hub's directories (`server.data_dir`, `server.keys_dir` and
 its run directory) apart from the kind's (`/var/lib/openseat-podman`,
 `/run/openseat-ctr`, the socket's directory and the runtime user's home
 `/var/lib/openseat-runtime`). A range may be widened at any time, and the set-up need not
-be run again for it. It may not be changed so that an id the store holds
+be run again for it. Do not narrow or move `volume_gids` once volumes
+exist: a volume whose group is outside the range is not one the Hub
+takes. `space_uids` and `build_uids` may not be changed so that an id the store holds
 falls outside `space_uids` or inside `build_uids`, also an id being
 released: the Hub then refuses to start the backend and names each space,
 and `openseat-hub check` says the same where it can read the data

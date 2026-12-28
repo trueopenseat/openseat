@@ -7,7 +7,7 @@
 //! `openseat-hub containers` prints its scripts with the same functions
 //! (moved here from the Hub's `containers` module in 4.3-F).
 
-use openseat_types::podman::{SOCKET_DIR_PREFIX, apart_refusal};
+use openseat_types::podman::{SOCKET_DIR_PREFIX, apart_refusal, kind_dirs, volumes_inside};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -327,6 +327,24 @@ pub fn paths_apart(hub: &[&Path], kind: &[&Path]) -> Result<(), String> {
             if h.starts_with(k) || k.starts_with(h) || rh.starts_with(&rk) || rk.starts_with(&rh) {
                 return Err(apart_refusal(h, k));
             }
+        }
+    }
+    Ok(())
+}
+
+/// The directory `root` of an entry's volumes, in `volumes_dir`, is apart
+/// from the Hub's directories `hub` and from the kind's own, also as the
+/// host resolves the paths (DL-19; `volumes_root` compares them as they
+/// are written). The printed set-up and the kind both ask here.
+pub fn volumes_apart(
+    root: &Path,
+    volumes_dir: &Path,
+    hub: [&Path; 2],
+    socket: &Path,
+) -> Result<(), String> {
+    for other in hub.into_iter().chain(kind_dirs(socket)) {
+        if paths_apart(&[root], &[other]).is_err() {
+            return Err(volumes_inside(volumes_dir, other));
         }
     }
     Ok(())
