@@ -165,7 +165,7 @@ async fn a_volume_is_made_changed_deleted_and_restored_by_reviews() {
         "The galaxy analytics gets the volume shared with a quota of 50MiB",
     );
     says(&words, "a write above the quota is not stopped");
-    says(&words, "Only one space at a time may write to it.");
+    says(&words, "Only one space at a time may mount it to write.");
     says(&words, "Agree once");
     assert!(stored(&hub, "shared").await.is_none());
     // The name to type is the volume's, not the galaxy's.
@@ -522,10 +522,14 @@ async fn a_volume_is_mounted_and_unmounted_by_reviews() {
 /// The fake as the backend `testing`, whose volumes the store takes for those
 /// of the kind `process`.
 async fn world_of(fake: &FakeBackend) -> Hub {
+    world_at(fake, Arc::new(SystemClock::new())).await
+}
+
+async fn world_at(fake: &FakeBackend, clock: Arc<dyn openseat_dispatch::Clock>) -> Hub {
     let given: Arc<dyn KindBackend> = Arc::new(fake.clone());
     let given = vec![("testing".to_owned(), given)];
     let extra = "[galaxies.default_bounds]\nvolume_quota = \"1GiB\"\n";
-    let hub = Hub::start_on(extra, given, Arc::new(SystemClock::new())).await;
+    let hub = Hub::start_on(extra, given, clock).await;
     let hub = world_on(hub).await;
     openseat_store::testing_galaxies::write_backend_kind(&hub.app.store, "testing", "process")
         .await
@@ -669,4 +673,306 @@ async fn a_mount_that_asks_for_no_proof_still_needs_the_fresh_sign_in() {
     let review = hub.prepared("gown", STALE, body).await;
     perform(&review, false).await.unwrap();
     assert_eq!(mounts().await, 1);
+}
+
+const SEPARATES_NOTHING: &str = "This kind is for testing: it separates nothing, and the programs \
+     of every space on it can read and write the files.";
+
+/// Sets who may open the space, with rules for these accounts.
+async fn opened(hub: &Hub, name: &str, visibility: &str, who: &[&str]) {
+    let rules = who
+        .iter()
+        .map(|name| json!({"principal_kind": "user", "principal": name, "role": "viewer"}));
+    let list = json!({"visibility": visibility, "rules": rules.collect::<Vec<_>>()});
+    let path = format!("/api/v1/spaces/{name}/access");
+    let revision = space(hub, name).await.revision;
+    let done = hub.change("gown", "PUT", &path, revision, Some(list)).await;
+    assert!(done.status.is_success(), "{}", done.message());
+}
+
+/// Whoever may open a space sees what its program shows of a volume: the page
+/// of a mount says who that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_says_who_sees_the_files() {
+    let hub = world().await;
+    let onto = || mount("board", "shared", at("/mnt/x", true));
+    let shows = "What the program shows of the files, everyone sees who may open the space: now";
+    for (visibility, who) in [
+        ("private", "the people its rules name"),
+        ("all_users", "everyone with an account"),
+        ("public", "the public"),
+    ] {
+        if visibility != "private" {
+            opened(&hub, "board", visibility, &[]).await;
+        }
+        let words = hub.words(&hub.prepared("gown", STALE, onto()).await).await;
+        says(&words, &format!("{shows} {who}"));
+        says_not(&words, "What one space writes");
+    }
+    mounted(&hub, "ingest", Some(false)).await;
+    let words = hub.words(&hub.prepared("gown", STALE, onto()).await).await;
+    says(
+        &words,
+        "What one space writes, the programs of the others can read.",
+    );
+    let off = mount("ingest", "shared", Value::Null);
+    let words = hub.words(&hub.prepared("gown", STALE, off).await).await;
+    says_not(&words, "What the program shows");
+    says_not(&words, SEPARATES_NOTHING);
+}
+
+/// The same from the other side: a space that more people may open says which
+/// volumes it mounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_opened_to_more_people_names_its_volumes() {
+    let hub = world().await;
+    let access = |visibility: &str, who: &[(&str, &str)]| {
+        let rules = who
+            .iter()
+            .map(|(name, role)| json!({"principal_kind": "user", "principal": name, "role": role}));
+        json!({"space": "board", "changes": [{"kind": "access", "visibility": visibility,
+            "rules": rules.collect::<Vec<_>>()}]})
+    };
+    let words = async |body: Value| hub.words(&hub.prepared("gown", STALE, body).await).await;
+    let says_what = "What its program shows of their files, everyone sees who may open it";
+    says_not(&words(access("public", &[])).await, says_what);
+    mounted(&hub, "board", Some(true)).await;
+    let public = words(access("public", &[])).await;
+    says(&public, "volumes of its galaxy: shared at /mnt/shared.");
+    says(&public, &format!("{says_what}: from then on the public."));
+    let all = words(access("all_users", &[])).await;
+    says(&all, "from then on everyone with an account.");
+    // One more account.
+    let one = words(access("private", &[("pub-plain", "viewer")])).await;
+    says(&one, "from then on the people its rules name");
+    // To fewer people, or to as many.
+    opened(&hub, "board", "public", &["pub-plain"]).await;
+    says_not(
+        &words(access("private", &[("pub-plain", "viewer")])).await,
+        says_what,
+    );
+    says_not(&words(access("public", &[])).await, says_what);
+}
+
+/// Who may change the access of a space and not read its settings is told
+/// that it mounts volumes, and not which.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volumes_are_named_only_to_who_reads_the_settings() {
+    let mut hub = world().await;
+    mounted(&hub, "board", Some(true)).await;
+    let role = json!({"kind": "space", "name": "access-clerk",
+        "permissions": ["space.open", "space.access.read", "space.access.manage"]});
+    let made = hub.post("adm", "/api/v1/roles", role).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    hub.account("clerk", "publisher").await;
+    let rules = json!([{"principal_kind": "user", "principal": "clerk", "role": "access-clerk"}]);
+    let list = json!({"visibility": "private", "rules": rules});
+    let path = "/api/v1/spaces/board/access";
+    let revision = space(&hub, "board").await.revision;
+    let done = hub.change("gown", "PUT", path, revision, Some(list)).await;
+    assert!(done.status.is_success(), "{}", done.message());
+    let more = json!([rules[0],
+        {"principal_kind": "user", "principal": "pub-plain", "role": "access-clerk"}]);
+    let body = json!({"space": "board", "changes": [
+        {"kind": "access", "visibility": "private", "rules": more}]});
+    let words = hub.words(&hub.prepared("clerk", STALE, body).await).await;
+    says(&words, "The space mounts 1 volume of its galaxy.");
+    says_not(&words, "shared");
+    says_not(&words, "/mnt/");
+}
+
+/// The kind `process` separates nothing, and each page that could be taken
+/// for a promise says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_of_the_kind_process_says_that_it_separates_nothing() {
+    let hub = world().await;
+    let words = async |body: Value| hub.words(&hub.prepared("gown", STALE, body).await).await;
+    let made = words(create(body_of("new"))).await;
+    says(&made, SEPARATES_NOTHING);
+    says_not(&made, "No space has it until one mounts it");
+    for read_only in [true, false] {
+        let onto = mount("board", "shared", at("/mnt/x", read_only));
+        says(&words(onto).await, SEPARATES_NOTHING);
+    }
+    says_not(
+        &words(update(json!({"shared_writers": true}))).await,
+        SEPARATES_NOTHING,
+    );
+    changed(&hub, "PATCH", Some(json!({"shared_writers": true}))).await;
+    says(
+        &words(update(json!({"shared_writers": false}))).await,
+        SEPARATES_NOTHING,
+    );
+}
+
+/// The clock of the machine, on which a creation of a volume is late soon.
+struct Hurried(SystemClock);
+
+impl openseat_dispatch::Clock for Hurried {
+    fn now(&self) -> u64 {
+        self.0.now()
+    }
+
+    fn wall_ms(&self) -> i64 {
+        self.0.wall_ms()
+    }
+
+    fn sleep(&self, duration: Duration) -> openseat_dispatch::clock::Sleep {
+        let creation = duration == Duration::from_secs(10 * 60);
+        self.0.sleep(if creation {
+            Duration::from_millis(200)
+        } else {
+            duration
+        })
+    }
+}
+
+async fn api_of(hub: &Hub, review: &Prepared) -> Value {
+    let row = hub.app.store.review(&review.id).await.unwrap().unwrap();
+    let shown = openseat_hub::api::reviews::to_api(&row, hub.app.now()).unwrap();
+    serde_json::to_value(shown).unwrap()
+}
+
+/// A backend that was too slow made no volume, and nothing says that it is
+/// not known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_that_was_too_slow_made_no_volume() {
+    let fake = FakeBackend::new();
+    let hub = world_at(&fake, Arc::new(Hurried(SystemClock::new()))).await;
+    let review = hub.prepared("gown", STALE, create(body_of("shared"))).await;
+    fake.hold_volume_creations(true);
+    let (status, page) = hub.agree(&review, "shared").await;
+    fake.hold_volume_creations(false);
+    assert!(status >= 400, "{status}: {page}");
+    assert!(page.contains("in time"), "{page}");
+    assert!(page.contains("The volume was not made"), "{page}");
+    assert!(page.contains("Not made: "), "{page}");
+    assert!(!page.contains("not known"), "{page}");
+    let later = hub.used_page(&review).await;
+    assert!(!later.contains("Look at what was made"), "{later}");
+    let shown = api_of(&hub, &review).await;
+    assert_eq!(shown["changes_made"], 0, "{shown}");
+}
+
+/// Of a review whose end is not known, neither the page nor the API counts
+/// what was made as if they knew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_end_is_not_counted_as_nothing() {
+    let hub = world().await;
+    for (made, known) in [("0+/3", None), ("1+/3", Some(1))] {
+        let quota = update(json!({"quota": 60 * MIB}));
+        let review = hub.prepared("gown", STALE, quota).await;
+        let store = &hub.app.store;
+        let row = store.review(&review.id).await.unwrap().unwrap();
+        let used = store.use_review(&row.id, row.session_id, hub.app.now());
+        assert!(used.await.unwrap().is_some());
+        let outcome = format!("deploy.interrupted {made}");
+        let ended = store.finish_review(&row.id, &outcome, hub.app.now());
+        ended.await.unwrap();
+        let shown = api_of(&hub, &review).await;
+        assert_eq!(shown["changes_made"].as_u64(), known, "{shown}");
+        assert_eq!(shown["error"], "deploy.interrupted", "{shown}");
+        let page = hub.used_page(&review).await;
+        assert!(page.contains("Look at what was made"), "{page}");
+        assert!(!page.contains("0 of the 3"), "{page}");
+        let at_least = page.contains("At least 1 of the 3 lines");
+        assert_eq!(at_least, known.is_some(), "{page}");
+    }
+}
+
+/// The quota is stored and then the writers are refused: the quota is said to
+/// be made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_a_volume_made_in_part_says_which() {
+    let hub = world().await;
+    let both = json!({"quota": 60 * MIB, "shared_writers": true});
+    let review = hub.prepared("gown", STALE, update(both)).await;
+    openseat_store::testing_galaxies::change_after_each_quota(&hub.app.store)
+        .await
+        .unwrap();
+    let (status, page) = hub.agree(&review, "shared").await;
+    assert!((400..500).contains(&status), "{status}: {page}");
+    let now = stored(&hub, "shared").await.unwrap();
+    assert_eq!((now.quota_bytes, now.shared_writers), (60 << 20, false));
+    assert!(page.contains("Made before it stopped: The quota"), "{page}");
+    assert!(page.contains("Not made: How many spaces"), "{page}");
+    assert!(!page.contains("makes nothing of what"), "{page}");
+    let shown = api_of(&hub, &review).await;
+    assert_eq!(shown["changes_made"], 1, "{shown}");
+    assert_eq!(shown["changes_total"], 2, "{shown}");
+}
+
+/// A mount is of the volume and of the space as the page showed them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_is_of_the_volume_and_the_space_it_showed() {
+    let mut hub = world().await;
+    let onto = |space: &str| mount(space, "shared", at("/mnt/x", true));
+    // The volume changed: from now on several may write to it.
+    let review = hub.prepared("gown", STALE, onto("board")).await;
+    changed(&hub, "PATCH", Some(json!({"shared_writers": true}))).await;
+    refused_as(&hub, &review, "board", CHANGED, "the volume changed").await;
+    // That is no matter to who ends a mount.
+    mounted(&hub, "ingest", Some(true)).await;
+    let off = mount("ingest", "shared", Value::Null);
+    let review = hub.prepared("gown", STALE, off).await;
+    changed(&hub, "PATCH", Some(json!({"quota": 55 * MIB}))).await;
+    hub.agreed(&review, "ingest").await;
+
+    // Another space has the name.
+    let review = hub.prepared("gown", STALE, onto("ingest")).await;
+    let old = space(&hub, "ingest").await;
+    let path = "/api/v1/spaces/ingest";
+    let done = hub.change("gown", "DELETE", path, old.revision, None).await;
+    assert!(done.status.is_success(), "{}", done.message());
+    placed_space(&hub, "ingest").await;
+    assert_ne!(space(&hub, "ingest").await.id, old.id);
+    refused_as(&hub, &review, "ingest", CHANGED, "another space").await;
+
+    // The space left the galaxy.
+    let review = hub.prepared("gown", STALE, onto("board")).await;
+    let offer = format!("{ANALYTICS}/spaces/board/offer");
+    let to = json!({"to_user": "gown"});
+    let token = hub.token("gown");
+    let done = hub.send(token, "PUT", &offer, None, Some(to)).await;
+    assert!(done.status.is_success(), "{}", done.message());
+    let taken = hub.post("gown", "/api/v1/spaces/board/accept", json!({}));
+    let taken = taken.await;
+    assert!(taken.status.is_success(), "{}", taken.message());
+    refused_as(&hub, &review, "board", CHANGED, "it left the galaxy").await;
+
+    // Only the permission in the space is lost, and the space is as it was.
+    let role = json!({
+        "kind": "galaxy", "name": "keeper", "space_role": "viewer",
+        "permissions": ["galaxy.open", "galaxy.volumes.manage"],
+    });
+    let made = hub.post("adm", "/api/v1/roles", role).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let id = hub.account("keeper", "publisher").await;
+    hub.join("analytics", Member::User(id), "keeper").await;
+    let editors = |who: &[&str]| json!({"name": "editors", "members": who});
+    let made = hub
+        .post("adm", "/api/v1/groups", editors(&["keeper"]))
+        .await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    let rules = json!([{"principal_kind": "group", "principal": "editors",
+        "role": "collaborator"}]);
+    let list = Some(json!({"visibility": "private", "rules": rules}));
+    let path = "/api/v1/spaces/ingest/access";
+    let revision = space(&hub, "ingest").await.revision;
+    let done = hub.change("gown", "PUT", path, revision, list).await;
+    assert!(done.status.is_success(), "{}", done.message());
+    let review = hub.prepared("keeper", STALE, onto("ingest")).await;
+    let before = space(&hub, "ingest").await.revision;
+    let group = hub.get("adm", "/api/v1/groups/editors").await.json();
+    let revision = group["revision"].as_i64().unwrap();
+    let path = "/api/v1/groups/editors";
+    let done = hub.change("adm", "PUT", path, revision, Some(editors(&[])));
+    let done = done.await;
+    assert!(done.status.is_success(), "{}", done.message());
+    assert_eq!(space(&hub, "ingest").await.revision, before);
+    let gone = "auth.forbidden";
+    refused_as(&hub, &review, "ingest", gone, "no editor any more").await;
+    let id = stored(&hub, "shared").await.unwrap().id;
+    let mounts = hub.app.store.mounts_of_volume(id).await.unwrap();
+    assert!(mounts.is_empty(), "{mounts:?}");
 }

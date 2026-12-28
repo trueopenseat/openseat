@@ -1327,7 +1327,7 @@ async fn a_review_that_the_hub_stopped_in_says_to_look_first() {
     assert!(page.contains(look), "{page}");
 
     // The database went away in the middle: the same.
-    let outcome = "storage.database_unavailable 0/1";
+    let outcome = "storage.database_unavailable 0+/1";
     store
         .finish_review(&row.id, outcome, hub.app.now())
         .await

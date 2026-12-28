@@ -113,6 +113,8 @@ pub(super) struct NotedVolume<'a> {
     pub mounts: &'a [NotedMount],
     /// When the files of a deleted volume are to be removed.
     pub delete_after: Option<i64>,
+    /// The revision of the volume, where the handler takes none.
+    pub revision: Option<i64>,
     /// The revision of the space of a mount.
     pub space_revision: Option<i64>,
 }
@@ -154,6 +156,7 @@ async fn as_noted(
         || noted
             .delete_after
             .is_some_and(|at| volume.delete_after != Some(at))
+        || noted.revision.is_some_and(|at| at != volume.revision)
         || noted.mounts != noted_mounts(app, volume.id).await?
     {
         return Err(another_object().into());

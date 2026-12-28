@@ -775,6 +775,10 @@ impl<S: Store + 'static> Deployer<S> {
                 self.say_create_failed(&volume, Some(by), &failed);
             }
             let mut failed = failed;
+            // Whatever stopped it: there is no volume. `Unknown` says nothing.
+            if !matches!(left, Left::Unknown) && failed.detail.is_none() {
+                failed.detail = Some(json!({ "made": false }));
+            }
             match left {
                 Left::Removing(_) => failed.message.push_str(
                     ". The volume was not made; what was made of it is removed in the next \
@@ -1048,6 +1052,9 @@ impl<S: Store + 'static> Deployer<S> {
                         self.after_resize(&now, &before, by).await;
                         e.message =
                             format!("the quota is changed, and not the writers: {}", e.message);
+                        let mut detail = e.detail.take().unwrap_or_else(|| json!({}));
+                        detail["quota_made"] = json!(true);
+                        e.detail = Some(detail);
                     }
                     return Err(e);
                 }

@@ -14,17 +14,21 @@ use super::{
     ApiResult, App, Caller, Ctx, Done, Error, Principal, ReviewChange, Route, Row, Stored, Who,
     bad, done_of, error_of, types, visible,
 };
-use crate::api::route_table::check::{Granted, GrantedGalaxy, of_person};
+use crate::api::route_table::check::{Granted, GrantedGalaxy, effective_subject, of_person};
 use crate::api::volumes::{
     NotedMount, NotedVolume, create_noting, delete_mount_noting, delete_noting, mount_refused,
     noted_mounts, put_mount_noting, restore_noting, told, update_noting, volume_named,
 };
 use axum::response::Response;
+use openseat_auth::access as rules;
 use openseat_deploy::{NewMount, NewVolume, VolumeChange};
 use openseat_store::model::{Galaxy, Space, SpaceKind, Volume};
-use openseat_store::repo::{GalaxyRepo, SpaceRepo, StoreError, VolumeRepo};
+use openseat_store::repo::{AccessRepo, GalaxyRepo, SpaceRepo, StoreError, VolumeRepo};
 use openseat_types::api::Timestamp;
 use openseat_types::api::galaxies::{CreateVolume, PutMount, QuotaMethod, UpdateVolume};
+use openseat_types::config::BackendKind;
+use openseat_types::permissions::Perm;
+use openseat_types::project::Visibility;
 use openseat_types::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -68,6 +72,7 @@ impl Of {
             volume: &self.volume.id,
             mounts: &self.mounts,
             delete_after: None,
+            revision: None,
             space_revision: None,
         }
     }
@@ -115,6 +120,63 @@ fn sentence(text: &str) -> String {
         .collect();
     let end = if text.ends_with('.') { "" } else { "." };
     format!("{first}{}{end}", chars.as_str())
+}
+
+/// Said of the kind that keeps no program from the files of a volume.
+fn separates_nothing(kind: &str) -> Option<String> {
+    (kind == BackendKind::Process.as_str()).then(|| {
+        "This kind is for testing: it separates nothing, and the programs of every space on it can \
+         read and write the files."
+            .to_owned()
+    })
+}
+
+/// Who may open a space of a galaxy.
+fn audience(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Public => "the public",
+        Visibility::AllUsers => "everyone with an account",
+        Visibility::Private => {
+            "the people its rules name, and the members of the galaxy by their roles"
+        }
+    }
+}
+
+/// What more people may see of the volumes that a space mounts, once they may
+/// open it. The volumes are named to who reads the settings of the space, as
+/// its page does.
+pub(super) async fn shown_to_more(
+    app: &App,
+    caller: &Caller,
+    space: &Space,
+    visibility: Visibility,
+) -> Result<Option<String>, Error> {
+    let mounts = app.store.mounts_of_space(space.id).await?;
+    if mounts.is_empty() {
+        return Ok(None);
+    }
+    let held = app.store.list_access_rules(space.id).await?;
+    let subject = effective_subject(app, &caller.p);
+    let held = rules::space_permissions(&subject, &rules::SpaceAccess::of(space, &held));
+    let which = if held.contains(Perm::SpaceSettingsRead) {
+        let named = mounts.iter().map(|(mount, volume)| {
+            format!("{} at {}", visible(&volume.name), visible(&mount.path))
+        });
+        format!(
+            "volumes of its galaxy: {}",
+            named.collect::<Vec<_>>().join(", ")
+        )
+    } else {
+        match mounts.len() {
+            1 => "1 volume of its galaxy".to_owned(),
+            many => format!("{many} volumes of its galaxy"),
+        }
+    };
+    Ok(Some(format!(
+        "The space mounts {which}. What its program shows of their files, everyone sees who may \
+         open it: from then on {}.",
+        audience(visibility)
+    )))
 }
 
 /// Which spaces have the volume, and how: whoever sees the galaxy sees that
@@ -227,7 +289,10 @@ pub(super) async fn prepare(
                     shown.push("Several spaces may write to it at once from then on.".to_owned());
                 }
                 Some(false) => {
-                    shown.push("Only one space at a time may write to it from then on.".to_owned());
+                    shown.push(
+                        "Only one space at a time may mount it to write from then on.".to_owned(),
+                    );
+                    shown.extend(separates_nothing(&volume.kind));
                 }
                 None => {}
             }
@@ -338,13 +403,13 @@ async fn prepare_creation(
         let warnings = app.deployer.several_writers().await;
         shown.extend(warnings.iter().map(|w| sentence(w)));
     } else {
-        shown.push("Only one space at a time may write to it.".to_owned());
+        shown.push("Only one space at a time may mount it to write.".to_owned());
     }
     shown.push(
-        "No space has it until one mounts it. Who may open the galaxy sees it and which spaces \
-         mount it."
-            .to_owned(),
+        separates_nothing(asked.kind.as_str())
+            .unwrap_or_else(|| "No space has it until one mounts it.".to_owned()),
     );
+    shown.push("Who may open the galaxy sees it and which spaces mount it.".to_owned());
     shown.push(
         "To make its storage can take minutes. Agree once: the Hub goes on with it when you \
          close the page."
@@ -446,10 +511,20 @@ pub(super) async fn prepare_mount(
                     ", change it and delete it"
                 }
             ));
+            shown.push(format!(
+                "What the program shows of the files, everyone sees who may open the space: now \
+                 {}.",
+                audience(space.visibility)
+            ));
+            shown.extend(separates_nothing(&volume.kind));
             shown.extend(warnings.iter().map(|w| sentence(w)));
         }
     }
     shown.push(match used_by(app, &of.mounts, Some(&space)).await? {
+        Some(spaces) if mount.is_some() => format!(
+            "Other spaces mount the volume too: {spaces}. What one space writes, the programs of \
+             the others can read."
+        ),
         Some(spaces) => format!("Other spaces mount the volume too: {spaces}."),
         None => "No other space mounts the volume.".to_owned(),
     });
@@ -546,6 +621,8 @@ pub(super) async fn perform_mount(
 ) -> Result<Response, Error> {
     let mut noted = of.noted(galaxy);
     noted.space_revision = Some(row.space_revision);
+    // Who ends a mount needs to know nothing of the volume.
+    noted.revision = mount.map(|_| of.revision);
     let named = (
         galaxy.name.as_str(),
         of.volume.name.as_str(),

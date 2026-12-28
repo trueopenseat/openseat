@@ -1012,6 +1012,39 @@ pub async fn write_running(
     Ok(())
 }
 
+/// From now on each change of a volume's quota is followed at once by another
+/// change of the volume, as when somebody else came in between.
+pub async fn change_after_each_quota(store: &HubStore) -> StoreResult<()> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            let sql = "CREATE TRIGGER after_each_quota AFTER UPDATE ON galaxy_volumes
+                 WHEN NEW.quota_bytes <> OLD.quota_bytes
+                 BEGIN
+                     UPDATE galaxy_volumes SET revision = revision + 1 WHERE id = NEW.id;
+                 END";
+            let done = sqlx::query(sql).execute(s.writer_pool()).await;
+            done.map_err(failed)?;
+        }
+        HubStore::Postgres(s) => {
+            for sql in [
+                "CREATE FUNCTION after_each_quota() RETURNS trigger LANGUAGE plpgsql AS
+                 'BEGIN
+                     UPDATE galaxy_volumes SET revision = revision + 1 WHERE id = NEW.id;
+                     RETURN NULL;
+                 END'",
+                "CREATE TRIGGER after_each_quota AFTER UPDATE ON galaxy_volumes
+                 FOR EACH ROW WHEN (NEW.quota_bytes <> OLD.quota_bytes)
+                 EXECUTE FUNCTION after_each_quota()",
+            ] {
+                let done = writing(s.pool_for_tests(), sqlx::query(sql)).await;
+                done.map_err(failed)?;
+            }
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    }
+    Ok(())
+}
+
 /// The row of a space held by another writer, until it is dropped.
 pub struct HeldSpace {
     _tx: Box<dyn Send>,

@@ -14,8 +14,8 @@ use super::rule_principal;
 use super::{
     ApiResult, App, Caller, Ctx, Done, Error, ErrorCode, NotedRole, Principal, PrincipalKind,
     ReviewChange, RoleKind, Route, Row, Shape, Stored, Who, Whose, bad, count, done_of, error_of,
-    gains_and_losses, group_named, member_ids, members_noted, permission_text, role_as_noted,
-    role_text, roles_named_by, rules, types, visible,
+    gains_and_losses, group_named, member_ids, members_noted, permission_text, quota_made,
+    role_as_noted, role_text, roles_named_by, rules, types, visible,
 };
 use crate::api::access::space_name;
 use crate::api::galaxies::{NotedMember, delete_member_noting, principal_of, put_member_noting};
@@ -955,6 +955,10 @@ pub(super) fn changed(what: &str) -> Error {
 /// something it noted is not there any more or is another. A galaxy the
 /// person may not open any more is there, and the refusal is of the person.
 pub(super) async fn refusal(app: &App, error: Error, what: &str, galaxy: &Who) -> Error {
+    // A part of it was made, and the error says which.
+    if quota_made(&error) {
+        return error;
+    }
     match error.code {
         ErrorCode::ConflictRevision
         | ErrorCode::RequestNotFound

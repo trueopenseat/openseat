@@ -214,13 +214,18 @@ pub async fn show(
         let counts = failure(&row)
             .and_then(|(_, made, total)| Some((made?, total?)))
             .map(|(made, total)| {
-                format!(" {made} of the {total} lines above were made before it stopped.")
+                let known = if reviews::is_unknown(&row) {
+                    format!("At least {made}")
+                } else {
+                    made.to_string()
+                };
+                format!(" {known} of the {total} lines above were made before it stopped.")
             })
             .unwrap_or_default();
         // A review of an account or a group has no space and no secret. Its
         // changes are gone once it ended; the row still names no space.
         let administration = row.space_id == reviews::no_space();
-        let unknown = failure(&row).is_some_and(|(code, _, _)| reviews::may_have_been_made(&code));
+        let unknown = reviews::is_unknown(&row);
         let note = match &row.outcome {
             Some(outcome) if let Some(Some(warned)) = reviews::made(outcome) => {
                 format!("This review was agreed to and its changes were made in the Hub. {warned}")

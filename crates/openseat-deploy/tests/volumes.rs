@@ -3490,3 +3490,64 @@ async fn a_node_that_has_not_adopted_yet_knows_nothing() {
     stopped(&hub, &next, sales.id, &old).await;
     mounted_by(&hub, &next, raw.id, load.id).await.unwrap();
 }
+
+/// The answer of the store to a mount is lost, and the write is kept: it is
+/// asked once, and the mount is there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_whose_answer_is_lost_is_stored_once() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    let asked = hub.store.calls("put_mount");
+    hub.store.arm("put_mount", 1);
+    refused(
+        mounted_by(&hub, &hub, raw.id, sales.id).await,
+        ErrorCode::StorageDatabaseUnavailable,
+        "",
+    );
+    assert_eq!(hub.store.fired("put_mount"), 1);
+    assert_eq!(hub.store.calls("put_mount"), asked + 1);
+    let mounts = hub.store.mounts_of_volume(raw.id).await.unwrap();
+    assert_eq!(mounts.len(), 1, "{mounts:?}");
+}
+
+/// The quota is stored and the writers are refused: the error says what was
+/// made, for who tells a person of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_made_in_part_says_so() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    let both = VolumeChange {
+        quota: Some(20 << 20),
+        shared_writers: Some(true),
+    };
+    let alone = VolumeChange {
+        quota: None,
+        ..both
+    };
+    for (change, made) in [(alone, None), (both, Some(true))] {
+        hub.store.arm_conflict("set_shared_writers", 1);
+        let now = row(&hub, raw.id).await.unwrap();
+        // The fault keeps its write: the volume is as before for the next.
+        let error = hub
+            .deployer
+            .resize_volume(raw.id, now.revision, change, hub.user)
+            .await
+            .unwrap_err();
+        let detail = error
+            .detail
+            .as_ref()
+            .and_then(|d| d["quota_made"].as_bool());
+        assert_eq!(detail, made, "{error:?}");
+        let now = row(&hub, raw.id).await.unwrap();
+        let off = VolumeChange {
+            quota: None,
+            shared_writers: Some(false),
+        };
+        let done = hub
+            .deployer
+            .resize_volume(raw.id, now.revision, off, hub.user);
+        done.await.unwrap();
+    }
+    assert_eq!(row(&hub, raw.id).await.unwrap().quota_bytes, 20 << 20);
+}

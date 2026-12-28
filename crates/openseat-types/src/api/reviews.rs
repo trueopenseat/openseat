@@ -714,8 +714,10 @@ pub struct Review {
     /// The code of the error that ended a failed review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// For a failed review: how many changes were made before it stopped,
-    /// and of how many (DB-26 (5)).
+    /// For a failed review: how many changes are known to be made before it
+    /// stopped, and of how many (DB-26 (5)). Absent where the Hub or its
+    /// database stopped in the middle and none is known to be made: there may
+    /// be some.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes_made: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

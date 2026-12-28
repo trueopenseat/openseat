@@ -36,7 +36,7 @@ dashboard's token, and no review can be made for it.
 | `space_move` | Where the space goes, what the old and the new owner hold in it afterwards, what ends with the move and what goes along | Strong |
 | `volume_create`, `volume_update` | The quota, as old and new, and how it is kept; whether several spaces may write to the volume, with what to beware of then; which spaces mount it | Strong |
 | `volume_delete`, `volume_restore` | That no space mounts the volume, and for how long its files stay and it can be restored; or that it comes back, and when its files would be removed without that | Strong |
-| `volume_mount` | The volume, the path and whether the space only reads, as old and new; what the space may do with the files; the other spaces that mount the volume; what to beware of (several writers, NFS, a backend that does not keep a program from writing); that the instances are replaced | Strong |
+| `volume_mount` | The volume, the path and whether the space only reads, as old and new; what the space may do with the files; the other spaces that mount the volume; what to beware of (several writers, NFS, a backend that does not keep a program from writing); who may open the space, and so sees what its program shows of the files; that the instances are replaced | Strong |
 | `address_add`, `address_remove`, `address_primary` | An alias or custom domain added, taken off, or made the name of the space | Strong |
 | `integration_attach`, `integration_detach` | The integration by name, kind and id, and as whom it acts (viewers, the service, the owner); for the owner, what changed in the space since the last approval | Strong |
 | `owner_approve` | That the owner approves the whole state, and what changed since the last approval: which part, who changed it, the version's number, the names | Strong |
@@ -400,7 +400,10 @@ which are looked at with the write. At the agreement the Hub refuses the
 review (`review.object_changed`) when the volume is another one, or was changed
 or deleted, when another space mounts it or mounts it in another way, when the
 space of a mount changed, and when a volume to be restored was deleted again
-since. What the Hub warns of only afterwards, such as a quota that is not in
+since. When a volume's quota is stored and the change of its writers is then
+refused, the review is `failed` with one of two changes made. A review of
+`access` that opens a space to more people says which volumes the space
+mounts. What the Hub warns of only afterwards, such as a quota that is not in
 force yet, stands in the `note` of a review that is `done`.
 
 ## The steps
@@ -425,7 +428,8 @@ force yet, stands in the `note` of a review that is `done`.
 4. The Hub redirects to the dashboard (`303`). The dashboard reads
    `GET /api/v1/reviews/{id}` with its token: `state` is `waiting`, `running`
    (used and not finished), `done`, `begun`, `failed` or `expired`, with the
-   error and, for a failed review, `changes_made` of `changes_total` (counted
+   error and, for a failed review, `changes_made` of `changes_total` (what is
+   known to be made, and absent when nobody knows; counted
    in the lines the page showed). `done` means the Hub holds every change.
    `begun` means the deployer took a change that it makes as it replaces the
    instances (a secret, or a setting that restarts): nothing was refused, it

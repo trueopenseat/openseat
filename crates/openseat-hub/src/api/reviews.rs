@@ -894,8 +894,12 @@ pub fn visible(text: &str) -> String {
     out
 }
 
+/// The error of a handler. Its detail says what was made all the same.
 fn error_of(error: super::ApiError) -> Error {
-    Error::new(error.0.code, error.0.message)
+    let body = *error.0;
+    let mut error = Error::new(body.code, body.message);
+    error.detail = body.detail;
+    error
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -1257,6 +1261,14 @@ fn role_text(rule: &AccessRule, noted: &[Noted]) -> String {
     )
 }
 
+fn wider(visibility: Visibility) -> u8 {
+    match visibility {
+        Visibility::Private => 0,
+        Visibility::AllUsers => 1,
+        Visibility::Public => 2,
+    }
+}
+
 fn visibility_text(visibility: Visibility) -> String {
     serde_json::to_value(visibility)
         .ok()
@@ -1428,6 +1440,11 @@ async fn access_stored(
     }
     if shown.is_empty() {
         return Err(bad("the access in this change is the access the space has").into());
+    }
+    let more = wider(visibility) > wider(current.visibility)
+        || target.iter().any(|rule| !current.rules.contains(rule));
+    if more {
+        shown.extend(volumes::shown_to_more(app, caller, space, visibility).await?);
     }
     // What setting it would refuse the person is refused now: a rule given,
     // changed or taken away that holds more than they do (AC-18).
@@ -1901,8 +1918,18 @@ fn state_of(row: &Row, now: i64) -> ReviewState {
     }
 }
 
+/// Whether nobody knows what a review that stopped made: its outcome has no
+/// count, or one with a `+`.
+pub fn is_unknown(row: &Row) -> bool {
+    let outcome = row.outcome.as_deref().unwrap_or_default();
+    let (code, counts) = outcome.split_once(' ').unwrap_or((outcome, ""));
+    may_have_been_made(code) && (counts.is_empty() || counts.contains('+'))
+}
+
 /// The code and the counts of a review that stopped: its outcome is the
-/// code, then `made/total`.
+/// code, then `made/total`, or `made+/total` where there may be more. The
+/// first count is of what is known to be made: none where that is nothing and
+/// there may be more.
 pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
     let outcome = row
         .outcome
@@ -1911,7 +1938,10 @@ pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
     let (code, counts) = outcome.split_once(' ').unwrap_or((outcome, ""));
     let (made, total) = counts
         .split_once('/')
-        .map(|(m, t)| (m.parse().ok(), t.parse().ok()))
+        .map(|(m, t)| {
+            let known = (m != "0+").then(|| m.trim_end_matches('+').parse().ok());
+            (known.flatten(), t.parse().ok())
+        })
         .unwrap_or((None, None));
     Some((code.to_owned(), made, total))
 }
@@ -4530,6 +4560,13 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
     lines
 }
 
+/// Whether the error is of a change of a volume whose quota was stored before
+/// the rest was refused.
+fn quota_made(error: &Error) -> bool {
+    let detail = error.detail.as_ref();
+    detail.is_some_and(|d| d["quota_made"] == true)
+}
+
 /// What a change of an account, group, integration or backend that failed
 /// made: nothing, unless a backend's state was written and a step after it
 /// failed.
@@ -4538,6 +4575,14 @@ fn admin_failure(error: Error, words: Vec<String>) -> Failed {
         .detail
         .as_ref()
         .is_some_and(|d| d.get("state_written").is_some());
+    if quota_made(&error) {
+        return Failed {
+            made: vec!["The quota of the volume was changed.".to_owned()],
+            begun: Vec::new(),
+            left: vec!["How many spaces may write to the volume.".to_owned()],
+            error,
+        };
+    }
     if written {
         Failed {
             made: vec!["The state of the backend was written.".to_owned()],
@@ -5096,7 +5141,7 @@ fn instances(force: bool) -> &'static str {
 
 /// Whether an error with this code says nothing of whether the change was
 /// made: the Hub or its database stopped in the middle of it.
-pub fn may_have_been_made(code: &str) -> bool {
+fn may_have_been_made(code: &str) -> bool {
     code == ErrorCode::StorageDatabaseUnavailable.as_str()
         || code == ErrorCode::DeployInterrupted.as_str()
 }
@@ -5115,13 +5160,21 @@ pub struct Failed {
 }
 
 impl Failed {
+    /// Whether nobody knows if what was left was made too. An error may know
+    /// it better than its code does.
+    fn is_unknown(&self) -> bool {
+        let detail = self.error.detail.as_ref();
+        may_have_been_made(self.error.code.as_str()) && detail.is_none_or(|d| d["made"] != false)
+    }
+
     /// What is recorded: the code, then how many of how many lines were made
-    /// (a change only begun is not made).
+    /// (a change only begun is not made), with a `+` where there may be more.
     pub fn outcome(&self) -> String {
         format!(
-            "{} {}/{}",
+            "{} {}{}/{}",
             self.error.code.as_str(),
             self.made.len(),
+            if self.is_unknown() { "+" } else { "" },
             self.made.len() + self.begun.len() + self.left.len()
         )
     }
@@ -5146,7 +5199,7 @@ impl Failed {
         let made = say(&self.made);
         let made = made.trim_end_matches('.');
         let left = say(&self.left);
-        if may_have_been_made(self.error.code.as_str()) {
+        if self.is_unknown() {
             return format!(
                 "Made before it stopped: {made}{begun}. It is not known whether these were made; \
                  look before you prepare them again: {left}"
