@@ -451,7 +451,9 @@ pub fn run_limited(
                 return Ok((status, text));
             }
             Ok(None) if started.elapsed() < limit => {
-                std::thread::sleep(Duration::from_millis(10));
+                // Most end in a moment, and some callers run many.
+                let nap = started.elapsed().as_millis().clamp(1, 10);
+                std::thread::sleep(Duration::from_millis(nap as u64));
             }
             Ok(None) => {
                 let _ = child.kill();

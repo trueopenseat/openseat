@@ -38,8 +38,8 @@ use crate::mounted;
 use crate::systemd::{Systemd, SystemdError, stop_with_grace};
 use crate::unit::{self, BuildParams, Handles, Host, InstanceParams, RustUnit};
 use crate::users;
-use crate::volumes::{QuotaTools, VolumeLimits};
-use openseat_types::config::{BackendKind, HubConfig};
+use crate::volumes::{PodmanEntry, QuotaTools, VolumeLimits};
+use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
     Procedure, Reply, Request, Response, RustPhase, ValidationContext, check_rust_start,
@@ -72,8 +72,12 @@ pub struct Policy {
     /// First and last project id the helper may give to volumes
     /// (`storage.project_ids`). Without them no quota is enforced.
     pub project_ids: Option<(u32, u32)>,
-    /// The names of the configuration's backends of kind `podman`.
-    pub podman_backends: Vec<String>,
+    /// The configuration's backends of kind `podman`.
+    pub podman_backends: Vec<PodmanEntry>,
+    /// Where the ids of their runtime users are read: `/etc/passwd` and
+    /// `/etc/subgid`, except in tests.
+    pub passwd: PathBuf,
+    pub subgid: PathBuf,
     /// What project quotas are read and set with.
     pub quota_tools: QuotaTools,
     /// How long, and how much, work on a volume may take.
@@ -223,9 +227,17 @@ impl Policy {
             podman_backends: config
                 .backends
                 .iter()
-                .filter(|b| b.kind == BackendKind::Podman)
-                .map(|b| b.name.clone())
+                .filter_map(|b| {
+                    let podman = b.podman_settings()?;
+                    Some(PodmanEntry {
+                        name: b.name.clone(),
+                        runtime_user: podman.runtime_user,
+                        other_ids: [podman.space_uids, podman.build_uids],
+                    })
+                })
                 .collect(),
+            passwd: "/etc/passwd".into(),
+            subgid: "/etc/subgid".into(),
             quota_tools: QuotaTools::default(),
             volume_limits: VolumeLimits::default(),
             interpreters,
