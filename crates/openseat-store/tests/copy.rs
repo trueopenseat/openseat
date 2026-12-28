@@ -131,12 +131,17 @@ async fn an_export_needs_the_hub_s_lock_and_changes_no_file() {
     SqliteStore::open(&path, NOW).await.unwrap().close().await;
 }
 
-/// Every table's digest, read from the SQLite database at `path`.
+/// Every table's digest. Of the former users of volumes only the count: a
+/// copy gives them its own time.
 async fn digests(path: &Path) -> Vec<copy::Digest> {
     let mut export = SqliteStore::export(path).await.unwrap();
     let mut found = Vec::new();
     for table in TABLES {
-        found.push(copy::Source::digest(&mut export, table).await.unwrap());
+        let mut digest = copy::Source::digest(&mut export, table).await.unwrap();
+        if table.name == "volume_former_users" {
+            digest.sha256 = [0; 32];
+        }
+        found.push(digest);
     }
     assert!(export.finish().await.unwrap());
     found
@@ -646,6 +651,15 @@ mod on_postgres {
         .await
         .unwrap();
         sqlx::query(
+            "INSERT INTO volume_former_users (volume_id, space_id, wrote, wanted, ended_at, why)
+             VALUES (?, ?, 1, 4, 5, 'left')",
+        )
+        .bind(&volume)
+        .bind(sales.id.to_string())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT INTO space_offers (space_id, created_at, updated_at, revision, to_user,
                 by_user, expires_at)
              VALUES (?, 1, 2, 3, ?, ?, 99)",
@@ -669,12 +683,12 @@ mod on_postgres {
         analytics
     }
 
-    /// The five tables of galaxies and the columns that migration 40 added
+    /// The six tables of galaxies and the columns that migration 40 added
     /// go to PostgreSQL and come back with every value (§11).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_copy_takes_galaxies_along() {
         use openseat_store::model::Owner;
-        use openseat_store::repo::SpaceRepo;
+        use openseat_store::repo::{SpaceRepo, VolumeRepo};
         let Some(server) = server("a_copy_takes_galaxies_along").await else {
             return;
         };
@@ -683,6 +697,11 @@ mod on_postgres {
         let analytics = with_galaxies(&source).await;
 
         let (made, target) = fresh(server).await;
+        let clock = || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            i64::try_from(now.unwrap().as_millis()).unwrap()
+        };
+        let copying = clock();
         let copied = copy_into(&source, &target).await.unwrap();
         every_table_has_the_source_s_rows(&source, &made).await;
         let rows: Vec<(&str, u64)> = copied
@@ -690,7 +709,7 @@ mod on_postgres {
             .iter()
             .map(|(name, digest)| (*name, digest.rows))
             .filter(|(name, _)| {
-                name.starts_with("galax") || ["space_offers", "volume_mounts"].contains(name)
+                name.starts_with("galax") || name.starts_with("volume_") || *name == "space_offers"
             })
             .collect();
         assert_eq!(
@@ -700,6 +719,7 @@ mod on_postgres {
                 ("galaxy_members", 2),
                 ("galaxy_volumes", 1),
                 ("space_offers", 1),
+                ("volume_former_users", 1),
                 ("volume_mounts", 1),
             ]
         );
@@ -745,23 +765,39 @@ mod on_postgres {
             ]
         );
         // Each flag is the flag it was.
-        let flags: (bool, bool, bool) = sqlx::query_as(
+        let flags: (bool, bool, bool, bool) = sqlx::query_as(
             "SELECT (SELECT direct_owner FROM galaxy_members WHERE principal_kind = 'user'),
-                (SELECT shared_writers FROM galaxy_volumes), (SELECT read_only FROM volume_mounts)",
+                (SELECT shared_writers FROM galaxy_volumes), (SELECT read_only FROM volume_mounts),
+                (SELECT wrote FROM volume_former_users)",
         )
         .fetch_one(&mut admin)
         .await
         .unwrap();
-        assert_eq!(flags, (true, true, true));
+        assert_eq!(flags, (true, true, true, true));
+
+        // The numbers start again on the target and the places stay behind:
+        // who had a volume counts by the time of the copy alone.
+        let from_the_copy = |rows: Vec<openseat_store::model::FormerUser>, begun| {
+            let [row] = &rows[..] else { panic!("{rows:?}") };
+            assert_eq!(row.wanted, i64::MAX);
+            assert!(row.ended_at >= begun, "{row:?}");
+        };
+        from_the_copy(target.former_users(None).await.unwrap(), copying);
 
         // And back to a new SQLite file.
         let place = dir.path().join("back.db");
+        sqlx::query("UPDATE volume_former_users SET wanted = 4, ended_at = 5")
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let copying = clock();
         copy_back(&target, &place).await.unwrap();
         target.close().await;
         assert_eq!(digests(&place).await, digests(&source).await);
         let back = SqliteStore::open(&place, NOW).await.unwrap();
         let owner = back.space_by_name("ingest").await.unwrap().unwrap().owner;
         assert_eq!(owner, Owner::Galaxy(analytics));
+        from_the_copy(back.former_users(None).await.unwrap(), copying);
         back.close().await;
     }
 

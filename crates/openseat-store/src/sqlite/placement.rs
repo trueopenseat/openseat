@@ -16,7 +16,7 @@
 use super::{Query, SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, word};
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, LeaseHeld, MemberState, NodeId, PlaceClaim,
-    PlacementRow, Restamped, RunningPlaces,
+    PlacementRow, Restamped, RunningPlaces, Unseen,
 };
 use crate::placement::{self as rules, Facts, Held, HolderWrite, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
@@ -176,6 +176,13 @@ const SPACES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
     WHERE owner_kind = 'node' AND owner_id = ?1
     UNION SELECT space_id FROM bound_instances WHERE node_id = ?1
     ORDER BY space_id";
+
+/// The spaces that may have instances on one of these backends: the space or
+/// a version of it is there, or the space is on none yet.
+const SPACES_ON: &str = "SELECT id AS space_id FROM spaces
+    WHERE backend IS NULL OR backend IN (SELECT value FROM json_each(?1))
+    OR EXISTS (SELECT 1 FROM versions
+        WHERE versions.space_id = spaces.id AND versions.backend IN (SELECT value FROM json_each(?1)))";
 
 const ENTRIES_OF: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries WHERE space_id = ?1
@@ -773,6 +780,7 @@ impl PlacementRepo for SqliteStore {
         &self,
         node: &NodeId,
         running: &[RunningPlaces],
+        unseen: &Unseen,
     ) -> StoreResult<Vec<Dropped>> {
         let mut by_space: BTreeMap<SpaceId, Running> = BTreeMap::new();
         for places in running {
@@ -794,6 +802,19 @@ impl PlacementRepo for SqliteStore {
         .await?;
         for space in held {
             by_space.entry(space).or_default();
+        }
+        let mut unknown = unseen.spaces.clone();
+        if !unseen.backends.is_empty() {
+            let on: Vec<SpaceId> = fetch_list(
+                q(SPACES_ON).bind(serde_json::json!(unseen.backends).to_string()),
+                &self.readers,
+                |row| parsed(row, "space_id"),
+            )
+            .await?;
+            unknown.extend(on);
+        }
+        for space in unknown {
+            by_space.remove(&space);
         }
         let mut dropped = Vec::new();
         for (space, running) in by_space {

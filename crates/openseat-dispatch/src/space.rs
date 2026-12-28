@@ -58,6 +58,12 @@ pub(crate) struct Ctx {
     pub next_hold: AtomicU64,
     /// Backend calls in flight.
     pub in_flight: AtomicUsize,
+    /// The adoptions under way: instances were listed and are not yet
+    /// counted with their spaces.
+    pub adopting: AtomicUsize,
+    /// Set when the first adoption has ended: before it nothing is known of
+    /// what runs.
+    pub adopted: AtomicBool,
     /// Set by `shutdown`.
     pub stopped: AtomicBool,
     /// Set while the node drains (stage 5, piece 5.2e1): nothing starts,
@@ -109,6 +115,8 @@ impl Ctx {
             holds: Mutex::new(HashMap::new()),
             next_hold: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
+            adopting: AtomicUsize::new(0),
+            adopted: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             start_gate: std::sync::OnceLock::new(),
@@ -646,6 +654,11 @@ impl SpaceCore {
                 .as_ref()
                 .and_then(|s| s.environment_tree.clone()),
             memory: self.current.as_ref().map(|s| s.settings.memory),
+            volumes: self
+                .current
+                .as_ref()
+                .map(|s| s.template.volumes())
+                .unwrap_or_default(),
             instances,
             slots_in_use: in_use,
             slots_total,
@@ -677,6 +690,7 @@ impl SpaceCore {
             user: i.user,
             environment_tree: i.spec.as_ref().and_then(|s| s.environment_tree.clone()),
             memory: i.spec.as_ref().map(|s| s.settings.memory),
+            volumes: i.spec.as_ref().map(|s| s.template.volumes()),
         }
     }
 

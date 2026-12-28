@@ -113,28 +113,30 @@ pub struct RetentionReport {
 pub const LEASE: &str = "retention";
 
 /// How long the lease `retention` is held without a renewal.
-const LEASE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const LEASE_TTL: Duration = Duration::from_secs(30);
 
 /// How often it is renewed while a clean-up runs.
 const RENEW_EVERY: Duration = Duration::from_secs(10);
 
-/// The lease `retention` as a clean-up holds it: renewed beside the
-/// clean-up every [`RENEW_EVERY`], and lost once a renewal finds it gone
-/// or [`openseat_store::MEMBER_WRITES_FOR`] passed since the renewal that
-/// last succeeded was sent, on the lease's clock (C118(9)).
-struct Renewed {
+/// The lease of a housekeeping, such as `retention`, as a clean-up holds
+/// it: renewed beside the clean-up every [`RENEW_EVERY`], and lost once a
+/// renewal finds it gone or [`openseat_store::MEMBER_WRITES_FOR`] passed
+/// since the renewal that last succeeded was sent, on the lease's clock
+/// (C118(9)).
+pub(crate) struct Renewed {
     lost: Arc<AtomicBool>,
     renewed_at: Arc<std::sync::atomic::AtomicU64>,
     renewer: tokio::task::JoinHandle<()>,
 }
 
-fn clock_ms() -> u64 {
+pub(crate) fn clock_ms() -> u64 {
     u64::try_from(openseat_store::lease_clock().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl Renewed {
-    fn start<S: Store + 'static>(
+    pub(crate) fn start<S: Store + 'static>(
         store: Arc<S>,
+        name: &'static str,
         lease: openseat_store::model::LeaseHeld,
         sent: u64,
     ) -> Renewed {
@@ -149,7 +151,7 @@ impl Renewed {
                     let sent = clock_ms();
                     // Renew only: a lease that was given up is not taken
                     // again (piece 5.2e1).
-                    match store.renew_lease(LEASE, &lease.holder, LEASE_TTL).await {
+                    match store.renew_lease(name, &lease.holder, LEASE_TTL).await {
                         Ok(Some(held)) if held.fencing == lease.fencing => {
                             renewed_at.store(sent, Ordering::SeqCst);
                         }
@@ -158,7 +160,7 @@ impl Renewed {
                             return;
                         }
                         // The time decides.
-                        Err(e) => tracing::warn!("the lease `{LEASE}` was not renewed: {e}"),
+                        Err(e) => tracing::warn!("the lease `{name}` was not renewed: {e}"),
                     }
                 }
             }
@@ -171,7 +173,7 @@ impl Renewed {
     }
 
     /// Whether the clean-up may go on with its next part.
-    fn alive(&self) -> bool {
+    pub(crate) fn alive(&self) -> bool {
         let since = clock_ms().saturating_sub(self.renewed_at.load(Ordering::SeqCst));
         !self.lost.load(Ordering::SeqCst)
             && u128::from(since) < openseat_store::MEMBER_WRITES_FOR.as_millis()
@@ -760,9 +762,19 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(Handing::Nothing);
         };
         let startup = spec.settings.startup_timeout.as_std();
-        let handle = inner
-            .dispatcher
-            .set_spec(space, spec, openseat_dispatch::Gate::ReadyFirst);
+        // After a move out of a galaxy nothing goes on with the galaxy's
+        // volumes, not even the instance of a user with an open session.
+        let left = self.has_volumes_here(space)
+            && !matches!(
+                self.space(space).await?.owner,
+                openseat_store::model::Owner::Galaxy(_)
+            );
+        let gate = if left || self.users_have_other_volumes(space, &spec).await? {
+            openseat_dispatch::Gate::Force
+        } else {
+            openseat_dispatch::Gate::ReadyFirst
+        };
+        let handle = inner.dispatcher.set_spec(space, spec, gate);
         drop(held);
         Ok(Handing::Given(Given {
             handle,
@@ -950,7 +962,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
         };
         report.lease_held = true;
-        let renewed = Renewed::start(Arc::clone(&inner.store), lease.clone(), sent);
+        let renewed = Renewed::start(Arc::clone(&inner.store), LEASE, lease.clone(), sent);
         openseat_store::under_lease(&lease, self.clean_up(now, &renewed, &mut report)).await;
         drop(renewed);
         if let Err(e) = inner.store.drop_lease(&lease).await {

@@ -29,6 +29,7 @@ toml.workspace = true
 # The full diagnostic of a fault in an operator's definition goes to the
 # Hub's log and not to the publisher.
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 openseat-exec = { workspace = true, features = ["test-kind"] }

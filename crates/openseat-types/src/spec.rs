@@ -88,7 +88,7 @@ pub fn check_mount_target(target: &Path) -> Result<(), String> {
     } else {
         Err(format!(
             "the mount path {target:?} is not a path under `/mnt` with 1 to {MAX_TARGET_PARTS} \
-             names of a-z, 0-9, `.`, `_` and `-`, none starting with `.` none \
+             names of a-z, 0-9, `.`, `_` and `-`, none starting with `.`, none \
              with `openseat` at its start and none `shim`, for example `/mnt/shared`"
         ))
     }

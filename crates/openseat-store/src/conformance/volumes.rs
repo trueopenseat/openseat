@@ -1,14 +1,16 @@
 //! The volumes of galaxies and the spaces that mount them (§5 of the design
 //! of galaxies, GX-23, GX-24, GX-29, GX-30, GX-67, GX-68).
 
-use super::{T0, galaxy, galaxy_member, space, user};
+use super::{T0, galaxy, galaxy_member, move_events, space, user};
 use crate::model::{
-    CHANGE_RUNS_AT_MOST_MS, ChangeKind, ChangeState, Galaxy, Millis, Owner, Principal, QuotaMethod,
-    Space, User, VOLUME_BEFORE_A_BACKEND, VOLUME_OF_ANOTHER_GALAXY, VOLUME_ON_ANOTHER_BACKEND,
-    Volume, VolumeMountRow, VolumeState, VolumeStep,
+    CHANGE_RUNS_AT_MOST_MS, ChangeKind, ChangeState, FormerUser, Galaxy, Millis, MountEnd, MoveTo,
+    Owner, Principal, QuotaMethod, Space, SpaceOffer, User, VOLUME_BEFORE_A_BACKEND,
+    VOLUME_OF_ANOTHER_GALAXY, VOLUME_ON_ANOTHER_BACKEND, Volume, VolumeMountRow, VolumeState,
+    VolumeStep,
 };
 use crate::repo::{Store, StoreError, StoreResult};
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
+use openseat_types::event::Event;
 use openseat_types::id::{GalaxyId, SpaceId, VolumeId};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -733,6 +735,11 @@ pub async fn one_writer_unless_they_are_shared<S: Store>(store: &S) {
     unchanged(store, &open).await;
     // With one writer left it is.
     put(store, &ro(0)).await.unwrap();
+    // The other one may still write by the mount of before.
+    assert_eq!(switch(&open, false).await, Err(StoreError::Conflict));
+    for former in store.former_users(Some(shared.id)).await.unwrap() {
+        assert!(store.forget_former_user(&former).await.unwrap());
+    }
     switch(&open, false).await.unwrap();
     assert_eq!(put(store, &rw(2)).await, Err(StoreError::WriterTaken));
     // The one that writes may change its path.
@@ -1135,6 +1142,206 @@ pub async fn a_volume_in_use_stays<S: Store>(store: &S) {
     assert_eq!(gone.state, VolumeState::Deleting);
 }
 
+/// Every write that ends a mount, or takes the right to write from it, says
+/// with it whose units may still have the volume, and up to which number.
+pub async fn a_mount_that_ends_leaves_its_former_user<S: Store>(store: &S) {
+    let (ada, analytics) = storage(store, "analytics", 9, 1000).await;
+    let data = ready(store, &volume(&analytics, "data", 10)).await;
+    let logs = ready(store, &volume(&analytics, "logs", 10)).await;
+    let ingest = space_on(store, &analytics, &ada, "ingest", "units").await;
+    let ingest = ingest.id;
+    let number = || async { store.wanted_of(&[ingest]).await.unwrap()[0].1 };
+    let row = |volume: &Volume, wrote, wanted, ended_at, why| FormerUser {
+        volume_id: volume.id,
+        space_id: ingest,
+        wrote,
+        wanted,
+        ended_at,
+        why,
+    };
+    let of = |volume: &Volume| {
+        let id = volume.id;
+        async move { store.former_users(Some(id)).await.unwrap() }
+    };
+
+    // A mount, another path of it, the same again, and the right to write
+    // end nothing.
+    put(store, &mount(data.id, ingest, true)).await.unwrap();
+    let moved = VolumeMountRow {
+        path: "/mnt/data".to_owned(),
+        ..mount(data.id, ingest, true)
+    };
+    put(store, &moved).await.unwrap();
+    put(store, &moved).await.unwrap();
+    let writes = VolumeMountRow {
+        read_only: false,
+        ..moved.clone()
+    };
+    put(store, &writes).await.unwrap();
+    assert_eq!(store.former_users(None).await.unwrap(), []);
+
+    // Read-only now, and what was refused before says nothing.
+    let before = number().await;
+    assert_eq!(store.put_mount(&moved, 1).await, Err(StoreError::Conflict));
+    assert_eq!(store.former_users(None).await.unwrap(), []);
+    put(store, &moved).await.unwrap();
+    assert_eq!(number().await, before + 1);
+    let narrowed = row(&data, true, before, T0 + 5, MountEnd::ReadOnly);
+    assert_eq!(of(&data).await, std::slice::from_ref(&narrowed));
+
+    // Unmounted: the readers of before are a row of their own. Another
+    // volume of the space has none.
+    let other = VolumeMountRow {
+        path: "/mnt/logs".to_owned(),
+        ..mount(logs.id, ingest, false)
+    };
+    put(store, &other).await.unwrap();
+    let before = number().await;
+    let is = store.space(ingest).await.unwrap().unwrap().revision;
+    assert_eq!(
+        store.delete_mount(data.id, ingest, is - 1, T0 + 6).await,
+        Err(StoreError::Conflict)
+    );
+    store
+        .delete_mount(data.id, ingest, is, T0 + 6)
+        .await
+        .unwrap();
+    let read = row(&data, false, before, T0 + 6, MountEnd::Unmounted);
+    assert_eq!(of(&data).await, [narrowed.clone(), read.clone()]);
+    assert_eq!(of(&logs).await, []);
+
+    // The same kind of end again takes the place of the row of before.
+    put(store, &writes).await.unwrap();
+    let before = number().await;
+    let is = store.space(ingest).await.unwrap().unwrap().revision;
+    store
+        .delete_mount(data.id, ingest, is, T0 + 9)
+        .await
+        .unwrap();
+    let wrote = row(&data, true, before, T0 + 9, MountEnd::Unmounted);
+    assert_eq!(of(&data).await, [read, wrote]);
+
+    // Out of the galaxy: the mounts that were left end, and only those.
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    let is = store.space(ingest).await.unwrap().unwrap().revision;
+    let before = number().await;
+    let kept = of(&data).await;
+    let offer = SpaceOffer {
+        space_id: ingest,
+        created_at: T0 + 15,
+        updated_at: T0 + 15,
+        revision: 1,
+        to_user: bob.id,
+        by_user: ada.id,
+        expires_at: T0 + 100,
+    };
+    store.put_offer(&offer).await.unwrap();
+    let to = MoveTo::Offered(bob.id);
+    let moved = store
+        .move_space(ingest, is, to, T0 + 20, &move_events(ingest))
+        .await
+        .unwrap();
+    assert_eq!(moved.ended_mounts, [logs.id]);
+    assert_eq!(of(&data).await, kept);
+    let left = row(&logs, true, before, T0 + 20, MountEnd::Left);
+    assert_eq!(of(&logs).await, [left]);
+
+    // Deleted: every row that the space has counts from then on, by each of
+    // the ways to delete a space.
+    for (n, name) in ["one", "two", "three"].into_iter().enumerate() {
+        let made = space_on(store, &analytics, &ada, name, "units").await;
+        let bucket = ready(store, &volume(&analytics, name, 10)).await;
+        for read_only in [false, true] {
+            put(store, &mount(bucket.id, made.id, read_only))
+                .await
+                .unwrap();
+        }
+        let is = store.space(made.id).await.unwrap().unwrap().revision;
+        match n {
+            0 => {
+                // It goes only without a rule.
+                let creator = Principal::User(ada.id);
+                store.delete_access_rule(made.id, creator).await.unwrap();
+                store.delete_space(made.id, is).await.unwrap();
+            }
+            1 => store.delete_space_cascade(made.id, is).await.unwrap(),
+            _ => {
+                let event = Event::new("space.deleted", T0 + 30).space(made.id);
+                assert!(
+                    store
+                        .delete_space_leaving(made.id, is, &[], &event)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        let rows = of(&bucket).await;
+        let wrote: Vec<_> = rows.iter().map(|r| (r.wrote, r.why)).collect();
+        assert_eq!(
+            wrote,
+            [(false, MountEnd::Deleted), (true, MountEnd::Deleted)],
+            "{name}"
+        );
+        assert!(rows[0].wanted > rows[1].wanted);
+        if n == 2 {
+            assert!(rows.iter().all(|r| r.ended_at == T0 + 30));
+        } else {
+            // No time is given to these: it is the clock's.
+            assert!(
+                rows.iter()
+                    .all(|r| r.ended_at > 1_700_000_000_000 && r.ended_at != T0 + 5)
+            );
+        }
+    }
+}
+
+/// A row is deleted only as it was read, and with its volume.
+pub async fn a_former_user_is_forgotten_once<S: Store>(store: &S) {
+    let (ada, analytics) = storage(store, "analytics", 9, 1000).await;
+    let data = ready(store, &volume(&analytics, "data", 10)).await;
+    let ingest = space_on(store, &analytics, &ada, "ingest", "units")
+        .await
+        .id;
+    let ended = |at| async move {
+        put(store, &mount(data.id, ingest, false)).await.unwrap();
+        let is = store.space(ingest).await.unwrap().unwrap().revision;
+        store.delete_mount(data.id, ingest, is, at).await.unwrap();
+        store.former_users(Some(data.id)).await.unwrap().remove(0)
+    };
+    let first = ended(T0 + 6).await;
+    let second = ended(T0 + 7).await;
+    assert!(!store.forget_former_user(&first).await.unwrap());
+    let reader = FormerUser {
+        wrote: false,
+        ..second.clone()
+    };
+    assert!(!store.forget_former_user(&reader).await.unwrap());
+    assert_eq!(
+        store.former_users(None).await.unwrap(),
+        std::slice::from_ref(&second)
+    );
+    assert!(store.forget_former_user(&second).await.unwrap());
+    assert!(!store.forget_former_user(&second).await.unwrap());
+    assert_eq!(store.former_users(None).await.unwrap(), []);
+
+    // With the volume its rows go.
+    ended(T0 + 8).await;
+    let is = store.volume(data.id).await.unwrap().unwrap();
+    store
+        .delete_volume(data.id, is.revision, HELD, T0)
+        .await
+        .unwrap();
+    for (from, step) in [
+        (VolumeState::Deleting, VolumeStep::Remove),
+        (VolumeState::Removing, VolumeStep::Removed),
+    ] {
+        store.step_volume(data.id, from, step, HELD).await.unwrap();
+    }
+    assert_eq!(store.volume(data.id).await.unwrap(), None);
+    assert_eq!(store.former_users(None).await.unwrap(), []);
+}
+
 /// A hard quota is the file system's to keep: a scan never finds such a
 /// volume over it.
 pub async fn a_hard_quota_is_never_over<S: Store>(store: &S) {
@@ -1200,4 +1407,118 @@ pub async fn a_volume_of_a_newer_release_is_left(store: &crate::HubStore) {
         Err(StoreError::Conflict)
     );
     unchanged(store, &frozen).await;
+}
+
+/// Who wrote to a volume and may still do so keeps the next writer out, in
+/// the write of the mount itself, until the row is forgotten.
+pub async fn a_former_writer_keeps_the_next_one_out<S: Store>(store: &S) {
+    let (ada, analytics) = storage(store, "analytics", 9, 1000).await;
+    let data = ready(store, &volume(&analytics, "data", 10)).await;
+    let one = space_on(store, &analytics, &ada, "one", "units").await.id;
+    let two = space_on(store, &analytics, &ada, "two", "units").await.id;
+    let is = |space| async move { store.space(space).await.unwrap().unwrap().revision };
+    let ended = |space, read_only| async move {
+        put(store, &mount(data.id, space, read_only)).await.unwrap();
+        store
+            .delete_mount(data.id, space, is(space).await, T0 + 6)
+            .await
+            .unwrap();
+    };
+    // One that only read keeps nobody out.
+    ended(two, true).await;
+    ended(one, false).await;
+    let writes = mount(data.id, two, false);
+    let answer = store.put_mount(&writes, is(two).await).await;
+    assert_eq!(answer, Err(StoreError::WriterTaken));
+    // The space itself mounts it again, and another one reads.
+    ended(one, false).await;
+    put(store, &mount(data.id, two, true)).await.unwrap();
+    // The reader does not become a writer either.
+    let answer = store.put_mount(&writes, is(two).await).await;
+    assert_eq!(answer, Err(StoreError::WriterTaken));
+    // With shared writers nobody is asked about.
+    let row = store.volume(data.id).await.unwrap().unwrap();
+    let row = store
+        .set_shared_writers(data.id, row.revision, true, T0)
+        .await
+        .unwrap();
+    put(store, &writes).await.unwrap();
+    // One writer now, and one that may still write: not turned off.
+    let off = || store.set_shared_writers(data.id, row.revision, false, T0);
+    assert_eq!(off().await, Err(StoreError::Conflict));
+    let same = store.volume(data.id).await.unwrap().unwrap();
+    assert_eq!(same, row);
+    // Without a writer there is nobody to keep apart: the next one is
+    // refused when it comes. The row of the writer itself is no other one.
+    put(store, &mount(data.id, two, true)).await.unwrap();
+    off().await.unwrap();
+    // Forgotten: the row of its own does not keep it out.
+    for row in store.former_users(Some(data.id)).await.unwrap() {
+        if row.space_id == one {
+            assert!(store.forget_former_user(&row).await.unwrap());
+        }
+    }
+    put(store, &writes).await.unwrap();
+    let row = store.volume(data.id).await.unwrap().unwrap();
+    let row = store
+        .set_shared_writers(data.id, row.revision, true, T0)
+        .await
+        .unwrap();
+    assert_eq!(store.former_users(Some(data.id)).await.unwrap().len(), 2);
+    // Nor does one that only read.
+    let three = space_on(store, &analytics, &ada, "three", "units").await.id;
+    ended(three, true).await;
+    store
+        .set_shared_writers(data.id, row.revision, false, T0)
+        .await
+        .unwrap();
+}
+
+/// A space with several volumes leaves a row for each, whichever way it
+/// goes.
+pub async fn every_mount_of_a_space_leaves_its_row<S: Store>(store: &S) {
+    let (ada, analytics) = storage(store, "analytics", 9, 1000).await;
+    let bob = user("bob");
+    store.insert_user(&bob).await.unwrap();
+    for (n, name) in ["moved", "deleted"].into_iter().enumerate() {
+        let made = space_on(store, &analytics, &ada, name, "units").await;
+        let mut volumes = Vec::new();
+        for (at, read_only) in [("a", false), ("b", true)] {
+            let of = volume(&analytics, &format!("{name}-{at}"), 10);
+            let bucket = ready(store, &of).await;
+            let row = VolumeMountRow {
+                path: format!("/mnt/{at}"),
+                ..mount(bucket.id, made.id, read_only)
+            };
+            put(store, &row).await.unwrap();
+            volumes.push((bucket.id, !read_only));
+        }
+        let is = store.space(made.id).await.unwrap().unwrap().revision;
+        let why = if n == 0 {
+            let offer = SpaceOffer {
+                space_id: made.id,
+                created_at: T0,
+                updated_at: T0,
+                revision: 1,
+                to_user: bob.id,
+                by_user: ada.id,
+                expires_at: T0 + 100,
+            };
+            store.put_offer(&offer).await.unwrap();
+            let to = MoveTo::Offered(bob.id);
+            store
+                .move_space(made.id, is, to, T0 + 20, &move_events(made.id))
+                .await
+                .unwrap();
+            MountEnd::Left
+        } else {
+            store.delete_space_cascade(made.id, is).await.unwrap();
+            MountEnd::Deleted
+        };
+        for (id, wrote) in volumes {
+            let rows = store.former_users(Some(id)).await.unwrap();
+            assert_eq!(rows.len(), 1, "{name}");
+            assert_eq!((rows[0].wrote, rows[0].why), (wrote, why), "{name}");
+        }
+    }
 }

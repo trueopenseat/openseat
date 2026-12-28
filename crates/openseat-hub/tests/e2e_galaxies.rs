@@ -44,7 +44,8 @@ fn hub(types: &Path) -> Hub {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
     config.push_str(&format!(
-        "\n[content_types]\ndir = \"{}\"\n\n[limits]\nschedule_firings_per_day = 1440\n",
+        "\n[content_types]\ndir = \"{}\"\n\n[limits]\nschedule_firings_per_day = 1440\n\n\
+         [storage]\nmeasured_quotas = true\n",
         types.display()
     ));
     std::fs::write(hub.config_path(), config).unwrap();
@@ -255,4 +256,96 @@ fn a_team_keeps_its_spaces_when_people_leave() {
     assert_eq!(team.ingest("pub-plain"), "galaxy=none id=none");
     let counts = &team.data("gown", "galaxy show analytics")["galaxy"]["counts"];
     assert_eq!(counts["spaces"], 0);
+}
+
+/// What `ingest` writes to its volume and `board` reads there (DL-23: on
+/// `process` the variable names the volume's own directory).
+const WRITER: &str = "#!/bin/bash\nset -eu\n\
+    if [ -n \"${OPENSEAT_VOLUME_SHARED-}\" ]; then\n\
+    \x20   echo \"rows of $OPENSEAT_RUN\" > \"$OPENSEAT_VOLUME_SHARED/rows\"\nfi\n\
+    echo written > \"$OPENSEAT_OUTPUT_DIR/index.html\"\n";
+const READER: &str = "import os\nfrom pathlib import Path\n\nfrom fastapi import FastAPI\n\n\
+    app = FastAPI()\n\n\n\
+    @app.get(\"/\")\ndef root():\n\
+    \x20   volume = os.environ.get(\"OPENSEAT_VOLUME_SHARED\")\n\
+    \x20   rows = Path(volume, \"rows\").read_text() if volume else None\n\
+    \x20   return {\"rows\": rows, \"instance\": os.environ[\"OPENSEAT_INSTANCE\"]}\n";
+
+/// The command line and the routes of volumes fit (GX3): a volume is made
+/// and mounted in two spaces, one writes and the other reads; it is
+/// unmounted, deleted and restored, and what was in it is still there.
+#[test]
+fn a_volume_is_shared_deleted_and_restored_by_the_command_line() {
+    let types = types_dir::new();
+    let hub = hub(types.path());
+    let team = Team(&hub);
+    hub.add_account(&hub.token("admin"), "gown", "publisher");
+    team.done("admin", "galaxy create analytics --owner gown");
+    let ingest = project(&hub, "ingest", "output-script", "", &[("build.sh", WRITER)]);
+    common::project(&hub, "fastapi", "board");
+    let board = project(&hub, "board", "fastapi", "", &[("main.py", READER)]);
+    for dir in [&ingest, &board] {
+        team.deploy("gown", dir, &["--galaxy", "analytics"]).ok();
+    }
+    let before = team.board("gown");
+    assert_eq!(before["rows"], Value::Null);
+
+    // The galaxy has no storage until an administrator gives it some.
+    const CREATE: &str = "galaxy volume create analytics shared --size 50MiB --kind process";
+    Team::refused(team.run("gown", CREATE), "galaxy.at_limit");
+    team.done(
+        "admin",
+        "admin galaxies bounds analytics --volume-quota 1GiB",
+    );
+    let made = team.done("gown", CREATE);
+    assert!(made.contains("Created the volume `shared`."), "{made}");
+    assert!(made.contains("NOT enforced"), "{made}");
+
+    // `ingest` has no instance, so its mount is made at once; that of
+    // `board`, which serves, replaces its instance.
+    let mounted = team.done("gown", "galaxy volume mount analytics shared ingest");
+    assert!(
+        mounted.contains("no instance had to be replaced"),
+        "{mounted}"
+    );
+    team.done("gown", "run ingest --wait");
+    let mounted = team.done(
+        "gown",
+        "galaxy volume mount analytics shared board --read-only",
+    );
+    assert!(mounted.contains("the instances were replaced"), "{mounted}");
+    let after = team.board("gown");
+    let rows = after["rows"].as_str().unwrap().to_owned();
+    assert!(rows.starts_with("rows of "), "{after}");
+    assert_ne!(after["instance"], before["instance"]);
+
+    let shown = team.data("gown", "galaxy volume show analytics shared --measure");
+    assert_eq!(shown["mounts"].as_array().unwrap().len(), 2, "{shown}");
+    assert!(shown["used"].as_u64().unwrap() > 0, "{shown}");
+    let shown = team.data("gown", "galaxy show analytics");
+    assert_eq!(shown["volumes"][0]["name"], "shared", "{shown}");
+    let status = team.done("admin", "admin status");
+    assert!(
+        status.contains("volumes: quotas are NOT enforced"),
+        "{status}"
+    );
+
+    for space in ["ingest", "board"] {
+        let line = format!("galaxy volume unmount analytics shared {space}");
+        team.done("gown", &line);
+    }
+    assert_eq!(team.board("gown")["rows"], Value::Null);
+    let gone = team.data("gown", "galaxy volume delete analytics shared --yes");
+    assert_eq!(gone["state"], "deleting", "{gone}");
+    let until = gone["delete_after"].as_str().unwrap();
+    let shown = team.done("gown", "galaxy volume show analytics shared");
+    assert!(
+        shown.contains(&format!("restore:  until {until}")),
+        "{shown}"
+    );
+    const RESTORE: &str = "galaxy volume restore analytics shared";
+    Team::refused(team.run("gown", RESTORE), "auth.forbidden");
+    team.done("admin", RESTORE);
+    team.done("gown", "galaxy volume mount analytics shared board");
+    assert_eq!(team.board("gown")["rows"], rows);
 }

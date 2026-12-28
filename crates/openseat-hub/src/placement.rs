@@ -17,6 +17,7 @@ use openseat_types::error::Result;
 use openseat_types::id::{NodeId, SpaceId, UserId, VersionId};
 use openseat_types::ports::{
     ClaimReason, Claimed, Dropped, PlaceLimits, Placement, PortFuture, Restamped, RunningPlaces,
+    Unseen,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -155,10 +156,14 @@ impl Placement for StorePlacement {
         })
     }
 
-    fn compare<'a>(&'a self, running: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>> {
+    fn compare<'a>(
+        &'a self,
+        running: &'a [RunningPlaces],
+        unseen: &'a Unseen,
+    ) -> PortFuture<'a, Result<Vec<Dropped>>> {
         Box::pin(async move {
             let node = (self.node)();
-            Ok(self.store.set_own_entries(&node, running).await?)
+            Ok(self.store.set_own_entries(&node, running, unseen).await?)
         })
     }
 }

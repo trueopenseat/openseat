@@ -5,17 +5,19 @@
 
 mod common;
 
-use common::{App, Hub, Scripted, secs};
+use common::{App, Hub, Places, Scripted, secs};
 use openseat_dispatch::{Acquired, DispatchOptions, FakeClock, Gate, InstanceState, Request};
 use openseat_exec::InstanceRef;
 use openseat_exec::backend::{Capacity, Established, Protection};
 use openseat_exec::fake::{Call, FakeBackend};
 use openseat_exec::set::{BackendState, Backends, MemoryRecords, Named};
 use openseat_types::error::{Error, ErrorCode};
-use openseat_types::id::InstanceId;
+use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::spec::InstanceMetadata;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// Two backends, `a` the default and `b`, over records in memory.
 struct Two {
@@ -714,4 +716,186 @@ async fn a_pod_that_is_no_instance_counts_in_its_backends_limits() {
     assert!(held.await.unwrap().lease().is_some());
     assert_eq!(starts(&two.b.fake), 1);
     drop(pod);
+}
+
+/// While a backend has not listed its instances, or instances of a space
+/// wait for its spec, this node does not know what it runs: the comparison
+/// takes no place off.
+#[tokio::test]
+async fn no_place_is_taken_off_while_instances_are_held() {
+    let two = Two::new();
+    let (app, spec) = app_on("b");
+    existing(&two.b.fake, &app, "h");
+    two.b
+        .fake
+        .fail_list(Some(Error::new(ErrorCode::StorageNoSpace, "cannot list")));
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let places = Places::default();
+    let node = h.join(&places, None);
+    let limits = openseat_types::ports::PlaceLimits {
+        min: 0,
+        max: 5,
+        one: false,
+    };
+    use openseat_types::ports::Placement;
+    node.claim(
+        app.space,
+        app.version,
+        0,
+        limits,
+        openseat_types::ports::ClaimReason::Demand,
+        None,
+    )
+    .await
+    .unwrap();
+    // While the first look at the backends goes on.
+    two.a.list_held.store(true, Ordering::SeqCst);
+    let d = h.d.clone();
+    let held = vec![app.space];
+    let adopting = tokio::spawn(async move { d.adopt_with(Vec::new(), held).await });
+    let seen = async {
+        while !h.d.may_run_unseen(app.space) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), seen)
+        .await
+        .expect("the adoption is not seen");
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1, "the look goes on");
+    two.a.list_held.store(false, Ordering::SeqCst);
+    adopting.await.unwrap().unwrap();
+    assert!(h.d.may_run_unseen(app.space));
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1, "the backend is held");
+    // It lists: the space has no spec yet.
+    two.b.fake.fail_list(None);
+    h.d.adopt_held().await;
+    assert!(h.d.held_backends().is_empty());
+    assert!(h.d.may_run_unseen(app.space));
+    assert!(!h.d.may_run_unseen(SpaceId::new()));
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1, "the space is held");
+    // Now everything is known, and the instance is of an earlier spec.
+    h.d.adopt_spaces(vec![(app.space, spec(&app, "next"))])
+        .await;
+    assert!(!h.d.may_run_unseen(app.space));
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 0);
+}
+
+/// A space of which nothing is known keeps its places, and no other one does
+/// for it: an old entry there still goes.
+#[tokio::test]
+async fn only_the_places_of_what_is_held_are_kept() {
+    let two = Two::new();
+    let (app, spec) = app_on("b");
+    let (other, _) = app_on("a");
+    existing(&two.b.fake, &app, "h");
+    two.b
+        .fake
+        .fail_list(Some(Error::new(ErrorCode::StorageNoSpace, "cannot list")));
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let places = Places::default();
+    let node = h.join(&places, None);
+    places.is_on(app.space, "b");
+    places.is_on(other.space, "a");
+    let claims = async || {
+        let limits = openseat_types::ports::PlaceLimits {
+            min: 0,
+            max: 5,
+            one: false,
+        };
+        use openseat_types::ports::{ClaimReason, Placement};
+        for app in [&app, &other] {
+            if places.of(&node.id, app.space) == 0 {
+                node.claim(app.space, app.version, 0, limits, ClaimReason::Demand, None)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    claims().await;
+    // The backend `b` does not answer, for days.
+    h.d.adopt_with(Vec::new(), vec![app.space]).await.unwrap();
+    assert!(h.d.runs_unseen());
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1, "the backend is held");
+    assert_eq!(places.of(&node.id, other.space), 0);
+    // It answers, and the space has no spec.
+    claims().await;
+    two.b.fake.fail_list(None);
+    h.d.adopt_held().await;
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1, "the space is held");
+    assert_eq!(places.of(&node.id, other.space), 0);
+    assert!(h.d.runs_unseen());
+    // It runs and drains without a place.
+    h.d.adopt_spaces(vec![(app.space, spec(&app, "next"))])
+        .await;
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 0);
+    // That is what no place shows, until it is over.
+    assert!(!h.d.may_run_unseen(app.space));
+    assert!(h.d.runs_unseen());
+    let instance = h.d.status(app.space).unwrap().instances[0].id.clone();
+    h.d.stop_instance(app.space, &instance).unwrap();
+    for _ in 0..200 {
+        if !h.d.runs_unseen() {
+            break;
+        }
+        h.clock.advance(Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!h.d.runs_unseen());
+}
+
+async fn a_place(node: &common::NodePlaces, app: &App) {
+    use openseat_types::ports::{ClaimReason, PlaceLimits, Placement};
+    let limits = PlaceLimits {
+        min: 0,
+        max: 5,
+        one: false,
+    };
+    node.claim(app.space, app.version, 0, limits, ClaimReason::Demand, None)
+        .await
+        .unwrap();
+}
+
+/// A space that this node wants on a backend that does not answer keeps its
+/// places, also where the store still has it on another one.
+#[tokio::test]
+async fn a_space_wanted_on_a_held_backend_keeps_its_places() {
+    let two = Two::new();
+    let (app, spec) = app_on("b");
+    existing(&two.b.fake, &app, "h");
+    two.b
+        .fake
+        .fail_list(Some(Error::new(ErrorCode::StorageNoSpace, "cannot list")));
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let places = Places::default();
+    let node = h.join(&places, None);
+    places.is_on(app.space, "a");
+    a_place(&node, &app).await;
+    h.d.adopt(vec![(app.space, spec(&app, "h"))]).await.unwrap();
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1);
+}
+
+/// Before the first adoption nothing is known of what runs.
+#[tokio::test]
+async fn before_the_adoption_anything_may_run() {
+    let two = Two::new();
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    assert!(h.d.may_run_unseen(SpaceId::new()) && h.d.runs_unseen());
+    let places = Places::default();
+    let node = h.join_before_adoption(&places, None);
+    let (app, _) = app_on("a");
+    a_place(&node, &app).await;
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1);
+    h.d.adopt(Vec::new()).await.unwrap();
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert!(!h.d.may_run_unseen(SpaceId::new()) && !h.d.runs_unseen());
 }
