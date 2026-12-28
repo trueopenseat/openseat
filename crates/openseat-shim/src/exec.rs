@@ -104,6 +104,9 @@ pub struct Options {
     pub watch: Vec<Watched>,
     /// How often they are measured: [`WATCH_EVERY`] unless a test asks.
     pub watch_every: Duration,
+    /// The groups this process must have besides its own, and no other: those
+    /// of the volumes of its container (GX-27).
+    pub groups: Option<Vec<u32>>,
     /// The Kubernetes launcher (stage 6): the socket of the agent, which
     /// gives the environment and takes the output instead of the files
     /// `env` and `log` (see [`crate::launcher`]). With it, `env`, `log`,
@@ -125,7 +128,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
          [--deadline <secs>] [--deadline-file <file>] [--exit <file>] \
          [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] -- <command>"
     } else {
-        "`exec` takes --env <file> --log <file> [--deadline <secs>] \
+        "`exec` takes --env <file> --log <file> [--groups <gid>[,<gid>]...] [--deadline <secs>] \
          [--deadline-file <file>] [--exit <file>] [--watch <bytes>:<entries>:<dir>]... \
          [--watch-every <ms>] -- <command>, or --socket <agent socket> [--agent-wait <secs>] \
          [--deadline <secs>] [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] \
@@ -166,7 +169,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
             ) => name,
             Some(name @ ("--socket" | "--port")) if relaying => name,
             // The launcher of a content pod (stage 6): `exec` only.
-            Some(name @ ("--socket" | "--agent-wait")) if !relaying => name,
+            Some(name @ ("--socket" | "--agent-wait" | "--groups")) if !relaying => name,
             _ => {
                 return Err(format!(
                     "`{mode}` does not take `{}`; {usage}",
@@ -199,7 +202,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     let env = path("--env")?;
     let log = if agent_socket.is_some() {
         // The launcher has the agent's socket in place of the files.
-        for name in ["--env", "--log", "--exit", "--deadline-file"] {
+        for name in ["--env", "--log", "--exit", "--deadline-file", "--groups"] {
             if get(name).is_some() {
                 return Err(format!(
                     "`{name}` is not taken with `--socket`: the agent gives the environment and \
@@ -254,6 +257,14 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     } else {
         None
     };
+    let groups = match get("--groups") {
+        None => None,
+        Some(v) => Some(
+            v.to_str()
+                .and_then(|t| t.split(',').map(|g| g.parse().ok()).collect())
+                .ok_or("`--groups` is not a list of group ids with commas between them")?,
+        ),
+    };
     let watch_every = match get("--watch-every") {
         None => WATCH_EVERY,
         Some(v) => v
@@ -272,6 +283,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
         relay,
         watch,
         watch_every,
+        groups,
         agent_socket,
         agent_wait,
         command: command.to_vec(),
@@ -608,6 +620,29 @@ pub fn exec(args: &[OsString]) -> u8 {
     }
 }
 
+/// Whether this process has the groups `wanted` and, besides its own, no
+/// other; else why not.
+fn groups_are(wanted: &[u32]) -> Result<(), String> {
+    let has = rustix::process::getgroups()
+        .map_err(|e| format!("the groups of the container cannot be read: {e}"))?;
+    let own = rustix::process::getgid().as_raw();
+    groups_differ(has.iter().map(|g| g.as_raw()), own, wanted)
+}
+
+fn groups_differ(has: impl Iterator<Item = u32>, own: u32, wanted: &[u32]) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let mut has: BTreeSet<u32> = has.collect();
+    has.remove(&own);
+    let wanted: BTreeSet<u32> = wanted.iter().copied().filter(|g| *g != own).collect();
+    if has == wanted {
+        return Ok(());
+    }
+    Err(format!(
+        "the container has the groups {has:?}, not those of its volumes, {wanted:?}: a line of \
+         `/etc/group` in the image may be named by a number; the command is not started"
+    ))
+}
+
 /// Runs `relay`: the relay beside the command, which ends as the helper's
 /// relay ends (`crate::relay::ended_with`).
 pub fn relay(args: &[OsString]) -> u8 {
@@ -759,6 +794,14 @@ pub fn run(options: &Options) -> u8 {
     let Some((program, rest)) = options.command.split_first() else {
         return 2;
     };
+    // A line of the image's `/etc/group` can turn the number of a group into
+    // another group: then nothing starts.
+    if let Some(wanted) = &options.groups
+        && let Err(why) = groups_are(wanted)
+    {
+        say.line(&why);
+        return failed(place, &mut say, Failure::Start, 126);
+    }
     // The deadline file is read once before the command starts: a run
     // whose deadline has passed (its Hub was gone while the container was
     // made) does no work, and ends as if the deadline had stopped it
@@ -1140,6 +1183,39 @@ mod tests {
             &[],
         ] {
             assert!(options(&args(bad), false).is_err(), "{bad:?}");
+        }
+    }
+
+    /// [GX-27] The groups of the volumes are a list of numbers, of `exec`
+    /// with files only; the process has exactly these.
+    #[test]
+    fn the_groups_are_read_and_compared_whole() {
+        let read = |groups: &str, relaying: bool| {
+            let given = [
+                "--env", "/e", "--log", "/l", "--groups", groups, "--", "app",
+            ];
+            options(&args(&given), relaying)
+        };
+        assert_eq!(read("61001", false).unwrap().groups, Some(vec![61001]));
+        assert_eq!(read("7,61001", false).unwrap().groups, Some(vec![7, 61001]));
+        for bad in ["", ",", "7,", "a", "-1", "7 8", "4294967296"] {
+            assert!(read(bad, false).is_err(), "{bad:?}");
+        }
+        assert!(read("7", true).is_err());
+        assert!(
+            options(
+                &args(&["--socket", "/s", "--groups", "7", "--", "app"]),
+                false
+            )
+            .is_err()
+        );
+
+        let is = |has: &[u32], wanted: &[u32]| groups_differ(has.iter().copied(), 100, wanted);
+        for right in [&[7, 8][..], &[8, 7, 100], &[7, 7, 8]] {
+            assert_eq!(is(right, &[7, 8]), Ok(()), "{right:?}");
+        }
+        for wrong in [&[][..], &[7], &[7, 8, 9], &[7, 8, 0], &[100, 8]] {
+            assert!(is(wrong, &[7, 8]).is_err(), "{wrong:?}");
         }
     }
 
