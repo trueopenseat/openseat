@@ -1430,3 +1430,38 @@ async fn a_volume_of_one_backend_gets_a_group_of_its_range() {
         assert_eq!(hub.store.volumes_of(galaxy).await.unwrap().len(), 2);
     }
 }
+
+/// A deployment on another node read the volumes of before and has started
+/// nothing yet: its space may still come to write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_begun_before_the_unmount_keeps_the_volume() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let board = service(&hub, galaxy, "board").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    let next = other_node(&hub, config()).await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let changed = format!("{UV_LOCK}\n# another\n");
+    let files = [
+        ("openseat.toml", project.as_str()),
+        ("main.py", MAIN_PY),
+        ("uv.lock", changed.as_str()),
+    ];
+    let begun = hub.begin(sales.id, &files).await;
+    let revision = hub.reload(sales.id).await.revision;
+    hub.store
+        .delete_mount(raw.id, sales.id, revision, hub.now())
+        .await
+        .unwrap();
+    let new = asked(&hub, raw.id, board.id, false).await;
+    refused(
+        next.deployer.mount(new.clone(), hub.user).await,
+        ErrorCode::VolumeWriterTaken,
+        "a deployment or a change of space `sales`",
+    );
+    hub.backend.hold_prepare(false);
+    hub.finish(begun.id).await;
+    next.deployer.mount(new, hub.user).await.unwrap();
+}
