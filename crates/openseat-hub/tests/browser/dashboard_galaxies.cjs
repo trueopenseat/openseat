@@ -343,6 +343,17 @@ run([], async (browser, out, step) => {
       await api('DELETE', '/galaxies/analytics/members/user/gpub', null, maker.revision);
       await go(page, '#/spaces/left/access');
       out.asleep = await rows(page);
+      // A source that a newer Hub knows and this page does not.
+      await page.route(input.hub + '/api/v1/spaces/left/access', async (route) => {
+        const real = await route.fetch();
+        const access = await real.json();
+        access.sources.push({ source: 'moon', space_role: 'viewer' });
+        out.moon = true;
+        return route.fulfill({ response: real, json: access });
+      });
+      await go(page, '#/spaces/ingest/access');
+      await go(page, '#/spaces/left/access');
+      out.newer = await rows(page);
       step('a rule of somebody who left');
     },
 
