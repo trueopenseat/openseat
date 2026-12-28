@@ -38,6 +38,7 @@ interface VolumeData {
 interface OfferData {
   space: string;
   galaxy: string;
+  to_user: string;
   by_user: string;
   expires_at: string;
   secret_count?: number;
@@ -226,11 +227,15 @@ async function galaxySpaces(mine: number, body: HTMLElement, galaxy: GalaxyData,
   const creates = within(galaxy, "galaxy.spaces.create");
   const gives = within(galaxy, "galaxy.spaces.transfer");
   const { spaces } = galaxy.counts;
+  const made = h("div", { "aria-busy": gives && "true" });
+  if (gives) {
+    void offersMade(mine, made, path);
+  }
   const forms = h(
     "div",
     null,
     creates ? h("p", null, command("openseat deploy --galaxy"), " makes a new space in it.") : null,
-    gives ? h("p", null, command("openseat spaces withdraw"), " takes back an offer. The events of the galaxy say which offers were made.") : null,
+    made,
     creates ? moveForm(galaxy.name, at) : null,
     may("server.galaxies.manage") ? limitsForm(galaxy, at) : null,
   );
@@ -250,6 +255,33 @@ async function galaxySpaces(mine: number, body: HTMLElement, galaxy: GalaxyData,
           spacesList(rows, gives ? (space) => (can(space, "space.delete") ? offerButton(space.name, place) : null) : undefined)),
     at,
   );
+}
+
+// The offers of the galaxy's spaces that nobody has answered yet.
+async function offersMade(mine: number, place: HTMLElement, path: string): Promise<void> {
+  try {
+    const offers = await call<OfferData[]>("/api/v1/" + path + "/offers");
+    if (!stale(mine) && offers.length > 0) {
+      mount(
+        place,
+        h("h3", null, "Spaces offered to a person"),
+        h(
+          "ul",
+          { class: "card" },
+          ...offers.map((offer) =>
+            h("li", { class: "li offer" }, h("div", { class: "x" }, h("span", { class: "nm" }, bdi(offer.space)), h("span", { class: "mt" }, "Offered to ", bdi(offer.to_user), " by ", bdi(offer.by_user), " until " + whenShort(offer.expires_at)))),
+          ),
+        ),
+        h("p", null, command("openseat spaces withdraw"), " takes back an offer."),
+      );
+    }
+  } catch (e) {
+    if (!stale(mine)) {
+      stopped(place, e);
+    }
+  } finally {
+    place.removeAttribute("aria-busy");
+  }
 }
 
 // The button that opens the panel in which a space is offered to a person.
@@ -445,7 +477,7 @@ function volumeCard(volume: VolumeData): HTMLElement {
         "Used by",
         volume.mounts.length === 0
           ? "No space uses it."
-          : h("ul", null, ...volume.mounts.map((m) => h("li", null, bdi(m.space), m.read_only ? " only reads it at " : " writes to it at ", h("code", null, visible(m.path))))),
+          : h("ul", null, ...volume.mounts.map((m) => h("li", null, bdi(m.space), " ", mountWords(m)))),
       ),
     ),
   );

@@ -2942,12 +2942,14 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
         _ => ON.to_owned(),
     });
     let mut cookies = serde_json::Map::new();
-    let mut gown = String::new();
+    let (mut gown, mut gpub) = (String::new(), String::new());
     for name in ["gown", "gadm", "gpub", "gmem", "lone", "newbie"] {
         let person = hub.person(name, "publisher");
         cookies.insert(name.into(), person.cookie.into());
-        if name == "gown" {
-            gown = person.token;
+        match name {
+            "gown" => gown = person.token,
+            "gpub" => gpub = person.token,
+            _ => {}
         }
     }
     let old = cookie_aged(&hub, "admin", 20 * 60_000);
@@ -3021,6 +3023,18 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
         );
         galaxy_volumes::add_volumes(&hub, ["ingest", "board"]);
     }
+    if part == "access" {
+        for name in ["ingest", "left"] {
+            ask(
+                "POST",
+                "/galaxies/analytics/spaces",
+                &gpub,
+                json!({"name": name}),
+            );
+        }
+        let rules = json!([{"principal_kind": "user", "principal": "lone", "role": "owner"}]);
+        put_access(&hub, &gown, "ingest", rules);
+    }
     // A role of this Hub's own, which gives nothing in the spaces.
     ask(
         "POST",
@@ -3036,6 +3050,7 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
             "dashboard": format!("http://dash.localhost:{}", hub.port),
             "cookies": cookies,
             "password": plain_hub::PASSWORD,
+            "tokens": { "gown": gown },
         }),
         String::new,
     );
@@ -3130,6 +3145,12 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
         "{seen}"
     );
     assert_eq!(seen["overflow"], 0, "{seen}");
+    // The space's own page names what it uses.
+    assert_eq!(
+        seen["mounts"], "shared: writes to it at /mnt/shared",
+        "{seen}"
+    );
+    assert_eq!(seen["mounts_overflow"], 0, "{seen}");
     // Where the host keeps them is nobody's to read here.
     for key in ["view", "manager", "none"] {
         assert!(
@@ -3216,6 +3237,29 @@ fn a_galaxys_members_and_spaces_change_by_reviews() {
         text("offer_view").contains("openseat spaces withdraw"),
         "{seen}"
     );
+    // The galaxy's side sees which offers stand, to whom and by whom.
+    let made = seen["offers_made"].as_array().unwrap();
+    assert_eq!(made.len(), 1, "{seen}");
+    let made = made[0].as_str().unwrap();
+    assert!(
+        made.starts_with("board\nOffered to lone by gadm until "),
+        "{seen}"
+    );
+    // The events say in words what the raw details say, which stay at hand.
+    let told: Vec<&str> = seen["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[5].as_str().unwrap())
+        .collect();
+    for words in [
+        "admin created the galaxy analytics, with gown as its owner.",
+        "gadm made newbie a member of analytics, with the role member.",
+        "gadm changed the role of newbie in analytics from member to publisher.",
+        "gadm removed newbie from analytics.",
+    ] {
+        assert!(told.iter().any(|t| t.starts_with(words)), "{words}: {seen}");
+    }
     let kinds: Vec<&str> = seen["events"]
         .as_array()
         .unwrap()
@@ -3368,9 +3412,121 @@ fn a_galaxys_foreign_text_is_text_and_a_long_list_and_a_narrow_screen_work() {
     for (hash, over) in seen["overflow"].as_object().unwrap() {
         assert!(over.as_i64().unwrap() <= 0, "{hash}: {seen}");
     }
+    for (width, bar) in seen["bar"].as_object().unwrap() {
+        assert!(bar["links"].as_i64().unwrap() > 12, "{width}: {bar}");
+        assert_eq!(bar["cut"], json!([]), "{width}: {bar}");
+        assert!(bar["high"].as_f64().unwrap() < 150.0, "{width}: {bar}");
+    }
     for (hash, beside) in seen["beside"].as_object().unwrap() {
         assert_eq!(*beside, json!([]), "{hash}");
     }
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+/// Replaces the rules of the space.
+fn put_access(hub: &PlainHub, token: &str, space: &str, rules: serde_json::Value) {
+    let path = format!("/api/v1/spaces/{space}/access");
+    let ask = |method: &str, revision: &str, body: Option<serde_json::Value>| {
+        let body = body.map(|body| body.to_string());
+        let answer = common::http(
+            hub.port,
+            method,
+            &hub.host(),
+            &path,
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Content-Type", "application/json"),
+                ("If-Match", revision),
+            ],
+            body.as_deref().map(str::as_bytes),
+        );
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        answer.json()
+    };
+    let now = ask("GET", "0", None)["revision"].to_string();
+    ask(
+        "PUT",
+        &now,
+        Some(json!({"visibility": "private", "rules": rules})),
+    );
+}
+
+#[test]
+fn a_galaxys_space_says_who_may_use_it_and_why() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("access", 0);
+    let text = |key: &str| text_of(&seen, key);
+    let row = |key: &str, name: &str| {
+        row_of(&seen, key, name).unwrap_or_else(|| panic!("{name}: {seen}"))
+    };
+    let bound = "A rule for this user, which counts only while they are a member of the galaxy";
+    assert_eq!(
+        row("sources", "lone"),
+        ["lone", "A rule for this user", "owner"]
+    );
+    assert_eq!(row("sources", "gpub"), ["gpub", bound, "collaborator"]);
+    let team = "This group has the role member in the galaxy";
+    assert_eq!(row("sources", "team"), ["team", team, "viewer"]);
+    let held = "Their role in the galaxy is owner";
+    let all = seen["sources"].as_array().unwrap();
+    assert!(
+        all.iter()
+            .any(|r| r[0] == "1 user" && r[1] == held && r[2] == "owner"),
+        "{seen}"
+    );
+    // Only a rule can be changed here; one by the galaxy only taken away.
+    for r in all {
+        let (name, action) = (r[0].as_str().unwrap(), r[3].as_str().unwrap());
+        assert_eq!(
+            action.contains("Take away"),
+            ["lone", "gpub"].contains(&name),
+            "{r}"
+        );
+        assert_eq!(action.contains("Change the role"), name == "lone", "{r}");
+    }
+    assert!(text("sources_view").contains("Who can use this space, and why"));
+    // Who is no member learns the rules, and that there is more.
+    let names: Vec<&str> = seen["outside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["lone", "gpub"], "{seen}");
+    assert!(
+        text("outside_view").contains("Members of the galaxy can use it too."),
+        "{seen}"
+    );
+    assert!(
+        text("outside_page").contains("The galaxy analytics"),
+        "{seen}"
+    );
+    assert_eq!(seen["outside_links"], 0, "{seen}");
+    assert_eq!(seen["link"], json!([["analytics", "#/galaxies/analytics"]]));
+    // One rule goes: the one by the galaxy stays, and so does the one that
+    // was given after the page was drawn.
+    let review = text("away_review");
+    assert!(
+        review.contains("lone") && !review.contains("gpub"),
+        "{review}"
+    );
+    assert!(!review.contains("newbie"), "{review}");
+    let left = |key: &str, list: &str| {
+        let rules = seen[key][list].as_array().cloned().unwrap_or_default();
+        let names = rules.iter().map(|r| r["principal"].as_str().unwrap());
+        names.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(left("after", "rules"), ["newbie"], "{seen}");
+    assert_eq!(left("after", "galaxy_bound"), ["gpub"], "{seen}");
+    // A role for its holder is refused here before anything is asked.
+    assert_eq!(seen["asked"], json!([]), "{seen}");
+    assert!(text("bound_review").contains("gpub"), "{seen}");
+    assert_eq!(left("end", "rules"), ["newbie"], "{seen}");
+    assert_eq!(left("end", "galaxy_bound"), [""; 0], "{seen}");
+    let asleep = format!("{bound}. They are not a member now, so it gives nothing.");
+    assert_eq!(row("asleep", "gpub")[1], asleep, "{seen}");
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }
 

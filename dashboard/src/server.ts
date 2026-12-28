@@ -1207,7 +1207,84 @@ async function eventsScreen(mine: number, body: HTMLElement, path = "events", ti
 }
 
 function eventText(e: HubEventData): string {
-  return [e.kind, e.actor ?? "", e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+  return [e.kind, eventWords(e) ?? "", e.actor ?? "", e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+}
+
+// What an event of a galaxy, a volume or an owner tells beside its kind.
+interface EventDetail {
+  galaxy?: string;
+  owner?: string;
+  user?: string;
+  name?: string;
+  role_old?: { key: string; name?: string | null } | null;
+  role_new?: { key: string; name?: string | null } | null;
+  volume?: { name: string };
+  space?: string;
+  quota?: number;
+  reason?: string;
+  from?: { name?: string };
+  to?: { name?: string };
+}
+
+// The event in a sentence, or null where its kind and its details must do.
+function eventWords(e: HubEventData): string | null {
+  const d = (e.detail ?? {}) as EventDetail;
+  const by = e.actor ?? "The Hub";
+  const galaxy = d.galaxy ?? "";
+  const volume = "the volume " + (d.volume?.name ?? "");
+  const was = d.role_old?.name ?? d.role_old?.key;
+  const is = d.role_new?.name ?? d.role_new?.key;
+  switch (e.kind) {
+    case "galaxy.created":
+      return `${by} created the galaxy ${galaxy}, with ${d.owner} as its owner.`;
+    case "galaxy.updated":
+      return `${by} changed the title or the description of ${galaxy}.`;
+    case "galaxy.bounds_changed":
+      return `${by} changed the limits of ${galaxy}.`;
+    case "galaxy.deleted":
+      return `${by} deleted the galaxy ${galaxy}.`;
+    case "galaxy.ownerless":
+      return `${galaxy} has no owner now: ${d.user} was the last one.`;
+    case "galaxy.member_changed":
+      return is === undefined ? `${by} removed ${d.name} from ${galaxy}.` : was === undefined ? `${by} made ${d.name} a member of ${galaxy}, with the role ${is}.` : `${by} changed the role of ${d.name} in ${galaxy} from ${was} to ${is}.`;
+    case "volume.created":
+      return `${by} made ${volume}.`;
+    case "volume.create_failed":
+      return `It was not possible to make ${volume}.`;
+    case "volume.resized":
+      return `${by} changed ${volume}. Its quota is ${size(d.quota ?? 0)}.`;
+    case "volume.deleted":
+      return `${by} deleted ${volume}.`;
+    case "volume.restored":
+      return `${by} brought back ${volume}.`;
+    case "volume.removed":
+      return `The files of ${volume} are gone for good.`;
+    case "volume.removal_delayed":
+      return `The files of ${volume} could not be removed yet.`;
+    case "volume.over_quota":
+      return `What ${volume} holds is over its quota, or could not be measured.`;
+    case "volume.mounted":
+      return `${by} connected ${volume} to the space ${d.space}.`;
+    case "volume.unmounted":
+      return `${by} disconnected ${volume} from the space ${d.space}.`;
+    case "space.offered":
+      return `${by} offered the space to a person.`;
+    case "space.offer_ended":
+      return `The offer of the space ended: ${words(d.reason ?? "")}.`;
+    case "space.owner_changed":
+      return d.to?.name ? `${by} moved the space into the galaxy ${d.to.name}.` : d.from?.name ? `${by} owns the space now. It was in the galaxy ${d.from.name}.` : null;
+    default:
+      return null;
+  }
+}
+
+function eventDetail(e: HubEventData): Kid {
+  if (e.detail === null || e.detail === undefined) {
+    return "";
+  }
+  const raw = h("code", null, visible(cut(JSON.stringify(e.detail), 300)));
+  const said = eventWords(e);
+  return said === null ? raw : h("div", null, visible(cut(said, 300)), h("details", null, h("summary", null, "Details"), raw));
 }
 
 function eventsTable(rows: HubEventData[]): HTMLElement {
@@ -1219,7 +1296,7 @@ function eventsTable(rows: HubEventData[]): HTMLElement {
       e.space === null || e.space === undefined ? (e.space_gone === true ? "A space since deleted" : "") : bdi(e.space),
       e.actor === null || e.actor === undefined ? "The Hub" : bdi(e.actor),
       e.reason === null || e.reason === undefined ? "" : bdi(e.reason),
-      e.detail === null || e.detail === undefined ? "" : h("code", null, visible(cut(JSON.stringify(e.detail), 300))),
+      eventDetail(e),
     ]),
     true,
   );

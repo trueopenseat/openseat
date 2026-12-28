@@ -1274,6 +1274,13 @@ function slotBars(used, total) {
 function fact(label, value) {
     return [h("dt", null, label), h("dd", null, value)];
 }
+function ownerOf(space) {
+    const { galaxy } = space;
+    return galaxy ? h("span", null, "The galaxy ", space.my_galaxy_permissions?.[0] ? h("a", { href: route("galaxies", galaxy) }, bdi(galaxy)) : bdi(galaxy)) : bdi(space.owner);
+}
+function mountWords(mount) {
+    return h("span", null, mount.read_only ? "only reads it at " : "writes to it at ", h("code", null, visible(mount.path)));
+}
 async function latestLines(mine, holder, name) {
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?limit=8");
@@ -1295,7 +1302,7 @@ async function latestLines(mine, holder, name) {
 async function statusTab(mine, body, space, name) {
     const more = space.my_permissions?.some((perm) => perm !== "space.open" && perm !== "space.runs.read");
     const running = card("Running now", null, h("dl", null, ...fact("Version", space.active_version === null ? "None" : String(space.active_version)), ...fact("State", words(space.state)), ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)), ...fact("Title", space.title === null ? "None" : bdi(space.title)), ...fact("Last changed", whenShort(space.updated_at))));
-    const access = card("Who can open it", null, h("dl", null, ...fact("Visible to", words(space.visibility)), ...fact("Owner", bdi(space.owner)), ...fact("Your role", space.my_role ? words(space.my_role) : more ? "By permissions" : "None")));
+    const access = card("Who can open it", null, h("dl", null, ...fact("Visible to", words(space.visibility)), ...fact("Owner", ownerOf(space)), ...fact("Your role", space.my_role ? words(space.my_role) : more ? "By permissions" : "None"), ...(space.mounts?.[0] ? fact("Volumes it uses", h("ul", null, ...space.mounts.map((m) => h("li", null, bdi(m.volume), ": ", mountWords(m))))) : [])));
     if (!can(space, "space.logs.read")) {
         mount(body, h("div", { class: "g" }, card("Instances", null, h("p", { class: "quiet" }, notLet("see its instances"))), h("div", null, running, access)));
         return;
@@ -2763,31 +2770,35 @@ async function accessTab(mine, body, space, name) {
         const held = new Set(space.my_permissions);
         const lacks = (role) => lacking(role, held, all);
         const closed = data.visibility === "private";
+        const sources = (data.sources ?? []).filter((s) => sourceWords(s).length > 0);
         const fixed = roles.some((role) => role.name === "viewer" && lacks(role).length > 0);
         const ask = (edit) => {
             void (async () => {
                 try {
                     const fresh = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/access");
                     const next = edit(fresh);
-                    await reviewChange(name, { kind: "access", visibility: next.visibility, rules: next.rules }, at, message);
+                    if (typeof next === "string") {
+                        mount(message, next);
+                        return;
+                    }
+                    await reviewChange(name, { kind: "access", ...next }, at, message);
                 }
                 catch (e) {
                     mount(message, failed(e));
                 }
             })();
         };
-        mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, bdi(space.owner), " has every role, with no rule.")), !manages
+        mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, ownerOf(space), space.galaxy ? ". Its members use the space with the role they have in the galaxy." : " has every role, with no rule.")), !manages
             ? h("p", null, notLet("change this"))
             : h("div", { class: "actions" }, ...VISIBILITIES.filter(([key]) => key !== data.visibility && !(fixed && (key === "private") !== closed)).map(([key, label]) => on(h("button", { type: "button", "aria-label": "Make it " + label.toLowerCase() + ": review making the space " + label }, "Make it " + label.toLowerCase()), {
                 click: () => ask((now) => ({ visibility: key, rules: now.rules })),
-            }))), manages && fixed ? h("p", null, notLet(closed ? "open it to all users or the public" : "make it private")) : null, h("h3", null, "Rules"), data.rules.length === 0
+            }))), manages && fixed ? h("p", null, notLet(closed ? "open it to all users or the public" : "make it private")) : null, h("h3", null, "Who can use this space, and why"), space.galaxy && !space.my_galaxy_permissions?.[0] ? h("p", null, "Members of the galaxy can use it too. Who they are is shown to its members.") : null, sources.length === 0
             ? emptyState("No rule gives a user or a group a role.", ...(manages ? ["Give one here, or with ", command("openseat access grant"), "."] : []))
-            : table(["Who", "Kind", "Role", ...(manages ? ["Action"] : [])], data.rules.map((rule, i) => [
-                bdi(rule.principal),
-                words(rule.principal_kind),
-                bdi(rule.role),
-                ...(manages ? [ruleActions("access-rule-" + String(i), rule, roles, lacks, ask, message)] : []),
-            ])), !manages
+            : table(["Who", "Why", "Role", ...(manages ? ["Action"] : [])], sources.map((s, i) => [
+                ...sourceWords(s),
+                bdi(s.space_role ?? ""),
+                ...(manages ? [s.principal === undefined ? "" : ruleActions("access-rule-" + String(i), s, roles, lacks, ask, message)] : []),
+            ]), true), data.every_space_roles?.[0] ? h("p", null, "On this Hub, these server roles reach every space: ", bdi(data.every_space_roles.join(", ")), ".") : null, !manages
             ? null
             : unread === null
                 ? ruleForm(roles, lacks, ask, message)
@@ -2799,10 +2810,28 @@ async function accessTab(mine, body, space, name) {
         }
     }
 }
+function sourceWords(s) {
+    switch (s.source) {
+        case "rule":
+            return [bdi(s.principal ?? ""), `A rule for this ${words(s.principal_kind ?? "")}`];
+        case "bound_rule":
+            return [bdi(s.principal ?? ""), "A rule for this user, which counts only while they are a member of the galaxy" + (s.asleep ? ". They are not a member now, so it gives nothing." : "")];
+        case "galaxy_role":
+            return [count(s.holders ?? 0, "user", "users"), h("span", null, "Their role in the galaxy is ", bdi(s.galaxy_role ?? ""))];
+        case "group":
+            return [bdi(s.group ?? ""), h("span", null, "This group has the role ", bdi(s.galaxy_role ?? ""), " in the galaxy")];
+        case "visibility":
+            return s.visibility === "public" ? ["Everybody", "The space is public"] : ["Everyone with an account", "The space is open to all users"];
+        default:
+            return [];
+    }
+}
 function sameRule(a, b) {
     return a.principal_kind === b.principal_kind && a.principal === b.principal;
 }
-function ruleActions(id, rule, roles, lacks, ask, message) {
+function ruleActions(id, source, roles, lacks, ask, message) {
+    const rule = { principal_kind: source.principal_kind ?? "", principal: source.principal ?? "", role: source.space_role ?? "" };
+    const bound = source.source === "bound_rule";
     const label = visible(cut(rule.principal, 60));
     if (roles.some((role) => role.name === rule.role && lacks(role).length > 0)) {
         return h("span", { class: "help" }, "This role holds more than you do, so you cannot change the rule.");
@@ -2823,8 +2852,10 @@ function ruleActions(id, rule, roles, lacks, ask, message) {
     };
     const change = on(h("button", { type: "button", "aria-label": "Change the role of " + label }, "Change the role"), { click: open });
     setAria(change, "aria-expanded", "false");
-    return h("div", null, h("div", { class: "actions" }, roles.length === 0 ? null : change, on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
-        click: () => ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) })),
+    return h("div", null, h("div", { class: "actions" }, roles.length === 0 || bound ? null : change, on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
+        click: () => ask((now) => bound
+            ? { visibility: now.visibility, rules: now.rules, end_bound: [{ principal_kind: rule.principal_kind, principal: rule.principal }] }
+            : { visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) }),
     })), place);
 }
 function reviewButton(text, label, picker, message, give) {
@@ -2855,7 +2886,9 @@ function ruleForm(roles, lacks, ask, message) {
             principal,
             role,
         };
-        ask((now) => ({ visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] }));
+        ask((now) => now.galaxy_bound?.some((r) => sameRule(r, rule))
+            ? "This user has a rule that counts while they are a member of the galaxy. Take that rule away first."
+            : { visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] });
     };
     return h("details", null, h("summary", null, "Give a user or a group a role"), h("p", null, "The change is agreed to on a page of the Hub, with your password and the name of the space typed."), h("div", { class: "field" }, h("label", null, "Name ", who)), h("div", { class: "field" }, h("label", null, group, " It is a group")), picker.element, h("p", null, reviewButton("Review the rule", "Review the rule", picker, message, give)));
 }
@@ -3501,11 +3534,31 @@ async function galaxySpaces(mine, body, galaxy, path) {
     const creates = within(galaxy, "galaxy.spaces.create");
     const gives = within(galaxy, "galaxy.spaces.transfer");
     const { spaces } = galaxy.counts;
-    const forms = h("div", null, creates ? h("p", null, command("openseat deploy --galaxy"), " makes a new space in it.") : null, gives ? h("p", null, command("openseat spaces withdraw"), " takes back an offer. The events of the galaxy say which offers were made.") : null, creates ? moveForm(galaxy.name, at) : null, may("server.galaxies.manage") ? limitsForm(galaxy, at) : null);
+    const made = h("div", { "aria-busy": gives && "true" });
+    if (gives) {
+        void offersMade(mine, made, path);
+    }
+    const forms = h("div", null, creates ? h("p", null, command("openseat deploy --galaxy"), " makes a new space in it.") : null, made, creates ? moveForm(galaxy.name, at) : null, may("server.galaxies.manage") ? limitsForm(galaxy, at) : null);
     await pagedScreen(mine, body, "Spaces", path + "/spaces", () => forms, (rows, place) => h("div", null, h("p", null, `The galaxy has ${spaces} of at most ${count(galaxy.bounds.max_spaces, "space", "spaces")}. You see those you may open.`), rows.length === 0
         ? emptyState(spaces === 0 ? "The galaxy has no spaces." : "You may open none of the galaxy's spaces.", spaces > 0 ? "Ask an owner of the galaxy for access." : creates ? "Make one with the command below, or move one of yours in." : "A member who may create spaces makes the first one.")
         :
             spacesList(rows, gives ? (space) => (can(space, "space.delete") ? offerButton(space.name, place) : null) : undefined)), at);
+}
+async function offersMade(mine, place, path) {
+    try {
+        const offers = await call("/api/v1/" + path + "/offers");
+        if (!stale(mine) && offers.length > 0) {
+            mount(place, h("h3", null, "Spaces offered to a person"), h("ul", { class: "card" }, ...offers.map((offer) => h("li", { class: "li offer" }, h("div", { class: "x" }, h("span", { class: "nm" }, bdi(offer.space)), h("span", { class: "mt" }, "Offered to ", bdi(offer.to_user), " by ", bdi(offer.by_user), " until " + whenShort(offer.expires_at)))))), h("p", null, command("openseat spaces withdraw"), " takes back an offer."));
+        }
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            stopped(place, e);
+        }
+    }
+    finally {
+        place.removeAttribute("aria-busy");
+    }
 }
 function offerButton(space, place) {
     const title = "Offer " + visible(cut(space, 60)) + " to a person";
@@ -3632,7 +3685,7 @@ function volumeCard(volume) {
     ];
     return h("section", { class: "card panel volume", "aria-label": "Volume " + visible(volume.name) }, h("div", { class: "actions" }, h("h3", null, bdi(volume.name)), stateMark(state)), ...said.map((words) => h("p", null, words)), ...warned.map(([kind, words]) => (words === null ? null : h("p", { class: kind }, words))), h("dl", null, ...fact("In use", used === null ? (measured ? "Unknown" + measured : `Not measured yet; the quota is ${size(volume.quota)}`) : `${size(used)} of ${size(volume.quota)}${measured}`), ...fact("Quota", volume.method === "hard" ? "Enforced: a write above it fails." : volume.method === "measured" ? "Not enforced: the Hub only measures now and then, and a space can write more." : "Kept in a way this page does not know."), ...fact("Writers", volume.shared_writers ? "Several spaces at once" : "One space at a time"), ...fact("Backend", bdi(volume.kind + (volume.backend ? ", " + volume.backend : ""))), ...fact("Used by", volume.mounts.length === 0
         ? "No space uses it."
-        : h("ul", null, ...volume.mounts.map((m) => h("li", null, bdi(m.space), m.read_only ? " only reads it at " : " writes to it at ", h("code", null, visible(m.path))))))));
+        : h("ul", null, ...volume.mounts.map((m) => h("li", null, bdi(m.space), " ", mountWords(m)))))));
 }
 function size(bytes) {
     const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -4402,7 +4455,65 @@ async function eventsScreen(mine, body, path = "events", title = "Event log", wh
     await load(true);
 }
 function eventText(e) {
-    return [e.kind, e.actor ?? "", e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+    return [e.kind, eventWords(e) ?? "", e.actor ?? "", e.space ?? "", e.reason ?? "", JSON.stringify(e.detail ?? null)].join(" ");
+}
+function eventWords(e) {
+    const d = (e.detail ?? {});
+    const by = e.actor ?? "The Hub";
+    const galaxy = d.galaxy ?? "";
+    const volume = "the volume " + (d.volume?.name ?? "");
+    const was = d.role_old?.name ?? d.role_old?.key;
+    const is = d.role_new?.name ?? d.role_new?.key;
+    switch (e.kind) {
+        case "galaxy.created":
+            return `${by} created the galaxy ${galaxy}, with ${d.owner} as its owner.`;
+        case "galaxy.updated":
+            return `${by} changed the title or the description of ${galaxy}.`;
+        case "galaxy.bounds_changed":
+            return `${by} changed the limits of ${galaxy}.`;
+        case "galaxy.deleted":
+            return `${by} deleted the galaxy ${galaxy}.`;
+        case "galaxy.ownerless":
+            return `${galaxy} has no owner now: ${d.user} was the last one.`;
+        case "galaxy.member_changed":
+            return is === undefined ? `${by} removed ${d.name} from ${galaxy}.` : was === undefined ? `${by} made ${d.name} a member of ${galaxy}, with the role ${is}.` : `${by} changed the role of ${d.name} in ${galaxy} from ${was} to ${is}.`;
+        case "volume.created":
+            return `${by} made ${volume}.`;
+        case "volume.create_failed":
+            return `It was not possible to make ${volume}.`;
+        case "volume.resized":
+            return `${by} changed ${volume}. Its quota is ${size(d.quota ?? 0)}.`;
+        case "volume.deleted":
+            return `${by} deleted ${volume}.`;
+        case "volume.restored":
+            return `${by} brought back ${volume}.`;
+        case "volume.removed":
+            return `The files of ${volume} are gone for good.`;
+        case "volume.removal_delayed":
+            return `The files of ${volume} could not be removed yet.`;
+        case "volume.over_quota":
+            return `What ${volume} holds is over its quota, or could not be measured.`;
+        case "volume.mounted":
+            return `${by} connected ${volume} to the space ${d.space}.`;
+        case "volume.unmounted":
+            return `${by} disconnected ${volume} from the space ${d.space}.`;
+        case "space.offered":
+            return `${by} offered the space to a person.`;
+        case "space.offer_ended":
+            return `The offer of the space ended: ${words(d.reason ?? "")}.`;
+        case "space.owner_changed":
+            return d.to?.name ? `${by} moved the space into the galaxy ${d.to.name}.` : d.from?.name ? `${by} owns the space now. It was in the galaxy ${d.from.name}.` : null;
+        default:
+            return null;
+    }
+}
+function eventDetail(e) {
+    if (e.detail === null || e.detail === undefined) {
+        return "";
+    }
+    const raw = h("code", null, visible(cut(JSON.stringify(e.detail), 300)));
+    const said = eventWords(e);
+    return said === null ? raw : h("div", null, visible(cut(said, 300)), h("details", null, h("summary", null, "Details"), raw));
 }
 function eventsTable(rows) {
     return table(["When", "Event", "Space", "By", "Reason", "Detail"], rows.map((e) => [
@@ -4411,7 +4522,7 @@ function eventsTable(rows) {
         e.space === null || e.space === undefined ? (e.space_gone === true ? "A space since deleted" : "") : bdi(e.space),
         e.actor === null || e.actor === undefined ? "The Hub" : bdi(e.actor),
         e.reason === null || e.reason === undefined ? "" : bdi(e.reason),
-        e.detail === null || e.detail === undefined ? "" : h("code", null, visible(cut(JSON.stringify(e.detail), 300))),
+        eventDetail(e),
     ]), true);
 }
 async function statusScreen(mine, body) {
