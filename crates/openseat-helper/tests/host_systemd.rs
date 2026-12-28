@@ -11,7 +11,7 @@
 //! and talks to systemd over the system bus exactly as the installed one
 //! does. Units are real transient units.
 
-use openseat_helper::files::Owner;
+use openseat_helper::files::{self, Owner};
 use openseat_helper::host::{self, Accounts};
 use openseat_helper::log::{Log, Record};
 use openseat_helper::probe;
@@ -2055,6 +2055,87 @@ fn a_volume_bind_swapped_before_the_start_is_refused() {
     assert!(
         stopped > 0,
         "systemd never mounted the link's directory; the race did not happen here:\n{log}"
+    );
+}
+
+/// The helper opens the directories of volumes in its own unit, whose
+/// settings take some calls away (`RestrictSUIDSGID=yes`: `openat2`). This
+/// test runs itself in a unit with the settings of the packaged one that
+/// concern calls, capabilities and `/proc`.
+#[test]
+fn the_directories_of_volumes_open_in_the_helpers_unit() {
+    const PLACE: &str = "OPENSEAT_TEST_OPEN_IN";
+    if let Some(place) = std::env::var_os(PLACE) {
+        let root = files::open_root(Path::new(&place)).unwrap();
+        assert_eq!(
+            rustix::fs::openat2(
+                &root,
+                "volume",
+                rustix::fs::OFlags::PATH,
+                rustix::fs::Mode::empty(),
+                rustix::fs::ResolveFlags::empty(),
+            )
+            .unwrap_err(),
+            rustix::io::Errno::NOSYS,
+            "this unit is not like the helper's"
+        );
+        let dir = files::open_dir_here(&root, "volume".as_ref())
+            .unwrap()
+            .unwrap();
+        assert!(!files::is_empty(&dir).unwrap());
+        assert!(
+            files::open_dir_here(files::open_root(Path::new("/")).unwrap(), "proc".as_ref())
+                .unwrap()
+                .is_none()
+        );
+        return;
+    }
+    if !should_run() {
+        return;
+    }
+    let packaged = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/openseat-helper.service"
+    );
+    let packaged = std::fs::read_to_string(packaged).unwrap();
+    let settings: Vec<String> = packaged
+        .lines()
+        .filter(|line| {
+            [
+                "Restrict",
+                "SystemCall",
+                "ProtectKernel",
+                "ProtectProc",
+                "ProcSubset",
+                "CapabilityBoundingSet",
+                "NoNewPrivileges",
+            ]
+            .iter()
+            .any(|start| line.starts_with(start))
+        })
+        .map(|line| format!("--property={line}"))
+        .collect();
+    assert!(settings.iter().any(|s| s.ends_with("RestrictSUIDSGID=yes")));
+    let place = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(place.path().join("volume/inside")).unwrap();
+    let output = std::process::Command::new("systemd-run")
+        .args(["--quiet", "--wait", "--pipe", "--collect"])
+        .args(&settings)
+        .arg(format!("--setenv={PLACE}={}", place.path().display()))
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "the_directories_of_volumes_open_in_the_helpers_unit",
+            "--nocapture",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("systemd-run");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

@@ -9664,7 +9664,9 @@ fn quota_tools(dir: &Path, data: &Path) -> QuotaTools {
         )
     };
     // The project of a directory is in `project-<key>`, with `-` behind it
-    // when it has not the flag. `chattr-late` makes a file right before a
+    // when it has not the flag. No directory gets a project whose limit of
+    // files is reached, as on ext4; `chattr-taken` lets another file take the
+    // last one, once. `chattr-late` makes a file right before a
     // project is given, `chattr-slow` waits there, `chattr-shares` lets another file count for it from
     // then on, `chattr-once` does so once, and `chattr-dies` ends all right
     // after it.
@@ -9675,7 +9677,10 @@ fn quota_tools(dir: &Path, data: &Path) -> QuotaTools {
 case $3 in
 +P) flag=
     [ ! -e $T/chattr-slow ] || sleep 12
-    [ ! -e $T/chattr-late ] || echo x > late ;;
+    [ ! -e $T/chattr-late ] || echo x > late
+    [ ! -e $T/chattr-taken ] || { rm $T/chattr-taken; echo 1 > $T/extra-$2; }
+    $T/repquota -P -n -v -p -O csv /dev/vda | awk -F, -v p="#$2" '
+        $1 == p && $10 > 0 && $8 + 1 > $10 { exit 1 }' || exit 1 ;;
 -P) flag=-
     [ ! -e $T/undo-fails ] || exit 1 ;;
 *) exit 9 ;;
@@ -9706,11 +9711,14 @@ for name in "$@"; do
 done
 "##),
     );
+    // `setquota-taken` lets another file count for the project, once, as soon
+    // as it has a limit.
     write_program(
         &tools.setquota,
         &(head("setquota")
             + r##"echo "$@" >> $T/limits
 echo "#$2,ok,ok,0,$3,$4,0,0,$5,$6,0" > $T/limit-$2
+[ ! -e $T/setquota-taken ] || { rm $T/setquota-taken; echo 1 > $T/extra-$2; }
 "##),
     );
     // Each directory in `volumes`, whatever its name, counts for the
@@ -10123,6 +10131,7 @@ fn the_project_of_another_volume_is_neither_limited_nor_given() {
     std::fs::remove_dir(&twin).unwrap();
 
     // Its project is changed after the helper read it.
+    std::fs::remove_file(project_file(tools.path(), &dir)).unwrap();
     world.done(quota_of(id, 1 << 30));
     let before = limits_of(tools.path());
     let project = project_file(tools.path(), &dir);
@@ -10236,7 +10245,7 @@ fn no_podman_directory_stops_the_quotas_of_others() {
     // Very many, and more than there is time for.
     for (scanned, scan, word) in [
         (50, Duration::from_secs(3), "50 names or more"),
-        (4096, Duration::from_millis(1), "took too long"),
+        (4096, Duration::ZERO, "took too long"),
     ] {
         let tools = tempfile::tempdir().unwrap();
         let world = quota_world_with(tools.path(), |policy| {
@@ -10298,6 +10307,361 @@ fn a_program_that_hangs_leaves_time_to_undo() {
     assert!(took < Duration::from_secs(8), "{took:?}");
     assert_eq!(project_of(tools.path(), &dir), None);
     assert!(!is_limited(tools.path(), 500_000));
+}
+
+/// A project that something else gets after the step looked and before the
+/// volume has it: it keeps the limit it had, and the volume gets the next.
+#[test]
+fn a_project_taken_at_the_last_moment_keeps_its_limit() {
+    for when in ["setquota-taken", "chattr-taken"] {
+        for systemd in [false, true] {
+            for had in ["0,0,0,0,0,0,0,0", "0,0,5000,0,0,0,2000,0"] {
+                let what = format!("{when} {systemd} {had}");
+                let tools = tempfile::tempdir().unwrap();
+                let world = quota_world(tools.path());
+                let limit = tools.path().join("limit-500000");
+                std::fs::write(&limit, format!("#500000,ok,ok,{had}\n")).unwrap();
+                std::fs::write(tools.path().join(when), b"").unwrap();
+                if systemd {
+                    let made = world.done(create(VolumeId::new(), true));
+                    assert!(
+                        matches!(
+                            made,
+                            Reply::Volume {
+                                project_id: Some(500_001),
+                                ..
+                            }
+                        ),
+                        "{what}: {made:?}"
+                    );
+                } else {
+                    let id = VolumeId::new();
+                    let dir = podman_volume(&world, id);
+                    assert_eq!(world.done(quota_of(id, 1)), Reply::Done, "{what}");
+                    assert_eq!(project_of(tools.path(), &dir).unwrap(), "500001", "{what}");
+                }
+                let now = std::fs::read_to_string(&limit).unwrap();
+                assert_eq!(now, format!("#500000,ok,ok,{had}\n"), "{what}");
+            }
+        }
+    }
+}
+
+/// A limit that no step sets is an administrator's, or was lost. The answer
+/// says so, and the limit stays as it is.
+#[test]
+fn a_limit_changed_outside_the_helper_is_told_and_not_changed() {
+    let tools = tempfile::tempdir().unwrap();
+    let world = quota_world(tools.path());
+    let id = VolumeId::new();
+    let dir = podman_volume(&world, id);
+    world.done(quota_of(id, 1 << 30));
+    let limit = tools.path().join("limit-500000");
+    for with_files in [true, false] {
+        if with_files {
+            std::fs::write(dir.join("file"), b"x").unwrap();
+            std::fs::write(tools.path().join("extra-500000"), "1").unwrap();
+        } else {
+            std::fs::remove_file(dir.join("file")).unwrap();
+            std::fs::remove_file(tools.path().join("extra-500000")).unwrap();
+        }
+        for (blocks, inodes) in [(0, 0), (977, 500), (0, 500), (977, 1), (977, 0), (0, 1023)] {
+            let line = format!("#500000,ok,ok,0,0,{blocks},0,0,0,{inodes},0\n");
+            std::fs::write(&limit, &line).unwrap();
+            let Outcome::Error { code, message } = world.call(quota_of(id, 1 << 30)) else {
+                panic!("{blocks} {inodes}: the limit was changed");
+            };
+            assert_eq!(code, HelperErrorCode::VolumeQuotaUnavailable, "{message}");
+            for word in ["project 500000", "outside the helper", "setquota"] {
+                assert!(message.contains(word), "{blocks} {inodes}: {message}");
+            }
+            assert_eq!(std::fs::read_to_string(&limit).unwrap(), line);
+        }
+    }
+}
+
+/// The other `podman` entry of [`two_entries`], and its user.
+const OTHER: &str = "elsewhere";
+const OTHER_RUNTIME: u32 = 60_011;
+
+/// [`quota_world`] with two `podman` entries of different users.
+fn two_entries(tools: &Path, change: impl FnOnce(&mut Policy)) -> World {
+    quota_world_with(tools, |policy| {
+        let mut other = policy.podman_backends[0].clone();
+        other.name = OTHER.into();
+        other.runtime_user = "openseat-other".into();
+        policy.podman_backends.push(other);
+        for (file, line) in [
+            (
+                &policy.passwd,
+                format!("openseat-other:x:{OTHER_RUNTIME}:{OTHER_RUNTIME}::/:/bin/sh\n"),
+            ),
+            (&policy.subgid, "openseat-other:2000000:65536\n".to_owned()),
+        ] {
+            let text = std::fs::read_to_string(file).unwrap() + &line;
+            std::fs::write(file, text).unwrap();
+        }
+        change(policy);
+    })
+}
+
+/// Makes the directory of a volume of [`OTHER`].
+fn other_volume(world: &World, id: VolumeId) -> PathBuf {
+    let around = world.data.join("volumes/podman").join(OTHER);
+    let dir = around.join(id.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    chown(
+        &around,
+        Owner {
+            uid: OTHER_RUNTIME,
+            gid: OTHER_RUNTIME,
+        },
+    );
+    chmod(&around, 0o700);
+    chown(
+        &dir,
+        Owner {
+            uid: OTHER_RUNTIME,
+            gid: 2_060_999,
+        },
+    );
+    chmod(&dir, 0o2770);
+    dir
+}
+
+fn quota_in(backend: &str, volume_id: VolumeId, quota_bytes: u64) -> Operation {
+    Operation::VolumeQuota {
+        backend: backend.into(),
+        volume_id,
+        quota_bytes,
+    }
+}
+
+/// Names of volumes, more than the helper looks at in [`two_entries`]' tests.
+fn crowd(around: &Path) {
+    for _ in 0..80 {
+        std::fs::create_dir(around.join(VolumeId::new().to_string())).unwrap();
+    }
+}
+
+/// The user of one entry cannot have the limit of another entry's volume
+/// changed: with a borrowed project, and more names than are looked at.
+/// Each entry in turn, for the order in which they are read is any.
+#[test]
+fn a_crowded_entry_hides_no_volume_of_another() {
+    for (own, other) in [("containers", OTHER), (OTHER, "containers")] {
+        let tools = tempfile::tempdir().unwrap();
+        let world = two_entries(tools.path(), |policy| policy.volume_limits.scanned = 50);
+        let (id, victim) = (VolumeId::new(), VolumeId::new());
+        let (dir, _) = match own {
+            OTHER => (other_volume(&world, id), podman_volume(&world, victim)),
+            _ => (podman_volume(&world, id), other_volume(&world, victim)),
+        };
+        world.done(quota_in(other, victim, 1 << 30));
+        world.done(quota_in(own, id, 1));
+        crowd(around_of(&dir));
+        // Its own project: what is in its own directory stops nothing.
+        assert_eq!(world.done(quota_in(own, id, 1 << 20)), Reply::Done);
+        let before = limits_of(tools.path());
+        std::fs::write(project_file(tools.path(), &dir), "500000\n").unwrap();
+        world.refused(
+            quota_in(own, id, 1 << 40),
+            HelperErrorCode::Refused,
+            "not its own",
+        );
+        assert_eq!(limits_of(tools.path()), before);
+    }
+}
+
+/// What could not all be read may have the project: no quota is changed
+/// then. A new one is given all the same.
+#[test]
+fn no_quota_is_changed_when_another_entry_cannot_be_read() {
+    for what in ["names", "time", "project"] {
+        let tools = tempfile::tempdir().unwrap();
+        let world = two_entries(tools.path(), |policy| match what {
+            "names" => policy.volume_limits.scanned = 50,
+            "time" => policy.volume_limits.scan = Duration::ZERO,
+            _ => {}
+        });
+        let id = VolumeId::new();
+        podman_volume(&world, id);
+        let bad = other_volume(&world, VolumeId::new());
+        let word = match what {
+            "names" => {
+                crowd(around_of(&bad));
+                "50 names or more"
+            }
+            "time" => "took too long",
+            _ => {
+                std::fs::write(project_file(tools.path(), &bad), "x y\n").unwrap();
+                "does not tell the project id"
+            }
+        };
+        assert_eq!(world.done(quota_of(id, 1)), Reply::Done, "{what}");
+        let before = limits_of(tools.path());
+        world.refused(
+            quota_of(id, 1 << 30),
+            HelperErrorCode::VolumeQuotaUnavailable,
+            "another `podman` backend could not all be read",
+        );
+        assert_eq!(limits_of(tools.path()), before, "{what}");
+        let said = world.events(Event::Failed);
+        assert!(
+            said.iter()
+                .any(|r| r.message.contains(word) && r.message.contains(OTHER)),
+            "{what}: {said:?}"
+        );
+    }
+}
+
+/// Runs the test `name` again in a process of its own, with `wrapper` before
+/// it, and lets it do what the test does with [`AGAIN`] set.
+fn run_again(name: &str, wrapper: &[&str]) {
+    let own = std::env::current_exe().unwrap();
+    let mut words: Vec<&std::ffi::OsStr> = wrapper.iter().map(std::ffi::OsStr::new).collect();
+    words.push(own.as_os_str());
+    let output = std::process::Command::new(words[0])
+        .args(&words[1..])
+        .args(["--exact", name, "--nocapture"])
+        .env(AGAIN, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const AGAIN: &str = "OPENSEAT_TEST_AGAIN";
+
+/// The helper's unit has `RestrictSUIDSGID=yes`, with which systemd answers
+/// `openat2` with ENOSYS. The quotas of both kinds work all the same.
+#[test]
+fn quotas_need_no_openat2() {
+    if std::env::var_os(AGAIN).is_none() {
+        return run_again("quotas_need_no_openat2", &[]);
+    }
+    let arch = std::env::consts::ARCH.try_into().unwrap();
+    let filter = seccompiler::SeccompFilter::new(
+        // `openat2`, the same number everywhere.
+        [(437, Vec::new())].into_iter().collect(),
+        seccompiler::SeccompAction::Allow,
+        seccompiler::SeccompAction::Errno(38),
+        arch,
+    )
+    .unwrap();
+    let program: seccompiler::BpfProgram = filter.try_into().unwrap();
+    seccompiler::apply_filter(&program).unwrap();
+    assert_eq!(
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            "/",
+            rustix::fs::OFlags::PATH,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::empty(),
+        )
+        .unwrap_err(),
+        rustix::io::Errno::NOSYS
+    );
+    let tools = tempfile::tempdir().unwrap();
+    let world = two_entries(tools.path(), |_| {});
+    let id = VolumeId::new();
+    let dir = podman_volume(&world, id);
+    std::fs::write(
+        project_file(tools.path(), &other_volume(&world, VolumeId::new())),
+        "500000\n",
+    )
+    .unwrap();
+    assert_eq!(world.done(quota_of(id, 1)), Reply::Done);
+    assert_eq!(project_of(tools.path(), &dir).unwrap(), "500001");
+    assert_eq!(world.done(quota_of(id, 1 << 30)), Reply::Done);
+    assert!(matches!(
+        world.done(create(VolumeId::new(), true)),
+        Reply::Volume {
+            project_id: Some(500_002),
+            ..
+        }
+    ));
+    assert_eq!(world.events(Event::Failed), []);
+}
+
+/// Only `storage.volumes_dir` itself may be a mount. The answer names one
+/// beneath it; a mount in the place of a volume is no volume. One of
+/// another entry stops nothing.
+#[test]
+fn a_mount_beneath_the_directory_of_volumes_is_named() {
+    if std::env::var_os(AGAIN).is_none() {
+        // In a mount namespace of its own, so that the machine's stay.
+        let wrapper = ["/usr/bin/unshare", "--mount", "--propagation", "private"];
+        let status = std::process::Command::new(wrapper[0])
+            .args(&wrapper[1..])
+            .arg("/bin/true")
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            eprintln!("SKIPPED: this host gives the test no mount namespace of its own");
+            return;
+        }
+        return run_again(
+            "a_mount_beneath_the_directory_of_volumes_is_named",
+            &wrapper,
+        );
+    }
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let status = std::process::Command::new(program).args(args).status();
+        assert!(status.unwrap().success(), "{program} {args:?}");
+    };
+    let tools = tempfile::tempdir().unwrap();
+    let world = two_entries(tools.path(), |_| {});
+    let id = VolumeId::new();
+    let dir = podman_volume(&world, id);
+    let other = other_volume(&world, VolumeId::new());
+    world.done(quota_of(id, 1));
+    let podman = world.data.join("volumes/podman");
+    // The same directory on itself: the same file system, another mount.
+    for (place, name) in [
+        (podman.clone(), Some("podman")),
+        (podman.join("containers"), Some("podman/containers")),
+        (dir.clone(), None),
+    ] {
+        run(
+            "mount",
+            &["--bind".as_ref(), place.as_ref(), place.as_ref()],
+        );
+        let before = limits_of(tools.path());
+        match (world.call(quota_of(id, 1 << 30)), name) {
+            (Outcome::Error { code, message }, Some(name)) => {
+                assert_eq!(code, HelperErrorCode::VolumeQuotaUnavailable, "{message}");
+                assert!(message.contains(&format!("`{name}`")), "{message}");
+                assert!(message.contains("mount"), "{message}");
+            }
+            (Outcome::Error { code, message }, None) => {
+                assert_eq!(code, HelperErrorCode::VolumeUnknown, "{message}");
+            }
+            other => panic!("{name:?}: {other:?}"),
+        }
+        assert_eq!(limits_of(tools.path()), before);
+        assert!(matches!(
+            world.call(create(VolumeId::new(), false)),
+            Outcome::Ok { .. }
+        ));
+        run("umount", &[place.as_ref()]);
+    }
+    // Others' mounts: of the whole entry, and of one volume.
+    for place in [around_of(&other), &other] {
+        run(
+            "mount",
+            &["-t", "tmpfs", "none"]
+                .map(AsRef::as_ref)
+                .into_iter()
+                .chain([place.as_ref()])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(world.done(quota_of(id, 1 << 30)), Reply::Done);
+        run("umount", &[place.as_ref()]);
+    }
 }
 
 /// A file system of the runtime user that answers nothing: whoever looks
