@@ -12,7 +12,7 @@ use openseat_dispatch::SystemClock;
 use openseat_exec::fake::FakeBackend;
 use openseat_exec::set::KindBackend;
 use openseat_store::conformance;
-use openseat_store::model::{Principal as Member, Space, Volume};
+use openseat_store::model::{Principal as Member, Space, Volume, VolumeState, VolumeStep};
 use openseat_store::repo::{
     BackendRepo, DeploymentRepo, EventRepo, GalaxyRepo, ReviewRepo, SpaceRepo, VolumeRepo,
 };
@@ -419,6 +419,55 @@ async fn a_review_of_a_volume_makes_nothing_after_a_change() {
     assert_eq!(same.quota_bytes, 55 * 1024 * 1024);
 }
 
+/// Another volume, or another galaxy, that has the name now is not the one of
+/// the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_of_a_volume_is_of_the_one_it_showed() {
+    let hub = world().await;
+    let first = stored(&hub, "shared").await.unwrap();
+    let quota = update(json!({"quota": 60 * MIB}));
+    let resize = hub.prepared("gown", STALE, quota).await;
+    let end = hub
+        .prepared("gown", STALE, act("volume_delete", "shared"))
+        .await;
+    let onto = mount("board", "shared", at("/mnt/x", true));
+    let onto = hub.prepared("gown", STALE, onto).await;
+    // Its time is over, and its files are gone.
+    let (store, now) = (&hub.app.store, hub.app.now());
+    let gone = store.delete_volume(first.id, first.revision, now - 1, now);
+    gone.await.unwrap();
+    for (from, step) in [
+        (VolumeState::Deleting, VolumeStep::Remove),
+        (VolumeState::Removing, VolumeStep::Removed),
+    ] {
+        store.step_volume(first.id, from, step, now).await.unwrap();
+    }
+    volume(&hub, "shared").await;
+    let second = stored(&hub, "shared").await.unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(
+        second.revision, first.revision,
+        "the revision tells nothing"
+    );
+    refused_as(&hub, &resize, "shared", CHANGED, "another volume").await;
+    refused_as(&hub, &end, "shared", CHANGED, "another volume").await;
+    refused_as(&hub, &onto, "board", CHANGED, "another volume").await;
+    assert_eq!(stored(&hub, "shared").await, Some(second));
+
+    let mut new = create(body_of("new"));
+    new["changes"][0]["galaxy"] = json!("finance");
+    let review = hub.prepared("adm2", MINUTE, new).await;
+    let finance = async || store.galaxy_by_name("finance").await.unwrap().unwrap();
+    let old = finance().await;
+    let path = "/api/v1/galaxies/finance";
+    let done = hub.change("adm2", "DELETE", path, old.revision, None).await;
+    assert!(done.status.is_success(), "{}", done.message());
+    hub.galaxy("finance", "adm2").await;
+    refused_as(&hub, &review, "new", CHANGED, "another galaxy").await;
+    let made = store.volumes_of(finance().await.id).await.unwrap();
+    assert!(made.is_empty(), "{made:?}");
+}
+
 /// The page of a mount says who else has the volume and what the space may
 /// do with it, and asks for the name of the space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -579,12 +628,7 @@ async fn a_mount_that_asks_for_no_proof_still_needs_the_fresh_sign_in() {
     let token = hub.dashboard("adm", STALE).await;
     let old = hub.app.auth.authenticate_bearer(&token, None).await;
     let old = old.unwrap().dashboard.unwrap().session;
-    let perform = async |review: &Prepared, lapsed: bool| {
-        let row = hub.app.store.review(&review.id).await.unwrap();
-        let mut row = row.unwrap();
-        if lapsed {
-            row.session_id = old;
-        }
+    let perform_row = async |review: &Prepared, row: openseat_store::model::Review| {
         let ctx = Ctx {
             request_id: "test-request".to_owned(),
             client: HERE,
@@ -595,6 +639,14 @@ async fn a_mount_that_asks_for_no_proof_still_needs_the_fresh_sign_in() {
         let strength = |_: &[reviews::Stored]| Strength::Confirm;
         reviews::perform_at(&hub.app, person, ctx, &row, None, strength).await
     };
+    let perform = async |review: &Prepared, lapsed: bool| {
+        let row = hub.app.store.review(&review.id).await.unwrap();
+        let mut row = row.unwrap();
+        if lapsed {
+            row.session_id = old;
+        }
+        perform_row(review, row).await
+    };
     let id = stored(&hub, "shared").await.unwrap().id;
     let mounts = async || hub.app.store.mounts_of_volume(id).await.unwrap().len();
     for (mount_of, before) in [(at("/mnt/x", true), 0), (Value::Null, 1)] {
@@ -602,6 +654,12 @@ async fn a_mount_that_asks_for_no_proof_still_needs_the_fresh_sign_in() {
         let review = hub.prepared("adm", MINUTE, body).await;
         let refused = perform(&review, true).await.unwrap_err();
         assert_eq!(refused.error.code.as_str(), "auth.fresh_signin_required");
+        assert_eq!(mounts().await, before, "nothing is made");
+        // Nor for a space that is not as the page showed it.
+        let mut as_shown = hub.app.store.review(&review.id).await.unwrap().unwrap();
+        as_shown.space_revision -= 1;
+        let refused = perform_row(&review, as_shown).await.unwrap_err();
+        assert_eq!(refused.error.code.as_str(), CHANGED);
         assert_eq!(mounts().await, before, "nothing is made");
         perform(&review, false).await.unwrap();
         assert_eq!(mounts().await, 1 - before);
