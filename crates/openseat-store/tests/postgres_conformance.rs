@@ -457,6 +457,10 @@ cases! {
         conformance::volumes::a_mount_that_ends_leaves_its_former_user,
     volumes_a_former_user_is_forgotten_once =>
         conformance::volumes::a_former_user_is_forgotten_once,
+    volumes_a_former_writer_keeps_the_next_one_out =>
+        conformance::volumes::a_former_writer_keeps_the_next_one_out,
+    volumes_every_mount_of_a_space_leaves_its_row =>
+        conformance::volumes::every_mount_of_a_space_leaves_its_row,
     volumes_a_hard_quota_is_never_over =>
         conformance::volumes::a_hard_quota_is_never_over,
     races_sharing_turned_off_under_a_second_writer =>

@@ -356,6 +356,9 @@ impl VolumeRepo for PgStore {
                 volume: &volume,
                 of_space: &of_space,
                 of_volume: &mounts_in(tx, MOUNTS_OF_VOLUME, &volume.id.to_string()).await?,
+                former: &tx
+                    .all(sql(FORMER_USERS).bind(volume.id.to_string()), former_from)
+                    .await?,
             }
             .refuse(mount, space_revision)?;
             if !new {

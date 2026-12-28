@@ -1144,6 +1144,9 @@ pub(crate) struct MountFacts<'a> {
     pub volume: &'a Volume,
     pub of_space: &'a [VolumeMountRow],
     pub of_volume: &'a [VolumeMountRow],
+    /// Who may still have the volume by a mount that ended, read after the
+    /// mounts: a mount that ends between the two reads is in one of them.
+    pub former: &'a [FormerUser],
 }
 
 impl MountFacts<'_> {
@@ -1179,7 +1182,11 @@ impl MountFacts<'_> {
             VolumeState::OverQuota if !new_writer => {}
             _ => return Err(StoreError::Conflict),
         }
-        if new_writer && !self.volume.shared_writers && self.of_volume.iter().any(|m| !m.read_only)
+        let former_writer = |row: &FormerUser| row.wrote && row.space_id != mount.space_id;
+        if new_writer
+            && !self.volume.shared_writers
+            && (self.of_volume.iter().any(|m| !m.read_only)
+                || self.former.iter().any(former_writer))
         {
             return Err(StoreError::WriterTaken);
         }

@@ -58,6 +58,9 @@ pub(crate) struct Ctx {
     pub next_hold: AtomicU64,
     /// Backend calls in flight.
     pub in_flight: AtomicUsize,
+    /// The adoptions under way: instances were listed and are not yet
+    /// counted with their spaces.
+    pub adopting: AtomicUsize,
     /// Set by `shutdown`.
     pub stopped: AtomicBool,
     /// Set while the node drains (stage 5, piece 5.2e1): nothing starts,
@@ -109,6 +112,7 @@ impl Ctx {
             holds: Mutex::new(HashMap::new()),
             next_hold: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
+            adopting: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             start_gate: std::sync::OnceLock::new(),

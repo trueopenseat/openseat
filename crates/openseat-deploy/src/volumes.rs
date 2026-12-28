@@ -64,14 +64,23 @@ const CLOCKS_APART: Duration = Duration::from_secs(60);
 
 /// How long the former mount of a space counts when the store cannot tell
 /// whether its units are gone: the space was deleted, with the places of its
-/// instances, or a node was declared gone, whose places are not counted any
-/// more. Such a node compares what it runs with its places every 60 seconds
-/// once it reaches the database, and an instance without a place drains for
-/// at most the space's `drain_timeout`, 30 minutes unless the space says
-/// another. Both, and as much again. A longer `drain_timeout`, and a node
-/// that stays cut off for longer, are not waited for: the second writer
-/// would have to wait for ever.
+/// instances; a node was declared gone, whose places are not counted any
+/// more; or a node came back and ends instances that have no place. A node
+/// compares what it runs with its places every 60 seconds, and an instance
+/// without a place drains for at most the space's `drain_timeout`, 30
+/// minutes unless the space says another. Both, and as much again. A longer
+/// `drain_timeout`, and a node that stays cut off for longer, are not waited
+/// for: the second writer would have to wait for ever.
 pub const FORMER_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// How long a former mount counts for a node that stopped and left its
+/// instances running, when it does not come back. After that it is for the
+/// administrator to have switched the host off.
+pub const LEFT_RUNNING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a look begins work on further volumes. It is more than two
+/// volumes take that run into [`VOLUME_LIMIT`], and less than three.
+const LOOK_LIMIT: Duration = Duration::from_secs(25 * 60);
 
 /// How long a look works on one volume before it goes on with the next. The
 /// work goes on without it.
@@ -173,6 +182,9 @@ pub(crate) struct Known {
     quotas: Mutex<HashMap<VolumeId, SetQuota>>,
     /// The volumes on which a task of a look works, which may outlast it.
     looking: Mutex<HashSet<VolumeId>>,
+    /// The volumes that kept a look waiting for [`VOLUME_LIMIT`]: the next
+    /// looks come to them last.
+    slow: Mutex<HashSet<VolumeId>>,
     /// The spaces whose mounts changed and whose units this node has not
     /// yet replaced, each with the number of its last change.
     changing: Mutex<HashMap<SpaceId, u64>>,
@@ -282,14 +294,56 @@ fn usable(volume: &Volume) -> Result<()> {
     Err(coded(code, format!("the volume `{}` {why}", volume.name)))
 }
 
-/// A member whose instances may run on although nothing counts them: it did
-/// not end them itself, and no process of its host took them over.
-fn may_run_on(member: &Member) -> bool {
-    matches!(member.state, MemberState::Gone | MemberState::Left)
-        && !matches!(
-            member.ended_why,
-            Some(EndedWhy::Succeeded | EndedWhy::Stopped)
-        )
+/// The member that may still run instances of which the store says nothing,
+/// why, and until when it is waited for: of several the one that is waited
+/// for longest. `me` is the member that asks, which knows what it runs.
+fn may_run_on<'a>(
+    members: &'a [Member],
+    me: &str,
+    now: Millis,
+) -> Option<(&'a Member, &'static str, Millis)> {
+    let after = |since: Millis, wait| since.saturating_add(millis(wait));
+    let found = members.iter().filter_map(|member| {
+        let of_its_name = || {
+            let others = members.iter().filter(|m| m.id != member.id);
+            others.filter(|m| m.name == member.name)
+        };
+        let (why, until) = match (member.state, member.ended_why) {
+            (MemberState::Gone, Some(EndedWhy::Succeeded))
+            | (MemberState::Left, Some(EndedWhy::Stopped)) => return None,
+            (MemberState::Gone, _) => (
+                "was declared gone",
+                after(member.ended_at.unwrap_or(now), FORMER_KEPT),
+            ),
+            (MemberState::Left, _) => {
+                let left = after(member.ended_at.unwrap_or(now), LEFT_RUNNING_KEPT);
+                // It came back, and was up for long enough.
+                let back = of_its_name()
+                    .filter(|later| later.created_at > member.created_at)
+                    .map(|later| (after(later.created_at, FORMER_KEPT), later.ended_at))
+                    .filter(|(known, ended)| ended.is_none_or(|ended| *known <= ended))
+                    .map(|(known, _)| known)
+                    .min();
+                (
+                    "stopped and left its instances running",
+                    back.map_or(left, |back| back.min(left)),
+                )
+            }
+            _ => {
+                if member.id.0 == me
+                    || !of_its_name().any(|earlier| earlier.created_at < member.created_at)
+                {
+                    return None;
+                }
+                (
+                    "started again and may still be ending instances of before",
+                    after(member.created_at, FORMER_KEPT),
+                )
+            }
+        };
+        (until > now).then_some((member, why, until))
+    });
+    found.max_by_key(|(_, _, until)| *until)
 }
 
 /// Whether the row of a volume says that another change came first.
@@ -1598,10 +1652,22 @@ impl<S: Store + 'static> Deployer<S> {
             .unit_of(volume, former, reads)
             .await?
             .map(|used| format!("{used} the volume `{}`", volume.name));
-        if used.is_none() && !store.forget_former_user(former).await? {
-            tracing::debug!(volume = %volume.id, "another mount of the space ended meanwhile");
+        if used.is_some() || store.forget_former_user(former).await? {
+            return Ok(used);
         }
-        Ok(used)
+        // Another node forgot it, or another mount of the space ended
+        // meanwhile and was not asked about.
+        let now = store.former_users(Some(volume.id)).await?;
+        let again =
+            |row: &&FormerUser| (row.space_id, row.wrote) == (former.space_id, former.wrote);
+        match now.iter().find(again) {
+            None => Ok(None),
+            Some(_) => Ok(Some(format!(
+                "{} gave the volume up again a moment ago, and may still use the volume `{}`",
+                self.former_name(volume, former.space_id).await?,
+                volume.name
+            ))),
+        }
     }
 
     /// The first unit of the space that may have the mount. With `reads` the
@@ -1616,15 +1682,10 @@ impl<S: Store + 'static> Deployer<S> {
         let store = &inner.store;
         let id = former.space_id;
         let space = store.space(id).await?;
-        // Its name is for the members of its galaxy only.
         let ours = space
             .as_ref()
             .is_some_and(|space| space.owner == Owner::Galaxy(volume.galaxy_id));
-        let name = match &space {
-            Some(space) if ours => format!("space `{}`", space.name),
-            Some(_) => "a space that left the galaxy".to_owned(),
-            None => "a space that was deleted".to_owned(),
-        };
+        let name = former_name(volume, space.as_ref());
         let used = |what: String| Ok(Some(format!("{what} may still use")));
 
         // This node. First whether it has the mounts of now: with places the
@@ -1633,6 +1694,14 @@ impl<S: Store + 'static> Deployer<S> {
         if !inner.numbering.load(Ordering::SeqCst) && self.changing_mounts(id).is_some() {
             return Ok(Some(format!(
                 "the change of the volumes of {name} is still under way, which had"
+            )));
+        }
+        // Before what it says it runs: an adoption under way ends when all of
+        // it is said.
+        if inner.dispatcher.may_run_unseen(id) {
+            return Ok(Some(format!(
+                "this node has not taken over all instances that ran before its start, and {name} \
+                 may still use"
             )));
         }
         let status = inner.dispatcher.status(id);
@@ -1653,23 +1722,28 @@ impl<S: Store + 'static> Deployer<S> {
         // then they say nothing of before.
         let numbers = store.wanted_of(&[id]).await?;
         let copied = space.is_some() && numbers.iter().all(|(_, now)| *now < former.wanted);
-        let members: Vec<Member> = store.members().await?.into_iter().map(|(m, _)| m).collect();
-        let gone = |node: &NodeId| {
-            let is = members.iter().find(|m| m.id == *node);
-            is.is_some_and(|m| m.state == MemberState::Gone)
-        };
         let me = self.node_id();
-        if !copied
-            && store.entries_of(id).await?.iter().any(|e| {
-                e.count > 0 && e.wanted <= former.wanted && e.owner.0 != me && !gone(&e.owner)
-            })
-        {
-            return used(format!("instances of {name} on another node"));
+        let entries = store.entries_of(id).await?;
+        let runs = store.list_unfinished_runs_of(id).await?;
+        let deployments = store.list_unfinished_deployments().await?;
+        let changes = store.list_unfinished_changes().await?;
+        // Read last: whoever declares a node gone ends these rows of it after
+        // that, so that a row that is missing for this is explained here.
+        let members: Vec<Member> = store.members().await?.into_iter().map(|(m, _)| m).collect();
+        let member = |node: &str| members.iter().find(|m| m.id.0 == node);
+        let gone = |node: &str| member(node).is_some_and(|m| m.state == MemberState::Gone);
+        let place = entries.iter().find(|e| {
+            e.count > 0 && e.wanted <= former.wanted && e.owner.0 != me && !gone(&e.owner.0)
+        });
+        if let Some(place) = place.filter(|_| !copied) {
+            let owner = place.owner.0.as_str();
+            let node = member(owner).map_or(owner, |m| m.name.as_str());
+            return used(format!("instances of {name} on another node, `{node}`,"));
         }
 
         // What began before may have read the mounts of before.
         let until = former.ended_at.saturating_add(millis(CLOCKS_APART));
-        for run in store.list_unfinished_runs_of(id).await? {
+        for run in runs {
             if run.state == RunState::Running && run.started_at.is_none_or(|at| at <= until) {
                 return used(if ours {
                     format!("the run `{}` of {name}", run.id)
@@ -1678,16 +1752,14 @@ impl<S: Store + 'static> Deployer<S> {
                 });
             }
         }
-        if store
-            .list_unfinished_deployments()
-            .await?
+        if deployments
             .iter()
-            .any(|d| d.space_id == id && d.created_at <= until && !gone(&NodeId(d.node_id.clone())))
+            .any(|d| d.space_id == id && d.created_at <= until && !gone(&d.node_id))
         {
             return used(format!("a deployment of {name} that began before"));
         }
         let now = self.now();
-        if store.list_unfinished_changes().await?.iter().any(|c| {
+        if changes.iter().any(|c| {
             c.space_id == id
                 && c.created_at <= until
                 && c.updated_at > now.saturating_sub(CHANGE_RUNS_AT_MOST_MS)
@@ -1696,30 +1768,29 @@ impl<S: Store + 'static> Deployer<S> {
         }
 
         // What nobody can tell counts for its time.
-        let kept = |since: Millis| {
-            let left = since
-                .saturating_add(millis(FORMER_KEPT))
-                .saturating_sub(now);
-            (left > 0).then(|| format!("for {} more minutes", left.div_euclid(60_000) + 1))
-        };
-        if (space.is_none() || copied)
-            && let Some(more) = kept(former.ended_at)
-        {
+        let minutes = |until: Millis| until.saturating_sub(now).div_euclid(60_000) + 1;
+        let kept = former.ended_at.saturating_add(millis(FORMER_KEPT));
+        if (space.is_none() || copied) && kept > now {
             return Ok(Some(format!(
-                "{name} counts as in use {more}, since another node may still run it with"
+                "{name} counts as in use for {} more minutes, since another node may still run it \
+                 with",
+                minutes(kept)
             )));
         }
-        let ended = members.iter().filter(|m| may_run_on(m));
-        for member in ended {
-            if let Some(more) = member.ended_at.and_then(kept) {
-                return Ok(Some(format!(
-                    "the node `{}` ended without a word of its instances, and counts {more} as \
-                     one that may still run {name} with",
-                    member.name
-                )));
-            }
+        if let Some((member, why, until)) = may_run_on(&members, &me, now) {
+            return Ok(Some(format!(
+                "the node `{}` {why}, and counts for {} more minutes as one that may still run \
+                 {name} with",
+                member.name,
+                minutes(until)
+            )));
         }
         Ok(None)
+    }
+
+    async fn former_name(&self, volume: &Volume, space: SpaceId) -> Result<String> {
+        let space = self.inner.store.space(space).await?;
+        Ok(former_name(volume, space.as_ref()))
     }
 
     /// Whether a run of the space is going that may have a volume of the
@@ -1882,52 +1953,94 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Asks of each former mount whether anything can be left of it, so that
-    /// its row does not wait for somebody who asks.
-    async fn settle_former_users(&self) -> Result<()> {
-        for former in self.inner.store.former_users(None).await? {
-            if let Some(volume) = self.inner.store.volume(former.volume_id).await? {
-                self.still_used(&volume, &former).await?;
+    /// its row does not wait for somebody who asks. One that cannot be asked
+    /// about keeps no other one waiting.
+    async fn settle_former_users(&self, renewed: &Renewed, report: &mut VolumesReport) {
+        let store = &self.inner.store;
+        let all = match store.former_users(None).await {
+            Ok(all) => all,
+            Err(e) => {
+                report.errors.push(format!("the former mounts: {e}"));
+                return;
+            }
+        };
+        for former in all {
+            if !renewed.alive() {
+                return;
+            }
+            let asked = async {
+                if let Some(volume) = store.volume(former.volume_id).await? {
+                    self.still_used(&volume, &former).await?;
+                }
+                Ok::<_, Error>(())
+            };
+            if let Err(e) = asked.await {
+                report.errors.push(format!(
+                    "a former mount of the volume {}: {}",
+                    former.volume_id, e.message
+                ));
             }
         }
-        Ok(())
+    }
+
+    /// The volume a look comes to next, and marks it as `looked` at: first
+    /// what is due to be removed or given up, which is read again each time,
+    /// then the volumes in use. In each the ones that kept a look waiting
+    /// come last.
+    async fn next_to_look_at(&self, looked: &mut HashSet<VolumeId>) -> Result<Option<Volume>> {
+        let store = &self.inner.store;
+        let now = self.now();
+        let slow = locked(&self.inner.volumes.slow).clone();
+        let states = [
+            &[
+                VolumeState::Creating,
+                VolumeState::Removing,
+                VolumeState::Deleting,
+            ][..],
+            &[VolumeState::Ready, VolumeState::OverQuota],
+        ];
+        for states in states {
+            let mut volumes = store.volumes_in(states).await?;
+            volumes.retain(|volume| {
+                // One that is held may become due before the look ends.
+                let due = volume.state != VolumeState::Deleting
+                    || volume.delete_after.is_some_and(|until| until <= now);
+                due && !looked.contains(&volume.id)
+            });
+            volumes.sort_by_key(|volume| slow.contains(&volume.id));
+            if let Some(next) = volumes.into_iter().next() {
+                looked.insert(next.id);
+                return Ok(Some(next));
+            }
+        }
+        Ok(None)
     }
 
     async fn look_after(&self, renewed: &Renewed, lease: &LeaseHeld, report: &mut VolumesReport) {
-        let store = &self.inner.store;
-        if let Err(e) = self.settle_former_users().await {
-            report
-                .errors
-                .push(format!("the former mounts: {}", e.message));
-        }
-        let due = [
-            VolumeState::Creating,
-            VolumeState::Removing,
-            VolumeState::Deleting,
-        ];
-        let used = [VolumeState::Ready, VolumeState::OverQuota];
-        // Removals before measures, which may take long.
-        for states in [&due[..], &used[..]] {
-            let volumes = match store.volumes_in(states).await {
-                Ok(volumes) => volumes,
+        self.settle_former_users(renewed, report).await;
+        let ends = self.now().saturating_add(millis(LOOK_LIMIT));
+        let mut looked = HashSet::new();
+        while self.now() < ends {
+            if !renewed.alive() {
+                report.stopped = true;
+                return;
+            }
+            let volume = match self.next_to_look_at(&mut looked).await {
+                Ok(Some(volume)) => volume,
+                Ok(None) => return,
                 Err(e) => {
-                    report.errors.push(format!("the volumes: {e}"));
+                    report.errors.push(format!("the volumes: {}", e.message));
                     return;
                 }
             };
-            for volume in volumes {
-                if !renewed.alive() {
-                    report.stopped = true;
-                    return;
+            if let Err(e) = self.look_for_a_while(&volume, lease, report).await {
+                if matches!(volume.state, VolumeState::Deleting | VolumeState::Removing) {
+                    self.say_late(&volume, e.code, &e.message);
                 }
-                if let Err(e) = self.look_for_a_while(&volume, lease, report).await {
-                    if matches!(volume.state, VolumeState::Deleting | VolumeState::Removing) {
-                        self.say_late(&volume, e.code, &e.message);
-                    }
-                    report.errors.push(format!(
-                        "volume `{}` ({}): {}",
-                        volume.name, volume.id, e.message
-                    ));
-                }
+                report.errors.push(format!(
+                    "volume `{}` ({}): {}",
+                    volume.name, volume.id, e.message
+                ));
             }
         }
     }
@@ -1952,7 +2065,7 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(hangs());
         }
         let looking = Looking(self.clone(), volume.id);
-        let (volume, lease) = (volume.clone(), lease.clone());
+        let (id, volume, lease) = (volume.id, volume.clone(), lease.clone());
         let mut working = tokio::spawn(async move {
             let deployer = &looking.0;
             let mut did = VolumesReport::default();
@@ -1971,6 +2084,7 @@ impl<S: Store + 'static> Deployer<S> {
         });
         tokio::select! {
             ended = &mut working => {
+                locked(&self.inner.volumes.slow).remove(&id);
                 let (done, did) = ended.map_err(|e| internal(format!("the look stopped: {e}")))?;
                 report.measured += did.measured;
                 report.abandoned += did.abandoned;
@@ -1978,7 +2092,10 @@ impl<S: Store + 'static> Deployer<S> {
                 report.waiting.extend(did.waiting);
                 done
             }
-            () = self.inner.clock.sleep(VOLUME_LIMIT) => Err(hangs()),
+            () = self.inner.clock.sleep(VOLUME_LIMIT) => {
+                locked(&self.inner.volumes.slow).insert(id);
+                Err(hangs())
+            }
         }
     }
 
@@ -2084,6 +2201,18 @@ impl<S: Store + 'static> Deployer<S> {
             .reason(code);
         event.id = late_event_id(volume.id, due);
         self.inner.events.record(event);
+    }
+}
+
+/// The space that had the volume, as the volume's galaxy may read it: its name
+/// is for the members of its own galaxy only.
+fn former_name(volume: &Volume, space: Option<&Space>) -> String {
+    match space {
+        Some(space) if space.owner == Owner::Galaxy(volume.galaxy_id) => {
+            format!("space `{}`", space.name)
+        }
+        Some(_) => "a space that left the galaxy".to_owned(),
+        None => "a space that was deleted".to_owned(),
     }
 }
 

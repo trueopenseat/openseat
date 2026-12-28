@@ -222,7 +222,7 @@ impl fmt::Display for StoreError {
                 "the quotas of all volumes together would be more than their file system holds",
             ),
             StoreError::WriterTaken => f.write_str(
-                "another space mounts the volume to write; mount it read-only, or let the volume \
+                "another space mounts the volume to write, or did a moment ago; mount it read-only, or let the volume \
                  have shared writers",
             ),
             StoreError::VolumeIdTaken => f.write_str(
@@ -4151,7 +4151,8 @@ pub trait VolumeRepo: Send + Sync {
     /// when the volume is not `ready`, and for one that begins to write
     /// while it is `over_quota`; [`StoreError::Invalid`] when the space is
     /// not of the volume's galaxy, or not on its backend;
-    /// [`StoreError::WriterTaken`] when another space writes and the writers
+    /// [`StoreError::WriterTaken`] when another space writes, or has a row of
+    /// [`VolumeRepo::former_users`] that says it wrote, and the writers
     /// are not shared; [`StoreError::TooMany`] for a ninth mount of the
     /// space; [`StoreError::NameTaken`] for the path of another.
     fn put_mount(

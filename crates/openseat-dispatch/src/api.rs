@@ -1332,6 +1332,16 @@ impl Dispatcher {
         self.ctx.budgets().held()
     }
 
+    /// Whether this node may run instances of the space that
+    /// [`Dispatcher::status`] does not say: a backend has not listed its
+    /// instances, instances of the space wait for its spec, or an adoption
+    /// is under way.
+    pub fn may_run_unseen(&self, space: SpaceId) -> bool {
+        self.ctx.adopting.load(Ordering::SeqCst) > 0
+            || !self.held_backends().is_empty()
+            || self.keeps_unread(|id| id == space)
+    }
+
     /// Takes room for one run of a job in the budget of the backend it
     /// runs on, the host's or the backend's own; a run counts as one
     /// instance with this memory limit. `None` when the budget has no

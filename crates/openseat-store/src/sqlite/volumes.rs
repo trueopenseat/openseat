@@ -351,6 +351,14 @@ impl VolumeRepo for SqliteStore {
             volume: &volume,
             of_space: &of_space,
             of_volume: &mounts_in(&mut tx, MOUNTS_OF_VOLUME, &volume.id.to_string()).await?,
+            former: &sqlx::query(FORMER_USERS)
+                .bind(volume.id.to_string())
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_error)?
+                .iter()
+                .map(former_from)
+                .collect::<StoreResult<Vec<_>>>()?,
         }
         .refuse(mount, space_revision)?;
         if !new {
