@@ -11865,3 +11865,61 @@ async fn a_volume_whose_quota_was_cut_off_is_never_mounted() {
         assert_eq!(names_in(&root), Vec::<String>::new());
     }
 }
+
+/// What the helper answers to a quota is told as what it is, with its
+/// words, and a volume that it never confirmed stays one that nothing
+/// mounts. A volume that is being made is never "not found": then the
+/// helper and the Hub do not see the same.
+#[tokio::test]
+async fn what_the_helper_says_of_a_quota_is_told() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    // Never confirmed: made for a quota, and nothing said since.
+    let unconfirmed = volume_of(&place, &established(&place).await, GROUP).await;
+    std::fs::write(root.join(format!("{unconfirmed}.unconfirmed")), "").unwrap();
+    let left = names_in(&root);
+    for (code, made, changed) in [
+        // A mount beneath `storage.volumes_dir`, a limit that was changed
+        // outside, another entry that cannot be read.
+        (
+            HelperErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeQuotaUnavailable,
+        ),
+        // No such volume or entry; the volume is a mount.
+        (
+            HelperErrorCode::VolumeUnknown,
+            ErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeNotFound,
+        ),
+        // It holds files and has no project, or has another's.
+        (
+            HelperErrorCode::Refused,
+            ErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeQuotaUnavailable,
+        ),
+    ] {
+        let helper = quotas(&place, 9, move |_| refusal(code));
+        let backend = established(&place)
+            .await
+            .with_volume_quotas(helper.client(), true);
+        let e = backend
+            .create_volume(VolumeId::new(), QUOTA, true, Some(GROUP + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, made, "{code:?}: {e}");
+        assert!(e.message.contains("the helper's words"), "{code:?}: {e}");
+        let e = backend.resize_volume(unconfirmed, QUOTA, true).await;
+        let e = e.unwrap_err();
+        assert_eq!(e.code, changed, "{code:?}: {e}");
+        assert!(e.message.contains("the helper's words"), "{code:?}: {e}");
+        assert_eq!(names_in(&root), left, "{code:?}");
+        let mut spec = place.spec(Network::Deny);
+        spec.volumes = vec![mounted(unconfirmed, "/mnt/shared", false)];
+        let e = backend.start(spec).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::VolumeQuotaUnavailable, "{code:?}: {e}");
+        assert!(e.message.contains("never confirmed"), "{code:?}: {e}");
+    }
+}

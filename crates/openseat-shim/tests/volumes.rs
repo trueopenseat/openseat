@@ -405,6 +405,55 @@ fn a_volume_that_changes_under_a_measure_is_never_left() {
     );
 }
 
+/// A directory of the same file system that is mounted in a volume is
+/// another's: it is not counted, and a removal refuses and leaves it.
+/// Mutation caught: mounts told by the device alone.
+#[test]
+fn what_is_mounted_in_a_volume_is_not_the_volumes() {
+    let s = Scene::new();
+    assert_eq!(s.make(ID, &[]), 0);
+    std::fs::create_dir(s.at(ID).join("place")).unwrap();
+    // In a mount namespace of its own, so that the machine's stays.
+    let mounted = |then: &[&OsStr]| {
+        Command::new("unshare")
+            .args(["--mount", "--propagation", "private", "sh", "-c"])
+            .arg("mount --bind \"$0\" \"$1\" || exit 77; shift; exec \"$@\"")
+            .arg(&s.outside)
+            .arg(s.at(ID).join("place"))
+            .args(then)
+            .output()
+            .unwrap()
+    };
+    if !mounted(&[OsStr::new("true")]).status.success() {
+        eprintln!("SKIPPED: this host gives the test no mount namespace of its own");
+        return;
+    }
+    let shim = OsStr::new(env!("CARGO_BIN_EXE_shim"));
+    let (at, gid) = (s.at(ID), group().to_string());
+    let answer = s.root.path().join("size");
+    let measured = mounted(&[
+        shim,
+        OsStr::new("maint"),
+        OsStr::new("measure-volume"),
+        at.as_os_str(),
+        OsStr::new(&gid),
+        answer.as_os_str(),
+    ]);
+    assert!(measured.status.success(), "{measured:?}");
+    let found = Measured::parse(&std::fs::read_to_string(&answer).unwrap()).unwrap();
+    assert_eq!(found, Measured::default());
+    let removed = mounted(&[
+        shim,
+        OsStr::new("maint"),
+        OsStr::new("remove-volume"),
+        at.as_os_str(),
+    ]);
+    assert_eq!(removed.status.code(), Some(1), "{removed:?}");
+    s.untouched();
+    assert_eq!(s.check(&[ID]), 32, "no volume from then on");
+    assert_eq!(s.remove(ID), 0);
+}
+
 /// What a measure says is read back strictly.
 #[test]
 fn the_answer_of_a_measure_is_read_back_as_written() {

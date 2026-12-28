@@ -34,6 +34,7 @@ use crate::podman::maint::{self, Maint, MaintError, MaintOp, Tree, status};
 use crate::podman::spec::{self, HUB_LABEL};
 use crate::podman::trees::SHORT_LIMIT;
 use crate::systemd::helper_client::{HelperClient, HelperError};
+use crate::systemd::protocol::HelperErrorCode;
 use crate::systemd::volumes::{BUSY_FOR, no_hard_quota, volume_error, when_free};
 use openseat_shim::volume::Measured;
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -233,12 +234,25 @@ impl State {
     }
 }
 
-/// The error of a hard quota that was not set.
-fn quota_error(e: HelperError) -> Error {
-    if matches!(e, HelperError::Refused { .. }) && !e.is_unsupported_version() {
-        return volume_error(e);
-    }
-    Error::new(ErrorCode::VolumeQuotaUnavailable, no_helper(&e))
+/// The error of a hard quota that was not set. `new`: for a volume that was
+/// made just now, so one that the helper does not know is not missing: the
+/// helper reads another configuration, or the directories are not as the
+/// set-up made them.
+fn quota_error(e: HelperError, new: bool) -> Error {
+    let why = match &e {
+        HelperError::Refused { code, .. } => match code {
+            HelperErrorCode::VolumeUnknown if new => format!(
+                "openseat-helper does not see the volume as one of this backend ({e}). Restart it \
+                 when the configuration was changed since it started, and run the set-up of the \
+                 host again"
+            ),
+            HelperErrorCode::Refused => e.to_string(),
+            HelperErrorCode::UnsupportedVersion => no_helper(&e),
+            _ => return volume_error(e),
+        },
+        _ => no_helper(&e),
+    };
+    Error::new(ErrorCode::VolumeQuotaUnavailable, why)
 }
 
 /// What a helper that sets no quota said, and what to do.
@@ -373,7 +387,7 @@ impl PodmanBackend {
         }
         if let Some(helper) = helper {
             if let Err(e) = self.set_hard_quota(helper, id, quota).await {
-                return Err(self.unmake(m, &place.root, id, quota_error(e)).await);
+                return Err(self.unmake(m, &place.root, id, quota_error(e, true)).await);
             }
             if let Err(e) = confirm(m, &place.root, id).await {
                 let e = self.maint_error("the quota of the volume was not confirmed", e);
@@ -417,7 +431,7 @@ impl PodmanBackend {
             .map_err(|why| Error::new(ErrorCode::VolumeQuotaUnavailable, why))?;
         self.set_hard_quota(helper, id, quota)
             .await
-            .map_err(quota_error)?;
+            .map_err(|e| quota_error(e, false))?;
         // One whose first quota was never confirmed has one now.
         confirm(&live.maint, &place.root, id)
             .await

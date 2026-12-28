@@ -18,6 +18,7 @@
 //! opened, and nothing is allocated by a count or a size that content chose
 //! without a bound. Nothing here uses `openat2`.
 
+use crate::beneath::{self, OpenError};
 use crate::walk::{self, DIR_FLAGS, file_type};
 use crate::{Refusal, RefusalKind};
 use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, Stat, Uid};
@@ -233,15 +234,13 @@ pub fn look(volumes: BorrowedFd<'_>, name: &OsStr, owner: u32, group: u32) -> io
 /// that. A removal that was cut off is taken up by the next.
 pub fn remove(volumes: BorrowedFd<'_>, name: &OsStr) -> io::Result<bool> {
     let there = stat_at(volumes, name)?;
-    if let Some(stat) = &there {
+    if there.is_some() {
         // No volume from now on, whatever comes. A mount there is not the
         // volume's to change; the removal refuses it.
-        if file_type(stat) == FileType::Directory
-            && stat.st_dev == rustix::fs::fstat(volumes)?.st_dev
-            && !walk::is_mount_root(volumes, name.as_bytes())
-        {
-            let dir = rustix::fs::openat(volumes, name, DIR_FLAGS, Mode::empty())?;
-            rustix::fs::fchmod(&dir, Mode::from(0o700))?;
+        match beneath::open_dir(volumes, name) {
+            Ok(dir) => rustix::fs::fchmod(&dir, Mode::from(0o700))?,
+            Err(e @ OpenError::System { .. }) => return Err(io::Error::other(e)),
+            Err(_) => {}
         }
         walk::remove(volumes, name)?;
     }
@@ -310,7 +309,7 @@ fn measure_within(top: OwnedFd, group: u32, max_linked: usize) -> Result<Measure
         }
         let parent = dir.fd().map_err(|e| failed(path, e))?;
         let path = path.join(name);
-        let stat = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        let mut stat = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(Errno::NOENT) => continue,
             Err(e) => return Err(failed(&path, e)),
@@ -319,6 +318,23 @@ fn measure_within(top: OwnedFd, group: u32, max_linked: usize) -> Result<Measure
             continue;
         }
         let kind = file_type(&stat);
+        // A directory is opened before it is counted, so that what is
+        // counted is what is walked, and only on this mount.
+        let child = if kind == FileType::Directory {
+            match beneath::open_dir(parent, name) {
+                Ok(child) => {
+                    stat = rustix::fs::fstat(&child).map_err(|e| failed(&path, e))?;
+                    Some(child)
+                }
+                Err(OpenError::System { errno, .. }) if errno != Errno::NOENT => {
+                    return Err(failed(&path, errno));
+                }
+                // Gone or swapped since, or a mount.
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
         let is_dir = kind == FileType::Directory;
         let several = !is_dir && stat.st_nlink > 1;
         if several && linked.len() >= max_linked && !linked.contains(&stat.st_ino) {
@@ -344,26 +360,14 @@ fn measure_within(top: OwnedFd, group: u32, max_linked: usize) -> Result<Measure
                 measured.unshared_paths.push(shown(&path));
             }
         }
-        if !is_dir {
+        let Some(child) = child else {
             continue;
-        }
+        };
         if depth >= MAX_MEASURE_DEPTH {
             return Err(limit(format!(
                 "the volume has directories more than {MAX_MEASURE_DEPTH} levels deep in one \
                      another"
             )));
-        }
-        let child = match rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty()) {
-            Ok(child) => child,
-            // Gone or swapped since.
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
-            Err(e) => return Err(failed(&path, e)),
-        };
-        // A directory that was moved here, or mounted, since it was looked
-        // at is counted by another measure.
-        let opened = rustix::fs::fstat(&child).map_err(|e| failed(&path, e))?;
-        if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
-            continue;
         }
         open.push((Dir::new(child).map_err(|e| failed(&path, e))?, path));
     }

@@ -438,6 +438,12 @@ Where a hard quota was asked for and cannot be set, no volume is made
 quota leaves a volume that is never mounted: set its quota again, or remove
 it.
 
+No part of the way from `storage.volumes_dir` to a volume may be a mount of
+its own; the helper sets no quota there. It also changes no quota while the
+volumes of another `podman` backend cannot all be read, or when the limit of
+the volume was changed by somebody else. The answer says which of these it
+is. The volume then keeps the limit it has.
+
 A hard quota holds for every app, whose container cannot change to which
 volume a file is counted. It does not hold for `openseat-runtime` itself on
 the host. That user should own nothing else on the file system of the

@@ -10547,6 +10547,56 @@ fn a_crowded_entry_hides_no_volume_of_another() {
     }
 }
 
+/// The volumes as the maintenance container of an entry makes them, by its
+/// own code: beside one that waits for its quota lies a file that says so.
+/// Neither that file nor one left without its volume is taken for a volume,
+/// and an entry with them is read whole.
+#[test]
+fn the_files_that_maintenance_makes_are_no_volumes() {
+    use openseat_shim::volume::{self, Found};
+    use std::ffi::OsStr;
+    use std::os::fd::AsFd;
+    let tools = tempfile::tempdir().unwrap();
+    let world = two_entries(tools.path(), |_| {});
+    // The entries' directories, as the set-up makes them.
+    for made in [
+        podman_volume(&world, VolumeId::new()),
+        other_volume(&world, VolumeId::new()),
+    ] {
+        std::fs::remove_dir(made).unwrap();
+    }
+    let entries = [
+        ("containers", PODMAN_GROUP.uid, PODMAN_GROUP.gid),
+        (OTHER, OTHER_RUNTIME, 2_060_999),
+    ];
+    let mut volumes = Vec::new();
+    for (entry, uid, gid) in entries {
+        let around = world.data.join("volumes/podman").join(entry);
+        let dir = std::fs::File::open(&around).unwrap();
+        let id = VolumeId::new();
+        let name = id.to_string();
+        assert!(volume::make(dir.as_fd(), OsStr::new(&name), uid, gid, true).unwrap());
+        std::fs::write(
+            around.join(format!("{}{}", VolumeId::new(), volume::UNCONFIRMED)),
+            "",
+        )
+        .unwrap();
+        volumes.push((entry, uid, gid, id, name, dir));
+    }
+    for (entry, uid, gid, id, name, dir) in &volumes {
+        let look = || volume::look(dir.as_fd(), OsStr::new(name), *uid, *gid).unwrap();
+        // The first quota, and before it is confirmed another.
+        for bytes in [1, 1 << 30] {
+            assert_eq!(world.done(quota_in(entry, *id, bytes)), Reply::Done);
+            assert_eq!(look(), Found::Unconfirmed, "{entry}");
+        }
+        volume::confirm(dir.as_fd(), OsStr::new(name)).unwrap();
+        assert_eq!(look(), Found::Volume, "{entry}");
+        assert_eq!(world.done(quota_in(entry, *id, 1 << 31)), Reply::Done);
+    }
+    assert_eq!(world.events(Event::Failed), []);
+}
+
 /// What could not all be read may have the project: no quota is changed
 /// then. A new one is given all the same.
 #[test]
