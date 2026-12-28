@@ -108,8 +108,10 @@ impl Hub {
             .prefix("osh")
             .tempdir_in("/tmp")
             .unwrap();
+        let mut config = config(dir.path(), extra);
+        config.backends[0].kind = openseat_types::config::BackendKind::Test;
         let app = startup::build_with_backends(
-            config(dir.path(), extra),
+            config,
             None,
             Arc::new(openseat_auth::SystemClock),
             openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),

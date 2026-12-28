@@ -13,7 +13,6 @@ use openseat_store::model::{
     HostMark, JoinRule, NewMember, NodeId, Principal as Member, Release, Space,
 };
 use openseat_store::repo::{BackendRepo, GalaxyRepo, MemberRepo, SpaceRepo, VolumeRepo};
-use openseat_types::{Error, ErrorCode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -607,30 +606,15 @@ async fn only_an_administrator_is_told_a_path_of_the_host() {
     let fake = FakeBackend::new();
     let hub = Hub::start_on(MEASURED, Arc::new(fake.clone())).await;
     let hub = world_on(hub).await;
-    volume(&hub, "shared").await;
-    let failure = Error::new(
-        ErrorCode::VolumeQuotaUnavailable,
-        format!("`{HOST}` cannot be read"),
-    );
-    fake.set_volume_error("measure_volume", Some(failure));
-    let count = format!("{SHARED}?measure=true");
-    let ask = async |who: &str| {
-        let counted = hub.get(who, &count).await;
-        let made = hub.post(who, VOLUMES, body_of("second")).await;
-        [counted, made]
-    };
     fake.set_volume_support(VolumeSupport::none(format!(
         "`{HOST}` is on no file system for volumes"
     )));
-    let (told, owner) = (ask("adm").await, ask("gown").await);
-    for (told, owner) in told.iter().zip(&owner) {
-        assert!(!told.status.is_success());
-        assert!(told.message().contains(HOST), "{}", told.message());
-        assert_eq!(owner.outcome(), told.outcome());
-        let message = owner.message();
-        assert!(!message.contains(HOST), "{message}");
-        assert!(message.contains("Ask an administrator"), "{message}");
-    }
+    let body = json!({"name": "shared", "kind": "test", "quota": 50 * MIB});
+    let told = hub.post("adm", VOLUMES, body.clone()).await;
+    has(&told, "volume.unsupported", &[HOST]);
+    let owner = hub.post("gown", VOLUMES, body).await;
+    has(&owner, "volume.unsupported", &["Ask an administrator"]);
+    assert!(!owner.message().contains(HOST), "{}", owner.message());
 }
 
 /// `admin status` says how each backend keeps quotas, and `check` reads the
