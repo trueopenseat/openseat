@@ -1421,7 +1421,7 @@ mod tests {
         let refused = |volumes| of(volumes).map(|_| ()).unwrap_err().code;
         let nine = (0..9).map(|n| mount(&format!("v{n}"), &format!("/mnt/{n}"), false));
         assert_eq!(refused(nine.collect()), ErrorCode::VolumeTooMany);
-        for target in ["/srv/a", "/mnt/a/in", "/mnt/tools", "/mnt/tools/quarto/x"] {
+        for target in ["/var/a", "/mnt/a/in", "/mnt/tools", "/mnt/tools/quarto/x"] {
             assert_eq!(
                 refused(vec![a.clone(), mount("c", target, false)]),
                 ErrorCode::VolumePathInvalid,
