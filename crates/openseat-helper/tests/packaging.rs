@@ -562,3 +562,58 @@ fn only_root_may_read_the_first_program_of_the_units() {
         packaged("README.md").contains("`/usr/lib/openseat/openseat-helper`, root's, mode 0711")
     );
 }
+
+/// systemd answers `openat2` with ENOSYS in every unit with
+/// `RestrictSUIDSGID=yes`, which each packaged service has. So no code may
+/// need it. The files listed ask for it first and have another way, which
+/// their tests run; a new one uses `openseat_shim::beneath` instead.
+#[test]
+fn no_code_needs_the_call_that_the_packaged_units_refuse() {
+    for unit in [
+        "openseat-hub.service",
+        "openseat-helper.service",
+        "openseat-helper-accounts.service",
+        "openseat-pam@.service",
+    ] {
+        assert_eq!(
+            values(&packaged(unit), "RestrictSUIDSGID"),
+            ["yes"],
+            "{unit}"
+        );
+    }
+    let mut found = Vec::new();
+    let mut dirs: Vec<_> = std::fs::read_dir(root().join("crates"))
+        .unwrap()
+        .map(|krate| krate.unwrap().path().join("src"))
+        .collect();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let calls = |line: &str| {
+                    let code = line.split("//").next().unwrap_or_default();
+                    // Not `without_openat2`, the tests' name for its absence.
+                    code.contains("SYS_openat2")
+                        || code
+                            .match_indices("openat2")
+                            .any(|(at, _)| !code[..at].ends_with('_'))
+                };
+                if text.lines().any(calls) {
+                    let path = path.strip_prefix(root().join("crates")).unwrap();
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "openseat-exec/src/podman/transfer.rs",
+            "openseat-shim/src/probe.rs",
+        ]
+    );
+}

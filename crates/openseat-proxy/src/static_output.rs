@@ -10,10 +10,12 @@
 //! 1.  [`normalise`] refuses a path with a dot segment, an encoded
 //!     separator, or anything that does not decode to plain names, before
 //!     the file system is asked anything.
-//! 2.  The file is opened relative to the open output directory with
-//!     `openat2` and `RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS |
-//!     NO_XDEV`: no link is followed and the tree is not left, whatever
-//!     the names are.
+//! 2.  The file is opened one name at a time from the open output
+//!     directory, by the rules of `openseat_shim::beneath`: no link is
+//!     followed, no other mount is entered and the tree is not left,
+//!     whatever the names are. `openat2`, which has flags for the same, is
+//!     not used: systemd answers it with ENOSYS in the Hub's own unit
+//!     (`RestrictSUIDSGID=yes`).
 //! 3.  Only a regular file is served; its size is that of the open file.
 //!
 //! The hand-over check has made sure the tree holds no links to begin
@@ -29,13 +31,14 @@ use http::header::{
 use http::{Method, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
+use openseat_shim::beneath::{self, Held, OpenError};
 use openseat_types::ports::OutputDir;
 use openseat_types::shared::files;
-use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
-use rustix::io::Errno;
+use rustix::fs::{FileType, Mode, OFlags};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::future::Future;
-use std::os::fd::OwnedFd;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -48,11 +51,6 @@ const DEFAULT_INDEX: &str = "index.html";
 const MAX_SEGMENTS: usize = 128;
 
 const CHUNK: usize = 64 * 1024;
-
-const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
-    .union(ResolveFlags::NO_SYMLINKS)
-    .union(ResolveFlags::NO_MAGICLINKS)
-    .union(ResolveFlags::NO_XDEV);
 
 /// A request path as names inside the output tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,14 +249,32 @@ enum Lookup {
     Failed(String),
 }
 
-fn open_beneath(dir: &OwnedFd, name: &str, flags: OFlags) -> rustix::io::Result<OwnedFd> {
-    rustix::fs::openat2(
-        dir,
-        name,
-        flags | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
-        Mode::empty(),
-        RESOLVE,
-    )
+/// What a request gets for an entry that was not opened: what is in the
+/// tree and is not served is `NotFound`; that the system said no is never
+/// that, so that the Hub's log says why.
+fn not_opened(error: OpenError) -> Lookup {
+    match error {
+        OpenError::System { .. } => {
+            Lookup::Failed(format!("cannot open a file of the output: {error}"))
+        }
+        _ => Lookup::NotFound,
+    }
+}
+
+/// The held file, open for reading. `segments` are its names.
+fn found(held: &Held, segments: Vec<String>) -> Lookup {
+    let opened = match held.open(FileType::RegularFile) {
+        Ok(opened) => opened,
+        Err(e) => return not_opened(e),
+    };
+    match rustix::fs::fstat(&opened) {
+        Ok(stat) => Lookup::File(Found {
+            file: opened.into(),
+            size: u64::try_from(stat.st_size).unwrap_or(0),
+            segments,
+        }),
+        Err(e) => Lookup::Failed(format!("cannot read a file of the output: {e}")),
+    }
 }
 
 /// Finds the file a path names: a few opens beneath one directory and a
@@ -266,41 +282,34 @@ fn open_beneath(dir: &OwnedFd, name: &str, flags: OFlags) -> rustix::io::Result<
 /// ([`serve`]); it is not called any other way.
 fn lookup(top: &Path, index_file: &str, path: &TreePath) -> Lookup {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let mut dir = match rustix::fs::open(top, flags, Mode::empty()) {
-        Ok(dir) => dir,
+    let top = match rustix::fs::open(top, flags, Mode::empty()) {
+        Ok(top) => top,
         Err(e) => return Lookup::Failed(format!("cannot open the output: {e}")),
     };
     let mut segments = path.segments.clone();
     let last = if path.directory { None } else { segments.pop() };
     // One component at a time, each beneath the one before: no name can
-    // lead out, and no link is followed.
+    // lead out, and no link is followed. In what is no directory, nothing
+    // is found.
+    let mut below: Option<Held> = None;
     for name in &segments {
-        dir = match open_beneath(&dir, name, OFlags::RDONLY | OFlags::DIRECTORY) {
-            Ok(next) => next,
-            Err(_) => return Lookup::NotFound,
+        let dir = below.as_ref().map_or(top.as_fd(), AsFd::as_fd);
+        below = match beneath::hold(dir, OsStr::new(name)) {
+            Ok(next) => Some(next),
+            Err(e) => return not_opened(e),
         };
     }
+    let dir = below.as_ref().map_or(top.as_fd(), AsFd::as_fd);
     if let Some(name) = last {
-        // `NONBLOCK`: opening must not wait, whatever the name leads to.
-        let opened = match open_beneath(&dir, &name, OFlags::RDONLY | OFlags::NONBLOCK) {
-            Ok(opened) => opened,
-            Err(_) => return Lookup::NotFound,
+        let held = match beneath::hold(dir, OsStr::new(&name)) {
+            Ok(held) => held,
+            Err(e) => return not_opened(e),
         };
-        return match rustix::fs::fstat(&opened) {
-            Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
-                FileType::RegularFile => {
-                    segments.push(name);
-                    Lookup::File(Found {
-                        file: opened.into(),
-                        size: u64::try_from(stat.st_size).unwrap_or(0),
-                        segments,
-                    })
-                }
-                FileType::Directory => Lookup::DirectoryWithoutSlash,
-                _ => Lookup::NotFound,
-            },
-            Err(e) => Lookup::Failed(format!("cannot read a file of the output: {e}")),
-        };
+        if held.kind() == FileType::Directory {
+            return Lookup::DirectoryWithoutSlash;
+        }
+        segments.push(name);
+        return found(&held, segments);
     }
     // A directory: the output's index at the top; below it, a file of
     // that name if there is one, else `index.html`.
@@ -312,20 +321,13 @@ fn lookup(top: &Path, index_file: &str, path: &TreePath) -> Lookup {
         if normalise_name(name).is_none() {
             continue;
         }
-        let opened = match open_beneath(&dir, name, OFlags::RDONLY | OFlags::NONBLOCK) {
-            Ok(opened) => opened,
-            Err(Errno::NOENT) => continue,
-            Err(_) => return Lookup::NotFound,
-        };
-        if let Ok(stat) = rustix::fs::fstat(&opened)
-            && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-        {
-            segments.push(name.to_owned());
-            return Lookup::File(Found {
-                file: opened.into(),
-                size: u64::try_from(stat.st_size).unwrap_or(0),
-                segments,
-            });
+        match beneath::hold(dir, OsStr::new(name)) {
+            Ok(held) if held.kind() == FileType::RegularFile => {
+                segments.push(name.to_owned());
+                return found(&held, segments);
+            }
+            Ok(_) | Err(OpenError::Absent) => {}
+            Err(e) => return not_opened(e),
         }
     }
     Lookup::NotFound
@@ -549,6 +551,98 @@ impl Body for FileBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a viewer's request for `path` finds in `top`.
+    fn look(top: &Path, path: &str) -> String {
+        match lookup(top, "report.html", &normalise(path).unwrap()) {
+            Lookup::File(found) => std::io::read_to_string(found.file).unwrap(),
+            Lookup::DirectoryWithoutSlash => "a directory".to_owned(),
+            Lookup::NotFound => "not found".to_owned(),
+            Lookup::Failed(why) => format!("failed: {why}"),
+        }
+    }
+
+    /// An output of the Hub's user that the Hub may not read is a fault an
+    /// operator must see: it is `Failed`, which is logged, not `NotFound`.
+    #[test]
+    fn what_the_system_refuses_is_not_called_not_found() {
+        use rustix::thread::{CapabilitySet, CapabilitySets, set_capabilities};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        std::fs::create_dir(top.join("closed")).unwrap();
+        for name in ["report.html", "page.html", "closed/page.html"] {
+            std::fs::write(top.join(name), "page").unwrap();
+        }
+        let closed = || std::fs::Permissions::from_mode(0o000);
+        for name in ["report.html", "page.html", "closed"] {
+            std::fs::set_permissions(top.join(name), closed()).unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Without root's rights over files, as the Hub is.
+                let none = CapabilitySets {
+                    effective: CapabilitySet::empty(),
+                    permitted: CapabilitySet::empty(),
+                    inheritable: CapabilitySet::empty(),
+                };
+                set_capabilities(None, none).unwrap();
+                for path in ["/", "/page.html", "/closed/page.html", "/closed/"] {
+                    let found = look(top, path);
+                    assert!(
+                        found.starts_with("failed: ") && found.contains("Permission denied"),
+                        "{path}: {found}"
+                    );
+                }
+                assert_eq!(look(top, "/none.html"), "not found");
+            });
+        });
+        std::fs::set_permissions(top.join("closed"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        // A name longer than any file's is the path's fault.
+        assert_eq!(look(top, &format!("/{}", "n".repeat(300))), "not found");
+        assert!(look(&top.join("gone"), "/").starts_with("failed: "));
+    }
+
+    struct Mounted(std::path::PathBuf);
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let mut umount = std::process::Command::new("umount");
+            let _ = umount.arg("-l").arg(&self.0).status();
+        }
+    }
+
+    #[test]
+    fn a_mount_in_an_output_is_not_served() {
+        if !rustix::process::getuid().is_root() {
+            eprintln!("skipped: a bind mount needs root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (top, outside) = (dir.path().join("top"), dir.path().join("outside"));
+        for dir in [&top.join("sub"), &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("report.html"), "page").unwrap();
+        }
+        std::fs::write(top.join("report.html"), "page").unwrap();
+        for path in ["/", "/report.html", "/sub/", "/sub/report.html"] {
+            assert_eq!(look(&top, path), "page", "{path}");
+        }
+        let mounts = [
+            (outside.clone(), top.join("sub")),
+            (outside.join("report.html"), top.join("report.html")),
+        ];
+        let _mounted = mounts.map(|(from, to)| {
+            let mut mount = std::process::Command::new("mount");
+            let status = mount.arg("--bind").args([&from, &to]).status().unwrap();
+            assert!(status.success());
+            Mounted(to)
+        });
+        for path in ["/", "/report.html", "/sub/", "/sub/report.html"] {
+            assert_eq!(look(&top, path), "not found", "{path}");
+        }
+    }
 
     fn names(path: &str) -> Vec<String> {
         normalise(path).unwrap().segments

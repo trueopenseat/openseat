@@ -1282,3 +1282,62 @@ fn a_library_is_found_as_the_loader_finds_it() {
     assert!(!sandbox_has(root.path(), "/lib/libdir.so.1"));
     assert!(!sandbox_has(root.path(), "/lib64/none"));
 }
+
+#[path = "../../../../openseat-shim/tests/support/no_openat2.rs"]
+mod no_openat2;
+
+/// The Hub's own unit has `RestrictSUIDSGID=yes`, under which systemd
+/// answers `openat2` with ENOSYS.
+#[test]
+fn the_sandboxs_libraries_are_found_where_the_system_has_no_openat2() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("usr/lib64")).unwrap();
+    std::fs::write(
+        root.path().join("usr/lib64/libc.so.6"),
+        libc_with("GLIBC_2.31"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/usr/lib64", root.path().join("lib64")).unwrap();
+    let (found, there, library) = no_openat2::without_openat2(|| {
+        (
+            sandbox_glibc(root.path(), "x86_64").map(|(_, v)| v.to_string()),
+            sandbox_has(root.path(), "/lib64/libc.so.6"),
+            sandbox_has_library(root.path(), "x86_64", "libc.so.6"),
+        )
+    });
+    assert_eq!(found.as_deref(), Some("2.31"));
+    assert!(there);
+    assert!(library);
+}
+
+/// The other way of `podman::transfer`, which is the one a Hub in its
+/// packaged unit always takes: as strict as `openat2` with its flags.
+#[test]
+fn a_transfer_directory_is_opened_without_links_where_the_system_has_no_openat2() {
+    use crate::podman::transfer::{open_dir_beneath_no_links, open_dir_no_links};
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(top.join("real/dir")).unwrap();
+    std::fs::write(top.join("real/file"), "").unwrap();
+    std::os::unix::fs::symlink("real", top.join("link")).unwrap();
+    std::os::unix::fs::symlink("dir", top.join("real/last")).unwrap();
+    let held = std::fs::File::open(&top).unwrap();
+    let look = || {
+        use std::os::fd::AsFd;
+        assert!(open_dir_no_links(&top.join("real/dir")).is_ok());
+        assert!(open_dir_beneath_no_links(held.as_fd(), Path::new("real/dir")).is_ok());
+        for path in [
+            "link/dir",
+            "real/last",
+            "real/file",
+            "real/none",
+            "real/../real",
+        ] {
+            assert!(open_dir_no_links(&top.join(path)).is_err(), "{path}");
+            let beneath = open_dir_beneath_no_links(held.as_fd(), Path::new(path));
+            assert!(beneath.is_err(), "{path}");
+        }
+    };
+    look();
+    no_openat2::without_openat2(look);
+}

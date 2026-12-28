@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 openseat-types.workspace = true
 openseat-dispatch.workspace = true
+# Opening a file of an output, by the rules the helper uses for the tree.
+openseat-shim.workspace = true
 openseat-telemetry.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -26,7 +28,10 @@ tokio = { workspace = true, features = ["fs", "net", "io-util", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
-rustix.workspace = true
+# `thread`: a test reads an output as a thread without root's rights.
+rustix = { workspace = true, features = ["thread"] }
+# The answer systemd gives to `openat2` in the Hub's unit.
+seccompiler.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "macros"] }
 
