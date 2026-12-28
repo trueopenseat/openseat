@@ -762,6 +762,8 @@ cases! {
     placement_the_minimum => conformance::placement::the_minimum,
     placement_the_comparison_subtracts_and_adds_nothing =>
         conformance::placement::the_comparison_subtracts_and_adds_nothing,
+    placement_the_comparison_leaves_what_is_unseen =>
+        conformance::placement::the_comparison_leaves_what_is_unseen,
     placement_a_user_s_own_instance => conformance::placement::a_user_s_own_instance,
     placement_deleting_a_space_removes_its_placement =>
         conformance::placement::deleting_a_space_removes_its_placement,

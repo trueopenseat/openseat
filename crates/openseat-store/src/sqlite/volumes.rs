@@ -13,7 +13,7 @@ use super::{
 use crate::model::{
     FormerUser, Millis, MountEnd, MountFacts, Space, Volume, VolumeMountRow, VolumeState,
     VolumeStep, VolumeSums, lowest_free, mount_end, mount_end_text, quota_method,
-    quota_method_text, volume_state, volume_state_text, writes_now,
+    quota_method_text, volume_state, volume_state_text, writers_of, writes_now,
 };
 use crate::repo::{StoreError, StoreResult, VolumeRepo};
 use openseat_types::id::{GalaxyId, SpaceId, VolumeId};
@@ -51,6 +51,17 @@ const FORMER_USERS_DELETED: &str = "UPDATE volume_former_users SET ended_at = ?2
 /// Only the row that was read.
 const FORGET_FORMER_USER: &str = "DELETE FROM volume_former_users
      WHERE volume_id = ?1 AND space_id = ?2 AND wrote = ?3 AND wanted = ?4 AND ended_at = ?5";
+
+async fn former_in(tx: &mut SqliteConnection, id: VolumeId) -> StoreResult<Vec<FormerUser>> {
+    sqlx::query(FORMER_USERS)
+        .bind(id.to_string())
+        .fetch_all(tx)
+        .await
+        .map_err(map_error)?
+        .iter()
+        .map(former_from)
+        .collect()
+}
 
 fn volume_from(row: &SqliteRow) -> StoreResult<Volume> {
     Ok(Volume {
@@ -297,8 +308,8 @@ impl VolumeRepo for SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let before = volume_in(&mut tx, id).await?;
         let mounts = mounts_in(&mut tx, MOUNTS_OF_VOLUME, &id.to_string()).await?;
-        let writers = mounts.iter().filter(|mount| !mount.read_only).count();
-        let after = before.shared(revision, on, writers, now)?;
+        let former = former_in(&mut tx, id).await?;
+        let after = before.shared(revision, on, &writers_of(&mounts), &former, now)?;
         write_volume(&mut tx, &after).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(after)
@@ -351,14 +362,7 @@ impl VolumeRepo for SqliteStore {
             volume: &volume,
             of_space: &of_space,
             of_volume: &mounts_in(&mut tx, MOUNTS_OF_VOLUME, &volume.id.to_string()).await?,
-            former: &sqlx::query(FORMER_USERS)
-                .bind(volume.id.to_string())
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(map_error)?
-                .iter()
-                .map(former_from)
-                .collect::<StoreResult<Vec<_>>>()?,
+            former: &former_in(&mut tx, volume.id).await?,
         }
         .refuse(mount, space_revision)?;
         if !new {

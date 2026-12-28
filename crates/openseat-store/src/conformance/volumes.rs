@@ -735,6 +735,11 @@ pub async fn one_writer_unless_they_are_shared<S: Store>(store: &S) {
     unchanged(store, &open).await;
     // With one writer left it is.
     put(store, &ro(0)).await.unwrap();
+    // The other one may still write by the mount of before.
+    assert_eq!(switch(&open, false).await, Err(StoreError::Conflict));
+    for former in store.former_users(Some(shared.id)).await.unwrap() {
+        assert!(store.forget_former_user(&former).await.unwrap());
+    }
     switch(&open, false).await.unwrap();
     assert_eq!(put(store, &rw(2)).await, Err(StoreError::WriterTaken));
     // The one that writes may change its path.
@@ -1438,11 +1443,15 @@ pub async fn a_former_writer_keeps_the_next_one_out<S: Store>(store: &S) {
         .await
         .unwrap();
     put(store, &writes).await.unwrap();
-    store
-        .set_shared_writers(data.id, row.revision, false, T0)
-        .await
-        .unwrap();
+    // One writer now, and one that may still write: not turned off.
+    let off = || store.set_shared_writers(data.id, row.revision, false, T0);
+    assert_eq!(off().await, Err(StoreError::Conflict));
+    let same = store.volume(data.id).await.unwrap().unwrap();
+    assert_eq!(same, row);
+    // Without a writer there is nobody to keep apart: the next one is
+    // refused when it comes. The row of the writer itself is no other one.
     put(store, &mount(data.id, two, true)).await.unwrap();
+    off().await.unwrap();
     // Forgotten: the row of its own does not keep it out.
     for row in store.former_users(Some(data.id)).await.unwrap() {
         if row.space_id == one {
@@ -1450,6 +1459,16 @@ pub async fn a_former_writer_keeps_the_next_one_out<S: Store>(store: &S) {
         }
     }
     put(store, &writes).await.unwrap();
+    let row = store.volume(data.id).await.unwrap().unwrap();
+    let row = store
+        .set_shared_writers(data.id, row.revision, true, T0)
+        .await
+        .unwrap();
+    assert_eq!(store.former_users(Some(data.id)).await.unwrap().len(), 2);
+    store
+        .set_shared_writers(data.id, row.revision, false, T0)
+        .await
+        .unwrap();
 }
 
 /// A space with several volumes leaves a row for each, whichever way it

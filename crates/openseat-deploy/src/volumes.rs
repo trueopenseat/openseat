@@ -15,7 +15,7 @@ use crate::retention::{LEASE_TTL, Renewed, clock_ms};
 use crate::util::{internal, io_error};
 use crate::{Deployer, locked};
 use openseat_store::model::{
-    BackendRow, CHANGE_RUNS_AT_MOST_MS, Change, EndedWhy, FormerUser, LeaseHeld, Member,
+    BackendRow, Beat, CHANGE_RUNS_AT_MOST_MS, Change, EndedWhy, FormerUser, LeaseHeld, Member,
     MemberState, Millis, NodeId, Owner, Run, Space, SpaceKind, VOLUME_BEFORE_A_BACKEND,
     VOLUME_ON_ANOTHER_BACKEND, Volume, VolumeMountRow, VolumeStep,
 };
@@ -58,9 +58,14 @@ const CREATION_LEFT: Duration = Duration::from_secs(20 * 60);
 /// measure goes on after it.
 const MEASURE_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a creation waits for the removal of its first attempt, before it
+/// makes another one of the same name.
+const REMOVAL_WAIT: Duration = Duration::from_secs(10);
+
 /// How long a measure is good enough for whoever asks next, and at least as
 /// long as it took: a volume of very many files that somebody changes again
 /// and again keeps its backend busy for half of the time at most.
+/// One that failed is kept for this time only.
 const MEASURE_KEPT: Duration = Duration::from_secs(60);
 
 /// How far the clocks of two nodes may differ where the time that one wrote
@@ -242,6 +247,17 @@ impl Drop for Walking<'_> {
     }
 }
 
+/// What a creation that was given up leaves.
+enum Left {
+    /// The row, until its tree is removed.
+    Removing(Box<Volume>),
+    /// No row, and perhaps a tree that was made after the row went.
+    LateTree(VolumeId),
+    /// The store did not answer, or the volume became ready: it is as its
+    /// row says.
+    Unknown,
+}
+
 /// A mark in [`Known::looking`], taken out when dropped.
 struct Looking<S: Store + 'static>(Deployer<S>, VolumeId);
 
@@ -355,20 +371,32 @@ fn usable(volume: &Volume) -> Result<()> {
     Err(coded(code, format!("the volume `{}` {why}", volume.name)))
 }
 
-/// The member that may still run instances of which the store says nothing,
-/// why, and until when it is waited for: of several the one that is waited
-/// for longest. `me` is the member that asks, which knows what it runs.
+/// Whether `member` is an earlier member of the node that asks, which `me` is
+/// the member of now: what it ran, this process has adopted.
+fn earlier_of(me: Option<&Member>, member: &Member) -> bool {
+    me.is_some_and(|me| {
+        me.id != member.id && me.name == member.name && member.created_at < me.created_at
+    })
+}
+
+/// The other member that may still run instances of which the store says
+/// nothing, why, and until when it is waited for: of several the one that is
+/// waited for longest. `None` as the time: for as long as it says so.
+///
+/// A member that has just joined counts whether or not an earlier one of its
+/// name is known: after a copy to another database, or a day after its end,
+/// that one is forgotten.
 fn may_run_on<'a>(
-    members: &'a [Member],
+    members: &'a [(Member, Option<Beat>)],
     me: &str,
     now: Millis,
-) -> Option<(&'a Member, &'static str, Millis)> {
+) -> Option<(&'a Member, &'static str, Option<Millis>)> {
     let after = |since: Millis, wait| since.saturating_add(millis(wait));
-    let found = members.iter().filter_map(|member| {
-        let of_its_name = || {
-            let others = members.iter().filter(|m| m.id != member.id);
-            others.filter(|m| m.name == member.name)
-        };
+    let asks = members.iter().map(|(m, _)| m).find(|m| m.id.0 == me);
+    let others = members
+        .iter()
+        .filter(|(m, _)| m.id.0 != me && !earlier_of(asks, m));
+    let found = others.filter_map(|(member, beat)| {
         let (why, until) = match (member.state, member.ended_why) {
             (MemberState::Gone, Some(EndedWhy::Succeeded))
             | (MemberState::Left, Some(EndedWhy::Stopped)) => return None,
@@ -379,7 +407,10 @@ fn may_run_on<'a>(
             (MemberState::Left, _) => {
                 let left = after(member.ended_at.unwrap_or(now), LEFT_RUNNING_KEPT);
                 // It came back, and was up for long enough.
-                let back = of_its_name()
+                let back = members
+                    .iter()
+                    .map(|(later, _)| later)
+                    .filter(|later| later.name == member.name)
                     .filter(|later| later.created_at > member.created_at)
                     .map(|later| (after(later.created_at, FORMER_KEPT), later.ended_at))
                     .filter(|(known, ended)| ended.is_none_or(|ended| *known <= ended))
@@ -390,21 +421,19 @@ fn may_run_on<'a>(
                     back.map_or(left, |back| back.min(left)),
                 )
             }
-            _ => {
-                if member.id.0 == me
-                    || !of_its_name().any(|earlier| earlier.created_at < member.created_at)
-                {
-                    return None;
-                }
-                (
-                    "started again and may still be ending instances of before",
-                    after(member.created_at, FORMER_KEPT),
-                )
+            _ if beat.as_ref().is_some_and(Beat::may_run_unseen) => {
+                let says = "says that it may run instances which it cannot count, such as those \
+                            of a backend that does not answer";
+                return Some((member, says, None));
             }
+            _ => (
+                "started a short time ago and may still be ending instances of before",
+                after(member.created_at, FORMER_KEPT),
+            ),
         };
-        (until > now).then_some((member, why, until))
+        (until > now).then_some((member, why, Some(until)))
     });
-    found.max_by_key(|(_, _, until)| *until)
+    found.max_by_key(|(_, _, until)| until.unwrap_or(Millis::MAX))
 }
 
 /// Whether the row of a volume says that another change came first.
@@ -672,10 +701,11 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 Err(failed) => failed,
             };
-            let (gone, given_up) = self.abandon(id, &failed).await;
+            let (left, given_up) = self.abandon(id, &failed).await;
             let only_the_quota = failed.code == ErrorCode::VolumeQuotaUnavailable;
             let quota_refused = only_the_quota && method == QuotaMethod::Hard;
-            if quota_refused && measured && gone {
+            // The next attempt needs the name.
+            if quota_refused && measured && self.is_soon_removed(&left, &failed).await {
                 method = QuotaMethod::Measured;
                 continue;
             }
@@ -683,7 +713,46 @@ impl<S: Store + 'static> Deployer<S> {
             if given_up {
                 self.say_create_failed(&volume, Some(by), &failed);
             }
+            let mut failed = failed;
+            match left {
+                Left::Removing(_) => failed.message.push_str(
+                    ". The volume was not made; what was made of it is removed in the next \
+                     minutes, and its name is free after that",
+                ),
+                // Nobody else knows of the tree. The caller does not wait.
+                Left::LateTree(_) if !(quota_refused && measured) => {
+                    let (deployer, why) = (self.clone(), failed.clone());
+                    tokio::spawn(async move { deployer.remove_late_tree(id, &why).await });
+                }
+                _ => {}
+            }
             return Err(failed);
+        }
+    }
+
+    /// Removes what a creation left, for a while: whether it is gone. The
+    /// removal goes on without the caller, and the next looks go on with one
+    /// that failed.
+    async fn is_soon_removed(&self, left: &Left, why: &Error) -> bool {
+        let (deployer, why) = (self.clone(), why.clone());
+        let removal = match left {
+            Left::Unknown => return false,
+            Left::LateTree(id) => {
+                let id = *id;
+                tokio::spawn(async move { deployer.remove_late_tree(id, &why).await })
+            }
+            Left::Removing(volume) => {
+                // No look makes a removal beside it.
+                if !locked(&self.inner.volumes.looking).insert(volume.id) {
+                    return false;
+                }
+                let (looking, volume) = (Looking(deployer, volume.id), volume.clone());
+                tokio::spawn(async move { looking.0.is_removed(&volume).await })
+            }
+        };
+        tokio::select! {
+            gone = removal => gone.unwrap_or(false),
+            () = self.inner.clock.sleep(REMOVAL_WAIT) => false,
         }
     }
 
@@ -748,43 +817,49 @@ impl<S: Store + 'static> Deployer<S> {
         self.inner.events.record(event.reason(why.code));
     }
 
-    /// Gives up a creation: the row says so first, and only then is the
-    /// tree removed. A volume that became `ready` all the same is left as it
-    /// is. Whether nothing is left of it (what is, the next look removes),
-    /// and whether it was this call that gave it up.
-    async fn abandon(&self, id: VolumeId, why: &Error) -> (bool, bool) {
+    /// Gives up a creation: the row says so, and what was made is removed
+    /// after that. A volume that became `ready` all the same is left as it
+    /// is. What is left of it, and whether it was this call that gave it up.
+    async fn abandon(&self, id: VolumeId, why: &Error) -> (Left, bool) {
         let store = &self.inner.store;
         let step = store
             .step_volume(id, VolumeState::Creating, VolumeStep::Abandoned, self.now())
             .await;
-        let (removing, given_up) = match step {
-            Ok(volume) => (volume, true),
+        match step {
+            Ok(volume) => (Left::Removing(Box::new(volume)), true),
             Err(e @ (StoreError::Conflict | StoreError::NotFound | StoreError::Unavailable(_))) => {
                 // The answer was lost, and the step may be this one.
                 let lost = matches!(e, StoreError::Unavailable(_));
                 match store.volume(id).await {
                     // Another node gave it up. The tree may have been made
                     // after that node looked for it.
-                    Ok(Some(row)) if row.state == VolumeState::Removing => (row, lost),
-                    Ok(None) => return (self.remove_late_tree(id, why).await, lost),
-                    _ => return (false, false),
+                    Ok(Some(row)) if row.state == VolumeState::Removing => {
+                        (Left::Removing(Box::new(row)), lost)
+                    }
+                    Ok(None) => (Left::LateTree(id), lost),
+                    _ => (Left::Unknown, false),
                 }
             }
             Err(e) => {
-                tracing::warn!(volume = %id, "a creation could not be given up: {e}");
-                return (false, false);
+                tracing::warn!(volume = %id, "a creation could not be given up ({}): {e}", why.message);
+                (Left::Unknown, false)
             }
-        };
-        match self.remove_tree_of(&removing).await {
-            Ok(gone) => (gone.is_none(), given_up),
+        }
+    }
+
+    /// [`Deployer::remove_tree_of`] of a creation that was given up: whether
+    /// nothing is left of it. What is, the next look removes.
+    async fn is_removed(&self, volume: &Volume) -> bool {
+        match self.remove_tree_of(volume).await {
+            Ok(kept) => kept.is_none(),
             Err(e) => {
                 tracing::warn!(
-                    volume = %id,
+                    volume = %volume.id,
                     code = %e.code,
                     "what was made of the volume is not removed yet: {}",
                     e.message
                 );
-                (false, given_up)
+                false
             }
         }
     }
@@ -890,20 +965,7 @@ impl<S: Store + 'static> Deployer<S> {
             .shared_writers
             .filter(|on| *on != before.shared_writers);
         if shared == Some(false) {
-            let mounts = store.mounts_of_volume(id).await?;
-            let mut writers: Vec<_> = mounts.iter().filter(|m| !m.read_only).collect();
-            if let [one] = writers[..]
-                && let Some(used) = self
-                    .users_of(&before, true, Some(one.space_id))
-                    .await?
-                    .pop()
-            {
-                return Err(coded(ErrorCode::VolumeInUse, used));
-            }
-            if writers.len() > 1 {
-                writers.sort_by_key(|m| m.space_id);
-                return Err(self.in_use(&before, &mounts, "write to", true).await);
-            }
+            self.refuse_several_writers(&before).await?;
         }
         let mut now = before.clone();
         if let Some(quota) = quota {
@@ -924,7 +986,16 @@ impl<S: Store + 'static> Deployer<S> {
             now = match stored {
                 Ok(stored) => stored,
                 Err(e) => {
-                    let mut e = self.not_changed(id, e).await;
+                    // Another writer came after the question.
+                    let several = if !on && matches!(e, StoreError::Conflict) {
+                        self.refuse_several_writers(&now).await.err()
+                    } else {
+                        None
+                    };
+                    let mut e = match several {
+                        Some(several) => several,
+                        None => self.not_changed(id, e).await,
+                    };
                     if quota.is_some() {
                         self.after_resize(&now, &before, by).await;
                         e.message =
@@ -945,6 +1016,21 @@ impl<S: Store + 'static> Deployer<S> {
         // What the measure made of it.
         let now = store.volume(id).await?.unwrap_or(now);
         Ok((now, warnings))
+    }
+
+    /// Refuses that one space alone writes to the volume while several do, or
+    /// one does and another one that did may still.
+    async fn refuse_several_writers(&self, volume: &Volume) -> Result<()> {
+        let mounts = self.inner.store.mounts_of_volume(volume.id).await?;
+        let writers: Vec<_> = mounts.iter().filter(|m| !m.read_only).collect();
+        match writers[..] {
+            [] => Ok(()),
+            [one] => {
+                let used = self.users_of(volume, true, Some(one.space_id)).await?.pop();
+                used.map_or(Ok(()), |used| Err(coded(ErrorCode::VolumeInUse, used)))
+            }
+            _ => Err(self.in_use(volume, &mounts, "write to", true).await),
+        }
     }
 
     /// Sets the quota that is stored, measures the volume, and says so.
@@ -1250,7 +1336,10 @@ impl<S: Store + 'static> Deployer<S> {
             .map_err(|e| to_a_person(backend, e));
         if !found.as_ref().is_err_and(nobody_looked) {
             let ended = self.now();
-            let kept = millis(MEASURE_KEPT).max(ended.saturating_sub(begun));
+            let mut kept = millis(MEASURE_KEPT);
+            if found.is_ok() {
+                kept = kept.max(ended.saturating_sub(begun));
+            }
             let walk = Walk::Found(found.clone(), ended.saturating_add(kept));
             locked(&known.walks).insert(volume.id, walk);
         }
@@ -1827,11 +1916,14 @@ impl<S: Store + 'static> Deployer<S> {
         let changes = store.list_unfinished_changes().await?;
         // Read last: whoever declares a node gone ends these rows of it after
         // that, so that a row that is missing for this is explained here.
-        let members: Vec<Member> = store.members().await?.into_iter().map(|(m, _)| m).collect();
-        let member = |node: &str| members.iter().find(|m| m.id.0 == node);
+        let members = store.members().await?;
+        let member = |node: &str| members.iter().map(|(m, _)| m).find(|m| m.id.0 == node);
         let gone = |node: &str| member(node).is_some_and(|m| m.state == MemberState::Gone);
+        let here =
+            |node: &str| node == me || member(node).is_some_and(|m| earlier_of(member(&me), m));
         let place = entries.iter().find(|e| {
-            e.count > 0 && e.wanted <= former.wanted && e.owner.0 != me && !gone(&e.owner.0)
+            let owner = e.owner.0.as_str();
+            e.count > 0 && e.wanted <= former.wanted && !here(owner) && !gone(owner)
         });
         if let Some(place) = place.filter(|_| !copied) {
             let owner = place.owner.0.as_str();
@@ -1876,12 +1968,15 @@ impl<S: Store + 'static> Deployer<S> {
             )));
         }
         if let Some((member, why, until)) = may_run_on(&members, &me, now) {
-            return Ok(Some(format!(
-                "the node `{}` {why}, and counts for {} more minutes as one that may still run \
-                 {name} with",
-                member.name,
-                minutes(until)
-            )));
+            let node = &member.name;
+            return Ok(Some(match until {
+                Some(until) => format!(
+                    "the node `{node}` {why}, and counts for {} more minutes as one that may \
+                     still run {name} with",
+                    minutes(until)
+                ),
+                None => format!("the node `{node}` {why}; it may still run {name} with"),
+            }));
         }
         Ok(None)
     }
@@ -2232,10 +2327,15 @@ impl<S: Store + 'static> Deployer<S> {
                 }
                 let why = internal("the node that made the volume stopped before it was ready");
                 report.abandoned += 1;
-                let (gone, given_up) = self.abandon(volume.id, &why).await;
+                let (left, given_up) = self.abandon(volume.id, &why).await;
                 if given_up {
                     self.say_create_failed(volume, None, &why);
                 }
+                let gone = match &left {
+                    Left::Removing(volume) => self.is_removed(volume).await,
+                    Left::LateTree(id) => self.remove_late_tree(*id, &why).await,
+                    Left::Unknown => false,
+                };
                 report.removed += u64::from(gone);
                 return Ok(());
             }

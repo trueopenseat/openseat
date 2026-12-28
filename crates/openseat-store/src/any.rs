@@ -29,6 +29,7 @@ use crate::model::{
 };
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
+    Unseen,
 };
 use crate::model::{
     CacheClaim, ClaimEnd, DashboardBinding, DashboardCode, DashboardIssue, EnvironmentClaim,
@@ -1293,7 +1294,7 @@ forward! {
         fn declare_place(space: SpaceId, wanted: i64, min: u32) -> StoreResult<i64>;
         fn make_place(space: SpaceId) -> StoreResult<i64>;
         fn raise_wanted(space: SpaceId, min: u32) -> StoreResult<i64>;
-        fn set_own_entries(node: &NodeId, running: &[RunningPlaces]) -> StoreResult<Vec<Dropped>>;
+        fn set_own_entries(node: &NodeId, running: &[RunningPlaces], unseen: &Unseen) -> StoreResult<Vec<Dropped>>;
         fn entries_of(space: SpaceId) -> StoreResult<Vec<Entry>>;
         fn entries_all() -> StoreResult<Vec<Entry>>;
         fn below_minimum() -> StoreResult<Vec<BelowMinimum>>;

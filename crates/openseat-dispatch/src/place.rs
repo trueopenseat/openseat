@@ -646,9 +646,11 @@ impl Dispatcher {
     /// the oldest first; one that gets none is stopped, and the event
     /// `space.over_limit` says so. Nothing is added except by a claim.
     ///
-    /// Nothing is compared while a backend has not listed its instances or
-    /// instances wait for the spec of their space: a place of theirs would
-    /// be taken off, and another node would hold the space for empty.
+    /// Nothing is compared before the first adoption has ended or
+    /// while another one is under way, and a space is
+    /// left out while its instances wait for its spec or may be on a backend
+    /// that has not listed them: a place of theirs would be taken off, and
+    /// another node would hold the space for empty.
     ///
     /// An error when the `Placement` did not answer: nothing was
     /// changed, and the next comparison does the work.
@@ -658,14 +660,12 @@ impl Dispatcher {
             return Ok(report);
         };
         let ctx = &*self.ctx;
-        if ctx.adopting.load(std::sync::atomic::Ordering::SeqCst) > 0
-            || !self.held_backends().is_empty()
-            || self.keeps_unread(|_| true)
-        {
+        if ctx.adopting.load(Ordering::SeqCst) > 0 || !ctx.adopted.load(Ordering::SeqCst) {
             return Ok(report);
         }
         // No call is half applied while this is held.
         let _alone = Arc::clone(&ctx.place_ops).write_owned().await;
+        let unseen = self.unseen();
         let spaces: Vec<Arc<Shared>> = self.all_spaces();
         // Places held, and instances of users that run without one.
         type Key = (SpaceId, VersionId, i64, Option<UserId>);
@@ -711,9 +711,13 @@ impl Dispatcher {
                 },
             )
             .collect();
-        let dropped = timed(ctx, COMPARE_LIMIT, placed.placement.compare(&running))
-            .await
-            .ok_or_else(unavailable)??;
+        let dropped = timed(
+            ctx,
+            COMPARE_LIMIT,
+            placed.placement.compare(&running, &unseen),
+        )
+        .await
+        .ok_or_else(unavailable)??;
         for lack in dropped {
             let Some(shared) = self.find(lack.space) else {
                 continue;

@@ -1489,11 +1489,17 @@ impl openseat_types::ports::Placement for StorePort {
     fn compare<'a>(
         &'a self,
         running: &'a [openseat_types::ports::RunningPlaces],
+        unseen: &'a openseat_types::ports::Unseen,
     ) -> openseat_types::ports::PortFuture<
         'a,
         openseat_types::error::Result<Vec<openseat_types::ports::Dropped>>,
     > {
-        Box::pin(async move { Ok(self.store.set_own_entries(&self.node, running).await?) })
+        Box::pin(async move {
+            Ok(self
+                .store
+                .set_own_entries(&self.node, running, unseen)
+                .await?)
+        })
     }
 }
 

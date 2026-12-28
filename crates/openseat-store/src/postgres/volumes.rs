@@ -17,7 +17,7 @@ use super::{PgStore, get, parsed, repeated_insert, sql, word};
 use crate::model::{
     FormerUser, Millis, MountEnd, MountFacts, Space, Volume, VolumeMountRow, VolumeState,
     VolumeStep, VolumeSums, lowest_free, mount_end, mount_end_text, quota_method,
-    quota_method_text, volume_state, volume_state_text, writes_now,
+    quota_method_text, volume_state, volume_state_text, writers_of, writes_now,
 };
 use crate::repo::{StoreError, StoreResult, VolumeRepo};
 use openseat_types::id::{GalaxyId, SpaceId, VolumeId};
@@ -299,8 +299,10 @@ impl VolumeRepo for PgStore {
         with_retry!(self, "set_shared_writers", |tx| {
             let before = guard_volume(tx, id).await?;
             let mounts = mounts_in(tx, MOUNTS_OF_VOLUME, &id.to_string()).await?;
-            let writers = mounts.iter().filter(|mount| !mount.read_only).count();
-            let after = before.shared(revision, on, writers, now)?;
+            let former = tx
+                .all(sql(FORMER_USERS).bind(id.to_string()), former_from)
+                .await?;
+            let after = before.shared(revision, on, &writers_of(&mounts), &former, now)?;
             write_volume(tx, &after).await?;
             Ok(End::Commit(after))
         })

@@ -636,11 +636,23 @@ volume is not removed. The message says what is waited for:
 *   a space that was deleted: for one hour, since its places went with it;
 *   a node that was declared gone: for one hour. A Hub that is cut off keeps
     serving, so its instances may still write;
-*   a node that started again: for one hour from its start, because it may be
-    ending instances of before;
+*   another node that has just joined: for one hour from its start, because it
+    may be ending instances of before. The Hub does not always know whether a
+    node was there before, so a new node costs this hour too;
+*   another node that says that it may run something it cannot count: for as long
+    as it says so. That is a node with a backend that has not answered since the
+    Hub started, or with instances whose space it cannot read. See to the
+    backend, or stop the node;
 *   a node that stopped and left its instances running: until it has been back
     for one hour, and for 24 hours at most;
 *   everything, after `openseat-hub db copy`: for one hour from the copy.
+
+A node does not wait for its own earlier start: a Hub knows what it runs as soon
+as it has taken over the instances of before, a few moments after its start. So
+on a single node a restart makes no volume wait.
+
+The same holds for turning shared writers off: it is refused while two spaces
+write, or while one does and another one of before may still.
 
 After that the Hub allows the next writer, whatever the node does. It cannot
 see a host that it does not reach, so some things are yours to do:

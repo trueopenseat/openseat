@@ -878,6 +878,11 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        placement::the_comparison_leaves_what_is_unseen,
+        &open().await,
+    )
+    .await;
     boxed(placement::a_user_s_own_instance, &open().await).await;
     boxed(
         placement::deleting_a_space_removes_its_placement,
