@@ -26,7 +26,7 @@ use openseat_exec::backend::{
     Backend, DeadlineSet, Established, FoundImage, InstanceRef, LastEstablished, Protection, RunRef,
 };
 use openseat_exec::conformance::protections::{self, Outcome};
-use openseat_exec::conformance::{Harness, lifecycle};
+use openseat_exec::conformance::{Harness, lifecycle, volumes};
 use openseat_exec::podman::PodmanBackend;
 use openseat_exec::podman::establish::Target;
 use openseat_exec::podman::kind::{ALLOW_REFUSED, Settings};
@@ -264,6 +264,11 @@ async fn the_podman_backend_passes_the_conformance_suite() {
     }
     let harness = real.harness();
     lifecycle::run_all(&backend, &harness).await;
+    // A host whose configuration has no place for volumes says why.
+    match backend.volume_support().await {
+        support if support.volumes => volumes::run_all(&backend, &harness, true).await,
+        support => eprintln!("skipped: the cases for volumes: {support:?}"),
+    }
     // A second backend object, as after a Hub restart: established from
     // the first one's record (C83), as a Hub's next start is, so that it
     // starts no probe.

@@ -34,7 +34,6 @@ use crate::podman::maint::{self, Maint, MaintError, MaintOp, Tree, status};
 use crate::podman::spec::{self, HUB_LABEL};
 use crate::podman::trees::SHORT_LIMIT;
 use crate::systemd::helper_client::{HelperClient, HelperError};
-use crate::systemd::protocol::HelperErrorCode;
 use crate::systemd::volumes::{BUSY_FOR, no_hard_quota, volume_error, when_free};
 use openseat_shim::volume::Measured;
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -236,19 +235,10 @@ impl State {
 
 /// The error of a hard quota that was not set.
 fn quota_error(e: HelperError) -> Error {
-    match &e {
-        HelperError::Refused { code, .. }
-            if !matches!(
-                code,
-                HelperErrorCode::UnsupportedVersion
-                    | HelperErrorCode::VolumeQuotaUnavailable
-                    | HelperErrorCode::VolumeNoGid
-            ) =>
-        {
-            volume_error(e)
-        }
-        _ => Error::new(ErrorCode::VolumeQuotaUnavailable, no_helper(&e)),
+    if matches!(e, HelperError::Refused { .. }) && !e.is_unsupported_version() {
+        return volume_error(e);
     }
+    Error::new(ErrorCode::VolumeQuotaUnavailable, no_helper(&e))
 }
 
 /// What a helper that sets no quota said, and what to do.

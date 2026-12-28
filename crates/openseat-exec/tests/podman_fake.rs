@@ -11743,6 +11743,22 @@ async fn a_hard_quota_is_set_before_the_volume_counts_or_there_is_none() {
         "not for a measured one"
     );
 
+    // A helper that works on something else is asked again.
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let busy = quotas(&place, 9, move |_| {
+        if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            refusal(HelperErrorCode::Busy)
+        } else {
+            done()
+        }
+    });
+    let with_busy = established(&place)
+        .await
+        .with_volume_quotas(busy.client(), true);
+    let made = with_busy.create_volume(VolumeId::new(), QUOTA, true, Some(GROUP + 2));
+    made.await.unwrap();
+    assert_eq!(busy.asked.lock().unwrap().len(), 2);
+
     // The helper cannot, is too old, does not answer, or there is none.
     let left = names_in(&root);
     let unable = quotas(&place, 9, |_| {
