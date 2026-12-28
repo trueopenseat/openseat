@@ -3,6 +3,8 @@
 # machine whose own PID 1 is not systemd (a container, a build sandbox).
 #
 #   boot-systemd-ns.sh start     boots it and prints its PID
+#   boot-systemd-ns.sh stop      kills the one `start` booted, and with it
+#                                everything that runs inside
 #
 # The PID is written to $OPENSEAT_NS_DIR/systemd.pid (default: the directory
 # of this script). Run commands inside with
@@ -10,7 +12,10 @@
 #   nsenter -t "$(cat systemd.pid)" -m -p <command>
 #
 # Inside, /run and /tmp are private; the rest of the filesystem and the
-# network are the machine's own.
+# network are the machine's own. The kernel's settings (/proc/sys) are the
+# machine's too, and can only be read: systemd raises some at its start. The
+# machine's own services that would change it, or work on its data, are masked
+# inside before systemd starts. All cgroups inside are below one of its own.
 #
 # With OPENSEAT_NS_OVERLAY=<directory>, /usr, /etc and /var are private too:
 # each is an overlay over the machine's own, and what is written inside
@@ -25,9 +30,26 @@
 # detects that and says so.
 #
 # Needs root. Does not touch the machine's own cgroup mounts or processes.
+#
+# OPENSEAT_NS_CONTAINER= (set, and empty) boots systemd without telling it
+# that it is in a container.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 state=${OPENSEAT_NS_DIR:-$here}
+# Services of the machine: databases and daemons, what sets up its devices,
+# its network, its clock and its kernel, and its scheduled work.
+masked="docker.service docker.socket containerd.service redis.service
+  redis-server.service postgresql.service postgresql@.service ssh.service
+  ssh.socket sshd.service sshd.socket cron.service crond.service
+  console-getty.service getty@.service getty.target timers.target
+  systemd-networkd.service systemd-networkd.socket systemd-resolved.service
+  systemd-timesyncd.service NetworkManager.service
+  systemd-udevd.service systemd-udevd-control.socket
+  systemd-udevd-kernel.socket systemd-udev-trigger.service
+  systemd-modules-load.service systemd-sysctl.service systemd-binfmt.service
+  proc-sys-fs-binfmt_misc.automount systemd-remount-fs.service
+  systemd-random-seed.service systemd-tmpfiles-setup-dev-early.service
+  systemd-tmpfiles-setup-dev.service"
 if [ "$1" = inner ]; then
   mount --make-rprivate /
   mount -t proc proc /proc
@@ -37,6 +59,12 @@ if [ "$1" = inner ]; then
   # A private /tmp: systemd empties /tmp at boot, and the real one is in use.
   mount -t tmpfs -o mode=1777 tmpfs /tmp
   mkdir -p /run/lock
+  mount --bind /proc/sys /proc/sys
+  mount -o remount,bind,ro /proc/sys
+  # This directory comes before /etc/systemd/system.
+  masks=/run/systemd/system.control
+  mkdir -p "$masks"
+  for unit in $masked; do ln -s /dev/null "$masks/$unit"; done
   if [ -n "${OPENSEAT_NS_OVERLAY:-}" ]; then
     for dir in usr etc var; do
       mkdir -p "$OPENSEAT_NS_OVERLAY/$dir/upper" "$OPENSEAT_NS_OVERLAY/$dir/work"
@@ -44,15 +72,79 @@ if [ "$1" = inner ]; then
         -o "lowerdir=/$dir,upperdir=$OPENSEAT_NS_OVERLAY/$dir/upper,workdir=$OPENSEAT_NS_OVERLAY/$dir/work" "/$dir"
     done
   fi
-  exec env container=openseat-test /lib/systemd/systemd --system --log-target=console --show-status=false
+  if [ -n "${OPENSEAT_NS_CONTAINER-openseat-test}" ]; then
+    export container="${OPENSEAT_NS_CONTAINER-openseat-test}"
+  else
+    unset container
+  fi
+  exec /lib/systemd/systemd --system --log-target=console --show-status=false
+fi
+# When process $1 started, in ticks of the machine's clock.
+started_at() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+# The PID of the systemd `start` booted, if it still runs. A PID can be given
+# to another process; the time of its start tells them apart. Its command line
+# does not: a re-execution of systemd changes it.
+running() {
+  local pid
+  pid=$(cat "$state/systemd.pid" 2>/dev/null) || return 1
+  [ -n "$pid" ] && [ "$(started_at "$pid")" = "$(cat "$state/systemd.started" 2>/dev/null)" ] || return 1
+  [ -d "/proc/$pid" ] && echo "$pid"
+}
+remove_cgroup() {
+  local cgroup
+  cgroup=$(cat "$state/cgroup" 2>/dev/null) || return 0
+  case "$cgroup" in
+    */openseat-ns.[0-9]*)
+      for _ in $(seq 50); do
+        [ -d "$cgroup" ] || break
+        find "$cgroup" -depth -type d -exec rmdir {} + 2>/dev/null && break
+        sleep 0.1
+      done
+      if [ -d "$cgroup" ]; then echo "the cgroup $cgroup is still in use" >&2; return 1; fi ;;
+  esac
+  rm -f "$state/cgroup"
+}
+if [ "$1" = stop ]; then
+  if pid=$(running); then
+    # The kernel ends every process of the namespace with its first.
+    kill -KILL "$pid"
+    for _ in $(seq 100); do [ -d "/proc/$pid" ] || break; sleep 0.1; done
+  else
+    echo "no systemd that was booted from $state runs" >&2
+  fi
+  remove_cgroup
+  rm -f "$state/systemd.pid" "$state/systemd.started"
+  exit 0
 fi
 if [ "$1" != start ]; then
-  echo "usage: $0 start" >&2
+  echo "usage: $0 start | stop" >&2
   exit 2
 fi
 mkdir -p "$state"
+if pid=$(running); then
+  echo "the systemd booted from $state still runs (PID $pid); stop it first" >&2
+  exit 1
+fi
 test -s /etc/machine-id || systemd-machine-id-setup >/dev/null 2>&1
-nohup setsid unshare --pid --fork --mount --cgroup "$here/boot-systemd-ns.sh" inner > "$state/boot.log" 2>&1 &
+# A cgroup below this process's own, where the machine has a cgroup2 mount
+# that can be written. systemd would otherwise make its slices beside the
+# machine's groups and leave them there.
+rm -f "$state/cgroup"
+hierarchy=$(awk '$3 == "cgroup2" { print $2; exit }' /proc/mounts)
+if [ -n "$hierarchy" ]; then
+  above=$hierarchy$(sed -n 's/^0:://p' /proc/self/cgroup)
+  cgroup=${above%/}/openseat-ns.$$
+  if mkdir "$cgroup" 2>/dev/null; then
+    for controller in $(cat "$above/cgroup.controllers"); do
+      { echo "+$controller" > "$above/cgroup.subtree_control"; } 2>/dev/null || true
+    done
+    echo "$cgroup" > "$state/cgroup"
+  fi
+fi
+nohup setsid bash -c '
+  [ ! -s "$1/cgroup" ] || echo $$ > "$(cat "$1/cgroup")/cgroup.procs"
+  exec unshare --pid --fork --mount --cgroup "$2" inner
+' boot "$state" "$here/boot-systemd-ns.sh" > "$state/boot.log" 2>&1 &
 unshare=$!
 pid=
 for i in $(seq 30); do
@@ -67,9 +159,14 @@ for i in $(seq 30); do
 done
 if [ -z "$pid" ]; then
   echo "systemd did not start; see $state/boot.log" >&2
+  # Only what this call started: the first process of its namespace.
+  inside=$(pgrep -P "$unshare" || true)
+  if [ -n "$inside" ] && [ "$(readlink "/proc/$inside/ns/pid")" != "$(readlink /proc/self/ns/pid)" ]; then
+    kill -KILL "$inside"
+  fi
+  remove_cgroup || true
   exit 1
 fi
+started_at "$pid" > "$state/systemd.started"
 echo "$pid" > "$state/systemd.pid"
-# Services of the machine that systemd started on its own and the tests do not need.
-nsenter -t "$pid" -m -p systemctl stop docker.service docker.socket containerd.service redis-server.service postgresql.service 'postgresql@*.service' console-getty.service 'getty@*.service' 2>/dev/null || true
 echo "systemd is PID $pid; state: $(nsenter -t "$pid" -m -p systemctl is-system-running)"

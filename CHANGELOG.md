@@ -16,10 +16,25 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   with an error, and the code had no other way. Affected was every Hub on the
   `systemd` backend that runs from the packaged units: each document, each
   space of type `static` and each job with an output of its own. The
-  deployment or the run did not end, its log said `the run ended and its
-  output could not be taken over`, and the Hub served no file of an output.
-  Services, and scripts without an output, were not affected. A run that
-  still waits to be finished is finished after the upgrade.
+  deployment or the run ended with `run.output_refused: the run left no
+  output directory`, and the Hub served no file of an output. Services, and
+  scripts without an output, were not affected. Deploy or run again after the
+  upgrade: those outputs were not kept.
+- Fixed: a fault of the system while `openseat-helper` took over a run's
+  output lost the output, and the next try blamed the project for having left
+  none. Affected was every Hub on the `systemd` backend where such a fault
+  came up. The output now stays until it is taken over: the Hub tries again,
+  and after five tries the run's log and the Hub's log name the cause. An
+  output that was refused is refused with the same words when the Hub asks
+  again, also after a restart of the Hub.
+- Fixed: on a Hub installed in a container that runs systemd (LXC,
+  `systemd-nspawn`), the moving deadline of a run, a build or an instance came
+  late by as long as the host had been up when the container started. The
+  deadline stops what a node still runs after the other nodes gave it up
+  (`cluster.run_grace`), so affected were clusters with nodes in such
+  containers: the same run could go on twice. Hosts and virtual machines were
+  not affected. The helper now also asks systemd when each such timer will
+  fire, and a wrong time is an error in the Hub's log.
 - Fixed, for the same reason: an installed Hub did not find its host's C
   library, and refused every uploaded Rust program that is linked against
   glibc with `binary.libc_unsupported`. `openseat-hub check` in a shell found it.
@@ -28,6 +43,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - An output that the system does not let the Hub read is now an error in the
   Hub's log. It was a silent "no such page".
 - Published outputs need Linux 5.8 or later (before: 5.6).
+
+### Host tests
+
+- `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
+  longer changes kernel settings of the machine (it raised
+  `net.unix.max_dgram_qlen`), starts none of the machine's own daemons, keeps
+  its cgroups below one of its own, and has a command `stop`.
 
 ### Uploaded Rust programs
 
