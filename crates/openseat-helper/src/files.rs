@@ -279,6 +279,8 @@ pub(crate) enum Point {
     Made,
     /// A walk saw a directory of this name and is about to open it.
     BeforeOpen,
+    /// A removal is about to move a directory of this name to the top.
+    BeforeMove,
 }
 
 /// Runs the test's hook for this moment; outside unit tests nothing.
@@ -432,14 +434,14 @@ pub fn remove_tree_until(
     }
     let top = open_dir(parent, name)?;
     let device = stat_fd(&top)?.st_dev;
-    let mut moved = 0u64;
+    let mut moves = Moves::default();
     empty_dir(
         top.as_fd(),
         top.as_fd(),
         device,
         0,
         &mut report,
-        &mut moved,
+        &mut moves,
         stop,
     )?;
     report.entries += 1;
@@ -447,6 +449,21 @@ pub fn remove_tree_until(
         .map_err(|e| failed("remove the directory", name, e))?;
     Ok(Some(report))
 }
+
+/// What a removal keeps of the directories it moves to the top.
+#[derive(Default)]
+struct Moves {
+    /// How many names were removed or moved, in the whole tree.
+    done: u64,
+    /// Why the last one that could not be moved was not, in this pass over
+    /// the whole tree: a quota that is used up, for example. The rest is
+    /// removed first, which may be what makes room.
+    refused: Option<FileError>,
+}
+
+/// The most names that a pass reads when none of the first could be
+/// removed.
+const WIDEST_BATCH: usize = 64 * BATCH;
 
 /// Removes everything inside `dir`, which lies `depth` levels beneath
 /// `top`.
@@ -456,18 +473,23 @@ fn empty_dir(
     device: u64,
     depth: usize,
     report: &mut Removal,
-    moved: &mut u64,
+    moves: &mut Moves,
     stop: &dyn Fn() -> bool,
 ) -> Result<()> {
     // Passes in a row that removed nothing. A name can be swapped between
     // looking and removing, which is tried again; a tree that something
     // keeps filling is given up on.
     let mut stalled = 0;
+    let mut most = BATCH;
     loop {
-        let batch = names(dir, BATCH)?;
+        if depth == 0 {
+            moves.refused = None;
+        }
+        let batch = names(dir, most)?;
         if batch.is_empty() {
             return Ok(());
         }
+        let before = moves.done;
         let mut progress = false;
         for name in &batch {
             if stop() {
@@ -485,6 +507,7 @@ fn empty_dir(
                 match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
                     Ok(()) => {
                         report.note(&stat);
+                        moves.done += 1;
                         progress = true;
                     }
                     // Gone, or swapped for a directory: the next pass.
@@ -496,6 +519,7 @@ fn empty_dir(
             match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
                 Ok(()) => {
                     report.note(&stat);
+                    moves.done += 1;
                     progress = true;
                     continue;
                 }
@@ -513,8 +537,14 @@ fn empty_dir(
                 // Too deep to hold one more open directory: move it to the
                 // top, where a later pass finds it. Both ends of the move
                 // are open descriptors inside the tree.
-                move_to_top(dir, name, top, moved)?;
-                progress = true;
+                match move_to_top(dir, name, top) {
+                    Ok(()) => {
+                        moves.done += 1;
+                        progress = true;
+                    }
+                    // The other names first.
+                    Err(e) => moves.refused = Some(e),
+                }
                 continue;
             }
             reach(Point::BeforeOpen, name)?;
@@ -530,10 +560,11 @@ fn empty_dir(
                     "is on another filesystem: something is mounted inside the tree",
                 ));
             }
-            empty_dir(child.as_fd(), top, device, depth + 1, report, moved, stop)?;
+            empty_dir(child.as_fd(), top, device, depth + 1, report, moves, stop)?;
             match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
                 Ok(()) => {
                     report.note(&stat);
+                    moves.done += 1;
                     progress = true;
                 }
                 // Moved away meanwhile, or filled again: the next pass.
@@ -543,7 +574,18 @@ fn empty_dir(
         }
         if progress {
             stalled = 0;
+        } else if moves.refused.is_some() && batch.len() >= most && most < WIDEST_BATCH {
+            // None of these: there are others.
+            most *= 4;
+        } else if moves.refused.is_some() && depth > 0 {
+            // The rest of the tree first; the top then comes here again.
+            return Ok(());
         } else {
+            if moves.done == before
+                && let Some(e) = moves.refused.take()
+            {
+                return Err(e);
+            }
             stalled += 1;
             if stalled > 8 {
                 return Err(FileError::Failed(
@@ -556,18 +598,14 @@ fn empty_dir(
     }
 }
 
-fn move_to_top(
-    dir: BorrowedFd<'_>,
-    name: &OsStr,
-    top: BorrowedFd<'_>,
-    moved: &mut u64,
-) -> Result<()> {
-    for _ in 0..1024 {
-        *moved += 1;
-        let fresh = OsString::from(format!(".openseat-removing-{moved}"));
-        match rustix::fs::renameat(dir, name, top, &fresh) {
+/// Moves the directory `name` of `dir` to the top, under a name that a
+/// program that wrote the tree cannot have made before.
+fn move_to_top(dir: BorrowedFd<'_>, name: &OsStr, top: BorrowedFd<'_>) -> Result<()> {
+    reach(Point::BeforeMove, name)?;
+    for _ in 0..16 {
+        match rustix::fs::renameat(dir, name, top, openseat_shim::walk::removing_name()) {
             Ok(()) | Err(Errno::NOENT) => return Ok(()),
-            // The fresh name is taken: try the next one.
+            // The new name is taken: another.
             Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR | Errno::ISDIR) => {}
             Err(e) => return Err(failed("move the directory", name, e)),
         }
@@ -1431,6 +1469,109 @@ mod tests {
         // and the top.
         assert_eq!(removal.entries, 2 * depth as u64 + 3);
         assert!(!dir.path().join("t").exists());
+    }
+
+    /// Renames `dir/name` until a listing of `dir` names it first.
+    fn put_first(dir: &Path, name: &str) {
+        let mut at = dir.join(name);
+        for n in 0..20_000 {
+            if std::fs::read_dir(dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+                == at
+            {
+                return;
+            }
+            let next = dir.join(format!("{name}-{n}"));
+            std::fs::rename(&at, &next).unwrap();
+            at = next;
+        }
+        panic!("no name comes first");
+    }
+
+    /// Files of the names that a removal gave what lies too deep, made by
+    /// an app before, stopped every removal for ever.
+    #[test]
+    fn names_made_before_do_not_stop_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("t");
+        std::fs::create_dir(&tree).unwrap();
+        for n in 1..=1100 {
+            std::fs::write(tree.join(format!(".openseat-removing-{n}")), b"").unwrap();
+        }
+        std::fs::create_dir_all(tree.join("deep").join("d/".repeat(MAX_REMOVE_DEPTH + 9))).unwrap();
+        put_first(&tree, "deep");
+        let root_fd = open_root(dir.path()).unwrap();
+        remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert!(!tree.exists());
+    }
+
+    /// A directory that cannot be moved up, as when a quota is used up,
+    /// does not keep the rest: that may be what makes room. Only a pass
+    /// that removes nothing ends the removal, with the reason.
+    #[test]
+    fn what_cannot_be_moved_does_not_keep_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("t");
+        std::fs::create_dir_all(tree.join("deep").join("d/".repeat(MAX_REMOVE_DEPTH + 9))).unwrap();
+        for n in 0..50 {
+            std::fs::create_dir(tree.join(format!("dir{n}"))).unwrap();
+            std::fs::write(tree.join(format!("dir{n}/file")), b"").unwrap();
+        }
+        put_first(&tree, "deep");
+        let full = std::rc::Rc::new(std::cell::Cell::new(true));
+        let now = full.clone();
+        hook::set(move |point, _| match point {
+            Point::BeforeMove if now.get() => Err(FileError::Failed("quota used up".to_owned())),
+            _ => Ok(()),
+        });
+        let root_fd = open_root(dir.path()).unwrap();
+        let e = remove_tree(&root_fd, name("t")).unwrap_err();
+        assert!(e.to_string().contains("quota used up"), "{e}");
+        assert_eq!(
+            std::fs::read_dir(&tree).unwrap().count(),
+            1,
+            "the rest is gone"
+        );
+        // One failure, and then there is room.
+        let calls = std::cell::Cell::new(0);
+        hook::set(move |point, _| {
+            if point == Point::BeforeMove {
+                calls.set(calls.get() + 1);
+            }
+            match (point, calls.get()) {
+                (Point::BeforeMove, 1) => Err(FileError::Failed("quota used up".to_owned())),
+                _ => Ok(()),
+            }
+        });
+        std::fs::write(tree.join("frees"), b"").unwrap();
+        remove_tree(&root_fd, name("t")).unwrap().unwrap();
+        assert!(!tree.exists());
+    }
+
+    /// More names that cannot be moved than one pass reads do not hide the
+    /// others.
+    #[test]
+    fn many_that_cannot_be_moved_hide_no_other_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("t").join("d/".repeat(MAX_REMOVE_DEPTH));
+        std::fs::create_dir_all(&deep).unwrap();
+        for n in 0..300 {
+            std::fs::write(deep.join(format!("f{n}")), b"").unwrap();
+        }
+        for n in 0..BATCH + 100 {
+            std::fs::create_dir_all(deep.join(format!("d{n}/x"))).unwrap();
+        }
+        hook::set(|point, _| match point {
+            Point::BeforeMove => Err(FileError::Failed("quota used up".to_owned())),
+            _ => Ok(()),
+        });
+        let root_fd = open_root(dir.path()).unwrap();
+        remove_tree(&root_fd, name("t")).unwrap_err();
+        assert_eq!(std::fs::read_dir(&deep).unwrap().count(), BATCH + 100);
     }
 
     #[test]

@@ -357,17 +357,14 @@ follow_max_idle = "90d"
 #   allow_binary = false             # nobody may, whatever their role
 #   binary_max_size = "256MiB"       # the largest program that is accepted
 
-# Where the volumes of galaxies are kept. Read and checked in this release;
-# volumes come with a later part of the galaxies work. The values are the
-# defaults, but for project_ids, which has none. See docs/configuration.md.
+# Where the volumes of galaxies are kept. The values are the defaults, but
+# for project_ids, which has none. See docs/configuration.md.
 #   [storage]
 #   volumes_dir = "/var/lib/openseat/volumes"   # best a file system of its own
 #   measured_quotas = false          # allow quotas that are only measured
 #   project_ids = [500000, 500999]   # needed for quotas the disk enforces
 
-# Galaxies: groups of spaces with members and volumes of their own. The
-# two `volume_` keys are read and checked only; volumes come with a later
-# part of the work.
+# Galaxies: groups of spaces with members and volumes of their own.
 #   [galaxies]
 #   max = 1000
 #   reserved_names = []              # names no galaxy may take

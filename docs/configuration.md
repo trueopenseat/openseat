@@ -334,7 +334,7 @@ dashboard on or off, see [addresses.md](./addresses.md#changes-on-the-hubs-own-p
 | `uid_range` | two integers | `[61184, 65519]` | The first and the last user id the helper may give to spaces and builds. The first must be lower than the last and at least 1000. The range must not include 65534, 65535 or 4294967295. The default is also systemd's range for `DynamicUser=` services: the helper never chooses an id that systemd gave out, that has an account it did not make, or that a process holds, and writes its accounts early in the boot so that systemd sees them. For a new installation, choose a range outside systemd's and outside every account, for example `[200000, 299999]`, so that no dynamic user can ever be given a space's id; why, and what the helper does not see (a name service that asks a server itself), is in [platforms.md](platforms.md#differences-found-and-what-the-helper-does). An existing installation keeps its range. |
 | `require` | list of protections | all six | The protections the backend must report. If one is missing, the Hub starts, serves its API, and refuses every deployment with `isolation.protection_missing`. No name may appear twice. |
 | `namespace` | string | absent | For tests, beside an installation: 1 to 8 small letters or digits, starting with a letter. Absent, every name of the `systemd` kind is `openseat...` as it always was. With it, the prefix is `openseat-ns-<namespace>` and every name derives from it: units `<prefix>-i-`, `-r-`, `-b-`, `-p-`, `-n-` and `-v-`, deadline timers `dl-<prefix>-...`, unit users `<prefix>-u<id>`, groups of volumes `<prefix>-v<gid>`, the runtime directory `/run/<prefix>`, the directory of network namespaces `/run/<prefix>-netns` and the helper's socket `/run/<prefix>-helper/helper.sock` (the socket is derived, not configured, and the helper refuses to serve another). A helper and a Hub that read the same file agree on the names without any message between them. The helper owns that one prefix: it refuses, lists, stops and sweeps no unit of another, and treats another installation's account records as foreign. Not compared between the nodes of a cluster. `/run/userdb` and its lock are shared. The package's units, socket and tmpfiles are those of the default prefix; an AppArmor profile for `pasta` that names `/run/openseat-netns` does not allow `/run/<prefix>-netns`, and the installation's `prerm` stops only `openseat-i-`, `-r-`, `-b-`, `-p-`, `-n-` and `-v-` units, and removes only the records of `openseat-u<id>` and `openseat-v<gid>`. |
-| `volume_gids` | two integers | absent | The first and the last group id the helper may give to the volumes of galaxies. There is no default: without it there are no volumes on the `systemd` backend. The first must not be higher than the last and must be at least 1000. The range must not include 65534, 65535 or 4294967295, and must not meet `uid_range`. Choose one outside every group of the host and every range in `/etc/subgid`, for example `[70000, 70999]`: useradd gives subordinate ids from 100000 on. Read and checked in this release; volumes come later. |
+| `volume_gids` | two integers | absent | The first and the last group id the helper may give to the volumes of galaxies. There is no default: without it there are no volumes on the `systemd` backend. The first must not be higher than the last and must be at least 1000. The range must not include 65534, 65535 or 4294967295, and must not meet `uid_range`. Choose one outside every group of the host and every range in `/etc/subgid`, for example `[70000, 70999]`: useradd gives subordinate ids from 100000 on. |
 
 The six protections are `fs_isolation`, `distinct_identity`,
 `resource_limits`, `peer_isolation`, `network_policy` and
@@ -871,8 +871,7 @@ Following a branch of a space's Git source
 
 ## `[storage]`
 
-Where the volumes of galaxies are kept. The table is optional. This release
-reads and checks it; volumes come with a later part of the galaxies work.
+Where the volumes of galaxies are kept. The table is optional.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -889,8 +888,6 @@ its own.
 [Galaxies](./galaxies.md): groups of spaces with members and volumes of their
 own. The table is optional.
 `max`, `reserved_names` and the default bounds count when a galaxy is made.
-Volumes come with a later part of the galaxies work, and until then the two
-`volume_` keys are only read and checked.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -1105,7 +1102,7 @@ container-side ids its containers run under. Every key is optional.
 | `runtime_user` | user name | `"openseat-runtime"` | The user that runs Podman and serves the socket: lower-case letters, digits, `-` and `_`, starting with a letter or `_`, at most 32 characters. Not `root`, not the Hub's own user `openseat` and not `nobody`. |
 | `space_uids` | two integers | `[10000, 60000]` | The container-side ids of spaces, first and last, both included. Each space gets the lowest free one the first time anything is prepared for it, and keeps it. When the space is deleted its id is being released: it is given to no other space until everything the id owns has been removed from the host, and only then is it free again. |
 | `build_uids` | two integers | `[9000, 9999]` | The container-side ids of running builds, first and last. |
-| `volume_gids` | two integers | `[61000, 61999]` | The container-side group ids of the volumes of galaxies, first and last: each volume has one of its own. It must meet neither `space_uids` nor `build_uids`, nor the two ids the Hub's probe containers run as: the highest two next to each other that are in neither of those ranges and below 65534, so 65532 and 65533 with the defaults. When the key is absent and the default meets one of them, the Hub starts and this backend has no volumes until you set it. Volumes here also need `storage.volumes_dir` outside `server.data_dir` and version 2 of the set-up, see [podman.md](./podman.md#volumes). Read and checked in this release; volumes come later. |
+| `volume_gids` | two integers | `[61000, 61999]` | The container-side group ids of the volumes of galaxies, first and last: each volume has one of its own. It must meet neither `space_uids` nor `build_uids`, nor the two ids the Hub's probe containers run as: the highest two next to each other that are in neither of those ranges and below 65534, so 65532 and 65533 with the defaults. When the key is absent and the default meets one of them, the Hub starts and this backend has no volumes until you set it. Volumes here also need `storage.volumes_dir` outside `server.data_dir` and version 2 of the set-up, see [podman.md](./podman.md#volumes). |
 | `api_timeout` | duration | `"10s"` | The time limit of one call of Podman's API: from 1 second to 10 minutes. |
 | `accept_version` | text | unset | A Podman version outside 4.9.x to run on anyway, exactly as `podman version` writes it. |
 

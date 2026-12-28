@@ -736,6 +736,33 @@ impl OpDir {
     /// 64 bytes, holding two numbers, the bytes and the entries of the
     /// tree. Anything else is an error that names the file.
     pub fn read_size(&self) -> io::Result<(u64, u64)> {
+        let text = self.read_answer(64)?;
+        let mut fields = text.split_whitespace().map(str::parse::<u64>);
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(Ok(bytes)), Some(Ok(entries)), None) => Ok((bytes, entries)),
+            _ => Err(wrong(format!(
+                "{} does not hold two numbers: `{}`",
+                self.host_path().join(SIZE).display(),
+                text.escape_debug()
+            ))),
+        }
+    }
+
+    /// The answer `maint measure-volume` wrote, read as
+    /// [`OpDir::read_size`] reads.
+    pub fn read_volume_size(&self) -> io::Result<openseat_shim::volume::Measured> {
+        use openseat_shim::volume;
+        let text = self.read_answer(volume::MAX_ANSWER_BYTES as u64)?;
+        volume::Measured::parse(&text).ok_or_else(|| {
+            wrong(format!(
+                "{} does not hold what a volume was measured as",
+                self.host_path().join(SIZE).display()
+            ))
+        })
+    }
+
+    /// At most `max` bytes of the answer [`SIZE`].
+    fn read_answer(&self, max: u64) -> io::Result<String> {
         let shown = self.host_path().join(SIZE);
         let fd = open_beneath(
             self.dir.as_fd(),
@@ -755,17 +782,8 @@ impl OpDir {
             )));
         }
         let mut text = Vec::new();
-        std::fs::File::from(fd).take(64).read_to_end(&mut text)?;
-        let text = String::from_utf8_lossy(&text);
-        let mut fields = text.split_whitespace().map(str::parse::<u64>);
-        match (fields.next(), fields.next(), fields.next()) {
-            (Some(Ok(bytes)), Some(Ok(entries)), None) => Ok((bytes, entries)),
-            _ => Err(wrong(format!(
-                "{} does not hold two numbers: `{}`",
-                shown.display(),
-                text.escape_debug()
-            ))),
-        }
+        std::fs::File::from(fd).take(max).read_to_end(&mut text)?;
+        Ok(String::from_utf8_lossy(&text).into_owned())
     }
 
     /// The directory's descriptor.

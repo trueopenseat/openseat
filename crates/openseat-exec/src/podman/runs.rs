@@ -1127,6 +1127,7 @@ impl PodmanBackend {
             work_dir: PathBuf::from(translate(&pairs, &spec.workdir.to_string_lossy())),
             image_env,
             mounts,
+            volumes: Default::default(),
             tmp_bytes: tmp_bytes(limits.memory_bytes),
             limits,
             network: match spec.network {
@@ -1141,7 +1142,6 @@ impl PodmanBackend {
     }
 
     pub(super) async fn start_run_kind(&self, spec: RunSpec) -> Result<RunRef> {
-        crate::error::refuse_volumes(&spec.volumes, "podman")?;
         let live = self.live()?;
         let _working = self.work_on(spec.space_id, "a run of the space").await?;
         let run = RunRef {
@@ -1198,6 +1198,7 @@ impl PodmanBackend {
         if std::fs::symlink_metadata(&run_dir).is_ok() {
             return Err(super::id_in_use(&spec.instance_id));
         }
+        let (volumes, _held) = self.start_volumes(live, &spec.volumes).await?;
         if spec.network == Network::Allow {
             if let Some(why) = lock(&self.state).allow_refused.clone() {
                 return Err(Error::new(ErrorCode::BackendRuntimeRefused, why));
@@ -1245,7 +1246,7 @@ impl PodmanBackend {
         let bytes = serde_json::to_vec(&note).expect("a note is JSON");
         self.note_file(spec.run_id, NOTE, bytes).await?;
         let made = self
-            .make_run(live, spec, uid, host, &found_image, &mut test)
+            .make_run(live, spec, (uid, host), &found_image, volumes, &mut test)
             .await;
         match made {
             Ok(()) => {
@@ -1409,9 +1410,9 @@ impl PodmanBackend {
         &'a self,
         live: &Live,
         spec: &RunSpec,
-        uid: u32,
-        host: u32,
+        (uid, host): (u32, u32),
         found_image: &api::ImageInspect,
+        volumes: spec::Volumes,
         test: &mut Option<super::TestGuard<'a>>,
     ) -> std::result::Result<(), (Error, Option<String>)> {
         let fail = |e: Error| (e, None);
@@ -1505,13 +1506,14 @@ impl PodmanBackend {
         self.listen_for_log(spec.run_id, &spec.instance_id, host)
             .await
             .map_err(fail)?;
-        let plan = self.run_plan(
+        let mut plan = self.run_plan(
             spec,
             &live.hub_label,
             &found_image.id,
             image_env(&found_image.config.env),
             uid,
         );
+        super::volumes::add_to_plan(&mut plan, volumes);
         self.not_removing(spec.space_id).map_err(fail)?;
         let created = match live.client.create(&plan).await {
             Ok(created) => created,
