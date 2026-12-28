@@ -584,6 +584,13 @@ The rules for IPv6 addresses were not tried: the runners had no IPv6
 route. On a host with IPv6, the establishment's probe of the allowed
 network decides: it tries each address of the host, IPv6 ones included.
 
+On a host whose kernel has no IPv6 (`/proc/net/if_inet6` is not there), no
+program can make a connection over IPv6, and the probes of the allowed
+network and of the builds get `EAFNOSUPPORT` for the metadata addresses of
+IPv6. The Hub counts them as not reached there, and `allow` works. On a host
+that has IPv6, and for any IPv4 address, the same answer proves nothing: the
+protection stays pending and `allow` is refused.
+
 **A limit: addresses that change by themselves.** IPv6 temporary
 addresses (privacy extensions) rotate, often daily, and an address from
 a provider's DHCP may change. The rules hold the addresses at the time
@@ -1289,7 +1296,8 @@ holds, without network, with a directory of sockets of the Hub's mounted
 read-only. Besides the instances' attempts (but the read-only binds, as a
 build writes its environment), `build-outside` tries a direct connection
 to the host's listeners and the metadata addresses, which must fail
-(`ENETUNREACH`, `EHOSTUNREACH`, `EPERM`, `EACCES` or `ETIMEDOUT`), and
+(`ENETUNREACH`, `EHOSTUNREACH`, `EPERM`, `EACCES` or `ETIMEDOUT`; for an
+IPv6 address on a host without IPv6 also `EAFNOSUPPORT`), and
 `build-relay` connects to the build's socket, which must be reached. A
 protection whose build probe did not run, or could not decide, is pending
 for builds; a Hub start then probes again.
@@ -1940,9 +1948,6 @@ package as it was before the set-up (ZU1).
 *   The metadata addresses but AWS's and the link-local ones: no runner
     of another provider.
 *   A real reboot of a host with the backend.
-*   A host whose kernel has no IPv6, with `network = "allow"`: the probe of
-    the allowed network cannot judge the metadata addresses of IPv6 there
-    (`EAFNOSUPPORT`), and the Hub refuses `allow`.
 *   IPv6 address rules; a firewall; a real local network.
 *   SELinux; Debian 13 and Podman 5; hosts of the RHEL family.
 *   `hidepid` on `/proc`.

@@ -96,6 +96,8 @@ pub struct Host {
     pub selinux_enforce: PathBuf,
     /// `/proc/net/route`: the gateways an allowed network's probe tries.
     pub route: PathBuf,
+    /// `/proc/net/if_inet6`: there when the host has IPv6.
+    pub if_inet6: PathBuf,
     /// `/proc/sys/kernel/random/boot_id`: part of the user manager's
     /// start in the record's key (C134(5)).
     pub boot_id: PathBuf,
@@ -153,6 +155,7 @@ impl Host {
             cgroup_root: "/sys/fs/cgroup".into(),
             selinux_enforce: "/sys/fs/selinux/enforce".into(),
             route: "/proc/net/route".into(),
+            if_inet6: "/proc/net/if_inet6".into(),
             boot_id: "/proc/sys/kernel/random/boot_id".into(),
             show: netrules::systemctl(),
             signal: crate::podman::lifetime::kill_zero(),

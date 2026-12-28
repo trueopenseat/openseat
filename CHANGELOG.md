@@ -278,6 +278,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   [docs/podman.md](docs/podman.md#what-was-not-tried). An image with a link in
   place of `/mnt` starts nothing with a volume. `scripts/podman-tests.sh` has
   a section `VOLUMES`, and runs `e2e_volumes`.
+- Fixed: on a host whose kernel has no IPv6, a `podman` backend refused every
+  app with `network = "allow"`, the default, because its probe could not try
+  the metadata addresses of IPv6. They now count as not reached there.
 - In a galaxy's space, whoever may deploy there attaches integrations for
   viewers, and nobody's own account is used for the space's jobs
   (`space.galaxy_owned`). The page that asks a viewer names the galaxy and

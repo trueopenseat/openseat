@@ -1564,6 +1564,7 @@ impl PodmanBackend {
                 self.settings.podman.socket.clone(),
             ],
             route: self.host.route.clone(),
+            without_ipv6: crate::podman::host::without_ipv6(&self.host.if_inet6),
             maker: &self.maker,
             book: &self.probes,
             cgroup_root: self.host.cgroup_root.clone(),
