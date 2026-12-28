@@ -57,19 +57,22 @@ const MAX_TARGET_PARTS: usize = 4;
 /// The longest name of a directory on a Linux file system.
 const MAX_TARGET_PART_BYTES: usize = 255;
 
-/// Names that no component of a mount's target has.
-const KEPT_TARGET_PARTS: [&str; 2] = ["openseat", "shim"];
+/// Whether `part` is, or could be, a name of the Hub's own things in a
+/// container: no component of a mount's target is one.
+fn is_kept_name(part: &str) -> bool {
+    part.starts_with("openseat") || part == "shim"
+}
 
 /// Checks where a volume is mounted (GX-24): `/mnt/` and one to four
 /// components of `[a-z0-9._-]`, none starting with `.` and none a name of the
-/// Hub's own things in a container ([`KEPT_TARGET_PARTS`]): an image may have
+/// Hub's own things in a container ([`is_kept_name`]): an image may have
 /// a link in place of `/mnt`. The path is checked as text, because the parts of a `Path` hide a doubled or a last slash.
 pub fn check_mount_target(target: &Path) -> Result<(), String> {
     let allowed = |part: &str| {
         !part.is_empty()
             && part.len() <= MAX_TARGET_PART_BYTES
             && !part.starts_with('.')
-            && !KEPT_TARGET_PARTS.contains(&part)
+            && !is_kept_name(part)
             && part.bytes().all(|b| {
                 b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
             })
@@ -85,9 +88,8 @@ pub fn check_mount_target(target: &Path) -> Result<(), String> {
     } else {
         Err(format!(
             "the mount path {target:?} is not a path under `/mnt` with 1 to {MAX_TARGET_PARTS} \
-             names of a-z, 0-9, `.`, `_` and `-`, none starting with `.` and none \
-             `openseat` or `shim`, for example \
-             `/mnt/shared`"
+             names of a-z, 0-9, `.`, `_` and `-`, none starting with `.` none \
+             with `openseat` at its start and none `shim`, for example `/mnt/shared`"
         ))
     }
 }
@@ -950,6 +952,9 @@ mod tests {
             "/mnt/a/",
             // Where the Hub's own things are, should `/mnt` be a link.
             "/mnt/openseat",
+            // Of `/run/openseat-ctr` and of `/var/lib/openseat-podman`.
+            "/mnt/openseat-ctr",
+            "/mnt/openseat-podman",
             "/mnt/shim",
             "/mnt/a/openseat/b",
             &long,

@@ -185,6 +185,9 @@ struct Knobs {
     build_writes: usize,
     /// The exit status of maintenance operations by their word.
     maint_status: BTreeMap<String, i64>,
+    /// While it is `true`, a volume cannot be emptied, as when its quota is
+    /// used up.
+    volume_full: Arc<std::sync::atomic::AtomicBool>,
     /// A probe shaped as a build reaches the outside directly.
     outside_reaches: bool,
     /// A probe shaped as a build does not reach the build's socket.
@@ -305,6 +308,7 @@ impl Default for Knobs {
             build_fails_at: None,
             build_writes: 64,
             maint_status: BTreeMap::new(),
+            volume_full: Arc::default(),
             outside_reaches: false,
             relay_unreached: false,
             delete_fails: None,
@@ -1708,6 +1712,13 @@ impl Fake {
                                                 if knobs_now.maint_status.contains_key(&args[1]) {
                                                     return None;
                                                 }
+                                                if args[1] == "remove-volume"
+                                                    && knobs_now
+                                                        .volume_full
+                                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                                {
+                                                    return Some(1);
+                                                }
                                                 let groups = &mut world.volume_groups;
                                                 fake_volume(&args, &c.body, data_root, groups)
                                             });
@@ -2300,6 +2311,7 @@ impl Place {
             // The documentation address stands for the host's own: its
             // listener is opened on the loopback, which the fake runs
             // nothing against.
+            walk_waits: (Duration::from_millis(300), Duration::from_secs(20)),
             looks: openseat_types::shared::volumes::Looks::new(Duration::from_millis(400)),
             listen: Arc::new(|a| {
                 let at = if a == "192.0.2.7".parse::<IpAddr>().unwrap() {
@@ -11791,11 +11803,14 @@ async fn a_hard_quota_is_set_before_the_volume_counts_or_there_is_none() {
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::VolumeQuotaUnavailable, "{words}: {e}");
-        assert!(e.message.contains(words), "{words}: {e}");
+        assert!(e.message.contains("administrator"), "{words}: {e}");
+        for hidden in [words, "the helper's words", "/"] {
+            assert!(!e.message.contains(hidden), "{hidden}: {e}");
+        }
         assert_eq!(names_in(&root), left, "{words}");
     };
     for (helper, words) in [
-        (unable.client(), "the helper's words"),
+        (unable.client(), "refused"),
         (old.client(), "Upgrade openseat-helper"),
         (none, "does not answer"),
     ] {
@@ -11805,7 +11820,7 @@ async fn a_hard_quota_is_set_before_the_volume_counts_or_there_is_none() {
         assert!(support.volumes && !support.hard_quota, "{support:?}");
         assert!(support.reason.is_some());
     }
-    hard(&established(&place).await, "openseat-helper").await;
+    hard(&established(&place).await, "the Hub has none").await;
 
     // Any other failure leaves nothing either, that of the last step too.
     let failing = quotas(&place, 9, |_| refusal(HelperErrorCode::Failed));
@@ -11816,7 +11831,7 @@ async fn a_hard_quota_is_set_before_the_volume_counts_or_there_is_none() {
         .create_volume(VolumeId::new(), QUOTA, true, Some(GROUP))
         .await
         .unwrap_err();
-    assert!(e.message.contains("the helper's words"), "{e}");
+    assert!(!e.message.contains("the helper's words"), "{e}");
     assert_eq!(names_in(&root), left);
 }
 
@@ -11885,8 +11900,8 @@ async fn a_volume_whose_quota_was_cut_off_is_never_mounted() {
     }
 }
 
-/// What the helper answers to a quota is told as what it is, with its
-/// words, and a volume that it never confirmed stays one that nothing
+/// What the helper answers to a quota is told as what it is, without its
+/// words, which can name a device of the host, and a volume that it never confirmed stays one that nothing
 /// mounts. A volume that is being made is never "not found": then the
 /// helper and the Hub do not see the same.
 #[tokio::test]
@@ -11929,11 +11944,11 @@ async fn what_the_helper_says_of_a_quota_is_told() {
             .await
             .unwrap_err();
         assert_eq!(e.code, made, "{code:?}: {e}");
-        assert!(e.message.contains("the helper's words"), "{code:?}: {e}");
+        assert!(!e.message.contains("the helper's words"), "{code:?}: {e}");
         let e = backend.resize_volume(unconfirmed, QUOTA, true).await;
         let e = e.unwrap_err();
         assert_eq!(e.code, changed, "{code:?}: {e}");
-        assert!(e.message.contains("the helper's words"), "{code:?}: {e}");
+        assert!(!e.message.contains("the helper's words"), "{code:?}: {e}");
         assert_eq!(names_in(&root), left, "{code:?}");
         let mut spec = place.spec(Network::Deny);
         spec.volumes = vec![mounted(unconfirmed, "/mnt/shared", false)];
@@ -12019,8 +12034,10 @@ async fn a_directory_of_volumes_that_stands_still_stops_nothing_else() {
 }
 
 /// One walk through a volume at a time: measures cannot take the places of
-/// all other maintenance. Mutations caught: a measure, or a removal, that
-/// does not ask.
+/// all other maintenance. The others wait for their turn, a measure shortly,
+/// and hold nothing meanwhile: what they wait to walk through can be mounted.
+/// Mutations caught: a measure, or a removal, that does not ask; no limit;
+/// the volume held while it waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_volume_is_walked_at_a_time() {
     if as_root() {
@@ -12030,6 +12047,7 @@ async fn one_volume_is_walked_at_a_time() {
     let backend = Arc::new(established(&place).await);
     let a = volume_of(&place, &backend, GROUP).await;
     let b = volume_of(&place, &backend, GROUP + 1).await;
+    let c = volume_of(&place, &backend, GROUP + 2).await;
     for op in ["measure-volume", "remove-volume"] {
         place
             .fake
@@ -12047,25 +12065,182 @@ async fn one_volume_is_walked_at_a_time() {
             volume_work(&place).last().is_some_and(|c| c.contains(op))
         })
         .await;
+        let waits = tokio::spawn({
+            let (backend, id) = (backend.clone(), if op == "measure-volume" { b } else { c });
+            async move { backend.remove_volume(id).await }
+        });
         let before = volume_work(&place).len();
-        for e in [
-            backend.measure_volume(b).await.unwrap_err(),
-            backend.remove_volume(b).await.unwrap_err(),
-        ] {
-            assert!(is_busy(&e), "{op}: {e}");
-            assert!(e.message.contains("one volume at a time"), "{op}: {e}");
-        }
+        let e = backend.measure_volume(c).await.unwrap_err();
+        assert!(is_busy(&e), "{op}: {e}");
+        assert!(e.message.contains("one volume at a time"), "{op}: {e}");
+        assert!(!waits.is_finished(), "{op}: the removal waits");
         assert_eq!(volume_work(&place).len(), before, "{op}");
-        // What does not walk goes on.
-        backend
-            .create_volume(VolumeId::new(), QUOTA, false, Some(GROUP + 2))
-            .await
-            .unwrap();
-        place.fake.set(|k| k.maint_delay = None);
+        if op == "measure-volume" {
+            // The removal that waits keeps no app from its volume.
+            let mut spec = place.spec(Network::Deny);
+            spec.volumes = vec![mounted(b, "/mnt/shared", false)];
+            backend.start(spec.clone()).await.unwrap();
+            place.fake.set(|k| k.maint_delay = None);
+            let e = waits.await.unwrap().unwrap_err();
+            assert!(e.message.contains("still runs"), "{e}");
+            let instance = InstanceRef::new(spec.instance_id);
+            backend
+                .stop(&instance, Duration::from_secs(1))
+                .await
+                .unwrap();
+        } else {
+            place.fake.set(|k| k.maint_delay = None);
+            assert!(waits.await.unwrap().unwrap());
+        }
         walk.await.unwrap().unwrap();
-        backend.measure_volume(b).await.unwrap();
     }
     assert!(backend.remove_volume(b).await.unwrap());
+}
+
+/// Measures that somebody repeats without a pause keep no removal from its
+/// turn. Mutation caught: a removal that asks once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_has_its_turn_while_measures_repeat() {
+    if as_root() {
+        return;
+    }
+    let (place, _root) = with_volumes_place();
+    let backend = Arc::new(established(&place).await);
+    let a = volume_of(&place, &backend, GROUP).await;
+    let b = volume_of(&place, &backend, GROUP + 1).await;
+    place
+        .fake
+        .set(|k| k.maint_delay = Some(("measure-volume".into(), 100)));
+    let repeat: Vec<_> = (0..3)
+        .map(|_| {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                loop {
+                    let _ = backend.measure_volume(a).await;
+                }
+            })
+        })
+        .collect();
+    until("a measure", || !volume_work(&place).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let removed = backend.remove_volume(b).await;
+    for one in &repeat {
+        one.abort();
+    }
+    assert!(removed.unwrap());
+}
+
+/// A server that is lost after the look at the start's beginning: Podman is
+/// not asked for a container that would hang on it, and what was made goes.
+/// Mutations caught: no second look for an instance; none for a run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_lost_before_the_container_is_made_stops_the_start() {
+    if as_root() {
+        return;
+    }
+    let (place, _root) = with_volumes_place();
+    let still = stands_still(&place);
+    still.store(false, std::sync::atomic::Ordering::SeqCst);
+    let backend = Arc::new(established(&place).await);
+    let id = volume_of(&place, &backend, GROUP).await;
+    let mut spec = place.spec(Network::Deny);
+    spec.volumes = vec![mounted(id, "/mnt/shared", false)];
+    let mut run = run_spec(&place, &["/bin/true"]);
+    run.volumes = spec.volumes.clone();
+    for what in ["instance", "run"] {
+        let looks = || {
+            let work = volume_work(&place);
+            work.iter().filter(|c| c.contains("check-volumes")).count()
+        };
+        let before = looks();
+        place
+            .fake
+            .set(|k| k.maint_delay = Some(("check-volumes".into(), 60_000)));
+        let started = tokio::spawn({
+            let (backend, spec, run) = (backend.clone(), spec.clone(), run.clone());
+            async move {
+                match what {
+                    "instance" => backend.start(spec).await.map(drop),
+                    _ => backend.start_run(run).await.map(drop),
+                }
+            }
+        });
+        until("the look at the volumes", || looks() > before).await;
+        still.store(true, std::sync::atomic::Ordering::SeqCst);
+        place.fake.set(|k| k.maint_delay = None);
+        let e = started.await.unwrap().unwrap_err();
+        assert_eq!(e.code, ErrorCode::VolumeUnsupported, "{what}: {e}");
+        assert!(
+            openseat_exec::error::refused_before_start(&e),
+            "{what}: {e}"
+        );
+        assert_eq!(made(&place), 0, "{what}");
+        still.store(false, std::sync::atomic::Ordering::SeqCst);
+        until("it answers again", || {
+            place.host.looks.threads().stuck_threads() == 0
+        })
+        .await;
+    }
+    assert!(!place.instance_dir(&spec).exists());
+    assert!(!note_of(&place, &run).exists());
+    backend.start(spec).await.unwrap();
+}
+
+/// A volume whose used-up quota stops its removal: the limit is lifted
+/// through the helper, and the removal tried once more. Without a hard
+/// quota, or when the helper refuses, the removal fails with its own reason.
+/// Mutations caught: no second try; a second try without the helper's yes.
+#[tokio::test]
+async fn a_full_quota_does_not_keep_a_volume_from_going() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let full = Arc::new(AtomicBool::new(false));
+    place.fake.set(|k| k.volume_full = full.clone());
+    let lifts = full.clone();
+    let helper = quotas(&place, 9, move |_| {
+        lifts.store(false, Ordering::SeqCst);
+        done()
+    });
+    let refuses = quotas(&place, 9, |_| refusal(HelperErrorCode::Refused));
+    let tries = || {
+        let work = volume_work(&place);
+        work.iter().filter(|c| c.contains("remove-volume")).count()
+    };
+    let id = volume_of(&place, &established(&place).await, GROUP).await;
+    full.store(true, Ordering::SeqCst);
+    for (backend, asked) in [
+        (established(&place).await, 0),
+        (
+            established(&place)
+                .await
+                .with_volume_quotas(refuses.client(), false),
+            0,
+        ),
+        (
+            established(&place)
+                .await
+                .with_volume_quotas(refuses.client(), true),
+            1,
+        ),
+    ] {
+        let before = tries();
+        let e = backend.remove_volume(id).await.unwrap_err();
+        assert!(e.message.contains("remove-volume"), "{e}");
+        assert_eq!(tries(), before + 1);
+        assert_eq!(refuses.asked.lock().unwrap().len(), asked);
+    }
+    let backend = established(&place)
+        .await
+        .with_volume_quotas(helper.client(), true);
+    let before = tries();
+    assert!(backend.remove_volume(id).await.unwrap());
+    assert_eq!(tries(), before + 2);
+    let most = openseat_types::helper_protocol::MAX_VOLUME_QUOTA;
+    assert_eq!(*helper.asked.lock().unwrap(), [(format!("pod/{id}"), most)]);
+    assert_eq!(names_in(&root), Vec::<String>::new());
 }
 
 /// Whoever uses a volume is told what is wrong and whom to ask, without the

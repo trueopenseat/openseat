@@ -112,6 +112,9 @@ pub struct Host {
     /// How long a container whose conmon process or cgroup Podman does
     /// not name yet is asked again before its test decides nothing.
     pub proofs_wait: std::time::Duration,
+    /// How long a measure, and how long a removal of a volume waits for the
+    /// one that walks through another.
+    pub walk_waits: (std::time::Duration, std::time::Duration),
     /// What looks at the directory of the volumes.
     pub looks: Looks,
 }
@@ -156,6 +159,7 @@ impl Host {
             addresses: Arc::new(host::host_addresses),
             gate_wait: crate::podman::GATE_WAIT,
             proofs_wait: crate::podman::kind::PROOFS_WAIT,
+            walk_waits: crate::podman::kind::volumes::WALK_WAITS,
             looks: Looks::of_process(),
             listen: Arc::new(|a| std::net::TcpListener::bind(std::net::SocketAddr::new(a, 0))),
         }

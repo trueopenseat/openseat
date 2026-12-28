@@ -275,9 +275,10 @@ fn a_removal_cut_off_leaves_no_volume_and_is_taken_up_again() {
         assert_eq!(s.remove(ID), 1);
         chmod(&s.at(ID).join("closed"), 0o700);
     }
-    assert_eq!(std::fs::metadata(s.at(ID)).unwrap().mode() & 0o7777, 0o700);
     assert_eq!(s.check(&[ID]), 32);
-    assert_eq!(s.measure(ID).0, 4);
+    if me() == 0 {
+        assert_eq!(s.measure(ID).0, 4);
+    }
     assert_eq!(s.make(ID, &[]), 4, "its id is not given again");
     assert_eq!(s.remove(ID), 0);
     assert_eq!(s.names(), Vec::<String>::new());
@@ -584,6 +585,62 @@ fn many_that_cannot_be_moved_hide_no_other_name() {
         chmod(&deep.join(format!("d{n}")), 0o700);
     }
     assert_eq!(scene.remove(ID), 0);
+}
+
+/// A volume of nothing but deep chains, over its quota: no move works, so no
+/// removal can end. What the failed one leaves can be given more room, which
+/// openseat-helper does for a directory with a volume's mode only, and is
+/// still mounted by nobody, whatever its quota is said to be. Mutations
+/// caught: the mode not given back; no mark; the mark gone with the quota's.
+#[test]
+fn a_volume_that_could_not_be_removed_can_get_more_room() {
+    if me() == 0 {
+        println!("SKIPPED: root moves everything");
+        return;
+    }
+    let s = Scene::new();
+    for more in [&[][..], &["--unconfirmed"]] {
+        assert_eq!(s.make(ID, more), 0);
+        let mut stays = Vec::new();
+        for n in 0..20 {
+            let chain = s.at(ID).join(format!("{n}-{}", "long".repeat(60)));
+            let deep = chain.join("d/".repeat(walk::MAX_REMOVE_DEPTH + 1));
+            std::fs::create_dir_all(&deep).unwrap();
+            stays.push(chain.join("d/".repeat(walk::MAX_REMOVE_DEPTH)));
+            chmod(stays.last().unwrap(), 0o500);
+        }
+        for _ in 0..2 {
+            assert_eq!(s.remove(ID), 1);
+            let mode = std::fs::metadata(s.at(ID)).unwrap().mode();
+            assert_eq!(mode & 0o7777, volume::MODE);
+            assert_eq!(s.check(&[ID]), 32);
+            volume::confirm(open(&s.volumes).as_fd(), OsStr::new(ID)).unwrap();
+            assert_eq!(s.check(&[ID]), 32);
+        }
+        assert_eq!(std::fs::read_dir(s.at(ID)).unwrap().count(), 20);
+        for dir in stays {
+            chmod(&dir, 0o700);
+        }
+        assert_eq!(s.remove(ID), 0);
+        assert_eq!(s.names(), Vec::<String>::new());
+    }
+    // Without room for the mark, the mode says it.
+    assert_eq!(s.make(ID, &[]), 0);
+    std::fs::create_dir_all(s.at(ID).join("closed/dir")).unwrap();
+    chmod(&s.at(ID).join("closed"), 0o500);
+    std::os::unix::fs::symlink("nowhere", s.at(&format!("{ID}.removing"))).unwrap();
+    assert_eq!(s.remove(ID), 1);
+    assert_eq!(std::fs::metadata(s.at(ID)).unwrap().mode() & 0o7777, 0o700);
+    chmod(&s.at(ID).join("closed"), 0o700);
+    assert_eq!(s.remove(ID), 0);
+    assert_eq!(s.names(), Vec::<String>::new());
+    // A mark that a crash left says nothing of a new volume.
+    std::fs::write(s.at(&format!("{ID}.removing")), "").unwrap();
+    assert_eq!(s.make(ID, &[]), 0);
+    assert_eq!(s.check(&[ID]), 0);
+    std::fs::write(s.at(&format!("{OTHER}.removing")), "").unwrap();
+    assert_eq!(s.remove(OTHER), 3);
+    assert_eq!(s.names(), [ID]);
 }
 
 /// What still writes to a volume that is removed. It ends by itself, after
