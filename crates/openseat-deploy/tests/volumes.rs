@@ -1723,6 +1723,9 @@ async fn a_deleted_space_holds_its_volume_for_a_time() {
     hub.deployer.tick_volumes().await;
     assert_eq!(former(&hub, raw.id).await, 1);
     hub.clock.advance(2 * MINUTE);
+    // The look forgets it, asked or not.
+    hub.deployer.tick_volumes().await;
+    assert_eq!(former(&hub, raw.id).await, 0);
     mounted_by(&hub, &hub, raw.id, next.id).await.unwrap();
 }
 
@@ -1791,6 +1794,9 @@ async fn a_space_that_left_is_waited_for() {
         .release_place(&node, sales.id, version, wanted, None)
         .await
         .unwrap();
+    // One that started since has a later number, and not the volume.
+    let (_, _, later) = placed(&hub, sales.id).await;
+    assert!(later > wanted);
     mounted_by(&hub, &hub, raw.id, load.id).await.unwrap();
 }
 
@@ -2161,5 +2167,76 @@ async fn after_a_copy_the_places_of_now_hold_no_volume() {
         "more minutes",
     );
     hub.clock.advance(61 * MINUTE);
+    mounted_by(&hub, &hub, raw.id, load.id).await.unwrap();
+}
+
+/// With numbers, the instances of this node hold the volume until they are
+/// replaced, whether or not the change goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_that_is_not_replaced_holds_its_volume() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    hub.deployer.number_specs();
+    let sales = service(&hub, galaxy, "sales").await;
+    let load = job(&hub, galaxy, "load").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    hub.fake.set_behaviour(Behaviour::ExitsAtStart { code: 2 });
+    let revision = hub.reload(sales.id).await.revision;
+    let change = hub
+        .deployer
+        .unmount(raw.id, sales.id, revision, hub.user)
+        .await
+        .unwrap();
+    hub.finish_change(&change.unwrap()).await;
+    refused(
+        mounted_by(&hub, &hub, raw.id, load.id).await,
+        ErrorCode::VolumeWriterTaken,
+        "instances of space `sales`",
+    );
+}
+
+/// Who only read it holds no writer back, and a removal all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_former_reader_holds_a_removal_only() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let load = job(&hub, galaxy, "load").await;
+    let next = job(&hub, galaxy, "next").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, load.id, true).await;
+    hub.clock.advance(DAY);
+    hub.deployer
+        .delete_space(load.id, Some(hub.user))
+        .await
+        .unwrap();
+    mounted_by(&hub, &hub, raw.id, next.id).await.unwrap();
+    ended_in_the_store(&hub, raw.id, next.id).await;
+    let deleted = hub.store.volume(raw.id).await.unwrap().unwrap();
+    let until = hub.now();
+    hub.store
+        .delete_volume(raw.id, deleted.revision, until, until)
+        .await
+        .unwrap();
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!((report.removed, report.waiting.len()), (0, 1), "{report:?}");
+}
+
+/// A space that only reads from now on is no writer once its instances of
+/// before are gone, although those of now have the volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_of_now_holds_no_writer_back() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    hub.deployer.number_specs();
+    let sales = service(&hub, galaxy, "sales").await;
+    let load = job(&hub, galaxy, "load").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    let old = ready(&hub, sales.id);
+    mount(&hub, raw.id, sales.id, true).await;
+    hub.until("the writer to stop", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        hub.stops().contains(&old)
+    })
+    .await;
+    assert_eq!(mounts(&hub, &ready(&hub, sales.id)).len(), 1);
     mounted_by(&hub, &hub, raw.id, load.id).await.unwrap();
 }

@@ -1590,14 +1590,12 @@ impl<S: Store + 'static> Deployer<S> {
     async fn still_used(&self, volume: &Volume, former: &FormerUser) -> Result<Option<String>> {
         let store = &self.inner.store;
         let mounts = store.mounts_of_volume(volume.id).await?;
-        let mount = mounts.iter().find(|m| m.space_id == former.space_id);
-        if mount.is_some_and(|mount| !mount.read_only || !former.wrote) {
-            // It mounts the volume again, as widely as before. That says
-            // more than the row, and its end is stored with a later number.
-            return Ok(None);
-        }
+        // A space that mounts it still counts by that. When only reading is
+        // left, its instances that read are no writers. The end of the mount
+        // is stored with a later number, and so a row may go before it.
+        let reads = mounts.iter().any(|m| m.space_id == former.space_id);
         let used = self
-            .unit_of(volume, former, mount.is_some())
+            .unit_of(volume, former, reads)
             .await?
             .map(|used| format!("{used} the volume `{}`", volume.name));
         if used.is_none() && !store.forget_former_user(former).await? {
