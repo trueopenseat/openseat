@@ -131,13 +131,13 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
                 systemd systemd-sysv dbus libnss-systemd passt util-linux procps iproute2 python3 sudo \
-                libpam0g-dev libpam-modules passwd quota e2fsprogs xfsprogs
+                libpam0g-dev libpam-modules passwd
           - name: rocky-9
             image: rockylinux:9
             setup: |
               dnf install -y --allowerasing ca-certificates curl git gcc gcc-c++ make \
                 systemd dbus passt util-linux procps-ng iproute python3 sudo shadow-utils findutils \
-                pam-devel quota e2fsprogs xfsprogs
+                pam-devel
     runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.image }}
@@ -178,9 +178,14 @@ jobs:
           else
             echo "no such profile here"
           fi
+      # A container cannot load what the kernel needs for project quotas, so
+      # the two tests of a hard quota are left out here by name. The jobs on
+      # the runner's own kernel run them: `host` of ci.yml and `aarch64`
+      # above, which install the kernel's modules first.
       - name: Host tests in a systemd booted in namespaces
         run: >
           env OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_SKIP_RUST_TESTS=1
+          "OPENSEAT_LEAVE_OUT_TESTS=a_hard_quota_stops_the_writer_on_ext4 a_hard_quota_stops_the_writer_on_xfs"
           "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"
           scripts/host-tests.sh
       - name: Logs

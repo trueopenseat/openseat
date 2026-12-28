@@ -24,7 +24,8 @@
 # The tests of a hard quota (host_systemd) also need a kernel with project
 # quotas on ext4 and XFS, loop devices, and `setquota`, `mkfs.ext4` and
 # `mkfs.xfs` (packages `quota`, `e2fsprogs`, `xfsprogs`). Without them those
-# tests FAIL; they do not skip.
+# tests FAIL; they do not skip. A machine that can never have them leaves
+# them out by name with OPENSEAT_LEAVE_OUT_TESTS.
 #
 # The R tests (Shiny for R and Plumber in the sandbox) also need R with
 # `Rscript` beside it, the compilers R packages are built with (on Ubuntu:
@@ -119,6 +120,8 @@
 #                        outside the checkout (its `.cargo/config.toml` would
 #                        be read by the build), and mode 0755; the script
 #                        refuses a directory below any `.cargo` configuration.
+#   OPENSEAT_LEAVE_OUT_TESTS     the whole names of tests to leave out, with
+#                        spaces between them. Each is printed as LEFT OUT.
 #   OPENSEAT_TEST_QUARTO         the path of the `quarto` program (1.11.9).
 #   OPENSEAT_TEST_PANDOC         the path of the `pandoc` program (3.9).
 #                        Each is listed as a tool of the test configuration.
@@ -145,7 +148,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,105p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,134p' "$0"; exit 0 ;;
     *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
@@ -627,6 +630,13 @@ TOML
   export OPENSEAT_HOST_HOSTILE_CONFIG="$state/hostile-build.toml"
   export OPENSEAT_CLI_BINARY="$target/debug/openseat"
   unset OPENSEAT_SKIP_HOST_TESTS
+  # The tests that this machine can never run, each by its whole name.
+  leave_out=()
+  for name in ${OPENSEAT_LEAVE_OUT_TESTS:-}; do
+    [[ "$name" =~ ^[a-z0-9_]{20,}$ ]] || die "OPENSEAT_LEAVE_OUT_TESTS holds $name; give the whole names of tests"
+    say "LEFT OUT by name: $name"
+    leave_out+=(--skip "$name")
+  done
 
   failed=0; ran=0
   while read -r who suite binary; do
@@ -642,7 +652,7 @@ TOML
     say "running $name as $who${backend:+ on the backend $backend}"
     since=$(date '+%Y-%m-%d %H:%M:%S')
     if [ "$who" = root ]; then
-      if ! "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"}; then
+      if ! "$binary" --test-threads=1 --nocapture "${leave_out[@]}" ${test_filter:+"$test_filter"}; then
         failed=$((failed + 1))
         # What openseat-pam and PAM's modules said: the program's reasons
         # and PAM's result codes, never a password.
@@ -664,7 +674,7 @@ TOML
       # is missing.
       setpriv --reuid=$hubuser --regid=$hubuser --init-groups \
         env HOME="$state/home" ${backend:+OPENSEAT_TEST_BACKEND=$backend} \
-        "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
+        "$binary" --test-threads=1 --nocapture "${leave_out[@]}" ${test_filter:+"$test_filter"} || failed=$((failed + 1))
     fi
   done < "$list"
   check_runtime_paths || failed=$((failed + 1))
