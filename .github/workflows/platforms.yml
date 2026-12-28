@@ -78,6 +78,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libnss-systemd passt libpam0g-dev
+      # The tests of a hard quota mount an ext4 and an XFS with project quotas
+      # in a file, and fail where the kernel has none (GX-26). The runner's
+      # kernel has the format of ext4's quotas in a package of its own.
+      - name: Install what project quotas need
+        run: |
+          sudo apt-get install -y --no-install-recommends quota e2fsprogs xfsprogs \
+            "linux-modules-extra-$(uname -r)"
+          sudo modprobe quota_v2
+          sudo modprobe xfs
       - name: Install Python 3.13
         run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
       - name: Let other users into the checkout
@@ -122,13 +131,13 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
                 systemd systemd-sysv dbus libnss-systemd passt util-linux procps iproute2 python3 sudo \
-                libpam0g-dev libpam-modules passwd
+                libpam0g-dev libpam-modules passwd quota e2fsprogs xfsprogs
           - name: rocky-9
             image: rockylinux:9
             setup: |
               dnf install -y --allowerasing ca-certificates curl git gcc gcc-c++ make \
                 systemd dbus passt util-linux procps-ng iproute python3 sudo shadow-utils findutils \
-                pam-devel
+                pam-devel quota e2fsprogs xfsprogs
     runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.image }}

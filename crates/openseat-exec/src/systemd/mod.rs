@@ -544,7 +544,8 @@ impl Backend for SystemdBackend {
         if spec.interpreter_path.as_os_str().is_empty() {
             require_rust_helper(&self.client).await?;
         }
-        let with_volumes = !spec.volumes.is_empty();
+        let ids: Vec<_> = spec.volumes.iter().map(|m| m.volume_id).collect();
+        let with_volumes = !ids.is_empty();
         if with_volumes {
             let able = self.require_volumes().await;
             able.map_err(crate::error::mark_not_started)?;
@@ -577,7 +578,7 @@ impl Backend for SystemdBackend {
         if let Err(e) = self.start_unit(operation, with_volumes).await {
             let tidy = runtime_dir::remove(&self.layout, &instance.instance_id).is_ok();
             return Err(match with_volumes {
-                true => volumes::start_error(e, tidy),
+                true => volumes::start_error(e, tidy, &ids),
                 false => e.into(),
             });
         }
@@ -830,7 +831,8 @@ impl Backend for SystemdBackend {
         if spec.env_path.is_some() && interpreter_path.is_none() {
             require_rust_helper(&self.client).await?;
         }
-        let with_volumes = !spec.volumes.is_empty();
+        let ids: Vec<_> = spec.volumes.iter().map(|m| m.volume_id).collect();
+        let with_volumes = !ids.is_empty();
         if with_volumes {
             let able = self.require_volumes().await;
             able.map_err(crate::error::mark_not_started)?;
@@ -875,7 +877,7 @@ impl Backend for SystemdBackend {
             // before it failed; only it can remove those.
             let tidy = Backend::remove_run(self, &run).await.is_ok();
             return Err(match with_volumes {
-                true => volumes::start_error(e, tidy),
+                true => volumes::start_error(e, tidy, &ids),
                 false => e.into(),
             });
         }

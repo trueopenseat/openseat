@@ -9,6 +9,8 @@
 //! and the tests also ask for what only that kind promises: the mount below
 //! `/mnt`, read-only for who mounts it so, and closed to every other space.
 //!
+//! It does not run on `podman` yet.
+//!
 //! What needs root, such as a hard quota and the start after a reboot, is in
 //! `host_systemd.rs` of `openseat-helper`.
 //!

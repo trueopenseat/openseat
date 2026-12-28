@@ -877,11 +877,15 @@ that an earlier helper started goes on without it. While such a unit of a
 space is there, the helper starts nothing of that space with a volume that
 has a hard quota; the error names the unit and says to restart the space's
 instances. Restart them after the upgrade, before you give the space such a
-volume. A run ends by itself. Volumes whose quota is only measured, and
+volume. After a restart the old instance finishes its requests, which can
+take about five minutes, and until it is gone such a start is refused. A run
+ends by itself. Volumes whose quota is only measured, and
 spaces without volumes, are not held back. A unit of another space that an
 earlier helper started can still charge its own files to a volume, so
 restart the instances of every space of the node before the first volume
-with a hard quota is used.
+with a hard quota is used. When `storage.project_ids` is set, the helper
+names the units that are left in a warning at each of its starts:
+`sudo journalctl -u openseat-helper.service`.
 
 The program `/usr/lib/openseat/openseat-helper` now has mode 0711: everybody
 may run it and only root may read it. The package sets this. If you install

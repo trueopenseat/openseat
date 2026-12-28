@@ -768,6 +768,12 @@ starts were as fast as from a local disk.
 `openseat-hub check` prints what it finds under `filesystem:`. See
 [cluster.md](./cluster.md#the-data-directory-of-a-member).
 
+### Volumes of galaxies (optional)
+
+A galaxy's spaces can share directories. The `systemd` backend has them only
+after you gave it a range of group ids and a way to keep quotas. See
+[Setting up a host for `systemd`](./galaxies.md#setting-up-a-host-for-systemd).
+
 ### 7. Back up
 
 ```bash
@@ -779,7 +785,8 @@ sudo -u openseat openseat-hub backup /var/backups/openseat/2026-12-01
 ```
 
 This works while the Hub runs. See [upgrade.md](./upgrade.md) for what is
-in it and how to restore.
+in it and how to restore. The volumes of galaxies are not in it
+([galaxies.md](./galaxies.md#what-is-not-backed-up)).
 
 ### Host accounts
 
