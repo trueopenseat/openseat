@@ -12,9 +12,10 @@ a galaxy owns. The command line makes galaxies and manages their members
 ([`openseat galaxy`](./cli.md#openseat-galaxy)), makes spaces in them
 ([`openseat deploy --galaxy`](./cli.md#openseat-deploy)) and moves spaces in
 and out ([`openseat spaces`](./cli.md#openseat-spaces)). The same is possible
-over the [HTTP API](./reference/http-routes.md#galaxies). The dashboard has
-no screens for galaxies, and volumes, the shared storage of a galaxy, cannot
-be made yet.
+over the [HTTP API](./reference/http-routes.md#galaxies). The
+[dashboard](./dashboard.md#galaxies) shows galaxies and changes their members,
+their limits and the owner of a space. Volumes, the shared storage of a
+galaxy, cannot be made yet.
 
 In a cluster, upgrade every node before you use galaxies: see
 [the upgrade guide](./upgrade.md#galaxies-in-a-cluster).
