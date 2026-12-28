@@ -117,6 +117,8 @@ run([], async (browser, out, step) => {
       // The list without spaces.
       await visit(browser, out, input.reader, scheme, width, async (page, axe) => {
         await axe('#/ (no space)');
+        await go(page, '#/galaxies');
+        await axe('#/galaxies (none)');
       });
       await visit(browser, out, input.admin, scheme, width, async (page, axe) => {
         const seen = async (hash) => {
@@ -201,6 +203,23 @@ run([], async (browser, out, step) => {
         await page.getByRole('button', { name: 'Change the role of ' + input.other, exact: true }).click();
         await page.locator('#role-viewer').waitFor();
         await axe('#/admin/users (change the role)');
+        // A galaxy: its three parts, the forms open, a panel and a refusal; and
+        // the list with an offer in it.
+        await seen('#/galaxies');
+        await seen('#/galaxies/analytics');
+        await page.getByText('Move a space of yours into this galaxy', { exact: true }).click();
+        await page.getByText('Change the limits', { exact: true }).click();
+        await page.getByRole('button', { name: 'Offer board to a person', exact: true }).click();
+        await axe('#/galaxies/analytics (forms)');
+        await seen('#/galaxies/analytics/members');
+        await page.getByText('Add a member', { exact: true }).click();
+        await page.locator('#new-member-name').fill('nobody-here');
+        await page.locator('#new-member-member').check();
+        await page.getByRole('button', { name: 'Review the change', exact: true }).click();
+        await page.locator('#view details .problem').waitFor();
+        await axe('#/galaxies/analytics/members (add, refused)');
+        await seen('#/galaxies/analytics/events');
+        await seen('#/galaxies/not-there');
         await seen('#/nowhere');
         await seen('#/spaces/not-there');
       });
