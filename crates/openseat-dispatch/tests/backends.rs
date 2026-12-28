@@ -17,6 +17,7 @@ use openseat_types::spec::InstanceMetadata;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// Two backends, `a` the default and `b`, over records in memory.
 struct Two {
@@ -752,9 +753,14 @@ async fn no_place_is_taken_off_while_instances_are_held() {
     let d = h.d.clone();
     let held = vec![app.space];
     let adopting = tokio::spawn(async move { d.adopt_with(Vec::new(), held).await });
-    while !h.d.may_run_unseen(app.space) {
-        tokio::task::yield_now().await;
-    }
+    let seen = async {
+        while !h.d.may_run_unseen(app.space) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), seen)
+        .await
+        .expect("the adoption is not seen");
     h.d.compare_places().await.unwrap();
     assert_eq!(places.of(&node.id, app.space), 1, "the look goes on");
     two.a.list_held.store(false, Ordering::SeqCst);

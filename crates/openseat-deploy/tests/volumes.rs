@@ -2690,13 +2690,37 @@ async fn a_look_does_not_wait_for_every_call_that_hangs() {
     let report = looking.await.unwrap();
     assert_eq!((report.errors.len(), report.measured), (3, 0), "{report:?}");
     assert!(hub.now() - begun < 40 * 60_000, "it took too long");
-    // The one that nothing kept waiting is first now, and what hangs still
-    // costs no time.
-    hub.backend.hold_volume(all[3].id, false);
-    let report = hub.deployer.tick_volumes().await;
+    // The calls end without an answer, and the next ones hang as well.
+    let why = Error::new(ErrorCode::VolumeUnsupported, "it does not answer");
+    hub.fake.set_volume_error("measure_volume", Some(why));
+    for held in &all[..4] {
+        hub.backend.hold_volume(held.id, false);
+    }
+    hub.until("the calls to end", || async {
+        let calls = hub.fake.calls();
+        let ended = calls
+            .iter()
+            .filter(|c| matches!(c, Call::MeasureVolume { .. }));
+        ended.count() == 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hub.fake.set_volume_error("measure_volume", None);
+    for held in &all[..3] {
+        hub.backend.hold_volume(held.id, true);
+    }
+    // The ones that nothing kept waiting are first now.
+    let deployer = hub.deployer.clone();
+    let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+    hub.until("the next look to end", || async {
+        hub.clock.advance(Duration::from_secs(10));
+        looking.is_finished()
+    })
+    .await;
+    let report = looking.await.unwrap();
     assert_eq!((report.errors.len(), report.measured), (3, 2), "{report:?}");
     for held in &all[..3] {
-        assert_eq!(hub.backend.volume_calls(held.id), 1);
+        assert_eq!(hub.backend.volume_calls(held.id), 2);
         hub.backend.hold_volume(held.id, false);
     }
 }
@@ -2920,8 +2944,10 @@ async fn a_volume_is_not_measured_again_and_again() {
         hub.backend.volume_calls(raw.id) == calls + 1
     })
     .await;
+    let second = hub.deployer.measure_volume(raw.id);
+    let second = tokio::time::timeout(Duration::from_secs(10), second).await;
     refused(
-        hub.deployer.measure_volume(raw.id).await,
+        second.expect("a second walk was begun"),
         ErrorCode::DeployInProgress,
         "is being measured",
     );
