@@ -2964,3 +2964,38 @@ async fn a_volume_is_not_measured_again_and_again() {
     hub.deployer.measure_volume(raw.id).await.unwrap();
     assert_eq!(hub.backend.volume_calls(raw.id), calls + 2);
 }
+
+/// A removal may have to wait for its turn on the backend and then walk
+/// twice: a regular one is not taken for one that hangs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_removal_is_waited_for() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let remove = |name: &'static str, minutes: u32| {
+        let hub = &hub;
+        async move {
+            let due = volume(hub, galaxy, name).await;
+            let now = hub.now();
+            hub.store
+                .delete_volume(due.id, due.revision, now, now)
+                .await
+                .unwrap();
+            hub.backend.hold_volume(due.id, true);
+            let deployer = hub.deployer.clone();
+            let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+            hub.until("the removal", || async {
+                hub.backend.volume_calls(due.id) == 1
+            })
+            .await;
+            for _ in 0..minutes * 6 {
+                hub.clock.advance(Duration::from_secs(10));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            hub.backend.hold_volume(due.id, false);
+            looking.await.unwrap()
+        }
+    };
+    let report = remove("long", 16).await;
+    assert_eq!((report.removed, report.errors.len()), (1, 0), "{report:?}");
+    let report = remove("hangs", 21).await;
+    assert_eq!((report.removed, report.errors.len()), (0, 1), "{report:?}");
+}

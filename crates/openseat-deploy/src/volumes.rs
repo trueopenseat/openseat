@@ -83,13 +83,19 @@ pub const FORMER_KEPT: Duration = Duration::from_secs(60 * 60);
 /// administrator to have switched the host off.
 pub const LEFT_RUNNING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long a look begins work on further volumes. It is more than two
-/// volumes take that run into [`VOLUME_LIMIT`], and less than three.
+/// How long a look begins work on further volumes. It ends after three
+/// measures that run into [`VOLUME_LIMIT`], or two removals that run into
+/// [`REMOVAL_LIMIT`].
 const LOOK_LIMIT: Duration = Duration::from_secs(25 * 60);
 
 /// How long a look works on one volume before it goes on with the next. The
 /// work goes on without it.
 const VOLUME_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// The same for a volume that is to be removed. On some backends a removal
+/// waits up to 330 seconds for its turn and may walk through the volume
+/// twice, for 300 seconds each: that is no backend that hangs.
+const REMOVAL_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// How long a hard quota that this process has set counts as set. Another
 /// node may have set another one meanwhile.
@@ -187,7 +193,7 @@ pub(crate) struct Known {
     quotas: Mutex<HashMap<VolumeId, SetQuota>>,
     /// The volumes on which a task of a look works, which may outlast it.
     looking: Mutex<HashSet<VolumeId>>,
-    /// The volumes that kept a look waiting for [`VOLUME_LIMIT`]: the next
+    /// The volumes that kept a look waiting for as long as it may: the next
     /// looks come to them last.
     slow: Mutex<HashSet<VolumeId>>,
     /// The volumes whose removal gave way to other work of the backend.
@@ -2145,7 +2151,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// [`Deployer::look_at`] in a task of its own, for at most
-    /// [`VOLUME_LIMIT`]: a backend that does not answer keeps no other
+    /// [`VOLUME_LIMIT`], or [`REMOVAL_LIMIT`]: a backend that does not answer keeps no other
     /// volume waiting. The task goes on, and until it ends no look works on
     /// the volume again.
     async fn look_for_a_while(
@@ -2164,6 +2170,10 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(hangs());
         }
         let looking = Looking(self.clone(), volume.id);
+        let limit = match volume.state {
+            VolumeState::Ready | VolumeState::OverQuota => VOLUME_LIMIT,
+            _ => REMOVAL_LIMIT,
+        };
         let (id, volume, lease) = (volume.id, volume.clone(), lease.clone());
         let mut working = tokio::spawn(async move {
             let deployer = &looking.0;
@@ -2188,10 +2198,14 @@ impl<S: Store + 'static> Deployer<S> {
                 report.measured += did.measured;
                 report.abandoned += did.abandoned;
                 report.removed += did.removed;
-                report.waiting.extend(did.waiting);
+                for why in did.waiting {
+                    if !report.waiting.contains(&why) {
+                        report.waiting.push(why);
+                    }
+                }
                 done
             }
-            () = self.inner.clock.sleep(VOLUME_LIMIT) => {
+            () = self.inner.clock.sleep(limit) => {
                 locked(&self.inner.volumes.slow).insert(id);
                 Err(hangs())
             }
@@ -2273,9 +2287,7 @@ impl<S: Store + 'static> Deployer<S> {
             tracing::info!(volume = %volume.id, "the volume is due to be removed and waits: {why}");
         }
         self.say_late(volume, ErrorCode::VolumeInUse, &why);
-        if !report.waiting.contains(&why) {
-            report.waiting.push(why);
-        }
+        report.waiting.push(why);
     }
 
     /// Says once, in an event, that a removal waits or fails for longer than
