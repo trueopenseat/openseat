@@ -245,7 +245,9 @@ in one step.
 
 ## Mail
 
-Each variant has mail settings of its own, set by the space's owner:
+Each variant has mail settings of its own, set by the space's owner (in a
+[galaxy's space](./mail.md#a-space-of-a-galaxy), by an `owner` or `admin` of
+the galaxy):
 
 A variant's own settings replace the default's for both lists. Name the
 failure mail too, or the variant's failures go to nobody:
@@ -286,6 +288,10 @@ attached as `owner`:
     the version alone.
 *   A run of a variant gives no values of its own: its values are in the
     approved settings, so it is not marked like a run with values.
+
+A space that a [galaxy](./galaxies.md) owns has no owner's approval, because no
+integration is attached to it as `owner`. Whoever may deploy there changes its
+variants, and there is nothing to approve.
 
 ## Listing
 

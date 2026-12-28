@@ -391,6 +391,34 @@ async fn only_an_owner_makes_owners() {
     w.remove(&adm, g, user(&w.plain)).await.unwrap();
 }
 
+/// DL-8: who manages the members of a galaxy without a space gives no role
+/// that would open the spaces it gets later.
+#[tokio::test]
+async fn a_galaxy_without_a_space_is_no_way_to_its_admin_role() {
+    let w = world().await;
+    let auth = &w.hub.auth;
+    let adm = w.hub.principal(&w.adm).await;
+    let door = ["galaxy.open", "galaxy.members.manage"];
+    auth.create_galaxy_role(&adm, galaxy_role("door", &door, None))
+        .await
+        .unwrap();
+    let g = w.finance;
+    assert_eq!(w.hub.store.galaxy_counts(g).await.unwrap().spaces, 0);
+    let holder = w.hub.user("holder", ServerRole::Publisher).await;
+    w.put(&adm, g, user(&holder), "door").await.unwrap();
+    let actor = w.hub.principal(&holder).await;
+    for who in [&w.plain, &holder] {
+        let was = w.role_in(g, user(who)).await;
+        for role in ["owner", "admin", "publisher", "member"] {
+            let refused = code(w.put(&actor, g, user(who), role).await);
+            assert_eq!(refused, Err(ErrorCode::RoleNotHeld), "{role}");
+        }
+        assert_eq!(w.role_in(g, user(who)).await, was);
+    }
+    // What it holds itself it gives.
+    w.put(&actor, g, user(&w.plain), "door").await.unwrap();
+}
+
 /// Whoever may not open a galaxy is told what is told of none; who opens it
 /// and lacks the permission is told which.
 #[tokio::test]
