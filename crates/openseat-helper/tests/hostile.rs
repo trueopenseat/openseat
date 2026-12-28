@@ -9773,6 +9773,7 @@ fn quota_world_with(tools: &Path, change: impl FnOnce(&mut Policy)) -> World {
             name: "containers".into(),
             runtime_user: "openseat-runtime".into(),
             other_ids: [(10_000, 60_000), (9000, 9999)],
+            volume_gids: Some((61_000, 61_999)),
         }];
         policy.passwd = tools.join("passwd");
         policy.subgid = tools.join("subgid");
@@ -9895,6 +9896,50 @@ fn a_podman_volume_gets_a_project_of_its_own_and_a_limit() {
     assert_eq!(world.systemd.units(), Vec::<String>::new());
 }
 
+/// The helper takes the groups of an entry's volumes as the Hub does: from
+/// the key, or the default; and none when the Hub has no volumes there.
+/// Mutation caught: a range of the helper's own.
+#[test]
+fn the_groups_of_the_podman_entry_are_the_hubs() {
+    let groups = |podman: &str| {
+        let text = CONFIG.replace("DATA", "/var/lib/openseat")
+            + "[[images]]\nname = \"default\"\nreference = \"localhost/r-python:1\"\n"
+            + "[[backends]]\nname = \"containers\"\nkind = \"podman\"\ndefault = true\n"
+            + "[backends.podman]\n"
+            + podman;
+        let config = HubConfig::parse(&text).unwrap();
+        let policy = Policy::from_config(
+            &config,
+            Path::new("/run/openseat"),
+            &accounts(),
+            "openseat",
+            host(),
+        )
+        .unwrap();
+        policy.podman_backends[0].volume_gids
+    };
+    assert_eq!(groups(""), Some((61_000, 61_999)));
+    assert_eq!(
+        groups("volume_gids = [62000, 62999]"),
+        Some((62_000, 62_999))
+    );
+    assert_eq!(groups("space_uids = [20000, 61500]"), None);
+}
+
+/// Where the Hub has no volumes on the entry, because the range of their
+/// groups meets another, nothing is one. Mutation caught: no range taken as
+/// every group.
+#[test]
+fn a_podman_entry_without_groups_for_volumes_has_none() {
+    let tools = tempfile::tempdir().unwrap();
+    let world = quota_world_with(tools.path(), |policy| {
+        policy.podman_backends[0].volume_gids = None;
+    });
+    let id = VolumeId::new();
+    podman_volume(&world, id);
+    world.refused(quota_of(id, 1), HelperErrorCode::VolumeUnknown, "");
+}
+
 /// Whatever is not a volume of the entry is unknown, by one answer that
 /// does not say what is there, and nothing is asked of it or done to it.
 #[test]
@@ -9931,6 +9976,10 @@ fn what_is_no_volume_of_the_podman_entry_is_unknown() {
         (own, SUBORDINATE + 998, 0o2770),
         (own, SUBORDINATE - 1, 0o2770),
         (own, SUBORDINATE + 65_535, 0o2770),
+        // No other's, but beside the groups of the entry's volumes.
+        (own, SUBORDINATE + 60_998, 0o2770),
+        (own, SUBORDINATE + 61_999, 0o2770),
+        (own, SUBORDINATE + 7999, 0o2770),
         (own, FIRST_GID, 0o2770),
         (own, group, 0o770),
         (own, group, 0o2775),

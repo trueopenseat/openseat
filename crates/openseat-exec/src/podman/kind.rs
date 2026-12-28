@@ -50,7 +50,7 @@ use crate::backend::{
     Backend, BoxStream, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
     ExitReason, FileWork, FoundImage, HubSocketPlace, InstanceRef, LastEstablished, ListedInstance,
     ListenMode, Location, LogSink, Output, ProbeResult, ProtectionReport, RunRef, Status, Storage,
-    io_error, unknown_instance,
+    VolumeSupport, io_error, unknown_instance,
 };
 use crate::connect::{self, Owner};
 use crate::logs::{self, LogStream};
@@ -222,6 +222,43 @@ pub fn build_limits(builds: &openseat_types::config::BuildsConfig) -> spec::Limi
         cpu_quota: ((builds.cpu * spec::CPU_PERIOD as f64).round() as u64).max(1000),
         pids: 4096,
     }
+}
+
+/// The entry's part of the record's key (C134(5)): what of its settings,
+/// and of its images, can change an answer of the probes. `volume_gids`
+/// cannot, and is not in it: a Hub that was upgraded takes the record it
+/// has (DL-18).
+fn entry_text(podman: &PodmanConfig, images: &[ImageConfig]) -> String {
+    // The names are those of the settings: the text is as it was.
+    #[derive(Debug)]
+    #[allow(dead_code)] // Read by `Debug` alone.
+    struct PodmanConfig<'a> {
+        socket: &'a Path,
+        runtime_user: &'a str,
+        space_uids: (u32, u32),
+        build_uids: (u32, u32),
+        api_timeout: openseat_types::units::Duration,
+        accept_version: Option<&'a str>,
+    }
+    // Every key by name, so that a new one is decided on here.
+    let self::PodmanConfig {
+        socket,
+        runtime_user,
+        space_uids,
+        build_uids,
+        api_timeout,
+        accept_version,
+        volume_gids: _,
+    } = podman;
+    let entry = PodmanConfig {
+        socket,
+        runtime_user,
+        space_uids: *space_uids,
+        build_uids: *build_uids,
+        api_timeout: *api_timeout,
+        accept_version: accept_version.as_deref(),
+    };
+    format!("{:?}", (entry, images))
 }
 
 /// The installation id's label value (C134(2)): `hub-` and the random id
@@ -1311,7 +1348,7 @@ impl PodmanBackend {
         }
         parts.push((
             "entry",
-            format!("{:?}", (&self.settings.podman, &self.settings.images)).into_bytes(),
+            entry_text(&self.settings.podman, &self.settings.images).into_bytes(),
         ));
         let mut addresses = (self.host.addresses)().ok()?;
         addresses.sort();
@@ -1397,12 +1434,32 @@ impl PodmanBackend {
         })
     }
 
+    /// The entry's volumes on this host, looked at anew: where they are and
+    /// the ids of their groups, or why there are none and what to do.
+    pub async fn volumes_here(&self) -> std::result::Result<check::Volumes, String> {
+        let wanted = check::VolumesWanted {
+            backend: self.settings.name.clone(),
+            data_dir: self.settings.layout.data_dir().to_path_buf(),
+            keys_dir: self.settings.keys_dir.clone(),
+            volumes_dir: self.settings.layout.volumes_dir(),
+        };
+        check::volumes(&self.host, &self.settings.podman, &wanted).await
+    }
+
     async fn establish_inner(&self) -> Result<Capabilities> {
         let _one = self.establishing.lock().await;
         let refusal = |r: Refusal| r.to_error(&self.settings.name);
-        let checked = check::run(&self.host, &self.settings.podman)
+        let mut checked = check::run(&self.host, &self.settings.podman)
             .await
             .map_err(refusal)?;
+        // One line of the backend's note, at start, in `check` and in
+        // `admin status` (DL-18, DL-19); nothing else is refused for it.
+        if let Err(why) = self.volumes_here().await {
+            checked.warnings.push(format!(
+                "the backend `{}` has no volumes for galaxies: {why}",
+                self.settings.name
+            ));
+        }
         // C89, C134(7): the Hub's directories apart from the kind's, as
         // the host resolves them now.
         let trees = &self.host.trees;
@@ -3654,6 +3711,15 @@ impl Backend for PodmanBackend {
         caps
     }
 
+    /// Until volumes are mounted (GX4), a host that is ready for them has
+    /// none either; one that is not says first what it lacks.
+    async fn volume_support(&self) -> VolumeSupport {
+        VolumeSupport::none(match self.volumes_here().await {
+            Ok(_) => crate::backend::no_volumes_of(KIND),
+            Err(why) => why,
+        })
+    }
+
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         let _working = self.work_on(spec.space_id, "a build for the space").await?;
         self.prepare_env(spec, log).await
@@ -4501,6 +4567,25 @@ impl crate::backend::Environments for PodmanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DL-18: a host goes on after the upgrade with the record it has. The
+    /// text is the one of the releases before `volume_gids`, which is not
+    /// in it: no probe asks for the range. Mutation caught: the settings as
+    /// a whole, whose text has the new key.
+    #[test]
+    fn the_entry_in_the_records_key_is_as_before_volumes() {
+        let mut podman = PodmanConfig {
+            accept_version: Some("5.4.0".into()),
+            ..PodmanConfig::default()
+        };
+        let before = "(PodmanConfig { socket: \"/run/openseat-podman/podman.sock\", \
+                      runtime_user: \"openseat-runtime\", space_uids: (10000, 60000), \
+                      build_uids: (9000, 9999), api_timeout: Duration { millis: 10000 }, \
+                      accept_version: Some(\"5.4.0\") }, [])";
+        assert_eq!(entry_text(&podman, &[]), before);
+        podman.volume_gids = Some([62_000, 62_999]);
+        assert_eq!(entry_text(&podman, &[]), before);
+    }
 
     /// [C149(5), C150(7)] The order in which an image was last chosen
     /// only grows: a start that drew an earlier number and stores it

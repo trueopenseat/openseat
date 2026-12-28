@@ -1285,6 +1285,10 @@ pub struct PodmanEntry {
     /// The container-side ids of spaces and of builds, first and last. No
     /// volume has one of them as its group.
     pub other_ids: [(u32, u32); 2],
+    /// The container-side ids of volumes' groups, first and last, as the
+    /// Hub takes them (`PodmanConfig::volume_group_ids`); `None` when the
+    /// Hub has no volumes on this entry, and then none is one here.
+    pub volume_gids: Option<(u32, u32)>,
 }
 
 /// The host's ids of a `podman` entry.
@@ -1294,6 +1298,7 @@ struct PodmanIds {
     /// The host's id of container id 1.
     first: u32,
     other_ids: [(u32, u32); 2],
+    volume_gids: Option<(u32, u32)>,
 }
 
 impl PodmanIds {
@@ -1304,7 +1309,9 @@ impl PodmanIds {
         let Some(inside) = gid.checked_sub(self.first).and_then(|n| n.checked_add(1)) else {
             return false;
         };
-        (RESERVED_UIDS_BELOW..SUBID_COUNT).contains(&inside)
+        self.volume_gids
+            .is_some_and(|(first, last)| (first..=last).contains(&inside))
+            && (RESERVED_UIDS_BELOW..SUBID_COUNT).contains(&inside)
             && inside != NOBODY_UID
             && !self
                 .other_ids
@@ -1358,6 +1365,7 @@ impl Policy {
             uid,
             first,
             other_ids: entry.other_ids,
+            volume_gids: entry.volume_gids,
         })
     }
 }

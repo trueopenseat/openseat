@@ -10,7 +10,7 @@
 //! here first and written in one place, the block of variables at its top,
 //! in single quotes; the rest of each script is fixed text.
 
-use openseat_types::config::{BackendConfig, HubConfig, PodmanConfig};
+use openseat_types::config::{HubConfig, PodmanConfig};
 use openseat_types::podman::{
     CONF_CANARY_KEY, CONF_CANARY_VALUE, CONTAINERS_CONF, DATA_ROOT, DENIED_RANGES, DNS_ADDRESS,
     HUB_GROUP, HUB_USER, MOUNTS_FILE, Party, RUN_ROOT, RUN_ROOT_INODES, RUN_ROOT_SIZE_MIB,
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 // (moved to `openseat_exec::podman::host` in 4.3-F).
 pub use openseat_exec::podman::host::{
     addresses_from, host_addresses, host_rule_addresses, parse_fib_trie, parse_if_inet6,
-    paths_apart, uid_in_passwd,
+    paths_apart, uid_in_passwd, volumes_apart,
 };
 
 /// What the scripts are made from: the keys of `[backends.podman]` that
@@ -39,7 +39,31 @@ pub struct Settings {
     pub runtime_user: String,
     /// A Podman version outside 4.9.x that the set-up accepts (C100).
     pub accept_version: Option<String>,
+    /// The directory of the entry's volumes, `<volumes_dir>/podman/<name>`
+    /// (GX-27), or why there is none: the set-up then says so and does
+    /// everything else (DL-19).
+    pub volumes: Result<VolumesPlace, String>,
+    /// `isolation.volume_gids`, the host's groups of the `systemd` kind's
+    /// volumes: no subordinate id may be one of them (GX-66).
+    pub helper_groups: Option<(u32, u32)>,
 }
+
+/// Where the set-up makes the directory of an entry's volumes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumesPlace {
+    /// `storage.volumes_dir`: the operator's, and never made here.
+    pub dir: PathBuf,
+    /// The name of the entry: `<dir>/podman/<backend>` is made.
+    pub backend: String,
+    /// `server.data_dir` and `server.keys_dir`, which the script compares
+    /// as the host resolves them when it runs.
+    pub hub: [PathBuf; 2],
+}
+
+/// Why the set-up of a configuration without a `podman` entry makes no
+/// directory for volumes.
+const VOLUMES_NO_ENTRY: &str = "the configuration has no backend of kind podman, whose name that \
+    directory has. Add the entry, then print the set-up again and run it";
 
 impl Default for Settings {
     /// The defaults of `[backends.podman]`, which are the set-up's.
@@ -59,17 +83,33 @@ impl Settings {
             socket: podman.socket.clone(),
             runtime_user: podman.runtime_user.clone(),
             accept_version: podman.accept_version.clone(),
+            volumes: Err(VOLUMES_NO_ENTRY.to_owned()),
+            helper_groups: None,
         }
+    }
+
+    /// The settings of the entry `backend` of `config`, with what they
+    /// take from the rest of the configuration.
+    fn of(config: &HubConfig, backend: Option<(&str, &PodmanConfig)>) -> Self {
+        let mut settings = match backend {
+            Some((name, podman)) => Self {
+                volumes: volumes_place(config, name, podman),
+                ..Self::from_config(podman)
+            },
+            None => Self::default(),
+        };
+        settings.helper_groups = config.isolation.volume_gids.map(|[a, b]| (a, b));
+        settings
     }
 
     /// The settings of a Hub: those of its `podman` entry (there is at
     /// most one), or the defaults when it has none.
     pub fn of_hub(config: &HubConfig) -> Self {
-        config
+        let entry = config
             .backends
             .iter()
-            .find_map(BackendConfig::podman_settings)
-            .map_or_else(Self::default, |podman| Self::from_config(&podman))
+            .find_map(|entry| Some((entry.name.as_str(), entry.podman_settings()?)));
+        Self::of(config, entry.as_ref().map(|(name, podman)| (*name, podman)))
     }
 
     /// The settings of the configuration's `podman` entry named
@@ -86,7 +126,7 @@ impl Settings {
             Some(name) => entries
                 .into_iter()
                 .find(|(entry, _)| *entry == name)
-                .map(|(_, podman)| Self::from_config(&podman))
+                .map(|(name, podman)| Self::of(config, Some((name, &podman))))
                 .ok_or_else(|| {
                     format!(
                         "the configuration has no `podman` entry named `{name}` in [[backends]]"
@@ -121,6 +161,31 @@ impl Settings {
     pub fn socket_dir(&self) -> &Path {
         openseat_types::podman::socket_dir(&self.socket)
     }
+}
+
+/// Where the volumes of the entry `name` are, or why it has none, as the
+/// kind finds it at start.
+fn volumes_place(
+    config: &HubConfig,
+    name: &str,
+    podman: &PodmanConfig,
+) -> Result<VolumesPlace, String> {
+    let root = openseat_types::podman::volumes_root(config, name)?;
+    let hub = [
+        config.server.data_dir.clone(),
+        config.server.keys_dir.clone(),
+    ];
+    volumes_apart(
+        &root,
+        &config.volumes_dir(),
+        [&hub[0], &hub[1]],
+        &podman.socket,
+    )?;
+    Ok(VolumesPlace {
+        dir: config.volumes_dir(),
+        backend: name.to_owned(),
+        hub,
+    })
 }
 
 /// A value in single quotes, for the shell. Every value the scripts take
@@ -186,7 +251,17 @@ fn header(title: &str, purpose: &str, vars: &[(&str, String)]) -> String {
 }
 
 fn common_vars(s: &Settings) -> Vec<(&'static str, String)> {
+    let volumes = s.volumes.as_ref().ok();
     vec![
+        // Both empty: there is no directory for volumes.
+        (
+            "VOLUMES_DIR",
+            volumes.map_or_else(String::new, |v| v.dir.display().to_string()),
+        ),
+        (
+            "VOLUMES_BACKEND",
+            volumes.map_or_else(String::new, |v| v.backend.clone()),
+        ),
         ("SETUP_VERSION", SETUP_VERSION.to_string()),
         ("SETUP_MARK", SETUP_MARK.to_owned()),
         ("RUNTIME_USER", s.runtime_user.clone()),
@@ -341,6 +416,15 @@ installed_socket_dir() {
     /run/openseat-?*) printf '%s\n' "$dir"; return 0 ;;
   esac
   die "$TMPFILES_FILE names $dir as the socket's directory, which is not one the set-up makes"
+}
+
+# enter_volumes: into the directory of the volumes of every podman entry,
+# and no other: storage.volumes_dir may be of the Hub's user, who can put a
+# link or another directory in the place of what is in it at any time.
+# What is done in the directory entered is done there, whatever its name
+# leads to later.
+enter_volumes() {
+  cd -P -- "$VOLUMES_DIR/podman" 2>/dev/null && [ "$(/bin/pwd -P)" = "$VOLUMES_DIR/podman" ]
 }
 
 # Where the set-up's units and drop-ins are.
@@ -894,12 +978,72 @@ check_socket_dir() {
   fi
 }
 
+# Before anything is installed (GX-27, DL-19): the directory of volumes is
+# there, on no path with a link, and in none of the Hub's own directories
+# as this host resolves them. It is the operator's: a directory made here
+# would lie on another file system when that of the volumes is not mounted.
+check_volumes_dir() {
+  local at own
+  [ -n "$VOLUMES_DIR" ] || return 0
+  if ! [ -e "$VOLUMES_DIR" ] && ! [ -L "$VOLUMES_DIR" ]; then
+    die "$VOLUMES_DIR (storage.volumes_dir) is not there. Mount its file system, or make it: install -d -m 0711 -o $HUB_USER -g $HUB_GROUP $VOLUMES_DIR; then run this script again"
+  fi
+  at=$(realpath -e -- "$VOLUMES_DIR") || die "cannot resolve $VOLUMES_DIR (storage.volumes_dir)"
+  [ "$at" = "$VOLUMES_DIR" ] ||
+    die "$VOLUMES_DIR (storage.volumes_dir) leads through a link to $at; name the directory itself, with no link in its path, then print this script again"
+  [ -d "$VOLUMES_DIR" ] || die "$VOLUMES_DIR (storage.volumes_dir) is not a directory"
+  for own in "$VOLUMES_NOT_DATA" "$VOLUMES_NOT_KEYS"; do
+    own=$(realpath -m -- "$own") || die "cannot resolve the Hub's directories"
+    case "$at/" in "$own"/*) die "$VOLUMES_DIR (storage.volumes_dir) is in the Hub's own directory $own, which $RUNTIME_USER cannot enter; name a directory outside it, then print this script again" ;; esac
+    case "$own/" in "$at/podman/$VOLUMES_BACKEND"/*) die "the Hub's own directory $own is in the directory for volumes; name another storage.volumes_dir, then print this script again" ;; esac
+  done
+}
+
+# Step 13 (GX-27): the directory of the volumes of this backend, the
+# runtime user's alone. The one around it is root's, so that nobody else
+# puts anything in the place of what is in it.
+step_volumes() {
+  local root got mode
+  if [ -z "$VOLUMES_DIR" ]; then
+    say "WARNING: step 13: this backend has no volumes for galaxies, and everything else works: $VOLUMES_NONE"
+    return 0
+  fi
+  root=$VOLUMES_DIR/podman/$VOLUMES_BACKEND
+  (
+    if ! [ -e "$VOLUMES_DIR/podman" ] && ! [ -L "$VOLUMES_DIR/podman" ]; then
+      mkdir -m 0711 -- "$VOLUMES_DIR/podman"
+    fi
+    enter_volumes || die "$VOLUMES_DIR/podman is not a directory, or a link leads to it; move it away, then run this script again"
+    got=$(stat -c '%U %a' -- .)
+    mode=${got#* }
+    case $mode in '' | *[!0-7]*) die "cannot read the mode of $VOLUMES_DIR/podman: $got" ;; esac
+    [ "${got%% *}" = root ] && [ $((8#$mode & 8#022)) = 0 ] ||
+      die "$VOLUMES_DIR/podman is $got: it must be root's and writable by root alone. If it is not of this set-up, move it away; then run this script again"
+    if [ $((8#$mode & 8#011)) != $((8#011)) ]; then chmod 0711 -- .; fi
+    if ! [ -e "./$VOLUMES_BACKEND" ] && ! [ -L "./$VOLUMES_BACKEND" ]; then
+      install -d -m 0700 -o "$RUNTIME_USER" -g "$RUNTIME_GROUP" -- "./$VOLUMES_BACKEND"
+    fi
+    got=$(stat -c '%F %U' -- "./$VOLUMES_BACKEND")
+    [ "$got" = "directory $RUNTIME_USER" ] ||
+      die "$root is a $got, not a directory of $RUNTIME_USER. It may hold the volumes of an earlier runtime user: look, and move it away, then run this script again"
+    got=$(stat -c '%G %a' -- "./$VOLUMES_BACKEND")
+    mode=${got##* }
+    case $mode in '' | *[!0-7]*) die "cannot read the mode of $root: $got" ;; esac
+    if [ "${got% *}" != "$RUNTIME_GROUP" ]; then chgrp -- "$RUNTIME_GROUP" "./$VOLUMES_BACKEND"; fi
+    if [ $((8#$mode & 8#777)) != $((8#700)) ]; then chmod 0700 -- "./$VOLUMES_BACKEND"; fi
+  )
+  as_runtime /bin/sh -c '[ -w "$1" ] && [ -x "$1" ]' sh "$root" </dev/null ||
+    die "$RUNTIME_USER cannot write in $root: every directory on the way must let others pass (chmod o+x), and its file system must be writable; then run this script again"
+  say "step 13: the volumes of this backend in $root, of $RUNTIME_USER alone"
+}
+
 # choose_subids SUBUID SUBGID IDS UID: the runtime user's subordinate
 # range (C70, C105). Prints "keep START" for the one it has, "new START"
 # for the lowest free one at SUBID_FLOOR plus a multiple of SUBID_COUNT,
 # or "refuse REASON". A range of the user is refused when it is not one
 # range of SUBID_COUNT ids, the same for users and groups, or when it
-# overlaps another owner's range, the helper's ids or any id of the user
+# overlaps another owner's range, the helper's ids, the groups the helper
+# gives to volumes (GX-66) or any id of the user
 # database (IDS: one number per line). A new range avoids all of those.
 choose_subids() {
   {
@@ -907,10 +1051,11 @@ choose_subids() {
     sed 's/^/G:/' -- "$2"
     sed 's/^/I:/' -- "$3"
   } | awk -v user="$RUNTIME_USER" -v uid="$4" -v floor="$SUBID_FLOOR" -v count="$SUBID_COUNT" \
-      -v hf="$HELPER_FIRST" -v hl="$HELPER_LAST" '
+      -v hf="$HELPER_FIRST" -v hl="$HELPER_LAST" -v vf="$GROUPS_FIRST" -v vl="$GROUPS_LAST" '
     function clash(s,   e, i) {
       e = s + count - 1
       if (hf <= e && hl >= s) return sprintf("the ids %.0f-%.0f of the helper (isolation.uid_range)", hf, hl)
+      if (vf != "" && vf + 0 <= e && vl + 0 >= s) return sprintf("the groups %.0f-%.0f of volumes (isolation.volume_gids)", vf, vl)
       for (i = 1; i <= no; i++)
         if (os[i] <= e && oe[i] >= s) return "the subordinate ids of " oo[i] " in " of[i]
       for (i = 1; i <= ni; i++)
@@ -1256,6 +1401,7 @@ main() {
   need_root
   check_host
   check_run_root
+  check_volumes_dir
   step_user
   step_jobs
   step_subids
@@ -1267,6 +1413,7 @@ main() {
   step_environment
   step_containers_conf
   step_socket
+  step_volumes
   step_record
   say "done. Now add the podman backend to the Hub's configuration and run openseat-hub check."
 }
@@ -1275,7 +1422,8 @@ main "$@"
 "#;
 
 /// The set-up (§2): every step of C70, C88, C89, C92 and C105, for this
-/// host's addresses of the moment.
+/// host's addresses of the moment, and since version 2 the directory of
+/// the volumes (GX-27).
 pub fn setup_script(
     s: &Settings,
     helper_uids: (u32, u32),
@@ -1284,7 +1432,22 @@ pub fn setup_script(
     s.check()?;
     check_helper_range(helper_uids)?;
     let mut vars = common_vars(s);
+    let groups = |id: fn(&(u32, u32)) -> u32| {
+        s.helper_groups
+            .as_ref()
+            .map_or_else(String::new, |range| id(range).to_string())
+    };
+    let own = |at: usize| {
+        s.volumes
+            .as_ref()
+            .map_or_else(|_| String::new(), |v| v.hub[at].display().to_string())
+    };
     vars.extend([
+        ("VOLUMES_NONE", s.volumes.clone().err().unwrap_or_default()),
+        ("VOLUMES_NOT_DATA", own(0)),
+        ("VOLUMES_NOT_KEYS", own(1)),
+        ("GROUPS_FIRST", groups(|r| r.0)),
+        ("GROUPS_LAST", groups(|r| r.1)),
         ("HELPER_FIRST", helper_uids.0.to_string()),
         ("HELPER_LAST", helper_uids.1.to_string()),
         ("SUBID_FLOOR", SUBID_FLOOR.to_string()),
@@ -1305,8 +1468,10 @@ pub fn setup_script(
         "The host set-up",
         "# It makes the user that runs Podman, its subordinate ids, its manager\n\
          # and the drop-ins of that manager and its slice, the kind's runtime\n\
-         # root and directories, Podman's configuration and the runtime's API\n\
-         # socket. It changes nothing the package installed.\n\
+         # root and directories, Podman's configuration, the runtime's API\n\
+         # socket and the directory of its volumes. It changes nothing the\n\
+         # package installed. Over an older set-up, or run twice, it changes\n\
+         # only what is not yet so: containers that run go on.\n\
          # The undo: openseat-hub containers setup --print --undo\n",
         &vars,
     );
@@ -1540,6 +1705,22 @@ remove_marked_dropins() {
   for dir in ${dirs[@]+"${dirs[@]}"}; do remove_empty_dir "$dir"; done
 }
 
+# The directory of the backend's volumes, only while it is empty: what is
+# in it is the galaxies', and goes with no set-up.
+remove_volumes_dir() {
+  [ -n "$VOLUMES_DIR" ] || return 0
+  (
+    enter_volumes || exit 0
+    if ! [ -d "./$VOLUMES_BACKEND" ] || [ -L "./$VOLUMES_BACKEND" ]; then exit 0; fi
+    if rmdir -- "./$VOLUMES_BACKEND" 2>/dev/null; then
+      say "removed $VOLUMES_DIR/podman/$VOLUMES_BACKEND"
+    else
+      say "left $VOLUMES_DIR/podman/$VOLUMES_BACKEND: it holds the volumes of galaxies, of ids of $RUNTIME_USER. Copy what is needed, then remove it (rm -rf --one-file-system $VOLUMES_DIR/podman/$VOLUMES_BACKEND) before you remove that user"
+    fi
+  )
+  if ! [ -L "$VOLUMES_DIR/podman" ]; then rmdir -- "$VOLUMES_DIR/podman" 2>/dev/null || true; fi
+}
+
 # The runtime root unmounted, and its unit off, before the tree goes.
 unmount_run_root() {
   if systemctl cat -- "$RUN_ROOT_UNIT" >/dev/null 2>&1; then
@@ -1582,6 +1763,7 @@ main() {
   deny_undo /etc/cron.deny
   deny_undo /etc/at.deny
   unmount_run_root
+  remove_volumes_dir
   remove_tree "$DATA_ROOT"
   remove_tree "$RUN_ROOT"
   if [ -n "$socket_dir" ]; then
@@ -1622,7 +1804,8 @@ pub fn undo_script(s: &Settings) -> Result<String, String> {
         "The undo of the host set-up",
         "# It removes what the set-up made, and the Hub's containers. It leaves\n\
          # the runtime user, its group, its home and its subordinate ids, and\n\
-         # says how to remove them: files may still be owned by them.\n",
+         # says how to remove them: files may still be owned by them. It\n\
+         # leaves the volumes of galaxies too, and names their directory.\n",
         &common_vars(s),
     );
     out.push_str(COMMON);

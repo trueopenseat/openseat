@@ -39,7 +39,8 @@ use openseat_types::error::ErrorCode;
 use openseat_types::id::SpaceId;
 use openseat_types::paths::Layout;
 use openseat_types::podman::{
-    CONF_CANARY_KEY, CONF_CANARY_VALUE, DENIED_RANGES, HUB_GROUP, SETUP_VERSION, StoredUid, Trees,
+    CONF_CANARY_KEY, CONF_CANARY_VALUE, DENIED_RANGES, HUB_GROUP, PRINT_SETUP, SETUP_VERSION,
+    StoredUid, Trees,
 };
 use openseat_types::settings::Network;
 use serde_json::{Value, json};
@@ -2640,6 +2641,79 @@ async fn versions_outside_the_tested_line_need_accept_version() {
         "{:?}",
         checked.warnings
     );
+}
+
+/// DL-18: on a host of set-up 1 everything works as before but volumes, and
+/// the backend says so once, with the command. A set-up run since counts
+/// for volumes at once; a version this release does not know refuses the
+/// backend. Mutations caught: the version compared for equality; the note
+/// left out; a note at each establishment.
+#[tokio::test]
+async fn a_host_of_set_up_1_goes_on_without_volumes() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    let record = place.root.path().join("etc/podman-setup");
+    // Volumes outside the data directory, as the set-up makes the place.
+    let volumes = place.root.path().canonicalize().unwrap().join("volumes");
+    place.settings.layout = place.settings.layout.clone().with_volumes_dir(&volumes);
+    let root = volumes.join("podman").join(&place.settings.name);
+    std::fs::create_dir_all(&root).unwrap();
+    mode(&root, 0o700);
+
+    std::fs::write(&record, "1\n").unwrap();
+    let backend = place.backend();
+    let caps = backend.establish().await.unwrap();
+    for protection in &caps.protections {
+        assert!(protection.instances.is_present(), "{protection:?}");
+    }
+    assert_eq!(caps.warning, None);
+    assert!(backend.kind_version().contains("; setup 1; "));
+    let again = backend.establish().await.unwrap();
+    for caps in [&caps, &again] {
+        let note = caps.note.clone().unwrap_or_default();
+        assert_eq!(note.matches("version 1").count(), 1, "{note}");
+        assert_eq!(note.matches(PRINT_SETUP).count(), 1, "{note}");
+    }
+    let support = backend.volume_support().await;
+    assert!(!support.volumes);
+    let reason = support.reason.unwrap();
+    assert!(reason.contains(PRINT_SETUP), "{reason}");
+    // The record of an establishment on version 1 is taken as before.
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: backend.kind_version(),
+        capabilities: again,
+    };
+    assert!(!place.backend().establish_needed(Some(last)).await);
+
+    // Version 2, without a restart of the Hub.
+    std::fs::write(&record, "2\n").unwrap();
+    let reason = backend.volume_support().await.reason.unwrap_or_default();
+    assert!(!reason.contains("version 1"), "{reason}");
+    let note = place
+        .backend()
+        .establish()
+        .await
+        .unwrap()
+        .note
+        .unwrap_or_default();
+    assert!(!note.contains("volumes"), "{note}");
+
+    // The default place (DL-19): said, and nothing else changes.
+    let data = place.settings.layout.data_dir().join("volumes");
+    place.settings.layout = place.settings.layout.clone().with_volumes_dir(data);
+    let caps = place.backend().establish().await.unwrap();
+    let note = caps.note.unwrap_or_default();
+    assert_eq!(note.matches("storage.volumes_dir").count(), 2, "{note}");
+
+    for version in ["0", "3"] {
+        std::fs::write(&record, format!("{version}\n")).unwrap();
+        let e = place.backend().establish().await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+        assert!(e.message.contains(&format!("version {version}")), "{e}");
+    }
 }
 
 /// [4.3-F] A tree of C89 with another mode is refused, naming it.

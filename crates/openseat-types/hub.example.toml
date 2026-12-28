@@ -498,6 +498,7 @@ allow_unprotected = false
 #   runtime_user = "openseat-runtime"
 #   space_uids = [10000, 60000]
 #   build_uids = [9000, 9999]
+#   volume_gids = [61000, 61999]
 #   api_timeout = "10s"
 #
 # The images a "podman" backend runs content in; such a backend needs at

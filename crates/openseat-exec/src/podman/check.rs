@@ -18,9 +18,9 @@
 //! 4.  Each directory of `TREE_MODES` and their parents (`trees::check`),
 //!     and the trees the Hub writes not read-only for it
 //!     ([`check_writable`], C134(1)).
-//! 5.  The set-up's record (its version), `containers.conf` and the
-//!     mounts file root's, 0644, in a directory only root may change; the
-//!     mounts file empty.
+//! 5.  The set-up's record (its version, 1 or 2: [`accept_setup`]),
+//!     `containers.conf` and the mounts file root's, 0644, in a directory
+//!     only root may change; the mounts file empty.
 //! 6.  The runtime user: not in the Hub's group, no supplementary groups,
 //!     alone in its group; warnings for other members of the Hub's group
 //!     and for `cron` and `at`.
@@ -39,6 +39,9 @@
 //! What needs a container (the canary of `containers.conf`, the exact
 //! mounts, the service's limits, each protection) is establishment's
 //! (`establish`).
+//!
+//! Whether the host has volumes is asked apart ([`volumes`]): what is
+//! missing for them refuses nothing else (DL-18, DL-19).
 
 use crate::connect::Owner;
 use crate::podman::api::{self, ApiError, Client, Info};
@@ -48,8 +51,9 @@ use crate::podman::trees::{self, Ids};
 use openseat_types::config::PodmanConfig;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::podman::{
-    CONTAINERS_CONF, HUB_GROUP, MOUNTS_FILE, Party, RUN_ROOT, SECCOMP_PATH, SETUP_FILE,
-    SETUP_VERSION, TESTED_VERSION, TREE_MODES, Trees, check_run_root_mount, socket_dir,
+    CONTAINERS_CONF, HUB_GROUP, MOUNTS_FILE, OLDEST_SETUP_VERSION, PRINT_SETUP, Party, RUN_ROOT,
+    SECCOMP_PATH, SETUP_FILE, SETUP_VERSION, TESTED_VERSION, TREE_MODES, Trees,
+    VOLUMES_SETUP_VERSION, check_run_root_mount, socket_dir, volumes_root_in,
 };
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -305,6 +309,188 @@ fn read_setup_file(host: &Host, path: &Path) -> Result<String, Refusal> {
     }
 }
 
+/// The version of the set-up on this host, from its record.
+fn read_setup_version(host: &Host) -> Result<u32, Refusal> {
+    let setup = read_setup_file(host, &host.setup_file)?;
+    host::setup_version(&setup).map_err(Refusal::Refused)
+}
+
+/// Whether this Hub works with a set-up of `version` (DL-18): with every
+/// one from [`OLDEST_SETUP_VERSION`] to its own. A newer one is a later
+/// release's, of which this one knows nothing.
+pub fn accept_setup(version: u32) -> Result<(), String> {
+    if version < OLDEST_SETUP_VERSION {
+        return Err(format!(
+            "the set-up on this host is of version {version}, and this Hub needs version \
+             {SETUP_VERSION}: print it again (`{PRINT_SETUP}`) and run it"
+        ));
+    }
+    if version > SETUP_VERSION {
+        return Err(format!(
+            "the set-up on this host is of version {version}, from a newer release, and this Hub \
+             knows none after version {SETUP_VERSION}: run the newer release, or print this \
+             one's set-up (`{PRINT_SETUP}`) and run it"
+        ));
+    }
+    Ok(())
+}
+
+/// The runtime user's ids: given, or from `passwd`.
+fn runtime_ids(host: &Host, passwd: &str, user: &str) -> Result<(u32, u32), String> {
+    if let Some(ids) = host.runtime {
+        return Ok(ids);
+    }
+    match (
+        host::uid_in_passwd(passwd, user),
+        host::gid_in_passwd(passwd, user),
+    ) {
+        (Some(uid), Some(gid)) => Ok((uid, gid)),
+        _ => Err(format!(
+            "there is no user {user} in {}; run the set-up (openseat-hub containers setup \
+             --print)",
+            host.passwd.display()
+        )),
+    }
+}
+
+/// Where a `podman` entry's volumes are on a host that has them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Volumes {
+    /// `<volumes_dir>/podman/<backend>`: the runtime user's, 0700, on no
+    /// path with a link.
+    pub root: PathBuf,
+    /// The container-side ids a volume's group is one of, first and last.
+    pub gids: (u32, u32),
+}
+
+/// What the configuration says of an entry's volumes.
+#[derive(Clone, Debug)]
+pub struct VolumesWanted {
+    /// The name of the entry.
+    pub backend: String,
+    pub data_dir: PathBuf,
+    pub keys_dir: PathBuf,
+    /// `storage.volumes_dir`, or the default in its place.
+    pub volumes_dir: PathBuf,
+}
+
+/// Whether the host has volumes for the entry, and where (GX-27). `Err`
+/// says why not and what to do, for `volume.unsupported`, for `check` and
+/// for the note of the backend: the set-up is of version 1 (DL-18),
+/// `storage.volumes_dir` is in the Hub's own directories (DL-19), its
+/// range of groups meets another, or the directory is not as the set-up
+/// makes it. Nothing else of the backend depends on it. Looks at the host
+/// anew, so that a set-up run since counts at once.
+pub async fn volumes(
+    host: &Host,
+    settings: &PodmanConfig,
+    wanted: &VolumesWanted,
+) -> Result<Volumes, String> {
+    let version = read_setup_version(host).map_err(|refusal| match refusal {
+        Refusal::Unavailable(why) | Refusal::Refused(why) => why,
+    })?;
+    accept_setup(version)?;
+    let configured = volumes_root_in(
+        &wanted.data_dir,
+        &wanted.keys_dir,
+        &wanted.volumes_dir,
+        &settings.socket,
+        &wanted.backend,
+    )
+    .and_then(|root| {
+        let gids = settings.volume_group_ids()?;
+        Ok(Volumes { root, gids })
+    });
+    if version < VOLUMES_SETUP_VERSION {
+        let first = match &configured {
+            Ok(_) => String::new(),
+            // The command is said once, below.
+            Err(why) => format!(
+                " Before that: {}",
+                why.replace(&format!(" (`{PRINT_SETUP}`)"), "")
+            ),
+        };
+        return Err(format!(
+            "the set-up on this host is of version {version}, which has no volumes; everything \
+             else works as before. For volumes, print the set-up again with `{PRINT_SETUP}`, read \
+             it, and run it as root with `bash podman-setup.sh`: apps that run go on.{first}"
+        ));
+    }
+    let found = configured?;
+    let passwd = std::fs::read_to_string(&host.passwd)
+        .map_err(|e| format!("cannot read {}: {e}", host.passwd.display()))?;
+    let (runtime, _) = runtime_ids(host, &passwd, &settings.runtime_user)?;
+    // The directory may be on a file system that does not answer: the
+    // Hub's pool for such calls.
+    let (root, wanted, socket) = (found.root.clone(), wanted.clone(), settings.socket.clone());
+    openseat_types::shared::files::call(move || {
+        Ok(check_volumes_root(&root, runtime, &wanted, &socket))
+    })
+    .await
+    .map_err(|e| format!("{} cannot be looked at: {e}", found.root.display()))??;
+    Ok(found)
+}
+
+/// The directory of an entry's volumes is as the set-up makes it, and on
+/// this host too apart from the Hub's directories.
+fn check_volumes_root(
+    root: &Path,
+    runtime: u32,
+    wanted: &VolumesWanted,
+    socket: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let shown = root.display();
+    host::volumes_apart(
+        root,
+        &wanted.volumes_dir,
+        [&wanted.data_dir, &wanted.keys_dir],
+        socket,
+    )?;
+    let real = host::resolved(root)?;
+    if real != root {
+        return Err(format!(
+            "the path {shown} leads through a link to {}; name the directory itself in \
+             `storage.volumes_dir`, with no link in its path",
+            real.display()
+        ));
+    }
+    let again = format!("print the set-up again (`{PRINT_SETUP}`) and run it");
+    let found = match std::fs::symlink_metadata(root) {
+        Ok(found) => found,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "the directory of the volumes, {shown}, is not there; {again}"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "the directory of the volumes, {shown}, cannot be looked at ({e}): the Hub's user \
+                 and Podman's must be able to pass each directory on the way to it (`chmod o+x`)"
+            ));
+        }
+    };
+    if !found.is_dir() {
+        return Err(format!(
+            "{shown} is not a directory; move it away, then {again}"
+        ));
+    }
+    if found.uid() != runtime {
+        return Err(format!(
+            "{shown} belongs to the user id {}, not to Podman's user (id {runtime}); {again}",
+            found.uid()
+        ));
+    }
+    // A set-group-ID bit comes from the directory above and does no harm.
+    if found.mode() & 0o777 != 0o700 {
+        return Err(format!(
+            "{shown} has the mode {:04o}, and must have mode 0700; {again}",
+            found.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
 /// Runs the checks in order. `stored` are the container-side ids the
 /// records hold, checked against the ranges last (C125(2)).
 pub async fn run(host: &Host, settings: &PodmanConfig) -> Result<Checked, Refusal> {
@@ -314,24 +500,7 @@ pub async fn run(host: &Host, settings: &PodmanConfig) -> Result<Checked, Refusa
         .map_err(|e| Refusal::Refused(format!("cannot read {}: {e}", host.passwd.display())))?;
     let group = std::fs::read_to_string(&host.group)
         .map_err(|e| Refusal::Refused(format!("cannot read {}: {e}", host.group.display())))?;
-    let runtime = match host.runtime {
-        Some(ids) => ids,
-        None => {
-            let uid = host::uid_in_passwd(&passwd, &settings.runtime_user);
-            let gid = host::gid_in_passwd(&passwd, &settings.runtime_user);
-            match (uid, gid) {
-                (Some(uid), Some(gid)) => (uid, gid),
-                _ => {
-                    return Err(Refusal::Refused(format!(
-                        "there is no user {} in {}; run the set-up (openseat-hub containers \
-                         setup --print)",
-                        settings.runtime_user,
-                        host.passwd.display()
-                    )));
-                }
-            }
-        }
-    };
+    let runtime = runtime_ids(host, &passwd, &settings.runtime_user).map_err(Refusal::Refused)?;
     let dir = socket_dir(&settings.socket);
     let name = settings
         .socket
@@ -451,14 +620,8 @@ pub async fn run(host: &Host, settings: &PodmanConfig) -> Result<Checked, Refusa
     // `ReadWritePaths=`) would fail every start.
     check_writable(host).map_err(Refusal::Refused)?;
     // 5. The set-up's files.
-    let setup = read_setup_file(host, &host.setup_file)?;
-    let setup_version = host::setup_version(&setup).map_err(Refusal::Refused)?;
-    if setup_version != SETUP_VERSION {
-        return Err(Refusal::Refused(format!(
-            "the set-up on this host is of version {setup_version}, and this Hub needs version \
-             {SETUP_VERSION}: print it again and run it"
-        )));
-    }
+    let setup_version = read_setup_version(host)?;
+    accept_setup(setup_version).map_err(Refusal::Refused)?;
     read_setup_file(host, &host.containers_conf)?;
     let mounts = read_setup_file(host, &host.mounts_file)?;
     host::check_mounts_file(&mounts).map_err(Refusal::Refused)?;
@@ -621,6 +784,182 @@ mod tests {
         let text = include_str!("../../tests/fixtures/podman/4.9.3/info.json");
         let v: serde_json::Value = serde_json::from_str(text).unwrap();
         serde_json::from_value(v["response"]["body"].clone()).unwrap()
+    }
+
+    /// DL-18. Mutation caught: the version compared for equality again.
+    #[test]
+    fn a_host_of_set_up_1_keeps_working() {
+        assert_eq!(accept_setup(1), Ok(()));
+        assert_eq!(accept_setup(2), Ok(()));
+        let old = accept_setup(0).unwrap_err();
+        assert!(
+            old.contains("version 0") && old.contains(PRINT_SETUP),
+            "{old}"
+        );
+        let new = accept_setup(3).unwrap_err();
+        assert!(
+            new.contains("version 3") && new.contains("newer release"),
+            "{new}"
+        );
+    }
+
+    /// A host with a set-up of `version` and the directory of volumes that
+    /// the set-up makes, this test's user in the place of the runtime user.
+    fn with_volumes(root: &Path, version: &str) -> (Host, VolumesWanted) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = root.canonicalize().unwrap();
+        let mut host = Host::installed();
+        host.as_installed = false;
+        host.runtime = Some((
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        ));
+        host.setup_file = root.join("podman-setup");
+        std::fs::write(&host.setup_file, format!("{version}\n")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("keys")).unwrap();
+        let dir = root.join("volumes/podman/containers");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let wanted = VolumesWanted {
+            backend: "containers".into(),
+            data_dir: root.join("data"),
+            keys_dir: root.join("keys"),
+            volumes_dir: root.join("volumes"),
+        };
+        (host, wanted)
+    }
+
+    /// Version 1 has no volumes, and is told once how to get them; with
+    /// version 2 the place and the groups are answered.
+    #[tokio::test]
+    async fn a_host_of_set_up_1_is_told_how_to_get_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let podman = PodmanConfig::default();
+        let (host, wanted) = with_volumes(dir.path(), "1");
+        let why = volumes(&host, &podman, &wanted).await.unwrap_err();
+        for part in [
+            "version 1",
+            "everything else works as before",
+            "`openseat-hub containers setup --print > podman-setup.sh`",
+            "`bash podman-setup.sh`",
+        ] {
+            assert_eq!(why.matches(part).count(), 1, "{part}: {why}");
+        }
+        assert!(!why.contains("storage.volumes_dir"), "{why}");
+        // What the set-up alone would not mend is said with it.
+        let inside = VolumesWanted {
+            volumes_dir: wanted.data_dir.join("volumes"),
+            ..wanted.clone()
+        };
+        let why = volumes(&host, &podman, &inside).await.unwrap_err();
+        assert!(
+            why.contains("version 1") && why.contains("storage.volumes_dir"),
+            "{why}"
+        );
+        // The set-up run again counts at once.
+        std::fs::write(&host.setup_file, "2\n").unwrap();
+        assert_eq!(
+            volumes(&host, &podman, &wanted).await,
+            Ok(Volumes {
+                root: wanted.volumes_dir.join("podman/containers"),
+                gids: (61_000, 61_999),
+            })
+        );
+    }
+
+    /// Each fact of the place that is not as the set-up makes it. Mutations
+    /// caught: each of the refusals removed.
+    #[tokio::test]
+    async fn a_place_for_volumes_that_is_not_the_set_ups_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, wanted) = with_volumes(dir.path(), "2");
+        let mut podman = PodmanConfig::default();
+        let root = wanted.volumes_dir.join("podman/containers");
+        let refused = async |host: &Host, podman: &PodmanConfig, wanted: &VolumesWanted| {
+            volumes(host, podman, wanted).await.unwrap_err()
+        };
+        assert!(volumes(&host, &podman, &wanted).await.is_ok());
+
+        // The configuration's: the default place, a range that meets.
+        let inside = VolumesWanted {
+            volumes_dir: wanted.data_dir.join("volumes"),
+            ..wanted.clone()
+        };
+        let why = refused(&host, &podman, &inside).await;
+        assert!(why.contains("storage.volumes_dir"), "{why}");
+        podman.space_uids = (20_000, 61_000);
+        let why = refused(&host, &podman, &wanted).await;
+        assert!(why.contains("volume_gids"), "{why}");
+        podman = PodmanConfig::default();
+
+        // The data directory by a link: `data` leads to where the volumes
+        // are, and the volumes' path to where the data is.
+        let base = wanted.data_dir.parent().unwrap().to_owned();
+        symlink(&wanted.volumes_dir, base.join("data-link")).unwrap();
+        for (data_dir, keys_dir) in [
+            (base.join("data-link"), wanted.keys_dir.clone()),
+            (wanted.data_dir.clone(), base.join("data-link")),
+        ] {
+            let linked = VolumesWanted {
+                data_dir,
+                keys_dir,
+                ..wanted.clone()
+            };
+            let why = refused(&host, &podman, &linked).await;
+            assert!(
+                why.contains("storage.volumes_dir") && why.contains("is not for them"),
+                "{why}"
+            );
+        }
+        std::fs::create_dir_all(base.join("data/volumes/podman/containers")).unwrap();
+        symlink(base.join("data/volumes"), base.join("to-data")).unwrap();
+        let linked = VolumesWanted {
+            volumes_dir: base.join("to-data"),
+            ..wanted.clone()
+        };
+        let why = refused(&host, &podman, &linked).await;
+        assert!(why.contains("is not for them"), "{why}");
+        // A link to a place that would do is refused too: it can lead
+        // elsewhere tomorrow.
+        symlink(&wanted.volumes_dir, base.join("to-volumes")).unwrap();
+        let linked = VolumesWanted {
+            volumes_dir: base.join("to-volumes"),
+            ..wanted.clone()
+        };
+        let why = refused(&host, &podman, &linked).await;
+        assert!(why.contains("a link"), "{why}");
+
+        // The directory itself.
+        let mode = |mode| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for open in [0o750, 0o707, 0o500] {
+            mode(open);
+            let why = refused(&host, &podman, &wanted).await;
+            assert!(why.contains("mode 0700"), "{open:o}: {why}");
+        }
+        // A set-group-ID bit that a parent gave does no harm.
+        mode(0o2700);
+        assert!(volumes(&host, &podman, &wanted).await.is_ok());
+        mode(0o700);
+        let mut another = host.clone();
+        another.runtime = another.runtime.map(|(uid, gid)| (uid + 1, gid));
+        let why = refused(&another, &podman, &wanted).await;
+        assert!(why.contains("belongs to"), "{why}");
+        std::fs::remove_dir(&root).unwrap();
+        let why = refused(&host, &podman, &wanted).await;
+        assert!(
+            why.contains("is not there") && why.contains(PRINT_SETUP),
+            "{why}"
+        );
+        std::fs::write(&root, "").unwrap();
+        let why = refused(&host, &podman, &wanted).await;
+        assert!(why.contains("not a directory"), "{why}");
+        // The record of the set-up itself.
+        std::fs::write(&host.setup_file, "x\n").unwrap();
+        assert!(refused(&host, &podman, &wanted).await.contains("version"));
     }
 
     #[test]

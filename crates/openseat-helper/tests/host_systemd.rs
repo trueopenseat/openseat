@@ -250,6 +250,7 @@ impl World {
             name: "containers".into(),
             runtime_user: "runtime".into(),
             other_ids: [(10_000, 60_000), (9000, 9999)],
+            volume_gids: Some((61_000, 61_999)),
         }];
         policy.passwd = dir.path().join("passwd");
         policy.subgid = dir.path().join("subgid");
