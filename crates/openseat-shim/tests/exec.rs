@@ -198,6 +198,37 @@ fn the_command_starts_only_with_the_groups_of_the_volumes() {
     assert!(!run.run.join("env").exists(), "the variables are gone");
 }
 
+/// [GX-27] The user and the group of the plan are compared too. Mutation
+/// caught: one of them not compared.
+#[test]
+fn the_command_starts_only_as_the_user_of_the_plan() {
+    let (uid, gid) = (
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    );
+    for (ids, starts) in [
+        ((uid, gid), true),
+        ((uid + 1, gid), false),
+        ((uid, gid + 1), false),
+    ] {
+        let run = Run::new(&[]);
+        let ended = run
+            .command(
+                &["--as", &format!("{}:{}", ids.0, ids.1)],
+                &["/bin/sh", "-c", "echo ran > $OUT"],
+            )
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(if starts { 0 } else { 126 }));
+        assert_eq!(run.out() == "ran\n", starts, "{ids:?}");
+        assert!(
+            starts || run.log().contains("not the user"),
+            "{}",
+            run.log()
+        );
+    }
+}
+
 #[test]
 fn the_status_is_passed_on_and_written_in_the_exit_record() {
     let b = Run::new(&[]);

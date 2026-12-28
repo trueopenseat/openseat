@@ -19,8 +19,8 @@ use openseat_exec::podman::api::{self, Client, Info};
 use openseat_exec::podman::drift::ServiceLimits;
 use openseat_exec::podman::kind::volumes::{self, Missing};
 use openseat_exec::podman::maint::{
-    self, Ended, MAX_LEFT_OVER, Maint, MaintError, MaintImage, MaintLimits, OP_LABEL, Runtime,
-    Tree, claims, describe_end,
+    self, Ended, MAX_LEFT_OVER, Maint, MaintError, MaintImage, MaintLimits, MaintOp, OP_LABEL,
+    Runtime, Tree, claims, describe_end,
 };
 use openseat_exec::podman::spec::{
     self, Category, DATA_ROOT, ImageEnv, MAINT_CAPABILITIES, RUN_ROOT, SHIM_PATH,
@@ -3603,5 +3603,34 @@ async fn a_leftover_of_one_volume_stops_no_other() {
         assert_eq!(other.is_ok(), other_goes_on, "{command}: {other:?}");
         // The kind's other work goes on.
         trees::empty_run_dir(&m, "i1").await.unwrap();
+    }
+}
+
+/// A making or a removal that did not end in time: its container is
+/// deleted, and no removal after it is busy.
+#[tokio::test]
+async fn a_volume_whose_maintenance_took_too_long_is_removed_by_the_next() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let fake = Fake::start(Script {
+        wait_hangs: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let root = Path::new("/data/volumes/podman/pod");
+    let id = volume_ids()[0];
+    let tree = Tree::Volumes(root.to_path_buf());
+    for op in [
+        MaintOp::MakeVolume {
+            id,
+            gid: GROUP,
+            unconfirmed: true,
+        },
+        MaintOp::RemoveVolume { id },
+        MaintOp::RemoveVolume { id },
+    ] {
+        let e = m.run(&op, &tree, None, Duration::from_millis(300)).await;
+        assert!(matches!(e, Err(MaintError::TimedOut { .. })), "{e:?}");
+        assert_eq!(m.under_way(), 0);
     }
 }

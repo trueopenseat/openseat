@@ -107,6 +107,8 @@ pub struct Options {
     /// The groups this process must have besides its own, and no other: those
     /// of the volumes of its container (GX-27).
     pub groups: Option<Vec<u32>>,
+    /// The user and the group this process must be, of the same containers.
+    pub ids: Option<(u32, u32)>,
     /// The Kubernetes launcher (stage 6): the socket of the agent, which
     /// gives the environment and takes the output instead of the files
     /// `env` and `log` (see [`crate::launcher`]). With it, `env`, `log`,
@@ -128,7 +130,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
          [--deadline <secs>] [--deadline-file <file>] [--exit <file>] \
          [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] -- <command>"
     } else {
-        "`exec` takes --env <file> --log <file> [--groups <gid>[,<gid>]...] [--deadline <secs>] \
+        "`exec` takes --env <file> --log <file> [--groups <gid>[,<gid>]...] [--as <uid>:<gid>] [--deadline <secs>] \
          [--deadline-file <file>] [--exit <file>] [--watch <bytes>:<entries>:<dir>]... \
          [--watch-every <ms>] -- <command>, or --socket <agent socket> [--agent-wait <secs>] \
          [--deadline <secs>] [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] \
@@ -169,7 +171,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
             ) => name,
             Some(name @ ("--socket" | "--port")) if relaying => name,
             // The launcher of a content pod (stage 6): `exec` only.
-            Some(name @ ("--socket" | "--agent-wait" | "--groups")) if !relaying => name,
+            Some(name @ ("--socket" | "--agent-wait" | "--groups" | "--as")) if !relaying => name,
             _ => {
                 return Err(format!(
                     "`{mode}` does not take `{}`; {usage}",
@@ -202,7 +204,14 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     let env = path("--env")?;
     let log = if agent_socket.is_some() {
         // The launcher has the agent's socket in place of the files.
-        for name in ["--env", "--log", "--exit", "--deadline-file", "--groups"] {
+        for name in [
+            "--env",
+            "--log",
+            "--exit",
+            "--deadline-file",
+            "--groups",
+            "--as",
+        ] {
             if get(name).is_some() {
                 return Err(format!(
                     "`{name}` is not taken with `--socket`: the agent gives the environment and \
@@ -265,6 +274,15 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
                 .ok_or("`--groups` is not a list of group ids with commas between them")?,
         ),
     };
+    let ids = match get("--as") {
+        None => None,
+        Some(v) => Some(
+            v.to_str()
+                .and_then(|t| t.split_once(':'))
+                .and_then(|(uid, gid)| Some((uid.parse().ok()?, gid.parse().ok()?)))
+                .ok_or("`--as` is not a user id and a group id with a colon between them")?,
+        ),
+    };
     let watch_every = match get("--watch-every") {
         None => WATCH_EVERY,
         Some(v) => v
@@ -284,6 +302,7 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
         watch,
         watch_every,
         groups,
+        ids,
         agent_socket,
         agent_wait,
         command: command.to_vec(),
@@ -620,6 +639,22 @@ pub fn exec(args: &[OsString]) -> u8 {
     }
 }
 
+/// Whether this process is the user and the group `wanted`; else why not.
+fn ids_are(wanted: Option<(u32, u32)>) -> Result<(), String> {
+    let has = (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    );
+    match wanted {
+        Some(wanted) if wanted != has => Err(format!(
+            "the container runs as {}:{}, not the user and the group it was made for, {}:{}; the \
+             command is not started",
+            has.0, has.1, wanted.0, wanted.1
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Whether this process has the groups `wanted` and, besides its own, no
 /// other; else why not.
 fn groups_are(wanted: &[u32]) -> Result<(), String> {
@@ -796,8 +831,8 @@ pub fn run(options: &Options) -> u8 {
     };
     // A line of the image's `/etc/group` can turn the number of a group into
     // another group: then nothing starts.
-    if let Some(wanted) = &options.groups
-        && let Err(why) = groups_are(wanted)
+    if let Err(why) =
+        ids_are(options.ids).and_then(|()| options.groups.as_deref().map_or(Ok(()), groups_are))
     {
         say.line(&why);
         return failed(place, &mut say, Failure::Start, 126);
@@ -1211,6 +1246,14 @@ mod tests {
         );
 
         let is = |has: &[u32], wanted: &[u32]| groups_differ(has.iter().copied(), 100, wanted);
+        let ids = |given: &str| {
+            let given = ["--env", "/e", "--log", "/l", "--as", given, "--", "app"];
+            options(&args(&given), false).map(|o| o.ids)
+        };
+        assert_eq!(ids("61001:7"), Ok(Some((61001, 7))));
+        for bad in ["", "7", ":7", "7:", "7:8:9", "a:7", "-1:7"] {
+            assert!(ids(bad).is_err(), "{bad:?}");
+        }
         for right in [&[7, 8][..], &[8, 7, 100], &[7, 7, 8]] {
             assert_eq!(is(right, &[7, 8]), Ok(()), "{right:?}");
         }

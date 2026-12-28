@@ -583,7 +583,9 @@ fn mount_volume(plan: &mut ContainerPlan, id: VolumeId, target: &str, read_only:
     match plan.shim_args.iter().position(|a| a == "--groups") {
         Some(at) => plan.shim_args[at + 1] = groups,
         None => {
-            plan.shim_args.splice(1..1, ["--groups".to_owned(), groups]);
+            let ids = format!("{}:{}", plan.user.0, plan.user.1);
+            let own = ["--groups".to_owned(), groups, "--as".to_owned(), ids];
+            plan.shim_args.splice(1..1, own);
         }
     }
 }
@@ -5458,6 +5460,16 @@ fn groups_and_umask_follow_the_volumes() {
             "{:?}",
             plan.shim_args
         );
+    }
+    // And its own user and group.
+    for ids in [None, Some("0:0"), Some("61001:61001")] {
+        let mut plan = both.clone();
+        let at = plan.shim_args.iter().position(|a| a == "--as").unwrap();
+        match ids {
+            Some(ids) => plan.shim_args[at + 1] = ids.to_owned(),
+            None => drop(plan.shim_args.drain(at..at + 2)),
+        }
+        assert!(why_refused(&plan).contains("--as"), "{ids:?}");
     }
     let mut none = plan(Role::Instance);
     none.shim_args.splice(1..1, ["--groups".into(), "0".into()]);

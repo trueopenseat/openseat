@@ -5,6 +5,7 @@
 
 use openseat_shim::RefusalKind;
 use openseat_shim::volume::{self, Found, MAX_MEASURE_DEPTH, Measured};
+use openseat_shim::walk::{self, Bound};
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, OwnedFd};
@@ -13,6 +14,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const ID: &str = "0195b1f0-0000-7000-8000-000000000001";
 const OTHER: &str = "0195b1f0-0000-7000-8000-000000000002";
@@ -478,4 +480,173 @@ fn the_answer_of_a_measure_is_read_back_as_written() {
     }
     let many = format!("1 1 30\n{}", "p\n".repeat(21));
     assert_eq!(Measured::parse(&many), None);
+}
+
+/// Renames `dir/name` until a listing of `dir` names it first, so that a
+/// removal comes to it before the others; its name then.
+fn put_first(dir: &Path, name: &str) -> PathBuf {
+    let mut at = dir.join(name);
+    for n in 0..20_000 {
+        if std::fs::read_dir(dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            == at
+        {
+            return at;
+        }
+        let next = dir.join(format!("{name}-{n}"));
+        std::fs::rename(&at, &next).unwrap();
+        at = next;
+    }
+    panic!("no name comes first");
+}
+
+/// The names that a removal gives what lies too deep were known before, so
+/// files of these names, made by any writer, stopped every removal for ever.
+/// Mutation caught: names without the random part.
+#[test]
+fn names_made_before_do_not_stop_a_removal() {
+    let scene = Scene::new();
+    assert_eq!(scene.make(ID, &[]), 0);
+    let volume = scene.at(ID);
+    for n in 1..=1100 {
+        std::fs::write(volume.join(format!(".openseat-removing-{n}")), "").unwrap();
+    }
+    std::fs::create_dir_all(volume.join("deep").join("d/".repeat(80))).unwrap();
+    put_first(&volume, "deep");
+    assert_eq!(scene.remove(ID), 0);
+    assert_eq!(scene.names(), Vec::<String>::new());
+}
+
+/// A directory that cannot be moved up, as when the volume is over its
+/// quota, does not keep the rest: that may be what makes room. Only a pass
+/// that removes nothing ends the removal, with the reason. Mutations caught:
+/// the first failed move ends it; it is not told at the end.
+#[test]
+fn what_cannot_be_moved_does_not_keep_the_rest() {
+    if me() == 0 {
+        println!("SKIPPED: root moves everything");
+        return;
+    }
+    let scene = Scene::new();
+    assert_eq!(scene.make(ID, &[]), 0);
+    let volume = scene.at(ID);
+    let depth = openseat_shim::walk::MAX_REMOVE_DEPTH;
+    std::fs::create_dir_all(volume.join("deep").join("d/".repeat(depth + 1))).unwrap();
+    for n in 0..50 {
+        std::fs::create_dir(volume.join(format!("dir{n}"))).unwrap();
+        std::fs::write(volume.join(format!("dir{n}/file")), "").unwrap();
+    }
+    let deep = put_first(&volume, "deep");
+    // A directory that its owner may not write to cannot change its parent.
+    let stays = deep.join("d/".repeat(depth));
+    chmod(&stays, 0o500);
+    let at = scene.at(ID);
+    let (status, said) = scene.maint(&[OsStr::new("remove-volume"), at.as_os_str()]);
+    assert_ne!(status, 0);
+    assert!(said.contains("move the directory"), "{said}");
+    let left: Vec<_> = std::fs::read_dir(&volume)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(left, [deep], "the others are gone");
+    chmod(&stays, 0o700);
+    assert_eq!(scene.remove(ID), 0);
+    assert_eq!(scene.names(), Vec::<String>::new());
+}
+
+/// More names that cannot be moved than one pass reads do not hide the
+/// others. Mutation caught: every pass reads the same first names.
+#[test]
+fn many_that_cannot_be_moved_hide_no_other_name() {
+    if me() == 0 {
+        println!("SKIPPED: root moves everything");
+        return;
+    }
+    const MANY: usize = 4200;
+    let scene = Scene::new();
+    assert_eq!(scene.make(ID, &[]), 0);
+    let deep = scene.at(ID).join("d/".repeat(walk::MAX_REMOVE_DEPTH));
+    std::fs::create_dir_all(&deep).unwrap();
+    for n in 0..300 {
+        std::fs::write(deep.join(format!("f{n}")), "").unwrap();
+    }
+    for n in 0..MANY {
+        std::fs::create_dir_all(deep.join(format!("d{n}/x"))).unwrap();
+        chmod(&deep.join(format!("d{n}")), 0o500);
+    }
+    assert_ne!(scene.remove(ID), 0);
+    assert_eq!(std::fs::read_dir(&deep).unwrap().count(), MANY);
+    for n in 0..MANY {
+        chmod(&deep.join(format!("d{n}")), 0o700);
+    }
+    assert_eq!(scene.remove(ID), 0);
+}
+
+/// What still writes to a volume that is removed. It ends by itself, after
+/// `names` names or a few seconds, whatever the removal does.
+fn writes_for_a_while(volume: &Path, outside: &Path, names: u32) {
+    let until = Instant::now() + Duration::from_secs(3);
+    for n in 0..names {
+        if Instant::now() > until {
+            return;
+        }
+        let _ = std::fs::write(volume.join(format!("a/{}/b/f{n}", n % 200)), "");
+        let _ = std::fs::create_dir(volume.join(format!("d{n}")));
+        let _ = symlink(outside, volume.join(format!("l{n}")));
+    }
+}
+
+/// Files that something still makes when the volume is removed: everything
+/// goes, or the removal fails and the next one takes it up. One that is made
+/// to end while the names still come says why. Nothing outside is touched.
+#[test]
+fn files_made_while_a_volume_is_removed() {
+    const NAMES: u32 = 10_000;
+    let scene = Scene::new();
+    let mut given_up = None;
+    for round in 0..8 {
+        assert_eq!(scene.make(ID, &[]), 0);
+        let volume = scene.at(ID);
+        for n in 0..200 {
+            std::fs::create_dir_all(volume.join(format!("a/{n}/b"))).unwrap();
+        }
+        std::thread::scope(|threads| {
+            threads.spawn(|| writes_for_a_while(&volume, &scene.outside, NAMES));
+            if round < 2 {
+                let status = scene.remove(ID);
+                assert!(status == 0 || volume.exists(), "{status}");
+            } else if given_up.is_none() {
+                let bound = Bound::within(u64::MAX, u64::MAX, Duration::from_millis(50));
+                let volumes = open(&scene.volumes);
+                given_up = walk::remove_within(volumes.as_fd(), OsStr::new(ID), bound).err();
+            }
+        });
+        scene.remove(ID);
+        assert_eq!(scene.names(), Vec::<String>::new());
+        assert!(scene.outside.join("kept").exists());
+    }
+    let given_up = given_up.expect("a removal that ends before the names do");
+    assert_eq!(given_up.kind(), std::io::ErrorKind::TimedOut);
+    let said = given_up.to_string();
+    assert!(said.contains("something keeps adding to it"), "{said}");
+}
+
+/// The paths a measure names go to people: no character that turns the
+/// direction of a text is left in them, nor taken from an answer.
+#[test]
+fn a_path_cannot_turn_the_text_it_is_shown_in() {
+    let scene = Scene::new();
+    assert_eq!(scene.make(ID, &[]), 0);
+    let turned = "\u{202e}gpj.exe\u{2066}\u{200f}\u{61c}";
+    std::fs::write(scene.at(ID).join(turned), "").unwrap();
+    chmod(&scene.at(ID).join(turned), 0o600);
+    let (status, said) = scene.measure(ID);
+    assert_eq!(status, 0, "{said}");
+    let paths = Measured::parse(&said).unwrap().unshared_paths;
+    assert_eq!(paths, ["\u{fffd}gpj.exe\u{fffd}\u{fffd}\u{fffd}"]);
+    assert!(Measured::parse(&format!("1 1 1\n{turned}\n")).is_none());
 }

@@ -359,8 +359,9 @@ against the fake Podman only, see [below](#what-was-not-tried).
 The Hub says when a host has no volumes, and what to change: in the note
 of the backend, which stands in the log at start, in `openseat-hub check`
 and in `openseat-hub admin status`. A deployment that asks for a volume is
-refused with `volume.unsupported`. Nothing else of the
-backend depends on it.
+refused with `volume.unsupported`. Its message names no path of the host and
+sends the owner to an administrator. Nothing else of the backend depends on
+it.
 
 **From version 1 to version 2.** A host with version 1 of the set-up goes
 on as before after the upgrade of the Hub, without volumes. To get them:
@@ -401,28 +402,40 @@ quota is not set yet. Leave these names to the Hub.
 
 **In a container.** An instance or a run gets the volumes that its
 deployment names, at most eight, each at a path of one to four parts under
-`/mnt`:
+`/mnt`. No part is `openseat` or `shim`, which are names of the Hub's own
+directories in a container:
 
 *   The container gets the group of each volume, and those groups only. When
     it writes to one of them its umask is `0007`, so that the other apps of
     the galaxy can read and change its files; else it is `0077` as before.
     The container's own group stays the space's id.
 *   A volume that is mounted read-only cannot be written, whatever the modes
-    of its files say.
+    of its files say. The app can still open the pipes and connect to the
+    sockets that others make in it, and lock its files.
 *   `/mnt` is a small read-only file system of the Hub's in a container with
     volumes, so what the image holds under `/mnt` is not seen there. An
-    image that has its tools under `/mnt` does not work with volumes.
+    image that has its tools under `/mnt` does not work with volumes. Nor
+    does, as a rule, an image that has a link in place of `/mnt`: the
+    directory that the link names is hidden in place of `/mnt`, and the
+    volumes are in it.
 *   The image's `/etc/group` can give a container no other group. Podman
     looks up a group by its name first, also when the name is a number: an
     image with a group *named* `61001` could turn the volume's group into
     another. The shim therefore compares the groups of the process with
-    those that the Hub planned before it starts the app, and ends with the
-    code 126 and a line in the log when they differ. Remove such a group
+    those that the Hub planned before it starts the app, and its user and own
+    group too, and ends with the code 126 and a line in the log when they differ. Remove such a group
     from the image.
 *   Builds, the self-tests of images and the Hub's probes get no volume.
 *   A container keeps the volumes it was started with. The label
     `openseat.volumes` names their ids. A container without volumes is made
     as before, so the upgrade replaces no app that runs.
+
+**Who can do what in a volume.** Whoever may write to a volume may delete,
+move and replace every file in it, also a private one of another space: that
+is the right of whoever may write to the directory. Only what is *read* is
+kept private by a file's mode. The private files of a space belong to its
+number (`uid_range`). When the space is deleted and its number is given to a
+new space of the same galaxy, they are the new space's.
 
 A start whose volume is not there, was half made or half removed, or waits
 for its quota is refused before anything is made for it, and does not count
@@ -451,19 +464,30 @@ volumes, and `user_allow_other` stays off in `/etc/fuse.conf`.
 
 **Measuring and removing.** Both walk the volume while apps may write to it.
 They follow no link and enter no other file system that is mounted in it.
-Each has 300 seconds. A measure refuses a volume with directories more than
+Each has 300 seconds, and a backend measures or removes one volume at a time:
+another one is answered with "try again later". A measure refuses a volume with directories more than
 512 levels deep in one another or with more than 1,048,576 files that have
 several names. It counts a file with several names once, and names up to 20
 entries that the volume's group cannot read and write. A volume is not
 removed while an instance or a run that has it still runs. A removal that was
 cut off leaves no volume that can be mounted, and the next one goes on with
-it.
+it. A directory that cannot be moved while the volume is over its quota is
+left for last, and the others are removed first.
 
 **When its disk is not mounted.** The Hub looks for the directory
 `<storage.volumes_dir>/podman/<name of the entry>` before each operation and
 never makes it. When it is not there, or does not answer in time as on a
 network file system whose server is gone, the operation is refused with
-`volume.unsupported`, and nothing is written to the disk below it.
+`volume.unsupported`, and nothing is written to the disk below it. A look has
+five seconds and threads of its own, so everything without a volume goes on.
+
+The look is asked of the server itself and not of what the kernel remembers.
+A server that is lost between the look and the start of the container is not
+noticed: Podman then waits for it, and may hold a lock of that container for
+which the list of all containers waits too. The backend answers again when
+the server does. Where the server of a network file system can be gone for
+long, mount it with `softerr` or `soft`, so that waiting ends with an error,
+or keep the volumes on a disk of the host.
 
 ## The runtime root's limits
 
@@ -1808,7 +1832,16 @@ package as it was before the set-up (ZU1).
     as the test's user. Not shown by it: the ids and groups inside a
     container, what Podman's inspect says of the groups, a mount that is
     read-only, `/mnt` of the image hidden, an image with a group whose name
-    is a number, and a hard quota.
+    is a number, a network file system whose server is gone, and a hard
+    quota.
+*   Volumes with SELinux in enforcing mode. The Hub asks for no change of
+    labels. A container may then use a volume only when the directory of the
+    volumes has a label for the files of containers (`container_file_t`)
+    without categories, for example with a rule of `semanage fcontext` and
+    `restorecon`. Whether this is enough when the containers have different
+    categories was not tried.
+*   Whether crun can make the directories of the volumes in `/mnt`, which
+    the Hub mounts read-only before them.
 
 *   Images and environments (piece 4.3-G) on a real Podman: the
     self-test, a build with `uv` through the relay and the proxy,

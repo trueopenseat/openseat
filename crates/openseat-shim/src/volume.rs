@@ -106,7 +106,7 @@ impl Measured {
             && paths.iter().all(|path| {
                 !path.is_empty()
                     && path.chars().count() <= MAX_SHOWN_PATH + 3
-                    && !path.chars().any(char::is_control)
+                    && !path.chars().any(misleads)
             });
         right.then_some(Measured {
             bytes,
@@ -249,13 +249,23 @@ pub fn remove(volumes: BorrowedFd<'_>, name: &OsStr) -> io::Result<bool> {
     Ok(there.is_some())
 }
 
-/// A path in a volume as a measure names it: cut, and without control
-/// characters.
+/// Whether `c` could change how the text around it is shown: a control
+/// character, or one that turns the direction of the text.
+fn misleads(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// A path in a volume as a measure names it: cut, and without characters
+/// that mislead.
 fn shown(path: &Path) -> String {
     let text = path.to_string_lossy();
     let mut chars = text
         .chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c });
+        .map(|c| if misleads(c) { '\u{fffd}' } else { c });
     let mut out: String = chars.by_ref().take(MAX_SHOWN_PATH).collect();
     if chars.next().is_some() {
         out.push_str("...");

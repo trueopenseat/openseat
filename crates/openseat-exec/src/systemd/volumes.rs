@@ -8,6 +8,7 @@ use crate::backend::{MadeVolume, VolumeSupport, VolumeUse};
 use crate::error::mark_not_started;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::VolumeId;
+use openseat_types::shared::volumes::Looks;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -189,19 +190,24 @@ fn device_of(path: &Path) -> std::io::Result<u64> {
 }
 
 /// Why a volume in `dir` cannot have a hard quota, as far as the Hub sees.
-pub(crate) async fn no_hard_quota(project_ids: bool, dir: PathBuf) -> Option<String> {
+pub(crate) async fn no_hard_quota(
+    looks: &Looks,
+    project_ids: bool,
+    dir: PathBuf,
+) -> Option<String> {
     if !project_ids {
         return Some(
             "`storage.project_ids` is not set, so there are no projects for hard quotas".to_owned(),
         );
     }
     let shown = dir.display().to_string();
-    let seen = openseat_types::shared::files::call(move || {
-        let device = device_of(&dir)?;
-        let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
-        Ok(project_quotas(&mounts, device))
-    })
-    .await;
+    let seen = looks
+        .look(move || {
+            let device = device_of(&dir)?;
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+            Ok(project_quotas(&mounts, device))
+        })
+        .await;
     let why = match seen {
         Ok(Ok(())) => return None,
         Ok(Err(why)) => why,
@@ -235,8 +241,9 @@ impl SystemdBackend {
                  range nothing on this host uses, for example [70000, 70999]",
             );
         }
-        let reason =
-            no_hard_quota(self.volumes.settings.project_ids, self.layout.volumes_dir()).await;
+        let project_ids = self.volumes.settings.project_ids;
+        let looks = Looks::of_process();
+        let reason = no_hard_quota(&looks, project_ids, self.layout.volumes_dir()).await;
         VolumeSupport {
             volumes: true,
             hard_quota: reason.is_none(),
@@ -495,6 +502,26 @@ mod tests {
     /// GX-65: the kind asks which version the helper speaks before it does
     /// anything for a volume, and a helper of version 8 makes none. A start
     /// without volumes is as it was.
+    /// A directory that does not answer is a reason, and soon.
+    #[tokio::test]
+    async fn a_directory_that_stands_still_has_no_hard_quotas() {
+        let looks = Looks::new(Duration::from_millis(100));
+        let (stands, ends) = std::sync::mpsc::channel::<()>();
+        let ends = std::sync::Mutex::new(ends);
+        looks.threads().set_before(move || {
+            let _ = ends.lock().unwrap().recv();
+        });
+        for says in [
+            "did not answer in time",
+            "did not answer in time",
+            "still wait",
+        ] {
+            let why = no_hard_quota(&looks, true, "/".into()).await.unwrap();
+            assert!(why.contains(says), "{why}");
+        }
+        drop(stands);
+    }
+
     #[tokio::test]
     async fn an_older_helper_makes_no_volume() {
         let host = host(8, Arc::new(|_| None));

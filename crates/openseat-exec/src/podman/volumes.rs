@@ -25,7 +25,10 @@
 //!
 //! Each operation looks anew at the host ([`PodmanBackend::volumes_here`]):
 //! a file system that is not mounted, or that does not answer, is an answer
-//! there, before any container is made for it.
+//! there, before any container is made for it. The look is asked of the file
+//! system itself, so after an operation that did not end, or whose container
+//! stayed, no other begins before the file system answers. One that stops to
+//! answer after the look still meets Podman.
 
 use super::{Live, PodmanBackend, lock};
 use crate::backend::{MadeVolume, VolumeSupport, VolumeUse};
@@ -98,7 +101,7 @@ async fn answered(
         Some(status) if status == not => Ok(false),
         status => Err(MaintError::Failed {
             op: op.word(),
-            tree: tree.source(),
+            tree: tree.path(),
             status: status.unwrap_or(-1),
         }),
     }
@@ -144,7 +147,7 @@ pub async fn check(
     }
     Err(MaintError::Failed {
         op: op.word(),
-        tree: tree.source(),
+        tree: tree.path(),
         status: found,
     })
 }
@@ -180,6 +183,8 @@ pub(super) struct State {
     /// The volumes something in this process works on: by how many starts,
     /// measures and quotas together, or [`ALONE`] by one that excludes all.
     held: Mutex<HashMap<VolumeId, u32>>,
+    /// Held by the one measure or removal that walks through a volume.
+    walk: tokio::sync::Mutex<()>,
 }
 
 const ALONE: u32 = u32::MAX;
@@ -231,6 +236,20 @@ impl State {
             }
         }
         Ok(Held { of: self, ids })
+    }
+}
+
+impl State {
+    /// One walk through a volume at a time: it can take minutes, and the
+    /// backend's few maintenance containers are for all of its work.
+    fn walks(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.walk.try_lock().map_err(|_| {
+            crate::error::busy(
+                "the volume",
+                "a backend measures or removes one volume at a time, and does so now; try again \
+                 later",
+            )
+        })
     }
 }
 
@@ -293,9 +312,30 @@ impl PodmanBackend {
         self
     }
 
-    /// Where the volumes are, or that there are none and why.
+    /// Where the volumes are, or that there are none. The reason names
+    /// paths of the host: it is for the log and for administrators, who see
+    /// it in `check` and in `admin status`.
     async fn volumes_place(&self) -> Result<super::check::Volumes> {
-        self.volumes_here().await.map_err(unsupported)
+        self.volumes_here().await.map_err(|why| {
+            tracing::warn!(backend = %self.name(), "no volumes: {why}");
+            unsupported(format!(
+                "the backend `{}` has no volumes on its host now; ask an administrator of this \
+                 Hub, who sees the reason with `openseat-hub check`",
+                self.name()
+            ))
+        })
+    }
+
+    /// [`Self::maint_error`] for the volumes in `root`, whose path on the
+    /// host is not said: the message is for whoever uses the volume.
+    fn failed(&self, what: &str, root: &Path, e: MaintError) -> Error {
+        let mut e = self.maint_error(what, e);
+        let root = root.display().to_string();
+        if e.message.contains(&root) {
+            tracing::warn!(backend = %self.name(), "{}", e.message);
+            e.message = e.message.replace(&root, spec::VOLUMES_DIR);
+        }
+        e
     }
 
     pub(super) async fn volume_support_here(&self) -> VolumeSupport {
@@ -303,10 +343,11 @@ impl PodmanBackend {
             Ok(place) => place,
             Err(why) => return VolumeSupport::none(why),
         };
-        let reason = match no_hard_quota(self.volumes.project_ids, place.root).await {
-            Some(why) => Some(why),
-            None => self.quota_helper().await.err(),
-        };
+        let reason =
+            match no_hard_quota(&self.host.looks, self.volumes.project_ids, place.root).await {
+                Some(why) => Some(why),
+                None => self.quota_helper().await.err(),
+            };
         VolumeSupport {
             volumes: true,
             hard_quota: reason.is_none(),
@@ -377,7 +418,7 @@ impl PodmanBackend {
                         ..
                     }
                 );
-                let e = self.maint_error("the volume was not made", e);
+                let e = self.failed("the volume was not made", &place.root, e);
                 return Err(if made {
                     self.unmake(m, &place.root, id, e).await
                 } else {
@@ -390,7 +431,7 @@ impl PodmanBackend {
                 return Err(self.unmake(m, &place.root, id, quota_error(e, true)).await);
             }
             if let Err(e) = confirm(m, &place.root, id).await {
-                let e = self.maint_error("the quota of the volume was not confirmed", e);
+                let e = self.failed("the quota of the volume was not confirmed", &place.root, e);
                 return Err(self.unmake(m, &place.root, id, e).await);
             }
         }
@@ -401,12 +442,18 @@ impl PodmanBackend {
         })
     }
 
-    /// Removes what a making that failed with `e` left.
+    /// Removes what a making that failed with `e` left. The volume is empty,
+    /// so this is no walk. The failure may be that of the file system, so it
+    /// is asked again first.
     async fn unmake(&self, m: &Maint, root: &Path, id: VolumeId, e: Error) -> Error {
+        if let Err(why) = self.volumes_place().await {
+            let left = "the volume that was begun is not removed yet";
+            return and(e, &format!("{left}: {}", why.message));
+        }
         match remove(m, root, id).await {
             Ok(_) => e,
             Err(left) => {
-                let left = self.maint_error("the volume that was begun is not removed yet", left);
+                let left = self.failed("the volume that was begun is not removed yet", root, left);
                 and(e, &left.message)
             }
         }
@@ -435,7 +482,7 @@ impl PodmanBackend {
         // One whose first quota was never confirmed has one now.
         confirm(&live.maint, &place.root, id)
             .await
-            .map_err(|e| self.maint_error("the quota of the volume was not confirmed", e))
+            .map_err(|e| self.failed("the quota of the volume was not confirmed", &place.root, e))
     }
 
     pub(super) async fn volume_use(&self, id: VolumeId) -> Result<VolumeUse> {
@@ -450,9 +497,10 @@ impl PodmanBackend {
         };
         in_range(id, group, place.gids)?;
         let _held = self.volumes.hold(vec![id], false)?;
+        let _walk = self.volumes.walks()?;
         let measured = measure(&live.maint, &place.root, id, group)
             .await
-            .map_err(|e| self.maint_error("the volume was not measured", e))?
+            .map_err(|e| self.failed("the volume was not measured", &place.root, e))?
             .ok_or_else(unknown)?;
         Ok(VolumeUse {
             bytes: measured.bytes,
@@ -466,10 +514,11 @@ impl PodmanBackend {
         let live = self.live()?;
         let place = self.volumes_place().await?;
         let _alone = self.volumes.hold(vec![id], true)?;
+        let _walk = self.volumes.walks()?;
         self.volume_unused(&live, id).await?;
         remove(&live.maint, &place.root, id)
             .await
-            .map_err(|e| self.maint_error("the volume was not removed", e))
+            .map_err(|e| self.failed("the volume was not removed", &place.root, e))
     }
 
     /// Busy while a container of the Hub's that may run has the volume.
@@ -551,7 +600,7 @@ impl PodmanBackend {
         let wanted: Vec<_> = planned.volumes.iter().map(|v| (v.id, v.group)).collect();
         let missing = check(&live.maint, &place.root, &wanted)
             .await
-            .map_err(|e| self.maint_error("the volumes cannot be looked at", e))?;
+            .map_err(|e| self.failed("the volumes cannot be looked at", &place.root, e))?;
         if let Some((at, why)) = missing {
             let id = planned.volumes[at].id;
             return Err(match why {
@@ -602,7 +651,12 @@ pub(super) fn add_to_plan(plan: &mut spec::ContainerPlan, volumes: spec::Volumes
     plan.labels.insert(VOLUMES_LABEL.to_owned(), ids.join(","));
     let dashes = plan.shim_args.iter().position(|a| a == "--");
     let at = dashes.unwrap_or(plan.shim_args.len());
-    let groups = ["--groups".to_owned(), volumes.groups_arg()];
-    plan.shim_args.splice(at..at, groups);
+    let own = [
+        "--groups".to_owned(),
+        volumes.groups_arg(),
+        "--as".to_owned(),
+        spec::user_arg(plan.user),
+    ];
+    plan.shim_args.splice(at..at, own);
     plan.volumes = volumes;
 }

@@ -112,9 +112,14 @@
 //! roots are, before a volume is mounted beneath it: what the image holds
 //! there, a link or a file at the volume's place too, is hidden, and the
 //! volume lands where the plan says. As for the roots, a link that the
-//! image has in place of `/mnt` itself is followed within the image's root:
-//! the volume is then elsewhere in that container, and nothing outside it
-//! is reached.
+//! image has in place of `/mnt` itself is followed within the image's root.
+//! The mask then covers the directory that the link names, which the
+//! programs of the image may need, and the volume is in it: with a link to
+//! `/run`, `/mnt/shared` is `/run/shared`. Nothing outside the container is
+//! reached. That the volume does not then lie over the Hub's own things,
+//! whose directories have `openseat` in their names or are named `shim`, is
+//! the rule of the types crate: no component of a target is one of these
+//! names.
 //!
 //! Such a container has the groups of its volumes besides its own
 //! (`groups`), as numbers, and never one of the image's `/etc/group`:
@@ -122,7 +127,8 @@
 //! group of a user. It does look for a line of that file whose *name* is
 //! the number asked for, and would then give the group of that line; so
 //! the shim compares the groups that it has with those of the plan before
-//! it starts anything (its `--groups`, which [`check`] requires).
+//! it starts anything (its `--groups`, which [`check`] requires), and its
+//! user and group too (`--as`).
 //!
 //! A container without volumes has exactly the body that it had before
 //! there were volumes.
@@ -506,6 +512,11 @@ impl Volumes {
         let groups: Vec<String> = self.groups().iter().map(u32::to_string).collect();
         groups.join(",")
     }
+}
+
+/// A user and a group as a container's body and the shim's `--as` have them.
+pub fn user_arg((uid, gid): (u32, u32)) -> String {
+    format!("{uid}:{gid}")
 }
 
 /// The mask the container starts with: files of a container that may write
@@ -1422,25 +1433,31 @@ pub fn check(plan: &ContainerPlan) -> Result<(), PlanError> {
             ));
         }
     }
-    // The shim's own look at its groups: with volumes, and only then.
+    // The shim's own look at who it is: with volumes, and only then.
     let own = plan
         .shim_args
         .iter()
         .position(|a| a == "--")
         .unwrap_or(plan.shim_args.len());
-    let mut groups = plan.shim_args[..own]
-        .windows(2)
-        .filter(|pair| pair[0] == "--groups")
-        .map(|pair| pair[1].as_str());
-    let right = match plan.volumes.volumes.is_empty() {
-        true => groups.next().is_none(),
-        false => groups.next() == Some(&plan.volumes.groups_arg()) && groups.next().is_none(),
+    let given = |option: &str| -> Vec<&str> {
+        plan.shim_args[..own]
+            .windows(2)
+            .filter(|pair| pair[0] == option)
+            .map(|pair| pair[1].as_str())
+            .collect()
     };
-    if !right {
-        return Err(refuse(
-            "command",
-            "the shim's `--groups` is not the groups of the plan's volumes",
-        ));
+    let (groups, ids) = (plan.volumes.groups_arg(), user_arg(plan.user));
+    for (option, wanted) in [("--groups", groups.as_str()), ("--as", ids.as_str())] {
+        let right = match plan.volumes.volumes.is_empty() {
+            true => given(option).is_empty(),
+            false => given(option) == [wanted],
+        };
+        if !right {
+            return Err(refuse(
+                "command",
+                format!("the shim's `{option}` is not what the plan has for its volumes"),
+            ));
+        }
     }
     let mut caps: Vec<&str> = plan.capabilities.clone();
     caps.sort_unstable();
@@ -1555,7 +1572,7 @@ pub fn create_body(plan: &ContainerPlan) -> Result<Value, PlanError> {
         "env": env,
         "env_host": false,
         "httpproxy": false,
-        "user": format!("{}:{}", plan.user.0, plan.user.1),
+        "user": user_arg(plan.user),
         "work_dir": plan.work_dir.to_str().unwrap_or_default(),
         "cap_drop": ["ALL"],
         "cap_add": cap_add,

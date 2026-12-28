@@ -8,7 +8,7 @@ use crate::error::mark_not_started;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::VolumeId;
 use openseat_types::paths::Layout;
-use openseat_types::shared::files;
+use openseat_types::shared::{files, volumes};
 use openseat_types::spec::{VolumeMount, VolumeMountsError, check_volume_mounts};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -37,7 +37,8 @@ fn unknown(id: VolumeId) -> Error {
 pub(super) async fn create(layout: &Layout, id: VolumeId, hard: bool) -> Result<MadeVolume> {
     only_measured(hard)?;
     let dir = layout.process_volume(id);
-    files::call(move || {
+    volumes::look(move || {
+        files::gate()?;
         let mut private = std::fs::DirBuilder::new();
         private.mode(0o700);
         if let Some(parent) = dir.parent() {
@@ -57,6 +58,9 @@ pub(super) async fn create(layout: &Layout, id: VolumeId, hard: bool) -> Result<
 
 pub(super) async fn measure(layout: &Layout, id: VolumeId) -> Result<VolumeUse> {
     let dir = layout.process_volume(id);
+    answers(&dir)
+        .await
+        .map_err(|e| io_error("cannot measure the volume", &e))?;
     files::long(move || measure_tree(&dir))
         .await
         .map_err(|e| match e.kind() {
@@ -70,6 +74,9 @@ pub(super) async fn measure(layout: &Layout, id: VolumeId) -> Result<VolumeUse> 
 /// what is left stays for the person who runs these tests.
 pub(super) async fn remove(layout: &Layout, id: VolumeId) -> Result<bool> {
     let dir = layout.process_volume(id);
+    answers(&dir)
+        .await
+        .map_err(|e| io_error("cannot remove the volume", &e))?;
     files::long(move || {
         if !is_there(&dir)? {
             return Ok(false);
@@ -78,6 +85,13 @@ pub(super) async fn remove(layout: &Layout, id: VolumeId) -> Result<bool> {
     })
     .await
     .map_err(|e| io_error("cannot remove the volume", &e))
+}
+
+/// Whether the volume is there. No long work is begun in a directory that
+/// does not answer: it would keep its thread.
+async fn answers(dir: &Path) -> io::Result<bool> {
+    let dir = dir.to_owned();
+    volumes::look(move || is_there(&dir)).await
 }
 
 fn is_there(path: &Path) -> io::Result<bool> {
@@ -156,7 +170,7 @@ pub(super) async fn give(
     for mount in mounts {
         let dir = layout.process_volume(mount.volume_id);
         let looked = dir.clone();
-        let is_dir = files::call(move || match std::fs::symlink_metadata(&looked) {
+        let is_dir = volumes::look(move || match std::fs::symlink_metadata(&looked) {
             Ok(meta) => Ok(meta.is_dir()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
