@@ -2511,6 +2511,13 @@ pub async fn create(
     keep(&app, &caller, sent, id, of, &stored).await
 }
 
+/// The nil id, in the row of a review that is of no space.
+pub fn no_space() -> openseat_types::id::SpaceId {
+    "00000000-0000-0000-0000-000000000000"
+        .parse()
+        .expect("the nil id is an id")
+}
+
 /// Keeps the review of a space, or of an object of the Hub with the nil id,
 /// and answers it. `sent` is the session, the connection and where the
 /// browser goes back to.
@@ -2766,6 +2773,19 @@ async fn member_ids(app: &App, group: &openseat_store::model::Group) -> Result<V
     Ok(ids)
 }
 
+/// How many members a group has now, and a hash of their ids, sorted: enough
+/// to see that they are others, and small for a group of any size.
+async fn members_noted(
+    app: &App,
+    group: &openseat_store::model::Group,
+) -> Result<(u64, String), Error> {
+    use sha2::Digest as _;
+    let ids = member_ids(app, group).await?;
+    let hash = sha2::Sha256::digest(ids.join("\n").as_bytes());
+    let hash = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok((ids.len() as u64, hash))
+}
+
 /// Prepares the review of one change to an account, a group, a role, an
 /// integration, a backend or a node (D4a, D4b, roles AC7). The person must
 /// hold the permission of the change's route and have signed in afresh within
@@ -2793,9 +2813,7 @@ async fn create_admin(
         )
         .into());
     }
-    let no_space = "00000000-0000-0000-0000-000000000000"
-        .parse()
-        .expect("the nil id is an id");
+    let no_space = no_space();
     let sent = (session, transport, body.return_to.clone());
     match need_of(&body.changes[0]) {
         ChangeNeed::Server(perm) => require_server(&caller.p.subject(), perm)?,
@@ -5076,6 +5094,13 @@ fn instances(force: bool) -> &'static str {
     }
 }
 
+/// Whether an error with this code says nothing of whether the change was
+/// made: the Hub or its database stopped in the middle of it.
+pub fn may_have_been_made(code: &str) -> bool {
+    code == ErrorCode::StorageDatabaseUnavailable.as_str()
+        || code == ErrorCode::DeployInterrupted.as_str()
+}
+
 /// Why a review stopped, and what it made before: the page and the answer
 /// say both (DB-26 (5)).
 #[derive(Debug)]
@@ -5118,11 +5143,16 @@ impl Failed {
                 say(&self.begun)
             )
         };
-        format!(
-            "Made before it stopped: {}{begun}. Not made: {}",
-            say(&self.made),
-            say(&self.left)
-        )
+        let made = say(&self.made);
+        let made = made.trim_end_matches('.');
+        let left = say(&self.left);
+        if may_have_been_made(self.error.code.as_str()) {
+            return format!(
+                "Made before it stopped: {made}{begun}. It is not known whether these were made; \
+                 look before you prepare them again: {left}"
+            );
+        }
+        format!("Made before it stopped: {made}{begun}. Not made: {left}")
     }
 }
 
@@ -5161,12 +5191,25 @@ pub async fn perform(
     row: &Row,
     proof: Option<&ReviewProof>,
 ) -> Result<Done, Failed> {
-    perform_at(app, person, ctx, row, proof, strength_of).await
+    performed(app, person, ctx, row, proof, strength_of).await
 }
 
-/// [`perform`], with the strength of the changes as `strength_of` says it.
+/// [`perform`], with the strength of the changes as `strength_of` says it: for
+/// the tests alone, so no release build has it.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub async fn perform_at(
+    app: &Arc<App>,
+    person: Principal,
+    ctx: Ctx,
+    row: &Row,
+    proof: Option<&ReviewProof>,
+    strength_of: fn(&[Stored]) -> Strength,
+) -> Result<Done, Failed> {
+    performed(app, person, ctx, row, proof, strength_of).await
+}
+
+async fn performed(
     app: &Arc<App>,
     person: Principal,
     ctx: Ctx,
@@ -5244,13 +5287,11 @@ pub async fn perform_at(
     let lapsed = lapsed(app, &person, row, strong)
         .await
         .map_err(|e| stopped(e, 0))?;
-    // A change that is asked by its route may need a power in a galaxy, which
-    // the space does not tell; accepting an offer needs none.
-    let by_route = |change: &Stored| {
-        let route = |need: &ChangeNeed| matches!(need, ChangeNeed::Route(_));
-        !change.accepts_an_offer() && needs_of_stored(change).iter().any(route)
-    };
-    if lapsed && (stored[0].object().is_some() || stored.iter().any(by_route)) {
+    // What is no permission in the space cannot be compared with what the
+    // account has there: it is refused, and never left out.
+    let needs = stored.iter().flat_map(needs_of_stored);
+    let beyond_the_space = needs.map(ChangeNeed::in_space).any(|perm| perm.is_none());
+    if lapsed && (stored[0].object().is_some() || beyond_the_space) {
         return Err(stopped(
             Error::new(
                 ErrorCode::AuthFreshSigninRequired,
@@ -5949,6 +5990,15 @@ pub async fn perform_at(
     } else {
         Done::Made
     })
+}
+
+/// How the one change of a review ended, by the answer of its handler: a `202`
+/// is a change that the Hub took and is making.
+async fn done_of(response: axum::response::Response) -> Done {
+    if response.status() == axum::http::StatusCode::ACCEPTED {
+        return Done::Begun(change_id_of(response).await.into_iter().collect());
+    }
+    Done::Made
 }
 
 /// The id of the change in a `202`, which says how it ends.
@@ -7145,6 +7195,39 @@ mod tests {
             control: 1,
             groups: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_202_is_a_change_begun() {
+        let id = ChangeId::new();
+        let body = serde_json::json!({ "id": id });
+        let begun = done_of(super::super::accepted(&body)).await;
+        assert_eq!(begun, Done::Begun(vec![id]));
+        assert_eq!(done_of(ok(&body)).await, Done::Made);
+    }
+
+    #[test]
+    fn what_may_have_been_made_is_not_said_to_be_not_made() {
+        let lines = |code| {
+            Failed {
+                error: Error::new(code, "it stopped"),
+                made: vec!["One.".into()],
+                begun: Vec::new(),
+                left: vec!["Two.".into()],
+            }
+            .lines()
+        };
+        for code in [
+            ErrorCode::StorageDatabaseUnavailable,
+            ErrorCode::DeployInterrupted,
+        ] {
+            assert_eq!(
+                lines(code),
+                "Made before it stopped: One. It is not known whether these were made; look \
+                 before you prepare them again: Two."
+            );
+        }
+        assert!(lines(ErrorCode::AuthForbidden).ends_with("Not made: Two."));
     }
 
     #[test]

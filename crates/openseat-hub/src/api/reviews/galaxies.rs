@@ -13,9 +13,9 @@
 use super::rule_principal;
 use super::{
     ApiResult, App, Caller, Ctx, Done, Error, ErrorCode, NotedRole, Principal, PrincipalKind,
-    ReviewChange, RoleKind, Route, Row, Shape, Stored, Who, Whose, bad, count, error_of,
-    gains_and_losses, group_named, member_ids, permission_text, role_as_noted, role_text,
-    roles_named_by, rules, types, visible,
+    ReviewChange, RoleKind, Route, Row, Shape, Stored, Who, Whose, bad, count, done_of, error_of,
+    gains_and_losses, group_named, member_ids, members_noted, permission_text, role_as_noted,
+    role_text, roles_named_by, rules, types, visible,
 };
 use crate::api::access::space_name;
 use crate::api::galaxies::{NotedMember, delete_member_noting, principal_of, put_member_noting};
@@ -65,11 +65,13 @@ pub enum Destination {
     },
 }
 
-/// A group that a change reaches, with the ids of who is in it.
+/// A group that a change reaches, with how many are in it and a hash of their
+/// ids.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotedGroup {
     pub group: Who,
-    pub member_ids: Vec<String>,
+    pub members: u64,
+    pub hash: String,
 }
 
 /// A rule that counts only for a member, by its space and its role.
@@ -735,8 +737,10 @@ async fn members_of(app: &App, galaxy: &Galaxy) -> Result<Members, Error> {
             Member::User(_) => *accounts += 1,
             Member::Group(id) => {
                 if let Some(group) = store.group(id).await? {
+                    let (members, hash) = members_noted(app, &group).await?;
                     groups.push(NotedGroup {
-                        member_ids: member_ids(app, &group).await?,
+                        members,
+                        hash,
                         group: Who {
                             name: group.name,
                             id: id.to_string(),
@@ -768,12 +772,15 @@ async fn members_of(app: &App, galaxy: &Galaxy) -> Result<Members, Error> {
         if accounts > 0 {
             by.push(count(accounts, "account"));
         }
-        for noted in &groups {
-            by.push(format!(
-                "the group {} with {} now and whoever is in it later too",
-                noted.group.text(),
-                count(noted.member_ids.len() as u64, "account")
-            ));
+        if !groups.is_empty() {
+            let groups = groups.iter().map(|noted| {
+                format!(
+                    "the group {} with {} now and whoever is in it later too",
+                    noted.group.text(),
+                    count(noted.members, "account")
+                )
+            });
+            by.push(listed(&groups.collect::<Vec<_>>()));
         }
         members.lines.push(format!(
             "From then on the members of the galaxy hold in it, by the galaxy role {} {gives}. \
@@ -1057,7 +1064,7 @@ pub(super) async fn perform(
         _ => return Err(bad("this is no change of a galaxy")),
     };
     match done {
-        Ok(_) => Ok(Done::Made),
+        Ok(response) => Ok(done_of(response).await),
         Err(error) => Err(refusal(app, error_of(error), &what, galaxy).await),
     }
 }
@@ -1100,7 +1107,10 @@ pub(super) async fn perform_move(
                     Err(_) => None,
                 };
                 let same = match now {
-                    Some(group) => member_ids(app, &group).await? == noted.member_ids,
+                    Some(group) => {
+                        let (members, hash) = members_noted(app, &group).await?;
+                        members == noted.members && hash == noted.hash
+                    }
                     None => false,
                 };
                 if !same {

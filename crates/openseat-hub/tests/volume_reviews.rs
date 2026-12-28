@@ -284,10 +284,12 @@ async fn a_review_of_a_volume_refuses_what_its_route_refuses() {
     }
     // One change alone.
     let mut two = mount("board", "shared", at("/mnt/x", true));
-    two["changes"][1] = two["changes"][0].clone();
+    let again = two["changes"][0].clone();
+    two["changes"].as_array_mut().unwrap().push(again);
     refused(&hub, "gown", STALE, two, invalid).await;
     let mut two = act("volume_delete", "shared");
-    two["changes"][1] = two["changes"][0].clone();
+    let again = two["changes"][0].clone();
+    two["changes"].as_array_mut().unwrap().push(again);
     refused(&hub, "gown", STALE, two, invalid).await;
     // A space without a backend has no volume.
     let path = format!("{ANALYTICS}/spaces");
@@ -564,4 +566,49 @@ async fn a_mount_that_replaces_instances_names_its_change() {
     assert_eq!(shown.change_ids.len(), 1, "{shown:?}");
     let change = store.change(shown.change_ids[0]).await.unwrap().unwrap();
     assert_eq!(change.space_id, board.id);
+}
+
+/// Fifteen minutes after the sign-in no mount is made by a server role,
+/// whatever the strength of its review: today each asks for the proof, so the
+/// strength is given here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_that_asks_for_no_proof_still_needs_the_fresh_sign_in() {
+    use openseat_hub::api::{Ctx, reviews};
+    use openseat_types::api::reviews::Strength;
+    let hub = world().await;
+    let token = hub.dashboard("adm", STALE).await;
+    let old = hub.app.auth.authenticate_bearer(&token, None).await;
+    let old = old.unwrap().dashboard.unwrap().session;
+    let perform = async |review: &Prepared, lapsed: bool| {
+        let row = hub.app.store.review(&review.id).await.unwrap();
+        let mut row = row.unwrap();
+        if lapsed {
+            row.session_id = old;
+        }
+        let ctx = Ctx {
+            request_id: "test-request".to_owned(),
+            client: HERE,
+            https: false,
+        };
+        let mut person = hub.principal(&review.who).await.as_the_person();
+        person.session = Some(row.session_id);
+        let strength = |_: &[reviews::Stored]| Strength::Confirm;
+        reviews::perform_at(&hub.app, person, ctx, &row, None, strength).await
+    };
+    let id = stored(&hub, "shared").await.unwrap().id;
+    let mounts = async || hub.app.store.mounts_of_volume(id).await.unwrap().len();
+    for (mount_of, before) in [(at("/mnt/x", true), 0), (Value::Null, 1)] {
+        let body = mount("board", "shared", mount_of);
+        let review = hub.prepared("adm", MINUTE, body).await;
+        let refused = perform(&review, true).await.unwrap_err();
+        assert_eq!(refused.error.code.as_str(), "auth.fresh_signin_required");
+        assert_eq!(mounts().await, before, "nothing is made");
+        perform(&review, false).await.unwrap();
+        assert_eq!(mounts().await, 1 - before);
+    }
+    // Who has no such role goes on.
+    let body = mount("board", "shared", at("/mnt/x", true));
+    let review = hub.prepared("gown", STALE, body).await;
+    perform(&review, false).await.unwrap();
+    assert_eq!(mounts().await, 1);
 }

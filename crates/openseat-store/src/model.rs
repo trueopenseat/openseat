@@ -1032,11 +1032,7 @@ impl Volume {
     }
 
     /// Refuses a space on the backend `name` of `kind`, or on none.
-    pub fn refuse_backend(
-        &self,
-        name: Option<&str>,
-        kind: Option<&str>,
-    ) -> Result<(), StoreError> {
+    pub fn refuse_backend(&self, name: Option<&str>, kind: Option<&str>) -> Result<(), StoreError> {
         let Some(name) = name else {
             return Err(StoreError::Invalid(VOLUME_BEFORE_A_BACKEND));
         };

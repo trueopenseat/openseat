@@ -12,7 +12,7 @@
 use super::galaxies::{changed, galaxy_who, person_for, refusal};
 use super::{
     ApiResult, App, Caller, Ctx, Done, Error, Principal, ReviewChange, Route, Row, Stored, Who,
-    bad, error_of, types, visible,
+    bad, done_of, error_of, types, visible,
 };
 use crate::api::route_table::check::{Granted, GrantedGalaxy, of_person};
 use crate::api::volumes::{
@@ -504,6 +504,9 @@ pub(super) async fn perform(
         }
     };
     match done {
+        Ok(response) if response.status() == axum::http::StatusCode::ACCEPTED => {
+            Ok(done_of(response).await)
+        }
         Ok(response) => {
             let mut warnings = warnings_of(response).await;
             // What the page said already is not said again.

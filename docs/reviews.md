@@ -431,7 +431,10 @@ force yet, stands in the `note` of a review that is `done`.
    instances (a secret, or a setting that restarts): nothing was refused, it
    can still fail, and the space's page shows how it ends. `change_ids` are the
    changes to follow with `GET /changes/{id}`. A change that was
-   only begun is not counted as made.
+   only begun is not counted as made. With the error `deploy.interrupted` or
+   `storage.database_unavailable`, and for a review that stays `running`, the
+   Hub or its database stopped in the middle: nobody knows whether the change
+   was made, so look before you prepare it again.
 
 ## The strong kind
 
