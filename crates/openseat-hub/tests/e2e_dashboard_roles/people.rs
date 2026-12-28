@@ -114,7 +114,8 @@ fn an_administrator_and_an_account_manager_give_roles_from_the_hubs_list() {
     assert_eq!(seen["mgr_described"], "role-admin.why", "{seen}");
     let why = text("mgr_why");
     assert!(
-        why.starts_with("You do not hold server.") && why.ends_with(" and 12 more."),
+        why.starts_with("This role can do more than you can: server.")
+            && why.ends_with(" and 12 more."),
         "{seen}"
     );
     assert_eq!(seen["new_user_role"], "new-user-role-viewer", "{seen}");

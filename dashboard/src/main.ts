@@ -77,6 +77,7 @@ function frame(user: string): void {
       "nav",
       { "aria-label": "The dashboard" },
       sideLink(route(), "grid", "Spaces"),
+      sideLink(route("galaxies"), "galaxy", "Galaxies"),
       sideLink(route("tokens"), "link", "Tokens"),
       // The parts of the administration the person may read: no link to another.
       admin[0] ? h("p", { class: "label" }, "Administration") : null,

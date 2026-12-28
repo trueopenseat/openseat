@@ -105,6 +105,22 @@ td > .actions { margin: 0; }
 .row a.nm-link:hover .nm { text-decoration: underline; }
 .row > div { min-width: 0; }
 .row .btn { justify-content: center; }
+.row > div:last-child:has(.btn) { display: flex; gap: 8px; }
+@media (min-width: 821px) { .row.wide { grid-template-columns: 42px minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1.1fr) 130px; } }
+.gx h2 { margin-top: 18px; }
+.gx ul.card { margin: 8px 0 16px; }
+.gx .li:first-child { border-top: 0; }
+.card.volume { padding-top: 14px; }
+.volume .actions { margin: 0; align-items: center; }
+.volume h3 { margin: 0; }
+.card.volume :is(.warn, .problem) { margin: 10px 0; }
+.card.volume dl { padding: 0; margin-top: 12px; }
+.card.volume dd { text-align: left; }
+.about { grid-column: 3 / -1; color: var(--os-app-mute); font-size: 14px; }
+.offer { flex-wrap: wrap; }
+.li.offer > .x { flex: 1 1 260px; }
+.gx td:first-child { white-space: nowrap; }
+.gx p code { display: inline-block; }
 details.deploy { position: relative; margin: 0; padding: 0; background: none; border: 0; }
 details.deploy > summary { list-style: none; }
 details.deploy > summary::-webkit-details-marker { display: none; }
@@ -161,11 +177,11 @@ details.deploy > .card p + p { margin-top: 8px; }
   background: var(--os-state-ok-bg); color: var(--os-state-ok-fg);
 }
 .state[data-state="starting"], .state[data-state="queued"], .state[data-state="running"], .state[data-state="draining"],
-.state[data-state="stopping"], .state[data-state="at_capacity"] {
+.state[data-state="stopping"], .state[data-state="at_capacity"], .state[data-state="creating"], .state[data-state="deleting"], .state[data-state="removing"] {
   background: var(--os-state-busy-bg); color: var(--os-state-busy-fg);
 }
 .state[data-state="crash_loop"], .state[data-state="failed"], .state[data-state="crashed"], .state[data-state="timed_out"],
-.state[data-state="lost"], .state[data-state="paused"], .state[data-state="platform_changed"] {
+.state[data-state="lost"], .state[data-state="paused"], .state[data-state="platform_changed"], .state[data-state="over_quota"] {
   background: var(--os-state-bad-bg); color: var(--os-state-bad-fg);
 }
 
@@ -184,6 +200,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .empty p:first-child { font-weight: 600; }
 .note { background: var(--os-app-tint); border-radius: 10px; padding: 10px 14px; margin: 8px 0; }
 .problem { background: var(--os-state-bad-bg); color: var(--os-state-bad-fg); border-radius: 10px; padding: 10px 14px; margin: 8px 0; font-weight: 600; overflow-wrap: anywhere; }
+.warn { background: var(--os-state-busy-bg); color: var(--os-state-busy-fg); border-radius: 10px; padding: 10px 14px; overflow-wrap: anywhere; }
 .problem a { color: inherit; }
 .problem ul { list-style: disc; padding-left: 18px; }
 .empty, .note, #note, #tab p { overflow-wrap: anywhere; }
@@ -240,8 +257,21 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 .find input:focus-visible { outline: none; }
 .find:has(input:focus-visible) { outline: 3px solid var(--os-focus); outline-offset: 2px; }
 nav > .seg { margin: 8px 0 12px; display: inline-flex; }
-#tab > h2:first-child { margin-bottom: 6px; }
+#tab > h2:first-child { margin: 0 0 6px; }
 .scroll table { min-width: 36rem; }
+@media (max-width: 820px) {
+  .scroll.stack table { min-width: 0; }
+  .stack, .stack tbody { display: block; }
+  .stack thead { display: none; }
+  .stack tr { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 12px 14px; }
+  .stack tr + tr { border-top: 1px solid var(--os-app-line); }
+  .stack td { padding: 0; border: 0; overflow-wrap: anywhere; }
+  .stack td:empty { display: none; }
+  .stack td:has(.nm, .actions, .help, code) { flex: 1 0 100%; }
+  .stack td:not(:first-child):not(:has(.actions, .help, code))::before { content: attr(data-name) ": "; color: var(--os-app-mute); }
+  .stack .actions { margin-top: 6px; }
+}
+@media (max-width: 480px) { .side a.n[aria-current] span { display: none; } }
 td, th { min-width: auto; }
 .seg, nav > .seg { overflow-x: auto; max-width: 100%; }
 .seg > *, .seg a, .seg button, .seg label, .seg li { flex: none; }

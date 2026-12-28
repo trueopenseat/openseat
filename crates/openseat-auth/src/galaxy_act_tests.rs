@@ -101,6 +101,16 @@ impl World {
         self.seat(galaxy, who).await.map(|m| m.role)
     }
 
+    /// That the check without the act answered as the act does, and that it
+    /// wrote nothing.
+    fn same_answer<A, B>(checked: &Result<A>, made: &Result<B>) {
+        let said = |e: &openseat_types::Error| (e.code, e.message.clone());
+        assert_eq!(
+            checked.as_ref().map(|_| ()).map_err(said),
+            made.as_ref().map(|_| ()).map_err(said)
+        );
+    }
+
     /// Gives the role by the act, on the revision stored now.
     async fn put(
         &self,
@@ -109,17 +119,30 @@ impl World {
         who: RulePrincipal,
         role: &str,
     ) -> Result<GalaxyMember> {
-        let expected = self.seat(galaxy, who).await.map_or(0, |m| m.revision);
+        let was = self.seat(galaxy, who).await;
+        let expected = was.as_ref().map_or(0, |m| m.revision);
         let auth = &self.hub.auth;
-        auth.put_galaxy_member(actor, galaxy, who, role, expected)
-            .await
+        let checked = auth.check_galaxy_member(actor, galaxy, who, Some(role));
+        let checked = checked.await;
+        assert_eq!(self.seat(galaxy, who).await, was);
+        let made = auth
+            .put_galaxy_member(actor, galaxy, who, role, expected)
+            .await;
+        Self::same_answer(&checked, &made);
+        made
     }
 
     async fn remove(&self, actor: &Principal, galaxy: GalaxyId, who: RulePrincipal) -> Result<()> {
-        let expected = self.seat(galaxy, who).await.map_or(0, |m| m.revision);
+        let was = self.seat(galaxy, who).await;
+        let expected = was.as_ref().map_or(0, |m| m.revision);
         let auth = &self.hub.auth;
-        auth.remove_galaxy_member(actor, galaxy, who, expected)
-            .await
+        let checked = auth.check_galaxy_member(actor, galaxy, who, None).await;
+        assert_eq!(self.seat(galaxy, who).await, was);
+        let made = auth
+            .remove_galaxy_member(actor, galaxy, who, expected)
+            .await;
+        Self::same_answer(&checked, &made);
+        made
     }
 
     async fn set_members(
@@ -600,6 +623,33 @@ async fn what_changed_before_the_write_is_told_apart() {
             w.member(g, who, None).await;
         }
     }
+}
+
+/// `put` compares the check that writes nothing with the act: both say that
+/// the galaxy is full.
+#[tokio::test]
+async fn a_full_galaxy_is_said_before_the_act() {
+    let w = world().await;
+    let gown = w.hub.principal(&w.gown).await;
+    let g = w.analytics;
+    let made = w.put(&gown, g, user(&w.plain), "member").await.unwrap();
+    let plain = w.remove(&gown, g, user(&w.plain)).await;
+    plain.unwrap();
+    let store = &w.hub.store;
+    let role = store.role(RoleKind::Galaxy, "member").await.unwrap();
+    let revision = role.unwrap().revision;
+    let full = openseat_types::galaxies::MAX_GALAXY_MEMBERS as usize;
+    for i in store.galaxy_members(g).await.unwrap().len()..full {
+        let group = w.hub.group(&format!("group-{i}"), &[]).await;
+        let member = GalaxyMember {
+            id: openseat_types::id::GalaxyMemberId::new(),
+            principal: RulePrincipal::Group(group.id),
+            ..made.clone()
+        };
+        store.put_galaxy_member(&member, 0, revision).await.unwrap();
+    }
+    let one_more = w.put(&gown, g, user(&w.plain), "member").await;
+    assert_eq!(code(one_more), Err(ErrorCode::GalaxyAtLimit));
 }
 
 #[tokio::test]

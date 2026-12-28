@@ -7,6 +7,7 @@
 //! authentication layer.
 
 use super::logs::{after_of, hub_event_items};
+use super::reviews::another_object;
 use super::route_table::check::GrantedGalaxy;
 use super::spaces::permission_names;
 use super::{
@@ -248,7 +249,11 @@ pub async fn members(
 }
 
 /// The account or group that the path of a member names.
-async fn principal_of(app: &App, kind: &str, name: &str) -> ApiResult<(Member, PrincipalKind)> {
+pub(super) async fn principal_of(
+    app: &App,
+    kind: &str,
+    name: &str,
+) -> ApiResult<(Member, PrincipalKind)> {
     let found = match kind {
         "user" => {
             let user = app.store.user_by_name(name).await?;
@@ -270,13 +275,63 @@ pub async fn put_member(
     IfMatch(revision): IfMatch,
     Json(body): Json<PutMember>,
 ) -> ApiResult<Response> {
-    let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &galaxy).await?;
-    let (principal, kind) = principal_of(&app, &kind, &name).await?;
+    let member = (galaxy.as_str(), kind.as_str(), name.as_str());
+    put_member_noting(&app, &caller, member, revision, &body.role, None).await
+}
+
+/// What a review noted of the member it shows, each as its name stood for it
+/// then.
+pub(super) struct NotedMember<'a> {
+    pub galaxy: &'a str,
+    pub principal: &'a str,
+    /// The key and the revision of the role it gets.
+    pub role: Option<(&'a str, i64)>,
+}
+
+/// The galaxy and the member that a path names, if they are those that a
+/// review noted: a name that stands for another is `review.object_changed`.
+async fn noted_member(
+    app: &App,
+    caller: &Caller,
+    (galaxy, kind, name): (&str, &str, &str),
+    noted: Option<&NotedMember<'_>>,
+) -> ApiResult<(GrantedGalaxy, Member, PrincipalKind)> {
+    let granted = caller.galaxy(app, galaxy).await?;
+    let (principal, kind) = principal_of(app, kind, name).await?;
+    if let Some(noted) = noted {
+        let id = match principal {
+            Member::User(id) => id.to_string(),
+            Member::Group(id) => id.to_string(),
+        };
+        if granted.galaxy.id.to_string() != noted.galaxy || id != noted.principal {
+            return Err(another_object().into());
+        }
+    }
+    Ok((granted, principal, kind))
+}
+
+/// [`put_member`], and for a review on what it noted: each name is resolved
+/// once, compared with the noted id, and that id is written.
+pub(super) async fn put_member_noting(
+    app: &App,
+    caller: &Caller,
+    member: (&str, &str, &str),
+    revision: i64,
+    role: &str,
+    noted: Option<&NotedMember<'_>>,
+) -> ApiResult<Response> {
+    let (GrantedGalaxy { galaxy, .. }, principal, kind) =
+        noted_member(app, caller, member, noted).await?;
+    let role = (role, noted.and_then(|noted| noted.role));
     let stored = app
         .auth
-        .put_galaxy_member(&caller.p, galaxy.id, principal, &body.role, revision)
+        .put_galaxy_member_as(&caller.p, galaxy.id, principal, role, revision)
         .await?;
-    Ok(ok(&member_out(&app, &stored, kind, name)?))
+    if noted.is_some() {
+        // A review answers with no member: it was written.
+        return Ok(no_content());
+    }
+    Ok(ok(&member_out(app, &stored, kind, member.2.to_owned())?))
 }
 
 pub async fn delete_member(
@@ -285,8 +340,20 @@ pub async fn delete_member(
     Path((galaxy, kind, name)): Path<(String, String, String)>,
     IfMatch(revision): IfMatch,
 ) -> ApiResult<Response> {
-    let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &galaxy).await?;
-    let (principal, _) = principal_of(&app, &kind, &name).await?;
+    let member = (galaxy.as_str(), kind.as_str(), name.as_str());
+    delete_member_noting(&app, &caller, member, revision, None).await
+}
+
+/// [`delete_member`], and for a review on what it noted.
+pub(super) async fn delete_member_noting(
+    app: &App,
+    caller: &Caller,
+    member: (&str, &str, &str),
+    revision: i64,
+    noted: Option<&NotedMember<'_>>,
+) -> ApiResult<Response> {
+    let (GrantedGalaxy { galaxy, .. }, principal, _) =
+        noted_member(app, caller, member, noted).await?;
     app.auth
         .remove_galaxy_member(&caller.p, galaxy.id, principal, revision)
         .await?;

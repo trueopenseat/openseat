@@ -132,6 +132,7 @@ end.
 
 ```bash
 openseat deploy
+openseat deploy --galaxy analytics
 ```
 
 | Argument or option | Meaning |
