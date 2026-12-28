@@ -3514,6 +3514,20 @@ pub struct HostMark {
     pub process_started: u64,
 }
 
+impl HostMark {
+    /// Whether the two marks prove one host since its last boot (C93): the
+    /// boot is the same, and so is the lock file, which one process holds at
+    /// a time. No mark without a boot proves anything. A host that was
+    /// started again is not proven: a copy of its disk has the same lock
+    /// file too, and another boot.
+    pub fn is_same_host(&self, other: &HostMark) -> bool {
+        !self.boot_id.is_empty()
+            && self.boot_id == other.boot_id
+            && self.lock_dev == other.lock_dev
+            && self.lock_ino == other.lock_ino
+    }
+}
+
 /// A member to be made by `join_member`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewMember {
