@@ -967,16 +967,23 @@ impl Volume {
         Ok((self.changed(now), more))
     }
 
-    /// The row with `shared_writers` on or off. `writers` is how many spaces
-    /// mount it to write.
+    /// The row with `shared_writers` on or off. `writers` are the spaces
+    /// that mount it to write, and `former`, read after them, who may still
+    /// have it by a mount that ended.
     pub(crate) fn shared(
         mut self,
         revision: i64,
         on: bool,
-        writers: usize,
+        writers: &[SpaceId],
+        former: &[FormerUser],
         now: Millis,
     ) -> Result<Volume, StoreError> {
-        if self.revision != revision || !self.in_use_state() || (!on && writers > 1) {
+        let several = match writers {
+            [] => false,
+            [one] => former.iter().any(|row| row.wrote && row.space_id != *one),
+            _ => true,
+        };
+        if self.revision != revision || !self.in_use_state() || (!on && several) {
             return Err(StoreError::Conflict);
         }
         self.shared_writers = on;
@@ -1130,6 +1137,12 @@ pub struct FormerUser {
     pub wanted: i64,
     pub ended_at: Millis,
     pub why: MountEnd,
+}
+
+/// The spaces of these mounts that write.
+pub(crate) fn writers_of(mounts: &[VolumeMountRow]) -> Vec<SpaceId> {
+    let writes = mounts.iter().filter(|mount| !mount.read_only);
+    writes.map(|mount| mount.space_id).collect()
 }
 
 /// What a mount is decided on, read under the locks of the space and of the
@@ -3553,6 +3566,16 @@ pub struct Beat {
     pub published: Option<String>,
 }
 
+impl Beat {
+    /// Whether the member says that it may run instances which none of its
+    /// places shows. One of a release that does not know this says nothing.
+    pub fn may_run_unseen(&self) -> bool {
+        let read = |text| serde_json::from_str::<serde_json::Value>(text).ok();
+        let said = self.published.as_deref().and_then(read);
+        said.is_some_and(|said| said["unseen"] == true)
+    }
+}
+
 /// A lease as its holder holds it: what a write "under" the lease is
 /// checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3687,7 +3710,7 @@ pub const RESERVED_LEASES: [&str; 2] = ["hub", "database-left"];
 // (stage 5, piece 5.2c1).
 
 pub use openseat_types::ports::{
-    ClaimReason, Claimed, Dropped, PlaceLimits, Restamped, RunningPlaces,
+    ClaimReason, Claimed, Dropped, PlaceLimits, Restamped, RunningPlaces, Unseen,
 };
 
 /// A claim of a place for one more instance, by the member `node`.

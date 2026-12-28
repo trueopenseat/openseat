@@ -87,7 +87,10 @@ async fn the_hub_s_placement_asks_the_store_for_its_member_s_places() {
         count: 3,
         unplaced: 0,
     }];
-    let dropped = port.compare(&running).await.unwrap();
+    let dropped = port
+        .compare(&running, &openseat_types::ports::Unseen::default())
+        .await
+        .unwrap();
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].lacking, 2);
     port.give_back(space.id, version, wanted, None)

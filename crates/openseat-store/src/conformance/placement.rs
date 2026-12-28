@@ -629,7 +629,11 @@ pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
     let before = (revision(store, site).await, revision(store, other).await);
     assert_eq!(
         store
-            .set_own_entries(&alpha.id, &[runs(site, one, 3), runs(other, one, 1)])
+            .set_own_entries(
+                &alpha.id,
+                &[runs(site, one, 3), runs(other, one, 1)],
+                &openseat_types::ports::Unseen::default()
+            )
             .await
             .unwrap(),
         Vec::new()
@@ -642,7 +646,11 @@ pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
     // of the other space.
     assert_eq!(
         store
-            .set_own_entries(&alpha.id, &[runs(site, one, 1), runs(site, two, 2)])
+            .set_own_entries(
+                &alpha.id,
+                &[runs(site, one, 1), runs(site, two, 2)],
+                &openseat_types::ports::Unseen::default()
+            )
             .await
             .unwrap(),
         vec![Dropped {
@@ -661,7 +669,11 @@ pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
     // More runs than the entry has: the entry stays, the rest is told.
     assert_eq!(
         store
-            .set_own_entries(&alpha.id, &[runs(site, one, 3)])
+            .set_own_entries(
+                &alpha.id,
+                &[runs(site, one, 3)],
+                &openseat_types::ports::Unseen::default()
+            )
             .await
             .unwrap(),
         vec![Dropped {
@@ -676,10 +688,75 @@ pub async fn the_comparison_subtracts_and_adds_nothing<S: Store>(store: &S) {
         vec![entry(site, &alpha.id, one, 0, 1)]
     );
     assert_eq!(
-        store.set_own_entries(&alpha.id, &[]).await.unwrap(),
+        store
+            .set_own_entries(&alpha.id, &[], &openseat_types::ports::Unseen::default())
+            .await
+            .unwrap(),
         Vec::new()
     );
     assert_eq!(store.entries_all().await.unwrap(), Vec::new());
+}
+
+/// What a member does not see of its instances says nothing of its entries:
+/// the spaces it names keep theirs, and so do those that are, or have a
+/// version, on a backend that does not answer, or are on none yet.
+pub async fn the_comparison_leaves_what_is_unseen<S: Store>(store: &S) {
+    use openseat_types::ports::Unseen;
+    let alpha = first(store, "alpha").await;
+    let mut spaces = Vec::new();
+    for (name, on, had) in [
+        ("named", "a", None),
+        ("there", "b", None),
+        ("was-there", "a", Some("b")),
+        ("nowhere", "", None),
+        ("elsewhere", "a", Some("a")),
+    ] {
+        let (_, site) = a_stored_space(store, name).await;
+        if !on.is_empty() {
+            store.record_space_backend(site.id, on).await.unwrap();
+        }
+        let of = bundle(&site, &format!("sha256:{name}"));
+        store.insert_bundle(&of).await.unwrap();
+        let mut version = version(&of);
+        version.backend = had.map(str::to_owned);
+        store.insert_version(&version).await.unwrap();
+        let one = VersionId::new();
+        let now = number(store, site.id).await;
+        assert_eq!(
+            claim(
+                store,
+                &alpha,
+                site.id,
+                one,
+                now,
+                (4, 0),
+                ClaimReason::Demand
+            )
+            .await,
+            Claimed::Yes
+        );
+        spaces.push(site.id);
+    }
+    let left = async || {
+        let entries = store.entries_all().await.unwrap();
+        let has = |id: &SpaceId| entries.iter().any(|entry| entry.space == *id);
+        spaces.iter().map(has).collect::<Vec<_>>()
+    };
+    let mut unseen = Unseen {
+        spaces: vec![spaces[0]],
+        backends: vec!["b".to_owned()],
+    };
+    let compare = async |unseen: &Unseen| {
+        let lacks = store.set_own_entries(&alpha.id, &[], unseen).await;
+        assert_eq!(lacks.unwrap(), Vec::new());
+    };
+    compare(&unseen).await;
+    assert_eq!(left().await, [true, true, true, true, false]);
+    unseen.backends.clear();
+    compare(&unseen).await;
+    assert_eq!(left().await, [true, false, false, false, false]);
+    compare(&Unseen::default()).await;
+    assert_eq!(left().await, [false; 5]);
 }
 
 /// A user's own instance is on one member: its row is written with the
@@ -746,7 +823,14 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         unplaced: 0,
     };
     assert_eq!(
-        store.set_own_entries(&alpha.id, &[runs(1)]).await.unwrap(),
+        store
+            .set_own_entries(
+                &alpha.id,
+                &[runs(1)],
+                &openseat_types::ports::Unseen::default()
+            )
+            .await
+            .unwrap(),
         Vec::new()
     );
     store
@@ -769,7 +853,10 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         Some(alpha.id.clone())
     );
     assert_eq!(
-        store.set_own_entries(&alpha.id, &[]).await.unwrap(),
+        store
+            .set_own_entries(&alpha.id, &[], &openseat_types::ports::Unseen::default())
+            .await
+            .unwrap(),
         Vec::new()
     );
     assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);
@@ -782,7 +869,14 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         unplaced: 1,
         ..runs(0)
     };
-    store.set_own_entries(&alpha.id, &[unplaced]).await.unwrap();
+    store
+        .set_own_entries(
+            &alpha.id,
+            &[unplaced],
+            &openseat_types::ports::Unseen::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
     assert_eq!(
         store.bound_instance(site, ada).await.unwrap(),
@@ -790,7 +884,10 @@ pub async fn a_user_s_own_instance<S: Store>(store: &S) {
         "the row of a user whose instance runs without a place was freed"
     );
     assert_eq!(
-        store.set_own_entries(&alpha.id, &[]).await.unwrap(),
+        store
+            .set_own_entries(&alpha.id, &[], &openseat_types::ports::Unseen::default())
+            .await
+            .unwrap(),
         Vec::new()
     );
     assert_eq!(store.bound_instance(site, ada).await.unwrap(), None);

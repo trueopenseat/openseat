@@ -1047,6 +1047,18 @@ impl Hub {
         Self::on_with_settings(host, config, build_settings())
     }
 
+    /// [`Hub::on`] before its adoption: it does not know what runs.
+    pub fn starting(host: Host, config: DeployConfig) -> Self {
+        Self::made_on(
+            host,
+            config,
+            build_settings(),
+            platform(),
+            DEFAULT,
+            Vec::new(),
+        )
+    }
+
     /// [`Hub::on`] with the build settings given, such as a stand-in
     /// for uv.
     pub fn on_with_settings(host: Host, config: DeployConfig, settings: BuildSettings) -> Self {
@@ -1065,8 +1077,21 @@ impl Hub {
     }
 
     /// A Hub process whose set has the host's backend, named `default`,
-    /// and `others` beside it.
+    /// and `others` beside it. It takes nothing for left to adopt.
     fn on_set(
+        host: Host,
+        config: DeployConfig,
+        settings: BuildSettings,
+        platform: Platform,
+        default: &str,
+        others: Vec<(&str, Scripted)>,
+    ) -> Self {
+        let hub = Self::made_on(host, config, settings, platform, default, others);
+        hub.dispatcher.nothing_to_adopt();
+        hub
+    }
+
+    fn made_on(
         host: Host,
         config: DeployConfig,
         settings: BuildSettings,

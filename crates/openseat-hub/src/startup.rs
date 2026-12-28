@@ -1496,6 +1496,7 @@ async fn build_app(
                 member.publish_with(Arc::new(move |published| {
                     published.spaces = dispatcher.published_spaces();
                     published.can_start = dispatcher.can_start();
+                    published.unseen = dispatcher.runs_unseen();
                     published.unavailable = deployer.unavailable_versions();
                 }));
             }

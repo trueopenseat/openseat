@@ -35,6 +35,7 @@ use crate::model::{
 };
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
+    Unseen,
 };
 use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 use crate::model::{
@@ -2057,10 +2058,14 @@ pub trait PlacementRepo: Send + Sync {
     /// is the count of a user's own instance that the node has (a row
     /// that is left at zero is removed, C131(6)). Nothing is added. What
     /// runs above its entry is answered. One transaction for each space.
+    /// The spaces of `unseen` are left as they are: those named, and with a
+    /// backend each space that is on it, has a version there, or is on no
+    /// backend yet.
     fn set_own_entries(
         &self,
         node: &NodeId,
         running: &[RunningPlaces],
+        unseen: &Unseen,
     ) -> impl Future<Output = StoreResult<Vec<Dropped>>> + Send;
 
     /// The entries of a space, counted or not, in the order of owner,
@@ -4112,7 +4117,9 @@ pub trait VolumeRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<Volume>> + Send;
     /// Lets several spaces mount a volume to write, or one alone:
-    /// [`StoreError::Conflict`] to turn it off while two do.
+    /// [`StoreError::Conflict`] to turn it off while two do, or one does and
+    /// another one has a row of [`VolumeRepo::former_users`] that says it
+    /// wrote.
     fn set_shared_writers(
         &self,
         id: VolumeId,

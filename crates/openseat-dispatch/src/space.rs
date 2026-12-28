@@ -61,6 +61,9 @@ pub(crate) struct Ctx {
     /// The adoptions under way: instances were listed and are not yet
     /// counted with their spaces.
     pub adopting: AtomicUsize,
+    /// Set when the first adoption has ended: before it nothing is known of
+    /// what runs.
+    pub adopted: AtomicBool,
     /// Set by `shutdown`.
     pub stopped: AtomicBool,
     /// Set while the node drains (stage 5, piece 5.2e1): nothing starts,
@@ -113,6 +116,7 @@ impl Ctx {
             next_hold: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
             adopting: AtomicUsize::new(0),
+            adopted: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             start_gate: std::sync::OnceLock::new(),

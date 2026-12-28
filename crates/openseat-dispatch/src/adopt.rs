@@ -9,6 +9,7 @@ use openseat_types::api::instances::InstanceState;
 use openseat_types::error::{ErrorCode, Result};
 use openseat_types::event::Event;
 use openseat_types::id::SpaceId;
+use openseat_types::ports::Unseen;
 use openseat_types::settings::Identity;
 use openseat_types::spec::InstanceMetadata;
 use serde_json::json;
@@ -134,8 +135,15 @@ impl Dispatcher {
                 &mut report,
             );
         }
+        self.nothing_to_adopt();
         sort(&mut report);
         Ok(report)
+    }
+
+    /// Says that nothing of an earlier start is left to adopt, as is known
+    /// after [`Dispatcher::adopt_with`]. For a caller that knows it without.
+    pub fn nothing_to_adopt(&self) {
+        self.ctx.adopted.store(true, Ordering::SeqCst);
     }
 
     /// Takes over the instances of held spaces (see
@@ -217,6 +225,28 @@ impl Dispatcher {
         self.held_spaces()
             .iter()
             .any(|(space, listed)| of(*space) && !listed.is_empty())
+    }
+
+    /// Where this node may run instances that it does not count. Of a backend
+    /// that has not listed its instances the dispatcher knows the spaces
+    /// that want it now; which others have been on it the store knows.
+    pub(crate) fn unseen(&self) -> Unseen {
+        let backends = self.held_backends();
+        let mut spaces: Vec<SpaceId> = {
+            let held = self.held_spaces();
+            let listed = held.iter().filter(|(_, listed)| !listed.is_empty());
+            listed.map(|(space, _)| *space).collect()
+        };
+        if !backends.is_empty() {
+            for shared in self.all_spaces() {
+                let core = shared.lock();
+                let on = core.current.as_ref().map(|spec| &spec.backend);
+                if on.is_some_and(|on| backends.contains(on)) {
+                    spaces.push(shared.id);
+                }
+            }
+        }
+        Unseen { spaces, backends }
     }
 
     fn held_spaces(

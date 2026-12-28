@@ -1333,13 +1333,32 @@ impl Dispatcher {
     }
 
     /// Whether this node may run instances of the space that
-    /// [`Dispatcher::status`] does not say: a backend has not listed its
-    /// instances, instances of the space wait for its spec, or an adoption
-    /// is under way.
+    /// [`Dispatcher::status`] does not say: it has not yet adopted what ran
+    /// before its start, a backend has not listed its instances, or
+    /// instances of the space wait for its spec.
     pub fn may_run_unseen(&self, space: SpaceId) -> bool {
-        self.ctx.adopting.load(Ordering::SeqCst) > 0
+        self.knows_not_all() || self.keeps_unread(|id| id == space)
+    }
+
+    /// Whether this node may run instances that none of its places shows,
+    /// of whichever space: what [`Dispatcher::may_run_unseen`] says of a
+    /// space, or an instance that runs without a place. The node says so
+    /// with its heartbeat.
+    pub fn runs_unseen(&self) -> bool {
+        self.knows_not_all()
+            || self.keeps_unread(|_| true)
+            || self.ctx.placement.get().is_some()
+                && self.all_spaces().iter().any(|shared| {
+                    let core = shared.lock();
+                    let mut live = core.instances.values().filter(|i| !i.state.is_terminal());
+                    live.any(|i| i.place == crate::place::Place::None)
+                })
+    }
+
+    fn knows_not_all(&self) -> bool {
+        !self.ctx.adopted.load(Ordering::SeqCst)
+            || self.ctx.adopting.load(Ordering::SeqCst) > 0
             || !self.held_backends().is_empty()
-            || self.keeps_unread(|id| id == space)
     }
 
     /// Takes room for one run of a job in the budget of the backend it
