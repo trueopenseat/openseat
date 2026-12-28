@@ -218,6 +218,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   cluster, upgrade every node first, and never start a node of the older
   release when there is a galaxy. `openseat-hub check` names a space or an
   alias that such a node gave a name kept for a galaxy.
+- In a galaxy's space, whoever may deploy there attaches integrations for
+  viewers, and nobody's own account is used for the space's jobs
+  (`space.galaxy_owned`). The page that asks a viewer names the galaxy and
+  who may change its code, and asks again when the members or the roles of
+  the galaxy change. The page of a person's space now also names who may
+  change the settings or the secrets. The mail entry `owner` reaches the
+  accounts that own the galaxy.
+- A space that gets another owner, by a move into a galaxy or out of one,
+  has its notification suspended and its access to its own state off.
 - Linking an identity of a sign-in provider to an account needs what every
   group in the provider's `group_map` gives (`role.not_held`), and removing
   the last link takes the account out of the provider's groups. **If your

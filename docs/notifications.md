@@ -62,15 +62,17 @@ permission in its scope: the word `deploy` gives the first, `read` the second.
 
 ### When the owner changes
 
-Changing a space's owner suspends its notification: its waiting calls are
+A space gets another owner when it moves into a [galaxy](./galaxies.md) or
+out of one. That suspends its notification: its waiting calls are
 deleted, nothing more is written, and `openseat notify` shows
 `suspended: owner_changed`. The new owner sets an address again, which makes a
 new secret and lifts the suspension, or clears it. Nothing else lifts it, and
 that includes a rotation. `notify.suspended` is recorded. Rotating or testing
 a suspended notification answers `409` `notify.suspended`; showing and
-clearing it still work. A change of owner must call
-`Deployer::notify_owner_changed` once it is written, for the event; this Hub
-has no change of owner yet, so nothing calls it.
+clearing it still work.
+
+In a galaxy's space, an `owner` or `admin` of the galaxy sets the
+notification. It stays when the person who set it leaves the galaxy.
 
 ## What the call is
 
@@ -156,8 +158,8 @@ call. Calls of one space arrive oldest first, one at a time.
     One receiver that never answers therefore costs the Hub at most two calls
     of ten seconds per retry step.
 *   A space holds at most 100 waiting calls, and 10 once its last call was
-    given up with nothing delivered since; the spaces of one owner hold 1,000
-    together and the Hub 10,000. The oldest call is dropped to make room, so the
+    given up with nothing delivered since; the spaces of one owner, an account
+    or a galaxy, hold 1,000 together and the Hub 10,000. The oldest call is dropped to make room, so the
     newest end is kept. `notify.dropped` says so, once per space and hour.
 
 `notifications.allow_hosts` is checked again when a call is made: a stored

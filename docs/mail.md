@@ -77,7 +77,9 @@ that ended more than a day before is lost.
 
 ## For owners: whom a space mails
 
-A space's mail settings are set through the API or the CLI by its owner.
+A space's mail settings are set through the API or the CLI by its owner (in
+a [galaxy's space](#a-space-of-a-galaxy), by an `owner` or `admin` of the
+galaxy).
 They are a property of the space, never read from a bundle, and a
 deployment does not change them.
 
@@ -117,6 +119,32 @@ Each list holds entries:
     mail server, and with `mail.not_job` for a service. Reading them
     (`GET`) needs `space.settings.read`, which a collaborator holds; setting
     them needs `space.notifications.manage`, which the owner holds.
+
+### A space of a galaxy
+
+No person owns the space of a [galaxy](./galaxies.md). The entries mean:
+
+| Entry | Who |
+| --- | --- |
+| `owner` | Every account that is an owner of the galaxy itself, not through a group. |
+| `collaborators` | Accounts that may deploy to the space by its access rules, directly or through a group, or by the galaxy role that the account holds itself. |
+| `viewers` | The same, for accounts that may open the space and not deploy to it. |
+
+*   **A group that is a member of the galaxy puts nobody on a list.** To mail
+    its accounts, name the group in an access rule of the space, or list an
+    address.
+*   An account with the galaxy role `admin` may deploy, so it is one of the
+    `collaborators`. One with `publisher` or `member` is one of the
+    `viewers`, unless a rule of the space lets it deploy. A direct owner of
+    the galaxy is on the list `owner` only.
+*   The rule of the account that made the space or moved it in counts while
+    the account is a member of the galaxy, also through a group.
+*   A galaxy whose direct owners are all disabled, or have no address that
+    may be used, mails nobody by `owner`.
+
+When a space moves into a galaxy or out of one, its mail settings stay, the
+listed addresses too, and `owner` means the new owner from then on. Look at
+them after the move with `openseat mail <space>`.
 
 ### Mail of variants
 
@@ -218,7 +246,9 @@ A mail to the owner about a failure is exempt from the space's limit, and
 does not count against it, so a group of viewers that grows can never
 silence it. It is bounded on its own: at most 12 per space and clock hour.
 Beyond that they are dropped, with `mail.rate_limited`: the owner has
-heard of twelve failures that hour already.
+heard of twelve failures that hour already. The bound counts mails and
+not failures: in the space of a galaxy with three direct owners it is used up
+by four failures.
 
 Nor does the Hub's limit apply to it, which one busy space could
 otherwise use up for every other: it is sent when the Hub's hour is full,
@@ -311,7 +341,7 @@ the Hub would send you, from every space.
 | Request | Who | Body and answer |
 | --- | --- | --- |
 | `GET /api/v1/spaces/{name}/mail` | collaborator, scope `read` | `{on_success, on_failure, set_by, revision}`, empty lists and revision `0` when none are set. `?variant=<name>`: a variant's own, with `variant` and `own` |
-| `PUT /api/v1/spaces/{name}/mail` | owner, scope `deploy` | `If-Match` with the `revision` read; `{on_success, on_failure}`; two empty lists remove them. A revision that is no longer the stored one is refused with `409` `conflict.revision`. `?variant=<name>`: a variant's own, with `If-Match` `<name>:<revision>`; `409` `conflict.revision` for another variant's; `404` `variants.unknown` for a name the settings do not have |
+| `PUT /api/v1/spaces/{name}/mail` | owner (`space.notifications.manage`), scope `deploy` | `If-Match` with the `revision` read; `{on_success, on_failure}`; two empty lists remove them. A revision that is no longer the stored one is refused with `409` `conflict.revision`. `?variant=<name>`: a variant's own, with `If-Match` `<name>:<revision>`; `409` `conflict.revision` for another variant's; `404` `variants.unknown` for a name the settings do not have |
 | `PUT /api/v1/users/me/mail` | any user, scope `deploy` | `{off}`; answers the user, with `mail_off` |
 | `POST /api/v1/admin/mail/test` | admin | `{to}`; answers `{accepted, answer}` or `{accepted, error}`, or `409` `mail.not_configured` |
 

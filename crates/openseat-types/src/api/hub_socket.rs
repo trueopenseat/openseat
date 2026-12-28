@@ -42,16 +42,20 @@ pub const CONNECTION_SECONDS: u64 = 60;
 pub const LIST_ATTACHMENTS: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/integrations");
 
 /// `PUT /spaces/{name}/integrations/{integration}`. The space's owner, or
-/// an administrator for `service`; scope `deploy`; a recent sign-in. Body
-/// [`Attach`]; answers `200` with [`Attachment`].
+/// an administrator for `service`; scope `deploy`; a recent sign-in. On a
+/// space that a galaxy owns, `viewer` needs `space.deploy` there, and `owner`
+/// is `409` `space.galaxy_owned`. Body [`Attach`]; answers `200` with
+/// [`Attachment`].
 pub const ATTACH: Route = Route::new(
     Method::Put,
     "/api/v1/spaces/{name}/integrations/{integration}",
 );
 
 /// `DELETE /spaces/{name}/integrations/{integration}`. The space's owner
-/// (an administrator for `service`); scope `deploy`; a recent sign-in.
-/// Answers `204`. The grants viewers gave for it lapse.
+/// (an administrator for `service`); scope `deploy`; a recent sign-in. On a
+/// space that a galaxy owns, `space.deploy` there for `viewer`, and an
+/// administrator for `service`. Answers `204`. The grants viewers gave for it
+/// lapse.
 pub const DETACH: Route = Route::new(
     Method::Delete,
     "/api/v1/spaces/{name}/integrations/{integration}",
@@ -59,7 +63,7 @@ pub const DETACH: Route = Route::new(
 
 /// `POST /spaces/{name}/owner-approval` with [`Approve`]. The space's
 /// owner, scope `deploy`, a recent sign-in. Answers `200` with
-/// [`OwnerApproval`].
+/// [`OwnerApproval`], and `409` `space.galaxy_owned` on a galaxy's space.
 pub const APPROVE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/owner-approval");
 
 /// `GET /users/me/grants`. Any user, scope `read`. Answers `200` with a
