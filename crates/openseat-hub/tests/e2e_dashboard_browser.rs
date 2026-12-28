@@ -3525,6 +3525,8 @@ fn a_galaxys_space_says_who_may_use_it_and_why() {
     assert!(text("bound_review").contains("gpub"), "{seen}");
     assert_eq!(left("end", "rules"), ["newbie"], "{seen}");
     assert_eq!(left("end", "galaxy_bound"), [""; 0], "{seen}");
+    assert_eq!(seen["moon"], true, "{seen}");
+    assert_eq!(seen["newer"], seen["asleep"], "{seen}");
     let asleep = format!("{bound}. They are not a member now, so it gives nothing.");
     assert_eq!(row("asleep", "gpub")[1], asleep, "{seen}");
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
