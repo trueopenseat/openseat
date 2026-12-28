@@ -1465,6 +1465,9 @@ pub async fn a_former_writer_keeps_the_next_one_out<S: Store>(store: &S) {
         .await
         .unwrap();
     assert_eq!(store.former_users(Some(data.id)).await.unwrap().len(), 2);
+    // Nor does one that only read.
+    let three = space_on(store, &analytics, &ada, "three", "units").await.id;
+    ended(three, true).await;
     store
         .set_shared_writers(data.id, row.revision, false, T0)
         .await

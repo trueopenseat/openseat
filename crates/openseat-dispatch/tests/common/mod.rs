@@ -1294,6 +1294,15 @@ impl Hub {
     pub fn join(&self, places: &Places, app: Option<(&App, &'static str)>) -> NodePlaces {
         // Most tests have nothing of an earlier start.
         self.d.nothing_to_adopt();
+        self.join_before_adoption(places, app)
+    }
+
+    /// [`Hub::join`] of a Hub that does not know yet what runs.
+    pub fn join_before_adoption(
+        &self,
+        places: &Places,
+        app: Option<(&App, &'static str)>,
+    ) -> NodePlaces {
         let fake = self.fake.clone();
         let node = places.node(Arc::new(move || {
             fake.calls()
