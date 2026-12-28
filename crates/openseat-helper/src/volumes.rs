@@ -842,9 +842,9 @@ fn give_project(
                 "{why}; what was set of project {project} stays: {e}"
             ))
         };
-        // The volume has not the project now, so what is counted for it is
-        // another's, who took it since the report: it keeps its limit, and
-        // the next id is tried.
+        // For when the volume has not the project, or not any more: what is
+        // counted for it then is another's, who took it since the report. It
+        // keeps the limit it had, and the next id is tried.
         let give_back = |usage: Usage| -> Result<bool, String> {
             let taken = usage.used != (0, 0);
             if taken {
@@ -891,15 +891,20 @@ fn give_project(
             return Ok(());
         }
         let undone = undo.undo(dir, &device, project, before);
-        match (given, undone) {
-            // Another's too, and in use from now on.
-            (Ok(_), Ok(())) => {}
-            (Err(error), Ok(())) => return Err(error),
-            (given, Err(e)) => {
-                let (status, why) = given.err().unwrap_or_else(|| {
-                    step_no_quota(format!("project {project} is another's too"))
-                });
-                return Err((status, format!("{why}; what was set of it stays: {e}")));
+        match given {
+            // Another's too.
+            Ok(_) => {
+                undone
+                    .and_then(|()| undo.usage(&device, project))
+                    .and_then(give_back)
+                    .map_err(|e| stays("it is another's too", e))?;
+            }
+            Err((status, why)) => {
+                let why = match undone {
+                    Ok(()) => why,
+                    Err(e) => stays(&why, e).1,
+                };
+                return Err((status, why));
             }
         }
     }

@@ -9721,6 +9721,9 @@ echo "#$2,ok,ok,0,$3,$4,0,0,$5,$6,0" > $T/limit-$2
 [ ! -e $T/setquota-taken ] || { rm $T/setquota-taken; echo 1 > $T/extra-$2; }
 "##),
     );
+    // `repquota-taken` holds a number of calls and a project that another
+    // file counts for after them.
+    //
     // Each directory in `volumes`, whatever its name, counts for the
     // project it has (unless `uncounted` is there), and so many files more as `extra-<project>` says. A
     // name in `mounted` is not looked at.
@@ -9743,6 +9746,10 @@ $1 == "P" && ($2 in live) && $3 ~ /^[0-9]+$/ { all[$3] = 1; files[$3]++ }
 $1 == "E" { all[$2] = 1; files[$2] += $3 }
 $1 == "L" { all[$2] = 1; blocks[$2] = $7; inodes[$2] = $11 }
 END { for (p in all) printf "#%s,ok,ok,%d,0,%s,0,%d,0,%s,0\n", p, files[p] * 4, blocks[p] + 0, files[p], inodes[p] + 0 }'
+[ -e $T/repquota-taken ] || exit 0
+read left project < $T/repquota-taken
+[ $left -gt 1 ] || { rm $T/repquota-taken; echo 1 > $T/extra-$project; exit 0; }
+echo $((left - 1)) $project > $T/repquota-taken
 "##;
     write_program(
         &tools.repquota,
@@ -10309,8 +10316,8 @@ fn a_program_that_hangs_leaves_time_to_undo() {
     assert!(!is_limited(tools.path(), 500_000));
 }
 
-/// A project that something else gets after the step looked and before the
-/// volume has it: it keeps the limit it had, and the volume gets the next.
+/// A project that something else gets after the step looked, before the
+/// volume has it or right after: it keeps the limit it had, and the volume gets the next.
 #[test]
 fn a_project_taken_at_the_last_moment_keeps_its_limit() {
     // A file system that lets root pass every limit must not matter.
@@ -10318,6 +10325,7 @@ fn a_project_taken_at_the_last_moment_keeps_its_limit() {
         ("setquota-taken", false),
         ("setquota-taken", true),
         ("chattr-taken", false),
+        ("chattr-once", false),
     ] {
         for systemd in [false, true] {
             for had in ["0,0,0,0,0,0,0,0", "0,0,5000,0,0,0,2000,0"] {
@@ -10818,6 +10826,54 @@ fn a_limit_is_lifted_only_from_a_project_without_files() {
     );
     assert_eq!(project_of(tools.path(), &dir), None);
     assert!(is_limited(tools.path(), 500_000));
+
+    // The volume was not empty: another's limit is not looked for then, and
+    // the one that is there stays with what is still counted.
+    let tools = tempfile::tempdir().unwrap();
+    let world = quota_world(tools.path());
+    let id = VolumeId::new();
+    let dir = podman_volume(&world, id);
+    let write = |name: &str, text: &str| std::fs::write(tools.path().join(name), text).unwrap();
+    let limit = || std::fs::read_to_string(tools.path().join("limit-500000")).unwrap();
+    write("chattr-late", "");
+    write("chattr-lenient", "");
+    // Its report, the limit it reads back, and whether it is alone.
+    write("repquota-taken", "3 500000\n");
+    world.refused(quota_of(id, 1), HelperErrorCode::Refused, "holds files");
+    assert!(!tools.path().join("repquota-taken").exists());
+    assert_eq!(project_of(tools.path(), &dir), None);
+    assert_eq!(limit(), "#500000,ok,ok,0,0,0,0,0,0,1,0\n");
+
+    // The project is another's too, and the directory keeps it: the limit it
+    // had does not come back.
+    let tools = tempfile::tempdir().unwrap();
+    let world = quota_world(tools.path());
+    let id = VolumeId::new();
+    let dir = podman_volume(&world, id);
+    for name in ["chattr-once", "undo-fails"] {
+        std::fs::write(tools.path().join(name), b"").unwrap();
+    }
+    let quota = HelperErrorCode::VolumeQuotaUnavailable;
+    world.refused(quota_of(id, 1), quota, "stays");
+    assert_eq!(project_of(tools.path(), &dir).unwrap(), "500000");
+    let limit = std::fs::read_to_string(tools.path().join("limit-500000")).unwrap();
+    assert_eq!(limit, "#500000,ok,ok,0,0,0,0,0,0,1,0\n");
+
+    // Of a removed volume a file is still open, or was moved elsewhere.
+    let tools = tempfile::tempdir().unwrap();
+    let world = quota_world(tools.path());
+    for left in [true, false] {
+        let id = VolumeId::new();
+        world.done(create(id, true));
+        assert!(is_limited(tools.path(), 500_000));
+        let extra = tools.path().join("extra-500000");
+        if left {
+            std::fs::write(&extra, "1").unwrap();
+        }
+        world.done(Operation::VolumeRemove { volume_id: id });
+        assert_eq!(is_limited(tools.path(), 500_000), left);
+        let _ = std::fs::remove_file(extra);
+    }
 }
 
 /// A project that something else is counted for once it is given is not
@@ -10840,7 +10896,6 @@ fn a_project_that_turns_out_to_be_shared_is_not_kept() {
         let (outcome, dir) = give(VolumeId::new());
         assert!(matches!(outcome, Outcome::Ok { .. }), "{outcome:?}");
         assert_eq!(project_of(tools.path(), &dir).unwrap(), "500001");
-        assert!(is_limited(tools.path(), 500_000));
 
         std::fs::write(tools.path().join("chattr-shares"), b"").unwrap();
         let (outcome, dir) = give(VolumeId::new());
