@@ -812,7 +812,11 @@ async fn a_count_outlives_the_request_and_a_busy_backend_is_asked_later() {
     fake.hold_volume_call("measure_volume", true);
     hub.app.measures.set_limit(Duration::from_millis(200));
     let slow = format!("{VOLUMES}/slow");
-    let late = hub.get("gown", &format!("{slow}?measure=true")).await;
+    let late = format!("{slow}?measure=true");
+    let late = tokio::time::timeout(Duration::from_secs(10), hub.get("gown", &late));
+    let late = late
+        .await
+        .expect("the request waits no longer than its limit");
     has(
         &late,
         "deploy.in_progress",
