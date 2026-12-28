@@ -3075,7 +3075,7 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
             "shared",
             &[
                 "ready",
-                "20.5 GiB of 50 GiB, measured 2026-12-23",
+                "In use\n20.5 GiB of 50 GiB, measured 2026-12-23",
                 "Not enforced",
                 "3 files",
                 "One space at a time",

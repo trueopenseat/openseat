@@ -284,7 +284,7 @@ run([], async (browser, out, step) => {
       out.controls = await controls(page);
       const cards = page.locator('#view section');
       out.volumes = Object.fromEntries(await cards.evaluateAll((all) => all.map((e) => [e.querySelector('h3').innerText, e.innerText])));
-      out.warned = await cards.filter({ has: page.locator('.note, .problem') }).locator('h3').allInnerTexts();
+      out.warned = await cards.filter({ has: page.locator('.warn, .problem') }).locator('h3').allInnerTexts();
       const manager = await open('gadm', 320);
       await go(manager, '#/galaxies/analytics/volumes');
       out.manager = await view(manager);

@@ -426,7 +426,7 @@ function volumeCard(volume: VolumeData): HTMLElement {
   ].filter((words) => words !== null);
   const warned: [string, string | null][] = [
     ["problem", over ? (used === null ? "What it holds could not be measured, so it counts as over its quota." : "It holds more than its quota.") + " No other space can start to write to it." : null],
-    ["note", unshared ? count(unshared, "file", "files") + " in it cannot be used by the other spaces: the program that wrote them keeps them private." : null],
+    ["warn", unshared ? count(unshared, "file", "files") + " in it cannot be used by the other spaces: the program that wrote them keeps them private." : null],
   ];
   return h(
     "section",
@@ -437,7 +437,7 @@ function volumeCard(volume: VolumeData): HTMLElement {
     h(
       "dl",
       null,
-      ...fact("Holds", used === null ? (measured ? "Unknown" + measured : `Not measured yet; the quota is ${size(volume.quota)}`) : `${size(used)} of ${size(volume.quota)}${measured}`),
+      ...fact("In use", used === null ? (measured ? "Unknown" + measured : `Not measured yet; the quota is ${size(volume.quota)}`) : `${size(used)} of ${size(volume.quota)}${measured}`),
       ...fact("Quota", volume.method === "hard" ? "Enforced: a write above it fails." : volume.method === "measured" ? "Not enforced: the Hub only measures now and then, and a space can write more." : "Kept in a way this page does not know."),
       ...fact("Writers", volume.shared_writers ? "Several spaces at once" : "One space at a time"),
       ...fact("Backend", bdi(volume.kind + (volume.backend ? ", " + volume.backend : ""))),

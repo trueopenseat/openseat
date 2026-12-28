@@ -113,7 +113,7 @@ td > .actions { margin: 0; }
 .card.volume { padding-top: 14px; }
 .volume .actions { margin: 0; align-items: center; }
 .volume h3 { margin: 0; }
-.card.volume :is(.note, .problem) { margin: 10px 0; }
+.card.volume :is(.warn, .problem) { margin: 10px 0; }
 .card.volume dl { padding: 0; margin-top: 12px; }
 .card.volume dd { text-align: left; }
 .about { grid-column: 3 / -1; color: var(--os-app-mute); font-size: 14px; }
@@ -200,6 +200,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .empty p:first-child { font-weight: 600; }
 .note { background: var(--os-app-tint); border-radius: 10px; padding: 10px 14px; margin: 8px 0; }
 .problem { background: var(--os-state-bad-bg); color: var(--os-state-bad-fg); border-radius: 10px; padding: 10px 14px; margin: 8px 0; font-weight: 600; overflow-wrap: anywhere; }
+.warn { background: var(--os-state-busy-bg); color: var(--os-state-busy-fg); border-radius: 10px; padding: 10px 14px; overflow-wrap: anywhere; }
 .problem a { color: inherit; }
 .problem ul { list-style: disc; padding-left: 18px; }
 .empty, .note, #note, #tab p { overflow-wrap: anywhere; }
