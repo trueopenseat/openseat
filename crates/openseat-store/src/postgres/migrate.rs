@@ -105,6 +105,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         40,
         include_str!("../../migrations/postgres/0040_galaxies.sql"),
     ),
+    (
+        41,
+        include_str!("../../migrations/postgres/0041_volume_former_users.sql"),
+    ),
 ];
 
 /// The number of the newest migration.

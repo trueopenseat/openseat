@@ -40,10 +40,10 @@ use crate::model::{
     SpaceHook, SpaceNotify,
 };
 use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
+use crate::model::{FormerUser, Volume, VolumeMountRow, VolumeStep};
 use crate::model::{Galaxy, GalaxyMember, MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
-use crate::model::{Volume, VolumeMountRow, VolumeStep};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1191,6 +1191,8 @@ forward! {
         fn delete_mount(volume: VolumeId, space: SpaceId, space_revision: i64, now: Millis) -> StoreResult<Space>;
         fn mounts_of_space(space: SpaceId) -> StoreResult<Vec<(VolumeMountRow, Volume)>>;
         fn mounts_of_volume(volume: VolumeId) -> StoreResult<Vec<VolumeMountRow>>;
+        fn former_users(volume: Option<VolumeId>) -> StoreResult<Vec<FormerUser>>;
+        fn forget_former_user(user: &FormerUser) -> StoreResult<bool>;
     }
     HostAccountRepo {
         fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;

@@ -769,7 +769,7 @@ impl<S: Store + 'static> Deployer<S> {
                 self.space(space).await?.owner,
                 openseat_store::model::Owner::Galaxy(_)
             );
-        let gate = if left {
+        let gate = if left || self.users_have_other_volumes(space, &spec).await? {
             openseat_dispatch::Gate::Force
         } else {
             openseat_dispatch::Gate::ReadyFirst

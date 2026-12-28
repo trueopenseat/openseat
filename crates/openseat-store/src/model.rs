@@ -1067,6 +1067,71 @@ pub struct VolumeMountRow {
     pub read_only: bool,
 }
 
+/// Whether the mounts of a space let it write to the volume.
+pub(crate) fn writes_now(of_space: &[VolumeMountRow], volume: VolumeId) -> bool {
+    of_space
+        .iter()
+        .any(|mount| mount.volume_id == volume && !mount.read_only)
+}
+
+/// The time of a deletion whose caller gives none.
+pub(crate) fn clock_now() -> Millis {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| Millis::try_from(since.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+/// How a mount ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountEnd {
+    Unmounted,
+    /// The space may only read from now on.
+    ReadOnly,
+    /// The space left the galaxy.
+    Left,
+    /// The space was deleted.
+    Deleted,
+    /// One of a newer release.
+    Unknown,
+}
+
+pub(crate) fn mount_end_text(end: MountEnd) -> Option<&'static str> {
+    match end {
+        MountEnd::Unmounted => Some("unmounted"),
+        MountEnd::ReadOnly => Some("read_only"),
+        MountEnd::Left => Some("left"),
+        MountEnd::Deleted => Some("deleted"),
+        MountEnd::Unknown => None,
+    }
+}
+
+pub(crate) fn mount_end(text: &str) -> Option<MountEnd> {
+    Some(match text {
+        "unmounted" => MountEnd::Unmounted,
+        "read_only" => MountEnd::ReadOnly,
+        "left" => MountEnd::Left,
+        "deleted" => MountEnd::Deleted,
+        _ => MountEnd::Unknown,
+    })
+}
+
+/// A space whose units may still have a volume by a mount that ended, or may
+/// still write to it by one that only reads now: a row of
+/// `volume_former_users`. The space may be of another owner by now, or gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormerUser {
+    pub volume_id: VolumeId,
+    pub space_id: SpaceId,
+    /// Whether the mount that ended let the space write.
+    pub wrote: bool,
+    /// The last `wanted` number of the space whose units may have the mount.
+    pub wanted: i64,
+    pub ended_at: Millis,
+    pub why: MountEnd,
+}
+
 /// What a mount is decided on, read under the locks of the space and of the
 /// volume.
 pub(crate) struct MountFacts<'a> {
@@ -1654,7 +1719,7 @@ pub const LOCAL_SOURCE: &str = "local";
 /// flag in an `INTEGER` column holding 0 or 1; another database may keep
 /// it as a boolean. The schema description reads these, and only these,
 /// as flags.
-pub const FLAG_COLUMNS: [(&str, &str); 23] = [
+pub const FLAG_COLUMNS: [(&str, &str); 24] = [
     ("access_rules", "galaxy_bound"),
     ("addresses", "is_primary"),
     ("deployments", "keep_settings"),
@@ -1677,6 +1742,7 @@ pub const FLAG_COLUMNS: [(&str, &str); 23] = [
     ("users", "email_verified"),
     ("users", "mail_off"),
     ("users", "must_change_password"),
+    ("volume_former_users", "wrote"),
     ("volume_mounts", "read_only"),
 ];
 

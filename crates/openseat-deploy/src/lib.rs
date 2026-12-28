@@ -894,7 +894,6 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             ));
         }
-        let mark = leaves.then(|| self.mark_changing(id));
         let owner = match to {
             MoveTo::Galaxy(galaxy) => Owner::Galaxy(galaxy),
             MoveTo::Offered(account) => Owner::User(account),
@@ -921,6 +920,8 @@ impl<S: Store + 'static> Deployer<S> {
                 serde_json::json!({ "reason": "owner_changed", "from": from, "to": to_owner }),
             ),
         };
+        // From here on every way out clears it or replaces the units.
+        let mark = leaves.then(|| self.mark_changing(id));
         let unmark = || {
             if let Some(number) = mark {
                 self.clear_changing(id, number);

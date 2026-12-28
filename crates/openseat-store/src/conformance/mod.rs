@@ -130,6 +130,12 @@ where
     )
     .await;
     boxed(volumes::a_volume_in_use_stays, &open().await).await;
+    boxed(
+        volumes::a_mount_that_ends_leaves_its_former_user,
+        &open().await,
+    )
+    .await;
+    boxed(volumes::a_former_user_is_forgotten_once, &open().await).await;
     boxed(volumes::a_hard_quota_is_never_over, &open().await).await;
     boxed(
         races::sharing_turned_off_under_a_second_writer,

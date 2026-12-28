@@ -1,4 +1,5 @@
-//! `galaxy_volumes` and `volume_mounts` (migration 40).
+//! `galaxy_volumes` and `volume_mounts` (migration 40), and
+//! `volume_former_users` (migration 41).
 //!
 //! Every write runs in one transaction of the one writer, so what it reads
 //! is what it decides on. What each change does to a row, and what refuses a
@@ -10,8 +11,9 @@ use super::{
     SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, repeated_insert, word,
 };
 use crate::model::{
-    Millis, MountFacts, Space, Volume, VolumeMountRow, VolumeState, VolumeStep, VolumeSums,
-    lowest_free, quota_method, quota_method_text, volume_state, volume_state_text,
+    FormerUser, Millis, MountEnd, MountFacts, Space, Volume, VolumeMountRow, VolumeState,
+    VolumeStep, VolumeSums, lowest_free, mount_end, mount_end_text, quota_method,
+    quota_method_text, volume_state, volume_state_text, writes_now,
 };
 use crate::repo::{StoreError, StoreResult, VolumeRepo};
 use openseat_types::id::{GalaxyId, SpaceId, VolumeId};
@@ -20,6 +22,7 @@ use sqlx::sqlite::SqliteRow;
 
 const VOLUME: &str = "SELECT * FROM galaxy_volumes WHERE id = ?";
 const DELETE_VOLUME: &str = "DELETE FROM galaxy_volumes WHERE id = ?";
+const FORGET_VOLUME: &str = "DELETE FROM volume_former_users WHERE volume_id = ?";
 const MOUNTS_OF_SPACE: &str = "SELECT * FROM volume_mounts WHERE space_id = ? ORDER BY path";
 const MOUNTS_OF_VOLUME: &str = "SELECT * FROM volume_mounts WHERE volume_id = ? ORDER BY space_id";
 /// The mounts of a space, each with its volume, by path.
@@ -27,6 +30,27 @@ const MOUNTED: &str = "SELECT v.*, m.space_id, m.path, m.read_only, m.created_at
         m.updated_at AS mount_updated_at, m.revision AS mount_revision
      FROM volume_mounts m JOIN galaxy_volumes v ON v.id = m.volume_id
      WHERE m.space_id = ? ORDER BY m.path";
+
+const FORMER_USERS: &str = "SELECT * FROM volume_former_users
+     WHERE ?1 IS NULL OR volume_id = ?1 ORDER BY ended_at, volume_id, space_id, wrote";
+/// Stores who may still have a volume by the mounts of the space that end or
+/// narrow with this transaction: those of one volume, or all. The number is
+/// the last one before the write, so a write that raises it does so first;
+/// no unit of a later number reads the mounts of before.
+const REMEMBER_FORMER_USER: &str = "INSERT INTO volume_former_users
+        (volume_id, space_id, wrote, wanted, ended_at, why)
+     SELECT m.volume_id, m.space_id, NOT m.read_only,
+        COALESCE((SELECT wanted FROM space_placement WHERE space_id = ?1), 0) - ?3, ?4, ?5
+     FROM volume_mounts m WHERE m.space_id = ?1 AND (?2 IS NULL OR m.volume_id = ?2)
+     ORDER BY m.volume_id
+     ON CONFLICT (volume_id, space_id, wrote) DO UPDATE SET wanted = excluded.wanted,
+        ended_at = excluded.ended_at, why = excluded.why";
+/// The rows that a deleted space had count from its deletion on.
+const FORMER_USERS_DELETED: &str = "UPDATE volume_former_users SET ended_at = ?2, why = ?3
+     WHERE space_id = ?1";
+/// Only the row that was read.
+const FORGET_FORMER_USER: &str = "DELETE FROM volume_former_users
+     WHERE volume_id = ?1 AND space_id = ?2 AND wrote = ?3 AND wanted = ?4 AND ended_at = ?5";
 
 fn volume_from(row: &SqliteRow) -> StoreResult<Volume> {
     Ok(Volume {
@@ -62,6 +86,18 @@ fn mount_from(row: &SqliteRow) -> StoreResult<VolumeMountRow> {
         read_only: get(row, "read_only")?,
     })
 }
+
+fn former_from(row: &SqliteRow) -> StoreResult<FormerUser> {
+    Ok(FormerUser {
+        volume_id: parsed(row, "volume_id")?,
+        space_id: parsed(row, "space_id")?,
+        wrote: get(row, "wrote")?,
+        wanted: get(row, "wanted")?,
+        ended_at: get(row, "ended_at")?,
+        why: word(row, "why", mount_end)?,
+    })
+}
+
 fn mounted_from(row: &SqliteRow) -> StoreResult<(VolumeMountRow, Volume)> {
     let volume = volume_from(row)?;
     let mount = VolumeMountRow {
@@ -260,6 +296,7 @@ impl VolumeRepo for SqliteStore {
                 after
             }
             None => {
+                execute(sqlx::query(FORGET_VOLUME).bind(id.to_string()), &mut *tx).await?;
                 execute(sqlx::query(DELETE_VOLUME).bind(id.to_string()), &mut *tx).await?;
                 before
             }
@@ -345,17 +382,26 @@ impl VolumeRepo for SqliteStore {
             .ok_or(StoreError::NotFound)?;
         let volume = volume_in(&mut tx, mount.volume_id).await?;
         let kind = kind_of(&mut tx, space.backend.as_deref()).await?;
+        let of_space = mounts_in(&mut tx, MOUNTS_OF_SPACE, &id).await?;
+        let writes = writes_now(&of_space, volume.id);
         let new = MountFacts {
             space: &space,
             kind: kind.as_deref(),
             busy: work_under_way(&mut tx, &id, mount.updated_at).await?,
             volume: &volume,
-            of_space: &mounts_in(&mut tx, MOUNTS_OF_SPACE, &id).await?,
+            of_space: &of_space,
             of_volume: &mounts_in(&mut tx, MOUNTS_OF_VOLUME, &volume.id.to_string()).await?,
         }
         .refuse(mount, space_revision)?;
         if !new {
             return Ok(space);
+        }
+        // Raised first: the units of the numbers before have the mount as
+        // it was.
+        let space = raise_space(&mut tx, &id, mount.updated_at).await?;
+        if mount.read_only && writes {
+            let why = MountEnd::ReadOnly;
+            remember(&mut tx, &id, Some(volume.id), mount.updated_at, why).await?;
         }
         execute(
             sqlx::query(
@@ -376,7 +422,6 @@ impl VolumeRepo for SqliteStore {
             &mut *tx,
         )
         .await?;
-        let space = raise_space(&mut tx, &id, mount.updated_at).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(space)
     }
@@ -397,6 +442,8 @@ impl VolumeRepo for SqliteStore {
         if space.revision != space_revision {
             return Err(StoreError::Conflict);
         }
+        let space = raise_space(&mut tx, &id, now).await?;
+        remember(&mut tx, &id, Some(volume), now, MountEnd::Unmounted).await?;
         let ended = execute(
             sqlx::query("DELETE FROM volume_mounts WHERE volume_id = ? AND space_id = ?")
                 .bind(volume.to_string())
@@ -407,7 +454,6 @@ impl VolumeRepo for SqliteStore {
         if ended == 0 {
             return Err(StoreError::NotFound);
         }
-        let space = raise_space(&mut tx, &id, now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(space)
     }
@@ -428,6 +474,29 @@ impl VolumeRepo for SqliteStore {
             mount_from,
         )
         .await
+    }
+
+    async fn former_users(&self, volume: Option<VolumeId>) -> StoreResult<Vec<FormerUser>> {
+        fetch_list(
+            sqlx::query(FORMER_USERS).bind(volume.map(|id| id.to_string())),
+            &self.readers,
+            former_from,
+        )
+        .await
+    }
+
+    async fn forget_former_user(&self, user: &FormerUser) -> StoreResult<bool> {
+        let forgotten = execute(
+            sqlx::query(FORGET_FORMER_USER)
+                .bind(user.volume_id.to_string())
+                .bind(user.space_id.to_string())
+                .bind(user.wrote)
+                .bind(user.wanted)
+                .bind(user.ended_at),
+            &self.writer,
+        )
+        .await?;
+        Ok(forgotten > 0)
     }
 }
 
@@ -543,6 +612,52 @@ pub(super) async fn refuse_mounts_elsewhere(
     mounts
         .iter()
         .try_for_each(|(_, volume)| volume.refuse_backend(Some(to), kind.as_deref()))
+}
+
+/// The mount of `volume` in the space, or every mount, ends or narrows, and
+/// the space's number was raised in this transaction: its units of before
+/// are remembered. To be called while the mounts still stand.
+pub(super) async fn remember(
+    conn: &mut SqliteConnection,
+    space: &str,
+    volume: Option<VolumeId>,
+    now: Millis,
+    why: MountEnd,
+) -> StoreResult<()> {
+    execute(former(space, volume, 1, now, why), &mut *conn).await?;
+    Ok(())
+}
+
+/// The space is being deleted, with its mounts: as [`remember`], for every
+/// row that it has.
+pub(super) async fn remember_deleted(
+    conn: &mut SqliteConnection,
+    space: &str,
+    now: Millis,
+) -> StoreResult<()> {
+    let why = MountEnd::Deleted;
+    execute(former(space, None, 0, now, why), &mut *conn).await?;
+    let earlier = sqlx::query(FORMER_USERS_DELETED)
+        .bind(space.to_owned())
+        .bind(now)
+        .bind(mount_end_text(why));
+    execute(earlier, &mut *conn).await?;
+    Ok(())
+}
+
+fn former(
+    space: &str,
+    volume: Option<VolumeId>,
+    raised: i64,
+    now: Millis,
+    why: MountEnd,
+) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'static>> {
+    sqlx::query(REMEMBER_FORMER_USER)
+        .bind(space.to_owned())
+        .bind(volume.map(|id| id.to_string()))
+        .bind(raised)
+        .bind(now)
+        .bind(mount_end_text(why))
 }
 
 /// The mounts of a space changed: its revision and its `wanted` number rise

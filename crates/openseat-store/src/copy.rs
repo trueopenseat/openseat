@@ -1143,6 +1143,18 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "volume_former_users",
+        key: &["volume_id", "space_id", "wrote"],
+        columns: &[
+            col("volume_id", Text, true),
+            col("space_id", Text, true),
+            col("wrote", Flag, true),
+            col("wanted", Integer, false),
+            col("ended_at", Integer, false),
+            col("why", Text, false),
+        ],
+    },
+    TableSpec {
         name: "volume_mounts",
         key: &["volume_id", "space_id"],
         columns: &[
