@@ -3157,7 +3157,7 @@ fn a_galaxys_members_and_spaces_change_by_reviews() {
     let text = |key: &str| text_of(&seen, key);
     assert_eq!(
         seen["parts"],
-        json!(["Spaces", "Members", "Events"]),
+        json!(["Spaces", "Members", "Volumes", "Events"]),
         "{seen}"
     );
     assert_eq!(
