@@ -529,9 +529,17 @@ pub fn put_in_place(parent: impl AsFd, name: &OsStr) -> Verdict<()> {
 
 /// Whether a finished copy waits beside a missing or replaced output: a
 /// staging tree whose top belongs to `to`. An earlier call was cut off
-/// after the copy was complete.
-pub fn finished_copy_waits(parent: impl AsFd, name: &OsStr, to: Owner) -> bool {
-    open_top(parent.as_fd(), &staging_name(name)).is_ok_and(|(_, stat)| stat.st_uid == to.uid)
+/// after the copy was complete. That it cannot be looked at is an error, not
+/// a "no": it may be all there is of the output.
+pub fn finished_copy_waits(parent: impl AsFd, name: &OsStr, to: Owner) -> Verdict<bool> {
+    match rustix::fs::statat(parent, staging_name(name), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            Ok(stat.st_uid == to.uid
+                && FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+        }
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(system("look at the copy of the output", e)),
+    }
 }
 
 /// Checks the tree `name` inside `parent` and, if it passes, replaces it
@@ -948,11 +956,14 @@ mod tests {
         let tree = tree();
         let name = OsStr::new("output");
         // Nothing waits before a copy was made.
-        assert!(!finished_copy_waits(&tree.parent, name, me()));
+        assert!(!finished_copy_waits(&tree.parent, name, me()).unwrap());
         copy(&tree.parent, name, me().uid, me(), LIMITS).unwrap();
-        assert!(finished_copy_waits(&tree.parent, name, me()));
+        assert!(finished_copy_waits(&tree.parent, name, me()).unwrap());
+        // Not to be able to look is no "no".
+        let no_directory = std::fs::File::open("/dev/null");
+        assert!(finished_copy_waits(no_directory.unwrap(), name, me()).is_err());
         put_in_place(&tree.parent, name).unwrap();
-        assert!(!finished_copy_waits(&tree.parent, name, me()));
+        assert!(!finished_copy_waits(&tree.parent, name, me()).unwrap());
         assert_eq!(mode(&tree.top), TOP_MODE);
         assert_eq!(mode(&tree.top.join("site_libs/a.js")), FILE_MODE);
         // Once more, with the run's tree already gone.

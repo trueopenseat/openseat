@@ -10,7 +10,7 @@
 //!
 //! The tests run as root, like the helper: they change owners of files.
 
-use openseat_helper::deadline::{TimerHost, TimerPlan};
+use openseat_helper::deadline::{Armed, Budget, TimerHost, TimerPlan};
 use openseat_helper::files::Owner;
 use openseat_helper::host::Accounts;
 use openseat_helper::log::{Event, Log, Record};
@@ -277,6 +277,13 @@ struct Timers {
 struct SharedTimers(Arc<Timers>);
 
 impl TimerHost for SharedTimers {
+    fn manager_start(&self, _budget: &Budget) -> Result<Duration, String> {
+        Ok(Duration::ZERO)
+    }
+    fn armed(&self, plan: &TimerPlan, _budget: &Budget) -> Result<Armed, String> {
+        Ok(Armed::At(plan.at))
+    }
+    fn discard(&self, _unit: &str) {}
     fn timer_now(&self) -> Duration {
         *self.0.now.lock().unwrap()
     }
@@ -293,7 +300,8 @@ impl TimerHost for SharedTimers {
     ) -> Result<(), String> {
         self.0.armed.lock().unwrap().push(TimerPlan {
             unit: plan.unit.clone(),
-            on_boot_secs: plan.on_boot_secs,
+            at: plan.at,
+            after_start: plan.after_start,
             service: plan.service.clone(),
             program: plan.program.clone(),
         });
@@ -4957,6 +4965,168 @@ fn a_successful_run_hands_its_output_to_the_hub_read_only() {
     world.victim.assert_untouched();
 }
 
+/// Runs `work` in a thread for which the system answers `calls` with
+/// `errno`.
+fn while_failing<T: Send>(
+    calls: &[i64],
+    errno: rustix::io::Errno,
+    work: impl FnOnce() -> T + Send,
+) -> T {
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+    let filter: BpfProgram = SeccompFilter::new(
+        calls.iter().map(|call| (*call, Vec::new())).collect(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(errno.raw_os_error().unsigned_abs()),
+        TargetArch::try_from(std::env::consts::ARCH).unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                seccompiler::apply_filter(&filter).unwrap();
+                work()
+            })
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// The numbers of `renameat` and `renameat2`, and of `mkdirat`.
+const RENAMES: [i64; 2] = if cfg!(target_arch = "x86_64") {
+    [264, 316]
+} else {
+    [38, 276]
+};
+const MKDIRAT: i64 = if cfg!(target_arch = "x86_64") {
+    258
+} else {
+    34
+};
+
+/// A run that ended well and left one page.
+fn ended_with_a_page(world: &World) -> Run {
+    let run = Run::new(world);
+    world.done(run.start());
+    let user = world.uid_of(&run.data_dir);
+    let page = run.scratch.join("output/index.html");
+    std::fs::write(&page, b"<p>report</p>").unwrap();
+    chown(
+        &page,
+        Owner {
+            uid: user,
+            gid: user,
+        },
+    );
+    run.end(world, "success", "exited", "0");
+    run
+}
+
+/// The run cannot be finished, for a fault of the system that is named.
+fn cannot_finish(world: &World, run: &Run, word: &str) {
+    match world.call(Operation::FinishRun {
+        run_id: run.id,
+        instance_id: run.instance.clone(),
+        keep_output: true,
+    }) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed, "{message}");
+            assert!(message.contains(word), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A fault of the system while an output is taken over is an error, and the
+/// output is still there: the next call takes it over. It was removed, and
+/// the next call said that the run had left none.
+#[test]
+fn an_output_that_could_not_be_taken_over_is_taken_over_by_the_next_call() {
+    // Before the copy, and when the finished copy is put in its place.
+    for (calls, word) in [
+        (&[MKDIRAT][..], "create the copy of the output"),
+        (&RENAMES[..], "move the run's output aside"),
+    ] {
+        let world = run_world();
+        let run = ended_with_a_page(&world);
+        let (world, run) = while_failing(calls, rustix::io::Errno::IO, move || {
+            for _ in 0..2 {
+                cannot_finish(&world, &run, word);
+            }
+            (world, run)
+        });
+        let (_, tree) = run.finish(&world, true);
+        let output = run.scratch.join("output");
+        assert_eq!(
+            tree,
+            OutputTree::Accepted {
+                path: output.clone(),
+                size: 13,
+                files: 1
+            },
+            "{word}"
+        );
+        assert_eq!(
+            std::fs::read(output.join("index.html")).unwrap(),
+            b"<p>report</p>"
+        );
+        assert!(!run.scratch.join("output.handed").exists());
+        assert!(!run.scratch.join("output.replaced").exists());
+    }
+}
+
+/// A helper that was killed between the two renames left the finished copy
+/// under its own name and no output. A next call that cannot look at the
+/// copy does not say that there was none.
+#[test]
+fn a_copy_that_waits_and_cannot_be_looked_at_is_not_no_output() {
+    let world = run_world();
+    let run = ended_with_a_page(&world);
+    let (world, run) = while_failing(&RENAMES, rustix::io::Errno::IO, move || {
+        cannot_finish(&world, &run, "Input/output error");
+        (world, run)
+    });
+    let output = run.scratch.join("output");
+    std::fs::rename(&output, run.scratch.join("output.replaced")).unwrap();
+    assert!(run.scratch.join("output.handed/index.html").exists());
+    let (world, run) = while_failing(&RENAMES, rustix::io::Errno::IO, move || {
+        cannot_finish(&world, &run, "Input/output error");
+        (world, run)
+    });
+    let (_, tree) = run.finish(&world, true);
+    assert!(matches!(tree, OutputTree::Accepted { .. }), "{tree:?}");
+    assert!(output.join("index.html").exists());
+}
+
+/// The answer to a call that refused an output may not reach the Hub. Asked
+/// again, the helper gives the same refusal, though the output is gone; it
+/// said that there had been none. A refusal that cannot be recorded removes
+/// nothing.
+#[test]
+fn a_refusal_whose_answer_was_not_heard_is_given_again() {
+    let world = run_world();
+    let run = ended_with_a_page(&world);
+    let output = run.scratch.join("output");
+    symlink("/etc/passwd", output.join("link.html")).unwrap();
+    let (world, run) = while_failing(&RENAMES, rustix::io::Errno::IO, move || {
+        cannot_finish(&world, &run, "cannot record a refusal");
+        (world, run)
+    });
+    assert!(output.join("index.html").exists());
+    let (_, first) = run.finish(&world, true);
+    assert!(
+        matches!(&first, OutputTree::Refused { reason } if reason.contains("a symbolic link")),
+        "{first:?}"
+    );
+    assert!(!output.exists());
+    assert_eq!(run.finish(&world, true).1, first);
+    // Asked not to keep it, there is nothing to say of it.
+    assert_eq!(run.finish(&world, false).1, OutputTree::None);
+    world.done(run.remove());
+    assert!(!run.run_dir.join("result").exists());
+}
+
 #[test]
 fn an_output_that_holds_anything_but_files_and_directories_is_refused_and_removed() {
     type Plant = Box<dyn Fn(&Path, &Victim)>;
@@ -8154,11 +8324,11 @@ fn a_deadline_is_armed_for_what_is_left_on_the_timers_own_clock() {
     // 30 s left on the boot clock, within the time the call took; rounded
     // up to a whole second.
     assert!(
-        (10_029..=10_031).contains(&armed[0].on_boot_secs),
+        (10_029..=10_031).contains(&armed[0].at.as_secs()),
         "{}",
-        armed[0].on_boot_secs
+        armed[0].at.as_secs()
     );
-    assert_ne!(armed[0].on_boot_secs, deadline_ms / 1000);
+    assert_ne!(armed[0].at.as_secs(), deadline_ms / 1000);
     assert_eq!(armed[0].service, unit);
     // The program the timer starts makes the mark and stops the unit.
     let program = &armed[0].program;
@@ -8272,6 +8442,13 @@ struct LiveTimers {
 }
 
 impl TimerHost for LiveTimers {
+    fn manager_start(&self, _budget: &Budget) -> Result<Duration, String> {
+        Ok(Duration::ZERO)
+    }
+    fn armed(&self, plan: &TimerPlan, _budget: &Budget) -> Result<Armed, String> {
+        Ok(Armed::At(plan.at))
+    }
+    fn discard(&self, _unit: &str) {}
     fn timer_now(&self) -> Duration {
         Duration::from_secs(1_000)
     }
@@ -8344,6 +8521,13 @@ struct Meeting {
 }
 
 impl TimerHost for Meeting {
+    fn manager_start(&self, _budget: &Budget) -> Result<Duration, String> {
+        Ok(Duration::ZERO)
+    }
+    fn armed(&self, plan: &TimerPlan, _budget: &Budget) -> Result<Armed, String> {
+        Ok(Armed::At(plan.at))
+    }
+    fn discard(&self, _unit: &str) {}
     fn timer_now(&self) -> Duration {
         Duration::from_secs(1_000)
     }
@@ -8421,6 +8605,13 @@ struct Slow {
 }
 
 impl TimerHost for Slow {
+    fn manager_start(&self, _budget: &Budget) -> Result<Duration, String> {
+        Ok(Duration::ZERO)
+    }
+    fn armed(&self, plan: &TimerPlan, _budget: &Budget) -> Result<Armed, String> {
+        Ok(Armed::At(plan.at))
+    }
+    fn discard(&self, _unit: &str) {}
     fn timer_now(&self) -> Duration {
         self.boot0 + self.clock.elapsed()
     }
@@ -8437,7 +8628,7 @@ impl TimerHost for Slow {
         plan: &TimerPlan,
         _budget: &openseat_helper::deadline::Budget,
     ) -> Result<(), String> {
-        self.plans.lock().unwrap().push(plan.on_boot_secs);
+        self.plans.lock().unwrap().push(plan.at.as_secs());
         if plan.unit.ends_with("-1.timer") {
             std::thread::sleep(self.first_delay);
         }
@@ -8659,6 +8850,13 @@ fn the_slots_of_units_are_empty_after_concurrent_armings_and_after_a_panic() {
     use openseat_helper::deadline::arm_deadline_waiting;
     struct Panics;
     impl TimerHost for Panics {
+        fn manager_start(&self, _budget: &Budget) -> Result<Duration, String> {
+            Ok(Duration::ZERO)
+        }
+        fn armed(&self, plan: &TimerPlan, _budget: &Budget) -> Result<Armed, String> {
+            Ok(Armed::At(plan.at))
+        }
+        fn discard(&self, _unit: &str) {}
         fn timer_now(&self) -> Duration {
             Duration::from_secs(1)
         }

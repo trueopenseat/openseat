@@ -30,7 +30,7 @@ use openseat_types::paths::{
 };
 use openseat_types::settings::Network;
 use openseat_types::spec::{OutputTree, RunEnd, RunFinished, RunStatus};
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use std::ffi::OsStr;
 use std::io::Write;
@@ -56,6 +56,11 @@ const MAX_RESULT: u64 = 4096;
 /// The file in a run's result directory that names the run. The
 /// directory is root's, so only the helper writes it.
 const RUN_ID_FILE_NAME: &str = "run";
+/// The file of the result directory that says why the run's output was
+/// refused, written before the output is removed.
+const RUN_REFUSED_FILE_NAME: &str = "output-refused";
+/// More than any refusal is long: its reason names one path, cut short.
+const RUN_REFUSED_MAX_BYTES: u64 = 64 * 1024;
 
 /// The name the record of a run's start is written under before it is
 /// renamed into place.
@@ -1212,7 +1217,11 @@ impl Helper {
         let hub = self.policy.hub;
         // A call that was cut off after its copy was complete: the copy
         // takes its place now.
-        if keep_output && succeeded && output::finished_copy_waits(&scratch, name, hub) {
+        if keep_output
+            && succeeded
+            && output::finished_copy_waits(&scratch, name, hub)
+                .map_err(|e| Refusal::failed(e.to_string()))?
+        {
             let top_is_hubs = match files::open_dir(&scratch, name) {
                 Ok(top) => files::stat_fd(&top)?.st_uid == hub.uid,
                 Err(_) => false,
@@ -1222,6 +1231,11 @@ impl Helper {
             }
         }
         let output = match files::stat_at(&scratch, name)? {
+            // Refused by an earlier call whose answer the Hub did not hear:
+            // the same refusal again.
+            None if keep_output && succeeded => {
+                self.refused_before(instance)?.unwrap_or(OutputTree::None)
+            }
             None => OutputTree::None,
             Some(_) if !(keep_output && succeeded) => {
                 self.remove_in(&scratch, RUN_OUTPUT_NAME, &unit)?;
@@ -1253,6 +1267,21 @@ impl Helper {
                         files: counted.files,
                     },
                     Err(error) => {
+                        let verdict = match error {
+                            OutputError::Refused(reason) => OutputTree::Refused { reason },
+                            OutputError::TooLarge(reason) => OutputTree::TooLarge { reason },
+                            // The copy is removed below with the run's
+                            // tree, which gives the room back.
+                            OutputError::NoSpace(reason) => OutputTree::NoSpace { reason },
+                            // This says nothing about the output. It all
+                            // stays where it is, and the next call takes
+                            // it over: from the run's tree, or from a
+                            // finished copy.
+                            OutputError::Failed(reason) => return Err(Refusal::failed(reason)),
+                        };
+                        // Kept first: once the tree is gone, nothing else
+                        // could tell a next call why.
+                        self.keep_refusal(instance, &verdict)?;
                         // A tree that was refused is not trusted: it goes.
                         // It is moved aside first, which cannot fail
                         // because of what is in it: a process of the
@@ -1264,17 +1293,7 @@ impl Helper {
                         if rustix::fs::renameat(&scratch, name, &scratch, &aside).is_err() {
                             self.remove_in(&scratch, RUN_OUTPUT_NAME, &unit)?;
                         }
-                        match error {
-                            OutputError::Refused(reason) => OutputTree::Refused { reason },
-                            OutputError::TooLarge(reason) => OutputTree::TooLarge { reason },
-                            // The copy is removed below with the run's
-                            // tree, which gives the room back.
-                            OutputError::NoSpace(reason) => OutputTree::NoSpace { reason },
-                            OutputError::Failed(reason) => {
-                                self.remove_leftovers(&scratch, &unit);
-                                return Err(Refusal::failed(reason));
-                            }
-                        }
+                        verdict
                     }
                 }
             }
@@ -1287,6 +1306,48 @@ impl Helper {
         Ok(Reply::RunFinished {
             finished: RunFinished { status, output },
         })
+    }
+
+    /// Writes into the run's result directory, which is root's, why its
+    /// output was refused. The file appears whole or not at all.
+    fn keep_refusal(&self, instance: &InstanceId, verdict: &OutputTree) -> Done<()> {
+        let cannot =
+            |e: &dyn std::fmt::Display| Refusal::failed(format!("cannot record a refusal: {e}"));
+        let Some(dir) = self.result_dir(instance)? else {
+            return Err(cannot(&"the run has no result directory"));
+        };
+        let text = serde_json::to_vec(verdict).map_err(|e| cannot(&e))?;
+        let unfinished = format!("{RUN_REFUSED_FILE_NAME}.tmp");
+        match rustix::fs::unlinkat(&dir, &unfinished, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(cannot(&e)),
+        }
+        let file = rustix::fs::openat(
+            &dir,
+            &unfinished,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| cannot(&e))?;
+        std::fs::File::from(file)
+            .write_all(&text)
+            .map_err(|e| cannot(&e))?;
+        rustix::fs::renameat(&dir, &unfinished, &dir, RUN_REFUSED_FILE_NAME).map_err(|e| cannot(&e))
+    }
+
+    /// What [`Self::keep_refusal`] wrote, if it did.
+    fn refused_before(&self, instance: &InstanceId) -> Done<Option<OutputTree>> {
+        let Some(dir) = self.result_dir(instance)? else {
+            return Ok(None);
+        };
+        let name = OsStr::new(RUN_REFUSED_FILE_NAME);
+        if files::stat_at(&dir, name)?.is_none() {
+            return Ok(None);
+        }
+        let (_, text) = files::read_owned_file(&dir, name, 0, RUN_REFUSED_MAX_BYTES)?;
+        serde_json::from_slice(&text)
+            .map(Some)
+            .map_err(|e| Refusal::failed(format!("cannot read why the output was refused: {e}")))
     }
 
     /// Removes what a hand-over leaves beside the output. Not being able
