@@ -158,10 +158,10 @@ async fn as_noted(
     principal.ok_or_else(|| no_principal(kind, name))
 }
 
-/// [`put`] for a review: each name, of a rule and of a rule that ends, that the review noted by id is
-/// resolved once, and the id it resolves to is compared with the noted one
-/// and is the one written, so that the check and the write are one step
-/// (DB-31 (5)). A name that now stands for another id is refused with
+/// [`put`] for a review: each name that the review noted by id, of a rule and
+/// of a rule that ends, is resolved once, and the id it resolves to is
+/// compared with the noted one and is the one written, so that the check and
+/// the write are one step (DB-31 (5)). A name that now stands for another id is refused with
 /// `review.object_changed` and nothing is written.
 pub async fn put_noting(
     app: &Arc<App>,

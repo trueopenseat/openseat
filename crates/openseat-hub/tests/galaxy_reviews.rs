@@ -354,6 +354,15 @@ async fn a_review_of_a_member_makes_nothing_after_a_change() {
     refused_as_changed(&hub, &review, "analytics", what).await;
     assert_eq!(role_of(&hub, "pub-plain").await, None);
 
+    let what = "the role that ends holds more";
+    member_changed(&hub, "pub-plain", Some("reader")).await;
+    let review = hub.prepared("gown", STALE, user("pub-plain", None)).await;
+    let less = json!({"permissions": ["galaxy.open"]});
+    changed(&hub, "PATCH", reader, Some(less)).await;
+    refused_as_changed(&hub, &review, "analytics", what).await;
+    assert_eq!(role_of(&hub, "pub-plain").await.as_deref(), Some("reader"));
+    member_changed(&hub, "pub-plain", None).await;
+
     let what = "another role has the name";
     let review = hub.prepared("gown", STALE, to_reader()).await;
     changed(&hub, "DELETE", reader, None).await;
@@ -514,6 +523,18 @@ async fn the_bounds_of_a_galaxy_change_by_a_review() {
     let now = hub.get("adm", ANALYTICS).await.json();
     assert_eq!(now["bounds"]["max_spaces"], 0, "{now}");
     assert_eq!(now["bounds"]["volume_quota"], 1u64 << 30, "{now}");
+
+    // Another galaxy under the name, at the same revision.
+    let mut of_finance = bounds(json!({"max_spaces": 7}));
+    of_finance["changes"][0]["galaxy"] = json!("finance");
+    let finance = "/api/v1/galaxies/finance";
+    let was = hub.get("adm", finance).await.json();
+    let review = hub.prepared("adm", MINUTE, of_finance).await;
+    changed(&hub, "DELETE", finance, None).await;
+    hub.galaxy("finance", "adm2").await;
+    let now = hub.get("adm", finance).await.json();
+    assert_eq!(now["revision"], was["revision"]);
+    refused_as_changed(&hub, &review, "finance", "another galaxy").await;
 }
 
 /// A space of an account moves into a galaxy.
@@ -568,6 +589,17 @@ async fn a_space_moves_into_a_galaxy_by_a_review() {
     hub.agreed(&review, "desk").await;
     let board = stored(&hub, "board").await;
     assert_eq!(stored(&hub, "desk").await.owner, board.owner);
+
+    // Another space under the name, at the same revision.
+    space(&hub, "gpub", own, "vase").await;
+    let was = stored(&hub, "vase").await;
+    let review = hub.prepared("gpub", STALE, moves("vase", here())).await;
+    changed(&hub, "DELETE", "/api/v1/spaces/vase", None).await;
+    space(&hub, "gpub", own, "vase").await;
+    let now = stored(&hub, "vase").await;
+    assert_eq!(now.revision, was.revision);
+    refused_as_changed(&hub, &review, "vase", "another space").await;
+    assert_eq!(stored(&hub, "vase").await.owner, now.owner);
 
     // Another galaxy under the name.
     let to_finance = moves("shelf", json!({"galaxy": "finance"}));
