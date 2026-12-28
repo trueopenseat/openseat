@@ -3083,7 +3083,7 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
 /// events of a volume come from a backend that fails or from the time that
 /// passes: these are stored with the details that the Hub gives them.
 fn cause_events(hub: &PlainHub, gown: &str, gadm: &str, lone: &str) {
-    use openseat_store::repo::{EventRepo, GalaxyRepo, SpaceRepo, VolumeRepo};
+    use openseat_store::repo::{BackendRepo, EventRepo, GalaxyRepo, SpaceRepo, VolumeRepo};
     use openseat_types::event::Event;
     hub.recover();
     let admin = hub.admin.as_str();
