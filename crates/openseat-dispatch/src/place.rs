@@ -646,6 +646,10 @@ impl Dispatcher {
     /// the oldest first; one that gets none is stopped, and the event
     /// `space.over_limit` says so. Nothing is added except by a claim.
     ///
+    /// Nothing is compared while a backend has not listed its instances or
+    /// instances wait for the spec of their space: a place of theirs would
+    /// be taken off, and another node would hold the space for empty.
+    ///
     /// An error when the `Placement` did not answer: nothing was
     /// changed, and the next comparison does the work.
     pub async fn compare_places(&self) -> Result<PlacesCompared> {
@@ -654,6 +658,12 @@ impl Dispatcher {
             return Ok(report);
         };
         let ctx = &*self.ctx;
+        if ctx.adopting.load(std::sync::atomic::Ordering::SeqCst) > 0
+            || !self.held_backends().is_empty()
+            || self.keeps_unread(|_| true)
+        {
+            return Ok(report);
+        }
         // No call is half applied while this is held.
         let _alone = Arc::clone(&ctx.place_ops).write_owned().await;
         let spaces: Vec<Arc<Shared>> = self.all_spaces();

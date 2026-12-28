@@ -5,6 +5,7 @@
 mod common;
 
 use common::*;
+use openseat_deploy::janitor::{Janitor, MemberView, Times};
 use openseat_deploy::volumes::LEASE;
 use openseat_deploy::{DeployConfig, NewMount, NewVolume, VolumeChange};
 use openseat_dispatch::{Acquired, InstanceState, Request};
@@ -16,7 +17,7 @@ use openseat_store::model::{
     Volume,
 };
 use openseat_store::repo::{
-    BackendRepo, DeploymentRepo, GalaxyRepo, LeaseRepo, PlacementRepo, VolumeRepo,
+    BackendRepo, DeploymentRepo, GalaxyRepo, LeaseRepo, MemberRepo, PlacementRepo, VolumeRepo,
 };
 use openseat_store::testing_postgres::StoreAt;
 use openseat_types::api::galaxies::{QuotaMethod, VolumeState};
@@ -202,6 +203,13 @@ fn full() -> VolumeUse {
         files: 3,
         unshared: 1,
         unshared_paths: vec!["secret".into()],
+    }
+}
+
+fn holding(bytes: u64) -> VolumeUse {
+    VolumeUse {
+        bytes,
+        ..VolumeUse::default()
     }
 }
 
@@ -553,7 +561,7 @@ async fn a_volume_that_cannot_be_made_is_refused_with_its_reason() {
     refused(
         make(good).await,
         ErrorCode::VolumeUnsupported,
-        "no directory",
+        "ask an administrator",
     );
     assert_eq!(hub.store.volumes_of(galaxy).await.unwrap().len(), 1);
     assert_eq!(hub.events.kinds("volume.create"), ["volume.created"]);
@@ -571,7 +579,7 @@ async fn a_quota_refused_at_the_creation_is_measured() {
             .create_volume(new_volume(galaxy, "raw"), hub.user)
             .await,
         ErrorCode::VolumeQuotaUnavailable,
-        "no project quotas",
+        "ask an administrator",
     );
     let quotas: Vec<bool> = hub
         .fake
@@ -1156,6 +1164,7 @@ async fn over_quota_is_seen_and_said() {
         .unwrap();
     assert_eq!(now.state, VolumeState::Ready);
 
+    hub.clock.advance(2 * MINUTE);
     // Busy says nothing of the volume; a measure that fails says that it
     // may hold more.
     hub.fake.busy_volume("measure_volume", 1);
@@ -1872,7 +1881,7 @@ async fn a_call_that_hangs_does_not_stop_the_look() {
         async move {
             let looking = tokio::spawn(async move { deployer.tick_volumes().await });
             hub.until(what, || async {
-                hub.clock.advance(MINUTE);
+                hub.clock.advance(Duration::from_secs(10));
                 looking.is_finished()
             })
             .await;
@@ -2157,6 +2166,12 @@ async fn after_a_copy_the_places_of_now_hold_no_volume() {
     unmount(&hub, raw.id, sales.id).await;
     hub.on_the_database("UPDATE space_placement SET wanted = 0")
         .await;
+    // What a copy makes of the rows it takes along.
+    let (max, now) = (i64::MAX, hub.now());
+    hub.on_the_database(&format!(
+        "UPDATE volume_former_users SET wanted = {max}, ended_at = {now}"
+    ))
+    .await;
     if !one_node {
         join_member_as(&hub.store.inner, "node-2", "node-2", false).await;
         placed(&hub, sales.id).await;
@@ -2239,4 +2254,784 @@ async fn a_reader_of_now_holds_no_writer_back() {
     .await;
     assert_eq!(mounts(&hub, &ready(&hub, sales.id)).len(), 1);
     mounted_by(&hub, &hub, raw.id, load.id).await.unwrap();
+}
+
+/// The member `id` of the name `name`, in the place of `earlier` when its
+/// process stopped a moment ago.
+async fn rejoined(hub: &Hub, id: &str, name: &str, earlier: Option<&str>) {
+    use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, Release};
+    let member = NewMember {
+        id: NodeId(id.to_owned()),
+        name: name.to_owned(),
+        release: Release {
+            text: "test".to_owned(),
+            serial: openseat_types::release::SERIAL,
+        },
+        platform: "test".to_owned(),
+        fingerprints: Default::default(),
+        host: HostMark {
+            boot_id: "test".to_owned(),
+            lock_dev: 0,
+            lock_ino: 0,
+            pid: std::process::id(),
+            process_started: 0,
+        },
+        proof: "test".to_owned(),
+    };
+    let rule = JoinRule {
+        node_timeout: Duration::from_secs(30),
+        succeeds: earlier.map(|id| NodeId(id.to_owned())),
+    };
+    let joined = hub.store.join_member(&member, &rule).await.unwrap();
+    assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+    let now = hub.now();
+    hub.on_the_database(&format!(
+        "UPDATE nodes SET state = 'active', created_at = {now} WHERE id = '{id}'"
+    ))
+    .await;
+    // The database's clock is not the one of the tests.
+    hub.on_the_database(&format!(
+        "UPDATE nodes SET created_at = {now} - 1 WHERE created_at >= {now} AND id <> '{id}'"
+    ))
+    .await;
+}
+
+/// The Hub of the member `id`.
+fn as_member(hub: &Hub, id: &str) -> Hub {
+    let mut config = config();
+    config.node_id = id.into();
+    config.one_member = false;
+    let next = Hub::on(hub.host.clone(), config);
+    next.deployer.number_specs();
+    next
+}
+
+/// Everything of the member `node-2` in the store is over, as after its
+/// cleaning; it ended as `why` a moment ago.
+async fn ended(hub: &Hub, state: &str, why: &str) {
+    let now = hub.now();
+    hub.on_the_database("DELETE FROM placement_entries").await;
+    hub.on_the_database(&format!(
+        "UPDATE nodes SET state = '{state}', ended_why = '{why}', ended_at = {now}, \
+         created_at = {now} - 1000, cleaned_at = {now} WHERE id = 'node-2'"
+    ))
+    .await;
+}
+
+async fn stopped(hub: &Hub, on: &Hub, space: SpaceId, instance: &InstanceId) {
+    on.dispatcher.stop_instance(space, instance).unwrap();
+    hub.until("the instance to stop", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        let status = on.dispatcher.status(space).unwrap();
+        status.instances.iter().all(|i| i.state.is_terminal())
+    })
+    .await;
+}
+
+/// A restart of a node: its new process adopts the instance of before
+/// without a place, and only it knows that the instance still drains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_restarted_is_waited_for() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    if hub.postgres_only("a_node_that_restarted_is_waited_for") {
+        return;
+    }
+    hub.deployer.number_specs();
+    let sales = service(&hub, galaxy, "sales").await;
+    let load = job(&hub, galaxy, "load").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    let old = ready(&hub, sales.id);
+    let me = hub.deployer.node_id();
+    let claim = PlaceClaim {
+        node: NodeId(me.clone()),
+        space: sales.id,
+        version: hub.reload(sales.id).await.active_version_id.unwrap(),
+        wanted: hub.store.make_place(sales.id).await.unwrap(),
+        limits: PlaceLimits {
+            min: 0,
+            max: 5,
+            one: false,
+        },
+        reason: ClaimReason::Demand,
+        user: None,
+        short_for_ms: 0,
+    };
+    assert_eq!(hub.store.claim_place(&claim).await.unwrap(), Claimed::Yes);
+    // The process ends before it has replaced the instance.
+    ended_in_the_store(&hub, raw.id, sales.id).await;
+    let two = other_node(&hub, config()).await;
+    two.deployer.number_specs();
+    rejoined(&hub, "node-1b", "node-1", Some(&me)).await;
+    let next = as_member(&hub, "node-1b");
+    let specs = next.deployer.wanted_specs().await.unwrap();
+    let adopted = next.dispatcher.adopt(specs.wanted).await.unwrap();
+    assert_eq!(adopted.draining, std::slice::from_ref(&old));
+    // The comparison of the places: the instance has none.
+    let node = NodeId("node-1b".into());
+    hub.store.set_own_entries(&node, &[]).await.unwrap();
+    refused(
+        mounted_by(&hub, &two, raw.id, load.id).await,
+        ErrorCode::VolumeWriterTaken,
+        "`node-1`",
+    );
+    refused(
+        mounted_by(&hub, &next, raw.id, load.id).await,
+        ErrorCode::VolumeWriterTaken,
+        "instances of space `sales`",
+    );
+    stopped(&hub, &next, sales.id, &old).await;
+    refused(
+        mounted_by(&hub, &two, raw.id, load.id).await,
+        ErrorCode::VolumeWriterTaken,
+        "`node-1`",
+    );
+    // The node itself knows.
+    mounted_by(&hub, &next, raw.id, load.id).await.unwrap();
+}
+
+/// A node that comes back just before its hour is over drains its
+/// instances from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_comes_back_late_has_its_own_hour() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    if hub.postgres_only("a_node_that_comes_back_late_has_its_own_hour") {
+        return;
+    }
+    hub.deployer.number_specs();
+    join_member_as(&hub.store.inner, "node-2", "node-2", false).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let load = job(&hub, galaxy, "load").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    unmount(&hub, raw.id, sales.id).await;
+    ended(&hub, "gone", "silent").await;
+    hub.clock.advance(50 * MINUTE);
+    rejoined(&hub, "node-2b", "node-2", None).await;
+    // A node that was never there before has nothing of before.
+    rejoined(&hub, "node-3", "node-3", None).await;
+    hub.clock.advance(59 * MINUTE);
+    refused(
+        mounted_by(&hub, &hub, raw.id, load.id).await,
+        ErrorCode::VolumeWriterTaken,
+        "`node-2`",
+    );
+    hub.clock.advance(2 * MINUTE);
+    rejoined(&hub, "node-4", "node-4", None).await;
+    mounted_by(&hub, &hub, raw.id, load.id).await.unwrap();
+}
+
+/// A node that stopped and left its instances running is waited for until
+/// it has been back for an hour, and for a day at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_left_instances_running_is_waited_for() {
+    for comes_back in ["for good", "for a moment", "never"] {
+        let (hub, _, galaxy) = hub_with(config()).await;
+        if hub.postgres_only("a_node_that_left_instances_running_is_waited_for") {
+            return;
+        }
+        hub.deployer.number_specs();
+        join_member_as(&hub.store.inner, "node-2", "node-2", false).await;
+        let sales = service(&hub, galaxy, "sales").await;
+        let load = job(&hub, galaxy, "load").await;
+        let raw = volume(&hub, galaxy, "raw").await;
+        mount(&hub, raw.id, sales.id, false).await;
+        unmount(&hub, raw.id, sales.id).await;
+        ended(&hub, "left", "stopped_running").await;
+        hub.clock.advance(2 * 60 * MINUTE);
+        let waits = || async {
+            refused(
+                mounted_by(&hub, &hub, raw.id, load.id).await,
+                ErrorCode::VolumeWriterTaken,
+                "`node-2`",
+            );
+        };
+        waits().await;
+        if comes_back == "for a moment" {
+            rejoined(&hub, "node-2b", "node-2", None).await;
+            hub.clock.advance(10 * MINUTE);
+            let now = hub.now();
+            hub.on_the_database(&format!(
+                "UPDATE nodes SET state = 'left', ended_why = 'stopped', ended_at = {now} \
+                 WHERE id = 'node-2b'"
+            ))
+            .await;
+            hub.clock.advance(DAY - 131 * MINUTE);
+            waits().await;
+            hub.clock.advance(2 * MINUTE);
+        } else if comes_back == "for good" {
+            rejoined(&hub, "node-2b", "node-2", None).await;
+            hub.clock.advance(59 * MINUTE);
+            waits().await;
+            hub.clock.advance(2 * MINUTE);
+        } else {
+            hub.clock.advance(DAY - 121 * MINUTE);
+            waits().await;
+            hub.clock.advance(2 * MINUTE);
+        }
+        mounted_by(&hub, &hub, raw.id, load.id).await.unwrap();
+    }
+}
+
+/// After a start this node does not know what it runs until its backend has
+/// listed the instances and each has a spec.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instances_that_are_held_hold_their_volume() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let load = job(&hub, galaxy, "load").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    let old = ready(&hub, sales.id);
+    ended_in_the_store(&hub, raw.id, sales.id).await;
+    let waits = |on: &Hub| {
+        let (on, hub) = (on.deployer.clone(), &hub);
+        async move {
+            let new = asked(hub, raw.id, load.id, false).await;
+            refused(
+                on.mount(new, hub.user).await.map(|_| ()),
+                ErrorCode::VolumeWriterTaken,
+                "space `sales`",
+            );
+        }
+    };
+    // The spec of the space cannot be read.
+    let next = Hub::on(hub.host.clone(), config());
+    let report = next.dispatcher.adopt_with(Vec::new(), vec![sales.id]).await;
+    assert_eq!(report.unwrap().kept, std::slice::from_ref(&old));
+    waits(&next).await;
+    // The backend does not answer.
+    let next = Hub::on(hub.host.clone(), config());
+    let specs = next.deployer.wanted_specs().await.unwrap();
+    hub.fake
+        .fail_list(Some(Error::new(ErrorCode::StorageNoSpace, "no answer")));
+    let report = next.dispatcher.adopt(specs.wanted).await.unwrap();
+    assert_eq!(report.held.len(), 1);
+    waits(&next).await;
+    hub.fake.fail_list(None);
+    let report = next.dispatcher.adopt_held().await;
+    assert_eq!(report.draining, std::slice::from_ref(&old));
+    waits(&next).await;
+    stopped(&hub, &next, sales.id, &old).await;
+    mounted_by(&hub, &next, raw.id, load.id).await.unwrap();
+}
+
+struct Judge(NodeId);
+
+impl MemberView for Judge {
+    fn id(&self) -> NodeId {
+        self.0.clone()
+    }
+    fn beats_on_time(&self, _: i64) -> bool {
+        true
+    }
+    fn can_work(&self) -> bool {
+        true
+    }
+}
+
+/// The janitor declares a node gone, and cleans after it, while its places
+/// are being read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_declared_gone_during_the_question_is_seen() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    if hub.postgres_only("a_node_declared_gone_during_the_question_is_seen") {
+        return;
+    }
+    hub.deployer.number_specs();
+    join_member_as(&hub.store.inner, "node-2", "node-2", false).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let load = job(&hub, galaxy, "load").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    placed(&hub, sales.id).await;
+    unmount(&hub, raw.id, sales.id).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+
+    hub.store.hold("entries_of", 1);
+    let new = asked(&hub, raw.id, load.id, false).await;
+    let (deployer, user) = (hub.deployer.clone(), hub.user);
+    let asking = tokio::spawn(async move { deployer.mount(new, user).await.map(|_| ()) });
+    hub.until("the question", || async {
+        hub.store.held("entries_of") == 1
+    })
+    .await;
+    let view: std::sync::Arc<dyn MemberView> =
+        std::sync::Arc::new(Judge(NodeId(hub.deployer.node_id())));
+    let times = Times {
+        node_timeout: Duration::from_millis(1500),
+        run_grace: Duration::from_secs(120),
+    };
+    let mut janitor = Janitor::with_clock(
+        &hub.deployer,
+        &view,
+        times,
+        std::sync::Arc::new(|| Duration::from_secs(10_000)),
+    );
+    let report = janitor.pass().await;
+    assert_eq!(report.cleaned.len(), 1, "{report:?}");
+    hub.store.let_go("entries_of");
+    refused(
+        asking.await.unwrap(),
+        ErrorCode::VolumeWriterTaken,
+        "`node-2`",
+    );
+    assert_eq!(former(&hub, raw.id).await, 1);
+}
+
+/// The space mounted the volume again and gave it up again while it was
+/// being asked about: what was found is of the mount of before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_end_during_the_question_is_seen() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let load = job(&hub, galaxy, "load").await;
+    let next = job(&hub, galaxy, "next").await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, load.id, false).await;
+    ended_in_the_store(&hub, raw.id, load.id).await;
+    hub.store.hold("forget_former_user", 1);
+    let new = asked(&hub, raw.id, next.id, false).await;
+    let (deployer, user) = (hub.deployer.clone(), hub.user);
+    let asking = tokio::spawn(async move { deployer.mount(new, user).await.map(|_| ()) });
+    hub.until("the question", || async {
+        hub.store.held("forget_former_user") == 1
+    })
+    .await;
+    hub.clock.advance(MINUTE);
+    mount(&hub, raw.id, load.id, false).await;
+    ended_in_the_store(&hub, raw.id, load.id).await;
+    hub.store.let_go("forget_former_user");
+    refused(
+        asking.await.unwrap(),
+        ErrorCode::VolumeWriterTaken,
+        "space `load`",
+    );
+    assert_eq!(former(&hub, raw.id).await, 1);
+    // Asked again, nothing is left.
+    mounted_by(&hub, &hub, raw.id, next.id).await.unwrap();
+}
+
+/// Another node ended the mount while this one deployed: the version has
+/// the spec without the volume already, and the user's instance of before
+/// has the volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_own_instance_goes_after_an_unmount_during_a_deployment() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let ada = hub.user("ada").await;
+    let sales = hub.space("sales").await;
+    let project = project("sales", "[session]\nidentity = \"start\"\n");
+    hub.deploy(sales.id, &fastapi_files(&project, MAIN_PY))
+        .await;
+    hub.give(sales.id, galaxy).await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    mount(&hub, raw.id, sales.id, false).await;
+    let dispatcher = hub.dispatcher.clone();
+    let session = tokio::spawn(async move {
+        let request = Request {
+            user: Some(ada),
+            user_name: Some("ada".to_owned()),
+            websocket: true,
+            ..Request::held()
+        };
+        dispatcher.acquire(sales.id, request).await
+    });
+    hub.until("the user's instance", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        session.is_finished()
+    })
+    .await;
+    let Acquired::Granted(open) = session.await.unwrap() else {
+        panic!("no session");
+    };
+    let old = open.instance().instance_id.clone();
+    hub.backend.hold_prepare(true);
+    let changed = format!("{UV_LOCK}\n# another\n");
+    let files = [
+        ("openseat.toml", project.as_str()),
+        ("main.py", MAIN_PY),
+        ("uv.lock", changed.as_str()),
+    ];
+    let begun = hub.begin(sales.id, &files).await;
+    ended_in_the_store(&hub, raw.id, sales.id).await;
+    hub.backend.hold_prepare(false);
+    hub.finish_as_time_passes(begun.id).await;
+    assert!(!hub.stops().contains(&old), "the session is open");
+    hub.deployer.respec(sales.id).await;
+    hub.until("the instance to stop", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        hub.stops().contains(&old)
+    })
+    .await;
+    drop(open);
+}
+
+/// A look ends in time to look for removals again, and the volumes that kept
+/// it waiting are last in the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_does_not_wait_for_every_call_that_hangs() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let mut all = Vec::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        all.push(volume(&hub, galaxy, name).await);
+    }
+    all.sort_by_key(|v| v.id);
+    for held in &all[..4] {
+        hub.backend.hold_volume(held.id, true);
+    }
+    let deployer = hub.deployer.clone();
+    let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+    let begun = hub.now();
+    hub.until("the look to end", || async {
+        hub.clock.advance(Duration::from_secs(10));
+        looking.is_finished()
+    })
+    .await;
+    let report = looking.await.unwrap();
+    assert_eq!((report.errors.len(), report.measured), (3, 0), "{report:?}");
+    assert!(hub.now() - begun < 40 * 60_000, "it took too long");
+    // The calls end without an answer, and the next ones hang as well.
+    let why = Error::new(ErrorCode::VolumeUnsupported, "it does not answer");
+    hub.fake.set_volume_error("measure_volume", Some(why));
+    for held in &all[..4] {
+        hub.backend.hold_volume(held.id, false);
+    }
+    hub.until("the calls to end", || async {
+        let calls = hub.fake.calls();
+        let ended = calls
+            .iter()
+            .filter(|c| matches!(c, Call::MeasureVolume { .. }));
+        ended.count() == 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hub.fake.set_volume_error("measure_volume", None);
+    for held in &all[..3] {
+        hub.backend.hold_volume(held.id, true);
+    }
+    // The ones that nothing kept waiting are first now.
+    let deployer = hub.deployer.clone();
+    let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+    hub.until("the next look to end", || async {
+        hub.clock.advance(Duration::from_secs(10));
+        looking.is_finished()
+    })
+    .await;
+    let report = looking.await.unwrap();
+    assert_eq!((report.errors.len(), report.measured), (3, 2), "{report:?}");
+    for held in &all[..3] {
+        assert_eq!(hub.backend.volume_calls(held.id), 2);
+        hub.backend.hold_volume(held.id, false);
+    }
+}
+
+/// A removal that becomes due while volumes are measured does not wait for
+/// all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_comes_between_the_measures() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let mut all = Vec::new();
+    for name in ["a", "b", "c"] {
+        all.push(volume(&hub, galaxy, name).await);
+    }
+    all.sort_by_key(|v| v.id);
+    let [first, second, due] = &all[..] else {
+        panic!("three volumes");
+    };
+    for held in [first, second] {
+        hub.backend.hold_volume(held.id, true);
+    }
+    let deployer = hub.deployer.clone();
+    let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+    hub.until("the first measure", || async {
+        hub.backend.volume_calls(first.id) == 1
+    })
+    .await;
+    let is = row(&hub, due.id).await.unwrap();
+    let now = hub.now();
+    hub.store
+        .delete_volume(due.id, is.revision, now, now)
+        .await
+        .unwrap();
+    hub.backend.hold_volume(first.id, false);
+    hub.until("the removal", || async {
+        row(&hub, due.id).await.is_none()
+    })
+    .await;
+    hub.backend.hold_volume(second.id, false);
+    let report = looking.await.unwrap();
+    assert_eq!((report.removed, report.measured), (1, 2), "{report:?}");
+}
+
+/// A former mount that cannot be asked about keeps no other one waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_former_mount_that_fails_does_not_stop_the_rest() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let load = job(&hub, galaxy, "load").await;
+    let mut volumes = Vec::new();
+    for name in ["a", "b", "c"] {
+        let raw = volume(&hub, galaxy, name).await;
+        mount(&hub, raw.id, load.id, false).await;
+        ended_in_the_store(&hub, raw.id, load.id).await;
+        volumes.push(raw);
+    }
+    hub.store.arm("entries_of", 1);
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert_eq!(hub.store.former_users(None).await.unwrap().len(), 1);
+}
+
+/// Why a backend has no volumes or quotas can name directories of the host.
+/// Who makes a volume is told whom to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backends_reason_stays_with_the_administrator() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    let secret = "/a/secret/directory is not there";
+    let told = |answer: Error, code| {
+        assert_eq!(answer.code, code);
+        assert!(!answer.message.contains("secret"), "{}", answer.message);
+        for part in ["administrator", "`openseat-hub check`"] {
+            assert!(answer.message.contains(part), "{}", answer.message);
+        }
+    };
+    let make = || async {
+        let new = new_volume(galaxy, "next");
+        hub.deployer.create_volume(new, hub.user).await.unwrap_err()
+    };
+    for (volumes, code) in [
+        (false, ErrorCode::VolumeUnsupported),
+        (true, ErrorCode::VolumeQuotaUnavailable),
+    ] {
+        hub.fake.set_volume_support(VolumeSupport {
+            volumes,
+            hard_quota: false,
+            reason: Some(secret.to_owned()),
+        });
+        told(make().await, code);
+    }
+    // The backend finds out only when it is asked for the work.
+    hub.fake.set_volume_support(VolumeSupport {
+        volumes: true,
+        hard_quota: true,
+        reason: None,
+    });
+    for code in [
+        ErrorCode::VolumeUnsupported,
+        ErrorCode::VolumeQuotaUnavailable,
+    ] {
+        let why = Error::new(code, secret);
+        hub.fake
+            .set_volume_error("create_volume", Some(why.clone()));
+        told(make().await, code);
+        let said = hub.events.last("volume.create_failed").unwrap();
+        assert!(!said.detail.to_string().contains("secret"), "{said:?}");
+        hub.fake.set_volume_error("measure_volume", Some(why));
+        let answer = hub.deployer.measure_volume(raw.id).await;
+        told(answer.unwrap_err(), code);
+        hub.clock.advance(2 * MINUTE);
+    }
+    let why = Error::new(ErrorCode::VolumeUnsupported, secret);
+    hub.fake.set_volume_error("resize_volume", Some(why));
+    let change = VolumeChange {
+        quota: Some(20 * MIB),
+        ..VolumeChange::default()
+    };
+    let revision = row(&hub, raw.id).await.unwrap().revision;
+    let (_, warnings) = hub
+        .deployer
+        .resize_volume(raw.id, revision, change, hub.user)
+        .await
+        .unwrap();
+    assert!(warnings[0].contains("administrator"), "{warnings:?}");
+    assert!(!warnings[0].contains("secret"), "{warnings:?}");
+}
+
+/// A file system that does not answer says nothing of what a volume holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_measure_that_nobody_could_make_changes_nothing() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(MIB));
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    let before = row(&hub, raw.id).await.unwrap();
+    let why = Error::new(ErrorCode::VolumeUnsupported, "it does not answer");
+    hub.fake.set_volume_error("measure_volume", Some(why));
+    hub.clock.advance(DAY);
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!((report.errors.len(), report.measured), (1, 0), "{report:?}");
+    assert_eq!(row(&hub, raw.id).await.unwrap(), before);
+    // It is looked at again as soon as it answers.
+    hub.fake.set_volume_error("measure_volume", None);
+    assert_eq!(hub.deployer.tick_volumes().await.measured, 1);
+}
+
+/// On some backends one walk through a volume runs at a time: a removal that
+/// had to give way is tried again while the look goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_was_busy_is_tried_again_soon() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let due = volume(&hub, galaxy, "due").await;
+    let other = volume(&hub, galaxy, "other").await;
+    let now = hub.now();
+    hub.store
+        .delete_volume(due.id, due.revision, now, now)
+        .await
+        .unwrap();
+    hub.fake.busy_volume("remove_volume", 1);
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!((report.removed, report.measured), (1, 1), "{report:?}");
+    // With nothing else to do it waits for the next look.
+    let now = hub.now();
+    let other = row(&hub, other.id).await.unwrap();
+    hub.store
+        .delete_volume(other.id, other.revision, now, now)
+        .await
+        .unwrap();
+    hub.fake.busy_volume("remove_volume", 1);
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!((report.removed, report.waiting.len()), (0, 1));
+    assert_eq!(hub.deployer.tick_volumes().await.removed, 1);
+}
+
+/// Somebody who changes a volume again and again has it walked through once,
+/// and what was found is held against each quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_is_not_measured_again_and_again() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(15 * MIB));
+    let walks = || {
+        let calls = hub.fake.calls();
+        let walks = calls
+            .iter()
+            .filter(|c| matches!(c, Call::MeasureVolume { .. }));
+        walks.count()
+    };
+    let resize = |quota: u64| {
+        let (hub, id) = (&hub, raw.id);
+        async move {
+            let change = VolumeChange {
+                quota: Some(quota * MIB),
+                ..VolumeChange::default()
+            };
+            let revision = row(hub, id).await.unwrap().revision;
+            let resized = hub.deployer.resize_volume(id, revision, change, hub.user);
+            resized.await.unwrap().0.state
+        }
+    };
+    assert_eq!(resize(20).await, VolumeState::Ready);
+    assert_eq!(resize(12).await, VolumeState::OverQuota);
+    assert_eq!(resize(21).await, VolumeState::Ready);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(walks(), 1);
+    // After a while it is worth another look.
+    hub.clock.advance(2 * MINUTE);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(walks(), 2);
+
+    // While one is going none is begun beside it.
+    hub.clock.advance(2 * MINUTE);
+    hub.backend.hold_volume(raw.id, true);
+    let calls = hub.backend.volume_calls(raw.id);
+    let deployer = hub.deployer.clone();
+    let first = tokio::spawn(async move { deployer.measure_volume(raw.id).await });
+    hub.until("the measure", || async {
+        hub.backend.volume_calls(raw.id) == calls + 1
+    })
+    .await;
+    let second = hub.deployer.measure_volume(raw.id);
+    let second = tokio::time::timeout(Duration::from_secs(10), second).await;
+    refused(
+        second.expect("a second walk was begun"),
+        ErrorCode::DeployInProgress,
+        "is being measured",
+    );
+    // It took five minutes: that long it stands.
+    for _ in 0..5 {
+        hub.clock.advance(MINUTE);
+    }
+    hub.backend.hold_volume(raw.id, false);
+    first.await.unwrap().unwrap();
+    hub.clock.advance(4 * MINUTE);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(hub.backend.volume_calls(raw.id), calls + 1);
+    hub.clock.advance(2 * MINUTE);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(hub.backend.volume_calls(raw.id), calls + 2);
+}
+
+/// A removal may have to wait for its turn on the backend and then walk
+/// twice: a regular one is not taken for one that hangs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_removal_is_waited_for() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let remove = |name: &'static str, minutes: u32| {
+        let hub = &hub;
+        async move {
+            let due = volume(hub, galaxy, name).await;
+            let now = hub.now();
+            hub.store
+                .delete_volume(due.id, due.revision, now, now)
+                .await
+                .unwrap();
+            hub.backend.hold_volume(due.id, true);
+            let deployer = hub.deployer.clone();
+            let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+            hub.until("the removal", || async {
+                hub.backend.volume_calls(due.id) == 1
+            })
+            .await;
+            for _ in 0..minutes * 6 {
+                hub.clock.advance(Duration::from_secs(10));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            hub.backend.hold_volume(due.id, false);
+            looking.await.unwrap()
+        }
+    };
+    let report = remove("long", 16).await;
+    assert_eq!((report.removed, report.errors.len()), (1, 0), "{report:?}");
+    let report = remove("hangs", 21).await;
+    assert_eq!((report.removed, report.errors.len()), (0, 1), "{report:?}");
+}
+
+/// Volumes that each take long, and none that hangs: the look ends all the
+/// same, and the next one goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_ends_after_its_time() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let mut all = Vec::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        all.push(volume(&hub, galaxy, name).await);
+    }
+    all.sort_by_key(|v| v.id);
+    for held in &all[..4] {
+        hub.backend.hold_volume(held.id, true);
+    }
+    let deployer = hub.deployer.clone();
+    let looking = tokio::spawn(async move { deployer.tick_volumes().await });
+    for held in &all[..4] {
+        hub.until("the measure", || async {
+            hub.backend.volume_calls(held.id) == 1
+        })
+        .await;
+        hub.clock.advance(9 * MINUTE);
+        hub.backend.hold_volume(held.id, false);
+    }
+    let report = looking.await.unwrap();
+    assert_eq!((report.errors.len(), report.measured), (0, 4), "{report:?}");
+    // It begins with the one that had no turn, though others are due again.
+    hub.deployer.tick_volumes().await;
+    let measured = |c: &Call| match c {
+        Call::MeasureVolume { volume } => Some(*volume),
+        _ => None,
+    };
+    let order: Vec<_> = hub.fake.calls().iter().filter_map(measured).collect();
+    assert_eq!(order[4], all[4].id);
 }

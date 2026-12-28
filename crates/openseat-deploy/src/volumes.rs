@@ -58,24 +58,47 @@ const CREATION_LEFT: Duration = Duration::from_secs(20 * 60);
 /// measure goes on after it.
 const MEASURE_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a measure is good enough for whoever asks next, and at least as
+/// long as it took: a volume of very many files that somebody changes again
+/// and again keeps its backend busy for half of the time at most.
+const MEASURE_KEPT: Duration = Duration::from_secs(60);
+
 /// How far the clocks of two nodes may differ where the time that one wrote
 /// is compared with the time that the other wrote.
 const CLOCKS_APART: Duration = Duration::from_secs(60);
 
 /// How long the former mount of a space counts when the store cannot tell
 /// whether its units are gone: the space was deleted, with the places of its
-/// instances, or a node was declared gone, whose places are not counted any
-/// more. Such a node compares what it runs with its places every 60 seconds
-/// once it reaches the database, and an instance without a place drains for
-/// at most the space's `drain_timeout`, 30 minutes unless the space says
-/// another. Both, and as much again. A longer `drain_timeout`, and a node
-/// that stays cut off for longer, are not waited for: the second writer
-/// would have to wait for ever.
+/// instances; a node was declared gone, whose places are not counted any
+/// more; or a node came back and ends instances that have no place. A node
+/// compares what it runs with its places every 60 seconds, and an instance
+/// without a place drains for at most the space's `drain_timeout`, 30
+/// minutes unless the space says another. Both, and as much again. A longer
+/// `drain_timeout`, and a node that stays cut off for longer, are not waited
+/// for: the second writer would have to wait for ever.
 pub const FORMER_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// How long a former mount counts for a node that stopped and left its
+/// instances running, when it does not come back. After that it is for the
+/// administrator to have switched the host off.
+pub const LEFT_RUNNING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a look begins work on further volumes: enough for a removal and
+/// a measure that both hang, and one volume more.
+const LOOK_LIMIT: Duration = Duration::from_secs(35 * 60);
+
+/// A look ends after so many volumes that kept it waiting for as long as
+/// they may.
+const HANGING_AT_MOST: usize = 3;
 
 /// How long a look works on one volume before it goes on with the next. The
 /// work goes on without it.
 const VOLUME_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// The same for a volume that is to be removed. On some backends a removal
+/// waits up to 330 seconds for its turn and may walk through the volume
+/// twice, for 300 seconds each: that is no backend that hangs.
+const REMOVAL_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// How long a hard quota that this process has set counts as set. Another
 /// node may have set another one meanwhile.
@@ -173,6 +196,13 @@ pub(crate) struct Known {
     quotas: Mutex<HashMap<VolumeId, SetQuota>>,
     /// The volumes on which a task of a look works, which may outlast it.
     looking: Mutex<HashSet<VolumeId>>,
+    /// The volumes that kept a look waiting for as long as it may: the next
+    /// looks come to them last.
+    slow: Mutex<HashSet<VolumeId>>,
+    /// The volumes whose removal gave way to other work of the backend.
+    busy: Mutex<HashSet<VolumeId>>,
+    /// The last measure of each volume.
+    walks: Mutex<HashMap<VolumeId, Walk>>,
     /// The spaces whose mounts changed and whose units this node has not
     /// yet replaced, each with the number of its last change.
     changing: Mutex<HashMap<SpaceId, u64>>,
@@ -190,6 +220,26 @@ struct SetQuota {
     bytes: i64,
     revision: i64,
     at: Millis,
+}
+
+/// A measure of a volume, which walks through all of its files.
+enum Walk {
+    Going,
+    /// What it found, which is good enough until then.
+    Found(Result<VolumeUse>, Millis),
+}
+
+/// A walk in [`Known::walks`], which is forgotten when it is dropped
+/// without an end.
+struct Walking<'a>(&'a Known, VolumeId);
+
+impl Drop for Walking<'_> {
+    fn drop(&mut self) {
+        let mut walks = locked(&self.0.walks);
+        if matches!(walks.get(&self.1), Some(Walk::Going)) {
+            walks.remove(&self.1);
+        }
+    }
 }
 
 /// A mark in [`Known::looking`], taken out when dropped.
@@ -234,7 +284,7 @@ fn is_busy(error: &Error) -> bool {
 
 /// Whether the error says that nobody looked at the volume, so that it says
 /// nothing of the volume: this node may not work now, or its backend is not
-/// here or stopped.
+/// here or stopped, or the file system of the volumes does not answer.
 fn nobody_looked(error: &Error) -> bool {
     use openseat_exec::error::Error as Exec;
     matches!(
@@ -247,7 +297,30 @@ fn nobody_looked(error: &Error) -> bool {
             | ErrorCode::BackendMissing
             | ErrorCode::BackendUnknown
             | ErrorCode::BackendStopped
+            | ErrorCode::VolumeUnsupported
     )
+}
+
+/// What a person is told when a backend cannot keep volumes, or no quota.
+/// The backend's own words can name directories of the host: they are for
+/// the log, and for an administrator.
+fn to_a_person(backend: &str, error: Error) -> Error {
+    let what = match error.code {
+        ErrorCode::VolumeUnsupported => "keep volumes now",
+        ErrorCode::VolumeQuotaUnavailable => "keep a quota",
+        _ => return error,
+    };
+    tracing::warn!(backend, code = %error.code, "the backend cannot {what}: {}", error.message);
+    let mut said = format!(
+        "the backend `{backend}` cannot {what}; ask an administrator, who sees the reason in \
+         `openseat-hub check` and `openseat admin status`"
+    );
+    if error.code == ErrorCode::VolumeQuotaUnavailable {
+        said.push_str(
+            ", and can allow quotas that are only measured with `storage.measured_quotas = true`",
+        );
+    }
+    coded(error.code, said)
 }
 
 /// The number of bytes as the store holds it.
@@ -282,14 +355,56 @@ fn usable(volume: &Volume) -> Result<()> {
     Err(coded(code, format!("the volume `{}` {why}", volume.name)))
 }
 
-/// A member whose instances may run on although nothing counts them: it did
-/// not end them itself, and no process of its host took them over.
-fn may_run_on(member: &Member) -> bool {
-    matches!(member.state, MemberState::Gone | MemberState::Left)
-        && !matches!(
-            member.ended_why,
-            Some(EndedWhy::Succeeded | EndedWhy::Stopped)
-        )
+/// The member that may still run instances of which the store says nothing,
+/// why, and until when it is waited for: of several the one that is waited
+/// for longest. `me` is the member that asks, which knows what it runs.
+fn may_run_on<'a>(
+    members: &'a [Member],
+    me: &str,
+    now: Millis,
+) -> Option<(&'a Member, &'static str, Millis)> {
+    let after = |since: Millis, wait| since.saturating_add(millis(wait));
+    let found = members.iter().filter_map(|member| {
+        let of_its_name = || {
+            let others = members.iter().filter(|m| m.id != member.id);
+            others.filter(|m| m.name == member.name)
+        };
+        let (why, until) = match (member.state, member.ended_why) {
+            (MemberState::Gone, Some(EndedWhy::Succeeded))
+            | (MemberState::Left, Some(EndedWhy::Stopped)) => return None,
+            (MemberState::Gone, _) => (
+                "was declared gone",
+                after(member.ended_at.unwrap_or(now), FORMER_KEPT),
+            ),
+            (MemberState::Left, _) => {
+                let left = after(member.ended_at.unwrap_or(now), LEFT_RUNNING_KEPT);
+                // It came back, and was up for long enough.
+                let back = of_its_name()
+                    .filter(|later| later.created_at > member.created_at)
+                    .map(|later| (after(later.created_at, FORMER_KEPT), later.ended_at))
+                    .filter(|(known, ended)| ended.is_none_or(|ended| *known <= ended))
+                    .map(|(known, _)| known)
+                    .min();
+                (
+                    "stopped and left its instances running",
+                    back.map_or(left, |back| back.min(left)),
+                )
+            }
+            _ => {
+                if member.id.0 == me
+                    || !of_its_name().any(|earlier| earlier.created_at < member.created_at)
+                {
+                    return None;
+                }
+                (
+                    "started again and may still be ending instances of before",
+                    after(member.created_at, FORMER_KEPT),
+                )
+            }
+        };
+        (until > now).then_some((member, why, until))
+    });
+    found.max_by_key(|(_, _, until)| *until)
 }
 
 /// Whether the row of a volume says that another change came first.
@@ -315,11 +430,13 @@ fn over_quota(volume: &Volume, what: &str) -> Error {
 }
 
 /// The size in bytes of the file system that `dir` is on, or will be on
-/// when it is made, and whether it is NFS.
+/// when it is made, and whether it is NFS. It looks in the threads for
+/// volumes: a file system that does not answer takes none of those of the
+/// data directory.
 async fn file_system_of(dir: &Path) -> Result<(u64, bool)> {
     const NFS: i64 = 0x6969;
     let dir = dir.to_path_buf();
-    openseat_types::shared::files::call(move || {
+    openseat_types::shared::volumes::look(move || {
         let mut at = dir.as_path();
         loop {
             match rustix::fs::statvfs(at) {
@@ -336,11 +453,16 @@ async fn file_system_of(dir: &Path) -> Result<(u64, bool)> {
         }
     })
     .await
-    .map_err(|e| {
-        io_error(
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => coded(
+            ErrorCode::VolumeUnsupported,
+            "the file system of the volumes does not answer; try again, and ask an administrator \
+             when it stays so",
+        ),
+        _ => io_error(
             "the size of the file system of the volumes cannot be read",
             &e,
-        )
+        ),
     })
 }
 
@@ -462,9 +584,12 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         };
         let support = inner.backends.volume_support(&name).await?;
-        let because = || support.reason.clone().unwrap_or_default();
+        let refused = |code| {
+            let reason = support.reason.clone().unwrap_or_default();
+            to_a_person(&name, coded(code, reason))
+        };
         if !support.volumes {
-            return Err(coded(ErrorCode::VolumeUnsupported, because()));
+            return Err(refused(ErrorCode::VolumeUnsupported));
         }
         let groups = inner.config.volumes.groups.get(&name).cloned();
         if of_one && groups.is_none() {
@@ -476,22 +601,13 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
         let (room, _) = file_system_of(&inner.config.volumes.dir).await?;
-        let no_hard_quota = |why: String| {
-            coded(
-                ErrorCode::VolumeQuotaUnavailable,
-                format!(
-                    "the backend `{name}` cannot keep a quota: {why}. An administrator can allow \
-                     quotas that are only measured with `storage.measured_quotas = true`"
-                ),
-            )
-        };
         let measured = inner.config.volumes.measured_quotas;
         let mut method = if support.hard_quota {
             QuotaMethod::Hard
         } else if measured {
             QuotaMethod::Measured
         } else {
-            return Err(no_hard_quota(because()));
+            return Err(refused(ErrorCode::VolumeQuotaUnavailable));
         };
         loop {
             let now = self.now();
@@ -567,11 +683,7 @@ impl<S: Store + 'static> Deployer<S> {
             if given_up {
                 self.say_create_failed(&volume, Some(by), &failed);
             }
-            return Err(if quota_refused && !measured {
-                no_hard_quota(failed.message)
-            } else {
-                failed
-            });
+            return Err(failed);
         }
     }
 
@@ -599,7 +711,9 @@ impl<S: Store + 'static> Deployer<S> {
         let quota = u64::try_from(volume.quota_bytes).unwrap_or(0);
         let hard = volume.method == QuotaMethod::Hard;
         let made = tokio::select! {
-            made = inner.backends.create_volume(backend, id, quota, hard, group) => made?,
+            made = inner.backends.create_volume(backend, id, quota, hard, group) => {
+                made.map_err(|e| to_a_person(backend, e))?
+            }
             () = inner.clock.sleep(CREATION_LIMIT) => {
                 return Err(internal(format!(
                     "the backend `{backend}` did not make the volume in time"
@@ -703,8 +817,11 @@ impl<S: Store + 'static> Deployer<S> {
         let name = self.backend_of_volume(volume).await?;
         match inner.backends.remove_volume(&name, volume.id).await {
             Ok(_) => {}
-            Err(e) if is_busy(&e) => return Ok(Some(e.message)),
-            Err(e) => return Err(e),
+            Err(e) if is_busy(&e) => {
+                locked(&inner.volumes.busy).insert(volume.id);
+                return Ok(Some(e.message));
+            }
+            Err(e) => return Err(to_a_person(&name, e)),
         }
         let step = VolumeStep::Removed;
         let from = VolumeState::Removing;
@@ -716,6 +833,7 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(_) => {
                 locked(&inner.volumes.quotas).remove(&volume.id);
                 locked(&inner.volumes.said).remove(&volume.id);
+                locked(&inner.volumes.walks).remove(&volume.id);
                 locked(&inner.volumes.late).retain(|(id, _)| *id != volume.id);
                 if deleted {
                     self.say("volume.removed", volume, None, json!({}));
@@ -892,7 +1010,8 @@ impl<S: Store + 'static> Deployer<S> {
             self.inner
                 .backends
                 .resize_volume(&name, id, quota, true)
-                .await?;
+                .await
+                .map_err(|e| to_a_person(&name, e))?;
             if self.stored_volume(id).await?.quota_bytes == row.quota_bytes {
                 self.set_known_quota(&row);
                 return Ok(());
@@ -1055,7 +1174,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Measures a volume now and stores what it found (GX-29, GX-32).
     /// `deploy.in_progress` while the volume, or another of its backend, is
-    /// being measured or changed: nothing is stored then.
+    /// being measured or changed: nothing is stored then. A measure of a
+    /// moment ago is not made again: what it found is the answer.
     ///
     /// A volume with a measured quota that cannot be measured counts as over
     /// its quota.
@@ -1071,7 +1191,7 @@ impl<S: Store + 'static> Deployer<S> {
         let volume = self.stored_volume(id).await?;
         usable(&volume)?;
         let name = self.backend_of_volume(&volume).await?;
-        let found = self.inner.backends.measure_volume(&name, id).await;
+        let found = self.walk(&name, &volume).await;
         if found.as_ref().is_err_and(nobody_looked) {
             return found;
         }
@@ -1101,6 +1221,38 @@ impl<S: Store + 'static> Deployer<S> {
             // Its state changed meanwhile: what was found is of before.
             Ok(_) | Err(StoreError::Conflict | StoreError::NotFound) => {}
             Err(e) => return Err(e.into()),
+        }
+        found
+    }
+
+    /// What the backend finds in the volume, or found a moment ago. One walk
+    /// through a volume goes on at a time.
+    async fn walk(&self, backend: &str, volume: &Volume) -> Result<VolumeUse> {
+        let known = &self.inner.volumes;
+        let begun = self.now();
+        {
+            let mut walks = locked(&known.walks);
+            match walks.get(&volume.id) {
+                Some(Walk::Going) => {
+                    let what = format!("the volume `{}`", volume.name);
+                    return Err(openseat_exec::error::busy(&what, "it is being measured"));
+                }
+                Some(Walk::Found(found, until)) if *until > begun => return found.clone(),
+                _ => walks.insert(volume.id, Walk::Going),
+            };
+        }
+        let _walking = Walking(known, volume.id);
+        let found = self
+            .inner
+            .backends
+            .measure_volume(backend, volume.id)
+            .await
+            .map_err(|e| to_a_person(backend, e));
+        if !found.as_ref().is_err_and(nobody_looked) {
+            let ended = self.now();
+            let kept = millis(MEASURE_KEPT).max(ended.saturating_sub(begun));
+            let walk = Walk::Found(found.clone(), ended.saturating_add(kept));
+            locked(&known.walks).insert(volume.id, walk);
         }
         found
     }
@@ -1598,10 +1750,22 @@ impl<S: Store + 'static> Deployer<S> {
             .unit_of(volume, former, reads)
             .await?
             .map(|used| format!("{used} the volume `{}`", volume.name));
-        if used.is_none() && !store.forget_former_user(former).await? {
-            tracing::debug!(volume = %volume.id, "another mount of the space ended meanwhile");
+        if used.is_some() || store.forget_former_user(former).await? {
+            return Ok(used);
         }
-        Ok(used)
+        // Another node forgot it, or another mount of the space ended
+        // meanwhile and was not asked about.
+        let now = store.former_users(Some(volume.id)).await?;
+        let again =
+            |row: &&FormerUser| (row.space_id, row.wrote) == (former.space_id, former.wrote);
+        match now.iter().find(again) {
+            None => Ok(None),
+            Some(_) => Ok(Some(format!(
+                "{} gave the volume up again a moment ago, and may still use the volume `{}`",
+                self.former_name(volume, former.space_id).await?,
+                volume.name
+            ))),
+        }
     }
 
     /// The first unit of the space that may have the mount. With `reads` the
@@ -1616,15 +1780,10 @@ impl<S: Store + 'static> Deployer<S> {
         let store = &inner.store;
         let id = former.space_id;
         let space = store.space(id).await?;
-        // Its name is for the members of its galaxy only.
         let ours = space
             .as_ref()
             .is_some_and(|space| space.owner == Owner::Galaxy(volume.galaxy_id));
-        let name = match &space {
-            Some(space) if ours => format!("space `{}`", space.name),
-            Some(_) => "a space that left the galaxy".to_owned(),
-            None => "a space that was deleted".to_owned(),
-        };
+        let name = former_name(volume, space.as_ref());
         let used = |what: String| Ok(Some(format!("{what} may still use")));
 
         // This node. First whether it has the mounts of now: with places the
@@ -1633,6 +1792,14 @@ impl<S: Store + 'static> Deployer<S> {
         if !inner.numbering.load(Ordering::SeqCst) && self.changing_mounts(id).is_some() {
             return Ok(Some(format!(
                 "the change of the volumes of {name} is still under way, which had"
+            )));
+        }
+        // Before what it says it runs: an adoption under way ends when all of
+        // it is said.
+        if inner.dispatcher.may_run_unseen(id) {
+            return Ok(Some(format!(
+                "this node has not taken over all instances that ran before its start, and {name} \
+                 may still use"
             )));
         }
         let status = inner.dispatcher.status(id);
@@ -1653,23 +1820,28 @@ impl<S: Store + 'static> Deployer<S> {
         // then they say nothing of before.
         let numbers = store.wanted_of(&[id]).await?;
         let copied = space.is_some() && numbers.iter().all(|(_, now)| *now < former.wanted);
-        let members: Vec<Member> = store.members().await?.into_iter().map(|(m, _)| m).collect();
-        let gone = |node: &NodeId| {
-            let is = members.iter().find(|m| m.id == *node);
-            is.is_some_and(|m| m.state == MemberState::Gone)
-        };
         let me = self.node_id();
-        if !copied
-            && store.entries_of(id).await?.iter().any(|e| {
-                e.count > 0 && e.wanted <= former.wanted && e.owner.0 != me && !gone(&e.owner)
-            })
-        {
-            return used(format!("instances of {name} on another node"));
+        let entries = store.entries_of(id).await?;
+        let runs = store.list_unfinished_runs_of(id).await?;
+        let deployments = store.list_unfinished_deployments().await?;
+        let changes = store.list_unfinished_changes().await?;
+        // Read last: whoever declares a node gone ends these rows of it after
+        // that, so that a row that is missing for this is explained here.
+        let members: Vec<Member> = store.members().await?.into_iter().map(|(m, _)| m).collect();
+        let member = |node: &str| members.iter().find(|m| m.id.0 == node);
+        let gone = |node: &str| member(node).is_some_and(|m| m.state == MemberState::Gone);
+        let place = entries.iter().find(|e| {
+            e.count > 0 && e.wanted <= former.wanted && e.owner.0 != me && !gone(&e.owner.0)
+        });
+        if let Some(place) = place.filter(|_| !copied) {
+            let owner = place.owner.0.as_str();
+            let node = member(owner).map_or(owner, |m| m.name.as_str());
+            return used(format!("instances of {name} on another node, `{node}`,"));
         }
 
         // What began before may have read the mounts of before.
         let until = former.ended_at.saturating_add(millis(CLOCKS_APART));
-        for run in store.list_unfinished_runs_of(id).await? {
+        for run in runs {
             if run.state == RunState::Running && run.started_at.is_none_or(|at| at <= until) {
                 return used(if ours {
                     format!("the run `{}` of {name}", run.id)
@@ -1678,16 +1850,14 @@ impl<S: Store + 'static> Deployer<S> {
                 });
             }
         }
-        if store
-            .list_unfinished_deployments()
-            .await?
+        if deployments
             .iter()
-            .any(|d| d.space_id == id && d.created_at <= until && !gone(&NodeId(d.node_id.clone())))
+            .any(|d| d.space_id == id && d.created_at <= until && !gone(&d.node_id))
         {
             return used(format!("a deployment of {name} that began before"));
         }
         let now = self.now();
-        if store.list_unfinished_changes().await?.iter().any(|c| {
+        if changes.iter().any(|c| {
             c.space_id == id
                 && c.created_at <= until
                 && c.updated_at > now.saturating_sub(CHANGE_RUNS_AT_MOST_MS)
@@ -1696,30 +1866,29 @@ impl<S: Store + 'static> Deployer<S> {
         }
 
         // What nobody can tell counts for its time.
-        let kept = |since: Millis| {
-            let left = since
-                .saturating_add(millis(FORMER_KEPT))
-                .saturating_sub(now);
-            (left > 0).then(|| format!("for {} more minutes", left.div_euclid(60_000) + 1))
-        };
-        if (space.is_none() || copied)
-            && let Some(more) = kept(former.ended_at)
-        {
+        let minutes = |until: Millis| until.saturating_sub(now).div_euclid(60_000) + 1;
+        let kept = former.ended_at.saturating_add(millis(FORMER_KEPT));
+        if (space.is_none() || copied) && kept > now {
             return Ok(Some(format!(
-                "{name} counts as in use {more}, since another node may still run it with"
+                "{name} counts as in use for {} more minutes, since another node may still run it \
+                 with",
+                minutes(kept)
             )));
         }
-        let ended = members.iter().filter(|m| may_run_on(m));
-        for member in ended {
-            if let Some(more) = member.ended_at.and_then(kept) {
-                return Ok(Some(format!(
-                    "the node `{}` ended without a word of its instances, and counts {more} as \
-                     one that may still run {name} with",
-                    member.name
-                )));
-            }
+        if let Some((member, why, until)) = may_run_on(&members, &me, now) {
+            return Ok(Some(format!(
+                "the node `{}` {why}, and counts for {} more minutes as one that may still run \
+                 {name} with",
+                member.name,
+                minutes(until)
+            )));
         }
         Ok(None)
+    }
+
+    async fn former_name(&self, volume: &Volume, space: SpaceId) -> Result<String> {
+        let space = self.inner.store.space(space).await?;
+        Ok(former_name(volume, space.as_ref()))
     }
 
     /// Whether a run of the space is going that may have a volume of the
@@ -1882,58 +2051,113 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Asks of each former mount whether anything can be left of it, so that
-    /// its row does not wait for somebody who asks.
-    async fn settle_former_users(&self) -> Result<()> {
-        for former in self.inner.store.former_users(None).await? {
-            if let Some(volume) = self.inner.store.volume(former.volume_id).await? {
-                self.still_used(&volume, &former).await?;
+    /// its row does not wait for somebody who asks. One that cannot be asked
+    /// about keeps no other one waiting.
+    async fn settle_former_users(&self, renewed: &Renewed, report: &mut VolumesReport) {
+        let store = &self.inner.store;
+        let all = match store.former_users(None).await {
+            Ok(all) => all,
+            Err(e) => {
+                report.errors.push(format!("the former mounts: {e}"));
+                return;
+            }
+        };
+        for former in all {
+            if !renewed.alive() {
+                return;
+            }
+            let asked = async {
+                if let Some(volume) = store.volume(former.volume_id).await? {
+                    self.still_used(&volume, &former).await?;
+                }
+                Ok::<_, Error>(())
+            };
+            if let Err(e) = asked.await {
+                report.errors.push(format!(
+                    "a former mount of the volume {}: {}",
+                    former.volume_id, e.message
+                ));
             }
         }
-        Ok(())
+    }
+
+    /// The volume a look comes to next, and marks it as `looked` at: first
+    /// what is due to be removed or given up, which is read again each time,
+    /// then the volumes in use. In each the ones that kept a look waiting
+    /// come last, and the ones measured longest ago first.
+    async fn next_to_look_at(&self, looked: &mut HashSet<VolumeId>) -> Result<Option<Volume>> {
+        let store = &self.inner.store;
+        let now = self.now();
+        let slow = locked(&self.inner.volumes.slow).clone();
+        let states = [
+            &[
+                VolumeState::Creating,
+                VolumeState::Removing,
+                VolumeState::Deleting,
+            ][..],
+            &[VolumeState::Ready, VolumeState::OverQuota],
+        ];
+        for states in states {
+            let mut volumes = store.volumes_in(states).await?;
+            volumes.retain(|volume| {
+                // One that is held may become due before the look ends.
+                let due = volume.state != VolumeState::Deleting
+                    || volume.delete_after.is_some_and(|until| until <= now);
+                due && !looked.contains(&volume.id)
+            });
+            volumes.sort_by_key(|volume| (slow.contains(&volume.id), volume.measured_at));
+            if let Some(next) = volumes.into_iter().next() {
+                looked.insert(next.id);
+                return Ok(Some(next));
+            }
+        }
+        Ok(None)
     }
 
     async fn look_after(&self, renewed: &Renewed, lease: &LeaseHeld, report: &mut VolumesReport) {
-        let store = &self.inner.store;
-        if let Err(e) = self.settle_former_users().await {
-            report
-                .errors
-                .push(format!("the former mounts: {}", e.message));
-        }
-        let due = [
-            VolumeState::Creating,
-            VolumeState::Removing,
-            VolumeState::Deleting,
-        ];
-        let used = [VolumeState::Ready, VolumeState::OverQuota];
-        // Removals before measures, which may take long.
-        for states in [&due[..], &used[..]] {
-            let volumes = match store.volumes_in(states).await {
-                Ok(volumes) => volumes,
+        self.settle_former_users(renewed, report).await;
+        let ends = self.now().saturating_add(millis(LOOK_LIMIT));
+        let mut looked = HashSet::new();
+        // The removals that gave way, until another volume was looked at.
+        let mut gave_way: Vec<VolumeId> = Vec::new();
+        let mut hanging = 0;
+        while self.now() < ends && hanging < HANGING_AT_MOST {
+            if !renewed.alive() {
+                report.stopped = true;
+                return;
+            }
+            let volume = match self.next_to_look_at(&mut looked).await {
+                Ok(Some(volume)) => volume,
+                Ok(None) => return,
                 Err(e) => {
-                    report.errors.push(format!("the volumes: {e}"));
+                    report.errors.push(format!("the volumes: {}", e.message));
                     return;
                 }
             };
-            for volume in volumes {
-                if !renewed.alive() {
-                    report.stopped = true;
-                    return;
+            let looked_at = self
+                .look_for_a_while(&volume, lease, report, &mut hanging)
+                .await;
+            if locked(&self.inner.volumes.busy).remove(&volume.id) {
+                gave_way.push(volume.id);
+            } else {
+                for id in gave_way.drain(..) {
+                    looked.remove(&id);
                 }
-                if let Err(e) = self.look_for_a_while(&volume, lease, report).await {
-                    if matches!(volume.state, VolumeState::Deleting | VolumeState::Removing) {
-                        self.say_late(&volume, e.code, &e.message);
-                    }
-                    report.errors.push(format!(
-                        "volume `{}` ({}): {}",
-                        volume.name, volume.id, e.message
-                    ));
+            }
+            if let Err(e) = looked_at {
+                if matches!(volume.state, VolumeState::Deleting | VolumeState::Removing) {
+                    self.say_late(&volume, e.code, &e.message);
                 }
+                report.errors.push(format!(
+                    "volume `{}` ({}): {}",
+                    volume.name, volume.id, e.message
+                ));
             }
         }
     }
 
     /// [`Deployer::look_at`] in a task of its own, for at most
-    /// [`VOLUME_LIMIT`]: a backend that does not answer keeps no other
+    /// [`VOLUME_LIMIT`], or [`REMOVAL_LIMIT`]: a backend that does not answer keeps no other
     /// volume waiting. The task goes on, and until it ends no look works on
     /// the volume again.
     async fn look_for_a_while(
@@ -1941,6 +2165,7 @@ impl<S: Store + 'static> Deployer<S> {
         volume: &Volume,
         lease: &LeaseHeld,
         report: &mut VolumesReport,
+        hanging: &mut usize,
     ) -> Result<()> {
         let hangs = || {
             internal(
@@ -1952,7 +2177,11 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(hangs());
         }
         let looking = Looking(self.clone(), volume.id);
-        let (volume, lease) = (volume.clone(), lease.clone());
+        let limit = match volume.state {
+            VolumeState::Ready | VolumeState::OverQuota => VOLUME_LIMIT,
+            _ => REMOVAL_LIMIT,
+        };
+        let (id, volume, lease) = (volume.id, volume.clone(), lease.clone());
         let mut working = tokio::spawn(async move {
             let deployer = &looking.0;
             let mut did = VolumesReport::default();
@@ -1971,14 +2200,23 @@ impl<S: Store + 'static> Deployer<S> {
         });
         tokio::select! {
             ended = &mut working => {
+                locked(&self.inner.volumes.slow).remove(&id);
                 let (done, did) = ended.map_err(|e| internal(format!("the look stopped: {e}")))?;
                 report.measured += did.measured;
                 report.abandoned += did.abandoned;
                 report.removed += did.removed;
-                report.waiting.extend(did.waiting);
+                for why in did.waiting {
+                    if !report.waiting.contains(&why) {
+                        report.waiting.push(why);
+                    }
+                }
                 done
             }
-            () = self.inner.clock.sleep(VOLUME_LIMIT) => Err(hangs()),
+            () = self.inner.clock.sleep(limit) => {
+                locked(&self.inner.volumes.slow).insert(id);
+                *hanging += 1;
+                Err(hangs())
+            }
         }
     }
 
@@ -2084,6 +2322,18 @@ impl<S: Store + 'static> Deployer<S> {
             .reason(code);
         event.id = late_event_id(volume.id, due);
         self.inner.events.record(event);
+    }
+}
+
+/// The space that had the volume, as the volume's galaxy may read it: its name
+/// is for the members of its own galaxy only.
+fn former_name(volume: &Volume, space: Option<&Space>) -> String {
+    match space {
+        Some(space) if space.owner == Owner::Galaxy(volume.galaxy_id) => {
+            format!("space `{}`", space.name)
+        }
+        Some(_) => "a space that left the galaxy".to_owned(),
+        None => "a space that was deleted".to_owned(),
     }
 }
 

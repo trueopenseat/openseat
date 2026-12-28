@@ -18,6 +18,7 @@
 //! the column and the row.
 
 use crate::conformance::schema::{EXPRESSION, Kind, Schema};
+use crate::model::Millis;
 use crate::repo::StoreError;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
@@ -1481,7 +1482,18 @@ pub trait Target {
         &mut self,
         table: &'static TableSpec,
     ) -> impl Future<Output = Result<Digest, CopyError>>;
+
+    /// The former users of the volumes count from `now` on, with every
+    /// number of a place ([`FORMER_USERS_COPIED`]).
+    fn restart_former_users(&mut self, now: Millis) -> impl Future<Output = Result<(), CopyError>>;
 }
+
+/// The target numbers the places of a space from the start, and the places
+/// of the source stay behind ([`NOT_COPIED`]). So a number of the source says
+/// nothing there, and whose units may still have a volume is told by the
+/// time of the copy alone.
+pub(crate) const FORMER_USERS_COPIED: &str =
+    "UPDATE volume_former_users SET wanted = 9223372036854775807, ended_at = $1";
 
 /// The rows a table's reader sends ahead of its writer: rows are streamed,
 /// never collected.
@@ -1495,6 +1507,7 @@ pub struct Copied {
 
 /// Copies every table of [`TABLES`] from `source` into `target`, then
 /// reads each back from both sides and compares the count and the digest.
+/// Last, the former users of the volumes get the time of the copy.
 /// The caller commits the target's transaction only after this answered.
 pub async fn copy(source: &mut impl Source, target: &mut impl Target) -> Result<Copied, CopyError> {
     for table in TABLES {
@@ -1528,6 +1541,11 @@ pub async fn copy(source: &mut impl Source, target: &mut impl Target) -> Result<
         }
         tables.push((table.name, written));
     }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    let now = Millis::try_from(now).unwrap_or(Millis::MAX);
+    target.restart_former_users(now).await?;
     Ok(Copied { tables })
 }
 
