@@ -8932,6 +8932,8 @@ fn a_volume_that_is_removed_after_a_lost_answer_was_not_made() {
     assert!(said.contains("volume `shared` was not made"), "{ran:#?}");
     assert!(said.contains("volume.create_failed"), "{ran:#?}");
     assert!(!said.contains("Do not create it again"), "{ran:#?}");
+    // The Hub removes it later, and until then the name is taken.
+    assert!(said.contains("its name is free when"), "{ran:#?}");
 }
 
 /// A Hub of the release that has galaxies and no volumes.

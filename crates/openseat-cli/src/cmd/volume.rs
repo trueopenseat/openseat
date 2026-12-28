@@ -418,7 +418,8 @@ fn show(ctx: &Ctx, client: &Client, at: &VolumeArg, measure: bool) -> Result<()>
 // ---- making and changing ----
 
 const NOT_MADE: &str = "The event `volume.create_failed` among the galaxy's events has the \
-                        reason. When that is put right, create the volume again.";
+                        reason. When that is put right, create the volume again; its name is \
+                        free when `openseat galaxy volume list` no longer shows it.";
 
 fn not_made(at: &VolumeArg) -> Failure {
     Failure::from(Error::new(

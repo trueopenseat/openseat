@@ -715,9 +715,9 @@ async fn only_an_administrator_is_told_a_path_of_the_host() {
     let hub = world_of(&fake, &extra).await;
 
     fake.set_volume_error("create_volume", fails_at(HOST));
-    let told = hub.post("adm", VOLUMES, body_of("shared")).await;
+    let told = hub.post("adm", VOLUMES, body_of("lost-1")).await;
     has(&told, "instance.lost", &[HOST]);
-    let owner = hub.post("gown", VOLUMES, body_of("shared")).await;
+    let owner = hub.post("gown", VOLUMES, body_of("lost-2")).await;
     has(&owner, "instance.lost", &["ask an administrator"]);
     assert!(!owner.message().contains("/mnt"), "{}", owner.message());
     fake.set_volume_error("create_volume", None);
