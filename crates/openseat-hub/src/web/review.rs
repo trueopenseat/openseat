@@ -33,6 +33,7 @@ use openseat_types::api::encode_segment;
 use openseat_types::api::galaxies::OwnerlessGalaxies;
 use openseat_types::api::reviews::Strength;
 use openseat_types::galaxies::GalaxyName;
+use openseat_types::id::SessionId;
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -130,15 +131,21 @@ async fn changes_html(app: &App, row: &Review) -> Result<String, Error> {
         out.push_str("</ul>");
         return Ok(out);
     }
+    // Who accepts an offer is told no more of the space than the offer says.
+    let offered = stored.iter().any(reviews::Stored::accepts_an_offer);
     let kind = match app.store.space_by_name(&row.space_name).await? {
         Some(space) if space.id == row.space_id => format!("{:?}", space.kind).to_lowercase(),
         _ => "no longer existing".to_owned(),
     };
+    let which = if offered {
+        String::new()
+    } else {
+        let id = row.space_id.to_string();
+        format!(" (kind: {}; id: {})", escape(&visible(&kind)), escape(&id))
+    };
     let mut out = format!(
-        "<p>The dashboard asks the Hub to change the space <strong>{}</strong> (kind: {}; id: {}):</p><ul>",
+        "<p>The dashboard asks the Hub to change the space <strong>{}</strong>{which}:</p><ul>",
         escape(&visible(&row.space_name)),
-        escape(&visible(&kind)),
-        escape(&row.space_id.to_string())
     );
     for line in lines {
         out.push_str(&format!("<li>{}</li>", escape(&line)));
@@ -214,10 +221,18 @@ pub async fn show(
                  password, if it made one, was shown once and is not kept."
                     .to_owned()
             }
-            Some(begun) if begun == "begun" => {
-                "This review was agreed to. The Hub took its changes and is making them: one \
-                 that replaces the instances can still fail. The space's page shows how it ends."
-                    .to_owned()
+            Some(outcome) if let Some(ids) = reviews::begun(outcome) => {
+                let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+                let which = match ids.as_slice() {
+                    [] => String::new(),
+                    [id] => format!(" (change {id})"),
+                    ids => format!(" (changes {})", ids.join(", ")),
+                };
+                format!(
+                    "This review was agreed to. The Hub took its changes and is making \
+                     them{which}: one that replaces the instances can still fail. The space's \
+                     page shows how it ends."
+                )
             }
             Some(done) if done == "done" => {
                 "This review was agreed to and its changes were made in the Hub. A secret's new \
@@ -422,14 +437,26 @@ pub async fn decide(
     else {
         return to_sign_in(&id);
     };
-    let used = match app.store.use_review(&id, session, app.now()).await {
-        Ok(used) => used,
+    // To use the review, to make its changes and to record how it ended are
+    // one task: a browser that goes away stops none of them.
+    let task = tokio::spawn({
+        let (app, ctx, id) = (Arc::clone(&app), ctx.clone(), id.clone());
+        async move { used_and_made(&app, p, ctx, &id, session, proof).await }
+    });
+    let used = match task.await {
+        Ok(Ok(used)) => used,
+        Ok(Err(e)) => return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), ""),
         Err(e) => {
-            let e = Error::from(e);
+            tracing::error!(error = %e, "the changes of a review stopped");
+            let e = Error::new(
+                ErrorCode::DeployInterrupted,
+                "The Hub stopped while it made these changes. Look at what was made before you \
+                 prepare them again.",
+            );
             return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), "");
         }
     };
-    let Some(row) = used else {
+    let Some((row, result)) = used else {
         // Why it was not given out: not here, used, or expired.
         let (status, note) = match app.store.review(&id).await {
             Ok(Some(row)) if row.session_id == session && row.used_at.is_some() => (
@@ -447,16 +474,6 @@ pub async fn decide(
         };
         return plain(&app, &ctx, status, Note::Error(note), "");
     };
-    let result = make(&app, p, ctx.clone(), &row, proof.as_ref()).await;
-    let outcome = match &result {
-        Ok(reviews::Done::Made) => "done".to_owned(),
-        Ok(reviews::Done::Begun) => "begun".to_owned(),
-        Ok(reviews::Done::Password { .. } | reviews::Done::Ownerless(_)) => "done".to_owned(),
-        Err(failed) => failed.outcome(),
-    };
-    if let Err(e) = app.store.finish_review(&row.id, &outcome, app.now()).await {
-        tracing::warn!(error = %e, "a review's outcome could not be recorded");
-    }
     match result {
         // The one-time password is shown here once, on the Hub's own page,
         // and is in no redirect, no stored row and no log.
@@ -527,14 +544,28 @@ fn ownerless_words(left: &OwnerlessGalaxies) -> String {
     )
 }
 
-async fn make(
+/// Uses the review, makes its changes and records how it ended; `None` when
+/// it is not there to be used.
+async fn used_and_made(
     app: &Arc<App>,
     person: Principal,
     ctx: Ctx,
-    row: &Review,
-    proof: Option<&ReviewProof>,
-) -> Result<reviews::Done, reviews::Failed> {
-    reviews::perform(app, person, ctx, row, proof).await
+    id: &str,
+    session: SessionId,
+    proof: Option<ReviewProof>,
+) -> Result<Option<(Review, Result<reviews::Done, reviews::Failed>)>, Error> {
+    let Some(row) = app.store.use_review(id, session, app.now()).await? else {
+        return Ok(None);
+    };
+    let result = reviews::perform(app, person, ctx, &row, proof.as_ref()).await;
+    let outcome = match &result {
+        Ok(done) => done.outcome(),
+        Err(failed) => failed.outcome(),
+    };
+    if let Err(e) = app.store.finish_review(&row.id, &outcome, app.now()).await {
+        tracing::warn!(error = %e, "a review's outcome could not be recorded");
+    }
+    Ok(Some((row, result)))
 }
 
 /// For a strong review, the proof of the person and the name of the space as

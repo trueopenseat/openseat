@@ -10,7 +10,7 @@ use super::hub_socket::AttachedAs;
 use super::integrations::{CreateIntegration, UpdateIntegration};
 use super::roles::{CreateRole, UpdateRole};
 use super::{Method, PrincipalKind, Route, Timestamp};
-use crate::id::SpaceName;
+use crate::id::{ChangeId, SpaceName};
 use crate::permissions::RoleKind;
 use crate::project::Visibility;
 use crate::schedule::Missed;
@@ -648,6 +648,10 @@ pub struct Review {
     pub changes_made: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes_total: Option<u32>,
+    /// For a review that is `begun`: the changes to follow with
+    /// `GET /changes/{id}`, which say how it ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_ids: Vec<ChangeId>,
 }
 
 /// Whether `path` is an address the dashboard may be sent back to: simple

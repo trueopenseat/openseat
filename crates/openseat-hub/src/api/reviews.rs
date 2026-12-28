@@ -58,7 +58,7 @@ use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::{self as types, Route};
-use openseat_types::id::SpaceName;
+use openseat_types::id::{ChangeId, SpaceName};
 use openseat_types::permissions::{CATALOGUE, Perm, RoleKind};
 use openseat_types::project::Visibility;
 use openseat_types::schedule::Missed;
@@ -458,6 +458,10 @@ pub enum Stored {
         /// For a group, the ids of its members, as for its server role.
         #[serde(default)]
         member_ids: Option<Vec<String>>,
+        /// The rules that count for it as a member alone, and so end or
+        /// start with this.
+        #[serde(default)]
+        bound: Vec<galaxies::BoundRule>,
         shown: Vec<String>,
     },
     /// The bounds of a galaxy, on its id and revision.
@@ -695,6 +699,16 @@ fn who_list(list: &[Who]) -> String {
 }
 
 impl Stored {
+    /// Whether it accepts an offer of a space: the person may not open the
+    /// space yet.
+    pub fn accepts_an_offer(&self) -> bool {
+        let to = match self {
+            Stored::SpaceMove { to, .. } => to,
+            _ => return false,
+        };
+        matches!(to, galaxies::Destination::Me { .. })
+    }
+
     /// The account, group, role or other object an administration change is
     /// of, by kind and name; `None` for a change of a space.
     pub fn object(&self) -> Option<ReviewObject> {
@@ -1816,10 +1830,22 @@ fn schedule_text(facts: &ScheduleFacts) -> String {
 const SCHEDULE_LASTS: &str =
     "It lasts until the next deployment, which takes the schedule from the project file.";
 
+/// The changes that a review began, when it ended so: its outcome is `begun`,
+/// then their ids.
+pub fn begun(outcome: &str) -> Option<Vec<ChangeId>> {
+    let ids = outcome.strip_prefix(BEGUN)?;
+    if !ids.is_empty() && !ids.starts_with(' ') {
+        return None;
+    }
+    Some(ids.split(' ').filter_map(|id| id.parse().ok()).collect())
+}
+
+const BEGUN: &str = "begun";
+
 fn state_of(row: &Row, now: i64) -> ReviewState {
     match (&row.outcome, row.used_at) {
         (Some(done), _) if done == "done" => ReviewState::Done,
-        (Some(begun), _) if begun == "begun" => ReviewState::Begun,
+        (Some(outcome), _) if begun(outcome).is_some() => ReviewState::Begun,
         (Some(_), _) => ReviewState::Failed,
         (None, Some(_)) => ReviewState::Running,
         (None, None) if row.expires_at <= now => ReviewState::Expired,
@@ -1833,7 +1859,7 @@ pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
     let outcome = row
         .outcome
         .as_deref()
-        .filter(|o| *o != "done" && *o != "begun")?;
+        .filter(|o| *o != "done" && begun(o).is_none())?;
     let (code, counts) = outcome.split_once(' ').unwrap_or((outcome, ""));
     let (made, total) = counts
         .split_once('/')
@@ -1868,6 +1894,7 @@ pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
         error: failure(row).map(|(code, _, _)| code),
         changes_made: failure(row).and_then(|(_, made, _)| made),
         changes_total: failure(row).and_then(|(_, _, total)| total),
+        change_ids: row.outcome.as_deref().and_then(begun).unwrap_or_default(),
         strength: strength_of(&stored),
     })
 }
@@ -2694,8 +2721,9 @@ async fn create_admin(
     let sent = (session, transport, body.return_to.clone());
     match need_of(&body.changes[0]) {
         ChangeNeed::Server(perm) => require_server(&caller.p.subject(), perm)?,
-        // The power over a galaxy is the galaxy's to give: only who has it by
-        // the server role alone needs the fresh sign-in.
+        // An account that holds more by its server roles than its own access
+        // is asked for a fresh sign-in, for every change of a galaxy except
+        // accepting an offer (`galaxies::person_for`).
         ChangeNeed::Route(_) => {
             let (stored, name, revision) = galaxies::prepare(app, caller, &body.changes[0]).await?;
             let id = app.auth.new_review_id()?;
@@ -5010,6 +5038,21 @@ impl Failed {
     }
 }
 
+/// Whether the person holds more by their server roles than their own access
+/// and signed in too long ago for it. A proof given for this review (a strong
+/// one) counts as a fresh sign-in.
+async fn lapsed(app: &App, person: &Principal, row: &Row, strong: bool) -> Result<bool, Error> {
+    if strong || !rules::beyond_limited(&person.subject()) {
+        return Ok(false);
+    }
+    let now = app.now();
+    let session = app.store.session(row.session_id).await?;
+    let fresh = session.and_then(|s| s.signed_in_at).is_some_and(|at| {
+        at <= now + 60_000 && now - at <= openseat_auth::dashboard::FRESH_SIGN_IN
+    });
+    Ok(!fresh)
+}
+
 /// Makes the changes of a review that was used, as `person`, by their
 /// session (DB-26 (2), (3), (5)):
 ///
@@ -5029,6 +5072,19 @@ pub async fn perform(
     ctx: Ctx,
     row: &Row,
     proof: Option<&ReviewProof>,
+) -> Result<Done, Failed> {
+    perform_at(app, person, ctx, row, proof, strength_of).await
+}
+
+/// [`perform`], with the strength of the changes as `strength_of` says it.
+#[doc(hidden)]
+pub async fn perform_at(
+    app: &Arc<App>,
+    person: Principal,
+    ctx: Ctx,
+    row: &Row,
+    proof: Option<&ReviewProof>,
+    strength_of: fn(&[Stored]) -> Strength,
 ) -> Result<Done, Failed> {
     let stored = stored_of(row).map_err(|error| Failed {
         error,
@@ -5092,6 +5148,24 @@ pub async fn perform(
             });
         }
     };
+    let stopped = |error: Error, _made: usize| stopped_with(error, &[]);
+    // What a server role gives beyond an account's own access counts only
+    // within fifteen minutes of a sign-in by proof (DB-25 (3)); the time may
+    // have run out between preparing the review and agreeing to it. It is
+    // asked of every review before anything is made.
+    let lapsed = lapsed(app, &person, row, strong)
+        .await
+        .map_err(|e| stopped(e, 0))?;
+    if lapsed && stored[0].object().is_some() {
+        return Err(stopped(
+            Error::new(
+                ErrorCode::AuthFreshSigninRequired,
+                "This change needs a sign-in within the last 15 minutes. Sign in again and \
+                 prepare the change again. Nothing was changed.",
+            ),
+            0,
+        ));
+    }
     // A change of an account or a group is the only change of its review,
     // made as the person on the object as the review noted it.
     if stored.len() == 1 && stored[0].object().is_some() {
@@ -5099,7 +5173,6 @@ pub async fn perform(
             .await
             .map_err(|error| admin_failure(error, lines.concat()));
     }
-    let stopped = |error: Error, _made: usize| stopped_with(error, &[]);
     let changed = |what: &str| {
         Error::new(
             ErrorCode::ReviewObjectChanged,
@@ -5121,47 +5194,26 @@ pub async fn perform(
                 0,
             )
         })?;
-    // An administrator reaches a space that is not theirs only within fifteen
-    // minutes of a sign-in by proof (DB-25 (3)); the time may have run out
-    // between preparing the review and agreeing to it. After that they have
-    // no more than their own account has.
-    {
-        let subject = person.subject();
-        if rules::beyond_limited(&subject) {
-            let now = app.now();
-            // A proof given for this review (a strong one) counts as a fresh
-            // sign-in, as it does for the changes of accounts and groups.
-            let fresh = strong
-                || app
-                    .store
-                    .session(row.session_id)
-                    .await
-                    .map_err(|e| stopped(e.into(), 0))?
-                    .and_then(|s| s.signed_in_at)
-                    .is_some_and(|at| {
-                        at <= now + 60_000 && now - at <= openseat_auth::dashboard::FRESH_SIGN_IN
-                    });
-            if !fresh {
-                let plain = rules::limited(&subject);
-                let stored_rules = app
-                    .store
-                    .list_access_rules(space.id)
-                    .await
-                    .map_err(|e| stopped(e.into(), 0))?;
-                let access = rules::SpaceAccess::of(&space, &stored_rules);
-                let held = rules::space_permissions(&plain, &access);
-                if !needed_in_space(&stored).all(|perm| held.contains(perm)) {
-                    return Err(stopped(
-                        Error::new(
-                            ErrorCode::AuthFreshSigninRequired,
-                            "An administrator reaches a space that is not their own only after a \
-                             sign-in within the last 15 minutes. Sign in again and prepare the \
-                             change again. Nothing was changed.",
-                        ),
-                        0,
-                    ));
-                }
-            }
+    // After those fifteen minutes the person has no more in the space than
+    // their own account has.
+    if lapsed {
+        let stored_rules = app
+            .store
+            .list_access_rules(space.id)
+            .await
+            .map_err(|e| stopped(e.into(), 0))?;
+        let access = rules::SpaceAccess::of(&space, &stored_rules);
+        let held = rules::space_permissions(&rules::limited(&person.subject()), &access);
+        if !needed_in_space(&stored).all(|perm| held.contains(perm)) {
+            return Err(stopped(
+                Error::new(
+                    ErrorCode::AuthFreshSigninRequired,
+                    "An administrator reaches a space that is not their own only after a \
+                     sign-in within the last 15 minutes. Sign in again and prepare the \
+                     change again. Nothing was changed.",
+                ),
+                0,
+            ));
         }
     }
     // The secrets it touches are as they were when the review was shown.
@@ -5353,6 +5405,7 @@ pub async fn perform(
         ));
     }
     let mut taken: Vec<Taken> = Vec::new();
+    let mut following: Vec<ChangeId> = Vec::new();
     for change in stored {
         // The caller is checked as the route of the change is: its row names
         // what it needs.
@@ -5787,16 +5840,25 @@ pub async fn perform(
         match done {
             Ok(response) if response.status() == axum::http::StatusCode::ACCEPTED => {
                 taken.push(Taken::Begun);
+                following.extend(change_id_of(response).await);
             }
             Ok(_) => taken.push(Taken::Made),
             Err(error) => return Err(stopped_with(error, &taken)),
         }
     }
     Ok(if taken.contains(&Taken::Begun) {
-        Done::Begun
+        Done::Begun(following)
     } else {
         Done::Made
     })
+}
+
+/// The id of the change in a `202`, which says how it ends.
+async fn change_id_of(response: axum::response::Response) -> Option<ChangeId> {
+    const MOST: usize = 1 << 20;
+    let body = axum::body::to_bytes(response.into_body(), MOST).await;
+    let change: serde_json::Value = serde_json::from_slice(&body.ok()?).ok()?;
+    change["id"].as_str()?.parse().ok()
 }
 
 /// The route whose handler makes a change of a space. The changes of an
@@ -5868,15 +5930,28 @@ pub enum Done {
     /// An account was disabled, and it was the last owner of galaxies.
     Ownerless(OwnerlessGalaxies),
     /// A change was begun and is being made by the deployer, the replacement
-    /// of instances included; the space's page shows how it ends.
-    Begun,
+    /// of instances included; each of these changes says how it ends.
+    Begun(Vec<ChangeId>),
+}
+
+impl Done {
+    /// What the review's row keeps of it.
+    pub fn outcome(&self) -> String {
+        match self {
+            Done::Begun(ids) => {
+                let ids = ids.iter().map(|id| format!(" {id}"));
+                std::iter::once(BEGUN.to_owned()).chain(ids).collect()
+            }
+            Done::Made | Done::Password { .. } | Done::Ownerless(_) => "done".to_owned(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Done {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Done::Made => f.write_str("Made"),
-            Done::Begun => f.write_str("Begun"),
+            Done::Begun(ids) => f.debug_tuple("Begun").field(ids).finish(),
             Done::Ownerless(left) => f.debug_tuple("Ownerless").field(left).finish(),
             // The one-time password is not written to a log or a test's output.
             Done::Password { user, .. } => f
@@ -6880,7 +6955,7 @@ mod tests {
                 bounds: PutBounds::default(),
                 shown: Vec::new(),
             },
-            "space_move" => space_move(galaxies::Destination::Galaxy { control: 1 }),
+            "space_move" => space_move(into_a_galaxy()),
             _ => panic!("no sample of {kind}"),
         }
     }
@@ -6889,6 +6964,26 @@ mod tests {
         Who {
             name: name.into(),
             id: "i".into(),
+        }
+    }
+
+    fn into_a_galaxy() -> galaxies::Destination {
+        galaxies::Destination::Galaxy {
+            control: 1,
+            groups: Vec::new(),
+            roles: Vec::new(),
+            names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_a_review_began_is_told_apart_from_a_refusal() {
+        let ids = vec![ChangeId::new(), ChangeId::new()];
+        for ids in [Vec::new(), ids[..1].to_vec(), ids] {
+            assert_eq!(begun(&Done::Begun(ids.clone()).outcome()), Some(ids));
+        }
+        for other in ["done", "review.object_changed", "begun.x 0/1"] {
+            assert_eq!(begun(other), None, "{other}");
         }
     }
 
@@ -6902,6 +6997,7 @@ mod tests {
             role: gets_a_role.then(|| noted("member")),
             names: Vec::new(),
             member_ids: None,
+            bound: Vec::new(),
             shown: Vec::new(),
         }
     }
@@ -7093,7 +7189,7 @@ mod tests {
             (member(json!(null)), galaxy_member(false), t::DELETE_MEMBER),
             (
                 moves(json!({ "galaxy": "analytics" })),
-                space_move(Destination::Galaxy { control: 1 }),
+                space_move(into_a_galaxy()),
                 t::ADOPT,
             ),
             (

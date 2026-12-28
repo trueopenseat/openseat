@@ -93,9 +93,9 @@ answer is that there is no such space.
 | `node_drain` | `server.nodes.manage` |
 
 The changes that need a server permission also need a sign-in by proof within
-the last 15 minutes (`auth.fresh_signin_required`). A change of a galaxy needs
-one where the person has the power by their server role: what a role in the
-galaxy gives needs none. What a person may give to
+the last 15 minutes (`auth.fresh_signin_required`). An account that
+holds more by its server roles than its own access is asked for one for every
+change of a galaxy, except accepting an offer; any other account for none. What a person may give to
 others is asked too: a role, an account, a group or an access rule that holds
 more than the person is refused when the review is prepared (`role.not_held`,
 `role.target_exceeds`), not after the password.
@@ -337,23 +337,33 @@ was noted, when the member has changed, left or come back, when the members of
 the group are other people, and, for the bounds, when the galaxy has changed.
 The spaces that the page names are those of the time the review was prepared:
 one that is made afterwards does not refuse it, and the page says that the role
-reaches it too.
+reaches it too. The rules that count for the member only while it is one are
+named with the role they give, and noted: a rule more or less, or another role,
+refuses the review.
+
+The page says how many accounts are in a group, to who may not read the list of
+groups too: the words must say whom a change reaches.
 
 **A space gets another owner.** `space_move` is the only change of its review.
 The review names the space, and the name to type is the space's:
 
 - `{"space": ..., "changes": [{"kind": "space_move", "to": {"galaxy": ...}}]}`
-  moves the space of an account into the galaxy.
+  moves the space of an account into the galaxy. The page lists each galaxy
+  role with what it gives in the space and who holds it: how many accounts, and
+  each group by name with how many accounts are in it now.
 - `{"to": {"account": ...}}` offers a space of a galaxy to the account. Nothing
   moves until the account accepts.
 - `{"to": "me"}` accepts the offer made to the person. They may not open the
-  space yet, so the page says how many secrets, attached integrations and
-  access rules come with it, and none of their names.
+  space yet, so the page says what `GET /offers` says: how many secrets,
+  attached integrations and access rules come with it, none of their names, and
+  neither the kind nor the id of the space.
 
 Each is asked by the check of its route and refused as the route refuses, when
-it is prepared. At the agreement the Hub refuses the review
+it is prepared, also for a name of a Connect item that the new owner has
+already. At the agreement the Hub refuses the review
 (`review.object_changed`) when the space changed or belongs to another owner,
-when the members of the galaxy it moves into changed, when the account's name
+when the members of the galaxy it moves into, who is in a group among them or
+one of their roles changed, when the account's name
 stands for another one, when the space was offered to someone meanwhile, and,
 for the person who accepts, when the offer is another one or something else
 comes with the space. An offer is withdrawn or declined with the command line.
@@ -375,6 +385,8 @@ comes with the space. An offer is withdrawn or declined with the command line.
    are as it noted them. It then makes the settings as **one** update on the
    revision the review noted, and then each secret, through the handler of
    the ordinary route, as the person.
+   A browser that goes away stops neither the changes nor the record of how
+   they ended.
 4. The Hub redirects to the dashboard (`303`). The dashboard reads
    `GET /api/v1/reviews/{id}` with its token: `state` is `waiting`, `running`
    (used and not finished), `done`, `begun`, `failed` or `expired`, with the
@@ -382,7 +394,8 @@ comes with the space. An offer is withdrawn or declined with the command line.
    in the lines the page showed). `done` means the Hub holds every change.
    `begun` means the deployer took a change that it makes as it replaces the
    instances (a secret, or a setting that restarts): nothing was refused, it
-   can still fail, and the space's page shows how it ends. A change that was
+   can still fail, and the space's page shows how it ends. `change_ids` are the
+   changes to follow with `GET /changes/{id}`. A change that was
    only begun is not counted as made.
 
 ## The strong kind

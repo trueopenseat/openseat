@@ -62,6 +62,11 @@ pub(super) async fn put_bounds_noting(
         .auth
         .set_galaxy_bounds(&caller.p, galaxy.id, revision, body)
         .await?;
+    if noted.is_some() {
+        // A review answers with no galaxy: that it cannot be read now is no
+        // refusal of what was written.
+        return Ok(no_content());
+    }
     Ok(ok(&galaxy_out(app, changed, held).await?))
 }
 
@@ -222,7 +227,13 @@ pub(super) async fn adopt_noting(
     let space = moved(app, caller, &granted.space, MoveTo::Galaxy(galaxy.id)).await?;
     let shown = async { space_to(app, caller, as_it_is(app, space).await?).await };
     // The answer is the space, and nothing of it can be left out.
-    let shown = shown.await.map_err(|e: ApiError| {
+    let shown = shown.await;
+    if noted.is_some() {
+        // A review answers with no space: the move is made.
+        let shown = read_after(&granted.space, "the space", shown);
+        return Ok(shown.map_or_else(no_content, |space| ok(&space)));
+    }
+    let shown = shown.map_err(|e: ApiError| {
         let said = format!(
             "The space `{}` was moved into the galaxy `{}`, and could not be read afterwards. \
              Look at it again; do not move it again. {}",
@@ -309,7 +320,12 @@ pub(super) async fn put_offer_noting(
         }
     }
     let offer = app.auth.offer_space(&caller.p, &granted.space, &to).await?;
-    Ok(ok(&offer_out(app, &offer, &granted.space).await?))
+    let shown = offer_out(app, &offer, &granted.space).await;
+    if noted.is_some() {
+        let shown = read_after(&granted.space, "its offer", shown);
+        return Ok(shown.map_or_else(no_content, |offer| ok(&offer)));
+    }
+    Ok(ok(&shown?))
 }
 
 pub async fn delete_offer(

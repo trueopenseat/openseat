@@ -5,21 +5,26 @@
 //! and by the checks of the act that write nothing, so the review is refused
 //! where the route would refuse. It notes what it showed by id and revision.
 //! At the agreement the handler of the route makes it, checks the permission
-//! again, and compares what each name stands for with what was noted.
+//! again, and compares what each name stands for with what was noted. What is
+//! not compared again inside the write itself (who is in a group, the rules
+//! that count for a member, what comes with a space) may still change in the
+//! milliseconds between the comparison and the write; that is accepted.
 
+use super::rule_principal;
 use super::{
     ApiResult, App, Caller, Ctx, Done, Error, ErrorCode, NotedRole, Principal, PrincipalKind,
     ReviewChange, RoleKind, Route, Row, Shape, Stored, Who, Whose, bad, count, error_of,
     gains_and_losses, group_named, member_ids, permission_text, role_as_noted, role_text,
     roles_named_by, rules, types, visible,
 };
+use crate::api::access::space_name;
 use crate::api::galaxies::{NotedMember, delete_member_noting, principal_of, put_member_noting};
 use crate::api::galaxy_spaces::{
     NotedMove, accept_noting, adopt_noting, offer_to_its_account, put_bounds_noting,
     put_offer_noting, receiver,
 };
 use crate::api::route_table::check::{GrantedGalaxy, effective_subject, of_person};
-use openseat_store::model::{Galaxy, Principal as Member, RoleRow, Space};
+use openseat_store::model::{Galaxy, OfferEnd, Owner, Principal as Member, RoleRow, Space};
 use openseat_store::repo::{
     AccessRepo, GalaxyRepo, GroupRepo, IntegrationRepo, NotifyRepo, RoleRepo, SpaceRepo,
     StoreError, UserRepo, VolumeRepo,
@@ -31,7 +36,7 @@ use openseat_types::id::{GalaxyId, SpaceId};
 use openseat_types::permissions::Perm;
 use openseat_types::units::ByteSize;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The most names a line of the page lists.
@@ -42,7 +47,18 @@ const MAX_NAMED: usize = 100;
 #[serde(rename_all = "snake_case")]
 pub enum Destination {
     /// Into the galaxy, whose members were those of this control revision.
-    Galaxy { control: i64 },
+    Galaxy {
+        control: i64,
+        /// The groups among the members, with the accounts in them, which
+        /// change without the galaxy.
+        #[serde(default)]
+        groups: Vec<NotedGroup>,
+        /// The galaxy roles of the members, and the space roles those give.
+        #[serde(default)]
+        roles: Vec<NotedRole>,
+        #[serde(default)]
+        names: Vec<NotedRole>,
+    },
     /// Offered to the account.
     Account(Who),
     /// To the person, by the offer that this account made at this time.
@@ -51,6 +67,20 @@ pub enum Destination {
         offered_at: i64,
         comes: Comes,
     },
+}
+
+/// A group that a change reaches, with the ids of who is in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotedGroup {
+    pub group: Who,
+    pub member_ids: Vec<String>,
+}
+
+/// A rule that counts only for a member, by its space and its role.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BoundRule {
+    pub space: String,
+    pub role: String,
 }
 
 /// How much comes with a space, as an offer says it.
@@ -190,10 +220,26 @@ impl Spaces {
 struct Reached {
     all: Spaces,
     /// Those with a rule that counts only for a member and names the member,
-    /// or someone of the group.
-    bound: Spaces,
+    /// or someone of the group, by the name of the space role it gives.
+    bound: BTreeMap<String, Spaces>,
+    /// The same rules, for the review to note.
+    rules: BTreeSet<BoundRule>,
     /// Those that the account offered to another.
     offered: Spaces,
+}
+
+impl Reached {
+    /// "the space role viewer in 2 spaces: a, b; the space role ...".
+    fn bound_text(&self) -> String {
+        let text = |(role, spaces): (&String, &Spaces)| {
+            format!("the space role {} in {}", visible(role), spaces.text())
+        };
+        self.bound.iter().map(text).collect::<Vec<_>>().join("; ")
+    }
+
+    fn noted(&self) -> Vec<BoundRule> {
+        self.rules.iter().cloned().collect()
+    }
 }
 
 async fn reached(
@@ -219,11 +265,19 @@ async fn reached(
             .contains(Perm::SpaceOpen);
         let name = space.name.as_str();
         reached.all.add(name, opens);
-        if held
+        for rule in held
             .iter()
-            .any(|rule| rule.galaxy_bound && who.contains(&rule.principal))
+            .filter(|rule| rule.galaxy_bound && who.contains(&rule.principal))
         {
-            reached.bound.add(name, opens);
+            let noted = BoundRule {
+                space: space.id.to_string(),
+                role: rule.role.key().unwrap_or_default().into_owned(),
+            };
+            // One line for the rules of several members of a group.
+            if reached.rules.insert(noted) {
+                let role = space_name(app, rule.role).map_err(error_of)?;
+                reached.bound.entry(role).or_default().add(name, opens);
+            }
         }
         let offer = store.offer(space.id).await?;
         if offer.is_some_and(|offer| member == Member::User(offer.by_user)) {
@@ -335,6 +389,8 @@ async fn prepare_member(
         names.extend(roles_named_by(app, role).await?);
     }
     let shape = |role: &Option<RoleRow>| role.as_ref().map(|r| Shape::of(app, r)).transpose();
+    let reached = reached(app, &person.p, galaxy.id, member).await?;
+    let bound = reached.noted();
     let shown = MemberWords {
         galaxy: galaxy.name.as_str(),
         whom: &whom,
@@ -343,7 +399,7 @@ async fn prepare_member(
         becomes: shape(&new)?,
         spaces_was: gives_in_spaces(app, was.as_ref()).await?,
         spaces_become: gives_in_spaces(app, new.as_ref()).await?,
-        reached: reached(app, &person.p, galaxy.id, member).await?,
+        reached,
     }
     .lines();
     Ok((
@@ -356,6 +412,7 @@ async fn prepare_member(
             role: new.as_ref().map(NotedRole::of),
             names,
             member_ids,
+            bound,
             shown,
         },
         galaxy.name.to_string(),
@@ -438,8 +495,8 @@ impl MemberWords<'_> {
         );
         if self.was.is_none() && !self.reached.bound.is_empty() {
             lines.push(format!(
-                "A rule that counts only for a member of the galaxy starts counting again in {}.",
-                self.reached.bound.text()
+                "A rule that counts only for a member of the galaxy starts counting again: {}.",
+                self.reached.bound_text()
             ));
         }
         lines
@@ -469,8 +526,8 @@ impl MemberWords<'_> {
         if !self.reached.bound.is_empty() {
             lines.push(format!(
                 "A rule that counts only for a member of the galaxy stops counting, for who is \
-                 no member in another way, in {}.",
-                self.reached.bound.text()
+                 no member in another way: {}.",
+                self.reached.bound_text()
             ));
         }
         if !self.reached.offered.is_empty() {
@@ -562,6 +619,26 @@ pub(super) async fn prepare_move(
     }
 }
 
+/// Refuses, as the move would, where the new owner has a space with the same
+/// name of a Connect item.
+async fn refuse_taken_name(app: &App, space: &Space, to: Owner) -> Result<(), Error> {
+    let name = |space: &Space| {
+        let external = space.external.as_ref();
+        external.map(|e| e.name.clone()).filter(|n| !n.is_empty())
+    };
+    let Some(wanted) = name(space) else {
+        return Ok(());
+    };
+    let theirs = app.store.list_spaces().await?;
+    if theirs
+        .iter()
+        .any(|other| other.owner == to && name(other).as_ref() == Some(&wanted))
+    {
+        return Err(StoreError::ExternalNameTaken.into());
+    }
+    Ok(())
+}
+
 /// What ends for every space that gets another owner.
 const ENDS_WITH_A_MOVE: &str = "These end with it: what its viewers agreed that integrations may \
      do for them, the owner's approval of its state, and its access to its own state over its Hub \
@@ -603,6 +680,7 @@ async fn prepare_adoption(
         let bound = "max_spaces";
         return Err(StoreError::AtLimit { bound, max }.into());
     }
+    refuse_taken_name(app, &space, Owner::Galaxy(galaxy.id)).await?;
     let mut shown = vec![format!(
         "The space {} moves into the galaxy {}, which owns it from then on.",
         space.name, galaxy.name
@@ -623,7 +701,8 @@ async fn prepare_adoption(
              rule that counts while it is a member of the galaxy.{now}"
         ));
     }
-    shown.push(members_text(app, &galaxy).await?);
+    let members = members_of(app, &galaxy).await?;
+    shown.extend(members.lines);
     shown.push(ENDS_WITH_A_MOVE.to_owned());
     shown.extend(notification_text(app, space.id).await?);
     shown.push(
@@ -634,6 +713,9 @@ async fn prepare_adoption(
     let stored = Stored::SpaceMove {
         to: Destination::Galaxy {
             control: galaxy.control_revision,
+            groups: members.groups,
+            roles: members.roles,
+            names: members.names,
         },
         galaxy: galaxy_who(&galaxy),
         shown,
@@ -641,32 +723,79 @@ async fn prepare_adoption(
     Ok((stored, space))
 }
 
-/// What the members of the galaxy hold in a space that comes into it.
-async fn members_text(app: &App, galaxy: &Galaxy) -> Result<String, Error> {
-    let mut held: BTreeMap<String, u64> = BTreeMap::new();
-    for member in app.store.galaxy_members(galaxy.id).await? {
-        *held.entry(member.role).or_default() += 1;
+/// The members of a galaxy, as the page of a move into it says and notes
+/// them.
+struct Members {
+    lines: Vec<String>,
+    groups: Vec<NotedGroup>,
+    roles: Vec<NotedRole>,
+    names: Vec<NotedRole>,
+}
+
+/// What the members of the galaxy hold in a space that comes into it, a line
+/// for each galaxy role: the accounts as a number, the groups by name.
+async fn members_of(app: &App, galaxy: &Galaxy) -> Result<Members, Error> {
+    let store = &app.store;
+    let mut held: BTreeMap<String, (u64, Vec<NotedGroup>)> = BTreeMap::new();
+    for member in store.galaxy_members(galaxy.id).await? {
+        let (accounts, groups) = held.entry(member.role).or_default();
+        match member.principal {
+            Member::User(_) => *accounts += 1,
+            Member::Group(id) => {
+                if let Some(group) = store.group(id).await? {
+                    groups.push(NotedGroup {
+                        member_ids: member_ids(app, &group).await?,
+                        group: Who {
+                            name: group.name,
+                            id: id.to_string(),
+                        },
+                    });
+                }
+            }
+        }
     }
-    let mut parts = Vec::new();
-    for (key, members) in held {
-        let Some(role) = app.store.role(RoleKind::Galaxy, &key).await? else {
+    let mut members = Members {
+        lines: Vec::new(),
+        groups: Vec::new(),
+        roles: Vec::new(),
+        names: Vec::new(),
+    };
+    for (key, (accounts, mut groups)) in held {
+        let Some(role) = store.role(RoleKind::Galaxy, &key).await? else {
             continue;
         };
-        let role = Shape::of(app, &role)?;
-        parts.push(format!(
-            "the galaxy role {} ({}): {}",
+        groups.sort_by(|a, b| a.group.name.cmp(&b.group.name));
+        let gives = Shape::of(app, &role)?.space_role;
+        let gives = match gives {
+            Some(gives) => format!(
+                "the space role {}: {}",
+                visible(&gives),
+                gives_in_spaces(app, Some(&role)).await?.join(", ")
+            ),
+            None => "nothing".to_owned(),
+        };
+        let mut by = Vec::new();
+        if accounts > 0 {
+            by.push(count(accounts, "account"));
+        }
+        for noted in &groups {
+            by.push(format!(
+                "the group {} with {} now and whoever is in it later too",
+                noted.group.text(),
+                count(noted.member_ids.len() as u64, "account")
+            ));
+        }
+        members.lines.push(format!(
+            "From then on the members of the galaxy hold in it, by the galaxy role {} {gives}. \
+             It is held by {}.",
             visible(&role.name),
-            count(members, "member"),
-            match &role.space_role {
-                Some(gives) => format!("the space role {}", visible(gives)),
-                None => "nothing".to_owned(),
-            }
+            by.join(", and ")
         ));
+        members.roles.push(NotedRole::of(&role));
+        members.names.extend(roles_named_by(app, &role).await?);
+        members.groups.extend(groups);
     }
-    Ok(format!(
-        "What the members of the galaxy hold in it from then on, by {}.",
-        parts.join("; ")
-    ))
+    Ok(members)
 }
 
 async fn prepare_offer(
@@ -699,7 +828,7 @@ async fn prepare_offer(
     let space = granted.space;
     app.auth.may_offer(&person.p, &space).await?;
     let to = receiver(app, account).await?;
-    app.auth.check_offer(&person.p, &space).await?;
+    let ends = app.auth.check_offer(&person.p, &space).await?;
     let to = Who {
         name: to.name,
         id: to.id.to_string(),
@@ -719,6 +848,16 @@ async fn prepare_offer(
          nothing. What the members of the galaxy hold in it by their galaxy roles ends."
             .to_owned(),
     ];
+    if let Some((old, why)) = ends {
+        shown.push(format!(
+            "The offer of it to the account {}, {}, ends.",
+            visible(&crate::api::user_name(app, old.to_user).await),
+            match why {
+                OfferEnd::Expired => "which is past its time",
+                _ => "whose maker may no longer make it",
+            }
+        ));
+    }
     if !access.galaxy_bound.is_empty() {
         let bound = access.galaxy_bound.iter();
         let bound: Vec<String> = bound.map(|rule| role_text(rule, &[])).collect();
@@ -768,6 +907,7 @@ async fn prepare_acceptance(
     // An offer stands only for a space of a galaxy.
     let galaxy = space.owner.galaxy();
     let galaxy = galaxy.ok_or_else(openseat_auth::galaxies::no_offer)?;
+    refuse_taken_name(app, &space, Owner::User(person.user_id())).await?;
     let comes = Comes::of(app, space.id).await?;
     let shown = vec![
         format!(
@@ -784,6 +924,9 @@ async fn prepare_acceptance(
          galaxy's volumes: the volumes and their files stay in the galaxy."
             .to_owned(),
         ENDS_WITH_A_MOVE.to_owned(),
+        // Whether it has one is not theirs to know yet.
+        "A notification, if it has one, is suspended, and its waiting calls are deleted."
+            .to_owned(),
         "A rule of the space that is not for members of the galaxy alone goes on: look at them, \
          and at who knows its secrets, once it is yours."
             .to_owned(),
@@ -852,6 +995,7 @@ pub(super) async fn perform(
             role,
             names,
             member_ids: noted_members,
+            bound,
             ..
         } => {
             // The handler compares the names and the new role where it uses
@@ -877,6 +1021,17 @@ pub(super) async fn perform(
                     let group = visible(&principal.name);
                     return Err(changed(&format!("Who is in the group {group}")));
                 }
+            }
+            let of = galaxy.id.parse::<GalaxyId>().ok();
+            let member = rule_principal(*principal_kind, &principal.id);
+            let (Some(of), Some(member)) = (of, member) else {
+                return Err(changed(&what));
+            };
+            if reached(app, &person, of, member).await?.noted() != *bound {
+                return Err(changed(&format!(
+                    "What the rules of the spaces give {}",
+                    visible(&principal.name)
+                )));
             }
             let caller = of_person(person, ctx, member_route(role.is_some())).map_err(error_of)?;
             let member = (
@@ -949,7 +1104,33 @@ pub(super) async fn perform_move(
         offer: None,
     };
     let done = match to {
-        Destination::Galaxy { control } => {
+        Destination::Galaxy {
+            control,
+            groups,
+            roles,
+            names,
+        } => {
+            let galaxy_roles = roles.iter().map(|role| (RoleKind::Galaxy, role));
+            let space_roles = names.iter().map(|role| (RoleKind::Space, role));
+            for (kind, role) in galaxy_roles.chain(space_roles) {
+                if role_as_noted(app, kind, role).await?.is_none() {
+                    return Err(changed(&format!("The role {}", visible(&role.name))));
+                }
+            }
+            for noted in groups {
+                let now = match noted.group.id.parse() {
+                    Ok(id) => app.store.group(id).await?,
+                    Err(_) => None,
+                };
+                let same = match now {
+                    Some(group) => member_ids(app, &group).await? == noted.member_ids,
+                    None => false,
+                };
+                if !same {
+                    let group = visible(&noted.group.name);
+                    return Err(changed(&format!("Who is in the group {group}")));
+                }
+            }
             noted.control = Some(*control);
             adopt_noting(app, caller, &galaxy.name, name, Some(&noted)).await
         }
