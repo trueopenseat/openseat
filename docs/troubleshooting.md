@@ -2467,7 +2467,7 @@ The volume holds more than its quota, or more than the quota you asked for. A ne
 
 HTTP 400. Fault: caller.
 
-The path of a mount is not one that is allowed. It lies under `/mnt` and has one to four parts of lower-case letters, digits, `.`, `_` and `-`, none of which starts with a `.` or is `openseat` or `shim`; for example `/mnt/shared`. Two mounts of a space cannot have the same path.
+The path of a mount is not one that is allowed. It lies under `/mnt` and has one to four parts of lower-case letters, digits, `.`, `_` and `-`, none of which starts with a `.`, is `shim` or begins with `openseat`; for example `/mnt/shared`. Two mounts of a space cannot have the same path.
 
 ### `volume.too_many`
 

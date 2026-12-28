@@ -398,12 +398,13 @@ that release does not know their containers.
 2770. The Hub's user cannot read it: maintenance containers do all the work,
 and each mounts that one directory and nothing else of the host's but the
 Hub's shim. A file `<id>.unconfirmed` beside a volume says that its hard
-quota is not set yet. Leave these names to the Hub.
+quota is not set yet, and a file `<id>.removing` that its removal has begun.
+Leave these names to the Hub.
 
 **In a container.** An instance or a run gets the volumes that its
 deployment names, at most eight, each at a path of one to four parts under
-`/mnt`. No part is `openseat` or `shim`, which are names of the Hub's own
-directories in a container:
+`/mnt`. No part is `shim` or begins with `openseat`, as the names of the
+Hub's own directories in a container do:
 
 *   The container gets the group of each volume, and those groups only. When
     it writes to one of them its umask is `0007`, so that the other apps of
@@ -454,8 +455,9 @@ it.
 No part of the way from `storage.volumes_dir` to a volume may be a mount of
 its own; the helper sets no quota there. It also changes no quota while the
 volumes of another `podman` backend cannot all be read, or when the limit of
-the volume was changed by somebody else. The answer says which of these it
-is. The volume then keeps the limit it has.
+the volume was changed by somebody else. The Hub's log says which of these it
+is; the person who asked is told to ask an administrator. The volume then
+keeps the limit it has.
 
 A hard quota holds for every app, whose container cannot change to which
 volume a file is counted. It does not hold for `openseat-runtime` itself on
@@ -463,16 +465,20 @@ the host. That user should own nothing else on the file system of the
 volumes, and `user_allow_other` stays off in `/etc/fuse.conf`.
 
 **Measuring and removing.** Both walk the volume while apps may write to it.
-They follow no link and enter no other file system that is mounted in it.
-Each has 300 seconds, and a backend measures or removes one volume at a time:
-another one is answered with "try again later". A measure refuses a volume with directories more than
-512 levels deep in one another or with more than 1,048,576 files that have
-several names. It counts a file with several names once, and names up to 20
-entries that the volume's group cannot read and write. A volume is not
-removed while an instance or a run that has it still runs. A removal that was
-cut off leaves no volume that can be mounted, and the next one goes on with
-it. A directory that cannot be moved while the volume is over its quota is
-left for last, and the others are removed first.
+They follow no link and enter no other file system that is mounted in it. Each
+has 300 seconds, and a backend measures or removes one volume at a time: the
+others wait for their turn, a removal for up to 330 seconds and a measure for
+up to 10, and are then answered with "try again later". A measure refuses a
+volume with directories more than 512 levels deep in one another or with more
+than 1,048,576 files that have several names. It counts a file with several
+names once, and names up to 20 entries that the volume's group cannot read and
+write. A volume is not removed while an instance or a run that has it still
+runs. A removal that was cut off leaves no volume that can be mounted, and the
+next one goes on with it. A directory that cannot be moved while the volume is
+over its quota is left for last, and the others are removed first. When a
+removal fails all the same, the Hub lifts a hard quota of the volume through
+`openseat-helper` and tries once more. If that fails too, the volume stays
+without a limit; nothing mounts it, and it can still be removed.
 
 **When its disk is not mounted.** The Hub looks for the directory
 `<storage.volumes_dir>/podman/<name of the entry>` before each operation and
@@ -482,8 +488,8 @@ network file system whose server is gone, the operation is refused with
 five seconds and threads of its own, so everything without a volume goes on.
 
 The look is asked of the server itself and not of what the kernel remembers.
-A server that is lost between the look and the start of the container is not
-noticed: Podman then waits for it, and may hold a lock of that container for
+A start looks again right before its container is made. A server that is lost
+after that is not noticed: Podman then waits for it, and may hold a lock of that container for
 which the list of all containers waits too. The backend answers again when
 the server does. Where the server of a network file system can be gone for
 long, mount it with `softerr` or `soft`, so that waiting ends with an error,
@@ -1833,7 +1839,9 @@ package as it was before the set-up (ZU1).
     container, what Podman's inspect says of the groups, a mount that is
     read-only, `/mnt` of the image hidden, an image with a group whose name
     is a number, a network file system whose server is gone, and a hard
-    quota.
+    quota, with it the removal of a volume that is over its quota and holds
+    nothing but directories too deep to be removed in place: the refusal of
+    the moves was simulated.
 *   Volumes with SELinux in enforcing mode. The Hub asks for no change of
     labels. A container may then use a volume only when the directory of the
     volumes has a label for the files of containers (`container_file_t`)

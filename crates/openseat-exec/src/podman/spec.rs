@@ -117,9 +117,8 @@
 //! programs of the image may need, and the volume is in it: with a link to
 //! `/run`, `/mnt/shared` is `/run/shared`. Nothing outside the container is
 //! reached. That the volume does not then lie over the Hub's own things,
-//! whose directories have `openseat` in their names or are named `shim`, is
-//! the rule of the types crate: no component of a target is one of these
-//! names.
+//! whose names begin with `openseat` or are `shim`, is the rule of the types
+//! crate: no component of a target is such a name.
 //!
 //! Such a container has the groups of its volumes besides its own
 //! (`groups`), as numbers, and never one of the image's `/etc/group`:
