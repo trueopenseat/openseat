@@ -339,7 +339,9 @@ mount it in a space, one needs that and `space.settings.edit` in the space.
 Who may open the galaxy sees its volumes, and the names of the spaces that
 mount them.
 
-The volume is at `/mnt/shared`, or at the path you give below `/mnt`. The
+The volume is at `/mnt/shared`, or at the path you give below `/mnt`. A
+volume whose name the Hub uses for itself there, such as `openseat`, needs a
+path. The
 variable `OPENSEAT_VOLUME_SHARED` holds the directory; a program that reads it
 also works on the `process` kind, where nothing is at `/mnt`. A mount replaces
 the instances of the space. A run that is going keeps the mounts it has. A

@@ -835,15 +835,27 @@ pub(super) fn run(ctx: &Ctx, client: &Client, command: VolumeCommand) -> Result<
             read_only,
             wait,
         } => {
+            let chosen = path.is_none();
             let path = path.unwrap_or_else(|| format!("/mnt/{}", at.volume));
-            mount(
+            let done = mount(
                 ctx,
                 client,
                 &at,
                 &space,
                 &PutMount { path, read_only },
                 &wait,
-            )
+            );
+            done.map_err(|failure| match failure {
+                // The name of the volume is no name for a directory there.
+                Failure::Api(e) if chosen && e.code == ErrorCode::VolumePathInvalid => {
+                    Failure::Api(e).advised(format!(
+                        "No path was given, so it was `/mnt/{0}`. Give another one: `openseat \
+                         galaxy volume mount {1} {0} {space} /mnt/<PATH>`.",
+                        at.volume, at.galaxy
+                    ))
+                }
+                failure => failure,
+            })
         }
         VolumeCommand::Unmount { at, space, wait } => unmount(ctx, client, &at, &space, &wait),
     }

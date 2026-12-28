@@ -8895,6 +8895,21 @@ fn a_volumes_texts_cannot_steer_the_terminal() {
     }
 }
 
+/// Without a path the command chooses one; when the Hub refuses that, it says
+/// how to give another. A path that was given is not advised on.
+#[test]
+fn a_mount_at_a_name_that_is_kept_asks_for_a_path() {
+    let mock = volume_mock(Some(unmounted("ready")), vec![None], |_| {
+        error(ErrorCode::VolumePathInvalid, "`shared` is kept.")
+    });
+    let line = ["mount", "analytics", "shared", "demo"];
+    let ran = volume(&mock, &line, "").expect(1);
+    let advice = "`openseat galaxy volume mount analytics shared demo /mnt/<PATH>`";
+    assert!(flat(&ran.stderr).contains(advice), "{ran:#?}");
+    let ran = volume(&mock, &[&line[..], &["/mnt/shim"]].concat(), "").expect(1);
+    assert!(!flat(&ran.stderr).contains(advice), "{ran:#?}");
+}
+
 #[test]
 fn a_volume_or_a_galaxy_that_is_not_there_is_said() {
     let mock = Mock::start(|r| {

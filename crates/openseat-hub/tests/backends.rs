@@ -2643,3 +2643,35 @@ fn a_deploy_entry_does_not_open_a_space_by_its_project_file() {
         }
     }
 }
+
+/// Volumes are looked after only when what runs was adopted, on every
+/// backend: before that a volume looks unused while its application runs. A
+/// backend that does not list at the start holds it back until it does.
+#[test]
+fn volumes_are_looked_after_only_when_every_backend_is_adopted() {
+    use std::sync::atomic::Ordering;
+    let dir = temp();
+    let fakes = Fakes::new();
+    let error = openseat_types::Error::new(
+        openseat_types::ErrorCode::InstanceLost,
+        "the runtime does not answer",
+    );
+    fakes.b.fail_list(Some(error));
+    let hub = Hub::start(dir.path(), &fakes, true, "");
+    assert_eq!(hub.app.dispatcher.held_backends(), ["b"]);
+    let looks = || hub.app.looks_after_volumes.load(Ordering::SeqCst);
+    assert!(!looks(), "what runs on `b` is not known");
+    fakes.b.fail_list(None);
+    let began = std::time::Instant::now();
+    while !looks() {
+        assert!(began.elapsed() < Duration::from_secs(60), "never begun");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(hub.app.dispatcher.held_backends().is_empty());
+    drop(hub);
+
+    // Every backend lists: it begins with the start.
+    let dir = temp();
+    let hub = Hub::start(dir.path(), &Fakes::new(), true, "");
+    assert!(hub.app.looks_after_volumes.load(Ordering::SeqCst));
+}

@@ -75,6 +75,9 @@ pub struct App {
     pub detects: Arc<crate::api::content_types::DetectGate>,
     /// The places for counting a volume because somebody asked.
     pub measures: Arc<tokio::sync::Semaphore>,
+    /// Whether this Hub looks after the volumes: from when it has adopted
+    /// what runs on every backend.
+    pub looks_after_volumes: Arc<std::sync::atomic::AtomicBool>,
     /// Checks a submitted content type definition in a process of its
     /// own.
     pub checker: crate::eval_child::Checker,

@@ -302,17 +302,9 @@ pub fn table() -> &'static [Row] {
             Need::Galaxy(Perm::GalaxyOpen),
             Dash::Read
         ),
-        row!(t_galaxies::VOLUME, Need::Galaxy(Perm::GalaxyOpen), Dash::Read, cases: &[Case::beside(MEASURE_NOW, Need::Galaxy(Perm::GalaxyVolumesManage))]),
-        row!(
-            t_galaxies::CREATE_VOLUME,
-            Need::Galaxy(Perm::GalaxyVolumesManage),
-            Dash::Review
-        ),
-        row!(
-            t_galaxies::UPDATE_VOLUME,
-            Need::Galaxy(Perm::GalaxyVolumesManage),
-            Dash::Review
-        ),
+        row!(t_galaxies::VOLUME, Need::Galaxy(Perm::GalaxyOpen), Dash::Read, cases: &[Case::beside(MEASURE_NOW, Need::Galaxy(Perm::GalaxyVolumesManage))], also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::CREATE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::UPDATE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(
             t_galaxies::DELETE_VOLUME,
             Need::Galaxy(Perm::GalaxyVolumesManage),
@@ -1090,6 +1082,9 @@ mod tests {
                 types::spaces::GET,
                 &[SpaceSettingsRead, SpaceLogsRead, ServerStatusRead],
             ),
+            (types::galaxies::VOLUME, &[ServerStatusRead]),
+            (types::galaxies::CREATE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::UPDATE_VOLUME, &[ServerStatusRead]),
             (types::spaces::CREATE, &[ServerStatusRead]),
             (
                 types::spaces::UPDATE,

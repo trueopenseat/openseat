@@ -596,6 +596,28 @@ async fn a_dashboard_token_reads_the_volumes_and_changes_nothing() {
     }
 }
 
+/// What a backend says of the host's directories is for administrators.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_administrator_is_told_a_path_of_the_host() {
+    let hub = world().await;
+    // The tree is gone, so the count fails with its path.
+    let tree = tree(&hub, "shared").await;
+    std::fs::remove_dir_all(&tree).unwrap();
+    let path = format!("{SHARED}?measure=true");
+    let host = hub.app.config.server.data_dir.display().to_string();
+    let told = hub.get("adm", &path).await;
+    assert!(!told.status.is_success());
+    assert!(told.message().contains(&host), "{}", told.message());
+    let owner = hub.get("gown", &path).await;
+    assert_eq!(owner.outcome(), told.outcome());
+    assert!(!owner.message().contains(&host), "{}", owner.message());
+    assert!(
+        owner.message().contains("administrator"),
+        "{}",
+        owner.message()
+    );
+}
+
 /// `admin status` says how each backend keeps quotas, and `check` reads the
 /// volumes of the database. A look at a backend that does not answer costs
 /// its part and not the answer. An installation without volumes sees none of

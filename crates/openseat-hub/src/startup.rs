@@ -1764,6 +1764,7 @@ async fn build_app(
             open_addresses: Arc::default(),
             follows: Arc::default(),
             detects: Arc::default(),
+            looks_after_volumes: Arc::default(),
             measures: Arc::new(tokio::sync::Semaphore::new(
                 crate::api::volumes::MAX_MEASURES,
             )),
@@ -1925,7 +1926,6 @@ pub async fn recover(app: &App) -> Result<(), String> {
     app.deployer.start_outbox();
     app.deployer.start_notifier();
     app.deployer.start_follower();
-    app.deployer.start_volumes();
     start_janitor(app).await;
     let specs = app
         .deployer
@@ -1964,7 +1964,19 @@ pub async fn recover(app: &App) -> Result<(), String> {
         app.deployer
             .start_converging(app.config.cluster.poll_interval.as_std());
     }
-    if !held.is_empty() {
+    // Only now: before the adoption a volume looks unused while the instance
+    // that writes to it still runs, and could be removed under it. That is so
+    // for a backend that did not list, too, until it does.
+    let look_after_volumes = {
+        let (deployer, started) = (app.deployer.clone(), app.looks_after_volumes.clone());
+        move || {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            deployer.start_volumes();
+        }
+    };
+    if held.is_empty() {
+        look_after_volumes();
+    } else {
         let dispatcher = app.dispatcher.clone();
         let sockets: Vec<_> = app
             .socket_backends
@@ -1981,6 +1993,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
                 }
                 if dispatcher.held_backends().is_empty() {
                     tracing::info!(spaces = report.spaces, "instances adopted");
+                    look_after_volumes();
                     for sockets in &sockets {
                         sweep_hub_sockets(sockets, &unplaced).await;
                     }

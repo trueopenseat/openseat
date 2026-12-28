@@ -23,6 +23,7 @@ use openseat_types::api::galaxies::{
 use openseat_types::config::BackendKind;
 use openseat_types::galaxies::VolumeName;
 use openseat_types::id::{GalaxyId, SpaceId, SpaceName, VolumeId};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,6 +46,34 @@ fn by(caller: &Caller) -> By {
 
 fn broken(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::DeployInterrupted, message)
+}
+
+/// Whether the text names a path of the host. Where a space sees a volume,
+/// below `/mnt`, is none.
+fn names_a_path(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "`'\"(),;:=".contains(c))
+        .any(|word| word.len() > 1 && word.starts_with('/') && !word.starts_with("/mnt/"))
+}
+
+/// What a backend says of its volumes, for this caller: where the host keeps
+/// them is for who may read the status of the server. Everybody else is told
+/// who can say more, and the log has the whole text.
+fn said_to(caller: &Caller, text: String) -> String {
+    if !names_a_path(&text) || caller.holds(Perm::ServerStatusRead) {
+        return text;
+    }
+    tracing::warn!("a backend said of its volumes: {text}");
+    "The backend cannot do this for a volume now. Ask an administrator: `openseat admin status` \
+     and the log of the Hub say why."
+        .to_owned()
+}
+
+/// An error of the deployer, as this caller is told it.
+fn told(caller: &Caller) -> impl FnOnce(Error) -> Error {
+    move |mut error| {
+        error.message = said_to(caller, error.message);
+        error
+    }
 }
 
 /// The volume with this name in the galaxy. A text that is no volume's name
@@ -161,7 +190,7 @@ pub async fn get(
     };
     let mut volume = volume_named(&app, galaxy.id, &volume).await?;
     if query.measure {
-        measure(&app, &volume).await?;
+        measure(&app, &caller, &volume).await?;
         volume = volume_named(&app, galaxy.id, &volume.name).await?;
     }
     Ok(ok(&changed(&app, volume, Vec::new()).await?))
@@ -171,7 +200,7 @@ pub async fn get(
 /// own, which keeps its place until it has ended: neither a client that goes
 /// away nor the end of the wait lets one more begin beside a backend that
 /// hangs.
-async fn measure(app: &Arc<App>, volume: &model::Volume) -> ApiResult<()> {
+async fn measure(app: &Arc<App>, caller: &Caller, volume: &model::Volume) -> ApiResult<()> {
     let busy = |message: String| Error::new(ErrorCode::DeployInProgress, message);
     let place = Arc::clone(&app.measures).try_acquire_owned().map_err(|_| {
         busy(format!(
@@ -187,7 +216,7 @@ async fn measure(app: &Arc<App>, volume: &model::Volume) -> ApiResult<()> {
     });
     match tokio::time::timeout(MEASURE_LIMIT, counting).await {
         Ok(Ok(counted)) => {
-            counted?;
+            counted.map_err(told(caller))?;
             Ok(())
         }
         Ok(Err(e)) => Err(broken(format!("the count stopped: {e}")).into()),
@@ -217,7 +246,8 @@ pub async fn create(
         quota: body.quota,
         shared_writers: body.shared_writers,
     };
-    let made = app.deployer.create_volume(new, by(&caller)).await?;
+    let made = app.deployer.create_volume(new, by(&caller)).await;
+    let made = made.map_err(told(&caller))?;
     Ok(created(&changed(&app, made, Vec::new()).await?))
 }
 
@@ -242,7 +272,9 @@ pub async fn update(
     let (volume, warnings) = app
         .deployer
         .resize_volume(volume.id, revision, change, by(&caller))
-        .await?;
+        .await
+        .map_err(told(&caller))?;
+    let warnings = warnings.into_iter().map(|w| said_to(&caller, w)).collect();
     Ok(ok(&changed(&app, volume, warnings).await?))
 }
 
@@ -337,4 +369,28 @@ pub async fn delete_mount(
         .await;
     app.space_changed(&space);
     mounted(&app, &volume, &space, done?, Vec::new()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_a_path;
+
+    #[test]
+    fn a_path_of_the_host_is_told_from_other_words() {
+        for text in [
+            "`/data/volumes` has no hard quotas",
+            "cannot read (/proc/self/mountinfo)",
+            "volumes_dir=/data",
+        ] {
+            assert!(names_a_path(text), "{text}");
+        }
+        for text in [
+            "read and/or write",
+            "`/mnt/shared` is no place",
+            "`openseat-hub` / helper",
+            "set `storage.measured_quotas = true`",
+        ] {
+            assert!(!names_a_path(text), "{text}");
+        }
+    }
 }
