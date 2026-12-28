@@ -2433,6 +2433,12 @@ HTTP 409. Fault: caller.
 
 Another space already mounts the volume to write, and the volume allows one writer. Mount it read-only, or turn on shared writers for the volume if its programs can write at the same time.
 
+The space may also have given the volume up already, while something of it can still write. The message then says what is waited for, such as an instance that still serves, a run, or a node by its name. Try again when that has ended. A node that was declared gone or started again counts for one hour, and one that stopped and left its instances running for 24 hours at most: see [who may still use a volume](./cluster.md#who-may-still-use-a-volume).
+
+### A volume that stays although it was to be removed
+
+The event `volume.removal_delayed`: a volume was to be removed more than a day ago, and its files are still there. The event says why. Either a space or a node may still use it, which the event names: wait, stop what is named, or see [who may still use a volume](./cluster.md#who-may-still-use-a-volume). Or the backend does not answer or refuses the removal: do what its message says. The Hub tries again by itself.
+
 ### `volume.no_room`
 
 HTTP 409. Fault: operator.
@@ -2461,7 +2467,7 @@ The volume holds more than its quota, or more than the quota you asked for. A ne
 
 HTTP 400. Fault: caller.
 
-The path of a mount is not one that is allowed. It lies under `/mnt` and has one to four parts of lower-case letters, digits, `.`, `_` and `-`, none of which starts with a `.` or is `openseat` or `shim`; for example `/mnt/shared`. Two mounts of a space cannot have the same path.
+The path of a mount is not one that is allowed. It lies under `/mnt` and has one to four parts of lower-case letters, digits, `.`, `_` and `-`, none of which starts with a `.`, is `shim` or begins with `openseat`; for example `/mnt/shared`. Two mounts of a space cannot have the same path.
 
 ### `volume.too_many`
 

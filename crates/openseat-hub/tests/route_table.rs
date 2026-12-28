@@ -293,6 +293,7 @@ fn concrete(template: &str, ids: &Ids) -> String {
         .replace("{integration}", "nothing-here")
         .replace("{galaxy}", "analytics")
         .replace("{space}", "loaned")
+        .replace("{volume}", "shared")
 }
 
 /// A token of the account that made `token`, with these scopes.
@@ -356,6 +357,10 @@ fn body_for(route: &Route) -> Body {
         (Method::Post, p) if p.ends_with("/addresses") => r#"{"value":"app.example.test"}"#,
         (Method::Put, p) if p.ends_with("/notify") => r#"{"url":"https://hooks.example.test/in"}"#,
         (Method::Put, p) if p.contains("/members/") => r#"{"role":"member"}"#,
+        (Method::Post, p) if p.ends_with("/volumes") => {
+            r#"{"name":"shared","kind":"process","quota":4096}"#
+        }
+        (Method::Put, p) if p.contains("/mounts/") => r#"{"path":"/mnt/shared","read_only":true}"#,
         (Method::Put, "/api/v1/users/me/mail") => r#"{"off":true}"#,
         (Method::Post, "/api/v1/admin/mail/test") => r#"{"to":"someone@example.test"}"#,
         _ => "{}",
@@ -702,7 +707,11 @@ async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_wi
 }
 
 /// The routes of galaxies that need a server permission.
-const GALAXIES_SERVER_ROUTES: &[Route] = &[galaxies::CREATE, galaxies::PUT_BOUNDS];
+const GALAXIES_SERVER_ROUTES: &[Route] = &[
+    galaxies::CREATE,
+    galaxies::PUT_BOUNDS,
+    galaxies::RESTORE_VOLUME,
+];
 
 /// The lists that show what the caller may open, or is offered.
 const GALAXIES_ACCOUNT_ROUTES: &[Route] = &[galaxies::LIST, galaxies::OFFERS];
@@ -713,6 +722,8 @@ const GALAXY_READ_ROUTES: &[Route] = &[
     galaxies::MEMBERS,
     galaxies::EVENTS,
     galaxies::SPACES,
+    galaxies::VOLUMES,
+    galaxies::VOLUME,
 ];
 const GALAXY_WRITE_ROUTES: &[Route] = &[
     galaxies::UPDATE,
@@ -721,11 +732,19 @@ const GALAXY_WRITE_ROUTES: &[Route] = &[
     galaxies::DELETE_MEMBER,
     galaxies::CREATE_SPACE,
     galaxies::ADOPT,
+    galaxies::CREATE_VOLUME,
+    galaxies::UPDATE_VOLUME,
+    galaxies::DELETE_VOLUME,
 ];
 
 /// The routes of a space that is in the galaxy, and those of the account
 /// that it is offered to.
-const GALAXY_SPACE_ROUTES: &[Route] = &[galaxies::PUT_OFFER, galaxies::DELETE_OFFER];
+const GALAXY_SPACE_ROUTES: &[Route] = &[
+    galaxies::PUT_OFFER,
+    galaxies::DELETE_OFFER,
+    galaxies::PUT_MOUNT,
+    galaxies::DELETE_MOUNT,
+];
 const OFFERED_ROUTES: &[Route] = &[galaxies::ACCEPT, galaxies::DECLINE];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

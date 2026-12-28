@@ -6283,6 +6283,30 @@ mod tests {
                 "t_galaxies::DECLINE",
                 none("an offer is declined with the CLI"),
             ),
+            (
+                "t_galaxies::CREATE_VOLUME",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::UPDATE_VOLUME",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::DELETE_VOLUME",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::RESTORE_VOLUME",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::PUT_MOUNT",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
+            (
+                "t_galaxies::DELETE_MOUNT",
+                none("a galaxy has no page of the dashboard yet"),
+            ),
         ]
     }
 

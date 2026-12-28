@@ -1,6 +1,5 @@
-//! The bodies of galaxies, their members and volumes, and of offers of their
-//! spaces (design `galaxies.md`, part A §7). The routes of volumes come with
-//! the pieces that serve them.
+//! The routes and bodies of galaxies, their members and volumes, and of
+//! offers of their spaces (design `galaxies.md`, part A §7).
 
 use super::access::AccessRule;
 use super::hub_socket::Attachment;
@@ -138,6 +137,86 @@ pub const ACCEPT: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/accept
 /// `POST /spaces/{name}/decline`. As [`ACCEPT`], and ends the offer. Body
 /// [`NoFields`]; answers `204`.
 pub const DECLINE: Route = Route::new(Method::Post, "/api/v1/spaces/{name}/decline");
+
+/// `GET /galaxies/{galaxy}/volumes`. `galaxy.open`. Answers `200` with a list
+/// of [`Volume`], by name: those of every state, the deleted ones that can
+/// still be restored included.
+pub const VOLUMES: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/volumes");
+
+/// `GET /galaxies/{galaxy}/volumes/{volume}`. `galaxy.open`. Query
+/// [`VolumeQuery`]; answers `200` with [`Volume`]. With `measure=true` the
+/// Hub counts now what the volume holds, which can take minutes: that needs
+/// `galaxy.volumes.manage`. A Hub node counts two volumes at a time for this
+/// route; one more is `deploy.in_progress`. A name that no volume of the
+/// galaxy has is `volume.not_found`, on every route of a volume.
+pub const VOLUME: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/volumes/{volume}");
+
+/// `POST /galaxies/{galaxy}/volumes`. `galaxy.volumes.manage`. Body
+/// [`CreateVolume`]; answers `201` with [`Volume`] when its storage is made.
+/// Until then the volume is listed as `creating`. When the storage cannot be
+/// made, the answer has the reason, and so has the galaxy's event
+/// `volume.create_failed`; the volume goes away.
+pub const CREATE_VOLUME: Route = Route::new(Method::Post, "/api/v1/galaxies/{galaxy}/volumes");
+
+/// `PATCH /galaxies/{galaxy}/volumes/{volume}`. `galaxy.volumes.manage`. Takes
+/// `If-Match`. Body [`UpdateVolume`]; answers `200` with [`Volume`].
+pub const UPDATE_VOLUME: Route =
+    Route::new(Method::Patch, "/api/v1/galaxies/{galaxy}/volumes/{volume}").with_if_match();
+
+/// `DELETE /galaxies/{galaxy}/volumes/{volume}`. `galaxy.volumes.manage`.
+/// Takes `If-Match`. Answers `200` with [`Volume`], whose `delete_after` says
+/// until when it can be restored. A volume that a space mounts is
+/// `volume.in_use`.
+pub const DELETE_VOLUME: Route =
+    Route::new(Method::Delete, "/api/v1/galaxies/{galaxy}/volumes/{volume}").with_if_match();
+
+/// `POST /galaxies/{galaxy}/volumes/{volume}/restore`.
+/// `server.galaxies.manage`. Body [`NoFields`]; answers `200` with
+/// [`Volume`]. Brings back a deleted volume whose data is not removed yet.
+pub const RESTORE_VOLUME: Route = Route::new(
+    Method::Post,
+    "/api/v1/galaxies/{galaxy}/volumes/{volume}/restore",
+);
+
+/// `PUT /galaxies/{galaxy}/volumes/{volume}/mounts/{space}`.
+/// `galaxy.volumes.manage`, and `space.settings.edit` in the space. Body
+/// [`PutMount`]; answers `202` with the [`super::changes::Change`] that
+/// replaces the instances of the space, or `200` with [`Volume`] when it runs
+/// none. A space that is not in the galaxy, or that the caller may not open,
+/// is `galaxy.space_not_in`.
+pub const PUT_MOUNT: Route = Route::new(
+    Method::Put,
+    "/api/v1/galaxies/{galaxy}/volumes/{volume}/mounts/{space}",
+);
+
+/// `DELETE /galaxies/{galaxy}/volumes/{volume}/mounts/{space}`. As
+/// [`PUT_MOUNT`], with no body: takes the volume from the space. Its data
+/// stays.
+pub const DELETE_MOUNT: Route = Route::new(
+    Method::Delete,
+    "/api/v1/galaxies/{galaxy}/volumes/{volume}/mounts/{space}",
+);
+
+/// The path of the volumes of a galaxy.
+pub fn volumes_path(galaxy: &GalaxyName) -> String {
+    path(&VOLUMES, &[galaxy.as_str()])
+}
+
+/// The path of one volume.
+pub fn volume_path(galaxy: &GalaxyName, volume: &VolumeName) -> String {
+    path(&VOLUME, &[galaxy.as_str(), volume.as_str()])
+}
+
+/// The path that restores a volume.
+pub fn restore_volume_path(galaxy: &GalaxyName, volume: &VolumeName) -> String {
+    path(&RESTORE_VOLUME, &[galaxy.as_str(), volume.as_str()])
+}
+
+/// The path of the mount of a volume in a space.
+pub fn mount_path(galaxy: &GalaxyName, volume: &VolumeName, space: &SpaceName) -> String {
+    let names = [galaxy.as_str(), volume.as_str(), space.as_str()];
+    path(&PUT_MOUNT, &names)
+}
 
 /// The path of the bounds of a galaxy.
 pub fn bounds_path(galaxy: &GalaxyName) -> String {
@@ -347,6 +426,23 @@ pub struct Volume {
     pub unshared_files: Option<u64>,
     pub revision: i64,
     pub mounts: Vec<Mount>,
+    /// Until when a deleted volume can be restored; absent for another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_after: Option<Timestamp>,
+    /// What the answer to a change warns of, each a sentence; absent when
+    /// there is nothing, and in the answer to a read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The query of [`VOLUME`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeQuery {
+    /// Whether to count now what the volume holds, instead of answering with
+    /// the last measurement.
+    #[serde(default)]
+    pub measure: bool,
 }
 
 /// The body that makes a volume.
@@ -508,7 +604,27 @@ mod tests {
             member_path(&galaxy, PrincipalKind::Group, "data team"),
             "/api/v1/galaxies/analytics/members/group/data%20team"
         );
-        for route in [UPDATE, DELETE, PUT_MEMBER, DELETE_MEMBER, PUT_BOUNDS] {
+        let volume: VolumeName = "shared".parse().unwrap();
+        let one = "/api/v1/galaxies/analytics/volumes";
+        assert_eq!(volumes_path(&galaxy), one);
+        assert_eq!(volume_path(&galaxy, &volume), format!("{one}/shared"));
+        assert_eq!(
+            restore_volume_path(&galaxy, &volume),
+            format!("{one}/shared/restore")
+        );
+        assert_eq!(
+            mount_path(&galaxy, &volume, &space),
+            format!("{one}/shared/mounts/board")
+        );
+        for route in [
+            UPDATE,
+            DELETE,
+            PUT_MEMBER,
+            DELETE_MEMBER,
+            PUT_BOUNDS,
+            UPDATE_VOLUME,
+            DELETE_VOLUME,
+        ] {
             assert!(route.if_match, "{}", route.path);
         }
     }
@@ -554,34 +670,41 @@ mod tests {
                 "my_galaxy_permissions": ["galaxy.open", "galaxy.volumes.manage"]
             }),
         );
-        round_trip(
-            &Volume {
-                id: ID.parse().unwrap(),
-                name: "shared".parse().unwrap(),
-                kind: BackendKind::Systemd,
-                backend: None,
-                quota: 53_687_091_200,
-                method: QuotaMethod::Hard,
-                used: Some(1_073_741_824),
-                measured_at: Some(at()),
-                state: VolumeState::Ready,
-                shared_writers: false,
-                unshared_files: Some(0),
-                revision: 2,
-                mounts: vec![Mount {
-                    space: "ingest".parse().unwrap(),
-                    path: "/mnt/shared".into(),
-                    read_only: false,
-                }],
-            },
-            json!({
-                "id": ID, "name": "shared", "kind": "systemd", "backend": null,
-                "quota": 53_687_091_200_u64, "method": "hard", "used": 1_073_741_824,
-                "measured_at": AT, "state": "ready", "shared_writers": false,
-                "unshared_files": 0, "revision": 2,
-                "mounts": [{"space": "ingest", "path": "/mnt/shared", "read_only": false}]
-            }),
-        );
+        let mut volume = Volume {
+            id: ID.parse().unwrap(),
+            name: "shared".parse().unwrap(),
+            kind: BackendKind::Systemd,
+            backend: None,
+            quota: 53_687_091_200,
+            method: QuotaMethod::Hard,
+            used: Some(1_073_741_824),
+            measured_at: Some(at()),
+            state: VolumeState::Ready,
+            shared_writers: false,
+            unshared_files: Some(0),
+            revision: 2,
+            mounts: vec![Mount {
+                space: "ingest".parse().unwrap(),
+                path: "/mnt/shared".into(),
+                read_only: false,
+            }],
+            delete_after: None,
+            warnings: Vec::new(),
+        };
+        let mut said = json!({
+            "id": ID, "name": "shared", "kind": "systemd", "backend": null,
+            "quota": 53_687_091_200_u64, "method": "hard", "used": 1_073_741_824,
+            "measured_at": AT, "state": "ready", "shared_writers": false,
+            "unshared_files": 0, "revision": 2,
+            "mounts": [{"space": "ingest", "path": "/mnt/shared", "read_only": false}]
+        });
+        round_trip(&volume, said.clone());
+        // What there is nothing to say of is absent.
+        volume.delete_after = Some(at());
+        volume.warnings = vec!["Look at it.".into()];
+        said["delete_after"] = json!(AT);
+        said["warnings"] = json!(["Look at it."]);
+        round_trip(&volume, said);
         let mut offer = Offer {
             space: "board".parse().unwrap(),
             galaxy: "analytics".parse().unwrap(),
@@ -632,6 +755,7 @@ mod tests {
         refuses_unknown::<PutMember>(json!({"role": "member"}));
         refuses_unknown::<CreateVolume>(json!({"name": "shared", "kind": "systemd", "quota": 1}));
         refuses_unknown::<UpdateVolume>(json!({}));
+        refuses_unknown::<VolumeQuery>(json!({}));
         refuses_unknown::<PutMount>(json!({"path": "/mnt/shared", "read_only": true}));
         refuses_unknown::<PutOffer>(json!({"to_user": "someone"}));
 

@@ -156,6 +156,9 @@ pub struct Scripted {
     removals_held: Arc<AtomicUsize>,
     pause_removals: Arc<std::sync::atomic::AtomicBool>,
     removals_paused: Arc<AtomicUsize>,
+    /// The volumes whose calls hang, and how many calls were begun for each.
+    held_volumes: Arc<watch::Sender<std::collections::HashSet<openseat_types::id::VolumeId>>>,
+    volume_calls: Arc<Mutex<BTreeMap<openseat_types::id::VolumeId, usize>>>,
 }
 
 impl Scripted {
@@ -174,7 +177,34 @@ impl Scripted {
             removals_held: Arc::new(AtomicUsize::new(0)),
             pause_removals: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             removals_paused: Arc::new(AtomicUsize::new(0)),
+            held_volumes: Arc::new(watch::channel(std::collections::HashSet::new()).0),
+            volume_calls: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Lets every measure, resize and removal of the volume hang, until it
+    /// is let go.
+    pub fn hold_volume(&self, volume: openseat_types::id::VolumeId, hold: bool) {
+        self.held_volumes.send_modify(|held| {
+            if hold {
+                held.insert(volume);
+            } else {
+                held.remove(&volume);
+            }
+        });
+    }
+
+    /// How many measures, resizes and removals of the volume were asked
+    /// for, those that hang included.
+    pub fn volume_calls(&self, volume: openseat_types::id::VolumeId) -> usize {
+        let calls = self.volume_calls.lock().unwrap();
+        calls.get(&volume).copied().unwrap_or(0)
+    }
+
+    async fn volume_call(&self, volume: openseat_types::id::VolumeId) {
+        *self.volume_calls.lock().unwrap().entry(volume).or_default() += 1;
+        let mut held = self.held_volumes.subscribe();
+        let _ = held.wait_for(|held| !held.contains(&volume)).await;
     }
 
     /// While held, every removal of a run asked from now on stops the Hub
@@ -348,6 +378,38 @@ impl Backend for Scripted {
     }
     async fn room_for_move(&self, bytes: u64) -> Result<()> {
         Backend::room_for_move(&self.fake, bytes).await
+    }
+    async fn volume_support(&self) -> openseat_exec::backend::VolumeSupport {
+        Backend::volume_support(&self.fake).await
+    }
+    async fn create_volume(
+        &self,
+        volume: openseat_types::id::VolumeId,
+        quota: u64,
+        hard: bool,
+        group: Option<u32>,
+    ) -> Result<openseat_exec::backend::MadeVolume> {
+        Backend::create_volume(&self.fake, volume, quota, hard, group).await
+    }
+    async fn resize_volume(
+        &self,
+        volume: openseat_types::id::VolumeId,
+        quota: u64,
+        hard: bool,
+    ) -> Result<()> {
+        self.volume_call(volume).await;
+        Backend::resize_volume(&self.fake, volume, quota, hard).await
+    }
+    async fn measure_volume(
+        &self,
+        volume: openseat_types::id::VolumeId,
+    ) -> Result<openseat_exec::backend::VolumeUse> {
+        self.volume_call(volume).await;
+        Backend::measure_volume(&self.fake, volume).await
+    }
+    async fn remove_volume(&self, volume: openseat_types::id::VolumeId) -> Result<bool> {
+        self.volume_call(volume).await;
+        Backend::remove_volume(&self.fake, volume).await
     }
     fn move_refusal(
         &self,
@@ -756,6 +818,7 @@ pub fn config() -> DeployConfig {
         domains_upstream: false,
         publishers: Default::default(),
         rust: Default::default(),
+        volumes: openseat_deploy::VolumeRules::in_dir("/tmp"),
     }
 }
 
@@ -984,6 +1047,18 @@ impl Hub {
         Self::on_with_settings(host, config, build_settings())
     }
 
+    /// [`Hub::on`] before its adoption: it does not know what runs.
+    pub fn starting(host: Host, config: DeployConfig) -> Self {
+        Self::made_on(
+            host,
+            config,
+            build_settings(),
+            platform(),
+            DEFAULT,
+            Vec::new(),
+        )
+    }
+
     /// [`Hub::on`] with the build settings given, such as a stand-in
     /// for uv.
     pub fn on_with_settings(host: Host, config: DeployConfig, settings: BuildSettings) -> Self {
@@ -1002,8 +1077,21 @@ impl Hub {
     }
 
     /// A Hub process whose set has the host's backend, named `default`,
-    /// and `others` beside it.
+    /// and `others` beside it. It takes nothing for left to adopt.
     fn on_set(
+        host: Host,
+        config: DeployConfig,
+        settings: BuildSettings,
+        platform: Platform,
+        default: &str,
+        others: Vec<(&str, Scripted)>,
+    ) -> Self {
+        let hub = Self::made_on(host, config, settings, platform, default, others);
+        hub.dispatcher.nothing_to_adopt();
+        hub
+    }
+
+    fn made_on(
         host: Host,
         config: DeployConfig,
         settings: BuildSettings,

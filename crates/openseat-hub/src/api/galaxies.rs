@@ -412,12 +412,28 @@ pub async fn events(
     let id = galaxy.id.to_string();
     // Events on their way to the database are written first.
     app.events.flush().await;
-    let (found, next) = scan(&app.store, &id, after, since, limit, (BATCH, BATCHES)).await?;
+    let (mut found, next) = scan(&app.store, &id, after, since, limit, (BATCH, BATCHES)).await?;
+    if !caller.holds(Perm::ServerStatusRead) {
+        found.iter_mut().for_each(hide_paths);
+    }
     let items = hub_event_items(&app, found).await?;
     Ok(ok(&Page {
         items,
         next: next.map(|id| id.to_string()),
     }))
+}
+
+/// Leaves out of an event of a volume what a backend said that names a path
+/// of the host, as the answer to the request did.
+fn hide_paths(event: &mut Event) {
+    if !event.kind.starts_with("volume.") {
+        return;
+    }
+    if let Some(serde_json::Value::String(said)) = event.detail.get_mut("message")
+        && let Some(shown) = super::volumes::without_paths(said)
+    {
+        *said = shown;
+    }
 }
 
 /// Reads the log on from `after` and picks out at most `limit` events of the

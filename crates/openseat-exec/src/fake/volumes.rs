@@ -6,7 +6,7 @@ use crate::error::mark_not_started;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::VolumeId;
 use openseat_types::spec::{RunStatus, VolumeMount};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Volume {
     pub(super) quota: u64,
@@ -25,6 +25,8 @@ pub(super) struct Volumes {
     pub(super) busy: BTreeMap<&'static str, u32>,
     /// Creations wait while this is set.
     pub(super) held: bool,
+    /// The calls that wait while they are named here.
+    pub(super) held_calls: BTreeSet<&'static str>,
 }
 
 impl Default for Volumes {
@@ -40,6 +42,7 @@ impl Default for Volumes {
             errors: BTreeMap::new(),
             busy: BTreeMap::new(),
             held: false,
+            held_calls: BTreeSet::new(),
         }
     }
 }

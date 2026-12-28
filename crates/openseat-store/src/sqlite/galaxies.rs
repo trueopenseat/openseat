@@ -15,9 +15,9 @@ use super::{
     repeated_insert, unmatched,
 };
 use crate::model::{
-    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
-    MovedSpace, OfferEnd, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
-    refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
+    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MountEnd, MoveEvents,
+    MoveTo, MovedSpace, OfferEnd, Owner, Principal, Space, SpaceOffer, creators_rule,
+    refuse_first_owner, refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -594,7 +594,6 @@ impl GalaxyRepo for SqliteStore {
             )
             .await?;
             for sql in [
-                "DELETE FROM volume_mounts WHERE space_id = ?",
                 "DELETE FROM access_rules WHERE space_id = ? AND galaxy_bound = 1",
                 DELETE_OFFER,
             ] {
@@ -603,6 +602,14 @@ impl GalaxyRepo for SqliteStore {
         }
         // A spec is built from the owner too (GX-64).
         super::placement::raise_in(&mut tx, &id).await?;
+        if !ended_mounts.is_empty() {
+            super::volumes::remember(&mut tx, &id, None, now, MountEnd::Left).await?;
+            execute(
+                sqlx::query("DELETE FROM volume_mounts WHERE space_id = ?").bind(&id),
+                &mut *tx,
+            )
+            .await?;
+        }
         let stored = fetch_opt(sqlx::query(SPACE).bind(&id), &mut *tx, space_from)
             .await?
             .ok_or(StoreError::NotFound)?;

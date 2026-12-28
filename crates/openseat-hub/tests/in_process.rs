@@ -231,9 +231,9 @@ async fn every_route_of_the_api_is_mounted() {
     // came after: the confirmation of a second node, the dashboard's
     // later reads, hooks and notifications, and the discovery of an
     // integration, the one token shown with what it gives, the list of
-    // uploaded programs, the nine of galaxies and the nine of their
-    // spaces. The list is `ROUTES`.
-    assert_eq!(ROUTES.len(), 139);
+    // uploaded programs, the nine of galaxies, the nine of their
+    // spaces and the eight of volumes. The list is `ROUTES`.
+    assert_eq!(ROUTES.len(), 147);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

@@ -1211,6 +1211,29 @@ fn print_status_backends(backends: &[BackendInfo]) {
         if let Some(token) = &b.api_token {
             println!("  {}", token_line(token));
         }
+        if let Some(volumes) = &b.volumes {
+            println!("  {}", output::clean(&volumes_line(volumes)));
+        }
+        if b.unknown.iter().any(|part| part == "volumes") {
+            println!("  volumes: UNKNOWN (what it can do for them was not read)");
+        }
+    }
+}
+
+/// Whether a backend can keep volumes, and how their quotas are kept.
+fn volumes_line(volumes: &backends::VolumesInfo) -> String {
+    use openseat_types::api::galaxies::QuotaMethod;
+    let kept = match volumes.quota {
+        Some(QuotaMethod::Hard) => "volumes: quotas are enforced by the file system",
+        Some(QuotaMethod::Measured) => "volumes: quotas are NOT enforced, only measured",
+        Some(QuotaMethod::Unknown) => {
+            "volumes: how quotas are kept is not known to this release of the command"
+        }
+        None => "volumes: none can be made now",
+    };
+    match &volumes.reason {
+        Some(reason) => format!("{kept}: {reason}"),
+        None => kept.to_owned(),
     }
 }
 

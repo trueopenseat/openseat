@@ -372,3 +372,52 @@ async fn a_reload_of_definitions_that_differ_from_the_cluster_s_is_refused() {
     // there is none.
     assert!(!first.content_types_alike(&with_types, false).await.unwrap());
 }
+
+/// GX-33: every node keeps the volumes in one directory. A node that has
+/// another, or other groups for them, does not join, and is told which key
+/// to change; the default written out is no difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_with_another_volumes_directory_does_not_join() {
+    const HERE: &str = "ubuntu 24.04 x86_64";
+    let dir = tempfile::tempdir().unwrap();
+    let at = StoreAt::new(&dir.path().join("hub.db")).await;
+    if matches!(at, StoreAt::Sqlite(_)) {
+        eprintln!("OPENSEAT_TEST_POSTGRES names no server: the likeness test did not run");
+        return;
+    }
+    let store = at.open(0).await.unwrap();
+    let first = config(dir.path(), "keys", "");
+    let first = join(&store, &first, dir.path(), "first", HERE).await;
+    first.check_alike().await.unwrap();
+    first.activate().await.unwrap();
+
+    let root = dir.path().display();
+    let cases = [
+        (
+            "elsewhere",
+            format!("[storage]\nvolumes_dir = \"{root}/volumes\"\n"),
+            Some("`storage.volumes_dir`"),
+        ),
+        (
+            "groups",
+            "[isolation]\nvolume_gids = [70000, 70999]\n".to_owned(),
+            Some("`isolation.volume_gids`"),
+        ),
+        (
+            "default",
+            format!("[storage]\nvolumes_dir = \"{root}/data/volumes\"\n"),
+            None,
+        ),
+    ];
+    for (name, extra, refused) in cases {
+        let node = config(dir.path(), "keys", &extra);
+        let node = join(&at.open(0).await.unwrap(), &node, dir.path(), name, HERE).await;
+        match refused {
+            Some(key) => {
+                let said = refusal_of(&node).await;
+                assert!(said.contains(key), "{key}: {said}");
+            }
+            None => node.check_alike().await.unwrap(),
+        }
+    }
+}

@@ -1620,7 +1620,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// From now on this node takes none of the cluster's leases
-    /// (`scheduler`, `janitor`, `retention`), and gives up those it
+    /// (`scheduler`, `janitor`, `retention`, `volumes`), and gives up those it
     /// holds, so that another node takes them at once (stage 5, piece
     /// 5.2e1, §7). A lease whose holder is another node is left alone.
     /// What the node started under them goes on to its end.
@@ -1637,7 +1637,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// Gives up the leases that this draining node holds and has not given
     /// up yet: the drain asks again at each look until it has been done,
     /// since a lease it still holds is renewed by no one but is not free
-    /// until it runs out. Whether all three are given up.
+    /// until it runs out. Whether all are given up.
     pub async fn give_up_leases(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         let holder = openseat_store::model::NodeId(self.node_id());
@@ -1646,6 +1646,7 @@ impl<S: Store + 'static> Deployer<S> {
             crate::scheduler::LEASE,
             crate::janitor::LEASE,
             crate::retention::LEASE,
+            crate::volumes::LEASE,
         ]
         .into_iter()
         .enumerate()
@@ -4469,6 +4470,7 @@ impl<S: Store + 'static> Deployer<S> {
                 variant: run.variant.clone(),
                 image: context.version.image_id.clone(),
                 image_tools,
+                volumes: self.mounts_of(context.space.id).await?,
             },
             &inner.config,
             &inner.layout,

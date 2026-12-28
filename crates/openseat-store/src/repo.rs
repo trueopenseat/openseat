@@ -35,6 +35,7 @@ use crate::model::{
 };
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
+    Unseen,
 };
 use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 use crate::model::{
@@ -43,11 +44,11 @@ use crate::model::{
     SpaceNotify,
 };
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
+use crate::model::{FormerUser, Volume, VolumeMountRow, VolumeStep};
 use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
-use crate::model::{Volume, VolumeMountRow, VolumeStep};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::galaxies::{GalaxyCounts, VolumeState};
 use openseat_types::api::integrations::ConnectionState;
@@ -222,7 +223,7 @@ impl fmt::Display for StoreError {
                 "the quotas of all volumes together would be more than their file system holds",
             ),
             StoreError::WriterTaken => f.write_str(
-                "another space mounts the volume to write; mount it read-only, or let the volume \
+                "another space mounts the volume to write, or did a moment ago; mount it read-only, or let the volume \
                  have shared writers",
             ),
             StoreError::VolumeIdTaken => f.write_str(
@@ -2057,10 +2058,14 @@ pub trait PlacementRepo: Send + Sync {
     /// is the count of a user's own instance that the node has (a row
     /// that is left at zero is removed, C131(6)). Nothing is added. What
     /// runs above its entry is answered. One transaction for each space.
+    /// The spaces of `unseen` are left as they are: those named, and with a
+    /// backend each space that is on it, has a version there, or is on no
+    /// backend yet.
     fn set_own_entries(
         &self,
         node: &NodeId,
         running: &[RunningPlaces],
+        unseen: &Unseen,
     ) -> impl Future<Output = StoreResult<Vec<Dropped>>> + Send;
 
     /// The entries of a space, counted or not, in the order of owner,
@@ -4112,7 +4117,9 @@ pub trait VolumeRepo: Send + Sync {
         now: Millis,
     ) -> impl Future<Output = StoreResult<Volume>> + Send;
     /// Lets several spaces mount a volume to write, or one alone:
-    /// [`StoreError::Conflict`] to turn it off while two do.
+    /// [`StoreError::Conflict`] to turn it off while two do, or one does and
+    /// another one has a row of [`VolumeRepo::former_users`] that says it
+    /// wrote.
     fn set_shared_writers(
         &self,
         id: VolumeId,
@@ -4151,7 +4158,8 @@ pub trait VolumeRepo: Send + Sync {
     /// when the volume is not `ready`, and for one that begins to write
     /// while it is `over_quota`; [`StoreError::Invalid`] when the space is
     /// not of the volume's galaxy, or not on its backend;
-    /// [`StoreError::WriterTaken`] when another space writes and the writers
+    /// [`StoreError::WriterTaken`] when another space writes, or has a row of
+    /// [`VolumeRepo::former_users`] that says it wrote, and the writers
     /// are not shared; [`StoreError::TooMany`] for a ninth mount of the
     /// space; [`StoreError::NameTaken`] for the path of another.
     fn put_mount(
@@ -4179,6 +4187,26 @@ pub trait VolumeRepo: Send + Sync {
         &self,
         volume: VolumeId,
     ) -> impl Future<Output = StoreResult<Vec<VolumeMountRow>>> + Send;
+    /// The spaces whose units may still have the volume, or any volume, by a
+    /// mount that ended or that only reads now, the oldest end first. Each
+    /// write that ends a mount or makes it read-only stores its row with it:
+    /// [`VolumeRepo::put_mount`], [`VolumeRepo::delete_mount`],
+    /// [`GalaxyRepo::move_space`], and every deletion of a space, which also
+    /// gives the rows that the space had its own time and reason.
+    ///
+    /// Another path of a mount stores none: the space still has the volume,
+    /// and the row of the end of that mount takes in its earlier units.
+    fn former_users(
+        &self,
+        volume: Option<VolumeId>,
+    ) -> impl Future<Output = StoreResult<Vec<FormerUser>>> + Send;
+    /// Deletes a row of [`VolumeRepo::former_users`], once none of the units
+    /// it stands for is left. False, and nothing is deleted, when the row is
+    /// not the one that was read: another mount of the space ended since.
+    fn forget_former_user(
+        &self,
+        user: &FormerUser,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// Everything a database implementation provides.

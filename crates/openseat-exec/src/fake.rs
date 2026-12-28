@@ -515,6 +515,23 @@ impl FakeBackend {
         self.lock().volumes.held = hold;
     }
 
+    /// Lets no call of this name (`measure_volume`, `volume_support`) go on
+    /// once it is recorded, while set: a backend that hangs.
+    pub fn hold_volume_call(&self, call: &'static str, hold: bool) {
+        let held = &mut self.lock().volumes.held_calls;
+        if hold {
+            held.insert(call);
+        } else {
+            held.remove(call);
+        }
+    }
+
+    async fn volume_call_held(&self, call: &'static str) {
+        while self.lock().volumes.held_calls.contains(call) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// The quota of a volume that is there, and whether it is a hard one.
     pub fn volume(&self, id: VolumeId) -> Option<(u64, bool)> {
         let inner = self.lock();
@@ -2495,6 +2512,7 @@ impl Backend for FakeBackend {
     }
 
     async fn volume_support(&self) -> VolumeSupport {
+        self.volume_call_held("volume_support").await;
         self.lock().volumes.support.clone()
     }
 
@@ -2529,9 +2547,9 @@ impl Backend for FakeBackend {
     }
 
     async fn measure_volume(&self, volume: VolumeId) -> Result<VolumeUse> {
-        let mut inner = self.lock();
-        inner.calls.push(Call::MeasureVolume { volume });
-        inner.volumes.measure(volume)
+        self.lock().calls.push(Call::MeasureVolume { volume });
+        self.volume_call_held("measure_volume").await;
+        self.lock().volumes.measure(volume)
     }
 
     async fn remove_volume(&self, volume: VolumeId) -> Result<bool> {

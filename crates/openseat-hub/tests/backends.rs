@@ -1837,7 +1837,7 @@ fn admin_status_while_the_gate_is_shut_reads_nothing_of_the_volume_and_says_so()
     now.fetch_add(25_000, Ordering::SeqCst);
     let probe = unread::probe(&lock, Duration::from_secs(30), |role| match role {
         Role::Database => Some(Duration::from_secs(3600)),
-        Role::Notes | Role::Credentials | Role::Tools => None,
+        Role::Notes | Role::Credentials | Role::Tools | Role::Volumes => None,
     });
     let began = std::time::Instant::now();
     let status = hub.on(status_with(&hub.app, &probe));
@@ -2016,7 +2016,7 @@ fn admin_status_bounds_each_read_and_leaves_a_part_unknown_when_it_is_slow() {
     let limit = Duration::from_millis(150);
     let slow = unread::probe(&lock, limit, |role| match role {
         Role::Database | Role::Notes => Some(Duration::from_millis(900)),
-        Role::Credentials | Role::Tools => None,
+        Role::Credentials | Role::Tools | Role::Volumes => None,
     });
     let began = std::time::Instant::now();
     let status = hub.on(status_with(&hub.app, &slow));

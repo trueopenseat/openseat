@@ -41,6 +41,7 @@ use crate::systemd::protocol::HelperErrorCode;
 use crate::systemd::volumes::{BUSY_FOR, no_hard_quota, volume_error, when_free};
 use openseat_shim::volume::Measured;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::helper_protocol::MAX_VOLUME_QUOTA;
 use openseat_types::id::VolumeId;
 use openseat_types::spec::{VolumeMount, VolumeMountsError, check_volume_mounts};
 use std::collections::HashMap;
@@ -55,6 +56,15 @@ pub const VOLUMES_LABEL: &str = "openseat.volumes";
 /// How long a measure or a removal has: both walk the whole volume. What a
 /// removal did not end is taken up by the next.
 pub const WALK_LIMIT: Duration = Duration::from_secs(300);
+
+/// How long a measure, and how long a removal waits for the one that walks
+/// through another volume. Whoever waits longest is next. Nobody can tell
+/// here whether a person or the Hub's own round asks for a measure, so all of
+/// them wait shortly; a removal waits for longer than any walk takes.
+pub const WALK_WAITS: (Duration, Duration) = (
+    Duration::from_secs(10),
+    WALK_LIMIT.saturating_add(Duration::from_secs(30)),
+);
 
 /// Makes the volume in `root`; `Ok(false)` when something is there.
 pub async fn make(
@@ -241,9 +251,12 @@ impl State {
 
 impl State {
     /// One walk through a volume at a time: it can take minutes, and the
-    /// backend's few maintenance containers are for all of its work.
-    fn walks(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        self.walk.try_lock().map_err(|_| {
+    /// backend's few maintenance containers are for all of its work. Asked
+    /// before the volume is held and before the host is looked at: whoever
+    /// waits here stops no start, and what it saw is not old by then.
+    async fn walks(&self, wait: Duration) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let turn = tokio::time::timeout(wait, self.walk.lock()).await;
+        turn.map_err(|_| {
             crate::error::busy(
                 "the volume",
                 "a backend measures or removes one volume at a time, and does so now; try again \
@@ -253,25 +266,35 @@ impl State {
     }
 }
 
+/// What whoever asked for a hard quota is told when there is none. The
+/// reason can name devices and programs of the host: it is for the log.
+fn no_quota(why: &str) -> Error {
+    tracing::warn!("no hard quota for a volume: {why}");
+    Error::new(
+        ErrorCode::VolumeQuotaUnavailable,
+        "the hard quota of the volume cannot be set on this backend now; ask an administrator of \
+         this Hub, who finds the reason in its log",
+    )
+}
+
 /// The error of a hard quota that was not set. `new`: for a volume that was
 /// made just now, so one that the helper does not know is not missing: the
 /// helper reads another configuration, or the directories are not as the
 /// set-up made them.
 fn quota_error(e: HelperError, new: bool) -> Error {
-    let why = match &e {
+    match &e {
         HelperError::Refused { code, .. } => match code {
-            HelperErrorCode::VolumeUnknown if new => format!(
+            HelperErrorCode::VolumeUnknown if new => no_quota(&format!(
                 "openseat-helper does not see the volume as one of this backend ({e}). Restart it \
                  when the configuration was changed since it started, and run the set-up of the \
                  host again"
-            ),
-            HelperErrorCode::Refused => e.to_string(),
-            HelperErrorCode::UnsupportedVersion => no_helper(&e),
-            _ => return volume_error(e),
+            )),
+            HelperErrorCode::Refused => no_quota(&e.to_string()),
+            HelperErrorCode::UnsupportedVersion => no_quota(&no_helper(&e)),
+            _ => volume_error(e),
         },
-        _ => no_helper(&e),
-    };
-    Error::new(ErrorCode::VolumeQuotaUnavailable, why)
+        _ => no_quota(&no_helper(&e)),
+    }
 }
 
 /// What a helper that sets no quota said, and what to do.
@@ -324,6 +347,16 @@ impl PodmanBackend {
                 self.name()
             ))
         })
+    }
+
+    /// The look right before the container of a start is made, which can be
+    /// long after the first: Podman would hang on a server that is lost.
+    pub(super) async fn volumes_still_there(&self, volumes: &[VolumeMount]) -> Result<()> {
+        if volumes.is_empty() {
+            return Ok(());
+        }
+        let place = self.volumes_place().await;
+        place.map(drop).map_err(mark_not_started)
     }
 
     /// [`Self::maint_error`] for the volumes in `root`, whose path on the
@@ -395,7 +428,7 @@ impl PodmanBackend {
         // Before anything is made.
         let helper = if hard {
             let helper = self.quota_helper().await;
-            Some(helper.map_err(|why| Error::new(ErrorCode::VolumeQuotaUnavailable, why))?)
+            Some(helper.map_err(|why| no_quota(&why))?)
         } else {
             None
         };
@@ -472,10 +505,7 @@ impl PodmanBackend {
         let live = self.live()?;
         let place = self.volumes_place().await?;
         let _held = self.volumes.hold(vec![id], false)?;
-        let helper = self
-            .quota_helper()
-            .await
-            .map_err(|why| Error::new(ErrorCode::VolumeQuotaUnavailable, why))?;
+        let helper = self.quota_helper().await.map_err(|why| no_quota(&why))?;
         self.set_hard_quota(helper, id, quota)
             .await
             .map_err(|e| quota_error(e, false))?;
@@ -486,6 +516,7 @@ impl PodmanBackend {
     }
 
     pub(super) async fn volume_use(&self, id: VolumeId) -> Result<VolumeUse> {
+        let _walk = self.volumes.walks(self.host.walk_waits.0).await?;
         let live = self.live()?;
         let place = self.volumes_place().await?;
         let unknown = || crate::error::unknown_volume(format!("this backend has no volume {id}"));
@@ -497,7 +528,6 @@ impl PodmanBackend {
         };
         in_range(id, group, place.gids)?;
         let _held = self.volumes.hold(vec![id], false)?;
-        let _walk = self.volumes.walks()?;
         let measured = measure(&live.maint, &place.root, id, group)
             .await
             .map_err(|e| self.failed("the volume was not measured", &place.root, e))?
@@ -511,14 +541,46 @@ impl PodmanBackend {
     }
 
     pub(super) async fn take_volume_away(&self, id: VolumeId) -> Result<bool> {
+        let _walk = self.volumes.walks(self.host.walk_waits.1).await?;
         let live = self.live()?;
         let place = self.volumes_place().await?;
         let _alone = self.volumes.hold(vec![id], true)?;
-        let _walk = self.volumes.walks()?;
         self.volume_unused(&live, id).await?;
-        remove(&live.maint, &place.root, id)
-            .await
-            .map_err(|e| self.failed("the volume was not removed", &place.root, e))
+        let mut removed = remove(&live.maint, &place.root, id).await;
+        if let Err(e @ MaintError::Failed { .. }) = &removed
+            && self.lift_quota(id, e).await
+        {
+            removed = remove(&live.maint, &place.root, id).await;
+        }
+        removed.map_err(|e| self.failed("the volume was not removed", &place.root, e))
+    }
+
+    /// Lifts the hard quota of a volume whose removal failed with `why`, and
+    /// says whether it did: a removal moves directories, which a quota that
+    /// is used up refuses. The volume is mounted nowhere any more, so nothing
+    /// fills the room. The helper sets no quota of zero, and does not say
+    /// what the limit is; so it is the highest there is. It refuses a volume
+    /// that has no hard quota.
+    async fn lift_quota(&self, id: VolumeId, why: &MaintError) -> bool {
+        if !self.volumes.project_ids {
+            return false;
+        }
+        let Ok(helper) = self.quota_helper().await else {
+            return false;
+        };
+        let lifted = self.set_hard_quota(helper, id, MAX_VOLUME_QUOTA).await;
+        match &lifted {
+            Ok(()) => tracing::info!(
+                backend = %self.name(),
+                "the removal of volume {id} failed ({why}); its quota is lifted, and it is \
+                 tried once more"
+            ),
+            Err(e) => tracing::info!(
+                backend = %self.name(),
+                "the removal of volume {id} failed ({why}), and it has no quota to lift: {e}"
+            ),
+        }
+        lifted.is_ok()
     }
 
     /// Busy while a container of the Hub's that may run has the volume.

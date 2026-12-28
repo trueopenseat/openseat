@@ -18,8 +18,8 @@
 
 use super::{SqliteStore, lock_for_this_process, map_error, migrate, options_for_check};
 use crate::copy::{
-    ColumnKind, CopyError, Digest, Digester, Row, Source, TableSpec, Target, Value, differences,
-    flag_refusal, refusal,
+    ColumnKind, CopyError, Digest, Digester, FORMER_USERS_COPIED, Row, Source, TableSpec, Target,
+    Value, differences, flag_refusal, refusal,
 };
 use crate::ident;
 use crate::model::{InstallationPeek, Millis};
@@ -951,6 +951,15 @@ impl SqliteImport {
 }
 
 impl Target for SqliteImport {
+    async fn restart_former_users(&mut self, now: Millis) -> Result<(), CopyError> {
+        sqlx::query(FORMER_USERS_COPIED)
+            .bind(now)
+            .execute(&mut *self.conn())
+            .await
+            .map_err(map_error)?;
+        Ok(())
+    }
+
     async fn import(
         &mut self,
         table: &'static TableSpec,

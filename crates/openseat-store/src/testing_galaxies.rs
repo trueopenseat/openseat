@@ -1,6 +1,6 @@
 //! Rows of galaxies by raw SQL (§11 of the design of galaxies), for the
-//! tests of what the store does not write itself, and migration 40 taken
-//! out again, for the tests of an upgrade. Behind the feature `testing`.
+//! tests of what the store does not write itself, and migrations 40
+//! and 41 taken out again, for the tests of an upgrade. Behind the feature `testing`.
 
 use crate::conformance::schema::Schema;
 use crate::model::{Grant, Owner, Principal};
@@ -21,14 +21,15 @@ pub enum OwnerKindAt {
     Notify(SpaceId),
 }
 
-/// Takes migration 40 out of a SQLite database, for a test that needs one
-/// of a release before galaxies. The schema is then the one of migration 39
+/// Takes migrations 40 and 41 out of a SQLite database, for a test that needs
+/// one of a release before galaxies. The schema is then the one of migration 39
 /// (`undone_it_is_the_schema_of_39`), and the rows of before are as they
 /// were. Every space must be an account's. To be run in one piece on one
 /// connection, outside a transaction. References are enforced afterwards.
 pub const UNDO_ON_SQLITE: &str = r#"
 PRAGMA foreign_keys = OFF;
 DROP TABLE space_offers;
+DROP TABLE volume_former_users;
 DROP TABLE volume_mounts;
 DROP TABLE galaxy_volumes;
 DROP TABLE galaxy_members;
@@ -74,13 +75,14 @@ ALTER TABLE space_notify DROP COLUMN owner_kind;
 DELETE FROM roles WHERE kind = 'galaxy';
 ALTER TABLE roles DROP COLUMN space_role;
 UPDATE access_revision SET value = value - 1;
-DELETE FROM schema_migrations WHERE number = 40;
+DELETE FROM schema_migrations WHERE number IN (40, 41);
 PRAGMA foreign_keys = ON;
 "#;
 
 /// The same on PostgreSQL.
 pub const UNDO_ON_POSTGRES: &str = r#"
 DROP TABLE space_offers;
+DROP TABLE volume_former_users;
 DROP TABLE volume_mounts;
 DROP TABLE galaxy_volumes;
 DROP TABLE galaxy_members;
@@ -96,7 +98,7 @@ ALTER TABLE space_notify DROP COLUMN owner_kind;
 DELETE FROM roles WHERE kind = 'galaxy';
 ALTER TABLE roles DROP COLUMN space_role;
 UPDATE access_revision SET value = value - 1;
-DELETE FROM schema_migrations WHERE number = 40;
+DELETE FROM schema_migrations WHERE number IN (40, 41);
 "#;
 
 /// The text of a kind of owner that no release has.
@@ -170,7 +172,7 @@ pub async fn add_later_columns(store: &HubStore) -> StoreResult<()> {
     }
 }
 
-/// Takes migration 40 out of an open database. The handle is only read by
+/// Takes migrations 40 and 41 out of an open database. The handle is only read by
 /// [`rows`] after this; close it and open the database again to upgrade it.
 pub async fn undo(store: &HubStore) -> StoreResult<()> {
     match store.pinned() {

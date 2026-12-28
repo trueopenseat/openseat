@@ -109,6 +109,10 @@ pub const VIEWERS_IN_A_GALAXY: &str = "viewers of a galaxy's space";
 /// access.
 pub const OPEN_IN_A_GALAXY: &str = "a new space that is not private";
 
+/// A volume that is counted now, which can take minutes, instead of shown as
+/// it was last counted.
+pub const MEASURE_NOW: &str = "a volume that is measured now";
+
 #[derive(Debug)]
 pub struct Row {
     /// The name in the router's source, for the test that every mounted
@@ -258,11 +262,7 @@ pub fn table() -> &'static [Row] {
             Need::Galaxy(Perm::GalaxyMembersManage),
             Dash::Review
         ),
-        row!(
-            t_galaxies::EVENTS,
-            Need::Galaxy(Perm::GalaxyEventsRead),
-            Dash::Read
-        ),
+        row!(t_galaxies::EVENTS, Need::Galaxy(Perm::GalaxyEventsRead), Dash::Read, also: &[Perm::ServerStatusRead]),
         row!(
             t_galaxies::PUT_BOUNDS,
             Need::Server(Perm::ServerGalaxiesManage),
@@ -273,9 +273,9 @@ pub fn table() -> &'static [Row] {
             Need::Galaxy(Perm::GalaxyOpen),
             Dash::Read
         ),
-        row!(t_galaxies::CREATE_SPACE, Need::Galaxy(Perm::GalaxySpacesCreate), Dash::Review, cases: &[Case::beside(OPEN_IN_A_GALAXY, Need::Space(Perm::SpaceAccessManage))], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_galaxies::CREATE_SPACE, Need::Galaxy(Perm::GalaxySpacesCreate), Dash::Review, cases: &[Case::beside(OPEN_IN_A_GALAXY, Need::Space(Perm::SpaceAccessManage))], also: &[Perm::SpaceSettingsRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         // The space is not in the galaxy yet: `Caller::space_to_adopt`.
-        row!(t_galaxies::ADOPT, Need::GalaxySpace(Perm::GalaxySpacesCreate, Perm::SpaceDelete), Dash::Review, also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_galaxies::ADOPT, Need::GalaxySpace(Perm::GalaxySpacesCreate, Perm::SpaceDelete), Dash::Review, also: &[Perm::SpaceSettingsRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(
             t_galaxies::PUT_OFFER,
             Need::GalaxySpace(Perm::GalaxySpacesTransfer, Perm::SpaceOpen),
@@ -293,6 +293,18 @@ pub fn table() -> &'static [Row] {
         ),
         row!(t_galaxies::ACCEPT, Need::Offered, Dash::Review, also: &[Perm::SpaceSettingsRead, Perm::SpaceAccessRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(t_galaxies::DECLINE, Need::Offered, Dash::Review),
+        row!(
+            t_galaxies::VOLUMES,
+            Need::Galaxy(Perm::GalaxyOpen),
+            Dash::Read
+        ),
+        row!(t_galaxies::VOLUME, Need::Galaxy(Perm::GalaxyOpen), Dash::Read, cases: &[Case::beside(MEASURE_NOW, Need::Galaxy(Perm::GalaxyVolumesManage))], also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::CREATE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::UPDATE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::DELETE_VOLUME, Need::Galaxy(Perm::GalaxyVolumesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::RESTORE_VOLUME, Need::Server(Perm::ServerGalaxiesManage), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::PUT_MOUNT, Need::GalaxySpace(Perm::GalaxyVolumesManage, Perm::SpaceSettingsEdit), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_galaxies::DELETE_MOUNT, Need::GalaxySpace(Perm::GalaxyVolumesManage, Perm::SpaceSettingsEdit), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(t_mail::ME, Need::Account(Perm::AccountEdit), Dash::Review),
         row!(
             t_integrations::DISCONNECT_MINE,
@@ -305,14 +317,14 @@ pub fn table() -> &'static [Row] {
             Dash::Review
         ),
         row!(t_spaces::CREATE, Need::Server(Perm::ServerSpacesCreate), Dash::Review, also: &[Perm::ServerStatusRead]),
-        row!(t_spaces::GET, Need::Space(Perm::SpaceOpen), Dash::Read, also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_spaces::GET, Need::Space(Perm::SpaceOpen), Dash::Read, also: &[Perm::SpaceSettingsRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(t_variants::LIST, Need::Space(Perm::SpaceOpen), Dash::Read),
         row!(
             t_params::GET,
             Need::Space(Perm::SpaceSettingsRead),
             Dash::Read
         ),
-        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case::beside(SELF_ACCESS, Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::beside(SELF_ACCESS_IN_A_GALAXY, Need::Space(Perm::SpaceAccessManage))], also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case::beside(SELF_ACCESS, Need::OwnerPerson { scope: Perm::SpaceDeploy }), Case::beside(SELF_ACCESS_IN_A_GALAXY, Need::Space(Perm::SpaceAccessManage))], also: &[Perm::SpaceSettingsRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(t_spaces::DELETE, Need::Space(Perm::SpaceDelete), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(
             t_bundles::UPLOAD,
@@ -924,6 +936,11 @@ mod tests {
                 OPEN_IN_A_GALAXY,
                 Need::Space(Perm::SpaceAccessManage),
             ),
+            (
+                types::galaxies::VOLUME,
+                MEASURE_NOW,
+                Need::Galaxy(Perm::GalaxyVolumesManage),
+            ),
         ];
         assert_eq!(added.len(), want.len());
         for case in want {
@@ -949,6 +966,11 @@ mod tests {
                     types::galaxies::CREATE_SPACE,
                     OPEN_IN_A_GALAXY,
                     Need::Space(Perm::SpaceAccessManage)
+                ),
+                (
+                    types::galaxies::VOLUME,
+                    MEASURE_NOW,
+                    Need::Galaxy(Perm::GalaxyVolumesManage)
                 ),
                 (
                     types::spaces::UPDATE,
@@ -1036,15 +1058,32 @@ mod tests {
     fn also_names_only_what_a_handler_shows() {
         use Perm::*;
         let want: &[(Route, &[Perm])] = &[
-            (types::spaces::GET, &[SpaceLogsRead, ServerStatusRead]),
+            (
+                types::spaces::GET,
+                &[SpaceSettingsRead, SpaceLogsRead, ServerStatusRead],
+            ),
+            (types::galaxies::EVENTS, &[ServerStatusRead]),
+            (types::galaxies::VOLUME, &[ServerStatusRead]),
+            (types::galaxies::CREATE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::UPDATE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::DELETE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::RESTORE_VOLUME, &[ServerStatusRead]),
+            (types::galaxies::PUT_MOUNT, &[ServerStatusRead]),
+            (types::galaxies::DELETE_MOUNT, &[ServerStatusRead]),
             (types::spaces::CREATE, &[ServerStatusRead]),
-            (types::spaces::UPDATE, &[SpaceLogsRead, ServerStatusRead]),
+            (
+                types::spaces::UPDATE,
+                &[SpaceSettingsRead, SpaceLogsRead, ServerStatusRead],
+            ),
             (types::spaces::DELETE, &[ServerStatusRead]),
             (
                 types::galaxies::CREATE_SPACE,
-                &[SpaceLogsRead, ServerStatusRead],
+                &[SpaceSettingsRead, SpaceLogsRead, ServerStatusRead],
             ),
-            (types::galaxies::ADOPT, &[SpaceLogsRead, ServerStatusRead]),
+            (
+                types::galaxies::ADOPT,
+                &[SpaceSettingsRead, SpaceLogsRead, ServerStatusRead],
+            ),
             // What came with a space, as far as the credential reads it.
             (
                 types::galaxies::ACCEPT,

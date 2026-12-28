@@ -162,6 +162,26 @@ impl DbRead {
             .map_err(|e| e.to_string())
     }
 
+    /// The volumes that are not being removed.
+    async fn kept_volumes(&self) -> Result<Vec<openseat_store::model::Volume>, String> {
+        use openseat_store::model::VolumeState;
+        use openseat_store::repo::VolumeRepo;
+        const KEPT: [VolumeState; 3] = [
+            VolumeState::Ready,
+            VolumeState::OverQuota,
+            VolumeState::Deleting,
+        ];
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_volumes_in(path, &KEPT)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        self.store()?
+            .volumes_in(&KEPT)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// The kind of the address of a space with this value, if there is
     /// one.
     async fn address_kind(&self, value: &str) -> Result<Option<String>, String> {
@@ -2857,6 +2877,14 @@ async fn report_and_identity(
     check_group_roles(&mut out, config, &db, &mut problems).await;
     check_account_names(&mut out, &db).await;
     check_kept_names(&mut out, &db).await;
+    crate::check_volumes::check_volumes(
+        &mut out,
+        config,
+        made,
+        db.kept_volumes().await,
+        &mut problems,
+    )
+    .await;
     check_uploaded_programs(&mut out, config, &db).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;

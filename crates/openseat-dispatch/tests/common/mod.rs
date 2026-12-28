@@ -33,6 +33,8 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct Scripted {
     pub fake: FakeBackend,
+    /// While set, `list` does not return.
+    pub list_held: Arc<AtomicBool>,
     pub status_fails: Arc<AtomicBool>,
     pub stop_fails: Arc<AtomicBool>,
 }
@@ -69,6 +71,9 @@ impl Backend for Scripted {
         Backend::stop(&self.fake, instance, grace).await
     }
     async fn list(&self) -> Result<Vec<ListedInstance>> {
+        while self.list_held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         Backend::list(&self.fake).await
     }
     async fn status(&self, instance: &InstanceRef) -> Result<Status> {
@@ -278,6 +283,7 @@ impl Scripted {
     pub fn new(fake: FakeBackend) -> Self {
         Self {
             fake,
+            list_held: Arc::default(),
             status_fails: Arc::new(AtomicBool::new(false)),
             stop_fails: Arc::new(AtomicBool::new(false)),
         }
@@ -727,6 +733,7 @@ pub enum Asked {
 
 #[derive(Default)]
 struct PlacesInner {
+    on: BTreeMap<SpaceId, String>,
     wanted: BTreeMap<SpaceId, i64>,
     minimum: BTreeMap<SpaceId, u32>,
     /// The nodes of the cluster, which all have every space's spec.
@@ -798,6 +805,11 @@ pub struct Places {
 impl Places {
     fn lock(&self) -> std::sync::MutexGuard<'_, PlacesInner> {
         self.inner.lock().unwrap()
+    }
+
+    /// The backend that the store has recorded for the versions of a space.
+    pub fn is_on(&self, space: SpaceId, backend: &str) {
+        self.lock().on.insert(space, backend.to_owned());
     }
 
     /// The port of a new node, which samples `starts` at every claim.
@@ -1190,7 +1202,11 @@ impl Placement for NodePlaces {
         })
     }
 
-    fn compare<'a>(&'a self, running: &'a [RunningPlaces]) -> PortFuture<'a, Result<Vec<Dropped>>> {
+    fn compare<'a>(
+        &'a self,
+        running: &'a [RunningPlaces],
+        unseen: &'a openseat_types::ports::Unseen,
+    ) -> PortFuture<'a, Result<Vec<Dropped>>> {
         Box::pin(async move {
             self.reached().await?;
             let mut inner = self.places.lock();
@@ -1201,6 +1217,15 @@ impl Placement for NodePlaces {
                 .filter(|(_, n, ..)| *n == node)
                 .cloned()
                 .collect();
+            // As the store does: a space on no backend is kept too.
+            let on = inner.on.clone();
+            let kept = |space: SpaceId| {
+                unseen.spaces.contains(&space)
+                    || !unseen.backends.is_empty()
+                        && on.get(&space).is_none_or(|on| unseen.backends.contains(on))
+            };
+            let own: Vec<_> = own.into_iter().filter(|key| !kept(key.0)).collect();
+            let running: Vec<_> = running.iter().filter(|r| !kept(r.space)).collect();
             let runs = |space, version, wanted| {
                 running
                     .iter()
@@ -1214,6 +1239,7 @@ impl Placement for NodePlaces {
                 .iter()
                 .filter(|(_, (n, _))| n == &self.id)
                 .map(|((space, user), (_, count))| (*space, *user, *count))
+                .filter(|(space, ..)| !kept(*space))
                 .collect();
             for (space, user, count) in rows {
                 let run: u32 = running
@@ -1266,6 +1292,17 @@ impl Hub {
     /// every instance. A stale claim builds the spec of `app` again with
     /// the row's number, as the Hub of a cluster does.
     pub fn join(&self, places: &Places, app: Option<(&App, &'static str)>) -> NodePlaces {
+        // Most tests have nothing of an earlier start.
+        self.d.nothing_to_adopt();
+        self.join_before_adoption(places, app)
+    }
+
+    /// [`Hub::join`] of a Hub that does not know yet what runs.
+    pub fn join_before_adoption(
+        &self,
+        places: &Places,
+        app: Option<(&App, &'static str)>,
+    ) -> NodePlaces {
         let fake = self.fake.clone();
         let node = places.node(Arc::new(move || {
             fake.calls()
