@@ -1159,6 +1159,12 @@ mod tests {
             ".user_may_open(caller.user_id(), read.id)",
         ),
         ("attachments.rs", "if now.owner == read.owner {"),
+        // Which spaces the new owner of a space has already, for a name that
+        // is taken: nobody's access is decided by it.
+        (
+            "reviews/galaxies.rs",
+            ".any(|other| other.owner == to && name(other)",
+        ),
         // A controller is named by a rule whose role lets it change the code;
         // the owner is the entry `owner`, not one of the others.
         ("web/consent.rs", "if space.owner.is_user(id)"),

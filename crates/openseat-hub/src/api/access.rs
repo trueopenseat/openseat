@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The name of a space role, by the roles now.
-fn space_name(app: &App, role: StoredRole) -> ApiResult<String> {
+pub(super) fn space_name(app: &App, role: StoredRole) -> ApiResult<String> {
     let roles = app.auth.roles()?;
     Ok(role
         .key()

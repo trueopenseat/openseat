@@ -362,6 +362,14 @@ impl Hub {
         reviews::words(&reviews::stored_of(&row).unwrap())
     }
 
+    /// The page of the review as its person's browser shows it.
+    pub async fn page(&self, review: &Prepared) -> String {
+        let request = Request::builder().method("GET");
+        let (status, page) = self.browser(review, request, Body::empty()).await;
+        assert_eq!(status, 200, "{page}");
+        page
+    }
+
     /// The person agrees on the page of the Hub, with the password and the
     /// name typed: the status and the page.
     pub async fn agree(&self, review: &Prepared, name: &str) -> (u16, String) {
@@ -369,17 +377,28 @@ impl Hub {
     }
 
     pub async fn agree_with(&self, review: &Prepared, password: &str, name: &str) -> (u16, String) {
+        let form = format!("password={}&confirm={name}", password.replace(' ', "+"));
+        let request = Request::builder()
+            .method("POST")
+            .header(header::ORIGIN, self.app.hub_origin.clone())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        self.browser(review, request, Body::from(form)).await
+    }
+
+    /// Sends a request for the review's page with its session's cookie.
+    async fn browser(
+        &self,
+        review: &Prepared,
+        request: axum::http::request::Builder,
+        body: Body,
+    ) -> (u16, String) {
         let value = format!("{:x>43}", format!("{}-{}", review.who, review.age));
         let cookies = self.app.auth.cookies();
         let cookie = cookies.set(CookieKind::Session, &value, false).unwrap();
-        let form = format!("password={}&confirm={name}", password.replace(' ', "+"));
-        let mut request = Request::builder()
-            .method("POST")
+        let mut request = request
             .uri(format!("/auth/review/{}", review.id))
             .header(header::COOKIE, cookie.split(';').next().unwrap())
-            .header(header::ORIGIN, self.app.hub_origin.clone())
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(form))
+            .body(body)
             .unwrap();
         request.extensions_mut().insert(Ctx {
             request_id: "test-request".to_owned(),

@@ -6,15 +6,18 @@
 #[path = "common/galaxy_world.rs"]
 mod galaxy_world;
 
-use galaxy_world::{ANALYTICS, Answer, Hub, MINUTE, PASSWORD, Prepared, world};
+use galaxy_world::{ANALYTICS, Answer, HERE, Hub, MINUTE, PASSWORD, Prepared, world};
 use openseat_store::conformance::integrations::integration;
-use openseat_store::model::{Attachment, Principal as Member, Space};
+use openseat_store::model::{Attachment, External, Principal as Member, Space, SpaceOffer};
 use openseat_store::repo::{
-    AccessRepo, GalaxyRepo, GroupRepo, IntegrationRepo, SpaceRepo, UserRepo,
+    AccessRepo, EventRepo, GalaxyRepo, GroupRepo, IntegrationRepo, ReviewRepo, SpaceRepo, UserRepo,
 };
 use openseat_store::testing_galaxies;
 use openseat_types::api::hub_socket::AttachedAs;
+use openseat_types::id::{SessionId, SpaceId};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
 
 const SPACES: &str = "/api/v1/galaxies/analytics/spaces";
 /// Longer ago than a fresh sign-in is.
@@ -571,7 +574,8 @@ async fn a_space_moves_into_a_galaxy_by_a_review() {
     says(&words, "collaborator");
     says(
         &words,
-        "the galaxy role member (2 members): the space role viewer",
+        "by the galaxy role member the space role viewer: space.open, space.runs.read. It is \
+         held by 1 account",
     );
     says(&words, "end");
     // The space changed, then the members of the galaxy.
@@ -877,4 +881,404 @@ async fn no_token_of_the_dashboard_makes_a_change_of_a_galaxy_itself() {
     assert!(role_of(&hub, "gmem").await.is_some());
     assert!(stored(&hub, "desk").await.owner.user().is_some());
     assert!(hub.app.store.user_by_name("gmem").await.unwrap().is_some());
+}
+
+/// The account's server role changes, or it is disabled.
+async fn account_changed(hub: &Hub, name: &str, change: Value) {
+    changed(hub, "PATCH", &format!("/api/v1/users/{name}"), Some(change)).await;
+}
+
+/// The person agrees, and the Hub refuses with this error.
+async fn refused_as(hub: &Hub, review: &Prepared, name: &str, code: &str, what: &str) {
+    let (status, page) = hub.agree(review, name).await;
+    assert!((400..500).contains(&status), "{what}: {status}: {page}");
+    assert_eq!(hub.ended(review).await, code, "{what}");
+}
+
+/// A move into a galaxy says whom it reaches: the accounts and the groups of
+/// each galaxy role, with those who are in a group now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_into_a_galaxy_names_its_groups_and_notes_who_is_in_them() {
+    let hub = with_board().await;
+    space(&hub, "gpub", "/api/v1/spaces", "desk").await;
+    let into = || moves("desk", json!({"galaxy": "analytics"}));
+    let team = hub.app.store.group_by_name("team").await.unwrap().unwrap();
+    let review = hub.prepared("gpub", STALE, into()).await;
+    says(
+        &hub.words(&review).await,
+        &format!(
+            "by the galaxy role member the space role viewer: space.open, space.runs.read. It is \
+             held by 1 account, and the group team (id {}) with 1 account now and whoever is in \
+             it later too.",
+            team.id
+        ),
+    );
+    // As many as before, and somebody else.
+    let other = json!({"name": "team", "members": ["mgr"]});
+    changed(&hub, "PUT", "/api/v1/groups/team", Some(other)).await;
+    refused_as_changed(&hub, &review, "desk", "somebody else is in the group").await;
+    let review = hub.prepared("gpub", STALE, into()).await;
+    let more = json!({"name": "team", "members": ["mgr", "vwr"]});
+    changed(&hub, "PUT", "/api/v1/groups/team", Some(more)).await;
+    refused_as_changed(&hub, &review, "desk", "one more in the group").await;
+    let review = hub.prepared("gpub", STALE, into()).await;
+    says(&hub.words(&review).await, "with 2 accounts now");
+
+    // What the page says of a role is noted too.
+    for body in [
+        json!({"kind": "space", "name": "looker", "description": "",
+            "permissions": ["space.open"]}),
+        json!({"kind": "galaxy", "name": "reader", "description": "", "space_role": "looker",
+            "permissions": ["galaxy.open"]}),
+    ] {
+        let made = hub.post("adm", "/api/v1/roles", body).await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    }
+    member_changed(&hub, "gmem", Some("reader")).await;
+    for (role, more) in [
+        ("space/looker", json!(["space.open", "space.logs.read"])),
+        (
+            "galaxy/reader",
+            json!(["galaxy.open", "galaxy.events.read"]),
+        ),
+    ] {
+        let review = hub.prepared("gpub", STALE, into()).await;
+        let more = json!({"permissions": more});
+        changed(&hub, "PATCH", &format!("/api/v1/roles/{role}"), Some(more)).await;
+        refused_as_changed(&hub, &review, "desk", role).await;
+    }
+    let review = hub.prepared("gpub", STALE, into()).await;
+    hub.agreed(&review, "desk").await;
+}
+
+/// The rules that count only for a member are named with their role, and are
+/// the noted ones when the person agrees, for who comes and who goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_of_a_member_notes_the_rules_that_count_for_it() {
+    let hub = with_board().await;
+    let goes = || user("gpub", None);
+    let comes = || user("gpub", Some("member"));
+    let review = hub.prepared("gown", STALE, goes()).await;
+    let words = hub.words(&review).await;
+    says(&words, "stops counting");
+    says(&words, "the space role collaborator in 1 space: board");
+    space(&hub, "gpub", SPACES, "lamp").await;
+    refused_as_changed(&hub, &review, "analytics", "one more rule ends").await;
+    let review = hub.prepared("gown", STALE, goes()).await;
+    let both = "the space role collaborator in 2 spaces: board, lamp";
+    says(&hub.words(&review).await, both);
+    hub.agreed(&review, "analytics").await;
+
+    let review = hub.prepared("gown", STALE, comes()).await;
+    let words = hub.words(&review).await;
+    says(&words, "starts counting again");
+    says(&words, both);
+    // The rule in one of them ends.
+    let ended = json!({"visibility": "private", "rules": [], "end_bound": [
+        {"principal_kind": "user", "principal": "gpub"},
+    ]});
+    changed(&hub, "PUT", "/api/v1/spaces/lamp/access", Some(ended)).await;
+    refused_as_changed(&hub, &review, "analytics", "a rule less counts").await;
+    assert_eq!(role_of(&hub, "gpub").await, None);
+    let review = hub.prepared("gown", STALE, comes()).await;
+    hub.agreed(&review, "analytics").await;
+}
+
+/// The space moved: that it cannot be read afterwards is no refusal of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_that_cannot_be_read_afterwards_was_made() {
+    let hub = with_board().await;
+    space(&hub, "gpub", "/api/v1/spaces", "desk").await;
+    let into = moves("desk", json!({"galaxy": "analytics"}));
+    let review = hub.prepared("adm", MINUTE, into).await;
+    let desk = stored(&hub, "desk").await;
+    let broken = testing_galaxies::break_container_uid(&hub.app.store, desk.id);
+    broken.await.unwrap();
+    let unread = hub.get("adm", "/api/v1/spaces/desk").await;
+    assert!(unread.status.is_server_error(), "{unread:?}");
+    hub.agreed(&review, "desk").await;
+    let board = stored(&hub, "board").await;
+    assert_eq!(stored(&hub, "desk").await.owner, board.owner);
+}
+
+/// A name of a Connect item that the new owner has already is refused before
+/// the page, for a galaxy and for an account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_is_refused_where_the_connect_name_is_taken() {
+    let hub = with_board().await;
+    let store = &hub.app.store;
+    space(&hub, "gpub", "/api/v1/spaces", "desk").await;
+    let desk = stored(&hub, "desk").await;
+    let named = async |name: &str| {
+        let space = Space {
+            id: SpaceId::new(),
+            name: name.parse().unwrap(),
+            external: Some(External {
+                name: "report".to_owned(),
+                id: 0,
+            }),
+            ..desk.clone()
+        };
+        store.insert_space(&space).await.unwrap();
+    };
+    let into = |name: &str| moves(name, json!({"galaxy": "analytics"}));
+    named("first").await;
+    let review = hub.prepared("gpub", STALE, into("first")).await;
+    hub.agreed(&review, "first").await;
+    named("second").await;
+    let taken = "space.external_name_taken";
+    let (_, answer) = hub.ask_review("gpub", STALE, into("second")).await;
+    refused(&answer, 409, taken, "the galaxy has it");
+    let offer = moves("first", json!({"account": "gpub"}));
+    let review = hub.prepared("gown", STALE, offer).await;
+    hub.agreed(&review, "first").await;
+    let take = moves("first", json!("me"));
+    let (_, answer) = hub.ask_review("gpub", STALE, take).await;
+    refused(&answer, 409, taken, "the account has it");
+}
+
+/// Who accepts sees no more of the space than the offer says, and needs no
+/// fresh sign-in whatever their server role is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_accepts_sees_what_the_offer_says_and_needs_no_fresh_sign_in() {
+    let hub = with_board().await;
+    let board = stored(&hub, "board").await;
+    let to = |name: &str| moves("board", json!({"account": name}));
+    // An owner of the galaxy who holds more by the server role.
+    let adm = hub.id_of("adm").await;
+    hub.join("analytics", Member::User(adm), "owner").await;
+    for body in [to("adm"), user("pub-plain", Some("member"))] {
+        let (_, answer) = hub.ask_review("adm", STALE, body).await;
+        refused(&answer, 403, "auth.fresh_signin_required", "adm");
+    }
+    let review = hub.prepared("gown", STALE, to("adm")).await;
+    let page = hub.page(&review).await;
+    assert!(page.contains(&board.id.to_string()), "{page}");
+    hub.agreed(&review, "board").await;
+    let review = hub
+        .prepared("adm", STALE, moves("board", json!("me")))
+        .await;
+    let page = hub.page(&review).await;
+    assert!(page.contains("You take the space board"), "{page}");
+    assert!(!page.contains(&board.id.to_string()), "{page}");
+    assert!(!page.contains("kind:"), "{page}");
+    says(
+        &hub.words(&review).await,
+        "A notification, if it has one, is suspended, and its waiting calls are deleted.",
+    );
+    hub.agreed(&review, "board").await;
+    assert_eq!(stored(&hub, "board").await.owner.user(), Some(adm));
+}
+
+/// An offer is accepted while it stands: its maker may still make it, it is
+/// not past its time, and the account may own a space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_accepts_no_offer_that_no_longer_stands() {
+    let hub = with_board().await;
+    let store = &hub.app.store;
+    let board = stored(&hub, "board").await;
+    let to = |name: &str| moves("board", json!({"account": name}));
+    let take = || moves("board", json!("me"));
+    let review = hub.prepared("gadm", STALE, to("pub-plain")).await;
+    hub.agreed(&review, "board").await;
+
+    let taken = hub.prepared("pub-plain", STALE, take()).await;
+    account_changed(&hub, "pub-plain", json!({"role": "viewer"})).await;
+    let what = "the account may own no space";
+    refused_as(&hub, &taken, "board", "auth.forbidden", what).await;
+    account_changed(&hub, "pub-plain", json!({"role": "publisher"})).await;
+
+    let taken = hub.prepared("pub-plain", STALE, take()).await;
+    account_changed(&hub, "gadm", json!({"disabled": true})).await;
+    refused_as_changed(&hub, &taken, "board", "the maker is disabled").await;
+    account_changed(&hub, "gadm", json!({"disabled": false})).await;
+
+    let taken = hub.prepared("pub-plain", STALE, take()).await;
+    member_changed(&hub, "gadm", Some("publisher")).await;
+    refused_as_changed(&hub, &taken, "board", "the maker is demoted").await;
+    assert_eq!(stored(&hub, "board").await.owner, board.owner);
+
+    // It sleeps, and a new offer ends it: the page says so.
+    let review = hub.prepared("gown", STALE, to("gmem")).await;
+    says(
+        &hub.words(&review).await,
+        "The offer of it to the account pub-plain, whose maker may no longer make it, ends.",
+    );
+    let withdrawn = store.delete_offer(board.id, None).await.unwrap();
+    assert!(withdrawn.is_some());
+    let review = hub.prepared("gown", STALE, to("gmem")).await;
+    says_not(&hub.words(&review).await, "The offer of it to");
+
+    // Past its time between the page and the button.
+    let now = hub.app.now();
+    let short = SpaceOffer {
+        space_id: board.id,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        to_user: hub.id_of("pub-plain").await,
+        by_user: hub.id_of("gown").await,
+        expires_at: now + 5_000,
+    };
+    store.put_offer(&short).await.unwrap();
+    let taken = hub.prepared("pub-plain", STALE, take()).await;
+    while hub.app.now() <= short.expires_at {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let what = "the offer expired";
+    refused_as(&hub, &taken, "board", "offer.expired", what).await;
+    assert_eq!(stored(&hub, "board").await.owner, board.owner);
+    let review = hub.prepared("gown", STALE, to("gmem")).await;
+    says(
+        &hub.words(&review).await,
+        "The offer of it to the account pub-plain, which is past its time, ends.",
+    );
+}
+
+/// A review is its session's own and is used once, whoever presses the
+/// button and however often; the event says who made the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_is_agreed_to_once_by_its_own_session() {
+    let hub = with_board().await;
+    let review = hub
+        .prepared("gown", STALE, user("pub-plain", Some("member")))
+        .await;
+    for (who, age) in [("gown", 7 * MINUTE), ("gadm", 7 * MINUTE)] {
+        hub.dashboard(who, age).await;
+        let other = Prepared {
+            who: who.to_owned(),
+            age,
+            id: review.id.clone(),
+            answer: Value::Null,
+        };
+        let (status, page) = hub.agree(&other, "analytics").await;
+        assert_eq!(status, 404, "{who}: {page}");
+        assert_eq!(hub.ended(&review).await, "", "{who}");
+    }
+    assert_eq!(role_of(&hub, "pub-plain").await, None);
+
+    let twice = tokio::join!(
+        hub.agree(&review, "analytics"),
+        hub.agree(&review, "analytics")
+    );
+    let mut answers = [twice.0.0, twice.1.0];
+    answers.sort_unstable();
+    assert_eq!(answers, [303, 409], "{twice:?}");
+    assert_eq!(hub.ended(&review).await, "done");
+
+    space(&hub, "gpub", "/api/v1/spaces", "desk").await;
+    let into = moves("desk", json!({"galaxy": "analytics"}));
+    let moved = hub.prepared("gpub", STALE, into).await;
+    hub.agreed(&moved, "desk").await;
+    // The events are written behind the answer.
+    let of_the_reviews = async || {
+        let all = hub.app.store.list_events(None, None, 500).await.unwrap();
+        let made = all.into_iter().filter(|e| {
+            e.kind == "space.owner_changed"
+                || e.kind.starts_with("galaxy.member") && e.detail.to_string().contains("pub-plain")
+        });
+        made.map(|e| (e.kind, e.actor_id, e.source_addr))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..100 {
+        if of_the_reviews().await.len() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let made = of_the_reviews().await;
+    assert_eq!(made.len(), 2, "{made:?}");
+    assert_eq!(made[0].0, "space.owner_changed");
+    assert_eq!(made[0].1, Some(hub.id_of("gpub").await));
+    assert_eq!(made[1].1, Some(hub.id_of("gown").await));
+    assert!(made.iter().all(|e| e.2 == Some(HERE)), "{made:?}");
+
+    // An account that is disabled in between has no session.
+    let review = hub.prepared("gown", STALE, user("pub-plain", None)).await;
+    account_changed(&hub, "gown", json!({"disabled": true})).await;
+    let (_, page) = hub.agree(&review, "analytics").await;
+    assert_eq!(role_of(&hub, "pub-plain").await.as_deref(), Some("member"));
+    let row = hub.app.store.review(&review.id).await.unwrap();
+    assert!(row.is_none_or(|row| row.outcome.is_none()), "{page}");
+}
+
+/// A browser that goes away stops neither the change nor the record of how
+/// the review ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_that_goes_away_leaves_no_review_at_being_made() {
+    let hub = Arc::new(with_board().await);
+    let board = stored(&hub, "board").await;
+    // A change may end before its browser goes away: then with another space.
+    for round in 0..20 {
+        let name = format!("desk-{round}");
+        space(&hub, "gpub", "/api/v1/spaces", &name).await;
+        let into = moves(&name, json!({"galaxy": "analytics"}));
+        let review = Arc::new(hub.prepared("gpub", STALE, into).await);
+        let request = tokio::spawn({
+            let (hub, review, name) = (Arc::clone(&hub), Arc::clone(&review), name.clone());
+            async move { hub.agree(&review, &name).await }
+        });
+        let row = async || hub.app.store.review(&review.id).await.unwrap().unwrap();
+        while row().await.used_at.is_none() {
+            assert!(!request.is_finished(), "it was refused");
+            tokio::task::yield_now().await;
+        }
+        request.abort();
+        let went_away = request.await.is_err_and(|e| e.is_cancelled());
+        for _ in 0..500 {
+            if row().await.outcome.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(hub.ended(&review).await, "done", "round {round}");
+        assert_eq!(stored(&hub, &name).await.owner, board.owner);
+        if went_away {
+            return;
+        }
+    }
+    panic!("no browser went away in time");
+}
+
+/// Fifteen minutes after the sign-in no review makes a change of the Hub by
+/// a server role, whatever its strength: today each of them asks for the
+/// proof, so the strength is given here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_that_asks_for_no_proof_still_needs_the_fresh_sign_in() {
+    use openseat_hub::api::{Ctx, reviews};
+    use openseat_types::api::reviews::Strength;
+    let hub = with_board().await;
+    let perform = async |review: &Prepared, session: Option<SessionId>| {
+        let store = &hub.app.store;
+        let mut row = store.review(&review.id).await.unwrap().unwrap();
+        row.session_id = session.unwrap_or(row.session_id);
+        let ctx = Ctx {
+            request_id: "test-request".to_owned(),
+            client: HERE,
+            https: false,
+        };
+        let mut person = hub.principal(&review.who).await.as_the_person();
+        person.session = Some(row.session_id);
+        let strength = |_: &[reviews::Stored]| Strength::Confirm;
+        reviews::perform_at(&hub.app, person, ctx, &row, None, strength).await
+    };
+    let seven = || bounds(json!({"max_spaces": 7}));
+    let review = hub.prepared("adm", MINUTE, seven()).await;
+    // As if its session had signed in long ago.
+    let token = hub.dashboard("adm", STALE).await;
+    let old = hub.app.auth.authenticate_bearer(&token, None).await;
+    let old = old.unwrap().dashboard.unwrap().session;
+    let refused = perform(&review, Some(old)).await.unwrap_err();
+    assert_eq!(refused.error.code.as_str(), "auth.fresh_signin_required");
+    let now = hub.get("adm", ANALYTICS).await.json();
+    assert_eq!(now["bounds"]["max_spaces"], 100, "{now}");
+    // One in time goes on, and so does who has no such role.
+    let review = hub.prepared("adm", MINUTE, seven()).await;
+    perform(&review, None).await.unwrap();
+    let now = hub.get("adm", ANALYTICS).await.json();
+    assert_eq!(now["bounds"]["max_spaces"], 7, "{now}");
+    let own = user("pub-plain", Some("member"));
+    let review = hub.prepared("gown", STALE, own).await;
+    perform(&review, None).await.unwrap();
+    assert_eq!(role_of(&hub, "pub-plain").await.as_deref(), Some("member"));
 }

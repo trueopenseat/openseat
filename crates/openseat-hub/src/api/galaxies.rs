@@ -327,6 +327,10 @@ pub(super) async fn put_member_noting(
         .auth
         .put_galaxy_member_as(&caller.p, galaxy.id, principal, role, revision)
         .await?;
+    if noted.is_some() {
+        // A review answers with no member: it was written.
+        return Ok(no_content());
+    }
     Ok(ok(&member_out(app, &stored, kind, member.2.to_owned())?))
 }
 

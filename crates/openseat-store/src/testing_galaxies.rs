@@ -926,6 +926,31 @@ pub async fn break_attachment(store: &HubStore, space: SpaceId) -> StoreResult<(
     changed(rows.map_err(failed)?)
 }
 
+/// Gives the space a container id that is no id: a read of it fails, and
+/// nothing else of the space does.
+pub async fn break_container_uid(store: &HubStore, space: SpaceId) -> StoreResult<()> {
+    let rows =
+        match store.pinned() {
+            HubStore::Sqlite(s) => sqlx::query(
+                "INSERT INTO container_uids (uid, space_id, state) VALUES (-1, ?, 'in_use')",
+            )
+            .bind(space.to_string())
+            .execute(s.writer_pool())
+            .await
+            .map(|d| d.rows_affected()),
+            HubStore::Postgres(s) => writing(
+                s.pool_for_tests(),
+                sqlx::query(
+                    "INSERT INTO container_uids (uid, space_id, state) VALUES (-1, $1, 'in_use')",
+                )
+                .bind(space.to_string()),
+            )
+            .await,
+            HubStore::Following(_) => return Err(PINNED),
+        };
+    changed(rows.map_err(failed)?)
+}
+
 /// The row of a space held by another writer, until it is dropped.
 pub struct HeldSpace {
     _tx: Box<dyn Send>,
