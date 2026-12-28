@@ -87,7 +87,7 @@ use openseat_types::podman::{CONF_CANARY_KEY, CONF_CANARY_VALUE};
 use crate::podman::api::{ContainerInspect, Info};
 use crate::podman::spec::{
     self, CPU_PERIOD, ContainerPlan, DNS_ADDRESS, LABEL_PREFIX, MAINT_CAPABILITIES, Net,
-    OCI_RUNTIME, OOM_SCORE_ADJ, ROLE_LABEL, ROOT_MASK_BYTES, ROOTS, Role, SHIM_PATH, SHM_BYTES,
+    OCI_RUNTIME, OOM_SCORE_ADJ, ROLE_LABEL, ROOT_MASK_BYTES, Role, SHIM_PATH, SHM_BYTES,
 };
 
 /// Podman's own annotations of a container of the Hub's once initialised
@@ -225,6 +225,7 @@ pub const COMPARED: &[(&str, &[&str])] = &[
     ("oci_runtime", &["the OCI runtime"]),
     ("read_only_filesystem", &["the read-only root"]),
     ("umask", &["the umask"]),
+    ("groups", &["the groups"]),
     ("userns", &["the user namespace"]),
     ("pidns", &["the process namespace"]),
     ("ipcns", &["the IPC namespace"]),
@@ -674,8 +675,9 @@ pub fn differences(
             found(&container.oci_runtime),
         );
     }
-    if config.umask.as_deref() != Some("0077") {
-        differ("the umask", "0077".into(), found(&config.umask));
+    let umask = spec::umask_of(plan);
+    if config.umask.as_deref() != Some(umask) {
+        differ("the umask", umask.into(), found(&config.umask));
     }
     if config.healthcheck.as_ref().map(|h| &h["Test"]) != Some(&json!(["NONE"])) {
         differ(
@@ -734,6 +736,25 @@ pub fn differences(
                     "privilege",
                     "not privileged".into(),
                     found(&host.privileged),
+                );
+            }
+            // The groups of the volumes and no other; without volumes, none,
+            // whether the answer says so or leaves them out.
+            let groups = plan.volumes.groups();
+            let same = match &host.group_add {
+                None => groups.is_empty(),
+                Some(added) => {
+                    let mut added: Vec<Option<u32>> =
+                        added.iter().map(|g| g.parse().ok()).collect();
+                    added.sort_unstable();
+                    added.iter().copied().eq(groups.iter().copied().map(Some))
+                }
+            };
+            if !same {
+                differ(
+                    "the groups",
+                    format!("besides its own, exactly {}", shown(&groups)),
+                    found(&host.group_add),
                 );
             }
             let options = host.security_opt.as_deref();
@@ -903,14 +924,15 @@ pub fn differences(
                 differ("the devices", "none".into(), found(&host.devices));
             }
             if !tmpfs_right(host.tmpfs.as_ref(), plan) {
-                let masks = if spec::masks_roots(plan.role) {
+                let masked = spec::masks_of(plan);
+                let masks = if masked.is_empty() {
+                    String::new()
+                } else {
                     format!(
                         ", and each of {} masked: `ro`, `noexec`, mode 0755, of {ROOT_MASK_BYTES} \
                          bytes, nothing copied up",
-                        ROOTS.join(" and ")
+                        masked.join(" and ")
                     )
-                } else {
-                    String::new()
                 };
                 differ(
                     "the memory-backed mounts",
@@ -936,17 +958,13 @@ pub fn differences(
     out
 }
 
-/// `HostConfig.Tmpfs`: exactly `/tmp` and, where the plan's role has the
-/// roots masked, each root (C116(1)), each with its options.
+/// `HostConfig.Tmpfs`: exactly `/tmp` and each place the plan has masked
+/// ([`spec::masks_of`]), each with its options.
 fn tmpfs_right(tmpfs: Option<&BTreeMap<String, String>>, plan: &ContainerPlan) -> bool {
     let Some(tmpfs) = tmpfs else {
         return false;
     };
-    let masks = if spec::masks_roots(plan.role) {
-        &ROOTS[..]
-    } else {
-        &[]
-    };
+    let masks = spec::masks_of(plan);
     if tmpfs.len() != 1 + masks.len() {
         return false;
     }

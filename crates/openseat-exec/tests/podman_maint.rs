@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use openseat_exec::connect::Owner;
 use openseat_exec::podman::api::{self, Client, Info};
 use openseat_exec::podman::drift::ServiceLimits;
+use openseat_exec::podman::kind::volumes::{self, Missing};
 use openseat_exec::podman::maint::{
-    self, Ended, MAX_LEFT_OVER, Maint, MaintError, MaintImage, MaintLimits, OP_LABEL, Runtime,
-    Tree, claims, describe_end,
+    self, Ended, MAX_LEFT_OVER, Maint, MaintError, MaintImage, MaintLimits, MaintOp, OP_LABEL,
+    Runtime, Tree, claims, describe_end,
 };
 use openseat_exec::podman::spec::{
     self, Category, DATA_ROOT, ImageEnv, MAINT_CAPABILITIES, RUN_ROOT, SHIM_PATH,
@@ -29,7 +30,7 @@ use openseat_exec::podman::transfer::{
 };
 use openseat_exec::podman::trees::{self, Ids};
 use openseat_shim::Limits;
-use openseat_types::id::SpaceId;
+use openseat_types::id::{SpaceId, VolumeId};
 use openseat_types::podman::Trees;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2999,6 +3000,7 @@ fn categories_are_mounted_by_maintenance_only() {
                 target: PathBuf::from(data("spaces")),
                 writable: true,
             }],
+            volumes: Default::default(),
             tmp_bytes: 1 << 20,
             limits: spec::Limits {
                 memory_bytes: 1 << 20,
@@ -3352,4 +3354,283 @@ async fn remove_space_skips_a_runtime_directory_that_is_gone() {
         .collect();
     assert_eq!(cleared, [json!(format!("{RUN_ROOT}/i/i1"))]);
     assert_eq!(fake.creates().len(), 5);
+}
+
+// ---------------------------------------------------------------------
+// Volumes (GX4)
+
+const GROUP: u32 = 61_001;
+
+fn volume_ids() -> [VolumeId; 2] {
+    ["1", "2"].map(|n| {
+        format!("0190a000-0000-7000-8000-00000000000{n}")
+            .parse()
+            .unwrap()
+    })
+}
+
+/// The bind of the volumes' directory, or of the volume `name` in it: at
+/// another path inside than on the host.
+fn volume_bind(root: &Path, name: Option<VolumeId>, writable: bool) -> Value {
+    let mut found = bind(spec::VOLUMES_DIR, writable);
+    found["source"] = json!(root);
+    if let Some(id) = name {
+        found["destination"] = json!(format!("{}/{id}", spec::VOLUMES_DIR));
+        found["source"] = json!(root.join(id.to_string()));
+    }
+    found
+}
+
+/// GX-27: each operation on volumes is one container that mounts the
+/// directory of this backend's volumes alone, or for a measure the one
+/// volume; what only looks mounts it read-only.
+#[tokio::test]
+async fn each_operation_on_volumes_mounts_their_directory_alone() {
+    let _limit = hard_limit();
+    let fake = Fake::start(Script::default());
+    let layout = layout();
+    let m = maint(&fake, &layout);
+    let root = Path::new("/data/volumes/podman/pod");
+    let [a, b] = volume_ids();
+    let (at_a, group) = (format!("{}/{a}", spec::VOLUMES_DIR), GROUP.to_string());
+    assert!(volumes::make(&m, root, a, GROUP, true).await.unwrap());
+    assert!(volumes::make(&m, root, a, GROUP, false).await.unwrap());
+    volumes::confirm(&m, root, a).await.unwrap();
+    let wanted = [(a, GROUP), (b, GROUP + 1)];
+    assert_eq!(volumes::check(&m, root, &wanted).await.unwrap(), None);
+    assert!(volumes::remove(&m, root, a).await.unwrap());
+    // Maintenance ended well and wrote no answer: nothing is made up.
+    let e = volumes::measure(&m, root, a, GROUP).await.unwrap_err();
+    assert!(matches!(e, MaintError::Transfer(_)), "{e}");
+    let bodies = fake.creates();
+    let (a_name, b_name, next) = (a.to_string(), b.to_string(), (GROUP + 1).to_string());
+    let commands: [(&[&str], bool); 5] = [
+        (
+            &["maint", "make-volume", &at_a, &group, "--unconfirmed"],
+            true,
+        ),
+        (&["maint", "make-volume", &at_a, &group], true),
+        (&["maint", "confirm-volume", &at_a], true),
+        (
+            &[
+                "maint",
+                "check-volumes",
+                spec::VOLUMES_DIR,
+                &a_name,
+                &group,
+                &b_name,
+                &next,
+            ],
+            false,
+        ),
+        (&["maint", "remove-volume", &at_a], true),
+    ];
+    for (body, (command, writable)) in bodies.iter().zip(commands) {
+        assert_maint_body(body, &[volume_bind(root, None, writable)], command);
+    }
+    let answer = bodies[5]["command"][4].as_str().unwrap().to_owned();
+    let op_dir = Path::new(&answer).parent().unwrap().to_str().unwrap();
+    assert_maint_body(
+        &bodies[5],
+        &[volume_bind(root, Some(a), false), bind(op_dir, true)],
+        &["maint", "measure-volume", &at_a, &group, &answer],
+    );
+    assert_eq!(bodies.len(), 6);
+    assert!(op_dirs(&layout.trees).is_empty(), "removed after");
+}
+
+/// What maintenance answers by its status, and a status it never gives.
+#[tokio::test]
+async fn the_answers_of_volume_maintenance_are_told_apart() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let root = Path::new("/data/volumes/podman/pod");
+    let [a, b] = volume_ids();
+    let answering = |code: u16| {
+        Fake::start(Script {
+            codes: vec![code],
+            ..Script::default()
+        })
+    };
+    for (code, found) in [
+        (16, Some((0, Missing::Nothing))),
+        (17, Some((1, Missing::Nothing))),
+        (33, Some((1, Missing::Else))),
+        (48, Some((0, Missing::Unconfirmed))),
+        // One of a third volume, and a failure.
+        (18, None),
+        (1, None),
+    ] {
+        let fake = answering(code);
+        let m = maint(&fake, &layout);
+        let answer = volumes::check(&m, root, &[(a, GROUP), (b, GROUP)]).await;
+        match found {
+            Some(_) => assert_eq!(answer.unwrap(), found, "{code}"),
+            None => assert!(
+                matches!(answer, Err(MaintError::Failed { status, .. }) if status == i32::from(code)),
+                "{code}"
+            ),
+        }
+    }
+    // Something is there already; nothing is there; it failed.
+    for (code, made, removed, measured) in [
+        (4, Some(false), None, true),
+        (3, None, Some(false), true),
+        (1, None, None, false),
+    ] {
+        let fake = answering(code);
+        let m = maint(&fake, &layout);
+        assert_eq!(volumes::make(&m, root, a, GROUP, false).await.ok(), made);
+        assert_eq!(volumes::remove(&m, root, a).await.ok(), removed);
+        let answer = volumes::measure(&m, root, a, GROUP).await;
+        assert_eq!(matches!(answer, Ok(None)), measured, "{code}");
+    }
+}
+
+/// The answer of a measure is read back from the operation directory, and a
+/// refusal of the shim is one, not a broken volume.
+#[tokio::test]
+async fn the_answer_of_a_measure_is_read_from_the_operation_directory() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let root = Path::new("/data/volumes/podman/pod");
+    let written = openseat_shim::volume::Measured {
+        bytes: 4096,
+        files: 2,
+        unshared: 1,
+        unshared_paths: vec!["a/b".to_owned()],
+    };
+    for (text, good) in [(written.to_text(), true), ("nonsense".to_owned(), false)] {
+        let fake = Fake::start(Script {
+            wait_delay: Some(Duration::from_secs(1)),
+            ..Script::default()
+        });
+        let m = maint(&fake, &layout);
+        let writes = async {
+            while fake.creates().is_empty() || op_dirs(&layout.trees).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let answer = fake.creates()[0]["command"][4].as_str().unwrap().to_owned();
+            let name = Path::new(&answer).file_name().unwrap().to_owned();
+            let op = &op_dirs(&layout.trees)[0];
+            std::fs::write(layout.trees.transfer.join(op).join(name), &text).unwrap();
+        };
+        let id = volume_ids()[0];
+        let (answer, ()) = tokio::join!(volumes::measure(&m, root, id, GROUP), writes);
+        match good {
+            true => assert_eq!(answer.unwrap(), Some(written.clone())),
+            false => assert!(matches!(answer, Err(MaintError::Transfer(_)))),
+        }
+        assert!(op_dirs(&layout.trees).is_empty());
+    }
+}
+
+/// An operation on volumes is for their trees and no other, whatever calls
+/// it.
+#[tokio::test]
+async fn operations_and_trees_of_volumes_belong_together() {
+    let _limit = hard_limit();
+    let fake = Fake::start(Script::default());
+    let layout = layout();
+    let m = maint(&fake, &layout);
+    let id = volume_ids()[0];
+    let of_volumes = Tree::Volumes("/data/volumes/podman/pod".into());
+    let one = Tree::Volume("/data/volumes/podman/pod".into(), id);
+    let space = Tree::Space(space());
+    let remove = maint::MaintOp::RemoveVolume { id };
+    let make = maint::MaintOp::MakeVolume {
+        id,
+        gid: GROUP,
+        unconfirmed: false,
+    };
+    for (op, tree) in [
+        (&remove, &space),
+        (&remove, &one),
+        (&make, &space),
+        (&maint::MaintOp::Clear, &of_volumes),
+        (&maint::MaintOp::Clear, &one),
+        (&maint::MaintOp::MeasureVolume { gid: GROUP }, &of_volumes),
+    ] {
+        let e = m.run(op, tree, None, LIMIT).await.unwrap_err();
+        assert!(matches!(e, MaintError::Plan(_)), "{op:?} {tree:?}: {e}");
+    }
+    assert!(fake.creates().is_empty());
+}
+
+/// A container of a Hub before this one that may still run keeps the volume
+/// it works on busy, and no other; one that says nothing, all of them.
+#[tokio::test]
+async fn a_leftover_of_one_volume_stops_no_other() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let root = Path::new("/data/volumes/podman/pod");
+    let [a, b] = volume_ids();
+    let at = |id: VolumeId| format!("{}/{id}", spec::VOLUMES_DIR);
+    let dir = spec::VOLUMES_DIR.to_owned();
+    let group = GROUP.to_string();
+    let answer = format!("{DATA_ROOT}/transfer/op-1/size");
+    for (command, mount, other_goes_on) in [
+        (json!(["maint", "remove-volume", at(a)]), dir.clone(), true),
+        (
+            json!(["maint", "make-volume", at(a), group]),
+            dir.clone(),
+            true,
+        ),
+        (
+            json!(["maint", "check-volumes", dir, a.to_string(), group]),
+            dir.clone(),
+            true,
+        ),
+        (
+            json!(["maint", "measure-volume", at(a), group, answer]),
+            at(a),
+            true,
+        ),
+        (json!(["maint", "something"]), dir.clone(), false),
+    ] {
+        let mut left = listed(1, "running", &[mount]);
+        left["Command"] = command.clone();
+        let fake = Fake::start(Script {
+            listed: vec![left],
+            listed_undeletable: true,
+            ..Script::default()
+        });
+        let m = maint(&fake, &layout);
+        m.remove_left_over().await.unwrap();
+        let e = volumes::remove(&m, root, a).await.unwrap_err();
+        assert!(e.is_busy(), "{command}: {e}");
+        let other = volumes::remove(&m, root, b).await;
+        assert_eq!(other.is_ok(), other_goes_on, "{command}: {other:?}");
+        // The kind's other work goes on.
+        trees::empty_run_dir(&m, "i1").await.unwrap();
+    }
+}
+
+/// A making or a removal that did not end in time: its container is
+/// deleted, and no removal after it is busy.
+#[tokio::test]
+async fn a_volume_whose_maintenance_took_too_long_is_removed_by_the_next() {
+    let _limit = hard_limit();
+    let layout = layout();
+    let fake = Fake::start(Script {
+        wait_hangs: true,
+        ..Script::default()
+    });
+    let m = maint(&fake, &layout);
+    let root = Path::new("/data/volumes/podman/pod");
+    let id = volume_ids()[0];
+    let tree = Tree::Volumes(root.to_path_buf());
+    for op in [
+        MaintOp::MakeVolume {
+            id,
+            gid: GROUP,
+            unconfirmed: true,
+        },
+        MaintOp::RemoveVolume { id },
+        MaintOp::RemoveVolume { id },
+    ] {
+        let e = m.run(&op, &tree, None, Duration::from_millis(300)).await;
+        assert!(matches!(e, Err(MaintError::TimedOut { .. })), "{e:?}");
+        assert_eq!(m.under_way(), 0);
+    }
 }

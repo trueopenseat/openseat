@@ -47,6 +47,7 @@ pub fn assumed_inspect(recorded: &Value, body: &Value, id: &str) -> Value {
     let config = &mut answer["Config"];
     config["Cmd"] = body["command"].clone();
     config["User"] = body["user"].clone();
+    config["Umask"] = body["umask"].clone();
     config["WorkingDir"] = body["work_dir"].clone();
     config["Labels"] = body["labels"].clone();
     config["StopTimeout"] = body["stop_timeout"].clone();
@@ -89,6 +90,12 @@ pub fn assumed_inspect(recorded: &Value, body: &Value, id: &str) -> Value {
     host["NetworkMode"] = body["netns"]["nsmode"].clone();
     host["Dns"] = body["dns_server"].clone();
     host["CapAdd"] = json!(added);
+    // Podman 4.9 writes the groups of the body as it stored them; no body
+    // with groups was recorded (assumed).
+    host["GroupAdd"] = match &body["groups"] {
+        Value::Null => json!([]),
+        groups => groups.clone(),
+    };
     if let Some(dropped) = host["CapDrop"].as_array_mut() {
         dropped.retain(|c| !added.iter().any(|a| Some(a.as_str()) == c.as_str()));
     }

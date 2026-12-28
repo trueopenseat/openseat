@@ -20,35 +20,42 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use openseat_exec::backend::{Backend, ExitReason, InstanceRef, Protection, Status};
+use openseat_exec::backend::{Backend, ExitReason, InstanceRef, MadeVolume, Protection, Status};
 use openseat_exec::conformance::{Harness, test_spec, volumes};
 use openseat_exec::podman::api;
 use openseat_exec::podman::check::{self, Host};
+use openseat_exec::podman::kind::volumes::VOLUMES_LABEL;
 use openseat_exec::podman::kind::{
     self, ALLOW_REFUSED, INSTANCE_LABEL, PodmanBackend, SPACE_LABEL, Settings, container_name,
 };
 use openseat_exec::podman::lifetime::Presence;
-use openseat_exec::podman::spec::{DATA_ROOT, HUB_LABEL, ROLE_LABEL, RUN_ROOT};
+use openseat_exec::podman::spec::{DATA_ROOT, HUB_LABEL, ROLE_LABEL, RUN_ROOT, VOLUMES_DIR};
 use openseat_exec::set::{MemoryRecords, Records};
+use openseat_exec::systemd::helper_client::HelperClient;
 use openseat_exec::{Established, LastEstablished};
 use openseat_types::config::{ImageConfig, PodmanConfig};
-use openseat_types::error::ErrorCode;
-use openseat_types::id::SpaceId;
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::helper_protocol::{HelperErrorCode, Outcome};
+use openseat_types::id::{SpaceId, VolumeId};
 use openseat_types::paths::Layout;
 use openseat_types::podman::{
     CONF_CANARY_KEY, CONF_CANARY_VALUE, DENIED_RANGES, HUB_GROUP, PRINT_SETUP, SETUP_VERSION,
     StoredUid, Trees,
 };
 use openseat_types::settings::Network;
+use openseat_types::spec::VolumeMount;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
 #[path = "support/assumed_inspect.rs"]
 mod assumed_inspect;
+#[path = "support/with_image.rs"]
+mod with_image;
 
 /// The pid the fake gives every instance's conmon.
 const CONMON: i64 = 4242;
@@ -117,6 +124,11 @@ fn recorded(name: &str) -> Value {
 /// How the fake answers; changed while a test runs.
 #[derive(Clone, Debug)]
 struct Knobs {
+    /// The commands of instances and runs are run here, as this test's
+    /// user, with the paths of their mounts put in place of those inside;
+    /// the bundle of each is this directory. Spaces' ids are then this
+    /// user's id.
+    workloads: Option<PathBuf>,
     /// The version `info` gives.
     version: String,
     /// Every request is read and never answered.
@@ -271,6 +283,7 @@ fn runtime_arch() -> String {
 impl Default for Knobs {
     fn default() -> Self {
         Knobs {
+            workloads: None,
             version: "4.9.3".into(),
             hang: false,
             image_missing: false,
@@ -386,9 +399,21 @@ struct World {
     /// Image ids removed by a create with `create_404_removes`: their
     /// inspect answers 404 from then on.
     removed_now: BTreeSet<String>,
+    /// The group each volume was made with, by its path here; the volume
+    /// itself is of this test's own.
+    volume_groups: BTreeMap<PathBuf, String>,
+    /// The first process of each workload that is run, by container.
+    workloads: BTreeMap<String, rustix::process::Pid>,
 }
 
 impl World {
+    /// Ends the workload of the container, if it is run here.
+    fn end_workload(&mut self, id: &str) {
+        if let Some(pid) = self.workloads.remove(id) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+
     fn find(&self, key: &str) -> Option<String> {
         if self.alive.contains_key(key) {
             return Some(key.to_owned());
@@ -408,6 +433,11 @@ struct Fake {
 
 impl Drop for Fake {
     fn drop(&mut self) {
+        let mut world = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        for id in world.workloads.keys().cloned().collect::<Vec<_>>() {
+            world.end_workload(&id);
+        }
+        drop(world);
         self.task.abort();
     }
 }
@@ -865,6 +895,144 @@ fn fake_space_tree(args: &[String], data_root: &Path) -> Option<i64> {
     }
 }
 
+/// The binds of a volume or of the volumes' directory: where each is inside,
+/// and here.
+fn volume_binds(body: &Value) -> Vec<(String, PathBuf)> {
+    body["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["type"] == "bind")
+        .map(|m| {
+            let of = |key: &str| m[key].as_str().unwrap().to_owned();
+            (of("destination"), PathBuf::from(of("source")))
+        })
+        .filter(|(at, _)| at.starts_with("/mnt/") || at.starts_with(VOLUMES_DIR))
+        .collect()
+}
+
+/// Maintenance of volumes, by the shim's own code: `None` for any other
+/// command.
+fn fake_volume(
+    args: &[String],
+    body: &Value,
+    data_root: &Path,
+    groups: &mut BTreeMap<PathBuf, String>,
+) -> Option<i64> {
+    use openseat_shim::volume::{self, Found};
+    use std::os::fd::AsFd;
+    let (at, root) = volume_binds(body)
+        .into_iter()
+        .find(|(at, _)| at.starts_with(VOLUMES_DIR))?;
+    let here = |path: &str| match path.strip_prefix(&at).unwrap().trim_start_matches('/') {
+        "" => root.clone(),
+        rest => root.join(rest),
+    };
+    let volume = here(&args[2]);
+    let (dir, name) = (volume.parent().unwrap(), volume.file_name().unwrap());
+    let open = |p: &Path| std::fs::File::open(p).unwrap();
+    let look = |groups: &BTreeMap<PathBuf, String>, volume: &Path, gid: &String| {
+        let (dir, name) = (volume.parent().unwrap(), volume.file_name().unwrap());
+        match volume::look(open(dir).as_fd(), name, me(), my_gid()).unwrap() {
+            Found::Volume | Found::Unconfirmed if groups.get(volume) != Some(gid) => Found::Else,
+            found => found,
+        }
+    };
+    Some(match args[1].as_str() {
+        "make-volume" => {
+            let waits = args.get(4).is_some_and(|a| a == "--unconfirmed");
+            if volume::make(open(dir).as_fd(), name, me(), my_gid(), waits).unwrap() {
+                groups.insert(volume.clone(), args[3].clone());
+                0
+            } else {
+                4
+            }
+        }
+        "confirm-volume" => {
+            volume::confirm(open(dir).as_fd(), name).unwrap();
+            0
+        }
+        "check-volumes" => {
+            let found = args[3..]
+                .chunks(2)
+                .map(|v| look(groups, &volume.join(&v[0]), &v[1]));
+            let bad = found.enumerate().find_map(|(at, found)| {
+                let base = match found {
+                    Found::Volume => return None,
+                    Found::Nothing => 16,
+                    Found::Else => 32,
+                    Found::Unconfirmed => 48,
+                };
+                Some(base + at as i64)
+            });
+            bad.unwrap_or(0)
+        }
+        "measure-volume" => {
+            if !matches!(
+                look(groups, &volume, &args[3]),
+                Found::Volume | Found::Unconfirmed
+            ) {
+                return Some(4);
+            }
+            let measured = volume::measure(open(&volume).into(), my_gid()).unwrap();
+            std::fs::write(host_of(data_root, &args[4]), measured.to_text()).unwrap();
+            0
+        }
+        "remove-volume" => {
+            // What root of the container needs no right for.
+            fn open_all(dir: &Path) {
+                if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+                    mode(dir, 0o700);
+                    for entry in std::fs::read_dir(dir).unwrap() {
+                        open_all(&entry.unwrap().path());
+                    }
+                }
+            }
+            open_all(&volume);
+            groups.remove(&volume);
+            if volume::remove(open(dir).as_fd(), name).unwrap() {
+                0
+            } else {
+                3
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Runs what the container's shim would run, as [`Knobs::workloads`] says.
+fn run_workload(id: &str, body: &Value, bundle: &Path, logs: &Path, run_root: &Path) -> Child {
+    use std::os::unix::process::CommandExt;
+    let instance = body["labels"][INSTANCE_LABEL].as_str().unwrap();
+    let space = body["labels"][SPACE_LABEL].as_str().unwrap();
+    let mut places = volume_binds(body);
+    places.push((
+        format!("{DATA_ROOT}/data/bundles/{space}/{instance}"),
+        bundle.to_path_buf(),
+    ));
+    places.push((DATA_ROOT.to_owned(), logs.parent().unwrap().to_path_buf()));
+    places.push((RUN_ROOT.to_owned(), run_root.to_path_buf()));
+    let here = |text: &str| {
+        places.iter().fold(text.to_owned(), |text, (at, here)| {
+            text.replace(at, here.to_str().unwrap())
+        })
+    };
+    let dir = std::fs::File::open(run_root.join("i").join(instance)).unwrap();
+    let env = openseat_shim::envfile::read_and_remove(std::os::fd::AsFd::as_fd(&dir), "env")
+        .unwrap_or_else(|e| panic!("the variables of {id}: {e}"));
+    let args = body["command"].as_array().unwrap().iter();
+    let command = args.map(|a| a.as_str().unwrap()).skip_while(|a| *a != "--");
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "umask 007; exec \"$@\"", "sh"])
+        .args(command.skip(1).map(here))
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, here(v.to_str().unwrap()))))
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
 impl Fake {
     fn start(socket: &Path, logs: PathBuf, cgroup_root: PathBuf, run_b: PathBuf) -> Fake {
         let listener = UnixListener::bind(socket).unwrap();
@@ -1018,6 +1186,16 @@ impl Fake {
                     } else if path == "/info" {
                         let mut info = recorded("info");
                         info["version"]["Version"] = json!(knobs_now.version);
+                        if knobs_now.workloads.is_some() {
+                            let first = PodmanConfig::default().space_uids.0;
+                            let map = info["host"]["idMappings"]["uidmap"].as_array_mut().unwrap();
+                            for id in first..first + 20 {
+                                map.insert(
+                                    0,
+                                    json!({"container_id": id, "host_id": me(), "size": 1}),
+                                );
+                            }
+                        }
                         (200, serde_json::to_vec(&info).unwrap())
                     } else if path == "/version" {
                         (200, serde_json::to_vec(&recorded("version")).unwrap())
@@ -1250,6 +1428,7 @@ impl Fake {
                         || path.ends_with("/stop")
                         || path.ends_with("/kill")
                     {
+                        let all = world.clone();
                         let (status, out, log_to, delay, ran, build_end) = {
                             let mut world = world.lock().unwrap();
                             match world.find(&id_of(&path)) {
@@ -1265,8 +1444,21 @@ impl Fake {
                                     let mut run_id: Option<String> = None;
                                     let mut build_end: Option<(String, i64)> = None;
                                     let mut delay = 0;
+                                    if path.ends_with("/stop") || path.ends_with("/kill") {
+                                        world.end_workload(&id);
+                                    }
+                                    let no_source = path
+                                        .ends_with("/init")
+                                        .then(|| {
+                                            volume_binds(&c.body)
+                                                .into_iter()
+                                                .find(|(_, s)| !s.exists())
+                                        })
+                                        .flatten();
                                     let c2 = world.alive.get_mut(&id).unwrap();
-                                    if path.ends_with("/init") {
+                                    if no_source.is_some() {
+                                        // As Podman: what is mounted must be there.
+                                    } else if path.ends_with("/init") {
                                         c2.status = "initialized".into();
                                     } else if path.ends_with("/stop") || path.ends_with("/kill") {
                                         let term = path.ends_with("/stop")
@@ -1509,7 +1701,16 @@ impl Fake {
                                             a.strip_prefix(&format!("{spaces}/")).map(str::to_owned)
                                         };
                                         let data_root = logs.parent().unwrap();
-                                        let tree_code = fake_space_tree(&args, data_root);
+                                        let tree_code =
+                                            fake_space_tree(&args, data_root).or_else(|| {
+                                                // One that fails, as the knob says,
+                                                // does nothing.
+                                                if knobs_now.maint_status.contains_key(&args[1]) {
+                                                    return None;
+                                                }
+                                                let groups = &mut world.volume_groups;
+                                                fake_volume(&args, &c.body, data_root, groups)
+                                            });
                                         let code = match (args[1].as_str(), args.get(2)) {
                                             _ if tree_code.is_some() => tree_code.unwrap_or(0),
                                             ("mkdir", Some(at)) => {
@@ -1612,7 +1813,37 @@ impl Fake {
                                         }
                                     }
 
-                                    if not_running {
+                                    if let Some(bundle) = &knobs_now.workloads
+                                        && path.ends_with("/start")
+                                        && matches!(c.role(), "instance" | "run")
+                                    {
+                                        let run_root = run_b.parent().unwrap();
+                                        let mut child =
+                                            run_workload(&id, &c.body, bundle, &logs, run_root);
+                                        let pid = rustix::process::Pid::from_child(&child);
+                                        world.workloads.insert(id.clone(), pid);
+                                        let (ended, id) = (all.clone(), id.clone());
+                                        std::thread::spawn(move || {
+                                            let code = child.wait().unwrap().code();
+                                            let mut world = ended.lock().unwrap();
+                                            world.workloads.remove(&id);
+                                            if let Some(c) = world.alive.get_mut(&id)
+                                                && c.status == "running"
+                                            {
+                                                c.status = "exited".into();
+                                                c.exit_code = code.unwrap_or(137).into();
+                                                c.finished_at =
+                                                    Some(rfc3339(std::time::SystemTime::now()));
+                                            }
+                                        });
+                                    }
+
+                                    if let Some((_, source)) = no_source {
+                                        let why =
+                                            format!("statfs {}: no such file", source.display());
+                                        let why = json!({"message": why}).to_string().into_bytes();
+                                        (500, why, log_to, delay, None, None)
+                                    } else if not_running {
                                         (
                                             409,
                                             br#"{"message":"not running"}"#.to_vec(),
@@ -1740,6 +1971,7 @@ impl Fake {
                                 (500, br#"{"message":"the delete failed"}"#.to_vec())
                             }
                             Some(id) => {
+                                world.end_workload(&id);
                                 world.alive.remove(&id);
                                 // Deleted with force: its processes killed,
                                 // and its scope removed once empty.
@@ -2068,6 +2300,7 @@ impl Place {
             // The documentation address stands for the host's own: its
             // listener is opened on the loopback, which the fake runs
             // nothing against.
+            looks: openseat_types::shared::volumes::Looks::new(Duration::from_millis(400)),
             listen: Arc::new(|a| {
                 let at = if a == "192.0.2.7".parse::<IpAddr>().unwrap() {
                     "127.0.0.1".parse().unwrap()
@@ -2690,8 +2923,8 @@ async fn a_host_of_set_up_1_goes_on_without_volumes() {
 
     // Version 2, without a restart of the Hub.
     std::fs::write(&record, "2\n").unwrap();
-    let reason = backend.volume_support().await.reason.unwrap_or_default();
-    assert!(!reason.contains("version 1"), "{reason}");
+    let support = backend.volume_support().await;
+    assert!(support.volumes, "{support:?}");
     let note = place
         .backend()
         .establish()
@@ -11042,13 +11275,982 @@ async fn detection_says_which_bound_it_met() {
     );
 }
 
-/// Volumes on this kind are a later piece: until it mounts them, it
-/// refuses a spec that names one before it asks the runtime anything. This
-/// needs no runtime that is accepted, so it holds as root too.
-#[tokio::test]
-async fn the_podman_kind_refuses_a_spec_with_volumes() {
-    let place = Place::new();
+// ---------------------------------------------------------------------
+// Volumes (GX4)
+
+/// A place whose host is ready for volumes, and their directory.
+fn with_volumes_place() -> (Place, PathBuf) {
+    let mut place = Place::new();
+    let volumes = place.root.path().canonicalize().unwrap().join("volumes");
+    place.settings.layout = place.settings.layout.clone().with_volumes_dir(&volumes);
+    let root = volumes.join("podman").join(&place.settings.name);
+    std::fs::create_dir_all(&root).unwrap();
+    mode(&root, 0o700);
+    (place, root)
+}
+
+const GROUP: u32 = 61_001;
+const QUOTA: u64 = 1 << 30;
+
+/// A volume of the group `group`, as the Hub makes and records one.
+async fn volume_of(place: &Place, backend: &PodmanBackend, group: u32) -> VolumeId {
+    let id = VolumeId::new();
+    let made = backend.create_volume(id, QUOTA, false, Some(group)).await;
+    assert_eq!(
+        made.unwrap(),
+        MadeVolume {
+            group_id: Some(group),
+            project_id: None
+        }
+    );
+    place.records.set_volume_group(id, Some(group));
+    id
+}
+
+fn mounted(volume_id: VolumeId, target: &str, read_only: bool) -> VolumeMount {
+    VolumeMount {
+        volume_id,
+        target: target.into(),
+        read_only,
+    }
+}
+
+/// The containers made for instances and runs.
+fn made(place: &Place) -> usize {
+    bodies_of(place, "instance").len() + bodies_of(place, "run").len()
+}
+
+/// The commands of maintenance that work on volumes.
+fn volume_work(place: &Place) -> Vec<String> {
+    let world = place.fake.world.lock().unwrap();
+    let started = world.maint_started.iter();
+    started.filter(|c| c.contains("-volume")).cloned().collect()
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let mut names: Vec<String> = entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn is_busy(e: &Error) -> bool {
+    openseat_exec::error::Error::of(e)
+        == Some(openseat_exec::error::Error::Busy("the volume".to_owned()))
+}
+
+/// The shared cases of every kind with volumes, with the workloads run here
+/// and the volumes made and removed by the shim's own code. Not shown here:
+/// what only the runtime does, that is the ids, the groups and a mount that
+/// is read-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kind_passes_the_volume_cases_on_a_fake_runtime() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    stat(&place.host.proc_root, CONMON, "conmon", 7);
     let harness = Harness::new(&place.settings.layout, "/usr/bin/python3").unwrap();
-    volumes::a_kind_without_volumes_refuses_the_spec(&place.backend(), &harness).await;
-    assert!(place.fake.calls().is_empty(), "{:?}", place.fake.calls());
+    let bundle = harness.bundle().to_path_buf();
+    place.fake.set(|k| {
+        k.workloads = Some(bundle);
+        k.run_exits = None;
+    });
+    let backend =
+        with_image::WithImage::new(established(&place).await, place.records.clone(), IMAGE_REF);
+    volumes::run_all(&backend, &harness, false).await;
+    assert_eq!(names_in(&root), Vec::<String>::new());
+}
+
+/// GX-27: an instance and a run get the volumes of their spec at their
+/// places, the groups, the mask, a label, and the groups as what the shim
+/// compares. Without volumes there is none of it. Mutations caught: the
+/// label left out; the volumes left out of a run; one group only.
+#[tokio::test]
+async fn an_instance_and_a_run_get_their_volumes() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let backend = established(&place).await;
+    let shared = volume_of(&place, &backend, GROUP + 1).await;
+    let papers = volume_of(&place, &backend, GROUP).await;
+    let both = vec![
+        mounted(shared, "/mnt/shared", false),
+        mounted(papers, "/mnt/team/papers", true),
+    ];
+    let mut spec = place.spec(Network::Deny);
+    spec.volumes = both.clone();
+    spec.env
+        .insert("OPENSEAT_VOLUME_SHARED".into(), "/mnt/shared".into());
+    backend.start(spec.clone()).await.unwrap();
+    let mut run = run_spec(&place, &["/bin/true"]);
+    run.volumes = both;
+    backend.start_run(run.clone()).await.unwrap();
+    for id in [&spec.instance_id, &run.instance_id] {
+        let body = instance_body(&place, &container_name(id));
+        assert_eq!(body["groups"], json!(["61001", "61002"]));
+        assert_eq!(body["umask"], "0007");
+        assert_eq!(body["labels"][VOLUMES_LABEL], format!("{shared},{papers}"));
+        let command = body["command"].to_string();
+        assert!(
+            command.contains(&format!(
+                r#""--groups","61001,61002","--as","{}","--","#,
+                body["user"].as_str().unwrap()
+            )),
+            "{command}"
+        );
+        let mounts = body["mounts"].as_array().unwrap();
+        for (volume, at, rights) in [
+            (shared, "/mnt/shared", "rw"),
+            (papers, "/mnt/team/papers", "ro"),
+        ] {
+            let found = mounts.iter().find(|m| m["destination"] == at).unwrap();
+            assert_eq!(found["source"], json!(root.join(volume.to_string())));
+            assert_eq!(found["options"][0], rights);
+        }
+    }
+    // The variable names the place inside, as given.
+    let env = std::fs::read_to_string(place.instance_dir(&spec).join("env")).unwrap();
+    assert!(env.contains("/mnt/shared"), "{env}");
+
+    let spec = place.spec(Network::Deny);
+    backend.start(spec.clone()).await.unwrap();
+    let body = instance_body(&place, &container_name(&spec.instance_id));
+    assert_eq!(body.get("groups"), None);
+    assert_eq!(body["labels"].get(VOLUMES_LABEL), None);
+    assert!(!body.to_string().contains("--groups"), "{body}");
+    // Nothing but these has a volume.
+    let world = place.fake.world.lock().unwrap();
+    let with = world.bodies.iter().filter(|b| b.get("groups").is_some());
+    assert_eq!(with.count(), 2);
+}
+
+/// A start with a volume that cannot be mounted is refused with its code
+/// before anything is made for it, and marked so: it is no crash of the
+/// app. Mutations caught: the check of the volumes left out; the group not
+/// compared with the range; a start not marked.
+#[tokio::test]
+async fn a_start_without_its_volumes_makes_nothing() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let backend = established(&place).await;
+    let good = volume_of(&place, &backend, GROUP).await;
+    let recorded = |group| {
+        let id = VolumeId::new();
+        place.records.set_volume_group(id, group);
+        id
+    };
+    let (gone, without, outside) = (recorded(Some(GROUP)), recorded(None), recorded(Some(1000)));
+    let half = recorded(Some(GROUP));
+    std::fs::create_dir(root.join(half.to_string())).unwrap();
+    mode(&root.join(half.to_string()), 0o700);
+    let other_group = volume_of(&place, &backend, GROUP).await;
+    place.records.set_volume_group(other_group, Some(GROUP + 1));
+    let unknown = VolumeId::new();
+    let at = |id| mounted(id, "/mnt/shared", false);
+    let cases = [
+        (
+            vec![at(unknown)],
+            ErrorCode::VolumeNotFound,
+            unknown.to_string(),
+        ),
+        (vec![at(gone)], ErrorCode::VolumeNotFound, gone.to_string()),
+        (vec![at(half)], ErrorCode::VolumeNotFound, half.to_string()),
+        (
+            vec![mounted(good, "/mnt/good", false), at(other_group)],
+            ErrorCode::VolumeNotFound,
+            other_group.to_string(),
+        ),
+        (
+            vec![at(without)],
+            ErrorCode::VolumeUnsupported,
+            "group".into(),
+        ),
+        (
+            vec![at(outside)],
+            ErrorCode::VolumeUnsupported,
+            "volume_gids".into(),
+        ),
+        (
+            vec![mounted(good, "/etc", false)],
+            ErrorCode::VolumePathInvalid,
+            "/etc".into(),
+        ),
+        (
+            vec![at(good), at(good)],
+            ErrorCode::VolumePathInvalid,
+            "twice".into(),
+        ),
+        (
+            vec![at(good); 9],
+            ErrorCode::VolumeTooMany,
+            "at most 8".into(),
+        ),
+    ];
+    let refused = async |volumes: Vec<VolumeMount>, code: ErrorCode, words: &str| {
+        let mut spec = place.spec(Network::Deny);
+        spec.volumes = volumes.clone();
+        let mut run = run_spec(&place, &["/bin/true"]);
+        run.volumes = volumes;
+        for (name, e) in [
+            ("start", backend.start(spec.clone()).await.unwrap_err()),
+            (
+                "start_run",
+                backend.start_run(run.clone()).await.unwrap_err(),
+            ),
+        ] {
+            assert_eq!(e.code, code, "{name}: {e}");
+            assert!(e.message.contains(words), "{name}: {words}: {e}");
+            assert!(
+                openseat_exec::error::refused_before_start(&e),
+                "{name}: {e}"
+            );
+        }
+        assert_eq!(made(&place), 0);
+        assert!(!place.instance_dir(&spec).exists());
+        assert!(!note_of(&place, &run).exists());
+    };
+    for (volumes, code, words) in cases {
+        refused(volumes, code, &words).await;
+    }
+    // Maintenance that fails starts nothing either; nor a set-up without
+    // volumes, nor a directory that is not there, as when its disk is not
+    // mounted: and it is not made.
+    place.fake.set(|k| {
+        k.maint_status.insert("check-volumes".into(), 1);
+    });
+    refused(vec![at(good)], ErrorCode::BackendRuntimeRefused, "volumes").await;
+    place.fake.set(|k| k.maint_status.clear());
+    let setup = place.root.path().join("etc/podman-setup");
+    std::fs::write(&setup, "1\n").unwrap();
+    refused(
+        vec![at(good)],
+        ErrorCode::VolumeUnsupported,
+        "administrator",
+    )
+    .await;
+    let why = backend.volume_support().await.reason.unwrap();
+    assert!(why.contains(PRINT_SETUP), "{why}");
+    std::fs::write(&setup, "2\n").unwrap();
+    let away = root.with_file_name("away");
+    std::fs::rename(&root, &away).unwrap();
+    let before = volume_work(&place).len();
+    refused(vec![at(good)], ErrorCode::VolumeUnsupported, "volumes").await;
+    let e = backend.create_volume(VolumeId::new(), QUOTA, false, Some(GROUP));
+    assert_eq!(e.await.unwrap_err().code, ErrorCode::VolumeUnsupported);
+    let e = backend.remove_volume(good).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeUnsupported, "{e}");
+    assert_eq!(volume_work(&place).len(), before, "no container for it");
+    assert!(!root.exists());
+    // Once it is back, the volume is.
+    std::fs::rename(&away, &root).unwrap();
+    let mut spec = place.spec(Network::Deny);
+    spec.volumes = vec![at(good)];
+    backend.start(spec).await.unwrap();
+}
+
+/// What makes, measures and removes is refused with its code, and the
+/// group is one of the entry's.
+#[tokio::test]
+async fn a_volume_is_made_only_with_a_group_of_the_entry() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let backend = established(&place).await;
+    for group in [None, Some(0), Some(60_999), Some(62_000)] {
+        let e = backend.create_volume(VolumeId::new(), QUOTA, false, group);
+        let e = e.await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::VolumeUnsupported, "{group:?}: {e}");
+    }
+    assert_eq!(names_in(&root), Vec::<String>::new());
+    // A making that fails is an error, and its volume is none.
+    place.fake.set(|k| {
+        k.maint_status.insert("make-volume".into(), 1);
+    });
+    let id = VolumeId::new();
+    let e = backend.create_volume(id, QUOTA, false, Some(GROUP)).await;
+    assert_eq!(e.unwrap_err().code, ErrorCode::BackendRuntimeRefused);
+    place.records.set_volume_group(id, Some(GROUP));
+    let e = backend.measure_volume(id).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeNotFound, "{e}");
+    // So is a removal, which may be asked again.
+    place.fake.set(|k| k.maint_status.clear());
+    let id = volume_of(&place, &backend, GROUP).await;
+    place.fake.set(|k| {
+        k.maint_status.insert("remove-volume".into(), 1);
+    });
+    assert!(backend.remove_volume(id).await.is_err());
+    place.fake.set(|k| k.maint_status.clear());
+    assert!(backend.remove_volume(id).await.unwrap());
+}
+
+/// A volume is not removed under what uses it: an instance or a run that
+/// runs, also one of a Hub before this one, and a start under way. Mutations
+/// caught: the look at the containers left out; a start that holds nothing;
+/// a hold that is not given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_in_use_is_not_removed() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let backend = Arc::new(established(&place).await);
+    let (id, other) = (
+        volume_of(&place, &backend, GROUP).await,
+        volume_of(&place, &backend, GROUP + 1).await,
+    );
+    let start = |b: &Arc<PodmanBackend>| {
+        let mut spec = place.spec(Network::Deny);
+        spec.volumes = vec![mounted(id, "/mnt/shared", true)];
+        let (b, instance) = (b.clone(), InstanceRef::new(spec.instance_id.clone()));
+        (instance, tokio::spawn(async move { b.start(spec).await }))
+    };
+    let (instance, started) = start(&backend);
+    started.await.unwrap().unwrap();
+    // The next Hub sees it by the container's label.
+    let next = Arc::new(established(&place).await);
+    for hub in [&backend, &next] {
+        let e = hub.remove_volume(id).await.unwrap_err();
+        assert!(is_busy(&e) && e.message.contains(&id.to_string()), "{e:?}");
+    }
+    backend.measure_volume(id).await.unwrap();
+    assert!(backend.remove_volume(other).await.unwrap(), "another one");
+    let name = container_name(&instance.instance_id);
+    // Ended, and not deleted yet: nothing of it runs.
+    place.fake.end(&name, 0);
+    assert_eq!(names_in(&root), [id.to_string()]);
+
+    // A start under way holds it before there is a container.
+    place
+        .fake
+        .set(|k| k.maint_delay = Some(("check-volumes".into(), 60_000)));
+    let (_, started) = start(&backend);
+    until("the look at the volumes", || {
+        let work = volume_work(&place);
+        work.iter().filter(|c| c.contains("check-volumes")).count() == 2
+    })
+    .await;
+    assert!(is_busy(&backend.remove_volume(id).await.unwrap_err()));
+    place.fake.set(|k| k.maint_delay = None);
+    let started = started.await.unwrap().unwrap();
+    let grace = Duration::from_secs(1);
+    backend.stop(&started, grace).await.unwrap();
+    assert!(backend.remove_volume(id).await.unwrap());
+    assert!(!backend.remove_volume(id).await.unwrap());
+    assert_eq!(names_in(&root), Vec::<String>::new());
+}
+
+/// The helper's side of a hard quota: what it answers to each request, and
+/// what it was asked.
+struct Quotas {
+    asked: Arc<Mutex<Vec<(String, u64)>>>,
+    socket: PathBuf,
+}
+
+impl Quotas {
+    fn client(&self) -> HelperClient {
+        HelperClient::new(&self.socket)
+    }
+}
+
+/// A helper of the protocol version `newest` whose answer to a quota is
+/// `answer`, which gets the volume's directory.
+fn quotas(
+    place: &Place,
+    newest: u32,
+    answer: impl Fn(&Path) -> Outcome + Send + Sync + 'static,
+) -> Quotas {
+    use openseat_types::helper_protocol::{
+        Operation, Reply, Request, Response, decode_body, decode_len, encode_frame,
+    };
+    let sockets = std::fs::read_dir(place.root.path()).unwrap().count();
+    let socket = place.root.path().join(format!("h{sockets}"));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let asked: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
+    let (seen, volumes) = (asked.clone(), place.settings.layout.volumes_dir());
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut prefix = [0u8; 4];
+            conn.read_exact(&mut prefix).await.unwrap();
+            let mut body = vec![0u8; decode_len(prefix).unwrap()];
+            conn.read_exact(&mut body).await.unwrap();
+            let request: Request = decode_body(&body).unwrap();
+            let outcome = match &request.operation {
+                _ if request.version > newest => refusal(HelperErrorCode::UnsupportedVersion),
+                Operation::List => Outcome::Ok {
+                    reply: Reply::Units { units: Vec::new() },
+                },
+                Operation::VolumeQuota {
+                    backend,
+                    volume_id,
+                    quota_bytes,
+                } => {
+                    let named = format!("{backend}/{volume_id}");
+                    let dir = volumes.join("podman").join(&named);
+                    seen.lock().unwrap().push((named, *quota_bytes));
+                    answer(&dir)
+                }
+                other => panic!("{other:?}"),
+            };
+            let response = Response {
+                version: request.version.min(newest),
+                id: request.id,
+                outcome,
+            };
+            let _ = conn.write_all(&encode_frame(&response).unwrap()).await;
+        }
+    });
+    Quotas { asked, socket }
+}
+
+fn refusal(code: HelperErrorCode) -> Outcome {
+    Outcome::Error {
+        code,
+        message: "the helper's words".into(),
+    }
+}
+
+fn done() -> Outcome {
+    Outcome::Ok {
+        reply: openseat_types::helper_protocol::Reply::Done,
+    }
+}
+
+/// GX-29, DL-17: a hard quota is set by the helper on the finished, empty
+/// directory before anything can mount it, or there is no volume at all.
+/// Mutations caught: the mark left out; what was made left there; the
+/// confirmation left out; a measured quota sent to the helper.
+#[tokio::test]
+async fn a_hard_quota_is_set_before_the_volume_counts_or_there_is_none() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let good = quotas(&place, 9, |dir| {
+        let found = std::fs::metadata(dir).unwrap();
+        let as_made = found.permissions().mode() & 0o7777 == 0o2770;
+        let waits = dir.with_file_name(format!(
+            "{}.unconfirmed",
+            dir.file_name().unwrap().to_str().unwrap()
+        ));
+        if as_made && waits.exists() && names_in(dir).is_empty() {
+            done()
+        } else {
+            refusal(HelperErrorCode::Failed)
+        }
+    });
+    let backend = established(&place)
+        .await
+        .with_volume_quotas(good.client(), true);
+    let id = VolumeId::new();
+    let made = backend.create_volume(id, QUOTA, true, Some(GROUP)).await;
+    assert_eq!(made.unwrap().group_id, Some(GROUP));
+    assert_eq!(names_in(&root), [id.to_string()], "confirmed");
+    assert_eq!(*good.asked.lock().unwrap(), [(format!("pod/{id}"), QUOTA)]);
+    place.records.set_volume_group(id, Some(GROUP));
+    let measured = volume_of(&place, &backend, GROUP + 1).await;
+    backend.resize_volume(measured, 7, false).await.unwrap();
+    assert_eq!(
+        good.asked.lock().unwrap().len(),
+        1,
+        "not for a measured one"
+    );
+
+    // A helper that works on something else is asked again.
+    let once = std::sync::atomic::AtomicBool::new(true);
+    let busy = quotas(&place, 9, move |_| {
+        if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            refusal(HelperErrorCode::Busy)
+        } else {
+            done()
+        }
+    });
+    let with_busy = established(&place)
+        .await
+        .with_volume_quotas(busy.client(), true);
+    let made = with_busy.create_volume(VolumeId::new(), QUOTA, true, Some(GROUP + 2));
+    made.await.unwrap();
+    assert_eq!(busy.asked.lock().unwrap().len(), 2);
+
+    // The helper cannot, is too old, does not answer, or there is none.
+    let left = names_in(&root);
+    let unable = quotas(&place, 9, |_| {
+        refusal(HelperErrorCode::VolumeQuotaUnavailable)
+    });
+    let old = quotas(&place, 8, |_| panic!("asked"));
+    let none = HelperClient::new(place.root.path().join("nobody"));
+    let hard = async |backend: &PodmanBackend, words: &str| {
+        let e = backend
+            .create_volume(VolumeId::new(), QUOTA, true, Some(GROUP))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::VolumeQuotaUnavailable, "{words}: {e}");
+        assert!(e.message.contains(words), "{words}: {e}");
+        assert_eq!(names_in(&root), left, "{words}");
+    };
+    for (helper, words) in [
+        (unable.client(), "the helper's words"),
+        (old.client(), "Upgrade openseat-helper"),
+        (none, "does not answer"),
+    ] {
+        let backend = established(&place).await.with_volume_quotas(helper, true);
+        hard(&backend, words).await;
+        let support = backend.volume_support().await;
+        assert!(support.volumes && !support.hard_quota, "{support:?}");
+        assert!(support.reason.is_some());
+    }
+    hard(&established(&place).await, "openseat-helper").await;
+
+    // Any other failure leaves nothing either, that of the last step too.
+    let failing = quotas(&place, 9, |_| refusal(HelperErrorCode::Failed));
+    let with_failing = established(&place)
+        .await
+        .with_volume_quotas(failing.client(), true);
+    let e = with_failing
+        .create_volume(VolumeId::new(), QUOTA, true, Some(GROUP))
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("the helper's words"), "{e}");
+    assert_eq!(names_in(&root), left);
+}
+
+/// A Hub that ends between the directory and its quota leaves a volume that
+/// nothing mounts; another quota call confirms it, or it is removed.
+/// Mutation caught: a changed quota that confirms nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_whose_quota_was_cut_off_is_never_mounted() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hangs = silent.clone();
+    let helper = quotas(&place, 9, move |_| {
+        while hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    });
+    let backend = Arc::new(
+        established(&place)
+            .await
+            .with_volume_quotas(helper.client(), true),
+    );
+    for n in 1..=2 {
+        silent.store(true, std::sync::atomic::Ordering::SeqCst);
+        let id = VolumeId::new();
+        let cut = tokio::spawn({
+            let backend = backend.clone();
+            async move { backend.create_volume(id, QUOTA, true, Some(GROUP)).await }
+        });
+        until("the quota is asked", || {
+            helper.asked.lock().unwrap().len() == n
+        })
+        .await;
+        cut.abort();
+        assert!(cut.await.unwrap_err().is_cancelled());
+        silent.store(false, std::sync::atomic::Ordering::SeqCst);
+        place.records.set_volume_group(id, Some(GROUP));
+        assert_eq!(
+            names_in(&root),
+            [id.to_string(), format!("{id}.unconfirmed")]
+        );
+
+        // A Hub started since.
+        let next = place.backend().with_volume_quotas(helper.client(), true);
+        next.establish().await.unwrap();
+        next.housekeeping().await.unwrap();
+        let mut spec = place.spec(Network::Deny);
+        spec.volumes = vec![mounted(id, "/mnt/shared", false)];
+        let e = next.start(spec.clone()).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::VolumeQuotaUnavailable, "{e}");
+        assert!(e.message.contains("never confirmed"), "{e}");
+        assert!(openseat_exec::error::refused_before_start(&e));
+        if n == 1 {
+            next.resize_volume(id, QUOTA, true).await.unwrap();
+            assert_eq!(helper.asked.lock().unwrap().len(), 2);
+            next.start(spec.clone()).await.unwrap();
+            let instance = InstanceRef::new(spec.instance_id);
+            next.stop(&instance, Duration::from_secs(1)).await.unwrap();
+            helper.asked.lock().unwrap().pop();
+        }
+        assert!(next.remove_volume(id).await.unwrap());
+        assert_eq!(names_in(&root), Vec::<String>::new());
+    }
+}
+
+/// What the helper answers to a quota is told as what it is, with its
+/// words, and a volume that it never confirmed stays one that nothing
+/// mounts. A volume that is being made is never "not found": then the
+/// helper and the Hub do not see the same.
+#[tokio::test]
+async fn what_the_helper_says_of_a_quota_is_told() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    // Never confirmed: made for a quota, and nothing said since.
+    let unconfirmed = volume_of(&place, &established(&place).await, GROUP).await;
+    std::fs::write(root.join(format!("{unconfirmed}.unconfirmed")), "").unwrap();
+    let left = names_in(&root);
+    for (code, made, changed) in [
+        // A mount beneath `storage.volumes_dir`, a limit that was changed
+        // outside, another entry that cannot be read.
+        (
+            HelperErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeQuotaUnavailable,
+        ),
+        // No such volume or entry; the volume is a mount.
+        (
+            HelperErrorCode::VolumeUnknown,
+            ErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeNotFound,
+        ),
+        // It holds files and has no project, or has another's.
+        (
+            HelperErrorCode::Refused,
+            ErrorCode::VolumeQuotaUnavailable,
+            ErrorCode::VolumeQuotaUnavailable,
+        ),
+    ] {
+        let helper = quotas(&place, 9, move |_| refusal(code));
+        let backend = established(&place)
+            .await
+            .with_volume_quotas(helper.client(), true);
+        let e = backend
+            .create_volume(VolumeId::new(), QUOTA, true, Some(GROUP + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, made, "{code:?}: {e}");
+        assert!(e.message.contains("the helper's words"), "{code:?}: {e}");
+        let e = backend.resize_volume(unconfirmed, QUOTA, true).await;
+        let e = e.unwrap_err();
+        assert_eq!(e.code, changed, "{code:?}: {e}");
+        assert!(e.message.contains("the helper's words"), "{code:?}: {e}");
+        assert_eq!(names_in(&root), left, "{code:?}");
+        let mut spec = place.spec(Network::Deny);
+        spec.volumes = vec![mounted(unconfirmed, "/mnt/shared", false)];
+        let e = backend.start(spec).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::VolumeQuotaUnavailable, "{code:?}: {e}");
+        assert!(e.message.contains("never confirmed"), "{code:?}: {e}");
+    }
+}
+
+/// A file system of the volumes that stands still, for as long as the
+/// answer is `true`.
+fn stands_still(place: &Place) -> Arc<std::sync::atomic::AtomicBool> {
+    let still = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let now = still.clone();
+    place.host.looks.threads().set_before(move || {
+        while now.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    still
+}
+
+/// A directory of volumes on a file system that does not answer stops
+/// nothing but volumes: the backend comes up, what has no volume starts, and
+/// all that needs one is refused, at once when both threads wait. Mutations
+/// caught: the looks in the threads of the data directory; no time limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_of_volumes_that_stands_still_stops_nothing_else() {
+    if as_root() {
+        return;
+    }
+    let (place, _root) = with_volumes_place();
+    let still = stands_still(&place);
+    let backend = place.backend();
+    let soon = tokio::time::timeout(Duration::from_secs(20), backend.establish());
+    let caps = soon.await.expect("it has a limit").unwrap();
+    let note = caps.note.unwrap_or_default();
+    assert!(
+        note.contains("has no volumes for galaxies") && note.contains("did not answer in time"),
+        "{note}"
+    );
+    backend.start(place.spec(Network::Deny)).await.unwrap();
+    let support = backend.volume_support().await;
+    assert!(!support.volumes, "{support:?}");
+    // Both threads wait now.
+    let began = std::time::Instant::now();
+    let id = VolumeId::new();
+    place.records.set_volume_group(id, Some(GROUP));
+    let mut spec = place.spec(Network::Deny);
+    spec.volumes = vec![mounted(id, "/mnt/shared", false)];
+    let e = backend.start(spec.clone()).await.unwrap_err();
+    assert!(openseat_exec::error::refused_before_start(&e), "{e}");
+    for e in [
+        e,
+        backend
+            .create_volume(id, QUOTA, false, Some(GROUP))
+            .await
+            .unwrap_err(),
+        backend.measure_volume(id).await.unwrap_err(),
+        backend.remove_volume(id).await.unwrap_err(),
+    ] {
+        assert_eq!(e.code, ErrorCode::VolumeUnsupported, "{e}");
+    }
+    assert!(
+        began.elapsed() < Duration::from_millis(390),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(volume_work(&place), Vec::<String>::new());
+
+    still.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut again = 0;
+    while !backend.volume_support().await.volumes {
+        again += 1;
+        assert!(again < 100, "it answers again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    backend
+        .create_volume(id, QUOTA, false, Some(GROUP))
+        .await
+        .unwrap();
+    backend.start(spec).await.unwrap();
+}
+
+/// One walk through a volume at a time: measures cannot take the places of
+/// all other maintenance. Mutations caught: a measure, or a removal, that
+/// does not ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_volume_is_walked_at_a_time() {
+    if as_root() {
+        return;
+    }
+    let (place, _root) = with_volumes_place();
+    let backend = Arc::new(established(&place).await);
+    let a = volume_of(&place, &backend, GROUP).await;
+    let b = volume_of(&place, &backend, GROUP + 1).await;
+    for op in ["measure-volume", "remove-volume"] {
+        place
+            .fake
+            .set(|k| k.maint_delay = Some((op.into(), 60_000)));
+        let walk = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                match op {
+                    "measure-volume" => backend.measure_volume(a).await.map(drop),
+                    _ => backend.remove_volume(a).await.map(drop),
+                }
+            }
+        });
+        until("the walk", || {
+            volume_work(&place).last().is_some_and(|c| c.contains(op))
+        })
+        .await;
+        let before = volume_work(&place).len();
+        for e in [
+            backend.measure_volume(b).await.unwrap_err(),
+            backend.remove_volume(b).await.unwrap_err(),
+        ] {
+            assert!(is_busy(&e), "{op}: {e}");
+            assert!(e.message.contains("one volume at a time"), "{op}: {e}");
+        }
+        assert_eq!(volume_work(&place).len(), before, "{op}");
+        // What does not walk goes on.
+        backend
+            .create_volume(VolumeId::new(), QUOTA, false, Some(GROUP + 2))
+            .await
+            .unwrap();
+        place.fake.set(|k| k.maint_delay = None);
+        walk.await.unwrap().unwrap();
+        backend.measure_volume(b).await.unwrap();
+    }
+    assert!(backend.remove_volume(b).await.unwrap());
+}
+
+/// Whoever uses a volume is told what is wrong and whom to ask, without the
+/// host's paths; an administrator gets these. Mutations caught: each of the
+/// three ways to them.
+#[tokio::test]
+async fn an_owner_sees_no_path_of_the_host() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let backend = established(&place).await;
+    let id = volume_of(&place, &backend, GROUP).await;
+    let mut spec = place.spec(Network::Deny);
+    spec.volumes = vec![mounted(id, "/mnt/shared", false)];
+    let host = place.settings.layout.volumes_dir();
+    let hides = |e: &Error| {
+        assert!(!e.message.contains(host.to_str().unwrap()), "{e}");
+    };
+    // A look that ended with no answer that it can have.
+    for op in ["check-volumes", "remove-volume", "make-volume"] {
+        place
+            .fake
+            .set(|k| k.maint_status = [(op.to_owned(), 9)].into());
+        let e = match op {
+            "check-volumes" => backend.start(spec.clone()).await.unwrap_err(),
+            "remove-volume" => backend.remove_volume(id).await.unwrap_err(),
+            _ => backend
+                .create_volume(VolumeId::new(), QUOTA, false, Some(GROUP))
+                .await
+                .unwrap_err(),
+        };
+        hides(&e);
+        assert!(e.message.contains(op), "{e}");
+    }
+    place
+        .fake
+        .set(|k| k.maint_status = [("check-volumes".to_owned(), 9)].into());
+    // Podman names the source that is not there.
+    let _ = std::fs::remove_dir(root.join(id.to_string()));
+    let e = backend.measure_volume(id).await.unwrap_err();
+    assert!(e.message.contains("no such file"), "{e}");
+    hides(&e);
+    // The directory is not as the set-up made it.
+    mode(&root, 0o755);
+    let e = backend.start(spec).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VolumeUnsupported);
+    hides(&e);
+    assert!(e.message.contains("administrator"), "{e}");
+    let why = backend.volume_support().await.reason.unwrap();
+    assert!(why.contains(root.to_str().unwrap()), "{why}");
+}
+
+/// A making or a removal whose container could not be deleted: nothing is
+/// mounted, and once the container is gone a removal leaves nothing.
+/// Mutation caught: what a cut-off making left kept without a word.
+#[tokio::test]
+async fn a_volume_whose_container_stayed_is_removed_later() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let backend = established(&place).await;
+    let keeps = |on: bool| {
+        place
+            .fake
+            .set(|k| k.delete_fails = on.then(|| "openseat-maint-".to_owned()));
+    };
+    let id = VolumeId::new();
+    keeps(true);
+    let e = backend.create_volume(id, QUOTA, false, Some(GROUP)).await;
+    assert_eq!(e.unwrap_err().code, ErrorCode::BackendRuntimeUnavailable);
+    keeps(false);
+    backend.housekeeping().await.unwrap();
+    backend.remove_volume(id).await.unwrap();
+    assert_eq!(names_in(&root), Vec::<String>::new());
+
+    let id = volume_of(&place, &backend, GROUP).await;
+    keeps(true);
+    let e = backend.remove_volume(id).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+    let mut spec = place.spec(Network::Deny);
+    spec.volumes = vec![mounted(id, "/mnt/shared", false)];
+    assert!(backend.start(spec).await.is_err());
+    keeps(false);
+    backend.housekeeping().await.unwrap();
+    backend.remove_volume(id).await.unwrap();
+    assert_eq!(names_in(&root), Vec::<String>::new());
+    // Its id's place is free again.
+    volume_of(&place, &backend, GROUP).await;
+}
+
+/// The last step of a hard quota fails when the helper has set it: there is
+/// no volume, also when nothing answers any more. Mutations caught: the
+/// failure of the last step kept without the removal; the removal begun
+/// without a new look at the directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quota_that_was_set_and_not_confirmed_leaves_no_volume() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let still = stands_still(&place);
+    still.store(false, std::sync::atomic::Ordering::SeqCst);
+    let dies = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (then, now) = (dies.clone(), still.clone());
+    let helper = quotas(&place, 9, move |_| {
+        now.store(
+            then.load(std::sync::atomic::Ordering::SeqCst),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        done()
+    });
+    let backend = established(&place)
+        .await
+        .with_volume_quotas(helper.client(), true);
+    place
+        .fake
+        .set(|k| k.maint_status = [("confirm-volume".to_owned(), 1)].into());
+    let make = async || {
+        let made = backend.create_volume(VolumeId::new(), QUOTA, true, Some(GROUP));
+        let e = made.await.unwrap_err();
+        assert!(e.message.contains("was not confirmed"), "{e}");
+        e
+    };
+    make().await;
+    assert_eq!(helper.asked.lock().unwrap().len(), 1, "it was set");
+    assert_eq!(names_in(&root), Vec::<String>::new());
+
+    // The file system stands still from the quota on: no container is made
+    // for a removal that would hang.
+    dies.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = make().await;
+    assert!(e.message.contains("not removed yet"), "{e}");
+    let last = volume_work(&place).pop().unwrap();
+    assert!(last.contains("confirm-volume"), "{last}");
+    still.store(false, std::sync::atomic::Ordering::SeqCst);
+    let id: VolumeId = names_in(&root)[0].parse().unwrap();
+    until("it answers again", || {
+        place.host.looks.threads().stuck_threads() == 0
+    })
+    .await;
+    assert!(backend.remove_volume(id).await.unwrap());
+    assert_eq!(names_in(&root), Vec::<String>::new());
+}
+
+/// Two Hubs' processes, as while one takes over from the other: each sees
+/// the other's container, and of a start and a removal at once what is left
+/// can always be removed. (That they do not both succeed is the store's to
+/// see to: it removes no volume that a space mounts.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_hubs_start_and_remove_at_once() {
+    if as_root() {
+        return;
+    }
+    let (place, root) = with_volumes_place();
+    let (one, two) = (established(&place).await, established(&place).await);
+    for n in 0..8 {
+        let id = volume_of(&place, &one, GROUP).await;
+        let mut spec = place.spec(Network::Deny);
+        spec.volumes = vec![mounted(id, "/mnt/shared", false)];
+        let instance = InstanceRef::new(spec.instance_id.clone());
+        let begin = async |after: u64| tokio::time::sleep(Duration::from_millis(after)).await;
+        let (started, removed) = tokio::join!(
+            async {
+                begin(if n % 2 == 0 { 0 } else { n * 4 }).await;
+                one.start(spec).await
+            },
+            async {
+                begin(if n % 2 == 0 { n * 4 } else { 0 }).await;
+                two.remove_volume(id).await
+            }
+        );
+        match (&started, &removed) {
+            (Ok(_), Err(e)) => {
+                assert!(is_busy(e), "{e}");
+                assert_eq!(names_in(&root), [id.to_string()]);
+            }
+            (_, Ok(gone)) => assert!(gone),
+            (Err(s), Err(r)) => assert!(is_busy(r), "{s} {r}"),
+        }
+        if started.is_ok() {
+            one.stop(&instance, Duration::from_secs(1)).await.unwrap();
+        }
+        two.remove_volume(id).await.unwrap();
+        assert_eq!(names_in(&root), Vec::<String>::new());
+    }
 }

@@ -157,6 +157,78 @@ fn the_workload_has_the_mask_0007() {
     );
 }
 
+/// [GX-27] A container with volumes gives the shim their groups. The
+/// command starts only when the process has these and no other; its own is
+/// no matter. Mutations caught: the groups not compared; one too many let
+/// through.
+#[test]
+fn the_command_starts_only_with_the_groups_of_the_volumes() {
+    let own = rustix::process::getgid().as_raw();
+    let mut has: Vec<u32> = rustix::process::getgroups()
+        .unwrap()
+        .iter()
+        .map(|g| g.as_raw())
+        .filter(|g| *g != own)
+        .collect();
+    has.push(own);
+    let list = |groups: &[u32]| {
+        let groups: Vec<String> = groups.iter().map(u32::to_string).collect();
+        groups.join(",")
+    };
+    let try_with = |groups: &str| {
+        let run = Run::new(&[]);
+        let ended = run
+            .command(&["--groups", groups], &["/bin/sh", "-c", "echo ran > $OUT"])
+            .output()
+            .unwrap();
+        (ended.status.code(), run.out(), run)
+    };
+    let (status, out, _) = try_with(&list(&has));
+    assert_eq!((status, out.as_str()), (Some(0), "ran\n"));
+
+    has.push(4_000_000_001);
+    let (status, out, run) = try_with(&list(&has));
+    assert_eq!((status, out.as_str()), (Some(126), ""));
+    assert!(
+        run.log().contains("not those of its volumes"),
+        "{}",
+        run.log()
+    );
+    assert_eq!(run.record().failed, Some(exit::Failure::Start));
+    assert!(!run.run.join("env").exists(), "the variables are gone");
+}
+
+/// [GX-27] The user and the group of the plan are compared too. Mutation
+/// caught: one of them not compared.
+#[test]
+fn the_command_starts_only_as_the_user_of_the_plan() {
+    let (uid, gid) = (
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    );
+    for (ids, starts) in [
+        ((uid, gid), true),
+        ((uid + 1, gid), false),
+        ((uid, gid + 1), false),
+    ] {
+        let run = Run::new(&[]);
+        let ended = run
+            .command(
+                &["--as", &format!("{}:{}", ids.0, ids.1)],
+                &["/bin/sh", "-c", "echo ran > $OUT"],
+            )
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(if starts { 0 } else { 126 }));
+        assert_eq!(run.out() == "ran\n", starts, "{ids:?}");
+        assert!(
+            starts || run.log().contains("not the user"),
+            "{}",
+            run.log()
+        );
+    }
+}
+
 #[test]
 fn the_status_is_passed_on_and_written_in_the_exit_record() {
     let b = Run::new(&[]);

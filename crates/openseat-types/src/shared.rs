@@ -1008,6 +1008,82 @@ pub fn state() -> StorageState {
     pool().state()
 }
 
+/// Looks at the directory for the volumes of galaxies
+/// (`storage.volumes_dir`), which may be on a file system of its own: one
+/// that does not answer there says nothing about the data directory, and
+/// takes none of its threads.
+pub mod volumes {
+    use super::{Guarded, Stuck, Tuning};
+    use std::io;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    /// How long a look has.
+    pub const LIMIT: Duration = Duration::from_secs(5);
+
+    /// The guarded threads that look. Cloning gives the same ones.
+    #[derive(Clone, Debug)]
+    pub struct Looks(Guarded);
+
+    impl Looks {
+        /// Two threads, and `limit` for each look.
+        pub fn new(limit: Duration) -> Looks {
+            Looks(Guarded::tuned(
+                Some(limit),
+                Tuning {
+                    threads: 2,
+                    long: 1,
+                    ..Tuning::default()
+                },
+            ))
+        }
+
+        /// The ones of this process, with [`LIMIT`].
+        pub fn of_process() -> Looks {
+            static LOOKS: OnceLock<Looks> = OnceLock::new();
+            LOOKS.get_or_init(|| Looks::new(LIMIT)).clone()
+        }
+
+        /// The threads, for a test that lets the file system stand still
+        /// ([`Guarded::set_before`]).
+        pub fn threads(&self) -> &Guarded {
+            &self.0
+        }
+
+        /// Runs `work`, a look or another small operation in the directory.
+        /// When it does not answer in time, or while every thread waits on
+        /// it, the answer is an error of the kind `TimedOut` that says so.
+        pub async fn look<T, F>(&self, work: F) -> io::Result<T>
+        where
+            T: Send + 'static,
+            F: FnOnce() -> io::Result<T> + Send + 'static,
+        {
+            self.0
+                .answer(work)
+                .await
+                .unwrap_or_else(|stuck| Err(late(stuck)))
+        }
+    }
+
+    fn late(stuck: Stuck) -> io::Error {
+        let why = if stuck.at_once {
+            "its file system does not answer: earlier looks at it still wait"
+        } else {
+            "its file system did not answer in time"
+        };
+        io::Error::new(io::ErrorKind::TimedOut, why)
+    }
+
+    /// [`Looks::look`] in the threads of this process.
+    pub async fn look<T, F>(work: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        Looks::of_process().look(work).await
+    }
+}
+
 /// Calls on the data directory, each one small operation in a guarded
 /// thread of this process's pool ([`pool`]).
 ///

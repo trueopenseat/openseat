@@ -55,6 +55,7 @@ use openseat_types::podman::{
     SECCOMP_PATH, SETUP_FILE, SETUP_VERSION, TESTED_VERSION, TREE_MODES, Trees,
     VOLUMES_SETUP_VERSION, check_run_root_mount, socket_dir, volumes_root_in,
 };
+use openseat_types::shared::volumes::Looks;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -111,6 +112,8 @@ pub struct Host {
     /// How long a container whose conmon process or cgroup Podman does
     /// not name yet is asked again before its test decides nothing.
     pub proofs_wait: std::time::Duration,
+    /// What looks at the directory of the volumes.
+    pub looks: Looks,
 }
 
 impl std::fmt::Debug for Host {
@@ -153,6 +156,7 @@ impl Host {
             addresses: Arc::new(host::host_addresses),
             gate_wait: crate::podman::GATE_WAIT,
             proofs_wait: crate::podman::kind::PROOFS_WAIT,
+            looks: Looks::of_process(),
             listen: Arc::new(|a| std::net::TcpListener::bind(std::net::SocketAddr::new(a, 0))),
         }
     }
@@ -420,14 +424,13 @@ pub async fn volumes(
     let passwd = std::fs::read_to_string(&host.passwd)
         .map_err(|e| format!("cannot read {}: {e}", host.passwd.display()))?;
     let (runtime, _) = runtime_ids(host, &passwd, &settings.runtime_user)?;
-    // The directory may be on a file system that does not answer: the
-    // Hub's pool for such calls.
+    // The directory may be on a file system that does not answer: threads
+    // of its own, so that nothing else waits for it.
     let (root, wanted, socket) = (found.root.clone(), wanted.clone(), settings.socket.clone());
-    openseat_types::shared::files::call(move || {
-        Ok(check_volumes_root(&root, runtime, &wanted, &socket))
-    })
-    .await
-    .map_err(|e| format!("{} cannot be looked at: {e}", found.root.display()))??;
+    host.looks
+        .look(move || Ok(check_volumes_root(&root, runtime, &wanted, &socket)))
+        .await
+        .map_err(|e| format!("{} cannot be looked at: {e}", found.root.display()))??;
     Ok(found)
 }
 
@@ -439,7 +442,7 @@ fn check_volumes_root(
     wanted: &VolumesWanted,
     socket: &Path,
 ) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
+    use rustix::fs::{AtFlags, CWD, FileType, StatxFlags};
     let shown = root.display();
     host::volumes_apart(
         root,
@@ -456,9 +459,13 @@ fn check_volumes_root(
         ));
     }
     let again = format!("print the set-up again (`{PRINT_SETUP}`) and run it");
-    let found = match std::fs::symlink_metadata(root) {
+    // Asked of the file system, not of what the kernel remembers of it: the
+    // server of an NFS file system that is gone must be found here, and not
+    // by Podman, which can then stand still for every container.
+    let forced = AtFlags::STATX_FORCE_SYNC | AtFlags::SYMLINK_NOFOLLOW;
+    let found = match rustix::fs::statx(CWD, root, forced, StatxFlags::BASIC_STATS) {
         Ok(found) => found,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(rustix::io::Errno::NOENT) => {
             return Err(format!(
                 "the directory of the volumes, {shown}, is not there; {again}"
             ));
@@ -470,22 +477,23 @@ fn check_volumes_root(
             ));
         }
     };
-    if !found.is_dir() {
+    let mode = u32::from(found.stx_mode);
+    if FileType::from_raw_mode(mode) != FileType::Directory {
         return Err(format!(
             "{shown} is not a directory; move it away, then {again}"
         ));
     }
-    if found.uid() != runtime {
+    if found.stx_uid != runtime {
         return Err(format!(
             "{shown} belongs to the user id {}, not to Podman's user (id {runtime}); {again}",
-            found.uid()
+            found.stx_uid
         ));
     }
     // A set-group-ID bit comes from the directory above and does no harm.
-    if found.mode() & 0o777 != 0o700 {
+    if mode & 0o777 != 0o700 {
         return Err(format!(
             "{shown} has the mode {:04o}, and must have mode 0700; {again}",
-            found.mode() & 0o7777
+            mode & 0o7777
         ));
     }
     Ok(())

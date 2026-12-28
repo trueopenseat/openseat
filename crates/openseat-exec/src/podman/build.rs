@@ -1482,6 +1482,7 @@ impl PodmanBackend {
                     same(scratch_in.clone(), true),
                     same(sockets_in.clone(), false),
                 ],
+                volumes: Default::default(),
                 tmp_bytes: super::tmp_bytes(memory),
                 limits: self.settings.build_limits,
                 network: Net::None,
