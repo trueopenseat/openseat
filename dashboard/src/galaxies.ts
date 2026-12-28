@@ -585,7 +585,7 @@ function volumeButtons(volume: VolumeData, { galaxy, place, spaces, left }: Volu
     return [];
   }
   return [
-    spaces.length === 0 ? null : panelButton("Connect to a space", "Connect " + shown + " to a space", place, () => connectPanel(volume, of, spaces)),
+    spaces.length === 0 ? null : panelButton("Connect to a space", "Connect to a space: " + shown, place, () => connectPanel(volume, of, spaces)),
     panelButton("Change the limit", "Change the limit of " + shown, place, () => {
       const { boxes, read } = volumeFields("volume", left + volume.quota, volume);
       return {

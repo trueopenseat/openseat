@@ -389,6 +389,14 @@ run([], async (browser, out, step) => {
         me.permissions = me.permissions.concat(input.manages ? ['server.galaxies.manage'] : []);
         return route.fulfill({ response: real, json: me });
       });
+      // For the second run a space whose settings the person may not change.
+      await page.route((url) => url.pathname === '/api/v1/galaxies/analytics/spaces', async (route) => {
+        const real = await route.fetch();
+        const answer = await real.json();
+        const board = answer.items.find((space) => space.name === 'board');
+        if (!input.manages) board.my_permissions = board.my_permissions.filter((p) => p !== 'space.settings.edit');
+        return route.fulfill({ response: real, json: answer });
+      });
       const button = (name) => page.getByRole('button', { name, exact: true });
       const panel = page.locator('#view section.panel:not(.volume)');
       // Presses the button of the panel; what was sent, or what the page says.
@@ -402,12 +410,13 @@ run([], async (browser, out, step) => {
       out.view = await view(page);
       out.controls = await controls(page);
 
-      await button('Connect shared to a space').click();
+      await button('Connect to a space: shared').click();
       out.heading = await page.evaluate(() => document.activeElement.innerText);
       out.connect = await panel.innerText();
       out.folder = await page.locator('#connect-path').inputValue();
       await sent(panel, 'no_space');
-      await page.locator('#connect-space-board').check();
+      out.spaces = await panel.locator('input[name=connect-space]').evaluateAll((all) => all.map((radio) => radio.id));
+      await page.locator('#connect-space-' + (input.manages ? 'board' : 'ingest')).check();
       await sent(panel, 'connect');
       await page.locator('#connect-mode-write').check();
       await page.locator('#connect-path').fill('/mnt/data');

@@ -3144,10 +3144,7 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
         text("none").contains("The galaxy has no volumes."),
         "{seen}"
     );
-    assert!(
-        text("none").contains("Make a volume"),
-        "{seen}"
-    );
+    assert!(text("none").contains("Make a volume"), "{seen}");
     assert_eq!(seen["overflow"], 0, "{seen}");
     // The space's own page names what it uses.
     assert_eq!(
@@ -3186,7 +3183,7 @@ fn the_forms_of_a_volume_say_what_happens_and_ask_for_it() {
         [
             "Disconnect board from shared",
             "Disconnect ingest from shared",
-            "Connect shared to a space",
+            "Connect to a space: shared",
             "Change the limit of shared",
         ],
         "{seen}"
@@ -3194,7 +3191,7 @@ fn the_forms_of_a_volume_say_what_happens_and_ask_for_it() {
     assert_eq!(
         of("fast"),
         [
-            "Connect fast to a space",
+            "Connect to a space: fast",
             "Change the limit of fast",
             "Delete fast"
         ],
@@ -3205,8 +3202,8 @@ fn the_forms_of_a_volume_say_what_happens_and_ask_for_it() {
 
     // What happens is said before the review, and the keyboard is where the
     // person is.
-    assert_eq!(seen["heading"], "Connect shared to a space", "{seen}");
-    assert_eq!(seen["focus"], "Connect shared to a space", "{seen}");
+    assert_eq!(seen["heading"], "Connect to a space: shared", "{seen}");
+    assert_eq!(seen["focus"], "Connect to a space: shared", "{seen}");
     assert_eq!(seen["folder"], "/mnt/shared", "{seen}");
     for (key, words) in [
         ("connect", "replaces the running instances"),
@@ -3325,10 +3322,14 @@ fn the_forms_of_a_volume_say_what_happens_and_ask_for_it() {
     assert_eq!(seen["look_again"], false, "{seen}");
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 
-    // Only an administrator of the Hub restores one.
+    // Only an administrator of the Hub restores one, and a space whose settings
+    // the person may not change is neither connected nor disconnected.
     let seen = galaxies("volume_forms", 0);
     let controls = seen["controls"].as_array().unwrap();
     assert!(!controls.contains(&json!("Restore old")), "{seen}");
+    assert_eq!(seen["spaces"], json!(["connect-space-ingest"]), "{seen}");
+    let other = json!("Disconnect board from shared");
+    assert!(!controls.contains(&other), "{seen}");
     assert!(controls.contains(&json!("Delete fast")), "{seen}");
 }
 
