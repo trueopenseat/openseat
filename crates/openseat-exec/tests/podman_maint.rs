@@ -2999,6 +2999,7 @@ fn categories_are_mounted_by_maintenance_only() {
                 target: PathBuf::from(data("spaces")),
                 writable: true,
             }],
+            volumes: Default::default(),
             tmp_bytes: 1 << 20,
             limits: spec::Limits {
                 memory_bytes: 1 << 20,

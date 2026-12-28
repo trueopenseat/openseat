@@ -1150,6 +1150,7 @@ impl PodmanBackend {
             work_dir: PathBuf::from(translate(&pairs, &spec.workdir.to_string_lossy())),
             image_env,
             mounts,
+            volumes: Default::default(),
             tmp_bytes: tmp_bytes(limits.memory_bytes),
             limits,
             network: match spec.network {

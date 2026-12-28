@@ -1076,6 +1076,7 @@ impl Maint {
             work_dir: PathBuf::from("/"),
             image_env: self.image.env.clone(),
             mounts,
+            volumes: Default::default(),
             tmp_bytes: self.limits.tmp_bytes,
             limits: spec::Limits {
                 memory_bytes: self.limits.memory_bytes,

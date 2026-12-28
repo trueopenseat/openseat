@@ -367,6 +367,7 @@ impl Probing<'_> {
             work_dir: PathBuf::from("/"),
             image_env: self.image.env.clone(),
             mounts,
+            volumes: Default::default(),
             tmp_bytes: 1 << 20,
             limits: PROBE_LIMITS,
             network,
