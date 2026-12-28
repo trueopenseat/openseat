@@ -33,6 +33,8 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct Scripted {
     pub fake: FakeBackend,
+    /// While set, `list` does not return.
+    pub list_held: Arc<AtomicBool>,
     pub status_fails: Arc<AtomicBool>,
     pub stop_fails: Arc<AtomicBool>,
 }
@@ -69,6 +71,9 @@ impl Backend for Scripted {
         Backend::stop(&self.fake, instance, grace).await
     }
     async fn list(&self) -> Result<Vec<ListedInstance>> {
+        while self.list_held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         Backend::list(&self.fake).await
     }
     async fn status(&self, instance: &InstanceRef) -> Result<Status> {
@@ -278,6 +283,7 @@ impl Scripted {
     pub fn new(fake: FakeBackend) -> Self {
         Self {
             fake,
+            list_held: Arc::default(),
             status_fails: Arc::new(AtomicBool::new(false)),
             stop_fails: Arc::new(AtomicBool::new(false)),
         }

@@ -16,6 +16,7 @@ use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::spec::InstanceMetadata;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Two backends, `a` the default and `b`, over records in memory.
 struct Two {
@@ -746,7 +747,18 @@ async fn no_place_is_taken_off_while_instances_are_held() {
     )
     .await
     .unwrap();
-    h.d.adopt_with(Vec::new(), vec![app.space]).await.unwrap();
+    // While the first look at the backends goes on.
+    two.a.list_held.store(true, Ordering::SeqCst);
+    let d = h.d.clone();
+    let held = vec![app.space];
+    let adopting = tokio::spawn(async move { d.adopt_with(Vec::new(), held).await });
+    while !h.d.may_run_unseen(app.space) {
+        tokio::task::yield_now().await;
+    }
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1, "the look goes on");
+    two.a.list_held.store(false, Ordering::SeqCst);
+    adopting.await.unwrap().unwrap();
     assert!(h.d.may_run_unseen(app.space));
     h.d.compare_places().await.unwrap();
     assert_eq!(places.of(&node.id, app.space), 1, "the backend is held");

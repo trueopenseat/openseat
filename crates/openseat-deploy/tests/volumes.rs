@@ -206,6 +206,13 @@ fn full() -> VolumeUse {
     }
 }
 
+fn holding(bytes: u64) -> VolumeUse {
+    VolumeUse {
+        bytes,
+        ..VolumeUse::default()
+    }
+}
+
 fn no_hard_quota(hub: &Hub) {
     hub.fake.set_volume_support(VolumeSupport {
         volumes: true,
@@ -554,7 +561,7 @@ async fn a_volume_that_cannot_be_made_is_refused_with_its_reason() {
     refused(
         make(good).await,
         ErrorCode::VolumeUnsupported,
-        "no directory",
+        "ask an administrator",
     );
     assert_eq!(hub.store.volumes_of(galaxy).await.unwrap().len(), 1);
     assert_eq!(hub.events.kinds("volume.create"), ["volume.created"]);
@@ -572,7 +579,7 @@ async fn a_quota_refused_at_the_creation_is_measured() {
             .create_volume(new_volume(galaxy, "raw"), hub.user)
             .await,
         ErrorCode::VolumeQuotaUnavailable,
-        "no project quotas",
+        "ask an administrator",
     );
     let quotas: Vec<bool> = hub
         .fake
@@ -1157,6 +1164,7 @@ async fn over_quota_is_seen_and_said() {
         .unwrap();
     assert_eq!(now.state, VolumeState::Ready);
 
+    hub.clock.advance(2 * MINUTE);
     // Busy says nothing of the volume; a measure that fails says that it
     // may hold more.
     hub.fake.busy_volume("measure_volume", 1);
@@ -2417,7 +2425,7 @@ async fn a_node_that_comes_back_late_has_its_own_hour() {
 /// it has been back for an hour, and for a day at most.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_that_left_instances_running_is_waited_for() {
-    for comes_back in [true, false] {
+    for comes_back in ["for good", "for a moment", "never"] {
         let (hub, _, galaxy) = hub_with(config()).await;
         if hub.postgres_only("a_node_that_left_instances_running_is_waited_for") {
             return;
@@ -2439,7 +2447,19 @@ async fn a_node_that_left_instances_running_is_waited_for() {
             );
         };
         waits().await;
-        if comes_back {
+        if comes_back == "for a moment" {
+            rejoined(&hub, "node-2b", "node-2", None).await;
+            hub.clock.advance(10 * MINUTE);
+            let now = hub.now();
+            hub.on_the_database(&format!(
+                "UPDATE nodes SET state = 'left', ended_why = 'stopped', ended_at = {now} \
+                 WHERE id = 'node-2b'"
+            ))
+            .await;
+            hub.clock.advance(DAY - 131 * MINUTE);
+            waits().await;
+            hub.clock.advance(2 * MINUTE);
+        } else if comes_back == "for good" {
             rejoined(&hub, "node-2b", "node-2", None).await;
             hub.clock.advance(59 * MINUTE);
             waits().await;
@@ -2736,4 +2756,185 @@ async fn one_former_mount_that_fails_does_not_stop_the_rest() {
     let report = hub.deployer.tick_volumes().await;
     assert_eq!(report.errors.len(), 1, "{report:?}");
     assert_eq!(hub.store.former_users(None).await.unwrap().len(), 1);
+}
+
+/// Why a backend has no volumes or quotas can name directories of the host.
+/// Who makes a volume is told whom to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backends_reason_stays_with_the_administrator() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    let secret = "/a/secret/directory is not there";
+    let told = |answer: Error, code| {
+        assert_eq!(answer.code, code);
+        assert!(!answer.message.contains("secret"), "{}", answer.message);
+        for part in ["administrator", "`openseat-hub check`"] {
+            assert!(answer.message.contains(part), "{}", answer.message);
+        }
+    };
+    let make = || async {
+        let new = new_volume(galaxy, "next");
+        hub.deployer.create_volume(new, hub.user).await.unwrap_err()
+    };
+    for (volumes, code) in [
+        (false, ErrorCode::VolumeUnsupported),
+        (true, ErrorCode::VolumeQuotaUnavailable),
+    ] {
+        hub.fake.set_volume_support(VolumeSupport {
+            volumes,
+            hard_quota: false,
+            reason: Some(secret.to_owned()),
+        });
+        told(make().await, code);
+    }
+    // The backend finds out only when it is asked for the work.
+    hub.fake.set_volume_support(VolumeSupport {
+        volumes: true,
+        hard_quota: true,
+        reason: None,
+    });
+    for code in [
+        ErrorCode::VolumeUnsupported,
+        ErrorCode::VolumeQuotaUnavailable,
+    ] {
+        let why = Error::new(code, secret);
+        hub.fake
+            .set_volume_error("create_volume", Some(why.clone()));
+        told(make().await, code);
+        let said = hub.events.last("volume.create_failed").unwrap();
+        assert!(!said.detail.to_string().contains("secret"), "{said:?}");
+        hub.fake.set_volume_error("measure_volume", Some(why));
+        let answer = hub.deployer.measure_volume(raw.id).await;
+        told(answer.unwrap_err(), code);
+        hub.clock.advance(2 * MINUTE);
+    }
+    let why = Error::new(ErrorCode::VolumeUnsupported, secret);
+    hub.fake.set_volume_error("resize_volume", Some(why));
+    let change = VolumeChange {
+        quota: Some(20 * MIB),
+        ..VolumeChange::default()
+    };
+    let revision = row(&hub, raw.id).await.unwrap().revision;
+    let (_, warnings) = hub
+        .deployer
+        .resize_volume(raw.id, revision, change, hub.user)
+        .await
+        .unwrap();
+    assert!(warnings[0].contains("administrator"), "{warnings:?}");
+    assert!(!warnings[0].contains("secret"), "{warnings:?}");
+}
+
+/// A file system that does not answer says nothing of what a volume holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_measure_that_nobody_could_make_changes_nothing() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(MIB));
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    let before = row(&hub, raw.id).await.unwrap();
+    let why = Error::new(ErrorCode::VolumeUnsupported, "it does not answer");
+    hub.fake.set_volume_error("measure_volume", Some(why));
+    hub.clock.advance(DAY);
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!((report.errors.len(), report.measured), (1, 0), "{report:?}");
+    assert_eq!(row(&hub, raw.id).await.unwrap(), before);
+    // It is looked at again as soon as it answers.
+    hub.fake.set_volume_error("measure_volume", None);
+    assert_eq!(hub.deployer.tick_volumes().await.measured, 1);
+}
+
+/// On some backends one walk through a volume runs at a time: a removal that
+/// had to give way is tried again while the look goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_was_busy_is_tried_again_soon() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let due = volume(&hub, galaxy, "due").await;
+    let other = volume(&hub, galaxy, "other").await;
+    let now = hub.now();
+    hub.store
+        .delete_volume(due.id, due.revision, now, now)
+        .await
+        .unwrap();
+    hub.fake.busy_volume("remove_volume", 1);
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!((report.removed, report.measured), (1, 1), "{report:?}");
+    // With nothing else to do it waits for the next look.
+    let now = hub.now();
+    let other = row(&hub, other.id).await.unwrap();
+    hub.store
+        .delete_volume(other.id, other.revision, now, now)
+        .await
+        .unwrap();
+    hub.fake.busy_volume("remove_volume", 1);
+    let report = hub.deployer.tick_volumes().await;
+    assert_eq!((report.removed, report.waiting.len()), (0, 1));
+    assert_eq!(hub.deployer.tick_volumes().await.removed, 1);
+}
+
+/// Somebody who changes a volume again and again has it walked through once,
+/// and what was found is held against each quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_is_not_measured_again_and_again() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(15 * MIB));
+    let walks = || {
+        let calls = hub.fake.calls();
+        let walks = calls
+            .iter()
+            .filter(|c| matches!(c, Call::MeasureVolume { .. }));
+        walks.count()
+    };
+    let resize = |quota: u64| {
+        let (hub, id) = (&hub, raw.id);
+        async move {
+            let change = VolumeChange {
+                quota: Some(quota * MIB),
+                ..VolumeChange::default()
+            };
+            let revision = row(hub, id).await.unwrap().revision;
+            let resized = hub.deployer.resize_volume(id, revision, change, hub.user);
+            resized.await.unwrap().0.state
+        }
+    };
+    assert_eq!(resize(20).await, VolumeState::Ready);
+    assert_eq!(resize(12).await, VolumeState::OverQuota);
+    assert_eq!(resize(21).await, VolumeState::Ready);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(walks(), 1);
+    // After a while it is worth another look.
+    hub.clock.advance(2 * MINUTE);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(walks(), 2);
+
+    // While one is going none is begun beside it.
+    hub.clock.advance(2 * MINUTE);
+    hub.backend.hold_volume(raw.id, true);
+    let calls = hub.backend.volume_calls(raw.id);
+    let deployer = hub.deployer.clone();
+    let first = tokio::spawn(async move { deployer.measure_volume(raw.id).await });
+    hub.until("the measure", || async {
+        hub.backend.volume_calls(raw.id) == calls + 1
+    })
+    .await;
+    refused(
+        hub.deployer.measure_volume(raw.id).await,
+        ErrorCode::DeployInProgress,
+        "is being measured",
+    );
+    // It took five minutes: that long it stands.
+    for _ in 0..5 {
+        hub.clock.advance(MINUTE);
+    }
+    hub.backend.hold_volume(raw.id, false);
+    first.await.unwrap().unwrap();
+    hub.clock.advance(4 * MINUTE);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(hub.backend.volume_calls(raw.id), calls + 1);
+    hub.clock.advance(2 * MINUTE);
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    assert_eq!(hub.backend.volume_calls(raw.id), calls + 2);
 }

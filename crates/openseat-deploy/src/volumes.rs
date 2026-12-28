@@ -58,6 +58,11 @@ const CREATION_LEFT: Duration = Duration::from_secs(20 * 60);
 /// measure goes on after it.
 const MEASURE_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a measure is good enough for whoever asks next, and at least as
+/// long as it took: a volume of very many files that somebody changes again
+/// and again keeps its backend busy for half of the time at most.
+const MEASURE_KEPT: Duration = Duration::from_secs(60);
+
 /// How far the clocks of two nodes may differ where the time that one wrote
 /// is compared with the time that the other wrote.
 const CLOCKS_APART: Duration = Duration::from_secs(60);
@@ -185,6 +190,10 @@ pub(crate) struct Known {
     /// The volumes that kept a look waiting for [`VOLUME_LIMIT`]: the next
     /// looks come to them last.
     slow: Mutex<HashSet<VolumeId>>,
+    /// The volumes whose removal gave way to other work of the backend.
+    busy: Mutex<HashSet<VolumeId>>,
+    /// The last measure of each volume.
+    walks: Mutex<HashMap<VolumeId, Walk>>,
     /// The spaces whose mounts changed and whose units this node has not
     /// yet replaced, each with the number of its last change.
     changing: Mutex<HashMap<SpaceId, u64>>,
@@ -202,6 +211,26 @@ struct SetQuota {
     bytes: i64,
     revision: i64,
     at: Millis,
+}
+
+/// A measure of a volume, which walks through all of its files.
+enum Walk {
+    Going,
+    /// What it found, which is good enough until then.
+    Found(Result<VolumeUse>, Millis),
+}
+
+/// A walk in [`Known::walks`], which is forgotten when it is dropped
+/// without an end.
+struct Walking<'a>(&'a Known, VolumeId);
+
+impl Drop for Walking<'_> {
+    fn drop(&mut self) {
+        let mut walks = locked(&self.0.walks);
+        if matches!(walks.get(&self.1), Some(Walk::Going)) {
+            walks.remove(&self.1);
+        }
+    }
 }
 
 /// A mark in [`Known::looking`], taken out when dropped.
@@ -246,7 +275,7 @@ fn is_busy(error: &Error) -> bool {
 
 /// Whether the error says that nobody looked at the volume, so that it says
 /// nothing of the volume: this node may not work now, or its backend is not
-/// here or stopped.
+/// here or stopped, or the file system of the volumes does not answer.
 fn nobody_looked(error: &Error) -> bool {
     use openseat_exec::error::Error as Exec;
     matches!(
@@ -259,7 +288,30 @@ fn nobody_looked(error: &Error) -> bool {
             | ErrorCode::BackendMissing
             | ErrorCode::BackendUnknown
             | ErrorCode::BackendStopped
+            | ErrorCode::VolumeUnsupported
     )
+}
+
+/// What a person is told when a backend cannot keep volumes, or no quota.
+/// The backend's own words can name directories of the host: they are for
+/// the log, and for an administrator.
+fn to_a_person(backend: &str, error: Error) -> Error {
+    let what = match error.code {
+        ErrorCode::VolumeUnsupported => "keep volumes now",
+        ErrorCode::VolumeQuotaUnavailable => "keep a quota",
+        _ => return error,
+    };
+    tracing::warn!(backend, code = %error.code, "the backend cannot {what}: {}", error.message);
+    let mut said = format!(
+        "the backend `{backend}` cannot {what}; ask an administrator, who sees the reason in \
+         `openseat-hub check` and `openseat admin status`"
+    );
+    if error.code == ErrorCode::VolumeQuotaUnavailable {
+        said.push_str(
+            ", and can allow quotas that are only measured with `storage.measured_quotas = true`",
+        );
+    }
+    coded(error.code, said)
 }
 
 /// The number of bytes as the store holds it.
@@ -369,11 +421,13 @@ fn over_quota(volume: &Volume, what: &str) -> Error {
 }
 
 /// The size in bytes of the file system that `dir` is on, or will be on
-/// when it is made, and whether it is NFS.
+/// when it is made, and whether it is NFS. It looks in the threads for
+/// volumes: a file system that does not answer takes none of those of the
+/// data directory.
 async fn file_system_of(dir: &Path) -> Result<(u64, bool)> {
     const NFS: i64 = 0x6969;
     let dir = dir.to_path_buf();
-    openseat_types::shared::files::call(move || {
+    openseat_types::shared::volumes::look(move || {
         let mut at = dir.as_path();
         loop {
             match rustix::fs::statvfs(at) {
@@ -390,11 +444,16 @@ async fn file_system_of(dir: &Path) -> Result<(u64, bool)> {
         }
     })
     .await
-    .map_err(|e| {
-        io_error(
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => coded(
+            ErrorCode::VolumeUnsupported,
+            "the file system of the volumes does not answer; try again, and ask an administrator \
+             when it stays so",
+        ),
+        _ => io_error(
             "the size of the file system of the volumes cannot be read",
             &e,
-        )
+        ),
     })
 }
 
@@ -516,9 +575,12 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         };
         let support = inner.backends.volume_support(&name).await?;
-        let because = || support.reason.clone().unwrap_or_default();
+        let refused = |code| {
+            let reason = support.reason.clone().unwrap_or_default();
+            to_a_person(&name, coded(code, reason))
+        };
         if !support.volumes {
-            return Err(coded(ErrorCode::VolumeUnsupported, because()));
+            return Err(refused(ErrorCode::VolumeUnsupported));
         }
         let groups = inner.config.volumes.groups.get(&name).cloned();
         if of_one && groups.is_none() {
@@ -530,22 +592,13 @@ impl<S: Store + 'static> Deployer<S> {
             ));
         }
         let (room, _) = file_system_of(&inner.config.volumes.dir).await?;
-        let no_hard_quota = |why: String| {
-            coded(
-                ErrorCode::VolumeQuotaUnavailable,
-                format!(
-                    "the backend `{name}` cannot keep a quota: {why}. An administrator can allow \
-                     quotas that are only measured with `storage.measured_quotas = true`"
-                ),
-            )
-        };
         let measured = inner.config.volumes.measured_quotas;
         let mut method = if support.hard_quota {
             QuotaMethod::Hard
         } else if measured {
             QuotaMethod::Measured
         } else {
-            return Err(no_hard_quota(because()));
+            return Err(refused(ErrorCode::VolumeQuotaUnavailable));
         };
         loop {
             let now = self.now();
@@ -621,11 +674,7 @@ impl<S: Store + 'static> Deployer<S> {
             if given_up {
                 self.say_create_failed(&volume, Some(by), &failed);
             }
-            return Err(if quota_refused && !measured {
-                no_hard_quota(failed.message)
-            } else {
-                failed
-            });
+            return Err(failed);
         }
     }
 
@@ -653,7 +702,9 @@ impl<S: Store + 'static> Deployer<S> {
         let quota = u64::try_from(volume.quota_bytes).unwrap_or(0);
         let hard = volume.method == QuotaMethod::Hard;
         let made = tokio::select! {
-            made = inner.backends.create_volume(backend, id, quota, hard, group) => made?,
+            made = inner.backends.create_volume(backend, id, quota, hard, group) => {
+                made.map_err(|e| to_a_person(backend, e))?
+            }
             () = inner.clock.sleep(CREATION_LIMIT) => {
                 return Err(internal(format!(
                     "the backend `{backend}` did not make the volume in time"
@@ -757,8 +808,11 @@ impl<S: Store + 'static> Deployer<S> {
         let name = self.backend_of_volume(volume).await?;
         match inner.backends.remove_volume(&name, volume.id).await {
             Ok(_) => {}
-            Err(e) if is_busy(&e) => return Ok(Some(e.message)),
-            Err(e) => return Err(e),
+            Err(e) if is_busy(&e) => {
+                locked(&inner.volumes.busy).insert(volume.id);
+                return Ok(Some(e.message));
+            }
+            Err(e) => return Err(to_a_person(&name, e)),
         }
         let step = VolumeStep::Removed;
         let from = VolumeState::Removing;
@@ -770,6 +824,7 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(_) => {
                 locked(&inner.volumes.quotas).remove(&volume.id);
                 locked(&inner.volumes.said).remove(&volume.id);
+                locked(&inner.volumes.walks).remove(&volume.id);
                 locked(&inner.volumes.late).retain(|(id, _)| *id != volume.id);
                 if deleted {
                     self.say("volume.removed", volume, None, json!({}));
@@ -946,7 +1001,8 @@ impl<S: Store + 'static> Deployer<S> {
             self.inner
                 .backends
                 .resize_volume(&name, id, quota, true)
-                .await?;
+                .await
+                .map_err(|e| to_a_person(&name, e))?;
             if self.stored_volume(id).await?.quota_bytes == row.quota_bytes {
                 self.set_known_quota(&row);
                 return Ok(());
@@ -1109,7 +1165,8 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// Measures a volume now and stores what it found (GX-29, GX-32).
     /// `deploy.in_progress` while the volume, or another of its backend, is
-    /// being measured or changed: nothing is stored then.
+    /// being measured or changed: nothing is stored then. A measure of a
+    /// moment ago is not made again: what it found is the answer.
     ///
     /// A volume with a measured quota that cannot be measured counts as over
     /// its quota.
@@ -1125,7 +1182,7 @@ impl<S: Store + 'static> Deployer<S> {
         let volume = self.stored_volume(id).await?;
         usable(&volume)?;
         let name = self.backend_of_volume(&volume).await?;
-        let found = self.inner.backends.measure_volume(&name, id).await;
+        let found = self.walk(&name, &volume).await;
         if found.as_ref().is_err_and(nobody_looked) {
             return found;
         }
@@ -1155,6 +1212,38 @@ impl<S: Store + 'static> Deployer<S> {
             // Its state changed meanwhile: what was found is of before.
             Ok(_) | Err(StoreError::Conflict | StoreError::NotFound) => {}
             Err(e) => return Err(e.into()),
+        }
+        found
+    }
+
+    /// What the backend finds in the volume, or found a moment ago. One walk
+    /// through a volume goes on at a time.
+    async fn walk(&self, backend: &str, volume: &Volume) -> Result<VolumeUse> {
+        let known = &self.inner.volumes;
+        let begun = self.now();
+        {
+            let mut walks = locked(&known.walks);
+            match walks.get(&volume.id) {
+                Some(Walk::Going) => {
+                    let what = format!("the volume `{}`", volume.name);
+                    return Err(openseat_exec::error::busy(&what, "it is being measured"));
+                }
+                Some(Walk::Found(found, until)) if *until > begun => return found.clone(),
+                _ => walks.insert(volume.id, Walk::Going),
+            };
+        }
+        let _walking = Walking(known, volume.id);
+        let found = self
+            .inner
+            .backends
+            .measure_volume(backend, volume.id)
+            .await
+            .map_err(|e| to_a_person(backend, e));
+        if !found.as_ref().is_err_and(nobody_looked) {
+            let ended = self.now();
+            let kept = millis(MEASURE_KEPT).max(ended.saturating_sub(begun));
+            let walk = Walk::Found(found.clone(), ended.saturating_add(kept));
+            locked(&known.walks).insert(volume.id, walk);
         }
         found
     }
@@ -2020,6 +2109,8 @@ impl<S: Store + 'static> Deployer<S> {
         self.settle_former_users(renewed, report).await;
         let ends = self.now().saturating_add(millis(LOOK_LIMIT));
         let mut looked = HashSet::new();
+        // The removals that gave way, until another volume was looked at.
+        let mut gave_way: Vec<VolumeId> = Vec::new();
         while self.now() < ends {
             if !renewed.alive() {
                 report.stopped = true;
@@ -2033,7 +2124,15 @@ impl<S: Store + 'static> Deployer<S> {
                     return;
                 }
             };
-            if let Err(e) = self.look_for_a_while(&volume, lease, report).await {
+            let looked_at = self.look_for_a_while(&volume, lease, report).await;
+            if locked(&self.inner.volumes.busy).remove(&volume.id) {
+                gave_way.push(volume.id);
+            } else {
+                for id in gave_way.drain(..) {
+                    looked.remove(&id);
+                }
+            }
+            if let Err(e) = looked_at {
                 if matches!(volume.state, VolumeState::Deleting | VolumeState::Removing) {
                     self.say_late(&volume, e.code, &e.message);
                 }
@@ -2174,7 +2273,9 @@ impl<S: Store + 'static> Deployer<S> {
             tracing::info!(volume = %volume.id, "the volume is due to be removed and waits: {why}");
         }
         self.say_late(volume, ErrorCode::VolumeInUse, &why);
-        report.waiting.push(why);
+        if !report.waiting.contains(&why) {
+            report.waiting.push(why);
+        }
     }
 
     /// Says once, in an event, that a removal waits or fails for longer than
