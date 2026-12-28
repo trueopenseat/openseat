@@ -1514,6 +1514,9 @@ impl PodmanBackend {
             uid,
         );
         super::volumes::add_to_plan(&mut plan, volumes);
+        self.volumes_still_there(&spec.volumes)
+            .await
+            .map_err(fail)?;
         self.not_removing(spec.space_id).map_err(fail)?;
         let created = match live.client.create(&plan).await {
             Ok(created) => created,

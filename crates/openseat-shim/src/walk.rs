@@ -1313,22 +1313,22 @@ pub fn empty_dir_within(dir: BorrowedFd<'_>, bound: Bound) -> io::Result<()> {
     empty(dir, dir, device, 0, &mut Moves::default(), &mut bound)
 }
 
-/// How many names are read from a directory in one pass of a removal.
+/// How many names of a directory a removal holds at once. It holds as many
+/// for each directory above it, of which there are [`MAX_REMOVE_DEPTH`] at
+/// most.
 const BATCH: usize = 4096;
 
-/// The most that is read when none of the first could be removed.
-const WIDEST_BATCH: usize = 64 * BATCH;
-
-fn batch(dir: BorrowedFd<'_>, most: usize) -> io::Result<Vec<OsString>> {
+/// The next names of `listing`, at most [`BATCH`]; none at its end.
+fn batch(listing: &mut Dir) -> io::Result<Vec<OsString>> {
     let mut out = Vec::new();
-    for entry in Dir::read_from(dir)? {
+    for entry in listing {
         let entry = entry?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
         }
         out.push(OsString::from_vec(name.to_vec()));
-        if out.len() >= most {
+        if out.len() >= BATCH {
             break;
         }
     }
@@ -1361,20 +1361,45 @@ fn empty(
     // filling is given up on.
     let mut stalled = 0;
     let mut passes = 0u64;
-    let mut most = BATCH;
     bound.enter()?;
+    let mut listing = Dir::read_from(dir)?;
+    // Of this pass: whether there was anything, whether something of it is
+    // gone, and what was done before it.
+    let (mut found, mut progress, mut before) = (false, false, moves.done);
     loop {
         bound.take(passes)?;
-        passes += 1;
-        if depth == 0 {
-            moves.refused = None;
-        }
-        let names = batch(dir, most)?;
+        let names = batch(&mut listing)?;
         if names.is_empty() {
-            return Ok(());
+            if !found {
+                return Ok(());
+            }
+            if progress {
+                stalled = 0;
+            } else if moves.refused.is_some() && depth > 0 {
+                // The rest of the tree first; the top then comes here again.
+                return Ok(());
+            } else {
+                if moves.done == before
+                    && let Some(e) = moves.refused.take()
+                {
+                    return Err(e);
+                }
+                stalled += 1;
+                if stalled > 8 {
+                    return Err(Bound::given_up(
+                        "passes that removed nothing: the tree does not get empty",
+                    ));
+                }
+            }
+            if depth == 0 {
+                moves.refused = None;
+            }
+            listing = Dir::read_from(dir)?;
+            (found, progress, before) = (false, false, moves.done);
+            continue;
         }
-        let before = moves.done;
-        let mut progress = false;
+        found = true;
+        passes += 1;
         for name in &names {
             let bytes = names::os(name);
             let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -1434,27 +1459,6 @@ fn empty(
                 Err(e) => return Err(failed("remove the directory", bytes, e)),
             }
         }
-        if progress {
-            stalled = 0;
-        } else if moves.refused.is_some() && names.len() >= most && most < WIDEST_BATCH {
-            // None of these: there are others.
-            most *= 4;
-        } else if moves.refused.is_some() && depth > 0 {
-            // The rest of the tree first; the top then comes here again.
-            return Ok(());
-        } else {
-            if moves.done == before
-                && let Some(e) = moves.refused.take()
-            {
-                return Err(e);
-            }
-            stalled += 1;
-            if stalled > 8 {
-                return Err(Bound::given_up(
-                    "passes that removed nothing: the tree does not get empty",
-                ));
-            }
-        }
     }
 }
 
@@ -1483,4 +1487,28 @@ pub fn removing_name() -> String {
     use std::hash::BuildHasher;
     let number = std::hash::RandomState::new().hash_one(0);
     format!(".openseat-removing-{number:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However many names a directory has, so many are held at once, and the
+    /// next ones follow. Mutations caught: no bound; each read from the start.
+    #[test]
+    fn a_removal_holds_a_bounded_number_of_names() {
+        let root = tempfile::tempdir().unwrap();
+        for n in 0..2 * BATCH + 10 {
+            std::fs::write(root.path().join(n.to_string()), "").unwrap();
+        }
+        let dir = std::fs::File::open(root.path()).unwrap();
+        let mut listing = Dir::read_from(&dir).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for expected in [BATCH, BATCH, 10, 0] {
+            let names = batch(&mut listing).unwrap();
+            assert_eq!(names.len(), expected);
+            seen.extend(names);
+        }
+        assert_eq!(seen.len(), 2 * BATCH + 10);
+    }
 }

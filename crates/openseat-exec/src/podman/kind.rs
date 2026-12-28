@@ -2169,7 +2169,8 @@ impl PodmanBackend {
             has_socket_dir,
         );
         volumes::add_to_plan(&mut plan, volumes);
-        if let Err(e) = self.not_removing(spec.space_id) {
+        let there = self.volumes_still_there(&spec.volumes).await;
+        if let Err(e) = there.and_then(|()| self.not_removing(spec.space_id)) {
             self.undo_start(live, spec, None).await;
             return Err(e);
         }

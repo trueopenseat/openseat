@@ -81,7 +81,9 @@ pub const MAX_HAND_OVER_DEPTH: usize = 128;
 /// is first moved up to the top of the tree being removed.
 const MAX_REMOVE_DEPTH: usize = 32;
 
-/// How many names are read from a directory in one pass.
+/// How many names of a directory a removal holds at once. It holds as many
+/// for each directory above it, of which there are [`MAX_REMOVE_DEPTH`] at
+/// most.
 const BATCH: usize = 4096;
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
@@ -332,10 +334,23 @@ pub fn ensure_dir(parent: impl AsFd, name: &OsStr, owner: Owner, mode: u32) -> R
 
 /// The names in a directory, at most `limit` of them.
 pub(crate) fn names(dir: BorrowedFd<'_>, limit: usize) -> Result<Vec<OsString>> {
-    let read = |e: Errno| FileError::Failed(format!("cannot read a directory: {e}"));
+    next_names(&mut listing(dir)?, limit)
+}
+
+fn unreadable(e: Errno) -> FileError {
+    FileError::Failed(format!("cannot read a directory: {e}"))
+}
+
+/// The names in a directory, from the first, for [`next_names`].
+fn listing(dir: BorrowedFd<'_>) -> Result<Dir> {
+    Dir::read_from(dir).map_err(unreadable)
+}
+
+/// The next names of `listing`, at most `limit`; none at its end.
+fn next_names(listing: &mut Dir, limit: usize) -> Result<Vec<OsString>> {
     let mut out = Vec::new();
-    for entry in Dir::read_from(dir).map_err(read)? {
-        let entry = entry.map_err(read)?;
+    for entry in listing {
+        let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
@@ -461,10 +476,6 @@ struct Moves {
     refused: Option<FileError>,
 }
 
-/// The most names that a pass reads when none of the first could be
-/// removed.
-const WIDEST_BATCH: usize = 64 * BATCH;
-
 /// Removes everything inside `dir`, which lies `depth` levels beneath
 /// `top`.
 fn empty_dir(
@@ -480,17 +491,44 @@ fn empty_dir(
     // looking and removing, which is tried again; a tree that something
     // keeps filling is given up on.
     let mut stalled = 0;
-    let mut most = BATCH;
+    let mut left = listing(dir)?;
+    // Of this pass: whether there was anything, whether something of it is
+    // gone, and what was done before it.
+    let (mut found, mut progress, mut before) = (false, false, moves.done);
     loop {
-        if depth == 0 {
-            moves.refused = None;
-        }
-        let batch = names(dir, most)?;
+        let batch = next_names(&mut left, BATCH)?;
         if batch.is_empty() {
-            return Ok(());
+            if !found {
+                return Ok(());
+            }
+            if progress {
+                stalled = 0;
+            } else if moves.refused.is_some() && depth > 0 {
+                // The rest of the tree first; the top then comes here again.
+                return Ok(());
+            } else {
+                if moves.done == before
+                    && let Some(e) = moves.refused.take()
+                {
+                    return Err(e);
+                }
+                stalled += 1;
+                if stalled > 8 {
+                    return Err(FileError::Failed(
+                        "the tree does not get empty: something is still writing to it. Stop \
+                         the units that use it and try again"
+                            .to_owned(),
+                    ));
+                }
+            }
+            if depth == 0 {
+                moves.refused = None;
+            }
+            left = listing(dir)?;
+            (found, progress, before) = (false, false, moves.done);
+            continue;
         }
-        let before = moves.done;
-        let mut progress = false;
+        found = true;
         for name in &batch {
             if stop() {
                 return Err(FileError::Failed(
@@ -570,29 +608,6 @@ fn empty_dir(
                 // Moved away meanwhile, or filled again: the next pass.
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::NOTEMPTY | Errno::EXIST) => {}
                 Err(e) => return Err(failed("remove the directory", name, e)),
-            }
-        }
-        if progress {
-            stalled = 0;
-        } else if moves.refused.is_some() && batch.len() >= most && most < WIDEST_BATCH {
-            // None of these: there are others.
-            most *= 4;
-        } else if moves.refused.is_some() && depth > 0 {
-            // The rest of the tree first; the top then comes here again.
-            return Ok(());
-        } else {
-            if moves.done == before
-                && let Some(e) = moves.refused.take()
-            {
-                return Err(e);
-            }
-            stalled += 1;
-            if stalled > 8 {
-                return Err(FileError::Failed(
-                    "the tree does not get empty: something is still writing to it. Stop \
-                     the units that use it and try again"
-                        .to_owned(),
-                ));
             }
         }
     }
@@ -1270,6 +1285,25 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
+
+    /// However many names a directory has, so many are held at once, and the
+    /// next ones follow. Mutations caught: no bound; each read from the start.
+    #[test]
+    fn a_removal_holds_a_bounded_number_of_names() {
+        let root = tempfile::tempdir().unwrap();
+        for n in 0..2 * BATCH + 10 {
+            std::fs::write(root.path().join(n.to_string()), "").unwrap();
+        }
+        let dir = std::fs::File::open(root.path()).unwrap();
+        let mut left = listing(dir.as_fd()).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for expected in [BATCH, BATCH, 10, 0] {
+            let names = next_names(&mut left, BATCH).unwrap();
+            assert_eq!(names.len(), expected);
+            seen.extend(names);
+        }
+        assert_eq!(seen.len(), 2 * BATCH + 10);
+    }
 
     /// These tests change owners, so they need root, as the helper does.
     fn root() {
