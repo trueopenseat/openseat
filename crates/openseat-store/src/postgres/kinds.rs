@@ -157,6 +157,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     // writes.
     ("put_mount", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     ("delete_mount", Kind::S, Guard::First(spaces::LOCK_SPACE)),
+    ("forget_former_user", Kind::R, Guard::None),
     ("add_group_member", Kind::R, Guard::None),
     ("remove_group_member", Kind::R, Guard::None),
     (

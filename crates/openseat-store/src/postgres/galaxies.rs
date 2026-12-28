@@ -33,9 +33,9 @@ use super::spaces::{LOCK_SPACE, SPACE, principal_columns, put_rule, space_from};
 use super::tx::{End, Tx, TxResult};
 use super::{PgStore, Query, corrupt, get, json, parsed, repeated_insert, sql, unmatched};
 use crate::model::{
-    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MoveEvents, MoveTo,
-    MovedSpace, OfferEnd, Owner, Principal, Space, SpaceOffer, creators_rule, refuse_first_owner,
-    refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
+    CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MountEnd, MoveEvents,
+    MoveTo, MovedSpace, OfferEnd, Owner, Principal, Space, SpaceOffer, creators_rule,
+    refuse_first_owner, refuse_more_spaces, refuse_no_galaxy, refuse_offer, refuse_second_offer,
 };
 use crate::repo::{GalaxyRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::api::galaxies::GalaxyCounts;
@@ -643,7 +643,6 @@ impl GalaxyRepo for PgStore {
                     )
                     .await?;
                 for text in [
-                    "DELETE FROM volume_mounts WHERE space_id = $1",
                     "DELETE FROM access_rules WHERE space_id = $1 AND galaxy_bound",
                     DELETE_OFFER,
                 ] {
@@ -652,6 +651,11 @@ impl GalaxyRepo for PgStore {
             }
             // A spec is built from the owner too (GX-64).
             super::placement::raise_in(tx, &id).await?;
+            if !ended_mounts.is_empty() {
+                super::volumes::remember(tx, &id, None, now, MountEnd::Left).await?;
+                tx.execute(sql("DELETE FROM volume_mounts WHERE space_id = $1").bind(&id))
+                    .await?;
+            }
             let stored = tx.one(sql(SPACE).bind(&id), space_from).await?;
             Ok(End::Commit(MovedSpace {
                 space: stored,

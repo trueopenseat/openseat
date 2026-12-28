@@ -1092,6 +1092,14 @@ notification changes its meaning: each stays an account's. On SQLite the
 table `spaces` is written again, so keep free disk space of about the size
 of that table for the upgrade.
 
+Migration 41 adds the table `volume_former_users`: the spaces whose mount of
+a volume ended while instances of them may still run with it. It changes no
+row of another table, and `db copy` copies it. No release has migration 40
+without migration 41. A build from between the two writes no rows to the
+table: when it ends a mount, another node may allow a second writer too
+early. Do not run such a build beside this release; stop all of its nodes
+first.
+
 A build of serial 1 can run beside this release only if it knows that a
 space may have an owner other than an account. The first builds of serial 1
 do not. What to do about them, and what the other builds of serial 1 do with
