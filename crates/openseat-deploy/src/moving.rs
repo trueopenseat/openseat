@@ -287,6 +287,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// The refusals: `request.invalid` for a space on no backend, one on
     /// the target already, and backends that do not implement the three
     /// operations of a move ("moves need a kind that supports them");
+    /// `volume.backend_mismatch` for a space that mounts volumes;
     /// `backend.unknown` or `backend.missing`, `backend.stopped`,
     /// `backend.closed` and `backend.not_allowed` for the target or the
     /// source; `backend.weaker` unless `allow_weaker`. `by` asked for the
@@ -310,6 +311,25 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             )));
         };
+        // Its data would stay behind: a volume belongs to one kind or one
+        // backend. A mount made after the last of these looks is refused by
+        // the store, since the deployment of the move is stored by then.
+        let mounts = self.inner.store.mounts_of_space(space.id).await?;
+        if !mounts.is_empty() {
+            let names: Vec<_> = mounts
+                .iter()
+                .map(|(_, v)| format!("`{}`", v.name))
+                .collect();
+            return Ok(Some(Error::new(
+                ErrorCode::VolumeBackendMismatch,
+                format!(
+                    "space `{}` mounts volumes, which do not move to another backend: {}. \
+                     Unmount them first",
+                    space.name,
+                    names.join(", ")
+                ),
+            )));
+        }
         if from == to {
             return Ok(Some(
                 Error::new(

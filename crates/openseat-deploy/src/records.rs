@@ -7,10 +7,11 @@
 use openseat_exec::BoxFuture;
 use openseat_exec::set::{AbsentImages, BackendState, Records, StoredUid};
 use openseat_store::repo::{
-    BackendRepo, DeploymentRepo, ImageRepo, RebuildRepo, RunRepo, SpaceRepo,
+    BackendRepo, DeploymentRepo, ImageRepo, RebuildRepo, RunRepo, SpaceRepo, VolumeRepo,
 };
 use openseat_types::error::Result;
-use openseat_types::id::{RunId, SpaceId, VersionId};
+use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::{RunId, SpaceId, VersionId, VolumeId};
 use std::sync::Arc;
 
 /// [`Records`] over the store.
@@ -30,9 +31,29 @@ impl<S> StoreRecords<S> {
     }
 }
 
-impl<S: BackendRepo + DeploymentRepo + ImageRepo + RebuildRepo + RunRepo + SpaceRepo + 'static>
-    Records for StoreRecords<S>
+impl<S> Records for StoreRecords<S>
+where
+    S: BackendRepo
+        + DeploymentRepo
+        + ImageRepo
+        + RebuildRepo
+        + RunRepo
+        + SpaceRepo
+        + VolumeRepo
+        + 'static,
 {
+    fn volume_group(&self, id: VolumeId) -> BoxFuture<'_, Result<Option<u32>>> {
+        Box::pin(async move {
+            let volume = self.store.volume(id).await?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::VolumeNotFound,
+                    format!("there is no volume {id}"),
+                )
+            })?;
+            Ok(volume.group_id.and_then(|group| u32::try_from(group).ok()))
+        })
+    }
+
     /// A move is a rebuild with a target: a space of the running rebuild,
     /// or of one a stopped Hub left unsettled, that is `deploying` with a
     /// phase of its move (C147(4)).

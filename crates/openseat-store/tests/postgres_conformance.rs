@@ -453,6 +453,14 @@ cases! {
         conformance::volumes::a_space_has_eight_mounts_at_paths_of_their_own,
     volumes_a_volume_in_use_stays =>
         conformance::volumes::a_volume_in_use_stays,
+    volumes_a_mount_that_ends_leaves_its_former_user =>
+        conformance::volumes::a_mount_that_ends_leaves_its_former_user,
+    volumes_a_former_user_is_forgotten_once =>
+        conformance::volumes::a_former_user_is_forgotten_once,
+    volumes_a_former_writer_keeps_the_next_one_out =>
+        conformance::volumes::a_former_writer_keeps_the_next_one_out,
+    volumes_every_mount_of_a_space_leaves_its_row =>
+        conformance::volumes::every_mount_of_a_space_leaves_its_row,
     volumes_a_hard_quota_is_never_over =>
         conformance::volumes::a_hard_quota_is_never_over,
     races_sharing_turned_off_under_a_second_writer =>
@@ -1544,7 +1552,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
         applied,
         [
             17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-            39, 40
+            39, 40, 41
         ]
     );
     assert_eq!(
@@ -2451,6 +2459,7 @@ const WRITE_METHODS: &[&str] = &[
     "restore_volume",
     "put_mount",
     "delete_mount",
+    "forget_former_user",
     "add_group_member",
     "remove_group_member",
     "set_group_members",
@@ -2725,6 +2734,7 @@ const WRITES_OF_A_VOLUME: &[&str] = &[
     "restore_volume",
     "put_mount",
     "delete_mount",
+    "forget_former_user",
 ];
 
 /// Calls a write of [`WRITES_OF_A_VOLUME`] once, on rows it makes first.
@@ -2822,6 +2832,17 @@ async fn call_of_a_volume(store: &PgStore, method: &str, owner: &User) {
         "restore_volume" => ignore(store.restore_volume(id, 3, NOW).await.unwrap()),
         "put_mount" => ignore(store.put_mount(&mount, 1).await.unwrap()),
         "delete_mount" => ignore(store.delete_mount(id, space.id, 2, NOW).await.unwrap()),
+        "forget_former_user" => {
+            let user = openseat_store::model::FormerUser {
+                volume_id: id,
+                space_id: space.id,
+                wrote: true,
+                wanted: 1,
+                ended_at: NOW,
+                why: openseat_store::model::MountEnd::Unmounted,
+            };
+            ignore(store.forget_former_user(&user).await.unwrap());
+        }
         other => panic!("no write of a volume: {other}"),
     }
 }

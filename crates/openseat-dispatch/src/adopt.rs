@@ -14,6 +14,7 @@ use openseat_types::spec::InstanceMetadata;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::task::JoinSet;
 
@@ -32,6 +33,22 @@ struct Kept {
     current: bool,
     /// It passed the one readiness check.
     ready: bool,
+}
+
+/// An adoption under way, in [`crate::space::Ctx::adopting`].
+struct Adopting<'a>(&'a AtomicUsize);
+
+impl<'a> Adopting<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Adopting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Dispatcher {
@@ -81,6 +98,7 @@ impl Dispatcher {
         wanted: Vec<(SpaceId, WantedSpec)>,
         held: Vec<SpaceId>,
     ) -> Result<AdoptionReport> {
+        let _adopting = Adopting::begin(&self.ctx.adopting);
         {
             let mut spaces = self.held_spaces();
             for space in held {
@@ -126,6 +144,7 @@ impl Dispatcher {
     /// recorded what was missing, such as the assignment of an upgraded
     /// installation's rows. Spaces not held are left as they are.
     pub async fn adopt_spaces(&self, wanted: Vec<(SpaceId, WantedSpec)>) -> AdoptionReport {
+        let _adopting = Adopting::begin(&self.ctx.adopting);
         let mut report = AdoptionReport::default();
         let mut found: HashMap<String, Vec<ListedInstance>> = HashMap::new();
         let mut specs: HashMap<SpaceId, Arc<WantedSpec>> = HashMap::new();
@@ -190,6 +209,14 @@ impl Dispatcher {
         }
         let mut report = AdoptionReport::default();
         self.place(shared, spec, found, false, &mut report);
+    }
+
+    /// Whether instances of a space that `of` names were listed and wait for
+    /// its spec.
+    pub(crate) fn keeps_unread(&self, of: impl Fn(SpaceId) -> bool) -> bool {
+        self.held_spaces()
+            .iter()
+            .any(|(space, listed)| of(*space) && !listed.is_empty())
     }
 
     fn held_spaces(

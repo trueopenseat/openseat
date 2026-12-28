@@ -621,6 +621,42 @@ start such a node when there are galaxies: see
 The keys of `[galaxies]` are not among those that nodes compare. Keep them
 equal: each node uses its own when it makes a galaxy.
 
+### Who may still use a volume
+
+A volume whose writers are not shared has one space that writes. When that
+space unmounts the volume, moves out or is deleted, instances and runs of
+before may still have it: they end on their own time, on whichever node they
+run. The Hub remembers the space until nothing of it can be left, and until
+then no other space mounts the volume to write
+([`volume.writer_taken`](./troubleshooting.md#volumewriter_taken)) and the
+volume is not removed. The message says what is waited for:
+
+*   an instance, a run, a deployment or a change that still goes on: until it
+    has ended;
+*   a space that was deleted: for one hour, since its places went with it;
+*   a node that was declared gone: for one hour. A Hub that is cut off keeps
+    serving, so its instances may still write;
+*   a node that started again: for one hour from its start, because it may be
+    ending instances of before;
+*   a node that stopped and left its instances running: until it has been back
+    for one hour, and for 24 hours at most;
+*   everything, after `openseat-hub db copy`: for one hour from the copy.
+
+After that the Hub allows the next writer, whatever the node does. It cannot
+see a host that it does not reach, so some things are yours to do:
+
+*   Before a node stays away for longer than that, stop its instances with
+    `openseat admin nodes drain` before you stop its Hub, or switch the host off.
+*   A node that is cut off from the database for more than an hour goes on
+    serving, and its instances go on writing. End the cut, or switch the host
+    off, before another space writes to a volume that they use.
+*   A space with a `drain_timeout` above 30 minutes can have instances that
+    write for longer than the hour. Stop them before another space takes the
+    volume over.
+*   Keep the hosts' clocks together. The Hub allows a clock that is up to 60
+    seconds ahead of another one. With more, a run or a deployment that began
+    just before the unmount can be missed, and the next writer comes too early.
+
 ## The data directory of a member
 
 With PostgreSQL, every Hub checks its data directory before it becomes

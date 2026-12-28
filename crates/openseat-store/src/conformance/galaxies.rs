@@ -970,6 +970,7 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "set_shared_writers",
             "delete_volume",
             "restore_volume",
+            "forget_former_user",
         ],
     ),
     (
@@ -1649,6 +1650,7 @@ pub async fn the_upgrade_changes_no_space(store: HubStore, reopen: impl AsyncFnO
             "galaxy_members",
             "galaxy_volumes",
             "space_offers",
+            "volume_former_users",
             "volume_mounts"
         ]
     );

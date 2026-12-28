@@ -110,6 +110,9 @@ impl SpaceCore {
         if same {
             // Only dispatch settings can differ. They apply at once and
             // restart nothing.
+            if gate == Gate::Force {
+                self.stop_users_with_other_volumes(&spec, now);
+            }
             // A forced change to this same spec goes on; any other change
             // under way is given up, since the space is asked to stay as
             // it is.
@@ -158,6 +161,28 @@ impl SpaceCore {
                 self.end_backoff("change");
                 self.pending(spec, false)
             }
+        }
+    }
+
+    /// A forced change to the spec the space has: a user's own instance of an
+    /// earlier spec goes on for as long as its user's session, and one with
+    /// other volumes than the spec's, or volumes that are not known, is
+    /// what the change is forced for.
+    fn stop_users_with_other_volumes(&mut self, spec: &WantedSpec, now: u64) {
+        let wanted = spec.template.volumes();
+        let ids: Vec<_> = self
+            .instances
+            .values()
+            .filter(|i| i.user.is_some())
+            .filter(|i| {
+                i.spec
+                    .as_ref()
+                    .is_none_or(|s| s.template.volumes() != wanted)
+            })
+            .map(|i| i.id.clone())
+            .collect();
+        for id in ids {
+            self.stop(&id, "forced_change", now);
         }
     }
 

@@ -54,12 +54,13 @@ pub mod spec_builder;
 pub mod uploaded;
 mod util;
 mod variants;
+pub mod volumes;
 
 pub use bundle::{BundleLimits, Bundles, StoredBundle, UnpackedBundle, Upload};
 pub use change::{SettingsOutcome, WithSettings};
 pub use config::{
     AddressRule, DeployConfig, PrimaryAddress, RetentionPeriods, RunLimits, SpaceAddress,
-    StepTimeouts,
+    StepTimeouts, VolumeRules,
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
 pub use deployment::{EndedWork, NewOwner, RecoveryReport, RunsTakenUp, StartupSpecs};
@@ -78,6 +79,7 @@ pub use uploaded::{Asked, BinaryMay, MayDeployBinary, allow_binaries};
 #[doc(hidden)]
 pub use util::set_end_reread_wait;
 pub use variants::variant_values_hold;
+pub use volumes::{By, NewMount, NewVolume, VolumeChange, VolumesReport};
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
@@ -283,6 +285,8 @@ pub(crate) struct Inner<S> {
     /// with the space whose active version it is: what the node publishes
     /// as unavailable, until it finds that it can start one.
     pub(crate) unavailable: Mutex<BTreeMap<VersionId, SpaceId>>,
+    /// What this process knows of volumes (galaxies, §5).
+    pub(crate) volumes: volumes::Known,
 }
 
 /// What a Hub answers when a first deployment's project file asks for a
@@ -639,6 +643,7 @@ impl<S: Store + 'static> Deployer<S> {
                 state_changes: Mutex::new(HashMap::new()),
                 moves: moving::Moves::default(),
                 unavailable: Mutex::new(BTreeMap::new()),
+                volumes: volumes::Known::default(),
             }),
         }
     }
@@ -873,7 +878,22 @@ impl<S: Store + 'static> Deployer<S> {
         let store = &self.inner.store;
         // Of another revision than `revision` the store refuses the move,
         // and the events with it.
-        let from = self.space(id).await?.owner;
+        let read = self.space(id).await?;
+        let from = read.owner;
+        let leaves = matches!(from, Owner::Galaxy(_)) && matches!(to, MoveTo::Offered(_));
+        // The mounts end with the move, and a unit of the galaxy's volumes
+        // must not go on for the new owner. Instances are replaced; a run
+        // is waited for.
+        if leaves && let Some(run) = self.run_with_a_volume(&read).await? {
+            return Err(Error::new(
+                ErrorCode::DeployInProgress,
+                format!(
+                    "the run `{}` of the space may use a volume of the galaxy; wait for it to \
+                     end or cancel it, and move the space then",
+                    run.id
+                ),
+            ));
+        }
         let owner = match to {
             MoveTo::Galaxy(galaxy) => Owner::Galaxy(galaxy),
             MoveTo::Offered(account) => Owner::User(account),
@@ -900,14 +920,26 @@ impl<S: Store + 'static> Deployer<S> {
                 serde_json::json!({ "reason": "owner_changed", "from": from, "to": to_owner }),
             ),
         };
+        // From here on every way out clears it or replaces the units.
+        let mark = leaves.then(|| self.mark_changing(id));
+        let unmark = || {
+            if let Some(number) = mark {
+                self.clear_changing(id, number);
+            }
+        };
         let space = match store.move_space(id, revision, to, now, &events).await {
             Ok(moved) => {
                 if moved.suspended {
                     self.inner.events.record(events.suspended);
                 }
+                if !moved.ended_mounts.is_empty() {
+                    self.mounts_ended(&moved.space, &moved.ended_mounts, by, client)
+                        .await;
+                }
                 moved.space
             }
             Err(StoreError::InProgress) => {
+                unmark();
                 return Err(Error::new(
                     ErrorCode::DeployInProgress,
                     "a deployment, a change or a move of the backend of the space is under way; \
@@ -918,19 +950,25 @@ impl<S: Store + 'static> Deployer<S> {
             // owner decides.
             Err(e @ StoreError::Unavailable(_)) => match self.space_after_a_move(id).await {
                 Some(space) if space.revision > revision && space.owner == owner => space,
-                Some(_) => return Err(e.into()),
+                Some(_) => {
+                    unmark();
+                    return Err(e.into());
+                }
                 None => {
                     // Whichever it was, the units follow the database.
-                    self.replace_units(id, owner);
+                    self.replace_units(id, Some(owner));
                     return Err(e.into());
                 }
             },
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                unmark();
+                return Err(e.into());
+            }
         };
         // Written with the move; given to the event writer too, which keeps
         // it once.
         self.inner.events.record(events.moved);
-        self.replace_units(id, owner);
+        self.replace_units(id, Some(owner));
         Ok(space)
     }
 
@@ -954,7 +992,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// they have all failed the event `space.units_not_replaced` says so,
     /// and the tries go on at a slow pace. `space.units_replaced` says that
     /// one succeeded after that.
-    fn replace_units(&self, space: SpaceId, owner: Owner) {
+    ///
+    /// Without an owner: after its volumes changed, whoever owns it.
+    pub(crate) fn replace_units(&self, space: SpaceId, owner: Option<Owner>) {
         use std::time::Duration;
         const SOON: [Duration; 3] = [
             Duration::from_secs(5),
@@ -974,7 +1014,7 @@ impl<S: Store + 'static> Deployer<S> {
                                 space,
                                 None,
                                 None,
-                                serde_json::json!({ "owner": deployer.said_owner(&owner).await }),
+                                deployer.replaced_detail(owner.as_ref()).await,
                             );
                         }
                         return;
@@ -986,7 +1026,7 @@ impl<S: Store + 'static> Deployer<S> {
                     Err(why) => {
                         let wait = SOON.get(failed).copied().unwrap_or(SLOWLY);
                         if failed == SOON.len() {
-                            deployer.not_replaced(space, &owner, &why).await;
+                            deployer.not_replaced(space, owner.as_ref(), &why).await;
                         }
                         failed += 1;
                         wait
@@ -999,15 +1039,46 @@ impl<S: Store + 'static> Deployer<S> {
 
     /// One try of [`Deployer::replace_units`]. The space's gate is held only
     /// until the spec is handed over.
-    async fn replaced(&self, space: SpaceId, owner: Owner) -> Result<Replaced> {
+    async fn replaced(&self, space: SpaceId, owner: Option<Owner>) -> Result<Replaced> {
+        let mounts = self.changing_mounts(space);
+        let done = self.replaced_now(space, owner, mounts.is_some()).await?;
+        if let Some(number) = mounts
+            && !matches!(done, Replaced::Busy)
+        {
+            self.clear_changing(space, number);
+        }
+        Ok(done)
+    }
+
+    async fn replaced_now(
+        &self,
+        space: SpaceId,
+        owner: Option<Owner>,
+        mounts: bool,
+    ) -> Result<Replaced> {
         let inner = &self.inner;
-        // Without a unit here a start reads the space. A later move, or a
-        // deletion, has its own way to the units.
-        if inner.dispatcher.is_shut_down() || inner.dispatcher.status(space).is_none() {
+        if inner.dispatcher.is_shut_down() {
             return Ok(Replaced::NothingToDo);
         }
+        // Without a unit here a start reads the space. A later move, or a
+        // deletion, has its own way to the units.
+        if inner.dispatcher.status(space).is_none() {
+            // A deployment under way may have read the mounts of before.
+            let deploying = mounts
+                && inner
+                    .store
+                    .list_unfinished_deployments()
+                    .await?
+                    .iter()
+                    .any(|row| row.space_id == space);
+            return Ok(if deploying {
+                Replaced::Busy
+            } else {
+                Replaced::NothingToDo
+            });
+        }
         match inner.store.space(space).await? {
-            Some(now) if now.owner == owner => {}
+            Some(now) if mounts || owner.is_none_or(|owner| now.owner == owner) => {}
             _ => return Ok(Replaced::NothingToDo),
         }
         let given = match self.hand_spec(space).await? {
@@ -1025,29 +1096,39 @@ impl<S: Store + 'static> Deployer<S> {
             },
             () = inner.clock.sleep(limit) => Err(Error::new(
                 ErrorCode::SettingsNewSpecNotReady,
-                "the instance started with the variables of the new owner did not become ready \
-                 in time",
+                "the instance started with the variables of the new owner, or with the volumes of \
+                 now, did not become ready in time",
             )),
         }
     }
 
-    async fn not_replaced(&self, space: SpaceId, owner: &Owner, why: &Error) {
+    /// What an event about the units says of why they are replaced.
+    async fn replaced_detail(&self, owner: Option<&Owner>) -> serde_json::Value {
+        match owner {
+            Some(owner) => serde_json::json!({ "owner": self.said_owner(owner).await }),
+            None => serde_json::json!({ "volumes": true }),
+        }
+    }
+
+    async fn not_replaced(&self, space: SpaceId, owner: Option<&Owner>, why: &Error) {
+        let still = match owner {
+            Some(_) => "a space that moved still have the variables of its former owner",
+            None => "a space whose volumes changed still have the volumes of before",
+        };
         tracing::warn!(
             %space,
             code = %why.code,
-            "the units of a space that moved still have the variables of its former owner; it is \
-             tried again: {}",
+            "the units of {still}; it is tried again: {}",
             why.message
         );
+        let mut detail = self.replaced_detail(owner).await;
+        detail["message"] = serde_json::json!(why.message);
         self.event(
             "space.units_not_replaced",
             space,
             None,
             Some(why.code),
-            serde_json::json!({
-                "owner": self.said_owner(owner).await,
-                "message": why.message,
-            }),
+            detail,
         );
     }
 
@@ -1314,6 +1395,7 @@ impl<S: Store + 'static> Deployer<S> {
             secrets,
             secrets_revision: u64::try_from(secrets_revision).unwrap_or(0),
             image: version.image_id.clone(),
+            volumes: self.mounts_of(space.id).await?,
         };
         let mut spec = spec_builder::build(inputs, &inner.config, &inner.layout)?;
         if let Some(wanted) = wanted {
