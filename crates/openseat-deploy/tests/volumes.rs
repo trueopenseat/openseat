@@ -1524,8 +1524,12 @@ async fn ended_in_the_store(hub: &Hub, volume: VolumeId, space: SpaceId) {
 
 /// An instance of the space on the member `node-2`, by the space's number.
 async fn placed(hub: &Hub, space: SpaceId) -> (NodeId, VersionId, i64) {
+    placed_on(hub, "node-2", space).await
+}
+
+async fn placed_on(hub: &Hub, node: &str, space: SpaceId) -> (NodeId, VersionId, i64) {
     let wanted = hub.store.make_place(space).await.unwrap();
-    let node = NodeId("node-2".into());
+    let node = NodeId(node.into());
     let version = hub.reload(space).await.active_version_id.unwrap();
     let claim = PlaceClaim {
         node: node.clone(),
@@ -3087,25 +3091,38 @@ async fn a_node_does_not_wait_for_its_own_earlier_start() {
     let raw = volume(&hub, galaxy, "raw").await;
     mount(&hub, raw.id, sales.id, false).await;
     let old = ready(&hub, sales.id);
+    let postgres = matches!(&*hub.host.at, StoreAt::Postgres(_));
+    if !postgres {
+        rejoined(&hub, "node-1", "node-1", None).await;
+    }
+    placed_on(&hub, "node-1", sales.id).await;
     ended_in_the_store(&hub, raw.id, sales.id).await;
     let now = hub.now();
-    let earlier = |state: &str, why: &str| {
+    let ended_at = |state: &str, why: &str, at: i64| {
         format!(
-            "UPDATE nodes SET state = '{state}', ended_why = '{why}', ended_at = {now} \
+            "UPDATE nodes SET state = '{state}', ended_why = '{why}', ended_at = {at} \
              WHERE id = 'node-1'"
         )
     };
+    let earlier = |state: &str, why: &str| ended_at(state, why, now);
     // The member of before, a place of it that nobody has cleaned, and the
     // member of now.
-    let postgres = matches!(&*hub.host.at, StoreAt::Postgres(_));
     let two = if postgres {
         Some(other_node(&hub, config()).await)
     } else {
         None
     };
-    hub.on_the_database(&earlier("left", "stopped_running"))
+    // A join deletes a member that ended a day ago, by the database's clock,
+    // which is years ahead of the one of the tests.
+    let later = now + 100 * 365 * 24 * 60 * 60_000;
+    hub.on_the_database(&ended_at("left", "stopped_running", later))
         .await;
     rejoined(&hub, "node-1b", "node-1", None).await;
+    hub.on_the_database(&earlier("left", "stopped_running"))
+        .await;
+    assert!(hub.store.members().await.unwrap().iter().any(|(m, _)| {
+        m.id.0 == "node-1" && m.ended_why == Some(openseat_store::model::EndedWhy::StoppedRunning)
+    }));
     let next = as_member(&hub, "node-1b");
     let specs = next.deployer.wanted_specs().await.unwrap();
     let adopted = next.dispatcher.adopt(specs.wanted).await.unwrap();
@@ -3126,6 +3143,20 @@ async fn a_node_does_not_wait_for_its_own_earlier_start() {
                 "`node-1`",
             );
         }
+        // An earlier member of another name is another node.
+        let ended = |why: &str| {
+            format!(
+                "UPDATE nodes SET state = 'left', ended_why = '{why}', ended_at = {now}, \
+                 created_at = created_at - 60000 WHERE id = 'node-2'"
+            )
+        };
+        hub.on_the_database(&ended("stopped_running")).await;
+        refused(
+            mounted_by(&hub, &next, raw.id, load.id).await,
+            ErrorCode::VolumeWriterTaken,
+            "`node-2`",
+        );
+        hub.on_the_database(&ended("stopped")).await;
     }
     mounted_by(&hub, &next, raw.id, load.id).await.unwrap();
 }
@@ -3195,7 +3226,19 @@ async fn writers_are_not_parted_while_a_former_one_may_write() {
         ErrorCode::VolumeInUse,
         "space `sales`",
     );
-    assert!(row(&hub, raw.id).await.unwrap().shared_writers);
+    let before = row(&hub, raw.id).await.unwrap();
+    assert!(before.shared_writers);
+    // Refused as a whole: the quota is not changed either.
+    let both = VolumeChange {
+        quota: Some(20 << 20),
+        shared_writers: Some(false),
+    };
+    let answer = hub
+        .deployer
+        .resize_volume(raw.id, before.revision, both, hub.user)
+        .await;
+    refused(answer, ErrorCode::VolumeInUse, "space `sales`");
+    assert_eq!(row(&hub, raw.id).await, Some(before));
 }
 
 /// A creation that fails does not wait until what was made is removed.
@@ -3241,7 +3284,9 @@ async fn a_creation_that_fails_is_answered_at_once() {
         assert_eq!(hub.events.kinds("volume.create_failed").len(), n + 1);
         // The look removes it, and no call is made beside another.
         if n == 1 {
-            hub.deployer.tick_volumes().await;
+            tokio::time::timeout(Duration::from_secs(20), hub.deployer.tick_volumes())
+                .await
+                .expect("the look waits for a removal of its own");
             assert_eq!(hub.backend.volume_calls(id), 1);
         }
         hub.backend.hold_volume(id, false);

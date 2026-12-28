@@ -850,12 +850,52 @@ async fn only_the_places_of_what_is_held_are_kept() {
     assert!(!h.d.runs_unseen());
 }
 
+async fn a_place(node: &common::NodePlaces, app: &App) {
+    use openseat_types::ports::{ClaimReason, PlaceLimits, Placement};
+    let limits = PlaceLimits {
+        min: 0,
+        max: 5,
+        one: false,
+    };
+    node.claim(app.space, app.version, 0, limits, ClaimReason::Demand, None)
+        .await
+        .unwrap();
+}
+
+/// A space that this node wants on a backend that does not answer keeps its
+/// places, also where the store still has it on another one.
+#[tokio::test]
+async fn a_space_wanted_on_a_held_backend_keeps_its_places() {
+    let two = Two::new();
+    let (app, spec) = app_on("b");
+    existing(&two.b.fake, &app, "h");
+    two.b
+        .fake
+        .fail_list(Some(Error::new(ErrorCode::StorageNoSpace, "cannot list")));
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let places = Places::default();
+    let node = h.join(&places, None);
+    places.is_on(app.space, "a");
+    a_place(&node, &app).await;
+    h.d.adopt(vec![(app.space, spec(&app, "h"))]).await.unwrap();
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1);
+}
+
 /// Before the first adoption nothing is known of what runs.
 #[tokio::test]
 async fn before_the_adoption_anything_may_run() {
     let two = Two::new();
     let h = two.hub(FakeClock::new(), DispatchOptions::default());
     assert!(h.d.may_run_unseen(SpaceId::new()) && h.d.runs_unseen());
+    let places = Places::default();
+    let node = h.join_before_adoption(&places, None);
+    let (app, _) = app_on("a");
+    a_place(&node, &app).await;
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 1);
     h.d.adopt(Vec::new()).await.unwrap();
+    h.d.compare_places().await.unwrap();
+    assert_eq!(places.of(&node.id, app.space), 0);
     assert!(!h.d.may_run_unseen(SpaceId::new()) && !h.d.runs_unseen());
 }
