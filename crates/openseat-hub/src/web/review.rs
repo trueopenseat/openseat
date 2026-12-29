@@ -224,7 +224,7 @@ pub async fn show(
             .unwrap_or_default();
         // A review of an account or a group has no space and no secret. Its
         // changes are gone once it ended; the row still names no space.
-        let administration = row.space_id == reviews::no_space();
+        let administration = reviews::names_no_space(&row);
         let unknown = reviews::is_unknown(&row);
         let note = match &row.outcome {
             Some(outcome) if let Some(Some(warned)) = reviews::made(outcome) => {

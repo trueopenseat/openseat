@@ -361,25 +361,42 @@ fn quota_of(bytes: u64) -> Result<i64> {
     }
 }
 
-/// Refuses a volume that spaces cannot use, by its state.
-fn usable(volume: &Volume) -> Result<()> {
-    let (code, why) = match volume.state {
-        VolumeState::Ready | VolumeState::OverQuota => return Ok(()),
-        VolumeState::Creating => (
+/// Why spaces cannot use a volume in this state, to follow what it is called.
+fn why_unusable(state: VolumeState) -> Option<(ErrorCode, &'static str)> {
+    match state {
+        VolumeState::Ready | VolumeState::OverQuota => None,
+        VolumeState::Creating => Some((
             ErrorCode::DeployInProgress,
             "is still being made; try again when it is ready",
-        ),
-        VolumeState::Deleting => (
+        )),
+        VolumeState::Deleting => Some((
             ErrorCode::VolumeNotFound,
             "is deleted; restore it first, while it can be",
-        ),
-        VolumeState::Removing => (ErrorCode::VolumeNotFound, "is being removed"),
-        VolumeState::Unknown => (
+        )),
+        VolumeState::Removing => Some((ErrorCode::VolumeNotFound, "is being removed")),
+        VolumeState::Unknown => Some((
             ErrorCode::VolumeUnsupported,
             "is in a state this release does not know; use a node of the newer release",
-        ),
-    };
-    Err(coded(code, format!("the volume `{}` {why}", volume.name)))
+        )),
+    }
+}
+
+/// Refuses a volume that spaces cannot use, by its state. For who named the
+/// volume: the refusal names it.
+fn usable(volume: &Volume) -> Result<()> {
+    match why_unusable(volume.state) {
+        None => Ok(()),
+        Some((code, why)) => Err(coded(code, format!("the volume `{}` {why}", volume.name))),
+    }
+}
+
+/// Adds what was made to the detail of an error, beside what is in it. A
+/// detail that is no object holds no more, and stays as it is.
+fn note_in_detail(error: &mut Error, what: &str, made: bool) {
+    let detail = error.detail.get_or_insert_with(|| json!({}));
+    if let Some(detail) = detail.as_object_mut() {
+        detail.insert(what.to_owned(), json!(made));
+    }
 }
 
 /// Refuses to restore a volume that is not deleted, or whose time is over.
@@ -776,8 +793,8 @@ impl<S: Store + 'static> Deployer<S> {
             }
             let mut failed = failed;
             // Whatever stopped it: there is no volume. `Unknown` says nothing.
-            if !matches!(left, Left::Unknown) && failed.detail.is_none() {
-                failed.detail = Some(json!({ "made": false }));
+            if !matches!(left, Left::Unknown) {
+                note_in_detail(&mut failed, "made", false);
             }
             match left {
                 Left::Removing(_) => failed.message.push_str(
@@ -1049,12 +1066,14 @@ impl<S: Store + 'static> Deployer<S> {
                         None => self.not_changed(id, e).await,
                     };
                     if quota.is_some() {
-                        self.after_resize(&now, &before, by).await;
+                        let warnings = self.after_resize(&now, &before, by).await;
                         e.message =
                             format!("the quota is changed, and not the writers: {}", e.message);
-                        let mut detail = e.detail.take().unwrap_or_else(|| json!({}));
-                        detail["quota_made"] = json!(true);
-                        e.detail = Some(detail);
+                        for warning in warnings {
+                            e.message.push_str(". Beware: ");
+                            e.message.push_str(&warning);
+                        }
+                        note_in_detail(&mut e, "quota_made", true);
                     }
                     return Err(e);
                 }
@@ -1462,11 +1481,20 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The volumes a unit of the space mounts, as they are stored now. A
-    /// volume that spaces cannot use is refused: the unit does not start.
+    /// volume that spaces cannot use is refused: the unit does not start. The
+    /// refusal is kept with deployments, runs and events, whose readers need
+    /// not read the settings of the space: it names no volume, and the log of
+    /// the server does.
     pub(crate) async fn mounts_of(&self, space: SpaceId) -> Result<Vec<(VolumeName, VolumeMount)>> {
         let mut mounts = Vec::new();
         for (mount, volume) in self.inner.store.mounts_of_space(space).await? {
-            usable(&volume)?;
+            if let Some((code, why)) = why_unusable(volume.state) {
+                tracing::warn!(
+                    %space, volume = %volume.id,
+                    "a unit does not start: the volume `{}` {why}", volume.name
+                );
+                return Err(coded(code, format!("a volume that the space mounts {why}")));
+            }
             let name = volume.name.parse().map_err(|e| {
                 internal(format!(
                     "the stored name of the volume `{}` is not valid: {e}",

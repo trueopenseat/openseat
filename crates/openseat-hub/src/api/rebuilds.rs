@@ -2,11 +2,12 @@
 //! `GET /admin/rebuilds/{id}` and `POST /admin/rebuilds/{id}/cancel`.
 //! Administrators only, with a token that has the `admin` scope.
 
+use super::route_table::check::space_holding;
 use super::{ApiResult, Caller, Json, accepted, invalid, not_found, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_store::repo::SpaceRepo;
+use openseat_store::repo::{SpaceRepo, VolumeRepo};
 use openseat_types::api::rebuilds::RebuildRequest;
 use openseat_types::id::{RebuildId, SpaceName};
 use openseat_types::permissions::Perm;
@@ -83,8 +84,41 @@ pub async fn create(
     let rebuild = app
         .deployer
         .start_rebuild(caller.user_id(), body, &in_scope, &deploys, &binaries)
-        .await?;
-    Ok(accepted(&rebuild))
+        .await;
+    match rebuild {
+        Ok(rebuild) => Ok(accepted(&rebuild)),
+        Err(refused) => Err(with_its_volumes(&app, &caller, refused).await.into()),
+    }
+}
+
+/// The refusal to move a space that mounts volumes, with their names for a
+/// caller who reads the settings of the space, as its page shows them.
+async fn with_its_volumes(app: &App, caller: &Caller, mut refused: Error) -> Error {
+    if refused.code != ErrorCode::VolumeBackendMismatch {
+        return refused;
+    }
+    let space = refused.detail.as_ref().and_then(|d| d["space"].as_str());
+    let Some(space) = space else {
+        return refused;
+    };
+    // Where they cannot be read, less is told.
+    let Ok(Some(space)) = app.store.space_by_name(space).await else {
+        return refused;
+    };
+    let reads = space_holding(app, &caller.p, space.id, Perm::SpaceSettingsRead, "space").await;
+    if reads.is_err() {
+        return refused;
+    }
+    let mounts = app.store.mounts_of_space(space.id).await;
+    let names: Vec<_> = mounts
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, volume)| format!("`{}`", volume.name))
+        .collect();
+    if !names.is_empty() {
+        refused.message = format!("{}: {}", refused.message, names.join(", "));
+    }
+    refused
 }
 
 /// The backends of the spaces a rebuild by this caller would name, for `all`

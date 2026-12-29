@@ -10,13 +10,13 @@
 //! that count for a member, what comes with a space) may still change in the
 //! milliseconds between the comparison and the write; that is accepted.
 
-use super::rule_principal;
 use super::{
     ApiResult, App, Caller, Ctx, Done, Error, ErrorCode, NotedRole, Principal, PrincipalKind,
     ReviewChange, RoleKind, Route, Row, Shape, Stored, Who, Whose, bad, count, done_of, error_of,
     gains_and_losses, group_named, member_ids, members_noted, permission_text, quota_made,
     role_as_noted, role_text, roles_named_by, rules, types, visible,
 };
+use super::{rule_principal, volumes};
 use crate::api::access::space_name;
 use crate::api::galaxies::{NotedMember, delete_member_noting, principal_of, put_member_noting};
 use crate::api::galaxy_spaces::{
@@ -27,7 +27,7 @@ use crate::api::route_table::check::{GrantedGalaxy, effective_subject, of_person
 use openseat_store::model::{Galaxy, OfferEnd, Owner, Principal as Member, RoleRow, Space};
 use openseat_store::repo::{
     AccessRepo, GalaxyRepo, GroupRepo, IntegrationRepo, NotifyRepo, RoleRepo, SpaceRepo,
-    StoreError, UserRepo, VolumeRepo,
+    StoreError, UserRepo,
 };
 use openseat_types::api::galaxies::PutBounds;
 use openseat_types::api::hub_socket::AttachedAs;
@@ -168,7 +168,8 @@ pub(super) fn galaxy_who(galaxy: &Galaxy) -> Who {
     }
 }
 
-fn listed(names: &[String]) -> String {
+/// The names, up to [`MAX_NAMED`], and how many more there are.
+pub(super) fn listed(names: &[String]) -> String {
     let mut text = names[..names.len().min(MAX_NAMED)].join(", ");
     if names.len() > MAX_NAMED {
         text.push_str(&format!(" and {} more", names.len() - MAX_NAMED));
@@ -829,7 +830,8 @@ async fn prepare_offer(
         id: to.id.to_string(),
     };
     let access = crate::api::access::access_out(app, &space, granted.rules).await?;
-    let mounts = store.mounts_of_space(space.id).await?;
+    // By the token that asks, and not by the person behind it.
+    let mounts = volumes::mounted_by(app, caller, &space).await?;
     let comes = Comes::of(app, space.id).await?;
     let mut shown = vec![
         format!(
@@ -861,17 +863,9 @@ async fn prepare_offer(
             listed(&bound)
         ));
     }
-    if !mounts.is_empty() {
-        let mounts: Vec<String> = mounts
-            .iter()
-            .map(|(mount, volume)| {
-                let (volume, path) = (visible(&volume.name), visible(&mount.path));
-                format!("the volume {volume} at {path}")
-            })
-            .collect();
+    if let Some(which) = mounts {
         shown.push(format!(
-            "The space no longer mounts {}. The volumes and their files stay in the galaxy.",
-            listed(&mounts)
+            "The space no longer mounts {which}. The volumes and their files stay in the galaxy.",
         ));
     }
     shown.push(ENDS_WITH_A_MOVE.to_owned());

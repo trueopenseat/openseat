@@ -418,7 +418,7 @@ pub fn table() -> &'static [Row] {
             Dash::Review
         ),
         row!(t_logs::LOGS, Need::Space(Perm::SpaceLogsRead), Dash::Read),
-        row!(t_logs::EVENTS, Need::Space(Perm::SpaceLogsRead), Dash::Read),
+        row!(t_logs::EVENTS, Need::Space(Perm::SpaceLogsRead), Dash::Read, also: &[Perm::SpaceSettingsRead]),
         row!(t_access::GET, Need::Space(Perm::SpaceAccessRead), Dash::Read, also: &[Perm::GalaxyOpen]),
         row!(t_access::PUT, Need::Space(Perm::SpaceAccessManage), Dash::Review, also: &[Perm::GalaxyOpen]),
         row!(
@@ -1065,6 +1065,7 @@ mod tests {
             (types::access::PUT, &[GalaxyOpen]),
             (types::galaxies::SPACE_OFFERS, &[SpaceOpen]),
             (types::galaxies::EVENTS, &[ServerStatusRead]),
+            (types::logs::EVENTS, &[SpaceSettingsRead]),
             (types::galaxies::VOLUME, &[ServerStatusRead]),
             (types::galaxies::CREATE_VOLUME, &[ServerStatusRead]),
             (types::galaxies::UPDATE_VOLUME, &[ServerStatusRead]),

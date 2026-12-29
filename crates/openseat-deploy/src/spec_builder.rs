@@ -193,14 +193,26 @@ pub fn check_mounts(volumes: &[VolumeMount], config: &DeployConfig, layout: &Lay
         })
 }
 
-/// The mounts as a spec holds them: checked, and sorted by their target.
+/// The mounts as a spec holds them: checked, and sorted by their target. A
+/// path that is refused is in the log of the server alone: who reads why a
+/// unit did not start need not read the settings of the space.
 fn spec_mounts(
     volumes: &[(VolumeName, VolumeMount)],
     config: &DeployConfig,
     layout: &Layout,
 ) -> Result<Vec<VolumeMount>> {
     let mut mounts: Vec<_> = volumes.iter().map(|(_, mount)| mount.clone()).collect();
-    check_mounts(&mounts, config, layout)?;
+    check_mounts(&mounts, config, layout).map_err(|refused| {
+        if refused.code != ErrorCode::VolumePathInvalid {
+            return refused;
+        }
+        tracing::warn!("a unit does not start: {}", refused.message);
+        Error::new(
+            refused.code,
+            "a mount of the space cannot be used where it is; who changes the settings of the \
+             space mounts the volume at another path under `/mnt`",
+        )
+    })?;
     mounts.sort_by(|a, b| a.target.cmp(&b.target));
     Ok(mounts)
 }

@@ -2415,6 +2415,8 @@ HTTP 404. Fault: caller.
 
 The galaxy has no volume of this name. Check the name.
 
+When a deployment or a run fails with this code, a volume that the space mounts is deleted or being removed. The message does not name it, because not everyone who reads it may read the settings of the space. The page of the space names its volumes to who reads its settings, and the log of the server names the one that stopped the start.
+
 ### `volume.in_use`
 
 HTTP 409. Fault: caller.
@@ -2425,7 +2427,7 @@ Spaces still mount the volume. The message names them. Unmount it in each, then 
 
 HTTP 409. Fault: caller.
 
-A volume belongs to one kind of backend, and a `podman` volume to one backend. The space runs on another one. Mount a volume that was made for the backend of the space.
+A volume belongs to one kind of backend, and a `podman` volume to one backend. The space runs on another one. Mount a volume that was made for the backend of the space. A space that mounts volumes is not moved to another backend: unmount them first. The answer says how many there are, and names them to who holds `space.settings.read` in the space.
 
 ### `volume.writer_taken`
 

@@ -28,6 +28,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{ChangeId, GalaxyId, InstanceId, SpaceId, UserId, VersionId, VolumeId};
 use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits};
 use openseat_types::spec::RunEnd;
+use serde_json::json;
 use std::time::Duration;
 
 const MIB: u64 = 1 << 20;
@@ -512,6 +513,68 @@ async fn nothing_starts_with_a_deleted_volume() {
     let report = hub.deployer.tick_volumes().await;
     assert_eq!((report.removed, report.waiting.len()), (0, 1), "{report:?}");
     assert!(hub.fake.volume(raw.id).is_some());
+}
+
+/// Who reads the deployments, the events, the logs or the runs of a space need
+/// not read its settings: why a unit did not start names no volume and no path
+/// of a mount there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn why_a_unit_does_not_start_names_no_volume() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let nightly = job(&hub, galaxy, "nightly").await;
+    hub.deployer.start_runner();
+    let payroll = volume(&hub, galaxy, "payroll").await;
+    for space in [sales.id, nightly.id] {
+        mount(&hub, payroll.id, space, true).await;
+    }
+    let deleted = "UPDATE galaxy_volumes SET state = 'deleting'";
+    let ready = "UPDATE galaxy_volumes SET state = 'ready'";
+    let moved = "UPDATE volume_mounts SET path = '/var/hidden'";
+    let (gone, path) = (ErrorCode::VolumeNotFound, ErrorCode::VolumePathInvalid);
+    for (statements, code, why) in [
+        (
+            &[deleted][..],
+            gone,
+            "a volume that the space mounts is deleted",
+        ),
+        (
+            &[ready, moved][..],
+            path,
+            "a mount of the space cannot be used",
+        ),
+    ] {
+        for statement in statements {
+            hub.on_the_database(statement).await;
+        }
+        let names_nothing = |said: &str| {
+            for hidden in ["payroll", "/mnt/data", "/var/hidden"] {
+                assert!(!said.contains(hidden), "{said}");
+            }
+        };
+        refused(hub.deployer.wanted_spec(sales.id).await, code, why);
+        let begun = hub
+            .begin(sales.id, &fastapi_files(&project("sales", ""), MAIN_PY))
+            .await;
+        let ended = hub.finish(begun.id).await;
+        let error = hub.deployer.deployment_error(&ended).unwrap();
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(why), "{}", error.message);
+        names_nothing(&format!("{error:?}"));
+        names_nothing(&format!("{:?}", hub.deployer.logs().read(begun.id, 0)));
+
+        let run = hub.deployer.request_run(nightly.id, Some(hub.user));
+        let run = hub.run_ended(run.await.unwrap().id).await;
+        assert_eq!(run.state, RunState::Lost);
+        let said = format!("{run:?}");
+        assert!(said.contains(why), "{said}");
+        names_nothing(&said);
+        let events = hub.events.all();
+        let of_units = events
+            .iter()
+            .filter(|event| !event.kind.starts_with("volume."));
+        names_nothing(&format!("{:?}", of_units.collect::<Vec<_>>()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1269,7 +1332,11 @@ async fn a_space_with_mounts_does_not_change_its_backend() {
         .unwrap()
         .expect("a refusal");
     assert_eq!(refusal.code, ErrorCode::VolumeBackendMismatch);
-    assert!(refusal.message.contains("`raw`"), "{}", refusal.message);
+    // It is stored with the rebuild and with the deployment, whose readers
+    // may not read the settings of the space.
+    let said = format!("{refusal:?}");
+    assert!(said.contains("mounts 1 volume, which"), "{said}");
+    assert!(!said.contains("raw"), "{said}");
 
     // The mount may come between the request and the move. Once the move is
     // under way the store refuses it, so the look right before the first
@@ -3550,4 +3617,51 @@ async fn a_change_made_in_part_says_so() {
         done.await.unwrap();
     }
     assert_eq!(row(&hub, raw.id).await.unwrap().quota_bytes, 20 << 20);
+}
+
+/// A creation that failed says that nothing was made beside what its error
+/// says already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_creation_keeps_the_detail_of_its_error() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    for (own, want) in [
+        (
+            json!({ "place": "the pool" }),
+            json!({ "place": "the pool", "made": false }),
+        ),
+        // One that can hold no more is as it was.
+        (json!("full"), json!("full")),
+    ] {
+        let error = Error::new(ErrorCode::StorageNoSpace, "it cannot").with_detail(own);
+        hub.fake.set_volume_error("create_volume", Some(error));
+        let new = new_volume(galaxy, "raw");
+        let failed = hub.deployer.create_volume(new, hub.user).await.unwrap_err();
+        assert_eq!(failed.detail, Some(want), "{failed:?}");
+        hub.until("the name to be free", || async {
+            hub.deployer.tick_volumes().await;
+            hub.store.volumes_of(galaxy).await.unwrap().is_empty()
+        })
+        .await;
+    }
+}
+
+/// The quota is stored and not yet in force, and then the writers are
+/// refused: the error says both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_made_in_part_says_that_its_quota_is_not_in_force() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    let error = Error::new(ErrorCode::InstanceLost, "no answer");
+    hub.fake.set_volume_error("resize_volume", Some(error));
+    hub.store.arm_conflict("set_shared_writers", 1);
+    let both = VolumeChange {
+        quota: Some(20 << 20),
+        shared_writers: Some(true),
+    };
+    let resized = hub
+        .deployer
+        .resize_volume(raw.id, raw.revision, both, hub.user);
+    let said = resized.await.unwrap_err().message;
+    assert!(said.contains("and not the writers"), "{said}");
+    assert!(said.contains("not in force yet"), "{said}");
 }

@@ -322,7 +322,13 @@ impl<S: Store + 'static> Deployer<S> {
                             .move_refusal(&space, to, request.allow_weaker, Some(by))
                             .await?
                     {
-                        return Err(refused);
+                        // Which space it is of, for who tells a person more.
+                        return Err(match refused.code {
+                            ErrorCode::VolumeBackendMismatch => {
+                                refused.with_detail(json!({ "space": space.name }))
+                            }
+                            _ => refused,
+                        });
                     }
                     rebuilt.push((space.id, space.name, None));
                 }
