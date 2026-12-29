@@ -1515,7 +1515,8 @@ the operator has removed it.
 
 Each reason has an error code of its own, described in
 [troubleshooting.md](./troubleshooting.md): `backend.no_capacity`,
-`backend.image_missing`, `backend.forbidden`, `backend.pod_mutated`,
+`backend.image_missing`, `backend.environment_missing`,
+`backend.forbidden`, `backend.pod_mutated`,
 `backend.image_wrong_platform`, `backend.image_changed`,
 `backend.volume_mismatch`, `backend.listener_exposed`,
 `backend.pod_evicted`, `backend.pod_gone`, `backend.start_interrupted`,

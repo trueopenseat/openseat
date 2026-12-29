@@ -122,9 +122,15 @@ sudo systemctl start openseat-hub
 a space's data directory belongs to the space's own user.
 
 Environments that are missing are built again by a deployment, not by the
-start of an instance: until then a space whose environment is missing is not
-served. Where `envs/` was lost, deploy every space again after the Hub's
-start with `openseat admin rebuild --all`.
+start of an instance: a build needs the network, takes minutes, and may give
+other packages than the ones reviewed. Until then a space whose environment
+is missing is not served: its visitors and its runs get
+[`backend.environment_missing`](./troubleshooting.md#backendenvironment_missing).
+The Hub's log says once at its start how many spaces that is, and so does
+`openseat-hub check` (neither counts the spaces of a `podman` backend, whose
+environments the Hub's user cannot see). Where `envs/` was lost, deploy
+every space again after the Hub's start with `openseat admin rebuild --all`:
+it builds each missing environment, and uses again those that are there.
 
 The Hub that starts on restored data adopts the instances that are still
 running and that the restored database knows. An instance that was started

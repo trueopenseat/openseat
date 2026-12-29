@@ -1235,6 +1235,15 @@ impl Environments for KubernetesBackend {
         }
         Box::pin(async { Ok(()) })
     }
+
+    /// The Hub sees the volume a pod mounts: a tree that is not there now
+    /// would be made by the node, empty.
+    fn environment_missing(&self, path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        if let Some(inner) = self.stand_in() {
+            return Environments::environment_missing(inner, path);
+        }
+        crate::backend::no_tree_at(path)
+    }
 }
 
 /// The settings of an entry for the cluster: the group of the volume is

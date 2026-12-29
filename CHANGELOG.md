@@ -44,6 +44,20 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   Hub's log. It was a silent "no such page".
 - Published outputs need Linux 5.8 or later (before: 5.6).
 
+### A Hub without its environments
+
+- Fixed: a space whose environment was not on disk, as after a restore
+  without `envs/`, answered `space.crash_loop` and blamed the bundle, and
+  the Hub started it again and again. Starts and runs are now refused with
+  the new code `backend.environment_missing` (fault: operator), on every kind
+  of backend. Nothing is started, it is no crash, and the space is served
+  again once the environment is there. A start still builds no environment:
+  a new deployment does, or `openseat admin rebuild --all`.
+- The Hub's log says once at its start how many spaces are without their
+  environment, and `openseat-hub check` names it as a problem to fix. The
+  environments of a `podman` backend are not counted: the Hub's user cannot
+  see them.
+
 ### The start of a Hub whose cluster's API does not answer
 
 - Fixed: a Hub with a `kubernetes` backend whose API dropped its packets (a

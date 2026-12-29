@@ -165,7 +165,10 @@ fn a_missing_environment_is_said_is_no_crash_and_is_found_again() {
         assert_eq!(error["code"], CODE, "{error}");
         assert_eq!(error["fault"], "operator", "{error}");
         let message = error["message"].as_str().unwrap();
-        assert!(message.contains("openseat admin rebuild --all"), "{message}");
+        assert!(
+            message.contains("openseat admin rebuild --all"),
+            "{message}"
+        );
         assert!(!reply.text().contains(&data_dir), "{}", reply.text());
         let page = ask(&hub, "gone", "text/html");
         assert_eq!(page.status, 503);
@@ -174,13 +177,16 @@ fn a_missing_environment_is_said_is_no_crash_and_is_found_again() {
         std::thread::sleep(Duration::from_millis(500));
     }
     assert!(events(&hub, "space.crash_loop").is_empty());
-    // Said once for each space, however often a start was asked for, by a
-    // visitor or by the space's minimum of instances.
-    let failed: Vec<_> = events(&hub, "instance.start_failed")
-        .into_iter()
-        .filter(|event| event["code"] == CODE)
-        .collect();
-    assert_eq!(failed.len(), 2, "{failed:?}");
+    // The space that keeps an instance is tried again without a visitor, at
+    // most every few seconds; each try is a refusal and no process.
+    let failed = events(&hub, "instance.start_failed");
+    assert!(!failed.is_empty() && failed.len() <= 12, "{failed:?}");
+    assert!(
+        failed
+            .iter()
+            .all(|event| event["detail"]["refused"] == true),
+        "{failed:?}"
+    );
 
     let run = hub.cli("admin", None, &["run", JOB, "--follow"], None);
     assert_ne!(run.code, 0, "{}", run.all());
@@ -197,12 +203,13 @@ fn a_missing_environment_is_said_is_no_crash_and_is_found_again() {
     std::fs::remove_dir(envs(&hub)).unwrap();
     std::fs::rename(&away, envs(&hub)).unwrap();
     for name in ["gone", "gone-warm"] {
-        hub.wait_for("the space to be served again", Duration::from_secs(30), || {
-            (ask(&hub, name, "application/json").status == 200).then_some(())
-        });
+        hub.wait_for(
+            "the space to be served again",
+            Duration::from_secs(30),
+            || (ask(&hub, name, "application/json").status == 200).then_some(()),
+        );
     }
-    hub.cli("admin", None, &["run", JOB, "--follow"], None)
-        .ok();
+    hub.cli("admin", None, &["run", JOB, "--follow"], None).ok();
     common::delete_spaces(&mut hub);
 }
 
@@ -245,8 +252,7 @@ fn rebuild_all_builds_every_missing_environment() {
                 (ask(&hub, name, "application/json").status == 200).then_some(())
             });
         }
-        hub.cli("admin", None, &["run", JOB, "--follow"], None)
-            .ok();
+        hub.cli("admin", None, &["run", JOB, "--follow"], None).ok();
     }
     common::delete_spaces(&mut hub);
 }

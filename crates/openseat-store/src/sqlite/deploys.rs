@@ -6,7 +6,7 @@ use super::{
 };
 use crate::model::{
     Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
-    NotifyFacts, ServesUploaded, Version, brings_checked_upload,
+    NotifyFacts, ServedTree, ServesUploaded, Version, brings_checked_upload,
 };
 use crate::notify_body::{deployment_ended, text, wants_deployment};
 use crate::repo::{DeploymentRepo, StoreError, StoreResult};
@@ -32,6 +32,15 @@ const SERVING_UPLOADED: &str = "SELECT spaces.id AS space_id, spaces.name AS spa
         versions.id AS version_id, versions.number, versions.created_at, versions.plan
     FROM spaces JOIN versions ON versions.id = spaces.active_version_id
     WHERE versions.plan LIKE '%prebuilt_binary%' ORDER BY spaces.name";
+
+/// The tree is the one [`crate::model::EnvironmentClaim::served_name`]
+/// gives.
+const SERVED_TREES: &str = "SELECT spaces.name AS space, versions.backend,
+        COALESCE(claims.proved_tree, claims.tree, environments.key) AS tree
+    FROM spaces JOIN versions ON versions.id = spaces.active_version_id
+    JOIN environments ON environments.id = versions.environment_id
+    LEFT JOIN environment_claims claims ON claims.environment_id = environments.id
+    ORDER BY spaces.name";
 
 fn fault_text(fault: Fault) -> &'static str {
     match fault {
@@ -147,6 +156,14 @@ fn version_from(row: &SqliteRow) -> StoreResult<Version> {
 
 /// The space and its active version, when that brings an uploaded program
 /// that a Hub checked. A plan that this release cannot read brings none.
+fn served_tree_from(row: &SqliteRow) -> StoreResult<ServedTree> {
+    Ok(ServedTree {
+        space: parsed(row, "space")?,
+        backend: get(row, "backend")?,
+        tree: get(row, "tree")?,
+    })
+}
+
 fn serves_uploaded_from(row: &SqliteRow) -> StoreResult<Option<ServesUploaded>> {
     let text: String = get(row, "plan")?;
     let Some(plan) = serde_json::from_str(&text)
@@ -201,6 +218,38 @@ impl SqliteStore {
             .flatten()
             .map(|serves| serves.space.to_string())
             .collect())
+    }
+
+    /// [`DeploymentRepo::list_served_trees`] of the database at `path`, read
+    /// as [`Self::read_safeguard_facts`] reads; none for a database that does
+    /// not exist or that a release of before claims wrote (`migrate` comes
+    /// first).
+    pub async fn read_served_trees(path: &std::path::Path) -> StoreResult<Vec<ServedTree>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(super::map_error)?;
+        let read = async {
+            let has_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'environment_claims'",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(super::map_error)?;
+            if has_table == 0 {
+                return Ok(Vec::new());
+            }
+            fetch_list(sqlx::query(SERVED_TREES), &pool, served_tree_from).await
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
     }
 
     async fn bundle_on(
@@ -840,6 +889,10 @@ impl DeploymentRepo for SqliteStore {
         )
         .await?;
         Ok(rows.into_iter().flatten().collect())
+    }
+
+    async fn list_served_trees(&self) -> StoreResult<Vec<ServedTree>> {
+        fetch_list(sqlx::query(SERVED_TREES), &self.readers, served_tree_from).await
     }
 
     async fn deployment_of_version(&self, version: VersionId) -> StoreResult<Option<Deployment>> {

@@ -603,6 +603,12 @@ impl Environments for Scripted {
         let envs = self.envs();
         Box::pin(async move { Environments::discard_resolution(&*envs, id).await })
     }
+    fn environment_missing(
+        &self,
+        path: &std::path::Path,
+    ) -> openseat_exec::backend::BoxFuture<'_, std::io::Result<bool>> {
+        Environments::environment_missing(&self.fake, path)
+    }
     fn heal(&self, key: &str) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
         let (envs, key) = (self.envs(), key.to_owned());
         Box::pin(async move { Environments::heal(&*envs, &key).await })

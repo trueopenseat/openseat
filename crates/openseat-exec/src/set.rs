@@ -1095,6 +1095,9 @@ impl Backends {
         {
             return Err(self.refused(&id, protection_missing(named, &refused)));
         }
+        if let Err(e) = environment_there(named, &spec.env_path).await {
+            return Err(self.refused(&id, e));
+        }
         self.node().decide(&id, &named.name);
         let image = spec.image.clone();
         let started = match named.backend.start(spec).await {
@@ -1193,6 +1196,9 @@ impl Backends {
         let _starting = self.starting(named).await;
         self.check_starting(named).await?;
         require(named, Work::Runs)?;
+        if let Some(path) = &spec.env_path {
+            environment_there(named, path).await?;
+        }
         let id = spec.instance_id.clone();
         let run_id = spec.run_id;
         self.node().decide(&id, &named.name);
@@ -1931,6 +1937,16 @@ impl Backends {
         all
     }
 
+    /// Whether the environment at `path` is surely not there
+    /// ([`Environments::environment_missing`]), asked of the backend `name`;
+    /// `false` for a backend that is not configured.
+    pub async fn environment_missing(&self, name: &str, path: &Path) -> std::io::Result<bool> {
+        match self.get(name) {
+            Some(named) => named.backend.environment_missing(path).await,
+            None => Ok(false),
+        }
+    }
+
     /// Whether the environment was built for another platform, asked of
     /// the backend recorded for it. `None` when none is recorded or there
     /// is no finished environment.
@@ -2130,6 +2146,36 @@ impl Backends {
 fn of_backend(named: &Named, mut error: Error) -> Error {
     error.message = format!("the backend `{}`: {}", named.name, error.message);
     error
+}
+
+/// Refuses a start whose environment is not on disk, before the backend is
+/// asked: a program that is not there would look like a crash of the
+/// application. Asked anew by each start, so an environment that is there
+/// again is used again. An instance without an environment has an empty
+/// path.
+async fn environment_there(named: &Named, path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match named.backend.environment_missing(path).await {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            tracing::warn!(
+                backend = %named.name,
+                environment = %path.display(),
+                "a start is refused: its environment is not on disk"
+            );
+            Err(crate::error::environment_missing())
+        }
+        Err(e) => {
+            tracing::warn!(
+                backend = %named.name,
+                environment = %path.display(),
+                "a start is refused: its environment cannot be looked at: {e}"
+            );
+            Err(crate::error::environment_not_seen())
+        }
+    }
 }
 
 /// Fails with `isolation.protection_missing`, naming the backend, when a protection `named` requires is not in effect for `work`:

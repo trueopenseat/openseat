@@ -234,6 +234,20 @@ impl DbRead {
             .collect())
     }
 
+    /// The environment each space runs from.
+    async fn served_trees(&self) -> Result<Vec<openseat_store::model::ServedTree>, String> {
+        if let DbRead::Sqlite(path) = self {
+            return openseat_store::sqlite::SqliteStore::read_served_trees(path)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        use openseat_store::repo::DeploymentRepo;
+        self.store()?
+            .list_served_trees()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn safeguard_facts(&self) -> Result<openseat_store::sqlite::SafeguardFacts, String> {
         if let DbRead::Sqlite(path) = self {
             return openseat_store::sqlite::SqliteStore::read_safeguard_facts(path)
@@ -810,6 +824,77 @@ async fn check_uploaded_programs(out: &mut String, config: &HubConfig, db: &DbRe
          program, rolled back to one, rebuilt or moved until it is true",
         names.join(", ")
     );
+}
+
+/// `1 space is` or `<count> spaces are`.
+pub(crate) fn count_of_spaces(count: usize) -> String {
+    match count {
+        1 => "1 space is".to_owned(),
+        count => format!("{count} spaces are"),
+    }
+}
+
+/// The `environments:` line: how many spaces are without their environment,
+/// as after a restore without `envs/`. One look for each environment. Those
+/// of a `podman` backend are the runtime user's, where the Hub's user cannot
+/// look: they are left out.
+async fn check_environments(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
+    let served = match db.served_trees().await {
+        Ok(served) => served,
+        Err(e) => {
+            let _ = writeln!(
+                out,
+                "environments: {} cannot be read ({e}): the spaces without one are not known",
+                db.name()
+            );
+            return;
+        }
+    };
+    let layout = config::layout(config);
+    let mut looked = std::collections::HashMap::new();
+    let mut without = 0;
+    for served in served {
+        let seen = config.backends.iter().any(|entry| {
+            Some(&entry.name) == served.backend.as_ref()
+                && entry.kind != openseat_types::config::BackendKind::Podman
+        });
+        if !seen {
+            continue;
+        }
+        let there = match looked.get(&served.tree) {
+            Some(there) => *there,
+            None => {
+                let path = layout.environment(&served.tree);
+                match openseat_types::shared::files::is_dir(&path).await {
+                    Ok(there) => {
+                        looked.insert(served.tree, there);
+                        there
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            out,
+                            "environments: {} cannot be looked at ({e}): the spaces without one \
+                             are not known",
+                            path.display()
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+        if !there {
+            without += 1;
+        }
+    }
+    if without > 0 {
+        let _ = writeln!(
+            out,
+            "environments: MISSING: {} without their environment, and not served. Deploy them \
+             again, or run `openseat admin rebuild --all` as an administrator while the Hub runs",
+            count_of_spaces(without)
+        );
+        *problems += 1;
+    }
 }
 
 /// The line for a group that holds `admin` while `auth.groups_may_hold_admin`
@@ -2886,6 +2971,7 @@ async fn report_and_identity(
     )
     .await;
     check_uploaded_programs(&mut out, config, &db).await;
+    check_environments(&mut out, config, &db, &mut problems).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;
     check_notifications(&mut out, config);

@@ -277,6 +277,12 @@ impl Environments for Scripted {
         let _ = id;
         Box::pin(async { Ok(()) })
     }
+    fn environment_missing(
+        &self,
+        path: &std::path::Path,
+    ) -> openseat_exec::BoxFuture<'_, std::io::Result<bool>> {
+        Environments::environment_missing(&self.fake, path)
+    }
 }
 
 impl Scripted {

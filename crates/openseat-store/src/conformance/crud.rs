@@ -2327,6 +2327,73 @@ pub async fn changes<S: Store>(store: &S) {
     assert_eq!(store.list_unfinished_changes().await.unwrap(), unfinished);
 }
 
+/// The environment of each space's active version, by the name of the tree
+/// it runs from: the key, the claim's tree once there is one, the proved
+/// tree before a newer one; a space without a version is not among them.
+pub async fn served_trees<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    assert_eq!(store.list_served_trees().await.unwrap(), []);
+    let (shared, own) = (environment("0123"), environment("4567"));
+    store.insert_environment(&shared).await.unwrap();
+    store.insert_environment(&own).await.unwrap();
+    for (name, environments) in [
+        ("c-own", vec![&shared, &own]),
+        ("a-shared", vec![&shared]),
+        ("b-shared", vec![&shared]),
+        ("d-empty", vec![]),
+    ] {
+        let mut space = space(name, &ada);
+        store.insert_space(&space).await.unwrap();
+        let files = bundle(&space, "sha256:aaaa");
+        store.insert_bundle(&files).await.unwrap();
+        for environment in environments {
+            let mut made = version(&files);
+            made.environment_id = Some(environment.id);
+            let made = store.insert_version(&made).await.unwrap();
+            space.active_version_id = Some(made.id);
+        }
+        store.update_space(&space).await.unwrap();
+    }
+    let served = async || -> Vec<(String, String)> {
+        let rows = store.list_served_trees().await.unwrap();
+        rows.into_iter()
+            .map(|row| (row.space.to_string(), row.tree))
+            .collect()
+    };
+    let trees = |shared: &str| {
+        [
+            ("a-shared", shared),
+            ("b-shared", shared),
+            ("c-own", "4567"),
+        ]
+        .map(|(space, tree)| (space.to_owned(), tree.to_owned()))
+        .to_vec()
+    };
+    assert_eq!(served().await, trees("0123"));
+    let node = crate::model::NodeId::new();
+    for number in [1, 2] {
+        store.claim_environment(shared.id, &node, T0).await.unwrap();
+        let tree = format!("0123.{number}");
+        store
+            .finish_environment_claim(
+                shared.id,
+                &crate::model::ClaimEnd {
+                    number,
+                    member: &node,
+                    tree: &tree,
+                    replaced: None,
+                    size: None,
+                },
+                T0,
+            )
+            .await
+            .unwrap();
+        let claim = store.environment_claim(shared.id).await.unwrap().unwrap();
+        assert_eq!(served().await, trees(&claim.served_name("0123")));
+    }
+}
+
 /// The spaces that serve an uploaded program are named by the version that
 /// is active, and only for a program that a Hub checked; and the deployment
 /// that made a version is found by the version.

@@ -2341,6 +2341,16 @@ pub struct ServesUploaded {
     pub plan: VersionPlan,
 }
 
+/// The environment the active version of a space runs from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedTree {
+    pub space: SpaceName,
+    /// The version's backend. `None`: a database of before backends.
+    pub backend: Option<String>,
+    /// The name of its tree in `envs/` ([`EnvironmentClaim::served_name`]).
+    pub tree: String,
+}
+
 /// Whether the plan brings an uploaded program that a Hub checked.
 pub(crate) fn brings_checked_upload(plan: &VersionPlan) -> bool {
     matches!(
