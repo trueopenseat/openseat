@@ -141,6 +141,8 @@ async fn in_state<S: Store>(store: &S, of: &Galaxy, name: &str, state: VolumeSta
     let measured = |used| VolumeStep::Measured {
         used_bytes: Some(used),
         unshared_files: Some(0),
+        at: T0,
+        replaces: i64::MAX,
     };
     let deleted = || async {
         store
@@ -175,6 +177,8 @@ pub async fn a_volume_goes_only_through_its_states<S: Store>(store: &S) {
     let measured = |used| VolumeStep::Measured {
         used_bytes: used,
         unshared_files: Some(3),
+        at: T0,
+        replaces: i64::MAX,
     };
     // Each step, with where it leads from each state it has: a state, or no
     // row.
@@ -231,13 +235,63 @@ pub async fn a_volume_goes_only_through_its_states<S: Store>(store: &S) {
                     if let VolumeStep::Measured { used_bytes, .. } = step {
                         let used = used_bytes.map(|used| i64::try_from(used).unwrap());
                         assert_eq!((after.used_bytes, after.unshared_files), (used, Some(3)));
-                        assert_eq!(after.measured_at, Some(HELD + 5));
+                        assert_eq!(after.measured_at, Some(T0));
                     }
                     unchanged(store, &after).await;
                 }
             }
         }
     }
+}
+
+/// A measure is of the moment it names, whenever it is stored. It replaces the
+/// stored one up to the time it names, to the millisecond; one that stays is
+/// what the state is by, of the quota of now.
+pub async fn a_newer_measure_of_a_volume_stays<S: Store>(store: &S) {
+    let (_, analytics) = storage(store, "analytics", 9, 1000).await;
+    let new = ready(store, &volume(&analytics, "data", 10)).await;
+    let measured = |used, at, replaces| VolumeStep::Measured {
+        used_bytes: used,
+        unshared_files: used,
+        at,
+        replaces,
+    };
+    let step = |state, step| store.step_volume(new.id, state, step, HELD);
+    // The first one replaces nothing.
+    let first = step(VolumeState::Ready, measured(Some(5), T0 + 9, 0)).await;
+    let first = first.unwrap();
+    let want = Volume {
+        used_bytes: Some(5),
+        unshared_files: Some(5),
+        measured_at: Some(T0 + 9),
+        ..new.clone()
+    };
+    assert_eq!(first, want);
+    for used in [Some(50), None] {
+        let older = step(VolumeState::Ready, measured(used, T0 + 8, T0 + 8)).await;
+        assert_eq!(older.unwrap(), first);
+    }
+    unchanged(store, &first).await;
+    let lower = store
+        .resize_volume(new.id, first.revision, 4, None, T0 + 10)
+        .await
+        .unwrap();
+    let over = step(VolumeState::Ready, measured(Some(1), T0 + 8, T0 + 8)).await;
+    let over = over.unwrap();
+    let want = Volume {
+        state: VolumeState::OverQuota,
+        revision: lower.revision + 1,
+        updated_at: HELD,
+        ..lower
+    };
+    assert_eq!(over, want);
+    let newer = step(VolumeState::OverQuota, measured(Some(1), T0 + 8, T0 + 9)).await;
+    let newer = newer.unwrap();
+    assert_eq!(
+        (newer.state, newer.used_bytes, newer.measured_at),
+        (VolumeState::Ready, Some(1), Some(T0 + 8))
+    );
+    unchanged(store, &newer).await;
 }
 
 /// A deleted volume is held until its time, to the millisecond: restored
@@ -500,6 +554,8 @@ pub async fn bounds_and_room_hold<S: Store>(store: &S) {
     let measured = VolumeStep::Measured {
         used_bytes: Some(51),
         unshared_files: None,
+        at: T0,
+        replaces: i64::MAX,
     };
     let over = store
         .step_volume(smaller.id, VolumeState::Ready, measured, T0)
@@ -1111,6 +1167,8 @@ pub async fn a_volume_in_use_stays<S: Store>(store: &S) {
     let measured = VolumeStep::Measured {
         used_bytes: Some(11),
         unshared_files: Some(0),
+        at: T0,
+        replaces: i64::MAX,
     };
     let over = store
         .step_volume(back.id, VolumeState::Ready, measured, T0 + 4)
@@ -1355,6 +1413,8 @@ pub async fn a_hard_quota_is_never_over<S: Store>(store: &S) {
         let step = VolumeStep::Measured {
             used_bytes,
             unshared_files: None,
+            at: T0,
+            replaces: i64::MAX,
         };
         let after = store
             .step_volume(hard.id, VolumeState::Ready, step, T0 + 3)
@@ -1364,7 +1424,7 @@ pub async fn a_hard_quota_is_never_over<S: Store>(store: &S) {
             after,
             Volume {
                 used_bytes: used_bytes.map(|used| i64::try_from(used).unwrap_or(i64::MAX)),
-                measured_at: Some(T0 + 3),
+                measured_at: Some(T0),
                 ..hard.clone()
             }
         );
@@ -1391,6 +1451,8 @@ pub async fn a_volume_of_a_newer_release_is_left(store: &crate::HubStore) {
         VolumeStep::Measured {
             used_bytes: Some(1),
             unshared_files: None,
+            at: T0,
+            replaces: i64::MAX,
         },
     ] {
         for from in [VolumeState::Unknown, VolumeState::Ready] {
