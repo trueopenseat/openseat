@@ -524,6 +524,7 @@ run([], async (browser, out, step) => {
       await sent(panel, 'disconnect');
 
       await button('Change the limit of fast').click();
+      out.limit_enforced = await panel.innerText();
       await sent(panel, 'same');
       await page.locator('#volume-limit').fill('ten');
       await sent(panel, 'no_number');
@@ -647,6 +648,7 @@ run([], async (browser, out, step) => {
       step('a volume is made');
 
       await press(page, 'Change the limit of models');
+      out.limit_measured = await panel.innerText();
       await page.locator('#volume-limit').fill('0.125');
       await page.locator('#volume-writers').check();
       await review(panel);
