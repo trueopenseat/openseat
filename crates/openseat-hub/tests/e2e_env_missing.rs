@@ -205,7 +205,8 @@ fn a_missing_environment_is_said_is_no_crash_and_is_found_again() {
     for name in ["gone", "gone-warm"] {
         hub.wait_for(
             "the space to be served again",
-            Duration::from_secs(30),
+            // The longest pause between two looks is half a minute.
+            Duration::from_secs(45),
             || (ask(&hub, name, "application/json").status == 200).then_some(()),
         );
     }
