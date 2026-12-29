@@ -568,6 +568,9 @@ be equal:
 *   the table `[rust]`, when it is not the default: a node that takes
     uploaded programs, or takes them up to another size, is not like one
     without the table. To change it, see [below](#changing-the-table-rust);
+*   the keys of [`[galaxies]`](./configuration.md#galaxies) and
+    [`[storage]`](./configuration.md#storage), `isolation.volume_gids` and the
+    `volume_gids` of a `podman` backend;
 *   the kind of the shared file system and, for NFS, its major version.
 
 A joining node runs the checks of its own data directory first (see
@@ -580,7 +583,7 @@ deadline for a run, and a fingerprint of the rest of the configuration
 (`server.hub_host` is part of it). `openseat admin nodes` prints a
 line under the table for each item in which a node differs from the
 cluster, and `GET /api/v1/admin/nodes` lists them in `differences`. A
-node with an extra R version still joins. `openseat check` shows the
+node with an extra R version still joins. `openseat-hub check` shows the
 same: which node's values are the cluster's, what each other member
 differs in, and what this host's own configuration differs in. It
 reads the keys of this host and makes none; a Hub that starts makes
@@ -626,8 +629,10 @@ galaxy is made and no space goes into one (`galaxy.cluster_mixed`). Do not
 start such a node when there are galaxies: see
 [the upgrade guide](./upgrade.md#galaxies-in-a-cluster).
 
-The keys of `[galaxies]` are not among those that nodes compare. Keep them
-equal: each node uses its own when it makes a galaxy.
+The keys of `[galaxies]` and `[storage]` and the groups of volumes must be
+equal on every node: one that differs is refused with `node.mismatch` (see
+[Nodes must be alike](#nodes-must-be-alike)). To change one, stop the Hub on
+every node, as for [the table `[rust]`](#changing-the-table-rust).
 
 ### Who may still use a volume
 

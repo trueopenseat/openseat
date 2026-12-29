@@ -434,7 +434,8 @@ sign-in provider is changed at the provider: the Hub refuses its members with
 the reason when the review is prepared.
 
 **Roles.** For a person with `server.roles.manage`, which only the role `admin`
-can hold. The list (`#/admin/roles`) shows the server roles and the space roles:
+can hold. The list (`#/admin/roles`) shows the server roles and the space roles,
+not the galaxy roles, which `openseat admin roles` shows and changes:
 name, description, and whether the role came with the Hub ("Seeded") or was made
 here ("Yours"). A role's page (`#/admin/roles/space/<name>`) shows its
 permissions under Read and Change, each with its description, and for a server
@@ -457,7 +458,8 @@ rest is shown, with **Sign in again**.
     held. The tokens that follow the role are revoked. A space role that a server
     role names, as its reach or as its every-space role, cannot be deleted, not
     even with another role in its place: the page names those server roles, to
-    change or delete first.
+    change or delete first. The same holds for a space role that a galaxy role
+    gives.
 
 Each is a review of the Hub's own, which says what the role gains or loses and
 whom that reaches; for a delete, what the holders gain and lose by the role that
