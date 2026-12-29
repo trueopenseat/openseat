@@ -620,6 +620,21 @@ SQL
         sudo systemctl stop openseat-hub.service
         # The release's own schema version, to be seen again below.
         schema_before=$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')
+        # Undoing migration 24 forgets the names `<key>.<claim>` of the
+        # environments' trees, and a release from before it names a tree by
+        # the bare key and has no other name in its data directory. So each
+        # tree the spaces run from is put there under that name too. A copy,
+        # not a move: the instances that still run and the backup restored
+        # in step 4 use the name with the claim.
+        trees=$(pg_sql --field-separator=' ' -c "SELECT e.key, COALESCE(c.proved_tree, c.tree)
+            FROM openseat.environments e JOIN openseat.environment_claims c ON c.environment_id = e.id
+            WHERE COALESCE(c.proved_tree, c.tree) IS NOT NULL") || fail "the environments' trees could not be read"
+        while read -r key tree; do
+            [ -n "$key" ] || continue
+            sudo test -e "/var/lib/openseat/envs/$key" ||
+                sudo cp -a "/var/lib/openseat/envs/$tree" "/var/lib/openseat/envs/$key" ||
+                fail "the environment $tree could not be put back to its name of before migration 24"
+        done <<<"$trees"
         # The statements are in two files that the Hub's own test runs too
         # (crates/openseat-hub/tests/e2e_postgres.rs), so that a new
         # migration nobody took out here fails that test first. In one
