@@ -187,6 +187,9 @@ old_readable_helper=$(readable_helper "$old_package")
 if [ "$old_readable_helper" = 1 ]; then
     say "others than root may read the helper's program of $old_version: the upgrade must end that"
 fi
+# The type of finished pages, which stage 1 did not have.
+old_without_pages=0
+if [ ! -e "$old_source/crates/openseat-content/builtin/static.star" ]; then old_without_pages=1; fi
 work=$(mktemp -d)
 
 # ---------------------------------------------------------------------------
@@ -195,6 +198,7 @@ step "1. Install $old_version, start it, deploy (tests/e2e/install.sh --keep)"
 OPENSEAT_E2E_WORK=$work/install OPENSEAT_E2E_WITHOUT_PAM=$((1 - old_has_pam)) \
     OPENSEAT_E2E_WITHOUT_SHIM=$((1 - old_has_shim)) \
     OPENSEAT_E2E_READABLE_HELPER=$old_readable_helper \
+    OPENSEAT_E2E_WITHOUT_PAGES=$old_without_pages \
     "$repo/tests/e2e/install.sh" --keep "$old_dist"
 # Assigned here, so that every name used below is known to be set.
 port='' hub_url='' content_domain='' space='' project='' instance='' token='' python_path='' client_dir='' admin_password=''

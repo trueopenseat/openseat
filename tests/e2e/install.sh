@@ -68,6 +68,12 @@
 #                       may install first. The script then checks for the mode
 #                       it had, 0755, and says so; upgrade.sh checks that the
 #                       new package changes it.
+#   OPENSEAT_E2E_WITHOUT_PAGES=1
+#                       The package is a release from before the type
+#                       `static`, as tests/e2e/upgrade.sh installs first when
+#                       it upgrades from stage 1. The script then checks that
+#                       the Hub refuses the type, and says so. Every other
+#                       installation must publish finished pages.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -81,6 +87,7 @@ rehearsal=${OPENSEAT_E2E_REHEARSAL:-0}
 without_pam=${OPENSEAT_E2E_WITHOUT_PAM:-0}
 without_shim=${OPENSEAT_E2E_WITHOUT_SHIM:-0}
 readable_helper=${OPENSEAT_E2E_READABLE_HELPER:-0}
+without_pages=${OPENSEAT_E2E_WITHOUT_PAGES:-0}
 port=${OPENSEAT_E2E_PORT:-8080}
 
 hub_host=localhost
@@ -493,7 +500,6 @@ loose=$(read_only /var/lib/openseat/envs -mindepth 1)
 loose=$(read_only /var/lib/openseat/bundles -mindepth 2)
 [ -z "$loose" ] || fail "a bundle is not the Hub's and read-only: $loose"
 
-say "a published output is taken over by the helper and served by the Hub, each in its packaged unit"
 # The type `static` needs no tool: its deployment is a run whose output is
 # handed over as a rendered document's is. The host tests run the helper and
 # the Hub outside their packaged units, so what those units refuse, such as
@@ -503,17 +509,26 @@ mkdir -p "$work/$pages/parts"
 printf 'schema_version = 1\n\n[space]\nname = "%s"\ntype = "static"\n' "$pages" >"$work/$pages/openseat.toml"
 printf '<p>install-e2e page</p>\n' >"$work/$pages/index.html"
 printf 'p { color: black }\n' >"$work/$pages/parts/style.css"
-(cd "$work/$pages" && timeout 300 openseat deploy) || fail "the deployment of finished pages failed"
-# page PATH: a file of that space through the Hub.
-page() {
-    curl --silent --fail --max-time 10 -H "Host: $pages.$content_domain:$port" \
-        -H "Authorization: Bearer $token" "http://127.0.0.1:$port$1"
-}
-[ "$(page /)" = '<p>install-e2e page</p>' ] || fail "the published page is not served"
-[ "$(page /parts/style.css)" = 'p { color: black }' ] || fail "a file below the published page is not served"
-loose=$(read_only /var/lib/openseat/outputs -mindepth 3)
-[ -z "$loose" ] || fail "a published output is not the Hub's and read-only: $loose"
-(cd "$work/$pages" && openseat delete --yes)
+if [ "$without_pages" = 1 ]; then
+    say "finished pages are refused: OPENSEAT_E2E_WITHOUT_PAGES=1 says that $package is from before the type static"
+    if refusal=$(cd "$work/$pages" && timeout 300 openseat deploy 2>&1); then
+        fail "the Hub took finished pages, which $package is said not to know"
+    fi
+    grep -q 'has no content type `static`' <<<"$refusal" || fail "finished pages were refused for another reason: $refusal"
+else
+    say "a published output is taken over by the helper and served by the Hub, each in its packaged unit"
+    (cd "$work/$pages" && timeout 300 openseat deploy) || fail "the deployment of finished pages failed"
+    # page PATH: a file of that space through the Hub.
+    page() {
+        curl --silent --fail --max-time 10 -H "Host: $pages.$content_domain:$port" \
+            -H "Authorization: Bearer $token" "http://127.0.0.1:$port$1"
+    }
+    [ "$(page /)" = '<p>install-e2e page</p>' ] || fail "the published page is not served"
+    [ "$(page /parts/style.css)" = 'p { color: black }' ] || fail "a file below the published page is not served"
+    loose=$(read_only /var/lib/openseat/outputs -mindepth 3)
+    [ -z "$loose" ] || fail "a published output is not the Hub's and read-only: $loose"
+    (cd "$work/$pages" && openseat delete --yes)
+fi
 
 # ---------------------------------------------------------------------------
 step "5. Restart the Hub, back up, delete, remove the package"
