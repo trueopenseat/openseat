@@ -50,7 +50,7 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   firewall, a node that is off) answered nobody for about four minutes after a
   start: it waited out each request to the API, one after another. A new
   connection to the API now has 5 seconds, its TLS handshake included, and the
-  first one that cannot be made ends what the start asks of that backend's
+  first one waited for in vain ends what the start asks of that backend's
   API. The Hub answers after about 6 seconds. As before, the backend's
   deployments are refused until its protections are established, and the Hub
   tries again by itself. An API that is reached and answers late has as long

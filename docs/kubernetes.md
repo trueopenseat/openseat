@@ -1045,8 +1045,9 @@ an attempt as not made.
 has 5 seconds, its TLS handshake included; a request on a connection that is
 made keeps its own time (30 seconds, 10 for a change), and a credential
 plug-in's run counts in neither. The Hub asks before it serves, and the first
-connection that cannot be made ends what this start asks of that backend's
+connection it waits for in vain ends what this start asks of that backend's
 API: the Hub answers after one such wait and not after one for each question.
+A connection that is refused at once is asked for again by the next question.
 Nothing counts as established by that. The backend's protections are pending,
 its deployments are refused with `isolation.protection_missing`, and the Hub
 asks again by itself once it serves. A Hub that must settle the epoch floor

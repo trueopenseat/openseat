@@ -2218,3 +2218,37 @@ async fn a_start_waits_once_for_an_api_that_is_not_reached() {
         .unwrap();
     way.abort();
 }
+
+/// A connection that is refused at once costs a start no wait, so the next
+/// request of the start asks again: a blip is not kept for the whole of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_asks_again_after_a_connection_refused_at_once() {
+    let api = Api::plain(|_, _| Reply::Json(200, fixture_text("pod-running.json"))).await;
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = refusing.local_addr().unwrap();
+    drop(refusing);
+    let client = ApiClient::new(ApiConfig::plain(
+        "127.0.0.1",
+        addr.port(),
+        "openseat-content",
+    ));
+    client.starting(true);
+    let refused = client.get_pod("openseat-pod-i-0001").await;
+    assert!(
+        matches!(&refused, Err(ApiError::Transport(_))),
+        "{refused:?}"
+    );
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let to = api.addr;
+    let way = tokio::spawn(async move {
+        let (mut from, _) = listener.accept().await.unwrap();
+        let mut on = tokio::net::TcpStream::connect(to).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut from, &mut on).await;
+    });
+    client
+        .get_pod("openseat-pod-i-0001")
+        .await
+        .unwrap()
+        .unwrap();
+    way.abort();
+}

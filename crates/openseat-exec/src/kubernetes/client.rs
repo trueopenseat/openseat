@@ -127,6 +127,10 @@ pub enum Access {
 /// packets are dropped would hold a request for the whole of its time.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A connection that fails sooner costs a start nothing worth sparing: a
+/// refusal may be a blip, and the next request asks again.
+const FAILED_AT_ONCE: Duration = Duration::from_secs(1);
+
 /// How the API is reached.
 #[derive(Clone, Debug)]
 pub struct ApiConfig {
@@ -726,8 +730,8 @@ enum Start {
     /// The Hub serves, or is none: every request makes its connection.
     Over,
     Going,
-    /// A connection could not be made in this start: no request makes
-    /// another before the start is over.
+    /// A connection could not be made in this start, and that took time: no
+    /// request makes another before the start is over.
     Unreached(String),
 }
 
@@ -872,9 +876,9 @@ impl ApiClient {
     }
 
     /// The Hub starts (`true`), or its start is over. While it starts, the
-    /// first connection that cannot be made is the answer of every request
-    /// after it: a start asks for many things one after another, and would
-    /// wait for each. They fail as they would have, so nothing counts as
+    /// first connection that is waited for in vain is the answer of every
+    /// request after it: a start asks for many things one after another, and
+    /// would wait for each. One that is refused at once is not. They fail as they would have, so nothing counts as
     /// asked or as established.
     pub fn starting(&self, starting: bool) {
         *self.start_now() = if starting { Start::Going } else { Start::Over };
@@ -1010,7 +1014,8 @@ impl ApiClient {
     /// It is made within [`ApiConfig::connect_timeout`]. Nothing of the
     /// request was sent when it was not.
     async fn connect(&self, prepared: &Prepared) -> Result<Conn, ApiError> {
-        let end = tokio::time::Instant::now() + self.cfg.connect_timeout;
+        let began = tokio::time::Instant::now();
+        let end = began + self.cfg.connect_timeout;
         let late = |what: &str| {
             self.unreached(ApiError::Transport(format!(
                 "cannot connect: no {what} within {} s",
@@ -1021,7 +1026,14 @@ impl ApiClient {
         let tcp = tokio::time::timeout_at(end, tcp)
             .await
             .map_err(|_| late("connection"))?
-            .map_err(|e| self.unreached(transport("cannot connect", e)))?;
+            .map_err(|e| {
+                let e = transport("cannot connect", e);
+                if began.elapsed() < FAILED_AT_ONCE {
+                    e
+                } else {
+                    self.unreached(e)
+                }
+            })?;
         let _ = tcp.set_nodelay(true);
         // Bytes that the peer does not acknowledge within the deadline of a
         // request that changes something end the connection: the kernel
