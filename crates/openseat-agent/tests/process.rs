@@ -221,11 +221,30 @@ fn the_agents_environ_and_memory_are_unreadable_to_a_process_of_its_user() {
     std::thread::sleep(Duration::from_millis(200));
     let (ok, err) = probe(format!("/proc/{}/environ", sleeper.id()));
     assert!(ok, "the control process is readable to its own user: {err}");
-    let (_, err) = probe(format!("/proc/{}/mem", sleeper.id()));
-    assert!(
-        !err.contains("Permission denied"),
-        "the control process's mem can be opened: {err}"
-    );
+    let (ok, err) = probe(format!("/proc/{}/maps", sleeper.id()));
+    assert!(ok, "the control process's maps can be read: {err}");
+    // Its memory is refused to `cat` where Yama (`ptrace_scope` 1, Ubuntu's
+    // default) lets only an ancestor in. This process is one, of the control
+    // and of the agent alike: run as a user it opens both itself, so that
+    // what refuses the agent's is the agent and not Yama. Root would be let
+    // into anything, so as root there is only `cat`.
+    let yama = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map_or(0, |s| s.trim().parse::<u32>().unwrap());
+    let open_mem = |pid: u32| std::fs::File::open(format!("/proc/{pid}/mem"));
+    if !is_root() && yama < 2 {
+        open_mem(sleeper.id()).expect("the control process's mem can be opened by its parent");
+    } else if is_root() && yama == 0 {
+        let (_, err) = probe(format!("/proc/{}/mem", sleeper.id()));
+        assert!(
+            !err.contains("Permission denied"),
+            "the control process's mem can be opened: {err}"
+        );
+    } else {
+        println!(
+            "no control for mem: ptrace_scope is {yama}, which refuses the probe any process; \
+             the control of maps holds, and a run as a user with ptrace_scope 0 or 1 has both"
+        );
+    }
     let _ = sleeper.kill();
     let _ = sleeper.wait();
     // The agent.
@@ -239,6 +258,14 @@ fn the_agents_environ_and_memory_are_unreadable_to_a_process_of_its_user() {
         !ok && err.contains("Permission denied"),
         "mem is readable: ok={ok} {err}"
     );
+    if !is_root() {
+        let opened = open_mem(run.pid).map(|_| ()).map_err(|e| e.kind());
+        assert_eq!(
+            opened,
+            Err(std::io::ErrorKind::PermissionDenied),
+            "mem can be opened by the agent's parent"
+        );
+    }
     let (ok, err) = probe(format!("/proc/{}/maps", run.pid));
     assert!(
         !ok && err.contains("Permission denied"),
