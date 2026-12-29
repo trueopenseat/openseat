@@ -5,7 +5,7 @@
 
 use super::access::{AccessRule, PrincipalRef};
 use super::backends::BackendState;
-use super::galaxies::PutBounds;
+use super::galaxies::{CreateVolume, PutBounds, PutMount, UpdateVolume};
 use super::hub_socket::AttachedAs;
 use super::integrations::{CreateIntegration, UpdateIntegration};
 use super::roles::{CreateRole, UpdateRole};
@@ -282,6 +282,38 @@ pub enum ReviewChange {
     /// is absent stays. Strong. The only change of its review, which names no
     /// space.
     GalaxyBounds { galaxy: String, bounds: PutBounds },
+    /// A volume of a galaxy is made (`POST /galaxies/{name}/volumes`).
+    /// Strong. The only change of its review, which names no space.
+    VolumeCreate {
+        galaxy: String,
+        volume: CreateVolume,
+    },
+    /// The quota of a volume, or how many may write to it (`PATCH
+    /// /galaxies/{name}/volumes/{volume}`): what is absent stays. Strong. The
+    /// only change of its review, which names no space.
+    VolumeUpdate {
+        galaxy: String,
+        volume: String,
+        update: UpdateVolume,
+    },
+    /// A volume that no space mounts is deleted (`DELETE
+    /// /galaxies/{name}/volumes/{volume}`). Strong. The only change of its
+    /// review, which names no space.
+    VolumeDelete { galaxy: String, volume: String },
+    /// A deleted volume is brought back (`POST
+    /// /galaxies/{name}/volumes/{volume}/restore`). Strong. The only change
+    /// of its review, which names no space.
+    VolumeRestore { galaxy: String, volume: String },
+    /// The space of the review mounts a volume of its galaxy, or mounts it in
+    /// another way (`PUT /galaxies/{name}/volumes/{volume}/mounts/{space}`);
+    /// with `mount` `null` or absent it no longer does (`DELETE`). Strong.
+    /// The only change of its review.
+    VolumeMount {
+        galaxy: String,
+        volume: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mount: Option<PutMount>,
+    },
     /// The space of the review gets another owner. Strong. The only change
     /// of its review.
     SpaceMove { to: SpaceMoveTo },
@@ -329,6 +361,10 @@ impl ReviewChange {
                 | Self::GroupRole { .. }
                 | Self::GalaxyMember { .. }
                 | Self::GalaxyBounds { .. }
+                | Self::VolumeCreate { .. }
+                | Self::VolumeUpdate { .. }
+                | Self::VolumeDelete { .. }
+                | Self::VolumeRestore { .. }
         )
     }
 }
@@ -555,6 +591,41 @@ impl std::fmt::Debug for ReviewChange {
                 .field("galaxy", galaxy)
                 .field("bounds", bounds)
                 .finish(),
+            Self::VolumeCreate { galaxy, volume } => f
+                .debug_struct("VolumeCreate")
+                .field("galaxy", galaxy)
+                .field("volume", volume)
+                .finish(),
+            Self::VolumeUpdate {
+                galaxy,
+                volume,
+                update,
+            } => f
+                .debug_struct("VolumeUpdate")
+                .field("galaxy", galaxy)
+                .field("volume", volume)
+                .field("update", update)
+                .finish(),
+            Self::VolumeDelete { galaxy, volume } => f
+                .debug_struct("VolumeDelete")
+                .field("galaxy", galaxy)
+                .field("volume", volume)
+                .finish(),
+            Self::VolumeRestore { galaxy, volume } => f
+                .debug_struct("VolumeRestore")
+                .field("galaxy", galaxy)
+                .field("volume", volume)
+                .finish(),
+            Self::VolumeMount {
+                galaxy,
+                volume,
+                mount,
+            } => f
+                .debug_struct("VolumeMount")
+                .field("galaxy", galaxy)
+                .field("volume", volume)
+                .field("mount", mount)
+                .finish(),
             Self::SpaceMove { to } => f.debug_struct("SpaceMove").field("to", to).finish(),
         }
     }
@@ -612,6 +683,7 @@ pub enum ObjectKind {
     Node,
     Role,
     Galaxy,
+    Volume,
 }
 
 /// The account, group or other object a review of administration is of, by kind and name.
@@ -642,8 +714,10 @@ pub struct Review {
     /// The code of the error that ended a failed review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// For a failed review: how many changes were made before it stopped,
-    /// and of how many (DB-26 (5)).
+    /// For a failed review: how many changes are known to be made before it
+    /// stopped, and of how many (DB-26 (5)). Absent where the Hub or its
+    /// database stopped in the middle and none is known to be made: there may
+    /// be some.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes_made: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +726,10 @@ pub struct Review {
     /// `GET /changes/{id}`, which say how it ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub change_ids: Vec<ChangeId>,
+    /// For a review that is `done`: what the Hub warned of when it made the
+    /// change, for example that a quota is not in force yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Whether `path` is an address the dashboard may be sent back to: simple
@@ -1058,6 +1136,46 @@ mod tests {
             );
         }
         assert_eq!(serde_json::to_value(ObjectKind::Galaxy).unwrap(), "galaxy");
+    }
+
+    #[test]
+    fn a_change_of_a_volume_has_the_shape_of_its_route() {
+        let read = |body: serde_json::Value| serde_json::from_value::<ReviewChange>(body);
+        let made = read(serde_json::json!({
+            "kind": "volume_create", "galaxy": "analytics",
+            "volume": { "name": "shared", "kind": "process", "quota": 5 }
+        }))
+        .unwrap();
+        assert!(made.is_administration());
+        let mount = serde_json::json!({
+            "kind": "volume_mount", "galaxy": "analytics", "volume": "shared",
+            "mount": { "path": "/mnt/shared", "read_only": true }
+        });
+        let mounted = read(mount.clone()).unwrap();
+        assert!(!mounted.is_administration(), "it is of a space");
+        assert_eq!(serde_json::to_value(&mounted).unwrap(), mount);
+        for none in [
+            serde_json::json!({ "kind": "volume_mount", "galaxy": "a", "volume": "v" }),
+            serde_json::json!({ "kind": "volume_mount", "galaxy": "a", "volume": "v",
+                "mount": null }),
+        ] {
+            let read = read(none).unwrap();
+            assert!(matches!(
+                read,
+                ReviewChange::VolumeMount { mount: None, .. }
+            ));
+        }
+        for refused in [
+            // A forgotten `read_only` lets no space write.
+            serde_json::json!({ "kind": "volume_mount", "galaxy": "a", "volume": "v",
+                "mount": { "path": "/mnt/v" } }),
+            serde_json::json!({ "kind": "volume_update", "galaxy": "a", "volume": "v",
+                "update": { "size": 1 } }),
+            serde_json::json!({ "kind": "volume_delete", "galaxy": "a" }),
+        ] {
+            assert!(read(refused.clone()).is_err(), "{refused}");
+        }
+        assert_eq!(serde_json::to_value(ObjectKind::Volume).unwrap(), "volume");
     }
 
     #[test]
