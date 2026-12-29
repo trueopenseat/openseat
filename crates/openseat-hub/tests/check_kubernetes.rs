@@ -50,6 +50,51 @@ use std::time::Duration;
 
 const NAMESPACE: &str = "openseat-content";
 
+/// A directory of a test, not under `/tmp`: the probe pods mount their own
+/// `/tmp`, and a data directory beneath it cannot be planned into them, so
+/// the check would end before what the test is about.
+///
+/// The first place that is writable: the temporary directory unless it is
+/// `/tmp`, the target directory's, `/var/tmp`. Never the worktree: a killed
+/// run would leave files in it.
+fn scratch() -> tempfile::TempDir {
+    [
+        std::env::temp_dir(),
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        std::path::PathBuf::from("/var/tmp"),
+    ]
+    .into_iter()
+    .filter(|base| !base.starts_with("/tmp"))
+    .find_map(|base| tempfile::tempdir_in(base).ok())
+    .expect("a writable directory outside /tmp")
+}
+
+/// Runs the test `name` in a process of its own, for a test that takes
+/// `hub.lock` as a command does: the gate of that lock is the whole
+/// process's (`openseat_types::fence::install`), and with it shut or lost
+/// every other test of this program that runs at that moment is refused its
+/// writes, or opens it again for this one. `false` in that process: the
+/// test goes on there.
+fn ran_in_a_process_of_its_own(name: &str) -> bool {
+    const ALONE: &str = "OPENSEAT_TEST_IN_ITS_OWN_PROCESS";
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "the test did not run: {said}");
+    true
+}
+
 fn config(dir: &Path) -> HubConfig {
     HubConfig::parse(&format!(
         "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
@@ -274,7 +319,7 @@ fn tree_after(dir: &Path, config: &HubConfig) -> Vec<(std::path::PathBuf, usize,
 /// are as before, byte for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_rule_is_named_and_the_check_fails_and_stores_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = config(dir.path());
     database(&config).await;
     let before = tree(dir.path());
@@ -629,7 +674,7 @@ const OUTSIDE: &str = "the Hub outside the cluster";
 /// `check` as the command runs it, on a Hub outside the cluster of the
 /// stand-in.
 async fn checked_outside(outside: Outside, life: Duration) -> (String, bool, Api) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let name_service = outside.name_service;
     let (authority, api) = outside_cluster(outside).await;
     let config = outside_config(dir.path(), &authority, &api, life, name_service);
@@ -646,7 +691,7 @@ const MONTH: Duration = Duration::from_secs(30 * 86_400);
 /// no probe pod's agent was reached through it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn check_from_outside_names_the_way_to_the_agents() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let (authority, api) = outside_cluster(Outside::default()).await;
     let mut config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
@@ -771,7 +816,7 @@ async fn check_from_outside_names_the_account_the_token_s_life_and_the_clock() {
 async fn check_from_outside_by_a_kubeconfig_names_the_context_the_server_and_the_credential() {
     use base64::Engine as _;
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let (authority, api) = outside_cluster(Outside::default()).await;
     let keys = dir.path().join("keys");
     std::fs::create_dir_all(&keys).unwrap();
@@ -970,7 +1015,7 @@ async fn check_from_outside_fails_another_account_and_an_administrator() {
 /// token file of the keys directory is named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_api_server_no_outside_path_runs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = config(dir.path());
     assert!(!config.kubernetes_outside());
     assert!(
@@ -1065,7 +1110,7 @@ async fn check_from_outside_warns_of_a_token_near_its_end() {
 /// checked connection with the token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backend_sweep_reaches_the_cluster_from_outside() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let (authority, api) = outside_cluster(Outside::default()).await;
     let config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
@@ -1100,9 +1145,14 @@ async fn backend_sweep_reaches_the_cluster_from_outside() {
 /// while another Hub holds it. `--list` only reads and takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_offline_sweep_that_changes_things_is_refused_while_another_hub_holds_hub_lock() {
+    if ran_in_a_process_of_its_own(
+        "an_offline_sweep_that_changes_things_is_refused_while_another_hub_holds_hub_lock",
+    ) {
+        return;
+    }
     use openseat_hub::hub_lock::{HubLock, Mode, Scope};
     use openseat_hub::remote_sweep::{Unknown, sweep_offline};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let (authority, api) = outside_cluster(Outside::default()).await;
     let config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
@@ -1148,8 +1198,13 @@ async fn an_offline_sweep_that_changes_things_is_refused_while_another_hub_holds
 /// `--stop-unknown` sends no delete and a `--leave-unknown` writes no word.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_offline_sweep_sends_no_delete_while_the_gate_of_hub_lock_is_shut() {
+    if ran_in_a_process_of_its_own(
+        "an_offline_sweep_sends_no_delete_while_the_gate_of_hub_lock_is_shut",
+    ) {
+        return;
+    }
     use openseat_hub::remote_sweep::{Unknown, allowed_file, sweep_offline_with};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let (authority, server) = kube_api::tls_pair();
     let base = chart_script(|_| false, Some(chart_labels()));
     let pod: Value = serde_json::from_str(include_str!(
@@ -1203,7 +1258,7 @@ async fn an_offline_sweep_sends_no_delete_while_the_gate_of_hub_lock_is_shut() {
 /// probed, fails, and still stores nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn where_no_probe_pod_can_be_made_the_check_says_so_and_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = config(dir.path());
     database(&config).await;
     let before = tree(dir.path());
@@ -1271,7 +1326,7 @@ fn programs() -> &'static Path {
     use std::os::unix::fs::PermissionsExt;
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch();
         for (name, says) in [("python3", "3.13.1"), ("uv", "uv 0.9.0")] {
             let path = dir.path().join(name);
             std::fs::write(&path, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
@@ -1389,7 +1444,7 @@ fn probe_pods(scripted: &Scripted) -> usize {
 /// directories is as before, byte for byte, with no claim left in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sound_kubernetes_entry_is_ready_and_check_succeeds_and_stores_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = sound_config(dir.path(), "");
     database(&config).await;
     let before = tree(dir.path());
@@ -1460,7 +1515,7 @@ async fn a_sound_kubernetes_entry_is_ready_and_check_succeeds_and_stores_nothing
 /// sound, so the label alone makes the check fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_namespace_labelled_for_injection_is_named() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = sound_config(dir.path(), "");
     database(&config).await;
     let mut world = sound_world(&config);
@@ -1488,7 +1543,7 @@ async fn a_namespace_labelled_for_injection_is_named() {
 /// read as "ready" either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn check_fails_where_a_start_would_be_refused_whatever_require_names() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = sound_config(dir.path(), "");
     database(&config).await;
     let mut world = sound_world(&config);
@@ -1513,7 +1568,7 @@ async fn check_fails_where_a_start_would_be_refused_whatever_require_names() {
         "{text}"
     );
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = sound_config(dir.path(), "require = []\n");
     database(&config).await;
     let mut world = sound_world(&config);
@@ -1586,7 +1641,7 @@ impl Facts for Lost {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn where_the_api_is_lost_part_way_the_check_fails() {
     // How many dry runs a whole check makes on this cluster.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = sound_config(dir.path(), "");
     database(&config).await;
     let whole = Scripted::new(sound_world(&config));
@@ -1595,7 +1650,7 @@ async fn where_the_api_is_lost_part_way_the_check_fails() {
     let dry_runs = whole.world().dry_runs;
     assert!(dry_runs > 20, "{dry_runs}");
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = sound_config(dir.path(), "");
     database(&config).await;
     let before = tree(dir.path());
@@ -1647,7 +1702,7 @@ async fn where_the_api_is_lost_part_way_the_check_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn check_probes_a_kubernetes_entry_whatever_the_hub_recorded() {
     use openseat_store::repo::BackendRepo as _;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = sound_config(dir.path(), "");
     let path = database(&config).await;
     let scripted = Scripted::new(sound_world(&config));
@@ -1732,7 +1787,7 @@ async fn check_probes_a_kubernetes_entry_whatever_the_hub_recorded() {
 /// counts it, and it makes no database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_a_database_the_entry_is_not_examined_and_none_is_made() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = config(dir.path());
     let api = cluster(|_| false, None).await;
     let (text, ok) = openseat_hub::check::report_with_cluster(&config, reached(&api)).await;
@@ -1770,7 +1825,7 @@ fn test_config(dir: &Path) -> HubConfig {
 }
 
 async fn said_of(report: KindReport, attempts: Vec<ProbeCheck>) -> (String, bool) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let config = test_config(dir.path());
     let fake = FakeBackend::new();
     fake.set_check_report(report, Some(attempts));
@@ -1872,20 +1927,7 @@ async fn what_the_kind_sets_aside_is_not_counted_as_not_attempted() {
 /// policies by name, and no write to the floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn check_from_outside_shows_the_fence_at_the_api() {
-    // Not under /tmp: the probe pods mount their own /tmp, and a data
-    // directory beneath it cannot be planned into them.
-    // The first place that is writable: the temporary directory unless it
-    // is `/tmp`, the target directory's, `/var/tmp`. Never the worktree: a
-    // killed run would leave files in it.
-    let dir = [
-        std::env::temp_dir(),
-        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
-        std::path::PathBuf::from("/var/tmp"),
-    ]
-    .into_iter()
-    .filter(|base| !base.starts_with("/tmp"))
-    .find_map(|base| tempfile::tempdir_in(base).ok())
-    .expect("a writable directory outside /tmp");
+    let dir = scratch();
     let floor = 1_700_000_000_000_i64;
     let (authority, api) = outside_cluster(Outside {
         floor: Some(floor),
@@ -1961,7 +2003,7 @@ const FENCE: &str = "the fence at the API (several Hubs, a stale copy of the sta
 /// section at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn check_from_outside_fails_an_unreadable_floor_and_skips_the_fence_without_one() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let (authority, api) = outside_cluster(Outside::default()).await;
     let mut config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
