@@ -46,6 +46,9 @@ pub const REVIEW_ROUTE: &str = "/auth/review/{id}";
 /// review.
 pub const PROVE_ROUTE: &str = "/auth/review/{id}/prove";
 
+/// Said where nobody knows whether a change was made.
+const LOOK_FIRST: &str = "Look at what was made before you prepare it again.";
+
 /// What the page of a strong review sends.
 #[derive(Deserialize, Default)]
 pub struct DecideForm {
@@ -163,6 +166,7 @@ fn object_word(kind: openseat_types::api::reviews::ObjectKind) -> &'static str {
         openseat_types::api::reviews::ObjectKind::Node => "node",
         openseat_types::api::reviews::ObjectKind::Role => "role",
         openseat_types::api::reviews::ObjectKind::Galaxy => "galaxy",
+        openseat_types::api::reviews::ObjectKind::Volume => "volume",
     }
 }
 
@@ -210,13 +214,23 @@ pub async fn show(
         let counts = failure(&row)
             .and_then(|(_, made, total)| Some((made?, total?)))
             .map(|(made, total)| {
-                format!(" {made} of the {total} lines above were made before it stopped.")
+                let known = if reviews::is_unknown(&row) {
+                    format!("At least {made}")
+                } else {
+                    made.to_string()
+                };
+                format!(" {known} of the {total} lines above were made before it stopped.")
             })
             .unwrap_or_default();
-        // A review of an account or a group has no space and no secret.
-        let administration = named_thing(&row) != "space";
+        // A review of an account or a group has no space and no secret. Its
+        // changes are gone once it ended; the row still names no space.
+        let administration = row.space_id == reviews::no_space();
+        let unknown = reviews::is_unknown(&row);
         let note = match &row.outcome {
-            Some(done) if done == "done" && administration => {
+            Some(outcome) if let Some(Some(warned)) = reviews::made(outcome) => {
+                format!("This review was agreed to and its changes were made in the Hub. {warned}")
+            }
+            Some(outcome) if reviews::made(outcome).is_some() && administration => {
                 "This review was agreed to and its changes were made in the Hub. A one-time \
                  password, if it made one, was shown once and is not kept."
                     .to_owned()
@@ -228,23 +242,32 @@ pub async fn show(
                     [id] => format!(" (change {id})"),
                     ids => format!(" (changes {})", ids.join(", ")),
                 };
+                let shows = if administration {
+                    "The pages of the spaces it reaches show how it ends."
+                } else {
+                    "The space's page shows how it ends."
+                };
                 format!(
                     "This review was agreed to. The Hub took its changes and is making \
-                     them{which}: one that replaces the instances can still fail. The space's \
-                     page shows how it ends."
+                     them{which}: one that replaces the instances can still fail. {shows}"
                 )
             }
-            Some(done) if done == "done" => {
+            Some(outcome) if reviews::made(outcome).is_some() => {
                 "This review was agreed to and its changes were made in the Hub. A secret's new \
                  value reaches an instance as the deployer replaces it."
                     .to_owned()
             }
+            Some(_) if unknown => format!(
+                "This review was agreed to, but the Hub or its database stopped while its changes \
+                 were made.{counts} {LOOK_FIRST}"
+            ),
             Some(_) => format!(
                 "This review was agreed to, and a change was refused. Nothing more is done.{counts}"
             ),
-            None => "This review was agreed to and its changes are being made. If this stays, \
-                     the Hub stopped before it ended; prepare the change again."
-                .to_owned(),
+            None => format!(
+                "This review was agreed to and its changes are being made. If this stays, the \
+                 Hub stopped before it ended. {LOOK_FIRST}"
+            ),
         };
         let note = note.as_str();
         return plain(
@@ -448,6 +471,10 @@ pub async fn decide(
         Ok(Err(e)) => return plain(&app, &ctx, status_of(e.code), Note::Error(&e.message), ""),
         Err(e) => {
             tracing::error!(error = %e, "the changes of a review stopped");
+            let outcome = ErrorCode::DeployInterrupted.as_str();
+            if let Err(e) = app.store.finish_review(&id, outcome, app.now()).await {
+                tracing::warn!(error = %e, "a review's outcome could not be recorded");
+            }
             let e = Error::new(
                 ErrorCode::DeployInterrupted,
                 "The Hub stopped while it made these changes. Look at what was made before you \
@@ -500,6 +527,17 @@ pub async fn decide(
             &format!(
                 "<p>{}</p>{}",
                 escape(&ownerless_words(&left)),
+                back_link(&app, &row, "Back to the dashboard")
+            ),
+        ),
+        Ok(reviews::Done::Warned(warnings)) => plain(
+            &app,
+            &ctx,
+            StatusCode::OK,
+            Note::Info("The changes were made."),
+            &format!(
+                "<p>{}</p>{}",
+                escape(&warnings.join(" ")),
                 back_link(&app, &row, "Back to the dashboard")
             ),
         ),

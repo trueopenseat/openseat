@@ -7,9 +7,10 @@
 //! §3: that is what `galaxy.open` gives).
 
 use super::changes::change_out;
+use super::reviews::another_object;
 use super::route_table::MEASURE_NOW;
 use super::route_table::check::{Granted, GrantedGalaxy};
-use super::{ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, ok};
+use super::{ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -26,6 +27,7 @@ use openseat_types::id::{GalaxyId, SpaceId, SpaceName, VolumeId};
 use openseat_types::permissions::Perm;
 use openseat_types::spec::check_mount_target;
 use openseat_types::{Error, ErrorCode};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,6 +102,68 @@ impl Drop for Place {
     }
 }
 
+/// What a review noted of a volume, for the handler to compare with what it
+/// reads; the routes note nothing. The mounts of a volume do not move its
+/// revision, so they are noted beside it.
+#[derive(Debug)]
+pub(super) struct NotedVolume<'a> {
+    /// The ids of the galaxy and of the volume.
+    pub galaxy: &'a str,
+    pub volume: &'a str,
+    pub mounts: &'a [NotedMount],
+    /// When the files of a deleted volume are to be removed.
+    pub delete_after: Option<i64>,
+    /// The revision of the volume, where the handler takes none.
+    pub revision: Option<i64>,
+    /// The revision of the space of a mount.
+    pub space_revision: Option<i64>,
+}
+
+/// A mount of a volume, as a review noted it: the id of the space, the path
+/// and whether the space only reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotedMount {
+    pub space: String,
+    pub path: String,
+    pub read_only: bool,
+}
+
+/// The mounts of the volume, by the ids of the spaces.
+pub(super) async fn noted_mounts(app: &App, volume: VolumeId) -> Result<Vec<NotedMount>, Error> {
+    let mounts = app.store.mounts_of_volume(volume).await?;
+    let noted = mounts.into_iter().map(|mount| NotedMount {
+        space: mount.space_id.to_string(),
+        path: mount.path,
+        read_only: mount.read_only,
+    });
+    let mut noted: Vec<_> = noted.collect();
+    noted.sort_by(|a, b| a.space.cmp(&b.space));
+    Ok(noted)
+}
+
+/// Refuses a volume that is another one, or stands otherwise, than the review
+/// noted.
+async fn as_noted(
+    app: &App,
+    noted: Option<&NotedVolume<'_>>,
+    volume: &model::Volume,
+) -> ApiResult<()> {
+    let Some(noted) = noted else {
+        return Ok(());
+    };
+    if noted.galaxy != volume.galaxy_id.to_string()
+        || noted.volume != volume.id.to_string()
+        || noted
+            .delete_after
+            .is_some_and(|at| volume.delete_after != Some(at))
+        || noted.revision.is_some_and(|at| at != volume.revision)
+        || noted.mounts != noted_mounts(app, volume.id).await?
+    {
+        return Err(another_object().into());
+    }
+    Ok(())
+}
+
 fn by(caller: &Caller) -> By {
     By {
         user: caller.user_id(),
@@ -135,7 +199,7 @@ pub(super) fn without_paths(text: &str) -> Option<String> {
 /// What a backend says of its volumes, for this caller: where the host keeps
 /// them is for who may read the status of the server. Everybody else is told
 /// who can say more, and the log has the whole text.
-fn said_to(caller: &Caller, text: String) -> String {
+pub(super) fn said_to(caller: &Caller, text: String) -> String {
     let Some(shown) = without_paths(&text) else {
         return text;
     };
@@ -147,7 +211,7 @@ fn said_to(caller: &Caller, text: String) -> String {
 }
 
 /// An error of the deployer, as this caller is told it.
-fn told(caller: &Caller) -> impl FnOnce(Error) -> Error {
+pub(super) fn told(caller: &Caller) -> impl FnOnce(Error) -> Error {
     move |mut error| {
         error.message = said_to(caller, error.message);
         error
@@ -156,7 +220,7 @@ fn told(caller: &Caller) -> impl FnOnce(Error) -> Error {
 
 /// The refusal of a mount, as this caller is told it. It may name where the
 /// space mounts its volumes, which the caller knows, and no other path.
-async fn mount_refused(
+pub(super) async fn mount_refused(
     app: &App,
     caller: &Caller,
     space: SpaceId,
@@ -189,7 +253,11 @@ async fn mount_refused(
 
 /// The volume with this name in the galaxy. A text that is no volume's name
 /// has the answer of a name that no volume has.
-async fn volume_named(app: &App, galaxy: GalaxyId, name: &str) -> ApiResult<model::Volume> {
+pub(super) async fn volume_named(
+    app: &App,
+    galaxy: GalaxyId,
+    name: &str,
+) -> ApiResult<model::Volume> {
     let found = match name.parse::<VolumeName>() {
         Ok(name) => app.store.volume_by_name(galaxy, name.as_str()).await?,
         Err(_) => None,
@@ -278,6 +346,22 @@ async fn changed(app: &App, volume: model::Volume, warnings: Vec<String>) -> Api
     Ok(shown)
 }
 
+/// The answer to a change that was made, for the route or, with `noted`, for
+/// a review: that has no use for the volume, and a volume that cannot be read
+/// afterwards is no refusal of the change.
+async fn answered(
+    app: &App,
+    volume: model::Volume,
+    warnings: Vec<String>,
+    noted: bool,
+    how: fn(&Volume) -> Response,
+) -> ApiResult<Response> {
+    if noted {
+        return Ok(ok(&serde_json::json!({ "warnings": warnings })));
+    }
+    Ok(how(&changed(app, volume, warnings).await?))
+}
+
 pub async fn list(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -349,7 +433,21 @@ pub async fn create(
     Path(name): Path<String>,
     Json(body): Json<CreateVolume>,
 ) -> ApiResult<Response> {
-    let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &name).await?;
+    create_noting(&app, &caller, &name, body, None).await
+}
+
+/// [`create`], in the galaxy of this id only.
+pub(super) async fn create_noting(
+    app: &Arc<App>,
+    caller: &Caller,
+    name: &str,
+    body: CreateVolume,
+    noted: Option<&str>,
+) -> ApiResult<Response> {
+    let GrantedGalaxy { galaxy, .. } = caller.galaxy(app, name).await?;
+    if noted.is_some_and(|id| id != galaxy.id.to_string()) {
+        return Err(another_object().into());
+    }
     app.auth.require_galaxies_everywhere(&caller.p).await?;
     let new = NewVolume {
         galaxy: galaxy.id,
@@ -359,9 +457,9 @@ pub async fn create(
         quota: body.quota,
         shared_writers: body.shared_writers,
     };
-    let made = app.deployer.create_volume(new, by(&caller)).await;
-    let made = made.map_err(told(&caller))?;
-    Ok(created(&changed(&app, made, Vec::new()).await?))
+    let made = app.deployer.create_volume(new, by(caller)).await;
+    let made = made.map_err(told(caller))?;
+    answered(app, made, Vec::new(), noted.is_some(), created).await
 }
 
 pub async fn update(
@@ -371,8 +469,21 @@ pub async fn update(
     IfMatch(revision): IfMatch,
     Json(body): Json<UpdateVolume>,
 ) -> ApiResult<Response> {
-    let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &name).await?;
-    let volume = volume_named(&app, galaxy.id, &volume).await?;
+    update_noting(&app, &caller, (&name, &volume), revision, body, None).await
+}
+
+/// [`update`], on the volume as a review noted it.
+pub(super) async fn update_noting(
+    app: &Arc<App>,
+    caller: &Caller,
+    (name, volume): (&str, &str),
+    revision: i64,
+    body: UpdateVolume,
+    noted: Option<&NotedVolume<'_>>,
+) -> ApiResult<Response> {
+    let GrantedGalaxy { galaxy, .. } = caller.galaxy(app, name).await?;
+    let volume = volume_named(app, galaxy.id, volume).await?;
+    as_noted(app, noted, &volume).await?;
     if body == UpdateVolume::default() {
         return Err(invalid(
             "The request changes nothing: give `quota`, `shared_writers` or both.",
@@ -384,11 +495,11 @@ pub async fn update(
     };
     let (volume, warnings) = app
         .deployer
-        .resize_volume(volume.id, revision, change, by(&caller))
+        .resize_volume(volume.id, revision, change, by(caller))
         .await
-        .map_err(told(&caller))?;
-    let warnings = warnings.into_iter().map(|w| said_to(&caller, w)).collect();
-    Ok(ok(&changed(&app, volume, warnings).await?))
+        .map_err(told(caller))?;
+    let warnings = warnings.into_iter().map(|w| said_to(caller, w)).collect();
+    answered(app, volume, warnings, noted.is_some(), ok).await
 }
 
 pub async fn delete(
@@ -397,14 +508,26 @@ pub async fn delete(
     Path((name, volume)): Path<(String, String)>,
     IfMatch(revision): IfMatch,
 ) -> ApiResult<Response> {
-    let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &name).await?;
-    let volume = volume_named(&app, galaxy.id, &volume).await?;
+    delete_noting(&app, &caller, (&name, &volume), revision, None).await
+}
+
+/// [`delete`], of the volume as a review noted it.
+pub(super) async fn delete_noting(
+    app: &Arc<App>,
+    caller: &Caller,
+    (name, volume): (&str, &str),
+    revision: i64,
+    noted: Option<&NotedVolume<'_>>,
+) -> ApiResult<Response> {
+    let GrantedGalaxy { galaxy, .. } = caller.galaxy(app, name).await?;
+    let volume = volume_named(app, galaxy.id, volume).await?;
+    as_noted(app, noted, &volume).await?;
     let deleted = app
         .deployer
-        .delete_volume(volume.id, revision, by(&caller))
+        .delete_volume(volume.id, revision, by(caller))
         .await
-        .map_err(told(&caller))?;
-    Ok(ok(&changed(&app, deleted, Vec::new()).await?))
+        .map_err(told(caller))?;
+    answered(app, deleted, Vec::new(), noted.is_some(), ok).await
 }
 
 pub async fn restore(
@@ -413,14 +536,26 @@ pub async fn restore(
     Path((name, volume)): Path<(String, String)>,
     Json(NoFields {}): Json<NoFields>,
 ) -> ApiResult<Response> {
-    let GrantedGalaxy { galaxy, .. } = caller.any_galaxy(&app, &name).await?;
-    let volume = volume_named(&app, galaxy.id, &volume).await?;
+    restore_noting(&app, &caller, (&name, &volume), None).await
+}
+
+/// [`restore`], of the volume as a review noted it. The route takes no
+/// revision: the review notes the deletion by the time it ends the files.
+pub(super) async fn restore_noting(
+    app: &Arc<App>,
+    caller: &Caller,
+    (name, volume): (&str, &str),
+    noted: Option<&NotedVolume<'_>>,
+) -> ApiResult<Response> {
+    let GrantedGalaxy { galaxy, .. } = caller.any_galaxy(app, name).await?;
+    let volume = volume_named(app, galaxy.id, volume).await?;
+    as_noted(app, noted, &volume).await?;
     let restored = app
         .deployer
-        .restore_volume(volume.id, volume.revision, by(&caller))
+        .restore_volume(volume.id, volume.revision, by(caller))
         .await
-        .map_err(told(&caller))?;
-    Ok(ok(&changed(&app, restored, Vec::new()).await?))
+        .map_err(told(caller))?;
+    answered(app, restored, Vec::new(), noted.is_some(), ok).await
 }
 
 /// The answer to a change of a mount: the change that replaces the instances
@@ -431,8 +566,12 @@ async fn mounted(
     space: &model::Space,
     change: Option<model::Change>,
     warnings: Vec<String>,
+    noted: bool,
 ) -> ApiResult<Response> {
     let Some(change) = change else {
+        if noted {
+            return Ok(no_content());
+        }
         // As it is now; one that went meanwhile is answered as it was.
         let now = app.store.volume(volume.id).await?;
         let now = now.unwrap_or_else(|| volume.clone());
@@ -469,30 +608,44 @@ pub async fn put_mount(
     Path((name, volume, space)): Path<(String, String, String)>,
     Json(body): Json<PutMount>,
 ) -> ApiResult<Response> {
+    put_mount_noting(&app, &caller, (&name, &volume, &space), body, None).await
+}
+
+/// [`put_mount`], of the volume and the space as a review noted them.
+pub(super) async fn put_mount_noting(
+    app: &Arc<App>,
+    caller: &Caller,
+    (name, volume, space): (&str, &str, &str),
+    body: PutMount,
+    noted: Option<&NotedVolume<'_>>,
+) -> ApiResult<Response> {
     let (GrantedGalaxy { galaxy, .. }, Granted { space, .. }) =
-        caller.galaxy_space(&app, &name, &space).await?;
+        caller.galaxy_space(app, name, space).await?;
     app.auth.require_galaxies_everywhere(&caller.p).await?;
-    let volume = volume_named(&app, galaxy.id, &volume).await?;
+    let volume = volume_named(app, galaxy.id, volume).await?;
+    as_noted(app, noted, &volume).await?;
     // The revision of the space that the caller was checked against: one that
     // left the galaxy since, or whose access changed, is refused.
     let mount = NewMount {
         volume: volume.id,
         space: space.id,
-        revision: space.revision,
+        revision: noted
+            .and_then(|noted| noted.space_revision)
+            .unwrap_or(space.revision),
         path: body.path.clone(),
         read_only: body.read_only,
     };
-    let (deployer, by) = (app.deployer.clone(), by(&caller));
-    let done = whole(&app, &space, async move { deployer.mount(mount, by).await }).await;
+    let (deployer, by) = (app.deployer.clone(), by(caller));
+    let done = whole(app, &space, async move { deployer.mount(mount, by).await }).await;
     let (change, warnings) = match done {
         Ok(done) => done,
         Err(e) => {
-            return Err(mount_refused(&app, &caller, space.id, &body.path, e)
+            return Err(mount_refused(app, caller, space.id, &body.path, e)
                 .await
                 .into());
         }
     };
-    mounted(&app, &volume, &space, change, warnings).await
+    mounted(app, &volume, &space, change, warnings, noted.is_some()).await
 }
 
 pub async fn delete_mount(
@@ -500,16 +653,29 @@ pub async fn delete_mount(
     caller: Caller,
     Path((name, volume, space)): Path<(String, String, String)>,
 ) -> ApiResult<Response> {
+    delete_mount_noting(&app, &caller, (&name, &volume, &space), None).await
+}
+
+/// [`delete_mount`], of the volume and the space as a review noted them.
+pub(super) async fn delete_mount_noting(
+    app: &Arc<App>,
+    caller: &Caller,
+    (name, volume, space): (&str, &str, &str),
+    noted: Option<&NotedVolume<'_>>,
+) -> ApiResult<Response> {
     let (GrantedGalaxy { galaxy, .. }, Granted { space, .. }) =
-        caller.galaxy_space(&app, &name, &space).await?;
-    let volume = volume_named(&app, galaxy.id, &volume).await?;
-    let (deployer, by) = (app.deployer.clone(), by(&caller));
-    let (of, at, revision) = (volume.id, space.id, space.revision);
-    let done = whole(&app, &space, async move {
+        caller.galaxy_space(app, name, space).await?;
+    let volume = volume_named(app, galaxy.id, volume).await?;
+    as_noted(app, noted, &volume).await?;
+    let (deployer, by) = (app.deployer.clone(), by(caller));
+    let revision = noted.and_then(|noted| noted.space_revision);
+    let (of, at) = (volume.id, space.id);
+    let revision = revision.unwrap_or(space.revision);
+    let done = whole(app, &space, async move {
         deployer.unmount(of, at, revision, by).await
     });
-    let change = done.await.map_err(told(&caller))?;
-    mounted(&app, &volume, &space, change, Vec::new()).await
+    let change = done.await.map_err(told(caller))?;
+    mounted(app, &volume, &space, change, Vec::new(), noted.is_some()).await
 }
 
 #[cfg(test)]

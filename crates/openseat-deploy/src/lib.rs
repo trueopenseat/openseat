@@ -79,7 +79,7 @@ pub use uploaded::{Asked, BinaryMay, MayDeployBinary, allow_binaries};
 #[doc(hidden)]
 pub use util::set_end_reread_wait;
 pub use variants::variant_values_hold;
-pub use volumes::{By, NewMount, NewVolume, VolumeChange, VolumesReport};
+pub use volumes::{By, KeptVolume, NewMount, NewVolume, VolumeChange, VolumesReport};
 
 use openseat_content::Registry;
 use openseat_dispatch::{Clock, Dispatcher, WantedSpec};
