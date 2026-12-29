@@ -368,10 +368,9 @@ fn a_hub_outside_the_cluster_on_sqlite_starts_whatever_pod_variables_it_has() {
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     let account_token = dir.path().join("account-token");
     std::fs::write(&account_token, "not a token").unwrap();
-    // An API that refuses the connection at once. The start asks the API one
-    // request after another and waits out each (30 s, or 10 s for a change)
-    // before the Hub answers, so with an address whose packets are dropped
-    // it takes minutes, which is not what this test is about.
+    // An API that refuses the connection at once: how long a start waits
+    // for one that drops packets is not what this test is about (it is in
+    // `check_kubernetes`).
     std::fs::write(
         &config,
         format!(

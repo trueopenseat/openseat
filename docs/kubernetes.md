@@ -1041,6 +1041,19 @@ probe's class as one it does not have (`RuntimeClass ... not found`),
 which it does with or without the rule. `openseat-hub check` lists such
 an attempt as not made.
 
+**An API that cannot be reached at the start.** A new connection to the API
+has 5 seconds, its TLS handshake included; a request on a connection that is
+made keeps its own time (30 seconds, 10 for a change), and a credential
+plug-in's run counts in neither. The Hub asks before it serves, and the first
+connection that cannot be made ends what this start asks of that backend's
+API: the Hub answers after one such wait and not after one for each question.
+Nothing counts as established by that. The backend's protections are pending,
+its deployments are refused with `isolation.protection_missing`, and the Hub
+asks again by itself once it serves. A Hub that must settle the epoch floor
+before it may start ([the fence at the
+API](#several-hubs-outside-the-cluster-the-fence-at-the-api)) is still
+refused.
+
 **Probe pods.** With the rules in force the Hub makes five pods of the
 kind `check` (the label `openseat.io/kind: check`): two shaped as
 instances, one without and one with the network; two as builds, at once,
@@ -2409,9 +2422,10 @@ server's lease time, and another Hub may then take it. So:
   step). It is asked of:
   - every create, delete and other change asked of the cluster's API, each
     with a **10 s** deadline cut further to end inside the window (reads
-    keep their 30 s; a dry run and a review change nothing and are not
-    gated), made by this Hub's own client or by the machine of the
-    backend, **the probe and check pods included**;
+    keep their 30 s, and a new connection has 5 s of either; a dry run and
+    a review change nothing and are not gated), made by this Hub's own
+    client or by the machine of the backend, **the probe and check pods
+    included**;
   - the requests to an agent that change its pod (`env`, `stop`, `finish`,
     the authority it trusts) and the `hello` of a connection, which raises
     the agent's highest epoch: each is asked of the gate right before its

@@ -3632,3 +3632,85 @@ fn a_hub_outside_takes_the_name_service_from_its_entry_and_not_from_the_hosts_re
         name_server(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
     );
 }
+
+/// The scripted cluster behind a real client of the API: its version and
+/// its dry runs are answered only where the API is reached.
+struct Behind(Scripted, Arc<openseat_exec::kubernetes::ApiClient>);
+
+impl Facts for Behind {
+    fn version(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { self.1.version().await.map_err(|e| e.to_string()) })
+    }
+    fn good_pod(&self, uid: u32) -> Result<Value, String> {
+        self.0.good_pod(uid)
+    }
+    fn dry_run<'a>(&'a self, pod: &'a Value) -> BoxFuture<'a, DryRun> {
+        Box::pin(async move {
+            match self.1.version().await {
+                Ok(_) => self.0.dry_run(pod).await,
+                Err(e) => DryRun::Unknown(e.to_string()),
+            }
+        })
+    }
+    fn network_policies(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        self.0.network_policies()
+    }
+    fn name_service(&self) -> Option<SocketAddr> {
+        self.0.name_service()
+    }
+    fn api_server(&self) -> Option<SocketAddr> {
+        self.0.api_server()
+    }
+    fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
+        self.0.reaches(target)
+    }
+}
+
+/// A Hub that starts while the API drops its packets waits for one
+/// connection, and has established nothing: no protection, and no content
+/// starts. Its start over and the API back, the next establishment, which
+/// the Hub makes by itself, establishes every protection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_api_not_reached_at_the_start_establishes_nothing_until_it_is_back() {
+    use openseat_exec::kubernetes::{ApiClient, ApiConfig};
+    let api = kube_api::Api::plain(|_, _| {
+        kube_api::Reply::Json(200, json!({"gitVersion": "v1.37.0"}).to_string())
+    })
+    .await;
+    let hole = kube_api::Hole::new();
+    let client = Arc::new(ApiClient::new(ApiConfig {
+        connect_timeout: Duration::from_secs(1),
+        ..ApiConfig::plain("127.0.0.1", hole.addr.port(), "openseat-content")
+    }));
+    let scripted = Scripted::new(World::sound());
+    let examiner = Examiner::new(
+        Arc::new(Behind(scripted.clone(), client.clone())),
+        Arc::new(scripted.clone()),
+        &kube::settings(),
+        SPACE_UIDS,
+        scripted.claims(),
+        Vec::new(),
+    );
+    client.starting(true);
+    let began = std::time::Instant::now();
+    examiner.protect.establish(NO_IDS).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(2), "one wait: {took:?}");
+    for one in examiner.protect.protections() {
+        assert!(
+            !matches!(one.instances, Established::Tested),
+            "{one:?} counts as established"
+        );
+    }
+    assert!(examiner.protect.refusal().is_some());
+
+    let way = hole.open_to(api.addr).await;
+    client.starting(false);
+    examiner.protect.establish(NO_IDS).await;
+    assert!(
+        examiner.protect.refusal().is_none(),
+        "{:?}",
+        examiner.protect.refusal()
+    );
+    way.abort();
+}

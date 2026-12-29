@@ -369,6 +369,17 @@ impl PodSeen {
     }
 }
 
+/// A start of the Hub ([`SweepGates::starting`]): over when dropped.
+pub struct HubStart(Vec<Arc<Shared>>);
+
+impl Drop for HubStart {
+    fn drop(&mut self) {
+        for sh in &self.0 {
+            sh.cluster.starting(false);
+        }
+    }
+}
+
 impl std::fmt::Debug for SweepGates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SweepGates").finish_non_exhaustive()
@@ -387,6 +398,19 @@ impl SweepGates {
                 Some(Arc::clone(&remote.sh)),
             ),
         );
+    }
+
+    /// The Hub starts, for as long as the answer lives: see
+    /// [`Cluster::starting`].
+    pub fn starting(&self) -> HubStart {
+        let all: Vec<Arc<Shared>> = lock(&self.0)
+            .values()
+            .filter_map(|(_, _, _, sh)| sh.clone())
+            .collect();
+        for sh in &all {
+            sh.cluster.starting(true);
+        }
+        HubStart(all)
     }
 
     /// Computes the epoch of every backend with the fence at the API on,
@@ -656,6 +680,9 @@ impl Cluster for Halting {
             Some(e) => Box::pin(async move { Err(e) }),
             None => Box::pin(async move { self.watch(self.inner.delete(name, uid).await) }),
         }
+    }
+    fn starting(&self, starting: bool) {
+        self.inner.starting(starting);
     }
     fn epoch_known(&self, epoch: i64) {
         self.inner.epoch_known(epoch);

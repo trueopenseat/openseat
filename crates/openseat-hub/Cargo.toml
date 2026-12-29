@@ -88,6 +88,8 @@ jsonwebtoken.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rcgen.workspace = true
+# `net`: a port that drops what asks for a connection (`kube_api::Hole`).
+rustix = { workspace = true, features = ["net"] }
 # For the stand-in mail server of the tests.
 rustls.workspace = true
 # For a database taken back to an older migration, as an upgrade finds it

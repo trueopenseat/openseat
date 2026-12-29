@@ -1266,6 +1266,13 @@ async fn build_app(
             false,
             remote.as_ref(),
         )?;
+        // A cluster whose API cannot be reached costs a start one wait and
+        // not one for each thing asked of it. The backend is not
+        // established then, and is tried again once the Hub serves.
+        let starting = match opening {
+            Opening::Hub => Some(sweep_gates.starting()),
+            Opening::Command => None,
+        };
         let budgets = own_budgets(&made)?;
         // C50: a backend unprotected by its declarations, before anything is
         // established, refuses a start over what it should not hold.
@@ -1745,6 +1752,7 @@ async fn build_app(
             hub_sockets,
             socket_backends,
             sweep_gates,
+            starting: std::sync::Mutex::new(starting),
             integrations,
             hub_origin: config::hub_origin(&config),
             // Refuses a start whose dashboard host is an address of a space.
@@ -1838,6 +1846,12 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
 /// Puts right what a Hub that stopped half-way left, and takes the
 /// instances that kept running back into service.
 pub async fn recover(app: &App) -> Result<(), String> {
+    // The start is over with this recovery, however it ends.
+    let _starting = app
+        .starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     // No deployment starts before the deployer asks the Hub about
     // `public` spaces (C50).
     if !app.deployer.has_public_check() {
