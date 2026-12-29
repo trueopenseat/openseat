@@ -2,7 +2,7 @@
 // with an old sign-in and after a fresh one, a locked and a seeded role, a role
 // made, changed (with a rule and two tokens that name it), renamed and deleted
 // by reviews, an edit that comes too late, a role that is not there, and a
-// person who may not manage roles. See e2e_dashboard_roles/roles.rs, which
+// person who may not manage roles; with `galaxy`, the same of a galaxy role. See e2e_dashboard_roles/roles.rs, which
 // decides from what this prints.
 //
 // Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
@@ -13,6 +13,8 @@
 //   token           an API token of the administrator, for what happens behind
 //                   the dashboard's back
 //   space           a space of pub-owner
+//   galaxy          if given, a galaxy of pub-plain: only the galaxy roles, by
+//                   an administrator who signed in just now
 'use strict';
 
 const { run, watchConsole, enter } = require('./common.cjs');
@@ -84,6 +86,116 @@ run([], async (browser, out, step) => {
     await loaded();
   };
 
+  // A person who may not manage roles sees no link, and nothing is asked.
+  const others = async (hash) => {
+    const other = await open(input.cookies['pub-plain']);
+    out.other_requests = [];
+    other.page.on('request', (r) => {
+      if (/\/api\/v1\/(roles|permissions)/.test(r.url())) out.other_requests.push(r.url());
+    });
+    await enter(other.page, input.dashboard + '/' + hash);
+    await other.page.getByRole('heading', { name: 'Not found', level: 1 }).waitFor();
+    out.other_links = await other.page.locator('#top a[href="#/admin/roles"]').count();
+    await other.context.close();
+  };
+
+  // ---- the galaxy roles ----------------------------------------------------
+  if (input.galaxy) {
+    await enter(page, roles);
+    await heading('Roles');
+    await loaded();
+    out.titles = await page.locator('#view h3').allInnerTexts();
+    out.rows = await rows();
+    let form = await openPart('Create a galaxy role');
+    out.open_box = await page.locator('[id="role-galaxy.open"]').evaluate((e) => [e.checked, e.disabled, document.getElementById(e.getAttribute('aria-describedby')).innerText]);
+    out.boxes = await form.locator('input[type=checkbox]').evaluateAll((all) => all.map((e) => e.value));
+    out.gives = await page.locator('input[name=role-gives]').evaluateAll((all) => all.map((e) => [e.id, e.checked]));
+    await page.locator('#galaxy-role-name').fill('Keeper');
+    await review(form);
+    out.bad_name = await refused(form);
+    await page.locator('#galaxy-role-name').fill('keeper');
+    await page.locator('#galaxy-role-description').fill('Keeps the volumes.');
+    await page.locator('[id="role-galaxy.events.read"]').check();
+    await page.locator('#role-gives-helper').check();
+    await review(form);
+    await agree('create_review', 'keeper');
+    out.made = await api('GET', '/roles/galaxy/keeper');
+    out.made_rows = await rows();
+    step('a galaxy role is made');
+
+    // A space role that a galaxy role gives stays.
+    await go('#/admin/roles/space/helper', 'helper');
+    out.given_view = await view();
+    out.given_parts = await page.locator('#view summary').allInnerTexts();
+
+    // A member holds it now. It gains one permission and gives no role in the
+    // spaces any more.
+    await api('PUT', `/galaxies/${input.galaxy}/members/user/pub-owner`, { role: 'keeper' }, 0);
+    await go('#/admin/roles/galaxy/keeper', 'keeper');
+    out.held_view = await view();
+    form = await openPart('Edit');
+    await page.locator('[id="role-galaxy.volumes.manage"]').check();
+    await page.locator('#role-gives-').check();
+    await review(form);
+    await agree('edit_review', 'keeper');
+    out.edited = await api('GET', '/roles/galaxy/keeper');
+    out.edited_view = await view();
+    step('a galaxy role is changed');
+
+    // A copy starts with what the role has.
+    form = await openPart('Copy');
+    out.copy_name = await page.locator('#copy-galaxy-role-name').inputValue();
+    await page.locator('#copy-galaxy-role-name').fill('keeper-two');
+    await page.locator('[id="copy-role-galaxy.events.read"]').uncheck();
+    await page.locator('#copy-role-gives-viewer').check();
+    out.same_ids = await page.evaluate(() => {
+      const ids = Array.from(document.querySelectorAll('[id]')).map((e) => e.id);
+      return ids.filter((id, i) => ids.indexOf(id) !== i);
+    });
+    await review(form);
+    await agree('copy_review', 'keeper-two');
+    out.copied = await api('GET', '/roles/galaxy/keeper-two');
+    // A copy of a server role takes its reach along.
+    await go('#/admin/roles/server/publisher', 'publisher');
+    form = await openPart('Copy');
+    await page.locator('#copy-server-role-name').fill('publisher-two');
+    await review(form);
+    await agree('copy_server_review', 'publisher-two');
+    out.server_copied = await api('GET', '/roles/server/publisher-two');
+    out.publisher = await api('GET', '/roles/server/publisher');
+    step('roles are copied');
+
+    // The end, with another role for its member.
+    await go('#/admin/roles/galaxy/keeper', 'keeper');
+    form = await openPart('Delete');
+    out.delete_part = await form.innerText();
+    out.moves = await page.locator('input[name=role-move]').evaluateAll((all) => all.map((e) => e.id));
+    await review(form);
+    out.in_use = await refused(form);
+    await page.locator('#role-move-member').check();
+    await review(form);
+    await agree('delete_review', 'keeper');
+    out.deleted_rows = await rows();
+    out.members = await api('GET', `/galaxies/${input.galaxy}/members`);
+    await go('#/admin/roles/galaxy/keeper-two', 'keeper-two');
+    await openPart('Delete');
+    out.free_moves = await page.locator('input[name=role-move]').count();
+    await go('#/admin/roles/space/helper', 'helper');
+    out.free_parts = await page.locator('#view summary').allInnerTexts();
+    await go('#/admin/roles/galaxy/owner', 'owner');
+    out.locked_parts = await page.locator('#view details').count();
+    step('a galaxy role is deleted');
+
+    await go('#/admin/roles', 'Roles');
+    await page.setViewportSize({ width: 320, height: 700 });
+    await openPart('Create a galaxy role');
+    out.overflow_at_320 = await page.evaluate(() => document.documentElement.scrollWidth - 320);
+    await context.close();
+    await others('#/admin/roles/galaxy/keeper-two');
+    step('the owner of a galaxy is shown no roles');
+    return;
+  }
+
   // ---- the sign-in ---------------------------------------------------------
   await enter(page, roles);
   await heading('Roles');
@@ -104,7 +216,7 @@ run([], async (browser, out, step) => {
   step('after a fresh sign-in the list says who holds each role');
 
   // ---- roles that cannot be changed, or not wholly -------------------------
-  await page.getByRole('link', { name: 'owner', exact: true }).click();
+  await page.locator('#view a[href="#/admin/roles/space/owner"]').click();
   await heading('owner');
   await loaded();
   out.locked_view = await view();
@@ -259,14 +371,6 @@ run([], async (browser, out, step) => {
   step('a role that is not there is refused with a way back');
 
   // ---- a person who may not manage roles -----------------------------------
-  const other = await open(input.cookies['pub-plain']);
-  out.other_requests = [];
-  other.page.on('request', (r) => {
-    if (/\/api\/v1\/(roles|permissions)/.test(r.url())) out.other_requests.push(r.url());
-  });
-  await enter(other.page, roles);
-  await other.page.getByRole('heading', { name: 'Not found', level: 1 }).waitFor();
-  out.other_links = await other.page.locator('#top a[href="#/admin/roles"]').count();
-  await other.context.close();
+  await others('#/admin/roles');
   step('a publisher is shown no roles');
 });
