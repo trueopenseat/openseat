@@ -1387,29 +1387,57 @@ fn check_cluster_tests() -> Result<(), Vec<String>> {
 }
 
 /// What a workflow text lacks for the test programs `names`: a job
-/// `cluster`, and in it a step that builds and a step that runs each.
+/// `cluster`, and in one part of it a step that builds and a step that
+/// runs each. A step is of the part that its `if` names, and of every
+/// part without one; a step that builds `${{ matrix.programs }}` builds
+/// what its part lists. A step of a part that the job does not have never
+/// runs, and is a problem.
 fn cluster_test_problems(names: &[String], workflow: &str) -> Vec<String> {
     let Some(job) = cluster_job(workflow) else {
         return vec!["the workflow has no job named `cluster`".to_owned()];
     };
+    let parts = matrix_parts(job);
+    let steps = steps(job);
     let mut problems = Vec::new();
+    for step in &steps {
+        if let Some(part) = part_of(step)
+            && !parts.iter().any(|(name, _)| *name == part)
+        {
+            problems.push(format!(
+                "a step of the job `cluster` is of the part `{part}`, which the job's matrix does \
+                 not have: the step never runs"
+            ));
+        }
+    }
     for name in names {
         let needle = format!("--test {name}");
         let (mut built, mut run) = (false, false);
-        for step in steps(job) {
-            if !names_test(step, &needle) {
-                continue;
+        let mut both = false;
+        for (part, programs) in &parts {
+            let (mut built_here, mut run_here) = (false, false);
+            for step in &steps {
+                if part_of(step).is_some_and(|of| of != *part) {
+                    continue;
+                }
+                let listed =
+                    step.contains("${{ matrix.programs }}") && names_test(programs, &needle);
+                if !listed && !names_test(step, &needle) {
+                    continue;
+                }
+                if step.contains("--no-run") {
+                    built_here = true;
+                } else {
+                    run_here = true;
+                }
             }
-            if step.contains("--no-run") {
-                built = true;
-            } else {
-                run = true;
-            }
+            built |= built_here;
+            run |= run_here;
+            both |= built_here && run_here;
         }
         if !built {
             problems.push(format!(
                 "the job `cluster` does not build the test `{name}`: add `--test {name}` to \
-                 the step that builds the tests"
+                 the programs of a part, or to a step that builds the tests"
             ));
         }
         if !run {
@@ -1417,8 +1445,40 @@ fn cluster_test_problems(names: &[String], workflow: &str) -> Vec<String> {
                 "the job `cluster` does not run the test `{name}`: add a step that runs it"
             ));
         }
+        if built && run && !both {
+            problems.push(format!(
+                "the job `cluster` builds the test `{name}` in one part and runs it in another"
+            ));
+        }
     }
     problems
+}
+
+/// The parts of the job's matrix, each with the text of its entry; one
+/// part without a name for a job without a matrix of parts.
+fn matrix_parts(job: &str) -> Vec<(&str, &str)> {
+    const PART: &str = "- part: ";
+    let head = &job[..job.find("\n    steps:").unwrap_or(job.len())];
+    // The entries end where the next key of the job begins.
+    let head = &head[..head.find("\n    env:").unwrap_or(head.len())];
+    let parts: Vec<(&str, &str)> = head
+        .split(PART)
+        .skip(1)
+        .map(|entry| (entry.lines().next().unwrap_or("").trim(), entry))
+        .collect();
+    if parts.is_empty() {
+        vec![("", "")]
+    } else {
+        parts
+    }
+}
+
+/// The part of the matrix that the `if` of a step names.
+fn part_of(step: &str) -> Option<&str> {
+    let line = step
+        .lines()
+        .find(|line| line.trim_start().starts_with("if:") && line.contains("matrix.part"))?;
+    line.split('\'').nth(1)
 }
 
 /// The text of the job `cluster` in a workflow: from its name to the
@@ -1526,6 +1586,28 @@ mod cluster_test_checks {
         let problems = cluster_test_problems(&names, "jobs:\n  checks:\n    steps: []\n");
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("no job"), "{problems:?}");
+    }
+
+    /// A job split over parts: a test is built and run in one of them.
+    #[test]
+    fn a_test_of_a_split_job_is_built_and_run_in_one_part() {
+        let workflow = |run_in: &str| {
+            format!(
+                "  cluster:\n    strategy:\n      matrix:\n        include:\n          - part: one\n            programs: --test cluster_members\n          - part: two\n            programs: >-\n              --test cluster_runs\n    env:\n      A: b\n    steps:\n      - name: Build\n        run: cargo test ${{{{ matrix.programs }}}} --no-run\n      - name: Members\n        if: matrix.part == '{run_in}'\n        run: cargo test --test cluster_members\n      - name: Runs\n        if: matrix.part == 'two'\n        run: cargo test --test cluster_runs\n"
+            )
+        };
+        let names = vec!["cluster_members".to_owned(), "cluster_runs".to_owned()];
+        assert_eq!(
+            cluster_test_problems(&names, &workflow("one")),
+            Vec::<String>::new()
+        );
+        let problems = cluster_test_problems(&names, &workflow("two"));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("in another"), "{problems:?}");
+        let problems = cluster_test_problems(&names, &workflow("three"));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("never runs"), "{problems:?}");
+        assert!(problems[1].contains("does not run"), "{problems:?}");
     }
 
     /// The repository's own workflow builds and runs every test program
