@@ -320,6 +320,19 @@ mod on_postgres {
         copied
     }
 
+    /// Removes the SQLite database at `path` and its side files, once a
+    /// test of many is done with it.
+    fn remove(path: &Path) {
+        for end in ["", "-wal", "-shm", ".lock"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(end);
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{file:?}: {e}"),
+                _ => {}
+            }
+        }
+    }
+
     async fn fresh(server: &'static testing_postgres::TestServer) -> (TestDatabase, PgStore) {
         let made = server.fresh().await;
         let store = PgStore::open(&made.settings(), NOW).await.unwrap();
@@ -404,6 +417,10 @@ mod on_postgres {
                 Err(other) => panic!("database {n}: {other}"),
             }
             target.close().await;
+            // One at a time on the server: hundreds left behind fill the
+            // shared memory a container gives it.
+            made.drop_all().await;
+            remove(&source);
         }
         assert!(
             refused.iter().any(|w| w.contains("U+0000"))
@@ -837,7 +854,7 @@ mod on_postgres {
         let mut back = 0;
         for n in 0..databases {
             let source = dir.path().join(format!("{n}.db"));
-            let (_made, middle) = fresh(server).await;
+            let (made, middle) = fresh(server).await;
             if n == 0 {
                 match middle.begin_export().await {
                     Err(CopyError::Refused(why)) => assert!(why.contains("lease"), "{why}"),
@@ -847,17 +864,22 @@ mod on_postgres {
             if copy_into(&source, &middle).await.is_err() {
                 // Refused for C39: the first test says why.
                 middle.close().await;
+                made.drop_all().await;
+                remove(&source);
                 continue;
             }
             let place = dir.path().join(format!("{n}-back.db"));
             let copied = copy_back(&middle, &place).await.unwrap();
             middle.close().await;
+            made.drop_all().await;
             assert_eq!(copied.tables.len(), TABLES.len());
             assert_eq!(
                 digests(&place).await,
                 digests(&source).await,
                 "database {n}"
             );
+            remove(&place);
+            remove(&source);
             back += 1;
         }
         assert!(back > 60, "{back} of {databases} came back");

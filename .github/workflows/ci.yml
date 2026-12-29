@@ -369,12 +369,16 @@ jobs:
             echo "other_name = 127.0.0.1"
           } > "$dir/server.conf"
           echo "OPENSEAT_TEST_POSTGRES=$dir/server.conf" >> "$GITHUB_ENV"
+      # A container has 64 MB of shared memory unless told otherwise. The
+      # server keeps its statistics of every table and index there, and the
+      # tests make some hundred schemas: it was full, and a statement was
+      # refused with 53100, which the store calls a full disk.
       - name: Start PostgreSQL ${{ matrix.version }}
         env:
           IMAGE: ${{ matrix.image }}
         run: |
           dir="$RUNNER_TEMP/pg"
-          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+          docker run -d --name pg --shm-size=1g -p 127.0.0.1:5432:5432 \
             -e POSTGRES_PASSWORD_FILE=/run/pg/password \
             -v "$dir/password:/run/pg/password:ro" -v "$dir/tls:/run/pg/tls:ro" \
             "$IMAGE" \
@@ -555,7 +559,7 @@ jobs:
       - name: Start PostgreSQL in a container
         run: |
           dir="$RUNNER_TEMP/pg"
-          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+          docker run -d --name pg --shm-size=1g -p 127.0.0.1:5432:5432 \
             -e POSTGRES_PASSWORD_FILE=/run/pg/password \
             -v "$dir/password:/run/pg/password:ro" -v "$dir/tls:/run/pg/tls:ro" \
             "$IMAGE" \
