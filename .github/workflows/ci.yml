@@ -874,14 +874,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends libnss-systemd passt libpam0g-dev \
             r-base-core r-base-dev libuv1-dev zlib1g-dev libsodium-dev libicu-dev libcurl4-openssl-dev
       # The tests of a hard quota mount an ext4 and an XFS with project quotas
-      # in a file, and fail where the kernel has none (GX-26). The runner's
-      # kernel has the format of ext4's quotas in a package of its own.
-      - name: Install what project quotas need
-        run: |
-          sudo apt-get install -y --no-install-recommends quota e2fsprogs xfsprogs \
-            "linux-modules-extra-$(uname -r)"
-          sudo modprobe quota_v2
-          sudo modprobe xfs
+      # in a file, and fail where the kernel has none (GX-26). Some of the
+      # runner's kernels have the format of ext4's quotas in a package of its
+      # own; the script then proves that a writer is stopped on both.
+      - name: Install what project quotas need, and prove them
+        run: scripts/quota-support.sh
       # Quarto and pandoc render the document fixtures. Each is pinned by
       # version and checksum and unpacked under /opt, where a run's unit can
       # see it. The tests find them through the two variables; without a
