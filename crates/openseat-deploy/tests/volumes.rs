@@ -515,6 +515,68 @@ async fn nothing_starts_with_a_deleted_volume() {
     assert!(hub.fake.volume(raw.id).is_some());
 }
 
+/// Who reads the deployments, the events, the logs or the runs of a space need
+/// not read its settings: why a unit did not start names no volume and no path
+/// of a mount there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn why_a_unit_does_not_start_names_no_volume() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let nightly = job(&hub, galaxy, "nightly").await;
+    hub.deployer.start_runner();
+    let payroll = volume(&hub, galaxy, "payroll").await;
+    for space in [sales.id, nightly.id] {
+        mount(&hub, payroll.id, space, true).await;
+    }
+    let deleted = "UPDATE galaxy_volumes SET state = 'deleting'";
+    let ready = "UPDATE galaxy_volumes SET state = 'ready'";
+    let moved = "UPDATE volume_mounts SET path = '/var/hidden'";
+    let (gone, path) = (ErrorCode::VolumeNotFound, ErrorCode::VolumePathInvalid);
+    for (statements, code, why) in [
+        (
+            &[deleted][..],
+            gone,
+            "a volume that the space mounts is deleted",
+        ),
+        (
+            &[ready, moved][..],
+            path,
+            "a mount of the space cannot be used",
+        ),
+    ] {
+        for statement in statements {
+            hub.on_the_database(statement).await;
+        }
+        let names_nothing = |said: &str| {
+            for hidden in ["payroll", "/mnt/data", "/var/hidden"] {
+                assert!(!said.contains(hidden), "{said}");
+            }
+        };
+        refused(hub.deployer.wanted_spec(sales.id).await, code, why);
+        let begun = hub
+            .begin(sales.id, &fastapi_files(&project("sales", ""), MAIN_PY))
+            .await;
+        let ended = hub.finish(begun.id).await;
+        let error = hub.deployer.deployment_error(&ended).unwrap();
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(why), "{}", error.message);
+        names_nothing(&format!("{error:?}"));
+        names_nothing(&format!("{:?}", hub.deployer.logs().read(begun.id, 0)));
+
+        let run = hub.deployer.request_run(nightly.id, Some(hub.user));
+        let run = hub.run_ended(run.await.unwrap().id).await;
+        assert_eq!(run.state, RunState::Lost);
+        let said = format!("{run:?}");
+        assert!(said.contains(why), "{said}");
+        names_nothing(&said);
+        let events = hub.events.all();
+        let of_units = events
+            .iter()
+            .filter(|event| !event.kind.starts_with("volume."));
+        names_nothing(&format!("{:?}", of_units.collect::<Vec<_>>()));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_volume_that_cannot_be_made_is_refused_with_its_reason() {
     let (hub, _, galaxy) = hub_with(config()).await;

@@ -361,25 +361,33 @@ fn quota_of(bytes: u64) -> Result<i64> {
     }
 }
 
-/// Refuses a volume that spaces cannot use, by its state.
-fn usable(volume: &Volume) -> Result<()> {
-    let (code, why) = match volume.state {
-        VolumeState::Ready | VolumeState::OverQuota => return Ok(()),
-        VolumeState::Creating => (
+/// Why spaces cannot use a volume in this state, to follow what it is called.
+fn why_unusable(state: VolumeState) -> Option<(ErrorCode, &'static str)> {
+    match state {
+        VolumeState::Ready | VolumeState::OverQuota => None,
+        VolumeState::Creating => Some((
             ErrorCode::DeployInProgress,
             "is still being made; try again when it is ready",
-        ),
-        VolumeState::Deleting => (
+        )),
+        VolumeState::Deleting => Some((
             ErrorCode::VolumeNotFound,
             "is deleted; restore it first, while it can be",
-        ),
-        VolumeState::Removing => (ErrorCode::VolumeNotFound, "is being removed"),
-        VolumeState::Unknown => (
+        )),
+        VolumeState::Removing => Some((ErrorCode::VolumeNotFound, "is being removed")),
+        VolumeState::Unknown => Some((
             ErrorCode::VolumeUnsupported,
             "is in a state this release does not know; use a node of the newer release",
-        ),
-    };
-    Err(coded(code, format!("the volume `{}` {why}", volume.name)))
+        )),
+    }
+}
+
+/// Refuses a volume that spaces cannot use, by its state. For who named the
+/// volume: the refusal names it.
+fn usable(volume: &Volume) -> Result<()> {
+    match why_unusable(volume.state) {
+        None => Ok(()),
+        Some((code, why)) => Err(coded(code, format!("the volume `{}` {why}", volume.name))),
+    }
 }
 
 /// Adds what was made to the detail of an error, beside what is in it. A
@@ -1473,11 +1481,20 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// The volumes a unit of the space mounts, as they are stored now. A
-    /// volume that spaces cannot use is refused: the unit does not start.
+    /// volume that spaces cannot use is refused: the unit does not start. The
+    /// refusal is kept with deployments, runs and events, whose readers need
+    /// not read the settings of the space: it names no volume, and the log of
+    /// the server does.
     pub(crate) async fn mounts_of(&self, space: SpaceId) -> Result<Vec<(VolumeName, VolumeMount)>> {
         let mut mounts = Vec::new();
         for (mount, volume) in self.inner.store.mounts_of_space(space).await? {
-            usable(&volume)?;
+            if let Some((code, why)) = why_unusable(volume.state) {
+                tracing::warn!(
+                    %space, volume = %volume.id,
+                    "a unit does not start: the volume `{}` {why}", volume.name
+                );
+                return Err(coded(code, format!("a volume that the space mounts {why}")));
+            }
             let name = volume.name.parse().map_err(|e| {
                 internal(format!(
                     "the stored name of the volume `{}` is not valid: {e}",

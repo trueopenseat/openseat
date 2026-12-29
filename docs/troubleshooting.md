@@ -2415,6 +2415,8 @@ HTTP 404. Fault: caller.
 
 The galaxy has no volume of this name. Check the name.
 
+When a deployment or a run fails with this code, a volume that the space mounts is deleted or being removed. The message does not name it, because not everyone who reads it may read the settings of the space. The page of the space names its volumes to who reads its settings, and the log of the server names the one that stopped the start.
+
 ### `volume.in_use`
 
 HTTP 409. Fault: caller.
