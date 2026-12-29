@@ -613,6 +613,7 @@ run([], async (browser, out, step) => {
         ['uncounted', { error: 'volume.in_use' }],
         ['part', { error: 'conflict.revision', changes_made: 1, changes_total: 2 }],
         ['unknown', { error: 'deploy.interrupted', changes_total: 1 }],
+        ['unknown_bare', { error: 'deploy.interrupted' }],
         ['unknown_more', { error: 'storage.database_unavailable', changes_made: 1, changes_total: 3 }],
         ['unknown_code', { error: 'internal', changes_total: 1 }],
         ['nothing_made', { error: 'deploy.interrupted', changes_made: 0, changes_total: 1 }],

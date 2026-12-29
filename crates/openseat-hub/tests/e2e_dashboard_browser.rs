@@ -3733,6 +3733,10 @@ fn the_forms_of_a_volume_say_what_happens_and_ask_for_it() {
             format!("{STOPPED} (deploy.interrupted). Nobody knows whether it was made. {LOOK}"),
         ),
         (
+            "unknown_bare",
+            format!("{STOPPED} (deploy.interrupted). Nobody knows whether it was made. {LOOK}"),
+        ),
+        (
             "unknown_more",
             format!(
                 "{STOPPED} (storage.database_unavailable). At least 1 of 3 changes were made. {LOOK}"
