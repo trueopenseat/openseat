@@ -120,7 +120,7 @@ const QUOTA_TRIES: usize = 8;
 const KEPT_BY_ONE_BACKEND: &str = "podman";
 
 /// The kind that shows a program every file as its own user sees it.
-const WITHOUT_SEPARATION: &str = "process";
+pub const WITHOUT_SEPARATION: &str = "process";
 
 const SEVERAL_WRITERS: &str = "several processes may write to the volume at once: SQLite and \
      other databases in files need one writer and a file system with working locks, and the Hub \
@@ -153,6 +153,17 @@ pub struct NewVolume {
     /// In bytes.
     pub quota: u64,
     pub shared_writers: bool,
+}
+
+/// How a volume that is to be made would be kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptVolume {
+    /// The backend that makes it.
+    backend: String,
+    groups: Option<openseat_types::config::IdRange>,
+    pub method: QuotaMethod,
+    /// Whether the quota is only counted where the hard one cannot be set.
+    pub or_measured: bool,
 }
 
 /// What of a volume is to change; what is absent is kept.
@@ -371,6 +382,27 @@ fn usable(volume: &Volume) -> Result<()> {
     Err(coded(code, format!("the volume `{}` {why}", volume.name)))
 }
 
+/// Refuses to restore a volume that is not deleted, or whose time is over.
+fn restorable(volume: &Volume, now: Millis) -> Result<()> {
+    if volume.state != VolumeState::Deleting || volume.delete_after.is_none_or(|at| at <= now) {
+        return Err(match volume.state {
+            VolumeState::Ready | VolumeState::OverQuota => coded(
+                ErrorCode::ConflictRevision,
+                format!("the volume `{}` is not deleted", volume.name),
+            ),
+            VolumeState::Deleting => coded(
+                ErrorCode::VolumeNotFound,
+                format!(
+                    "the volume `{}` can no longer be restored: its time is over",
+                    volume.name
+                ),
+            ),
+            _ => usable(volume).err().unwrap_or_else(|| changed(volume)),
+        });
+    }
+    Ok(())
+}
+
 /// Whether `member` is an earlier member of the node that asks, which `me` is
 /// the member of now: what it ran, this process has adopted. The name alone
 /// does not say so, since a new host can take the name of one that was cut
@@ -574,24 +606,12 @@ impl<S: Store + 'static> Deployer<S> {
             })
     }
 
-    /// Makes a volume: its row, and then its tree (GX-23). It is `ready`
-    /// when this returns; on an error there is none, or one that is being
-    /// removed. The caller has asked whether the account may, and whether
-    /// every node knows galaxies.
-    ///
-    /// The quota is a hard one where the backend can, and otherwise a
-    /// measured one where `storage.measured_quotas` allows it (GX-29).
-    pub async fn create_volume(&self, new: NewVolume, by: impl Into<By>) -> Result<Volume> {
-        let (deployer, by) = (self.clone(), by.into());
-        self.whole("the creation of the volume", async move {
-            deployer.made(new, by).await
-        })
-        .await
-    }
-
-    async fn made(&self, new: NewVolume, by: By) -> Result<Volume> {
+    /// How a new volume would be kept: the first refusals of
+    /// [`Deployer::create_volume`], which writes nothing before them. The
+    /// limits of the galaxy and the room on the disk are the store's.
+    pub async fn check_new_volume(&self, new: &NewVolume) -> Result<KeptVolume> {
         let inner = &self.inner;
-        let quota = quota_of(new.quota)?;
+        quota_of(new.quota)?;
         let kind = new.kind.as_str();
         let of_one = kind == KEPT_BY_ONE_BACKEND;
         if of_one != new.backend.is_some() {
@@ -636,15 +656,49 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             ));
         }
-        let (room, _) = file_system_of(&inner.config.volumes.dir).await?;
         let measured = inner.config.volumes.measured_quotas;
-        let mut method = if support.hard_quota {
+        let method = if support.hard_quota {
             QuotaMethod::Hard
         } else if measured {
             QuotaMethod::Measured
         } else {
             return Err(refused(ErrorCode::VolumeQuotaUnavailable));
         };
+        Ok(KeptVolume {
+            backend: name,
+            groups,
+            method,
+            or_measured: method == QuotaMethod::Hard && measured,
+        })
+    }
+
+    /// Makes a volume: its row, and then its tree (GX-23). It is `ready`
+    /// when this returns; on an error there is none, or one that is being
+    /// removed. The caller has asked whether the account may, and whether
+    /// every node knows galaxies.
+    ///
+    /// The quota is a hard one where the backend can, and otherwise a
+    /// measured one where `storage.measured_quotas` allows it (GX-29).
+    pub async fn create_volume(&self, new: NewVolume, by: impl Into<By>) -> Result<Volume> {
+        let (deployer, by) = (self.clone(), by.into());
+        self.whole("the creation of the volume", async move {
+            deployer.made(new, by).await
+        })
+        .await
+    }
+
+    async fn made(&self, new: NewVolume, by: By) -> Result<Volume> {
+        let inner = &self.inner;
+        let quota = quota_of(new.quota)?;
+        let kind = new.kind.as_str();
+        let KeptVolume {
+            backend: name,
+            groups,
+            mut method,
+            ..
+        } = self.check_new_volume(&new).await?;
+        let (room, _) = file_system_of(&inner.config.volumes.dir).await?;
+        let measured = inner.config.volumes.measured_quotas;
         loop {
             let now = self.now();
             let volume = Volume {
@@ -721,6 +775,10 @@ impl<S: Store + 'static> Deployer<S> {
                 self.say_create_failed(&volume, Some(by), &failed);
             }
             let mut failed = failed;
+            // Whatever stopped it: there is no volume. `Unknown` says nothing.
+            if !matches!(left, Left::Unknown) && failed.detail.is_none() {
+                failed.detail = Some(json!({ "made": false }));
+            }
             match left {
                 Left::Removing(_) => failed.message.push_str(
                     ". The volume was not made; what was made of it is removed in the next \
@@ -960,20 +1018,7 @@ impl<S: Store + 'static> Deployer<S> {
         if before.revision != revision {
             return Err(changed(&before));
         }
-        usable(&before)?;
-        let quota = change.quota.map(quota_of).transpose()?;
-        let quota = quota.filter(|quota| *quota != before.quota_bytes);
-        if quota.is_some_and(|quota| quota < before.quota_bytes)
-            && before.state == VolumeState::OverQuota
-        {
-            return Err(over_quota(&before, "lower the quota"));
-        }
-        let shared = change
-            .shared_writers
-            .filter(|on| *on != before.shared_writers);
-        if shared == Some(false) {
-            self.refuse_several_writers(&before).await?;
-        }
+        let (quota, shared) = self.asked_of(&before, change).await?;
         let mut now = before.clone();
         if let Some(quota) = quota {
             let (room, _) = file_system_of(&self.inner.config.volumes.dir).await?;
@@ -1007,6 +1052,9 @@ impl<S: Store + 'static> Deployer<S> {
                         self.after_resize(&now, &before, by).await;
                         e.message =
                             format!("the quota is changed, and not the writers: {}", e.message);
+                        let mut detail = e.detail.take().unwrap_or_else(|| json!({}));
+                        detail["quota_made"] = json!(true);
+                        e.detail = Some(detail);
                     }
                     return Err(e);
                 }
@@ -1017,12 +1065,56 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let mut warnings = self.after_resize(&now, &before, by).await;
         if shared == Some(true) {
-            warnings.push(SEVERAL_WRITERS.to_owned());
-            warnings.extend(self.on_nfs().await);
+            warnings.extend(self.several_writers().await);
         }
         // What the measure made of it.
         let now = store.volume(id).await?.unwrap_or(now);
         Ok((now, warnings))
+    }
+
+    /// What of the change is one, or why it is refused.
+    async fn asked_of(
+        &self,
+        before: &Volume,
+        change: VolumeChange,
+    ) -> Result<(Option<i64>, Option<bool>)> {
+        usable(before)?;
+        let quota = change.quota.map(quota_of).transpose()?;
+        let quota = quota.filter(|quota| *quota != before.quota_bytes);
+        if quota.is_some_and(|quota| quota < before.quota_bytes)
+            && before.state == VolumeState::OverQuota
+        {
+            return Err(over_quota(before, "lower the quota"));
+        }
+        let shared = change
+            .shared_writers
+            .filter(|on| *on != before.shared_writers);
+        if shared == Some(false) {
+            self.refuse_several_writers(before).await?;
+        }
+        Ok((quota, shared))
+    }
+
+    /// The refusals of [`Deployer::resize_volume`] that come before its first
+    /// write, and what it would warn of. False when it would change nothing.
+    pub async fn check_volume_change(
+        &self,
+        volume: &Volume,
+        change: VolumeChange,
+    ) -> Result<(bool, Vec<String>)> {
+        let (quota, shared) = self.asked_of(volume, change).await?;
+        let warnings = match shared {
+            Some(true) => self.several_writers().await,
+            _ => Vec::new(),
+        };
+        Ok((quota.is_some() || shared.is_some(), warnings))
+    }
+
+    /// What to beware of where several spaces may write.
+    pub async fn several_writers(&self) -> Vec<String> {
+        let mut warnings = vec![SEVERAL_WRITERS.to_owned()];
+        warnings.extend(self.on_nfs().await);
+        warnings
     }
 
     /// Refuses that one space alone writes to the volume while several do, or
@@ -1159,6 +1251,21 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// How long the data of a deleted volume stays.
+    pub fn volume_hold(&self) -> Duration {
+        self.inner.config.volumes.hold
+    }
+
+    /// The refusals of [`Deployer::delete_volume`].
+    pub async fn check_volume_deletion(&self, volume: &Volume) -> Result<()> {
+        usable(volume)?;
+        let mounts = self.inner.store.mounts_of_volume(volume.id).await?;
+        if mounts.is_empty() {
+            return Ok(());
+        }
+        Err(self.in_use(volume, &mounts, "mount", false).await)
+    }
+
     /// Deletes a volume that no space mounts. Its data stays for
     /// `galaxies.volume_hold`, and the volume can be restored for as long.
     pub async fn delete_volume(
@@ -1180,11 +1287,7 @@ impl<S: Store + 'static> Deployer<S> {
         if before.revision != revision {
             return Err(changed(&before));
         }
-        usable(&before)?;
-        let mounts = store.mounts_of_volume(id).await?;
-        if !mounts.is_empty() {
-            return Err(self.in_use(&before, &mounts, "mount", false).await);
-        }
+        self.check_volume_deletion(&before).await?;
         let now = self.now();
         let until = now.saturating_add(millis(self.inner.config.volumes.hold));
         let mut stored = store.delete_volume(id, revision, until, now).await;
@@ -1210,6 +1313,11 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// The refusals of [`Deployer::restore_volume`].
+    pub fn check_volume_restoration(&self, volume: &Volume) -> Result<()> {
+        restorable(volume, self.now())
+    }
+
     /// Restores a deleted volume before its hold is over, and measures it.
     pub async fn restore_volume(
         &self,
@@ -1231,22 +1339,7 @@ impl<S: Store + 'static> Deployer<S> {
             return Err(changed(&before));
         }
         let now = self.now();
-        if before.state != VolumeState::Deleting || before.delete_after.is_none_or(|at| at <= now) {
-            return Err(match before.state {
-                VolumeState::Ready | VolumeState::OverQuota => coded(
-                    ErrorCode::ConflictRevision,
-                    format!("the volume `{}` is not deleted", before.name),
-                ),
-                VolumeState::Deleting => coded(
-                    ErrorCode::VolumeNotFound,
-                    format!(
-                        "the volume `{}` can no longer be restored: its time is over",
-                        before.name
-                    ),
-                ),
-                _ => usable(&before).err().unwrap_or_else(|| changed(&before)),
-            });
-        }
+        restorable(&before, now)?;
         let mut stored = store.restore_volume(id, revision, now).await;
         if matches!(stored, Err(StoreError::Unavailable(_)))
             && let Ok(Some(row)) = store.volume(id).await
@@ -1452,7 +1545,9 @@ impl<S: Store + 'static> Deployer<S> {
         .await
     }
 
-    async fn mounted(&self, new: NewMount, by: By) -> Result<(Option<Change>, Vec<String>)> {
+    /// The space and the volume of a mount, unless it is refused before
+    /// anything is written.
+    async fn mount_asked(&self, new: &NewMount) -> Result<(Space, Volume)> {
         let store = &self.inner.store;
         check_mount_target(Path::new(&new.path))
             .map_err(|why| coded(ErrorCode::VolumePathInvalid, why))?;
@@ -1501,6 +1596,40 @@ impl<S: Store + 'static> Deployer<S> {
                 self.refuse_second_writer(&volume, &space).await?;
             }
         }
+        Ok((space, volume))
+    }
+
+    /// The refusals of [`Deployer::mount`] that come before its write, and
+    /// what it would warn of. What is under way in the space is looked at
+    /// with the write alone.
+    pub async fn check_mount(&self, new: &NewMount) -> Result<Vec<String>> {
+        let (space, volume) = self.mount_asked(new).await?;
+        let on = space.backend.as_deref();
+        let recorded: Vec<BackendRow> = self.inner.store.backends().await?;
+        let kind = recorded.iter().find(|row| Some(row.name.as_str()) == on);
+        let kind = kind.map(|row| row.kind.as_str());
+        if let Err(refused) = volume.refuse_backend(on, kind) {
+            return Err(self.not_mounted(new, &space, &volume, refused).await);
+        }
+        Ok(self.mount_warnings(new, &space, &volume).await)
+    }
+
+    async fn mount_warnings(&self, new: &NewMount, space: &Space, volume: &Volume) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !new.read_only && (volume.shared_writers || self.may_run_several(space).await) {
+            warnings.push(SEVERAL_WRITERS.to_owned());
+        }
+        if !new.read_only {
+            warnings.extend(self.on_nfs().await);
+        } else if volume.kind == WITHOUT_SEPARATION {
+            warnings.push(READ_ONLY_NOT_KEPT.to_owned());
+        }
+        warnings
+    }
+
+    async fn mounted(&self, new: NewMount, by: By) -> Result<(Option<Change>, Vec<String>)> {
+        let store = &self.inner.store;
+        let (space, volume) = self.mount_asked(&new).await?;
         let now = self.now();
         let row = VolumeMountRow {
             volume_id: volume.id,
@@ -1526,15 +1655,7 @@ impl<S: Store + 'static> Deployer<S> {
                 return Err(self.not_mounted(&new, &space, &volume, e).await);
             }
         };
-        let mut warnings = Vec::new();
-        if !new.read_only && (volume.shared_writers || self.may_run_several(&space).await) {
-            warnings.push(SEVERAL_WRITERS.to_owned());
-        }
-        if !new.read_only {
-            warnings.extend(self.on_nfs().await);
-        } else if volume.kind == WITHOUT_SEPARATION {
-            warnings.push(READ_ONLY_NOT_KEPT.to_owned());
-        }
+        let warnings = self.mount_warnings(&new, &space, &volume).await;
         if stored.revision == space.revision {
             // It has this mount already.
             self.clear_changing(space.id, mark);

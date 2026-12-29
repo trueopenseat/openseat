@@ -1282,3 +1282,110 @@ async fn a_review_that_asks_for_no_proof_still_needs_the_fresh_sign_in() {
     perform(&review, None).await.unwrap();
     assert_eq!(role_of(&hub, "pub-plain").await.as_deref(), Some("member"));
 }
+
+/// A clock that ends in a panic for the task that makes the changes of a
+/// review, and for no other.
+struct Stops(std::sync::atomic::AtomicBool);
+
+impl openseat_auth::Clock for Stops {
+    fn now(&self) -> i64 {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            let here = std::backtrace::Backtrace::force_capture().to_string();
+            assert!(!here.contains("used_and_made"), "the test stops the review");
+        }
+        openseat_auth::SystemClock.now()
+    }
+}
+
+/// A review whose task ended in a panic says that it did, and one that never
+/// ended says what to do: neither says that a change was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_that_the_hub_stopped_in_says_to_look_first() {
+    let clock = Arc::new(Stops(std::sync::atomic::AtomicBool::new(false)));
+    let hub = Hub::start_at(clock.clone()).await;
+    let hub = galaxy_world::world_on(hub).await;
+    let look = "Look at what was made before you prepare it again";
+    let own = || user("pub-plain", Some("member"));
+    let review = hub.prepared("gown", STALE, own()).await;
+    clock.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, page) = hub.agree(&review, "analytics").await;
+    clock.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(status >= 400, "{status}: {page}");
+    assert!(page.contains("Look at what was made"), "{page}");
+    assert_eq!(hub.ended(&review).await, "deploy.interrupted");
+    let page = hub.used_page(&review).await;
+    assert!(page.contains(look), "{page}");
+    assert!(!page.contains("was refused"), "{page}");
+
+    // The Hub stopped before it could say how it ended.
+    let review = hub.prepared("gown", STALE, own()).await;
+    let store = &hub.app.store;
+    let row = store.review(&review.id).await.unwrap().unwrap();
+    let used = store.use_review(&row.id, row.session_id, hub.app.now());
+    assert!(used.await.unwrap().is_some());
+    let page = hub.used_page(&review).await;
+    assert!(page.contains(look), "{page}");
+
+    // The database went away in the middle: the same.
+    let outcome = "storage.database_unavailable 0+/1";
+    store
+        .finish_review(&row.id, outcome, hub.app.now())
+        .await
+        .unwrap();
+    let page = hub.used_page(&review).await;
+    assert!(page.contains(look), "{page}");
+    assert!(!page.contains("was refused"), "{page}");
+}
+
+/// The row of a move holds no id of a group's member, and its page names so
+/// many groups and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_into_a_galaxy_of_many_groups_stays_small() {
+    let hub = with_board().await;
+    space(&hub, "gpub", "/api/v1/spaces", "desk").await;
+    for n in 0..100 {
+        let name = format!("many-{n:03}");
+        let made = json!({"name": name, "members": ["mgr"]});
+        let made = hub.post("adm", "/api/v1/groups", made).await;
+        assert_eq!(made.outcome(), (201, None), "{}", made.json());
+        let group = hub.app.store.group_by_name(&name).await.unwrap().unwrap();
+        hub.join("analytics", Member::Group(group.id), "member")
+            .await;
+    }
+    let into = moves("desk", json!({"galaxy": "analytics"}));
+    let review = hub.prepared("gpub", STALE, into).await;
+    let words = hub.words(&review).await;
+    says(&words, "the group many-099 (id ");
+    says(&words, " and 1 more");
+    assert!(!words.iter().any(|w| w.contains("the group team")));
+    let row = hub.app.store.review(&review.id).await.unwrap().unwrap();
+    let member = hub.id_of("mgr").await.to_string();
+    assert!(!row.changes.contains(&member), "{}", row.changes);
+    // The group that the page does not name is noted all the same.
+    let other = json!({"name": "team", "members": ["mgr"]});
+    changed(&hub, "PUT", "/api/v1/groups/team", Some(other)).await;
+    refused_as_changed(&hub, &review, "desk", "in a group not named").await;
+}
+
+/// A change of the galaxy has no page of one space to look at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_a_galaxy_that_was_begun_sends_nobody_to_a_space() {
+    let hub = with_board().await;
+    let review = hub
+        .prepared("adm", MINUTE, bounds(json!({"max_spaces": 7})))
+        .await;
+    let store = &hub.app.store;
+    let row = store.review(&review.id).await.unwrap().unwrap();
+    let used = store.use_review(&row.id, row.session_id, hub.app.now());
+    assert!(used.await.unwrap().is_some());
+    let id = openseat_types::id::ChangeId::new();
+    store
+        .finish_review(&row.id, &format!("begun {id}"), hub.app.now())
+        .await
+        .unwrap();
+    let page = hub.used_page(&review).await;
+    assert!(page.contains(&id.to_string()), "{page}");
+    assert!(!page.contains("The space&#39;s page"), "{page}");
+    assert!(!page.contains("The space's page"), "{page}");
+    assert!(page.contains("the spaces it reaches"), "{page}");
+}

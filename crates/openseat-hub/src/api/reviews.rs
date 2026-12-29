@@ -21,6 +21,7 @@
 //! `auth.review_required` as before.
 
 mod galaxies;
+mod volumes;
 
 use super::{ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, created, invalid, ok};
 use crate::safeguards::Asked;
@@ -42,7 +43,7 @@ use openseat_types::api::Timestamp;
 use openseat_types::api::access::{AccessRule, PrincipalRef, PutAccess};
 use openseat_types::api::addresses::{AddAddress, AddressKind};
 use openseat_types::api::backends::BackendState;
-use openseat_types::api::galaxies::{OwnerlessGalaxies, PutBounds};
+use openseat_types::api::galaxies::{OwnerlessGalaxies, PutBounds, PutMount};
 use openseat_types::api::hub_socket::{Approve, Attach, AttachedAs, StateChange};
 use openseat_types::api::integrations::{
     CreateIntegration, IntegrationKind, Sensitive, Template, UpdateIntegration,
@@ -478,6 +479,22 @@ pub enum Stored {
         galaxy: Who,
         shown: Vec<String>,
     },
+    /// A volume of a galaxy, which is there unless it is to be made.
+    Volume {
+        galaxy: Who,
+        act: volumes::Act,
+        #[serde(default)]
+        of: Option<volumes::Of>,
+        shown: Vec<String>,
+    },
+    /// The space of the review mounts a volume, or no longer does.
+    VolumeMount {
+        galaxy: Who,
+        of: volumes::Of,
+        #[serde(default)]
+        mount: Option<PutMount>,
+        shown: Vec<String>,
+    },
 }
 
 /// A role a change gives or names, as the review noted it.
@@ -736,6 +753,16 @@ impl Stored {
             Stored::GalaxyMember { galaxy, .. } | Stored::GalaxyBounds { galaxy, .. } => {
                 (ObjectKind::Galaxy, &galaxy.name)
             }
+            Stored::Volume {
+                act: volumes::Act::Create(new),
+                ..
+            } => {
+                return Some(ReviewObject {
+                    kind: ObjectKind::Volume,
+                    name: new.name.to_string(),
+                });
+            }
+            Stored::Volume { of: Some(of), .. } => (ObjectKind::Volume, &of.volume.name),
             _ => return None,
         };
         Some(ReviewObject {
@@ -867,8 +894,12 @@ pub fn visible(text: &str) -> String {
     out
 }
 
+/// The error of a handler. Its detail says what was made all the same.
 fn error_of(error: super::ApiError) -> Error {
-    Error::new(error.0.code, error.0.message)
+    let body = *error.0;
+    let mut error = Error::new(body.code, body.message);
+    error.detail = body.detail;
+    error
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -1230,6 +1261,14 @@ fn role_text(rule: &AccessRule, noted: &[Noted]) -> String {
     )
 }
 
+fn wider(visibility: Visibility) -> u8 {
+    match visibility {
+        Visibility::Private => 0,
+        Visibility::AllUsers => 1,
+        Visibility::Public => 2,
+    }
+}
+
 fn visibility_text(visibility: Visibility) -> String {
     serde_json::to_value(visibility)
         .ok()
@@ -1401,6 +1440,11 @@ async fn access_stored(
     }
     if shown.is_empty() {
         return Err(bad("the access in this change is the access the space has").into());
+    }
+    let more = wider(visibility) > wider(current.visibility)
+        || target.iter().any(|rule| !current.rules.contains(rule));
+    if more {
+        shown.extend(volumes::shown_to_more(app, caller, space, visibility).await?);
     }
     // What setting it would refuse the person is refused now: a rule given,
     // changed or taken away that holds more than they do (AC-18).
@@ -1625,6 +1669,13 @@ fn need_of(change: &ReviewChange) -> ChangeNeed {
         }
         ReviewChange::GalaxyBounds { .. } => ChangeNeed::Route(&types::galaxies::PUT_BOUNDS),
         ReviewChange::SpaceMove { to } => ChangeNeed::Route(galaxies::asked_route(to)),
+        ReviewChange::VolumeCreate { .. } => ChangeNeed::Route(&types::galaxies::CREATE_VOLUME),
+        ReviewChange::VolumeUpdate { .. } => ChangeNeed::Route(&types::galaxies::UPDATE_VOLUME),
+        ReviewChange::VolumeDelete { .. } => ChangeNeed::Route(&types::galaxies::DELETE_VOLUME),
+        ReviewChange::VolumeRestore { .. } => ChangeNeed::Route(&types::galaxies::RESTORE_VOLUME),
+        ReviewChange::VolumeMount { mount, .. } => {
+            ChangeNeed::Route(volumes::mount_route(mount.is_some()))
+        }
     }
 }
 
@@ -1692,6 +1743,10 @@ fn needs_of_stored(change: &Stored) -> Vec<ChangeNeed> {
         }
         Stored::GalaxyBounds { .. } => ChangeNeed::Route(&types::galaxies::PUT_BOUNDS),
         Stored::SpaceMove { to, .. } => ChangeNeed::Route(galaxies::move_route(to)),
+        Stored::Volume { act, .. } => ChangeNeed::Route(volumes::act_route(act)),
+        Stored::VolumeMount { mount, .. } => {
+            ChangeNeed::Route(volumes::mount_route(mount.is_some()))
+        }
     };
     vec![one]
 }
@@ -1842,9 +1897,19 @@ pub fn begun(outcome: &str) -> Option<Vec<ChangeId>> {
 
 const BEGUN: &str = "begun";
 
+/// What the Hub warned of when it made every change, when the review ended
+/// so: its outcome is `done`, then the warnings.
+pub fn made(outcome: &str) -> Option<Option<&str>> {
+    let warned = outcome.strip_prefix("done")?;
+    if warned.is_empty() {
+        return Some(None);
+    }
+    warned.strip_prefix(' ').map(Some)
+}
+
 fn state_of(row: &Row, now: i64) -> ReviewState {
     match (&row.outcome, row.used_at) {
-        (Some(done), _) if done == "done" => ReviewState::Done,
+        (Some(outcome), _) if made(outcome).is_some() => ReviewState::Done,
         (Some(outcome), _) if begun(outcome).is_some() => ReviewState::Begun,
         (Some(_), _) => ReviewState::Failed,
         (None, Some(_)) => ReviewState::Running,
@@ -1853,17 +1918,30 @@ fn state_of(row: &Row, now: i64) -> ReviewState {
     }
 }
 
+/// Whether nobody knows what a review that stopped made: its outcome has no
+/// count, or one with a `+`.
+pub fn is_unknown(row: &Row) -> bool {
+    let outcome = row.outcome.as_deref().unwrap_or_default();
+    let (code, counts) = outcome.split_once(' ').unwrap_or((outcome, ""));
+    may_have_been_made(code) && (counts.is_empty() || counts.contains('+'))
+}
+
 /// The code and the counts of a review that stopped: its outcome is the
-/// code, then `made/total`.
+/// code, then `made/total`, or `made+/total` where there may be more. The
+/// first count is of what is known to be made: none where that is nothing and
+/// there may be more.
 pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
     let outcome = row
         .outcome
         .as_deref()
-        .filter(|o| *o != "done" && begun(o).is_none())?;
+        .filter(|o| made(o).is_none() && begun(o).is_none())?;
     let (code, counts) = outcome.split_once(' ').unwrap_or((outcome, ""));
     let (made, total) = counts
         .split_once('/')
-        .map(|(m, t)| (m.parse().ok(), t.parse().ok()))
+        .map(|(m, t)| {
+            let known = (m != "0+").then(|| m.trim_end_matches('+').parse().ok());
+            (known.flatten(), t.parse().ok())
+        })
         .unwrap_or((None, None));
     Some((code.to_owned(), made, total))
 }
@@ -1895,6 +1973,11 @@ pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
         changes_made: failure(row).and_then(|(_, made, _)| made),
         changes_total: failure(row).and_then(|(_, _, total)| total),
         change_ids: row.outcome.as_deref().and_then(begun).unwrap_or_default(),
+        note: row
+            .outcome
+            .as_deref()
+            .and_then(|outcome| made(outcome).flatten())
+            .map(str::to_owned),
         strength: strength_of(&stored),
     })
 }
@@ -1941,6 +2024,26 @@ pub async fn create(
         }
         let (stored, space) =
             galaxies::prepare_move(&app, &caller, space_name.as_str(), to).await?;
+        let of = (space.id, space.name.to_string(), space.revision);
+        let id = app.auth.new_review_id()?;
+        let sent = (dashboard.session, transport, body.return_to.clone());
+        return keep(&app, &caller, sent, id, of, &[stored]).await;
+    }
+    // A mount is asked by its route too, which needs a permission in the
+    // galaxy and one in the space.
+    if let Some((of, mount)) = body.changes.iter().find_map(|c| match c {
+        ReviewChange::VolumeMount {
+            galaxy,
+            volume,
+            mount,
+        } => Some(((galaxy.as_str(), volume.as_str()), mount.as_ref())),
+        _ => None,
+    }) {
+        if body.changes.len() != 1 {
+            return Err(bad("the mount of a volume is the only change of its review").into());
+        }
+        let named = space_name.as_str();
+        let (stored, space) = volumes::prepare_mount(&app, &caller, named, of, mount).await?;
         let of = (space.id, space.name.to_string(), space.revision);
         let id = app.auth.new_review_id()?;
         let sent = (dashboard.session, transport, body.return_to.clone());
@@ -2303,6 +2406,11 @@ pub async fn create(
             | ReviewChange::GroupRole { .. }
             | ReviewChange::GalaxyMember { .. }
             | ReviewChange::GalaxyBounds { .. }
+            | ReviewChange::VolumeCreate { .. }
+            | ReviewChange::VolumeUpdate { .. }
+            | ReviewChange::VolumeDelete { .. }
+            | ReviewChange::VolumeRestore { .. }
+            | ReviewChange::VolumeMount { .. }
             | ReviewChange::SpaceMove { .. } => {
                 return Err(bad(
                     "a change of an account, a group, a role, an integration, a backend, a node \
@@ -2431,6 +2539,13 @@ pub async fn create(
     let of = (space.id, space.name.to_string(), space.revision);
     let sent = (dashboard.session, transport, body.return_to.clone());
     keep(&app, &caller, sent, id, of, &stored).await
+}
+
+/// The nil id, in the row of a review that is of no space.
+pub fn no_space() -> openseat_types::id::SpaceId {
+    "00000000-0000-0000-0000-000000000000"
+        .parse()
+        .expect("the nil id is an id")
 }
 
 /// Keeps the review of a space, or of an object of the Hub with the nil id,
@@ -2688,6 +2803,19 @@ async fn member_ids(app: &App, group: &openseat_store::model::Group) -> Result<V
     Ok(ids)
 }
 
+/// How many members a group has now, and a hash of their ids, sorted: enough
+/// to see that they are others, and small for a group of any size.
+async fn members_noted(
+    app: &App,
+    group: &openseat_store::model::Group,
+) -> Result<(u64, String), Error> {
+    use sha2::Digest as _;
+    let ids = member_ids(app, group).await?;
+    let hash = sha2::Sha256::digest(ids.join("\n").as_bytes());
+    let hash = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok((ids.len() as u64, hash))
+}
+
 /// Prepares the review of one change to an account, a group, a role, an
 /// integration, a backend or a node (D4a, D4b, roles AC7). The person must
 /// hold the permission of the change's route and have signed in afresh within
@@ -2715,9 +2843,7 @@ async fn create_admin(
         )
         .into());
     }
-    let no_space = "00000000-0000-0000-0000-000000000000"
-        .parse()
-        .expect("the nil id is an id");
+    let no_space = no_space();
     let sent = (session, transport, body.return_to.clone());
     match need_of(&body.changes[0]) {
         ChangeNeed::Server(perm) => require_server(&caller.p.subject(), perm)?,
@@ -2725,7 +2851,12 @@ async fn create_admin(
         // is asked for a fresh sign-in, for every change of a galaxy except
         // accepting an offer (`galaxies::person_for`).
         ChangeNeed::Route(_) => {
-            let (stored, name, revision) = galaxies::prepare(app, caller, &body.changes[0]).await?;
+            let change = &body.changes[0];
+            let (stored, name, revision) = if volumes::asked_route(change).is_some() {
+                volumes::prepare(app, caller, change).await?
+            } else {
+                galaxies::prepare(app, caller, change).await?
+            };
             let id = app.auth.new_review_id()?;
             let of = (no_space, name, revision);
             return keep(app, caller, sent, id, of, &[stored]).await;
@@ -3752,6 +3883,9 @@ async fn perform_admin(
         Stored::GalaxyMember { .. } | Stored::GalaxyBounds { .. } => {
             galaxies::perform(app, person, ctx, change).await
         }
+        Stored::Volume {
+            galaxy, act, of, ..
+        } => volumes::perform(app, person, ctx, (galaxy, act, of.as_ref())).await,
         _ => {
             let _ = row;
             Err(Error::new(
@@ -3950,6 +4084,8 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
             Stored::Access { shown, .. }
             | Stored::GalaxyMember { shown, .. }
             | Stored::GalaxyBounds { shown, .. }
+            | Stored::Volume { shown, .. }
+            | Stored::VolumeMount { shown, .. }
             | Stored::SpaceMove { shown, .. } => lines.extend(shown.iter().cloned()),
             Stored::AddressAdd { value, domain } => lines.push(format!(
                 "{} {} is added to the space.",
@@ -4424,6 +4560,13 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
     lines
 }
 
+/// Whether the error is of a change of a volume whose quota was stored before
+/// the rest was refused.
+fn quota_made(error: &Error) -> bool {
+    let detail = error.detail.as_ref();
+    detail.is_some_and(|d| d["quota_made"] == true)
+}
+
 /// What a change of an account, group, integration or backend that failed
 /// made: nothing, unless a backend's state was written and a step after it
 /// failed.
@@ -4432,6 +4575,14 @@ fn admin_failure(error: Error, words: Vec<String>) -> Failed {
         .detail
         .as_ref()
         .is_some_and(|d| d.get("state_written").is_some());
+    if quota_made(&error) {
+        return Failed {
+            made: vec!["The quota of the volume was changed.".to_owned()],
+            begun: Vec::new(),
+            left: vec!["How many spaces may write to the volume.".to_owned()],
+            error,
+        };
+    }
     if written {
         Failed {
             made: vec!["The state of the backend was written.".to_owned()],
@@ -4988,6 +5139,13 @@ fn instances(force: bool) -> &'static str {
     }
 }
 
+/// Whether an error with this code says nothing of whether the change was
+/// made: the Hub or its database stopped in the middle of it.
+fn may_have_been_made(code: &str) -> bool {
+    code == ErrorCode::StorageDatabaseUnavailable.as_str()
+        || code == ErrorCode::DeployInterrupted.as_str()
+}
+
 /// Why a review stopped, and what it made before: the page and the answer
 /// say both (DB-26 (5)).
 #[derive(Debug)]
@@ -5002,13 +5160,21 @@ pub struct Failed {
 }
 
 impl Failed {
+    /// Whether nobody knows if what was left was made too. An error may know
+    /// it better than its code does.
+    fn is_unknown(&self) -> bool {
+        let detail = self.error.detail.as_ref();
+        may_have_been_made(self.error.code.as_str()) && detail.is_none_or(|d| d["made"] != false)
+    }
+
     /// What is recorded: the code, then how many of how many lines were made
-    /// (a change only begun is not made).
+    /// (a change only begun is not made), with a `+` where there may be more.
     pub fn outcome(&self) -> String {
         format!(
-            "{} {}/{}",
+            "{} {}{}/{}",
             self.error.code.as_str(),
             self.made.len(),
+            if self.is_unknown() { "+" } else { "" },
             self.made.len() + self.begun.len() + self.left.len()
         )
     }
@@ -5030,11 +5196,16 @@ impl Failed {
                 say(&self.begun)
             )
         };
-        format!(
-            "Made before it stopped: {}{begun}. Not made: {}",
-            say(&self.made),
-            say(&self.left)
-        )
+        let made = say(&self.made);
+        let made = made.trim_end_matches('.');
+        let left = say(&self.left);
+        if self.is_unknown() {
+            return format!(
+                "Made before it stopped: {made}{begun}. It is not known whether these were made; \
+                 look before you prepare them again: {left}"
+            );
+        }
+        format!("Made before it stopped: {made}{begun}. Not made: {left}")
     }
 }
 
@@ -5073,12 +5244,25 @@ pub async fn perform(
     row: &Row,
     proof: Option<&ReviewProof>,
 ) -> Result<Done, Failed> {
-    perform_at(app, person, ctx, row, proof, strength_of).await
+    performed(app, person, ctx, row, proof, strength_of).await
 }
 
-/// [`perform`], with the strength of the changes as `strength_of` says it.
+/// [`perform`], with the strength of the changes as `strength_of` says it: for
+/// the tests alone, so no release build has it.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub async fn perform_at(
+    app: &Arc<App>,
+    person: Principal,
+    ctx: Ctx,
+    row: &Row,
+    proof: Option<&ReviewProof>,
+    strength_of: fn(&[Stored]) -> Strength,
+) -> Result<Done, Failed> {
+    performed(app, person, ctx, row, proof, strength_of).await
+}
+
+async fn performed(
     app: &Arc<App>,
     person: Principal,
     ctx: Ctx,
@@ -5156,7 +5340,11 @@ pub async fn perform_at(
     let lapsed = lapsed(app, &person, row, strong)
         .await
         .map_err(|e| stopped(e, 0))?;
-    if lapsed && stored[0].object().is_some() {
+    // What is no permission in the space cannot be compared with what the
+    // account has there: it is refused, and never left out.
+    let needs = stored.iter().flat_map(needs_of_stored);
+    let beyond_the_space = needs.map(ChangeNeed::in_space).any(|perm| perm.is_none());
+    if lapsed && (stored[0].object().is_some() || beyond_the_space) {
         return Err(stopped(
             Error::new(
                 ErrorCode::AuthFreshSigninRequired,
@@ -5768,6 +5956,9 @@ pub async fn perform_at(
             Stored::SpaceMove { to, galaxy, .. } => {
                 galaxies::perform_move(app, &caller(), row, &to, &galaxy).await
             }
+            Stored::VolumeMount {
+                galaxy, of, mount, ..
+            } => volumes::perform_mount(app, &caller(), row, (&galaxy, &of, mount.as_ref())).await,
             // Made by `perform_admin`, before the space is looked for.
             Stored::UserCreate { .. }
             | Stored::UserRole { .. }
@@ -5787,7 +5978,8 @@ pub async fn perform_at(
             | Stored::RoleDelete { .. }
             | Stored::GroupRole { .. }
             | Stored::GalaxyMember { .. }
-            | Stored::GalaxyBounds { .. } => Err(bad(
+            | Stored::GalaxyBounds { .. }
+            | Stored::Volume { .. } => Err(bad(
                 "a change of an account, a group, a role, an integration, a backend, a node or a \
                  galaxy is a review of its own",
             )),
@@ -5853,6 +6045,15 @@ pub async fn perform_at(
     })
 }
 
+/// How the one change of a review ended, by the answer of its handler: a `202`
+/// is a change that the Hub took and is making.
+async fn done_of(response: axum::response::Response) -> Done {
+    if response.status() == axum::http::StatusCode::ACCEPTED {
+        return Done::Begun(change_id_of(response).await.into_iter().collect());
+    }
+    Done::Made
+}
+
 /// The id of the change in a `202`, which says how it ends.
 async fn change_id_of(response: axum::response::Response) -> Option<ChangeId> {
     const MOST: usize = 1 << 20;
@@ -5903,8 +6104,10 @@ fn route_of(change: &Stored) -> Option<&'static Route> {
         | Stored::RoleDelete { .. }
         | Stored::GroupRole { .. }
         | Stored::GalaxyMember { .. }
-        | Stored::GalaxyBounds { .. } => return None,
+        | Stored::GalaxyBounds { .. }
+        | Stored::Volume { .. } => return None,
         Stored::SpaceMove { to, .. } => galaxies::move_route(to),
+        Stored::VolumeMount { mount, .. } => volumes::mount_route(mount.is_some()),
     })
 }
 
@@ -5929,6 +6132,9 @@ pub enum Done {
     Password { user: String, password: String },
     /// An account was disabled, and it was the last owner of galaxies.
     Ownerless(OwnerlessGalaxies),
+    /// Every change was made, and the Hub warns of something that the page
+    /// could not say before.
+    Warned(Vec<String>),
     /// A change was begun and is being made by the deployer, the replacement
     /// of instances included; each of these changes says how it ends.
     Begun(Vec<ChangeId>),
@@ -5942,6 +6148,7 @@ impl Done {
                 let ids = ids.iter().map(|id| format!(" {id}"));
                 std::iter::once(BEGUN.to_owned()).chain(ids).collect()
             }
+            Done::Warned(warnings) => format!("done {}", warnings.join(" ")),
             Done::Made | Done::Password { .. } | Done::Ownerless(_) => "done".to_owned(),
         }
     }
@@ -5952,6 +6159,7 @@ impl std::fmt::Debug for Done {
         match self {
             Done::Made => f.write_str("Made"),
             Done::Begun(ids) => f.debug_tuple("Begun").field(ids).finish(),
+            Done::Warned(warnings) => f.debug_tuple("Warned").field(warnings).finish(),
             Done::Ownerless(left) => f.debug_tuple("Ownerless").field(left).finish(),
             // The one-time password is not written to a log or a test's output.
             Done::Password { user, .. } => f
@@ -6023,10 +6231,20 @@ mod tests {
             ReviewChange::GalaxyMember { .. } => "galaxy_member",
             ReviewChange::GalaxyBounds { .. } => "galaxy_bounds",
             ReviewChange::SpaceMove { .. } => "space_move",
+            ReviewChange::VolumeCreate { .. } => "volume_create",
+            ReviewChange::VolumeUpdate { .. } => "volume_update",
+            ReviewChange::VolumeDelete { .. } => "volume_delete",
+            ReviewChange::VolumeRestore { .. } => "volume_restore",
+            ReviewChange::VolumeMount { .. } => "volume_mount",
         }
     }
 
-    const ALL_KINDS: [&str; 40] = [
+    const ALL_KINDS: [&str; 45] = [
+        "volume_create",
+        "volume_update",
+        "volume_delete",
+        "volume_restore",
+        "volume_mount",
         "settings",
         "secret_set",
         "secret_delete",
@@ -6285,28 +6503,25 @@ mod tests {
             ),
             (
                 "t_galaxies::CREATE_VOLUME",
-                none("a galaxy has no page of the dashboard yet"),
+                Words::Of(Strong, &["volume_create"]),
             ),
             (
                 "t_galaxies::UPDATE_VOLUME",
-                none("a galaxy has no page of the dashboard yet"),
+                Words::Of(Strong, &["volume_update"]),
             ),
             (
                 "t_galaxies::DELETE_VOLUME",
-                none("a galaxy has no page of the dashboard yet"),
+                Words::Of(Strong, &["volume_delete"]),
             ),
             (
                 "t_galaxies::RESTORE_VOLUME",
-                none("a galaxy has no page of the dashboard yet"),
+                Words::Of(Strong, &["volume_restore"]),
             ),
             (
                 "t_galaxies::PUT_MOUNT",
-                none("a galaxy has no page of the dashboard yet"),
+                Words::Of(Strong, &["volume_mount"]),
             ),
-            (
-                "t_galaxies::DELETE_MOUNT",
-                none("a galaxy has no page of the dashboard yet"),
-            ),
+            ("t_galaxies::DELETE_MOUNT", Words::More("volume_mount")),
         ]
     }
 
@@ -6980,6 +7195,14 @@ mod tests {
                 shown: Vec::new(),
             },
             "space_move" => space_move(into_a_galaxy()),
+            "volume_create" => a_volume(volumes::Act::Create(
+                serde_json::from_value(json!({ "name": "v", "kind": "process", "quota": 1 }))
+                    .unwrap(),
+            )),
+            "volume_update" => a_volume(volumes::Act::Update(Default::default())),
+            "volume_delete" => a_volume(volumes::Act::Delete),
+            "volume_restore" => a_volume(volumes::Act::Restore { delete_after: None }),
+            "volume_mount" => volume_mount(true),
             _ => panic!("no sample of {kind}"),
         }
     }
@@ -6991,11 +7214,84 @@ mod tests {
         }
     }
 
+    fn a_noted_volume() -> volumes::Of {
+        volumes::Of {
+            volume: a_who("v"),
+            revision: 1,
+            mounts: Vec::new(),
+        }
+    }
+
+    fn a_volume(act: volumes::Act) -> Stored {
+        Stored::Volume {
+            galaxy: a_who("analytics"),
+            act,
+            of: Some(a_noted_volume()),
+            shown: Vec::new(),
+        }
+    }
+
+    fn volume_mount(mounts: bool) -> Stored {
+        Stored::VolumeMount {
+            galaxy: a_who("analytics"),
+            of: a_noted_volume(),
+            mount: mounts.then(|| PutMount {
+                path: "/mnt/v".into(),
+                read_only: true,
+            }),
+            shown: Vec::new(),
+        }
+    }
+
     fn into_a_galaxy() -> galaxies::Destination {
         galaxies::Destination::Galaxy {
             control: 1,
             groups: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_202_is_a_change_begun() {
+        let id = ChangeId::new();
+        let body = serde_json::json!({ "id": id });
+        let begun = done_of(super::super::accepted(&body)).await;
+        assert_eq!(begun, Done::Begun(vec![id]));
+        assert_eq!(done_of(ok(&body)).await, Done::Made);
+    }
+
+    #[test]
+    fn what_may_have_been_made_is_not_said_to_be_not_made() {
+        let failed = |code| Failed {
+            error: Error::new(code, "it stopped"),
+            made: vec!["One.".into()],
+            begun: Vec::new(),
+            left: vec!["Two.".into()],
+        };
+        let lines = |code| failed(code).lines();
+        for code in [
+            ErrorCode::StorageDatabaseUnavailable,
+            ErrorCode::DeployInterrupted,
+        ] {
+            assert_eq!(
+                lines(code),
+                "Made before it stopped: One. It is not known whether these were made; look \
+                 before you prepare them again: Two."
+            );
+        }
+        assert!(lines(ErrorCode::AuthForbidden).ends_with("Not made: Two."));
+
+        // What is recorded says it too, and an error that knows better counts.
+        for code in [
+            ErrorCode::StorageDatabaseUnavailable,
+            ErrorCode::DeployInterrupted,
+        ] {
+            assert_eq!(failed(code).outcome(), format!("{} 1+/2", code.as_str()));
+            let mut known = failed(code);
+            known.error.detail = Some(serde_json::json!({ "made": false }));
+            assert_eq!(known.outcome(), format!("{} 1/2", code.as_str()));
+        }
+        let refused = failed(ErrorCode::AuthForbidden).outcome();
+        assert_eq!(refused, "auth.forbidden 1/2");
     }
 
     #[test]
@@ -7006,6 +7302,12 @@ mod tests {
         }
         for other in ["done", "review.object_changed", "begun.x 0/1"] {
             assert_eq!(begun(other), None, "{other}");
+        }
+        let warned = Done::Warned(vec!["One.".into(), "Two.".into()]).outcome();
+        assert_eq!(made(&warned), Some(Some("One. Two.")));
+        assert_eq!(made(&Done::Made.outcome()), Some(None));
+        for other in ["begun", "donex", "review.object_changed 0/1"] {
+            assert_eq!(made(other), None, "{other}");
         }
     }
 
@@ -7100,6 +7402,16 @@ mod tests {
             }),
             "galaxy_bounds" => json!({ "galaxy": "analytics", "bounds": { "max_spaces": 3 } }),
             "space_move" => json!({ "to": { "galaxy": "analytics" } }),
+            "volume_create" => json!({ "galaxy": "analytics", "volume": {
+                "name": "v", "kind": "process", "quota": 1
+            } }),
+            "volume_update" => json!({
+                "galaxy": "analytics", "volume": "v", "update": { "quota": 1 }
+            }),
+            "volume_delete" | "volume_restore" => json!({ "galaxy": "analytics", "volume": "v" }),
+            "volume_mount" => json!({ "galaxy": "analytics", "volume": "v", "mount": {
+                "path": "/mnt/v", "read_only": true
+            } }),
             _ => panic!("no sample of {kind}"),
         };
         body["kind"] = json!(kind);
@@ -7220,6 +7532,11 @@ mod tests {
                 t::PUT_OFFER,
             ),
             (moves(json!("me")), space_move(me), t::ACCEPT),
+            (
+                json!({ "kind": "volume_mount", "galaxy": "analytics", "volume": "v" }),
+                volume_mount(false),
+                t::DELETE_MOUNT,
+            ),
         ] {
             let change: ReviewChange = serde_json::from_value(change).unwrap();
             for need in [need_of(&change), needs_of_stored(&stored)[0]] {

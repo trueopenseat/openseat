@@ -139,6 +139,24 @@ impl Hub {
         Hub::of(dir, app.await.unwrap()).await
     }
 
+    /// [`Hub::start`] with this clock of the accounts and galaxies.
+    #[allow(dead_code)]
+    pub async fn start_at(clock: Arc<dyn openseat_auth::Clock>) -> Hub {
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let app = startup::build_with_backends(
+            config(dir.path(), ""),
+            None,
+            clock,
+            openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
+            Arc::new(openseat_dispatch::SystemClock::new()),
+            Vec::new(),
+        );
+        Hub::of(dir, app.await.unwrap()).await
+    }
+
     async fn of(dir: tempfile::TempDir, app: Arc<App>) -> Hub {
         startup::recover(&app).await.unwrap();
         let otp = app.auth.init_admin("adm", None).await.unwrap().password;
@@ -367,6 +385,15 @@ impl Hub {
         let request = Request::builder().method("GET");
         let (status, page) = self.browser(review, request, Body::empty()).await;
         assert_eq!(status, 200, "{page}");
+        page
+    }
+
+    /// The page of a review that was agreed to once.
+    #[allow(dead_code)]
+    pub async fn used_page(&self, review: &Prepared) -> String {
+        let request = Request::builder().method("GET");
+        let (status, page) = self.browser(review, request, Body::empty()).await;
+        assert_eq!(status, 409, "{page}");
         page
     }
 

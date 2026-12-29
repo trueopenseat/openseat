@@ -13,9 +13,9 @@
 use super::rule_principal;
 use super::{
     ApiResult, App, Caller, Ctx, Done, Error, ErrorCode, NotedRole, Principal, PrincipalKind,
-    ReviewChange, RoleKind, Route, Row, Shape, Stored, Who, Whose, bad, count, error_of,
-    gains_and_losses, group_named, member_ids, permission_text, role_as_noted, role_text,
-    roles_named_by, rules, types, visible,
+    ReviewChange, RoleKind, Route, Row, Shape, Stored, Who, Whose, bad, count, done_of, error_of,
+    gains_and_losses, group_named, member_ids, members_noted, permission_text, quota_made,
+    role_as_noted, role_text, roles_named_by, rules, types, visible,
 };
 use crate::api::access::space_name;
 use crate::api::galaxies::{NotedMember, delete_member_noting, principal_of, put_member_noting};
@@ -65,11 +65,13 @@ pub enum Destination {
     },
 }
 
-/// A group that a change reaches, with the ids of who is in it.
+/// A group that a change reaches, with how many are in it and a hash of their
+/// ids.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotedGroup {
     pub group: Who,
-    pub member_ids: Vec<String>,
+    pub members: u64,
+    pub hash: String,
 }
 
 /// A rule that counts only for a member, by its space and its role.
@@ -146,7 +148,7 @@ pub(super) fn member_route(gets_a_role: bool) -> &'static Route {
 /// What an account holds by its server role alone counts only after a fresh
 /// sign-in (DB-25 (3)), and the acts of a galaxy are refused without one. To
 /// accept an offer is the act of the account it is made to.
-fn person_for(app: &App, caller: &Caller, route: &'static Route) -> ApiResult<Caller> {
+pub(super) fn person_for(app: &App, caller: &Caller, route: &'static Route) -> ApiResult<Caller> {
     let accepts = route.path == types::galaxies::ACCEPT.path;
     if !accepts && effective_subject(app, &caller.p).limited {
         return Err(Error::new(
@@ -159,7 +161,7 @@ fn person_for(app: &App, caller: &Caller, route: &'static Route) -> ApiResult<Ca
     of_person(caller.p.as_the_person(), caller.ctx.clone(), route)
 }
 
-fn galaxy_who(galaxy: &Galaxy) -> Who {
+pub(super) fn galaxy_who(galaxy: &Galaxy) -> Who {
     Who {
         name: galaxy.name.to_string(),
         id: galaxy.id.to_string(),
@@ -735,8 +737,10 @@ async fn members_of(app: &App, galaxy: &Galaxy) -> Result<Members, Error> {
             Member::User(_) => *accounts += 1,
             Member::Group(id) => {
                 if let Some(group) = store.group(id).await? {
+                    let (members, hash) = members_noted(app, &group).await?;
                     groups.push(NotedGroup {
-                        member_ids: member_ids(app, &group).await?,
+                        members,
+                        hash,
                         group: Who {
                             name: group.name,
                             id: id.to_string(),
@@ -768,12 +772,15 @@ async fn members_of(app: &App, galaxy: &Galaxy) -> Result<Members, Error> {
         if accounts > 0 {
             by.push(count(accounts, "account"));
         }
-        for noted in &groups {
-            by.push(format!(
-                "the group {} with {} now and whoever is in it later too",
-                noted.group.text(),
-                count(noted.member_ids.len() as u64, "account")
-            ));
+        if !groups.is_empty() {
+            let groups = groups.iter().map(|noted| {
+                format!(
+                    "the group {} with {} now and whoever is in it later too",
+                    noted.group.text(),
+                    count(noted.members, "account")
+                )
+            });
+            by.push(listed(&groups.collect::<Vec<_>>()));
         }
         members.lines.push(format!(
             "From then on the members of the galaxy hold in it, by the galaxy role {} {gives}. \
@@ -934,7 +941,7 @@ async fn prepare_acceptance(
     Ok((stored, space))
 }
 
-fn changed(what: &str) -> Error {
+pub(super) fn changed(what: &str) -> Error {
     Error::new(
         ErrorCode::ReviewObjectChanged,
         format!(
@@ -947,12 +954,17 @@ fn changed(what: &str) -> Error {
 /// The refusal of a handler as the review answers it: `what` changed, where
 /// something it noted is not there any more or is another. A galaxy the
 /// person may not open any more is there, and the refusal is of the person.
-async fn refusal(app: &App, error: Error, what: &str, galaxy: &Who) -> Error {
+pub(super) async fn refusal(app: &App, error: Error, what: &str, galaxy: &Who) -> Error {
+    // A part of it was made, and the error says which.
+    if quota_made(&error) {
+        return error;
+    }
     match error.code {
         ErrorCode::ConflictRevision
         | ErrorCode::RequestNotFound
         | ErrorCode::RoleNotFound
         | ErrorCode::OfferNotFound
+        | ErrorCode::VolumeNotFound
         | ErrorCode::ReviewObjectChanged => changed(what),
         ErrorCode::GalaxyNotFound => {
             let gone = match galaxy.id.parse::<GalaxyId>() {
@@ -1056,7 +1068,7 @@ pub(super) async fn perform(
         _ => return Err(bad("this is no change of a galaxy")),
     };
     match done {
-        Ok(_) => Ok(Done::Made),
+        Ok(response) => Ok(done_of(response).await),
         Err(error) => Err(refusal(app, error_of(error), &what, galaxy).await),
     }
 }
@@ -1099,7 +1111,10 @@ pub(super) async fn perform_move(
                     Err(_) => None,
                 };
                 let same = match now {
-                    Some(group) => member_ids(app, &group).await? == noted.member_ids,
+                    Some(group) => {
+                        let (members, hash) = members_noted(app, &group).await?;
+                        members == noted.members && hash == noted.hash
+                    }
                     None => false,
                 };
                 if !same {
