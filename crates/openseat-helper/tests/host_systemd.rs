@@ -2821,14 +2821,16 @@ fn a_hard_quota_holds(name_id: u32, kind: &str, errno: i32) {
 import os
 def fill(name, mib):
     block = b"x" * (1 << 20)
-    fd = os.open(f"/mnt/shared/{name}", os.O_WRONLY | os.O_CREAT, 0o640)
-    for n in range(mib):
-        try:
+    n = 0
+    try:
+        # XFS takes no new file either once the quota is used to its last block.
+        fd = os.open(f"/mnt/shared/{name}", os.O_WRONLY | os.O_CREAT, 0o640)
+        for n in range(mib):
             os.write(fd, block)
             os.fsync(fd)
-        except OSError as e:
-            print(name, "stopped", e.errno, n, flush=True)
-            return
+    except OSError as e:
+        print(name, "stopped", e.errno, n, flush=True)
+        return
     print(name, "whole", flush=True)
 fill("large", 64)
 os.system("chattr -p 12345 /mnt/shared/large; chattr -P /mnt/shared; chattr -p 12345 /mnt/shared")
