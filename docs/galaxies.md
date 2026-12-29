@@ -471,10 +471,12 @@ each backend has:
     another project (`chattr -p`): the call is refused in every instance and
     run. A network file system such as NFS keeps no such quota.
 *   **Only measured**: the Hub counts what the volume holds, every 10 minutes
-    (`galaxies.volume_scan_interval`). A program can write more, and can fill
-    the disk. Above the quota the volume is `over_quota`: it gets no new mount
-    that writes and no lower quota. Such volumes can be made only when the
-    operator accepts them with `storage.measured_quotas = true`
+    (`galaxies.volume_scan_interval`) and after a change of the quota, where a
+    count of the last minute serves until the next. "Measured" names the time
+    at which the count began. A program can write more, and can fill the disk.
+    Above the quota the volume is `over_quota`: it gets no new mount that
+    writes and no lower quota. Such volumes can be made only when the operator
+    accepts them with `storage.measured_quotas = true`
     ([`volume.quota_unavailable`](./troubleshooting.md#volumequota_unavailable)).
 
 ### One writer, and databases

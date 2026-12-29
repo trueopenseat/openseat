@@ -188,6 +188,17 @@ fn removals(hub: &Hub) -> usize {
     count(hub, |call| matches!(call, Call::RemoveVolume { .. }))
 }
 
+/// The volume with a quota of so many MiB.
+async fn resized(hub: &Hub, id: VolumeId, quota: u64) -> (Volume, Vec<String>) {
+    let change = VolumeChange {
+        quota: Some(quota * MIB),
+        ..VolumeChange::default()
+    };
+    let revision = row(hub, id).await.unwrap().revision;
+    let resized = hub.deployer.resize_volume(id, revision, change, hub.user);
+    resized.await.unwrap()
+}
+
 fn measures(hub: &Hub) -> usize {
     count(hub, |call| matches!(call, Call::MeasureVolume { .. }))
 }
@@ -1250,6 +1261,11 @@ async fn over_quota_is_seen_and_said() {
         .unwrap();
     assert_eq!(now.state, VolumeState::Ready);
 
+    hub.clock.advance(2 * MINUTE);
+    hub.until("the measure after the change", || async {
+        row(&hub, raw.id).await.unwrap().measured_at == Some(hub.now())
+    })
+    .await;
     hub.clock.advance(2 * MINUTE);
     // Busy says nothing of the volume; a measure that fails says that it
     // may hold more.
@@ -3025,8 +3041,12 @@ async fn a_volume_is_not_measured_again_and_again() {
     assert_eq!(resize(21).await, VolumeState::Ready);
     hub.deployer.measure_volume(raw.id).await.unwrap();
     assert_eq!(walks(), 1);
-    // After a while it is worth another look.
+    // After a while it is worth another look, which the changes asked for.
     hub.clock.advance(2 * MINUTE);
+    hub.until("the measure after the changes", || async {
+        row(&hub, raw.id).await.unwrap().measured_at == Some(hub.now())
+    })
+    .await;
     hub.deployer.measure_volume(raw.id).await.unwrap();
     assert_eq!(walks(), 2);
 
@@ -3075,6 +3095,113 @@ async fn a_volume_is_not_measured_again_and_again() {
     hub.clock.advance(2 * MINUTE);
     hub.deployer.measure_volume(raw.id).await.unwrap();
     assert_eq!(hub.backend.volume_calls(raw.id), calls + 2);
+}
+
+/// What a volume holds is known of the moment its measure began, also when
+/// somebody else is told of it later; and a change of the quota has it measured
+/// again as soon as that may be, without a look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_measure_is_of_the_moment_it_began() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(4 * MIB));
+    let begun = hub.now();
+    hub.backend.hold_volume(raw.id, true);
+    let calls = hub.backend.volume_calls(raw.id);
+    let deployer = hub.deployer.clone();
+    let first = tokio::spawn(async move { deployer.measure_volume(raw.id).await });
+    hub.until("the measure", || async {
+        hub.backend.volume_calls(raw.id) == calls + 1
+    })
+    .await;
+    hub.clock.advance(Duration::from_secs(20));
+    hub.backend.hold_volume(raw.id, false);
+    first.await.unwrap().unwrap();
+    let now = row(&hub, raw.id).await.unwrap();
+    assert_eq!(
+        now.measured_at,
+        Some(begun),
+        "what came later may be missed"
+    );
+
+    hub.fake.set_volume_use(raw.id, holding(30 * MIB));
+    hub.clock.advance(Duration::from_secs(30));
+    for quota in [20, 3] {
+        assert_eq!(measures(&hub), 1);
+        let (changed, _) = resized(&hub, raw.id, quota).await;
+        let over = quota == 3;
+        assert_eq!(changed.state == VolumeState::OverQuota, over, "{changed:?}");
+        assert_eq!(changed.used_bytes, Some(4 << 20));
+        assert_eq!(changed.measured_at, Some(begun));
+        assert_eq!(changed.updated_at, hub.now());
+    }
+    hub.clock.advance(Duration::from_secs(29));
+    hub.breathe().await;
+    assert_eq!(measures(&hub), 1, "the backend is spared for a while");
+    hub.clock.advance(Duration::from_secs(1));
+    hub.until("the measure after the change", || async {
+        row(&hub, raw.id).await.unwrap().used_bytes == Some(30 << 20)
+    })
+    .await;
+    let now = row(&hub, raw.id).await.unwrap();
+    assert_eq!(now.measured_at, Some(hub.now()));
+    hub.clock.advance(5 * MINUTE);
+    hub.breathe().await;
+    assert_eq!(measures(&hub), 2, "two changes, and one measure after them");
+}
+
+/// What this node found a while ago does not take the place of what another
+/// one found since, by clocks that may differ; the state is that of the newest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_measure_does_not_replace_a_newer_one() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(4 * MIB));
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    hub.clock.advance(Duration::from_secs(10));
+    hub.fake.set_volume_use(raw.id, holding(30 * MIB));
+    let other = other_node(&hub, measuring()).await;
+    other.deployer.measure_volume(raw.id).await.unwrap();
+    let newest = row(&hub, raw.id).await.unwrap();
+    assert_eq!(
+        (newest.used_bytes, newest.measured_at),
+        (Some(30 << 20), Some(hub.now()))
+    );
+    let (changed, _) = resized(&hub, raw.id, 20).await;
+    assert_eq!(changed.used_bytes, newest.used_bytes);
+    assert_eq!(changed.measured_at, newest.measured_at);
+    assert_eq!(changed.state, VolumeState::OverQuota);
+
+    // The clock of the node that measured last is behind this one's by a
+    // little, and its row looks older than what this node keeps.
+    let stored = async |at: i64| {
+        hub.on_the_database(&format!(
+            "UPDATE galaxy_volumes SET used_bytes = 7, measured_at = {at}"
+        ))
+        .await;
+    };
+    stored(hub.now() - 40_000).await;
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    let kept = row(&hub, raw.id).await.unwrap();
+    assert_eq!(kept.used_bytes, Some(7));
+
+    // A walk made now counts, although the clock of the other was ahead; and
+    // a time that no clock can have is not believed.
+    for ahead in [30_000, 3_600_000] {
+        hub.clock.advance(2 * MINUTE);
+        hub.until("the measure after the change", || async {
+            row(&hub, raw.id).await.unwrap().used_bytes == Some(30 << 20)
+        })
+        .await;
+        hub.clock.advance(2 * MINUTE);
+        stored(hub.now() + ahead).await;
+        hub.deployer.measure_volume(raw.id).await.unwrap();
+        let now = row(&hub, raw.id).await.unwrap();
+        assert_eq!(now.used_bytes, Some(30 << 20), "{ahead}");
+        assert_eq!(now.measured_at, Some(hub.now()), "{ahead}");
+    }
 }
 
 /// A removal may have to wait for its turn on the backend and then walk
