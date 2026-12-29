@@ -269,7 +269,18 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   the quotas and the groups of volumes, `openseat admin status` shows how
   each backend keeps quotas, and `openseat-hub backup` names the directory it
   leaves out. In a cluster, a node with other settings for volumes does not
-  join. An installation without volumes sees no change.
+  join. An installation without volumes sees no change. When
+  `storage.project_ids` is set, the helper's log names units of an earlier
+  helper, whose programs could leave a hard quota.
+- Volumes on `podman` were tried on a real Podman 4.9.3, on a machine without
+  cgroup controllers and with the limits of containers taken out for it; what
+  is left to try on a host is in
+  [docs/podman.md](docs/podman.md#what-was-not-tried). An image with a link in
+  place of `/mnt` starts nothing with a volume. `scripts/podman-tests.sh` has
+  a section `VOLUMES`, and runs `e2e_volumes`.
+- Fixed: on a host whose kernel has no IPv6, a `podman` backend refused every
+  app with `network = "allow"`, the default, because its probe could not try
+  the metadata addresses of IPv6. They now count as not reached there.
 - In a galaxy's space, whoever may deploy there attaches integrations for
   viewers, and nobody's own account is used for the space's jobs
   (`space.galaxy_owned`). The page that asks a viewer names the galaxy and

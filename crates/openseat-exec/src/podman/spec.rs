@@ -520,6 +520,8 @@ pub fn user_arg((uid, gid): (u32, u32)) -> String {
 
 /// The mask the container starts with: files of a container that may write
 /// into a volume are its group's too (GX-27); of any other, its own alone.
+/// It has no effect on the app: the shim starts the command with its own
+/// `WORKLOAD_MASK`, `0007`, whatever stands here (C95).
 pub fn umask_of(plan: &ContainerPlan) -> &'static str {
     if plan.volumes.volumes.iter().any(|v| !v.read_only) {
         "0007"

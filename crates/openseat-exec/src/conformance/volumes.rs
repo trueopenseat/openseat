@@ -180,13 +180,16 @@ pub async fn a_volume_is_removed_whole_and_only_it<B: Backend>(backend: &B, harn
             .await
             .expect("create a volume");
     }
+    // `chmod 500` keeps the set-group-ID bit that a directory of a volume
+    // has, and a unit of the `systemd` kind may not set that bit; with five
+    // digits the bit goes.
     let script = "set -e; umask 007; echo kept > $OPENSEAT_VOLUME_KEPT/file; \
                   echo too > $OPENSEAT_VOLUME_KEPT/other; \
                   mkdir -p $OPENSEAT_VOLUME_GONE/deep/er; \
                   echo gone > $OPENSEAT_VOLUME_GONE/deep/er/file; \
                   ln -s $OPENSEAT_VOLUME_KEPT $OPENSEAT_VOLUME_GONE/link; \
                   ln -s $OPENSEAT_VOLUME_KEPT/file $OPENSEAT_VOLUME_GONE/deep/link; \
-                  chmod 500 $OPENSEAT_VOLUME_GONE/deep/er";
+                  chmod 00500 $OPENSEAT_VOLUME_GONE/deep/er";
     let spec = run_with_volume(harness.run_spec(script), gone, "gone");
     end_run(backend, run_with_volume(spec, kept, "kept")).await;
     let before = backend.measure_volume(kept).await.expect("measure");

@@ -21,6 +21,12 @@
 # script takes `python3.13` from the PATH, or the interpreter that
 # OPENSEAT_TEST_PYTHON names.
 #
+# The tests of a hard quota (host_systemd) also need a kernel with project
+# quotas on ext4 and XFS, loop devices, and `setquota`, `mkfs.ext4` and
+# `mkfs.xfs` (packages `quota`, `e2fsprogs`, `xfsprogs`). Without them those
+# tests FAIL; they do not skip. A machine that can never have them leaves
+# them out by name with OPENSEAT_LEAVE_OUT_TESTS.
+#
 # The R tests (Shiny for R and Plumber in the sandbox) also need R with
 # `Rscript` beside it, the compilers R packages are built with (on Ubuntu:
 # `apt-get install r-base-core r-base-dev`), and an R package repository
@@ -83,7 +89,7 @@
 # The neutral suite (C46) is the end-to-end tests of the Hub that name no
 # mechanism (e2e_fastapi, e2e_sessions, e2e_per_user, e2e_jobs,
 # e2e_hub_socket, e2e_unstable_parts, e2e_variants, e2e_scheduler,
-# e2e_rebuild). Here
+# e2e_rebuild, e2e_volumes). Here
 # they run with OPENSEAT_TEST_BACKEND=systemd, one test at a time, on the
 # helper's data directory: each test empties it first and deletes its
 # spaces at its end. A part of a test that names a mechanism of the
@@ -114,6 +120,8 @@
 #                        outside the checkout (its `.cargo/config.toml` would
 #                        be read by the build), and mode 0755; the script
 #                        refuses a directory below any `.cargo` configuration.
+#   OPENSEAT_LEAVE_OUT_TESTS     the whole names of tests to leave out, with
+#                        spaces between them. Each is printed as LEFT OUT.
 #   OPENSEAT_TEST_QUARTO         the path of the `quarto` program (1.11.9).
 #   OPENSEAT_TEST_PANDOC         the path of the `pandoc` program (3.9).
 #                        Each is listed as a tool of the test configuration.
@@ -140,7 +148,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,105p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,134p' "$0"; exit 0 ;;
     *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
@@ -622,6 +630,13 @@ TOML
   export OPENSEAT_HOST_HOSTILE_CONFIG="$state/hostile-build.toml"
   export OPENSEAT_CLI_BINARY="$target/debug/openseat"
   unset OPENSEAT_SKIP_HOST_TESTS
+  # The tests that this machine can never run, each by its whole name.
+  leave_out=()
+  for name in ${OPENSEAT_LEAVE_OUT_TESTS:-}; do
+    [[ "$name" =~ ^[a-z0-9_]{20,}$ ]] || die "OPENSEAT_LEAVE_OUT_TESTS holds $name; give the whole names of tests"
+    say "LEFT OUT by name: $name"
+    leave_out+=(--skip "$name")
+  done
 
   failed=0; ran=0
   while read -r who suite binary; do
@@ -637,7 +652,7 @@ TOML
     say "running $name as $who${backend:+ on the backend $backend}"
     since=$(date '+%Y-%m-%d %H:%M:%S')
     if [ "$who" = root ]; then
-      if ! "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"}; then
+      if ! "$binary" --test-threads=1 --nocapture "${leave_out[@]}" ${test_filter:+"$test_filter"}; then
         failed=$((failed + 1))
         # What openseat-pam and PAM's modules said: the program's reasons
         # and PAM's result codes, never a password.
@@ -659,7 +674,7 @@ TOML
       # is missing.
       setpriv --reuid=$hubuser --regid=$hubuser --init-groups \
         env HOME="$state/home" ${backend:+OPENSEAT_TEST_BACKEND=$backend} \
-        "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
+        "$binary" --test-threads=1 --nocapture "${leave_out[@]}" ${test_filter:+"$test_filter"} || failed=$((failed + 1))
     fi
   done < "$list"
   check_runtime_paths || failed=$((failed + 1))
@@ -711,8 +726,9 @@ programs root host -p openseat-helper --test host_systemd \
   && programs openseat neutral -p openseat-hub --test e2e_fastapi --test e2e_sessions \
        --test e2e_per_user --test e2e_jobs --test e2e_hub_socket --test e2e_unstable_parts \
        --test e2e_variants --test e2e_scheduler --test e2e_rebuild \
+       --test e2e_volumes \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 17 ] || die "expected seventeen test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 18 ] || die "expected eighteen test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"

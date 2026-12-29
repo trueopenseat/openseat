@@ -1635,6 +1635,47 @@ Known limits:
 *   **What the galaxy's people know stays known.** After a move, the values of
     secrets that a former member set are the same as before.
 
+## Galaxies: volumes (galaxies, GX3)
+
+What was read: who reaches the files of a volume, what the helper does as root
+for it, and what a program can do to its quota. It was read by its author and
+by automated reviews, not by a person who did not write it. This is about the
+`systemd` kind; `process` separates nothing.
+
+*   **The group is the only key.** A volume is a directory of root's with mode
+    2770 and a group of its own. Only a unit that mounts it gets that group,
+    and only that unit has it below `/mnt`. A space's user without the group
+    does not open it from outside its unit either, also with the directories
+    above open. Tests: `another_space_cannot_reach_the_volume`,
+    `no_user_of_a_space_opens_a_volume_outside_its_unit`,
+    `the_systemd_backend_passes_the_conformance_suite`.
+*   **The directory that was checked is the one that is mounted.** The helper
+    follows no link on the way, and the first program of the unit compares the
+    directory it finds with the one the helper opened. Tests:
+    `a_volume_bind_swapped_before_the_start_is_refused`,
+    `no_link_on_the_way_to_the_volumes_is_followed`.
+*   **Read-only is the mount's.** The unit cannot mount again or unmount.
+    Test: `a_read_only_volume_is_read_only`. A socket or a named pipe in the
+    volume still joins a reader and a writer.
+*   **The writer is one.** A space that lost its mount counts as a writer until
+    nothing of it runs. Tests: `a_run_keeps_its_mount_while_the_mounts_change`,
+    `one_space_writes_and_another_reads`.
+*   **A program cannot leave its quota.** The quota counts by the project of a
+    file, which its owner may change. A filter refuses the calls in every unit
+    and in what it starts. A unit of a helper before the filter holds a start
+    with an enforced quota of the same space back, and is named in the log.
+    Tests: `a_program_cannot_change_the_project_of_its_files`,
+    `an_application_cannot_change_the_project_of_its_files`,
+    `a_starting_unit_cannot_be_taken_over_by_a_program_of_its_space`,
+    `a_unit_of_an_earlier_helper_holds_a_hard_quota_back`.
+*   **The groups come back before a dynamic user can have them.** Tests:
+    `the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start`,
+    `the_volume_is_there_after_a_reboot`.
+
+Not run: a real reboot; a write past an enforced quota on ext4 and XFS, whose
+tests fail on a kernel without project quotas; an upgrade from a package
+before the filter with instances running.
+
 ## Opening files of a tree somebody else wrote, without `openat2` (2026-12-28)
 
 The hand-over of a run's output (the helper, as root), the output served to

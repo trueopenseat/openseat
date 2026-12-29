@@ -14,7 +14,8 @@
 # `systemd` and the `podman` backend of one Hub and back. NEUTRAL (piece
 # 4.3-L) runs the neutral suite of the Hub with OPENSEAT_TEST_BACKEND=podman,
 # one test at a time, and CUJ runs CUJ-C3 through a running Hub (the Hub's
-# test `e2e_images`). Without Podman
+# test `e2e_images`). VOLUMES (GX4) runs the volumes of galaxies, and raises
+# a set-up of before volumes with an app running. Without Podman
 # the exec crate's `podman_conformance` test skips, saying so, and
 # `podman_fake` covers what a fake runtime can.
 set -eu

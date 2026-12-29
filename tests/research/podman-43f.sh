@@ -90,6 +90,28 @@
 #            line or its `F43-FAILED|<check>|<detail>` line, and goes on
 #            to the next; it fails at the end. A check it did not reach
 #            is a FAIL with its panic
+#   VOLUMES  the volumes of galaxies (GX4). First a host of before volumes:
+#            the record says version 1 and the backend's directory of
+#            volumes is not there. The test
+#            `a_set_up_of_before_volumes_is_raised_with_an_app_running`
+#            starts an app and is refused a volume, with the command that
+#            helps (VOL-UPGRADE-BEFORE); the set-up is printed and run
+#            again, and the app's container is the same process as before
+#            (VOL-UPGRADE-SETUP); the app still answers and a volume works
+#            (VOL-UPGRADE-AFTER). VOL-GROUPADD: `inspect` gives a
+#            container's groups as the numbers it was made with, which the
+#            Hub compares before each start. Then
+#            `volumes_on_the_real_podman`, with three images made from the
+#            test image: the cases every kind passes (VOL-CASES), ids,
+#            groups and mask in the container (VOL-IDS), read-only enforced
+#            (VOL-READ-ONLY), a socket and a pipe in a volume (VOL-SOCKET),
+#            an image with files in /mnt (VOL-MNT-HIDDEN) or a link in its
+#            place (VOL-MNT-LINK), an image with groups named by numbers
+#            (VOL-GROUP-NAME) and a run ended at its deadline
+#            (VOL-DEADLINE). It prints as the test of RUNS does. The
+#            directory of volumes is $VOLUMES, made here and removed at the
+#            end. Hard quotas are in the helper's own tests
+#            (scripts/host-tests.sh). A test that says `skipped` is a FAIL
 #   LIVE     piece 4.3-I, CUJ-C3: living with an image whose reference
 #            moves. Two images are built in the job, both FROM the test
 #            image: the first under $CUJ_IMAGE, the second under its tag
@@ -228,6 +250,7 @@ DATA=$WORK/hub-data
 KEYS=$WORK/hub-keys
 CONFIG=$WORK/hub.toml
 IMAGE=localhost/openseat-test:1
+VOLUME_IMAGE=localhost/openseat-test-volumes
 # What BUILD leaves, where the Hub's user can run it.
 HUBBIN=$WORK/openseat-hub
 # The namespace of every configuration the Hub's tests read here
@@ -240,6 +263,9 @@ HUBBIN=$WORK/openseat-hub
 TEST_NS=podtest
 TEST_PREFIX=openseat-ns-$TEST_NS
 SUITEBIN=$WORK/podman_conformance
+# The volumes of every configuration written here (`storage.volumes_dir`):
+# outside each data directory, on a way that others may pass.
+VOLUMES=/var/lib/openseat-$TEST_NS-volumes
 FAILED=0
 # A Podman outside the tested line (4.9.x) on a test host: the exact
 # version, which every configuration this script writes then names as
@@ -256,6 +282,11 @@ export OPENSEAT_TEST_PODMAN_ACCEPT_VERSION=$ACCEPT_VERSION
 podman_table() {
   [ -n "$ACCEPT_VERSION" ] && printf '\n[backends.podman]\naccept_version = "%s"\n' "$ACCEPT_VERSION"
   return 0
+}
+
+# Where the volumes are, for every configuration.
+storage_table() {
+  printf '[storage]\nvolumes_dir = "%s"\nmeasured_quotas = true\n' "$VOLUMES"
 }
 
 res() {
@@ -332,6 +363,8 @@ allow_insecure_cookies = true
 [content]
 mode = "subdomain"
 domain = "apps.test"
+
+$(storage_table)
 
 [[backends]]
 name = "pod"
@@ -479,6 +512,14 @@ s_BUILD() {
   fi
 }
 
+# Prints the set-up for $CONFIG, which names a directory for volumes, and
+# runs it. Its log is setup-volumes.log.
+setup_with_volumes() {
+  write_config
+  install -d -m 0711 -o "$HUB" -g "$HUB" "$VOLUMES"
+  "$HUBBIN" containers setup --print --config "$CONFIG" > "$WORK/setup-volumes.sh" 2> "$WORK/setup-volumes.log" \
+    && bash "$WORK/setup-volumes.sh" >> "$WORK/setup-volumes.log" 2>&1
+}
 s_SETUP() {
   sec "SETUP: the host set-up as the Hub prints it"
   if [ ! -x "$HUBBIN" ]; then
@@ -493,8 +534,10 @@ s_SETUP() {
     res SETUP FAIL "the set-up's record /etc/openseat/podman-setup is not there"
   elif ! runtime_up; then
     res SETUP FAIL "the runtime user's manager or the runtime's socket did not come up ($(systemctl is-active "user@$(ruid).service"); linger $(loginctl show-user "$RT" -p Linger --value 2>&1))"
+  elif ! setup_with_volumes || ! runtime_up; then
+    res SETUP FAIL "the set-up with a directory for volumes: $(tail -n 3 "$WORK/setup-volumes.log" | tr '\n' ' ')"
   else
-    res SETUP PASS "the runtime's socket is there; the runtime user's manager is active"
+    res SETUP PASS "the runtime's socket is there; the runtime user's manager is active; $(stat -c '%n %U %a' "$VOLUMES/podman" "$VOLUMES/podman/pod" | tr '\n' ' ')"
   fi
 }
 
@@ -966,6 +1009,93 @@ judge_unkept() {
   fi
 }
 
+# The lines of a log of the conformance test for each of the named checks.
+volume_checks() { # log, checks
+  local log=$1 check line failed
+  shift
+  for check in "$@"; do
+    line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/$log.log" | cut -d'|' -f3-)
+    failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/$log.log" | cut -d'|' -f3-)
+    if [ -n "$line" ]; then
+      res "$check" PASS "$line"
+    elif [ -n "$failed" ]; then
+      res "$check" FAIL "$failed"
+    else
+      res "$check" FAIL "not reached: $(panics "$log")"
+    fi
+  done
+  if ! grep -q 'test result: ok. 1 passed' "$WORK/$log.log"; then
+    res "VOLUMES-$log" FAIL "the test did not pass: $(panics "$log")"
+    show "$log" 80
+  fi
+}
+# The process and the start of the container of the app that the note names.
+upgrade_container() {
+  pm inspect -f '{{.State.Pid}} {{.State.StartedAt}}' "openseat-$(sed 's/.* //' "$WORK/upgrade/note")" 2>&1
+}
+s_VOLUMES() {
+  sec "VOLUMES: the volumes of galaxies (GX4)"
+  write_config
+  if [ ! -x "$SUITEBIN" ]; then
+    res VOLUMES FAIL "the test was not built"
+    return
+  fi
+  local raise=a_set_up_of_before_volumes_is_raised_with_an_app_running before after n groups
+  install -d -m 0700 -o "$HUB" -g "$HUB" "$WORK/upgrade"
+  # A host of before volumes. What is in the backend's directory is of this
+  # script's earlier sections.
+  find "$VOLUMES/podman" -mindepth 2 -delete 2> /dev/null
+  rmdir "$VOLUMES/podman/pod" "$VOLUMES/podman"
+  echo 1 > /etc/openseat/podman-setup
+  raised() {
+    ashub env OPENSEAT_PODMAN_CONFIG="$CONFIG" OPENSEAT_PODMAN_UPGRADE="$1" \
+      OPENSEAT_PODMAN_UPGRADE_NOTE="$WORK/upgrade/note" \
+      "$SUITEBIN" --test-threads=1 --nocapture --exact "$raise" > "$WORK/upgrade-$1.log" 2>&1
+  }
+  CALL_LIMIT=600 raised before
+  volume_checks upgrade-before VOL-UPGRADE-BEFORE
+  before=$(upgrade_container)
+  if ! setup_with_volumes || ! runtime_up; then
+    res VOL-UPGRADE-SETUP FAIL "the set-up, run again: $(tail -n 3 "$WORK/setup-volumes.log" | tr '\n' ' ')"
+  else
+    after=$(upgrade_container)
+    if [ "$(cat /etc/openseat/podman-setup)" = 2 ] && [ -n "$before" ] && [ "$before" = "$after" ] \
+      && kill -0 "${before%% *}" 2> /dev/null; then
+      res VOL-UPGRADE-SETUP PASS "the set-up is of version 2, and the app's container is the same process: $after"
+    else
+      res VOL-UPGRADE-SETUP FAIL "version $(cat /etc/openseat/podman-setup); the app's container before: $before; after: $after"
+    fi
+  fi
+  CALL_LIMIT=600 raised after
+  volume_checks upgrade-after VOL-UPGRADE-AFTER
+  # How `inspect` writes the groups of a container.
+  pm rm -f openseat-podtest-groups > /dev/null 2>&1
+  pm create -q --network=none --name openseat-podtest-groups --group-add 61001 --group-add 61002 "$IMAGE" true > "$WORK/groups.log" 2>&1
+  groups=$(pm inspect -f '{{json .HostConfig.GroupAdd}}' openseat-podtest-groups 2>&1)
+  pm rm -f openseat-podtest-groups > /dev/null 2>&1
+  if [ "$groups" = '["61001","61002"]' ]; then
+    res VOL-GROUPADD PASS "HostConfig.GroupAdd is $groups"
+  else
+    res VOL-GROUPADD FAIL "HostConfig.GroupAdd is $groups, not the two numbers as text: a start with a volume would be refused"
+  fi
+  # The three images of the test.
+  install -d -m 0755 "$WORK/volume-images"
+  printf 'FROM %s\nRUN mkdir -p /mnt/of-the-image && echo x > /mnt/of-the-image/file\n' "$IMAGE" > "$WORK/volume-images/1"
+  printf 'FROM %s\nRUN rmdir /mnt; mkdir -p /srv/real && echo x > /srv/real/of-the-image && ln -s /srv/real /mnt\n' "$IMAGE" > "$WORK/volume-images/2"
+  # shellcheck disable=SC2016
+  printf 'FROM %s\nRUN for g in $(seq 61000 61060); do echo "$g:x:4242:" >> /etc/group; done\n' "$IMAGE" > "$WORK/volume-images/3"
+  for n in 1 2 3; do
+    if ! CALL_LIMIT=300 pm build -q --pull=never -t "$VOLUME_IMAGE:$n" -f "$WORK/volume-images/$n" "$WORK/volume-images" > "$WORK/volume-image.log" 2>&1; then
+      res VOLUMES FAIL "the image $n was not built: $(tail -n 3 "$WORK/volume-image.log" | tr '\n' ' ')"
+      return
+    fi
+  done
+  CALL_LIMIT=1800 ashub env OPENSEAT_PODMAN_CONFIG="$CONFIG" \
+    OPENSEAT_PODMAN_VOLUME_IMAGES="$VOLUME_IMAGE:1 $VOLUME_IMAGE:2 $VOLUME_IMAGE:3" \
+    "$SUITEBIN" --test-threads=1 --nocapture --exact volumes_on_the_real_podman > "$WORK/volumes.log" 2>&1
+  volume_checks volumes VOL-CASES VOL-IDS VOL-READ-ONLY VOL-SOCKET VOL-MNT-HIDDEN VOL-MNT-LINK VOL-GROUP-NAME VOL-DEADLINE
+  pm rmi "$VOLUME_IMAGE:1" "$VOLUME_IMAGE:2" "$VOLUME_IMAGE:3" > /dev/null 2>&1
+}
 s_LIVE() {
   sec "LIVE: CUJ-C3, living with an image whose reference moves (piece 4.3-I)"
   write_config
@@ -1096,6 +1226,8 @@ allow_insecure_cookies = true
 [content]
 mode = "subdomain"
 domain = "apps.test"
+
+$(storage_table)
 
 [isolation]
 uid_range = [61184, 63999]
@@ -1349,7 +1481,7 @@ s_MOVE() {
   for check in MOVE-SETUP MOVE-FAIL-HANDOVER MOVE-FAIL-TAKE MOVE-TO-PODMAN MOVE-PODMAN-WRITES \
     MOVE-FAIL-COUNT MOVE-FAIL-HANDOVER-PODMAN MOVE-FAIL-TAKE-SYSTEMD \
     MOVE-FAIL-DEPLOY-SYSTEMD MOVE-TO-SYSTEMD MOVE-SYSTEMD-WRITES \
-    MOVE-FAIL-DEPLOY-PODMAN MOVE-RESTART MOVE-NOTHING-LEFT; do
+    MOVE-FAIL-DEPLOY-PODMAN MOVE-RESTART MOVE-NOTHING-LEFT MOVE-VOLUME; do
     line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/move.log" | cut -d'|' -f3-)
     failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/move.log" | cut -d'|' -f3-)
     if [ -n "$line" ]; then
@@ -1390,7 +1522,7 @@ s_MOVE() {
 # The files of the neutral suite (piece 4.0-A, C46), in the order
 # scripts/host-tests.sh runs them.
 NEUTRAL_FILES=(e2e_fastapi e2e_sessions e2e_per_user e2e_jobs e2e_hub_socket e2e_unstable_parts
-  e2e_variants e2e_scheduler e2e_rebuild)
+  e2e_variants e2e_scheduler e2e_rebuild e2e_volumes)
 # The longest one test of the neutral suite may take, and the longest the
 # test of CUJ-C3 may take, in seconds. Bounds, not expectations.
 NEUTRAL_LIMIT=1500
@@ -1517,6 +1649,8 @@ allow_insecure_cookies = true
 [content]
 mode = "subdomain"
 domain = "apps.test"
+
+$(storage_table)
 
 [isolation]
 namespace = "$TEST_NS"
@@ -1927,7 +2061,7 @@ tree_unreachable() {
 
 sections=("$@")
 if [ ${#sections[@]} = 0 ]; then
-  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS LIVE NEUTRAL CUJ MOVE)
+  sections=(IMAGE SUITE RECORD RESTART NET DELEGATE READ ENV RUNS VOLUMES LIVE NEUTRAL CUJ MOVE)
 fi
 if [ -n "$ACCEPT_VERSION" ]; then
   res ACCEPT-VERSION INFO "Podman $ACCEPT_VERSION is accepted by OPENSEAT_TEST_PODMAN_ACCEPT_VERSION (accept_version in every configuration written here); it is not a tested version (4.9.x), so what this run shows holds for $ACCEPT_VERSION only"
@@ -1957,5 +2091,5 @@ for s in "${sections[@]}"; do
   case $s in BUILD | SETUP) continue ;; esac
   "s_$s"
 done
-rm -rf "$WORK"
+rm -rf "$WORK" "$VOLUMES"
 exit "$FAILED"
