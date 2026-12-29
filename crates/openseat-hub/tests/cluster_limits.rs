@@ -203,6 +203,12 @@ fn all_places(cluster: &Cluster) -> i64 {
 
 /// A request for the space to `node`: its status.
 fn ask(node: &cluster::Node, token: &str) -> u16 {
+    answer_of(node, token).status
+}
+
+/// A request for the space to `node`, which is not one for a page: the
+/// whole answer.
+fn answer_of(node: &cluster::Node, token: &str) -> common::Reply {
     let bearer = format!("Bearer {token}");
     common::http(
         node.port(),
@@ -212,7 +218,6 @@ fn ask(node: &cluster::Node, token: &str) -> u16 {
         &[("Authorization", bearer.as_str())],
         None,
     )
-    .status
 }
 
 /// [5.2c1] Three nodes, a space with `min_instances = 3`: after one node
@@ -449,7 +454,9 @@ fn holder_index(cluster: &Cluster, stamps: &std::path::Path) -> usize {
 /// [5.2d3, C95, C112] The holder of a space on one node is powered off.
 /// No other node starts the space before the wait has passed, the janitor
 /// frees the space, and another node starts it within 15 s after that.
-/// The old instance's last line comes before the new one's first.
+/// The old instance's last line comes before the new one's first. The new
+/// holder then answers for the space, and the node that did not get it
+/// answers `503` with the new holder's name.
 ///
 /// What this proves and what it does not: the process backend has no
 /// moving deadline, so what ends the old instance here is the power-off,
@@ -501,13 +508,25 @@ fn a_space_on_one_node_is_taken_over_after_the_wait_and_not_before() {
     let first_new = lines.iter().find(|l| l.1 != old).unwrap().0;
     assert!(last_old < first_new, "the two instances overlapped");
     let new = holder_of_space(&cluster).expect("the space has a holder again");
-    assert!(
-        others
-            .iter()
-            .any(|index| cluster.node(*index).name() == new),
-        "{new}"
+    // Either of the others may be the one: each waits a random time before
+    // it asks for the place of the minimum.
+    let (holders, rest): (Vec<usize>, Vec<usize>) = others
+        .iter()
+        .partition(|index| cluster.node(**index).name() == new);
+    assert_eq!((holders.len(), rest.len()), (1, 1), "{new}");
+    // The new holder serves the space from its first line on. The other
+    // node does not, and says who does (C98).
+    let served = answer_of(cluster.node(holders[0]), &token);
+    assert_eq!(served.status, 200, "{}", served.text());
+    let elsewhere = answer_of(cluster.node(rest[0]), &token);
+    assert_eq!(elsewhere.status, 503, "{}", elsewhere.text());
+    assert_eq!(elsewhere.json()["code"], "node.space_elsewhere");
+    assert_eq!(
+        elsewhere.header("X-Openseat-Held-By"),
+        Some(new.as_str()),
+        "{:?}",
+        elsewhere.headers
     );
-    assert_eq!(ask(cluster.node(others[0]), &token), 200);
 }
 
 /// [5.2d3, C95, C92] The holder is frozen with what it started, beyond

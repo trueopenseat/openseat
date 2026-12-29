@@ -836,6 +836,18 @@ fn slow_delays_each_statement_by_the_time_set_within_a_tenth() {
     });
     let node = cluster.node(0);
     let database = cluster.database();
+    // A new connection is some eight pieces, so at 2 s for each the Hub
+    // could open none within its usual 5 s: the few that were open would
+    // be all it has, and whether one is free for a request in time would
+    // be chance. With a minute it can open what it needs.
+    let config = std::fs::read_to_string(node.config_path()).unwrap();
+    let patient = config.replacen(
+        "\n[database]\n",
+        "\n[database]\nconnect_timeout = \"60s\"\n",
+        1,
+    );
+    assert_ne!(config, patient, "the node's file has a [database] table");
+    std::fs::write(node.config_path(), patient).unwrap();
     let token = cluster.first_admin(0);
     let users = || {
         let started = Instant::now();
@@ -877,11 +889,11 @@ fn slow_delays_each_statement_by_the_time_set_within_a_tenth() {
     );
     // The Hub's own statements take the same way: a request that it can
     // only answer from the database waits at least as long.
-    // While every statement is slow a request may be refused: no
-    // connection became free in time, or the heartbeat, which is four
-    // statements, was not answered and the Hub sends no write. It is
-    // then asked again, and the one that is answered is the one
-    // measured. A refusal is the database's and no other (C120(6)).
+    // While every statement is slow a request may be refused: the
+    // heartbeat, which is four statements, was not answered and the Hub
+    // sends no write. It is then asked again, and the one that is
+    // answered is the one measured. A refusal is the database's and no
+    // other (C120(6)).
     let slowed_users = (0..6)
         .find_map(|_| {
             let started = Instant::now();
