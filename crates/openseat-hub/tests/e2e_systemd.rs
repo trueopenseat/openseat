@@ -165,6 +165,11 @@ fn serving_hub_with(host: &HubConfig, more: &str) -> Hub {
         );
         Some(&five[..])
     };
+    if common::on_postgres() {
+        // Each Hub has a new database there, and a data directory belongs to
+        // the installation of one (`storage.installation_mismatch`).
+        common::empty_host_data(&host.server.data_dir);
+    }
     let mut hub = Hub::with_config(|_, port| format!("{}{more}", hub_config(host, port, require)));
     let check = hub.operator(&["check"]);
     assert_eq!(check.code, 0, "{}", check.all());
@@ -1348,8 +1353,7 @@ fn instance_timers(instance: &str) -> String {
 /// says `nodes = "one"` has a timer of a deadline in the service manager
 /// as soon as it is ready, and an instance of another space has none. A
 /// version deployed after the space was set to one node has one too.
-/// Runs on a booted host only; it was written without one and has not
-/// been run.
+/// Runs on a booted host only.
 #[test]
 fn on_postgres_an_instance_of_a_space_on_one_node_has_a_deadline_and_another_has_none() {
     let Some(host) = host_or_skip() else {
@@ -1388,13 +1392,15 @@ fn on_postgres_an_instance_of_a_space_on_one_node_has_a_deadline_and_another_has
     hub.wait_for("a timer of a deadline", Duration::from_secs(70), || {
         (!instance_timers(&later).trim().is_empty()).then_some(())
     });
+    delete_job_space(&hub, "single-on-systemd");
+    delete_job_space(&hub, "plain-on-systemd");
 }
 
 /// [5.2d3, C75, C91, C95] On PostgreSQL with the shortest grace the Hub of
 /// a node that holds a space on one node is killed alone. Nobody extends
 /// the deadline of the instance, so the host stops its unit within the
 /// grace and the stop, and the Hub started again finds it gone. Runs on a
-/// booted host only; it was written without one and has not been run. The
+/// booted host only. The
 /// line with a second node, where the other node's instance starts only
 /// after the unit is gone, needs units of two nodes on one host, which
 /// this harness does not make: the harness's `cluster_limits` has the
@@ -1435,6 +1441,7 @@ fn on_postgres_the_instance_of_a_space_on_one_node_whose_hub_was_killed_is_stopp
     }
     assert!(ended, "the unit was not stopped at its deadline");
     hub.start();
+    delete_job_space(&hub, space);
 }
 
 #[test]

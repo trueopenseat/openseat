@@ -544,7 +544,7 @@ const HOST_DATA_DIRS: [&str; 10] = [
 /// environment, bundle, output or log. The tests of a run share the
 /// directory, and each makes its first administrator. What belongs to a
 /// space's user, which an earlier test that failed may have left, stays.
-fn empty_host_data(data: &Path) {
+pub fn empty_host_data(data: &Path) {
     fn clear(dir: &Path, below: &str) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
