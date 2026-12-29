@@ -203,6 +203,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A Hub on PostgreSQL starts again on a database whose schema is between 21
+  and 32. It joins such a database before it migrates it, and its join read
+  what later migrations add (`nodes.drained_at`, and below 24 the tables of
+  places and of builds), so it never started: `the node could not join: the
+  database is unavailable`. Affected were databases last used by a build of
+  this source from before 12 December 2026; no release had such a schema.
 - A drain that ended does not come back. A drained node that was stopped
   in an orderly way while a run or an instance went on is `active` at its
   next start, and a drain that was dropped (`node.drain_dropped`) stays
