@@ -274,6 +274,15 @@ const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = $2,
 const ANOTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
     WHERE id <> $1 AND state = 'active' LIMIT 1";
 
+/// The migrations that added what a join touches beside the members' own
+/// tables of migration 21: the entries and users' own instances, the claims
+/// on builds, and the drain's time. A Hub joins a schema that has the
+/// members before it migrates it, so a join leaves out what the schema does
+/// not have yet: there is nothing of it to hand on.
+const PLACEMENT_SINCE: i64 = 23;
+const CLAIMS_SINCE: i64 = 24;
+const DRAINED_SINCE: i64 = 33;
+
 /// Copies the drain of the newest row of the node's name that was drained,
 /// unless that row ended `left`, onto the new member `$1` (`$2` its name): at the
 /// join, so that the chain of a node's drain is not broken by a row that
@@ -407,8 +416,18 @@ pub(crate) fn member_from(row: &PgRow) -> StoreResult<Member> {
         last_beat_at: get(row, "last_beat_at")?,
         cleaned_at: get(row, "cleaned_at")?,
         drain_deadline: get(row, "drain_deadline")?,
-        drained_at: get(row, "drained_at")?,
+        drained_at: match get(row, "drained_at") {
+            // A schema from before migration 33, which a Hub joins before it
+            // migrates it: no drain is recorded there.
+            Err(_) if !has_column(row, "drained_at") => None,
+            found => found?,
+        },
     })
+}
+
+fn has_column(row: &PgRow, name: &str) -> bool {
+    use sqlx::Row;
+    row.try_column(name).is_ok()
 }
 
 pub(crate) fn member_and_beat_from(row: &PgRow) -> StoreResult<(Member, Option<Beat>)> {
@@ -610,6 +629,9 @@ async fn join_in(
         }
         None => {}
     }
+    let schema: i64 = tx
+        .one(sql(super::migrate::NEWEST), |row| get(row, "max"))
+        .await?;
     // 2 and 3. The succession: an ending that goes on to other tables
     // (C108). Its locks are taken in the one order of every transaction
     // that ends or cleans a member and changes its work (C115(2)): the
@@ -633,7 +655,9 @@ async fn join_in(
             .await?;
         // Its entries, which a claim of it holds before the claim's
         // commit asks for the member's lock (5.2c1).
-        super::placement::lock_of_member_in(tx, earlier.as_str()).await?;
+        if schema >= PLACEMENT_SINCE {
+            super::placement::lock_of_member_in(tx, earlier.as_str()).await?;
+        }
         tx.lock_member_alone(earlier.as_str()).await?;
         if !end_on(
             tx.conn(),
@@ -662,14 +686,18 @@ async fn join_in(
         end_deployments(tx, earlier.as_str()).await?;
         // Its entries and the rows of its users' own instances are the
         // successor's (5.2c1).
-        super::placement::move_member_in(tx, earlier.as_str(), new.id.as_str()).await?;
+        if schema >= PLACEMENT_SINCE {
+            super::placement::move_member_in(tx, earlier.as_str(), new.id.as_str()).await?;
+        }
         // Its claims on environments' builds are the successor's.
-        tx.execute(
-            sql(MOVE_CLAIMS)
-                .bind(earlier.as_str())
-                .bind(new.id.as_str()),
-        )
-        .await?;
+        if schema >= CLAIMS_SINCE {
+            tx.execute(
+                sql(MOVE_CLAIMS)
+                    .bind(earlier.as_str())
+                    .bind(new.id.as_str()),
+            )
+            .await?;
+        }
     }
     // 4 and 5. The other members of this name that are not ended. A stale
     // one is ended; a fresh one keeps this node out.
@@ -751,12 +779,14 @@ async fn join_in(
     )
     .await?;
     tx.execute(sql(INSERT_BEAT).bind(new.id.as_str())).await?;
-    tx.execute(
-        sql(COPY_DRAIN)
-            .bind(new.id.as_str())
-            .bind(new.name.as_str()),
-    )
-    .await?;
+    if schema >= DRAINED_SINCE {
+        tx.execute(
+            sql(COPY_DRAIN)
+                .bind(new.id.as_str())
+                .bind(new.name.as_str()),
+        )
+        .await?;
+    }
     let (member, _) = tx
         .one(sql(MEMBER).bind(new.id.as_str()), member_and_beat_from)
         .await?;

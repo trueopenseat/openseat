@@ -160,6 +160,17 @@ const REMAKE: &str = "CREATE FUNCTION pg_temp.remake_schema(role text, schema te
 
 const CALL_REMAKE: &str = "SELECT pg_temp.remake_schema($1, $2)";
 
+/// Drops a schema with everything in it, and its role. Every name is
+/// bound, and quoted by the server.
+const DROP: &str = "CREATE FUNCTION pg_temp.drop_hub(role text, schema text)
+    RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN
+        EXECUTE format('DROP SCHEMA %I CASCADE', schema);
+        EXECUTE format('DROP ROLE %I', role);
+    END $$";
+
+const CALL_DROP: &str = "SELECT pg_temp.drop_hub($1, $2)";
+
 /// Ends every session of a role but the caller's.
 const END_SESSIONS: &str = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
     WHERE usename = $1 AND pid <> pg_backend_pid()";
@@ -333,6 +344,23 @@ impl TestDatabase {
             .execute(&mut conn)
             .await
             .expect("the schema is made again");
+        let _ = conn.close().await;
+    }
+
+    /// Drops the schema with everything in it, and the role, whose sessions
+    /// are ended first: for a test that makes hundreds. Each schema has some
+    /// megabytes on the server's disk, and statistics of each of its tables
+    /// and indexes in the server's shared memory, until it is dropped.
+    pub async fn drop_all(self) {
+        self.end_sessions().await;
+        let mut conn = self.server.admin(DATABASE).await;
+        sqlx::raw_sql(DROP).execute(&mut conn).await.unwrap();
+        sqlx::query(CALL_DROP)
+            .bind(&self.role)
+            .bind(&self.schema)
+            .execute(&mut conn)
+            .await
+            .expect("the schema and the role are dropped");
         let _ = conn.close().await;
     }
 

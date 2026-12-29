@@ -49,7 +49,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
   longer changes kernel settings of the machine (it raised
   `net.unix.max_dgram_qlen`), starts none of the machine's own daemons, keeps
-  its cgroups below one of its own, and has a command `stop`.
+  its cgroups below one of its own, and has a command `stop`. That cgroup is
+  below the nearest one without processes: in a container and in a session it
+  was below one with processes, where the kernel lets no systemd start.
 
 ### Uploaded Rust programs
 
@@ -203,6 +205,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A Hub on PostgreSQL starts again on a database whose schema is between 21
+  and 32. It joins such a database before it migrates it, and its join read
+  what later migrations add (`nodes.drained_at`, and below 24 the tables of
+  places and of builds), so it never started: `the node could not join: the
+  database is unavailable`. Affected were databases last used by a build of
+  this source from before 12 December 2026; no release had such a schema.
 - A drain that ended does not come back. A drained node that was stopped
   in an orderly way while a run or an instance went on is `active` at its
   next start, and a drain that was dropped (`node.drain_dropped`) stays

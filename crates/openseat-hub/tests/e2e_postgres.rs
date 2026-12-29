@@ -475,64 +475,78 @@ fn schema_version(db: &TestDatabase) -> i64 {
     })
 }
 
-/// Undoes the migrations of stage 5.2, newest first: the confirmation
-/// (30), the note of a change (29), the proofs of reviews (27), the reviews (26), the dashboard's
-/// tokens (25), the claims and old
-/// trees (24), the tables of placement (23), the flag of a run's deadline
-/// (22) and the members' tables (21). The schema is as the release before
-/// left it, at migration 20.
+/// Takes the migrations after 39 out again, and then 39 to 21. The upgrade
+/// script `tests/e2e/upgrade.sh` runs the same two files.
+const UNDO_TO_39: &str = openseat_store::testing_galaxies::UNDO_ON_POSTGRES;
+const UNDO_TO_20: &str = include_str!("../../../tests/e2e/undo-to-20.sql");
+
+/// Takes the migrations after `to` out of the schema, newest first. `to`
+/// is 20 to 39.
+fn back_to(db: &TestDatabase, to: i64) {
+    let mut script = UNDO_TO_39.to_owned();
+    if to < 39 {
+        let last = format!("DELETE FROM schema_migrations WHERE number = {};", to + 1);
+        let end = UNDO_TO_20.find(&last).expect("the migration is undone") + last.len();
+        script.push_str(&UNDO_TO_20[..end]);
+    }
+    as_administrator(db, &script);
+    assert_eq!(schema_version(db), to, "the schema that is left");
+}
+
+/// Undoes the migrations of stage 5.2 and after. The schema is as the
+/// release before the members left it, at migration 20.
 fn back_to_the_release_before(db: &TestDatabase) {
-    as_administrator(db, openseat_store::testing_galaxies::UNDO_ON_POSTGRES);
-    as_administrator(
-        db,
-        "DROP TABLE roles; DROP TABLE access_revision; ALTER TABLE groups DROP COLUMN server_role; DELETE FROM schema_migrations WHERE number = 39; DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
-         DROP INDEX remote_instances_ended;
-         DROP INDEX remote_instances_holder;
-         DROP TABLE remote_instances;
-         DELETE FROM schema_migrations WHERE number = 35;
-         ALTER TABLE schema_migrations DROP COLUMN release_serial;
-         DELETE FROM schema_migrations WHERE number = 34;
-         ALTER TABLE nodes DROP COLUMN drained_at;
-         DELETE FROM schema_migrations WHERE number = 33;
-         ALTER TABLE deployments DROP COLUMN notify_written;
-         DELETE FROM schema_migrations WHERE number = 32;
-         DROP TABLE notify_outbox;
-         DROP TABLE space_notify;
-         ALTER TABLE sources DROP COLUMN early_polled_at;
-         ALTER TABLE sources DROP COLUMN poll_requested_at;
-         ALTER TABLE runs DROP COLUMN hook_id;
-         DROP TABLE space_hooks;
-         DELETE FROM schema_migrations WHERE number = 31;
-         ALTER TABLE installation DROP COLUMN confirmed_by;
-         ALTER TABLE installation DROP COLUMN confirmed_at;
-         DELETE FROM schema_migrations WHERE number = 30;
-         ALTER TABLE changes DROP COLUMN note;
-         DELETE FROM schema_migrations WHERE number = 29;
-         DROP INDEX review_proofs_session_id;
-         DROP TABLE review_proofs;
-         DELETE FROM schema_migrations WHERE number = 28;
-         DROP TABLE reviews;
-         DELETE FROM schema_migrations WHERE number = 27;
-         DROP TABLE dashboard_tokens;
-         DROP TABLE dashboard_codes;
-         DELETE FROM schema_migrations WHERE number = 26;
-         DELETE FROM schema_migrations WHERE number = 25;
-         DROP TABLE cache_claims;
-         DROP TABLE old_trees;
-         DROP TABLE environment_builds;
-         DROP TABLE environment_claims;
-         DELETE FROM schema_migrations WHERE number = 24;
-         DROP TABLE bound_instances;
-         DROP TABLE placement_entries;
-         DELETE FROM schema_migrations WHERE number = 23;
-         ALTER TABLE runs DROP COLUMN has_deadline;
-         DELETE FROM schema_migrations WHERE number = 22;
-         DROP TABLE space_placement;
-         DROP TABLE node_beats;
-         DROP TABLE nodes;
-         DELETE FROM schema_migrations WHERE number = 21;",
-    );
-    assert_eq!(schema_version(db), 20, "the schema of the release before");
+    back_to(db, 20);
+}
+
+/// The first start after an upgrade serves from every schema that has the
+/// members too (21 and later). A Hub joins such a schema before it
+/// migrates it, so its join must not need what a later migration adds:
+/// it did need `nodes.drained_at` (33) and the tables of the migrations 23
+/// and 24, and a Hub on a schema from before them never started: it could
+/// not join, with "the database is unavailable". Each schema is met by a
+/// Hub whose earlier process was stopped, and by one whose earlier process
+/// was killed and left the row it succeeds.
+#[test]
+fn a_hub_on_any_schema_with_members_serves_at_its_first_start() {
+    let Some(server) = server("a_hub_on_any_schema_with_members") else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = hub_on(&db, server.port, "");
+    let token = admin(&mut hub);
+    let newest = schema_version(&db);
+    for to in (21..40).rev() {
+        for killed in [false, true] {
+            let before = members(&db).len();
+            if killed {
+                hub.kill();
+            } else {
+                hub.stop();
+            }
+            back_to(&db, to);
+            hub.launch();
+            let started = Instant::now();
+            assert!(
+                until(Duration::from_secs(20), || ready(&hub) == 200).is_some(),
+                "from {to}, killed: {killed}: it does not serve:\n{}",
+                hub.log()
+            );
+            eprintln!("from {to}, killed: {killed}: {:?}", started.elapsed());
+            assert_eq!(schema_version(&db), newest, "from {to}, killed: {killed}");
+            let rows = members(&db);
+            assert_eq!(
+                rows.len(),
+                before + 1,
+                "from {to}, killed: {killed}: {rows:?}"
+            );
+            assert_eq!(live_members(&db).len(), 1, "from {to}: {rows:?}");
+            let (made, _) = create_user(&hub, &token, &format!("from-{to}-{killed}"));
+            assert_eq!(made.status, 201, "from {to}: {}", made.text());
+        }
+    }
+    let log = hub.log();
+    assert!(!log.contains("could not join"), "{log}");
 }
 
 /// [C120(1)] The first start after an upgrade serves. A Hub on a schema

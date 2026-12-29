@@ -369,12 +369,16 @@ jobs:
             echo "other_name = 127.0.0.1"
           } > "$dir/server.conf"
           echo "OPENSEAT_TEST_POSTGRES=$dir/server.conf" >> "$GITHUB_ENV"
+      # A container has 64 MB of shared memory unless told otherwise. The
+      # server keeps its statistics of every table and index there, and the
+      # tests make some hundred schemas: it was full, and a statement was
+      # refused with 53100, which the store calls a full disk.
       - name: Start PostgreSQL ${{ matrix.version }}
         env:
           IMAGE: ${{ matrix.image }}
         run: |
           dir="$RUNNER_TEMP/pg"
-          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+          docker run -d --name pg --shm-size=1g -p 127.0.0.1:5432:5432 \
             -e POSTGRES_PASSWORD_FILE=/run/pg/password \
             -v "$dir/password:/run/pg/password:ro" -v "$dir/tls:/run/pg/tls:ro" \
             "$IMAGE" \
@@ -501,6 +505,31 @@ jobs:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    # One after the other the tests take longer than the limit: they are
+    # split over jobs that run at once. Every step below that tests names its
+    # part; the steps without one prepare the machine in every part.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The harness, the moved clocks, the likeness and the shared
+          # directory: about 25 minutes of tests.
+          - part: harness
+            programs: --test cluster_harness --test cluster_likeness --test cluster_storage
+          # The members, and the changes of a space: 18 minutes and more.
+          - part: members
+            programs: --test e2e_postgres --test members --test cluster_members --test cluster_changes
+          # Runs and places, which wait out node timeouts: about 30 minutes.
+          - part: runs
+            programs: --test cluster_runs --test cluster_limits
+          # A space on one node, the balancers and the drains.
+          - part: balancers
+            programs: >-
+              --test cluster_one --test cluster_drain --test cluster_drain_balancers
+              --test cluster_balancers_alb --test cluster_balancers_traefik
+          # The database's failover, and what an older node stops.
+          - part: releases
+            programs: --test cluster_database
     env:
       OPENSEAT_REQUIRE_CLUSTER: "1"
       OPENSEAT_REQUIRE_POSTGRES: "1"
@@ -555,7 +584,7 @@ jobs:
       - name: Start PostgreSQL in a container
         run: |
           dir="$RUNNER_TEMP/pg"
-          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+          docker run -d --name pg --shm-size=1g -p 127.0.0.1:5432:5432 \
             -e POSTGRES_PASSWORD_FILE=/run/pg/password \
             -v "$dir/password:/run/pg/password:ro" -v "$dir/tls:/run/pg/tls:ro" \
             "$IMAGE" \
@@ -597,7 +626,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features test-hooks --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --test cluster_drain --test cluster_drain_balancers --test cluster_balancers_alb --test cluster_balancers_traefik --test cluster_database --no-run
+          cargo test --locked -p openseat-hub --features test-hooks ${{ matrix.programs }} --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -611,6 +640,7 @@ jobs:
       # for the store's tests that need them. OPENSEAT_REQUIRE_CLUSTER
       # makes those tests fail, not skip, without their servers.
       - name: Start two servers with moved clocks
+        if: matrix.part == 'harness'
         run: |
           bin="/usr/lib/postgresql/$PG_VERSION/bin"
           lib=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
@@ -659,16 +689,17 @@ jobs:
       # runner's, and on the two above. A name that matched none would
       # pass with nothing run, so the count is looked for.
       - name: Test the store against the moved clocks
+        if: matrix.part == 'harness'
         run: |
           cargo test --locked -p openseat-store --test postgres_conformance -- \
             leases_and_heartbeats_are_timed_by 2>&1 | tee "$RUNNER_TEMP/timed.log"
           grep -q "test result: ok. 3 passed" "$RUNNER_TEMP/timed.log"
       - name: The logs of the servers with moved clocks
-        if: failure()
+        if: failure() && matrix.part == 'harness'
         run: cat "$RUNNER_TEMP"/shifted/*.log || true
       # Before the harness starts and counts servers of its own.
       - name: Stop the servers with moved clocks
-        if: always()
+        if: always() && matrix.part == 'harness'
         run: |
           for name in ahead behind; do
             "/usr/lib/postgresql/$PG_VERSION/bin/pg_ctl" -D "$RUNNER_TEMP/shifted/$name" \
@@ -676,6 +707,7 @@ jobs:
           done
       # Timed against leases and delays: one test at a time.
       - name: Test the cluster harness
+        if: matrix.part == 'harness'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_harness
           -- --test-threads=1
@@ -683,6 +715,7 @@ jobs:
       # own, and one Hub as a member (piece 5.2a2); three nodes and the
       # janitor (piece 5.2a3).
       - name: Test the members
+        if: matrix.part == 'members'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test e2e_postgres --test members
           --test cluster_members -- --test-threads=1
@@ -690,6 +723,7 @@ jobs:
       # what must be equal stays joining, and a difference that is only
       # shown joins.
       - name: Test the likeness of the nodes
+        if: matrix.part == 'harness'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_likeness
           -- --test-threads=1
@@ -698,6 +732,7 @@ jobs:
       # stands still behind the stand-in layer of a build with the test hooks. Timed
       # against the 30 seconds of the state "stuck".
       - name: Test the shared directory
+        if: matrix.part == 'harness'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_storage
           -- --test-threads=1
@@ -706,24 +741,28 @@ jobs:
       # (round b, lines H2 to H5): three tests that each wait out a node
       # timeout or the wait of 160 s, about 12 minutes together.
       - name: Test the runs of a cluster
+        if: matrix.part == 'runs'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_runs
           -- --test-threads=1
       # The places of a space's minimum across three nodes (piece 5.2c1):
       # a node that is stopped, and one that rejoins.
       - name: Test the places of a space
+        if: matrix.part == 'runs'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_limits
           -- --test-threads=1
       # Changes, what the nodes publish, and a user's own instance on one
       # node (piece 5.2c2).
       - name: Test the changes of a space
+        if: matrix.part == 'members'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_changes
           -- --test-threads=1
       # A space on one node, its holder, and the confirmation of a second
       # node (piece 5.2c3).
       - name: Test a space on one node
+        if: matrix.part == 'balancers'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_one
           -- --test-threads=1
@@ -731,20 +770,24 @@ jobs:
       # ALB behaves, with the check's warning and the TLS the Hub believes;
       # and a real Traefik with the documented files.
       - name: Test the harness's balancer as an ALB
+        if: matrix.part == 'balancers'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_balancers_alb
           -- --test-threads=1
       - name: Test Traefik in front of the nodes
+        if: matrix.part == 'balancers'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_balancers_traefik
           -- --test-threads=1
       # Readiness and draining a node (piece 5.2e1).
       - name: Test draining a node
+        if: matrix.part == 'balancers'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_drain
           -- --test-threads=1
       # The drain lines behind the ALB-like mode and a real Traefik.
       - name: Test draining a node behind the supported balancers
+        if: matrix.part == 'balancers'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_drain_balancers
           -- --test-threads=1
@@ -753,36 +796,43 @@ jobs:
       # made by the test from a base backup with the programs installed
       # above; the third test needs the time-shifting library.
       - name: Test the database restarted and failed over
+        if: matrix.part == 'releases'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_database
           -- --test-threads=1
       # Upgrades across one release (piece 5.2e2): a build with the feature
       # `test-serial` stands for the release before.
       - name: Build the upgrade test
+        if: matrix.part == 'releases'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_upgrade --no-run
       - name: Test upgrades across one release
+        if: matrix.part == 'releases'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_upgrade -- --test-threads=1
       # Roles across nodes (roles, AC5): an older node alive stops the
       # writes of roles.
       - name: Build the roles test
+        if: matrix.part == 'releases'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_roles --no-run
       - name: Test roles across nodes
+        if: matrix.part == 'releases'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_roles -- --test-threads=1
       # Galaxies across nodes (galaxies, GX1): an older node alive stops
       # them, and a change of a member or a role reaches the other node.
       - name: Build the galaxies test
+        if: matrix.part == 'releases'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_galaxies --no-run
       - name: Test galaxies across nodes
+        if: matrix.part == 'releases'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_galaxies -- --test-threads=1
@@ -874,14 +924,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends libnss-systemd passt libpam0g-dev \
             r-base-core r-base-dev libuv1-dev zlib1g-dev libsodium-dev libicu-dev libcurl4-openssl-dev
       # The tests of a hard quota mount an ext4 and an XFS with project quotas
-      # in a file, and fail where the kernel has none (GX-26). The runner's
-      # kernel has the format of ext4's quotas in a package of its own.
-      - name: Install what project quotas need
-        run: |
-          sudo apt-get install -y --no-install-recommends quota e2fsprogs xfsprogs \
-            "linux-modules-extra-$(uname -r)"
-          sudo modprobe quota_v2
-          sudo modprobe xfs
+      # in a file, and fail where the kernel has none (GX-26). Some of the
+      # runner's kernels have the format of ext4's quotas in a package of its
+      # own; the script then proves that a writer is stopped on both.
+      - name: Install what project quotas need, and prove them
+        run: scripts/quota-support.sh
       # Quarto and pandoc render the document fixtures. Each is pinned by
       # version and checksum and unpacked under /opt, where a run's unit can
       # see it. The tests find them through the two variables; without a

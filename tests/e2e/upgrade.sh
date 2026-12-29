@@ -620,30 +620,16 @@ SQL
         sudo systemctl stop openseat-hub.service
         # The release's own schema version, to be seen again below.
         schema_before=$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')
-        pg_sql <<'SQL' || fail "the schema could not be put back to migration 20"
-ALTER TABLE openseat.installation DROP COLUMN confirmed_by;
-ALTER TABLE openseat.installation DROP COLUMN confirmed_at;
-DELETE FROM openseat.schema_migrations WHERE number = 30;
-ALTER TABLE openseat.changes DROP COLUMN note;
-DELETE FROM openseat.schema_migrations WHERE number = 29;
-DROP TABLE openseat.review_proofs;
-DELETE FROM openseat.schema_migrations WHERE number = 28;
-DROP TABLE openseat.reviews;
-DELETE FROM openseat.schema_migrations WHERE number = 27;
-DROP TABLE openseat.dashboard_tokens;
-DROP TABLE openseat.dashboard_codes;
-DELETE FROM openseat.schema_migrations WHERE number = 26;
-DELETE FROM openseat.schema_migrations WHERE number = 25;
-DROP TABLE openseat.bound_instances;
-DROP TABLE openseat.placement_entries;
-DELETE FROM openseat.schema_migrations WHERE number = 23;
-ALTER TABLE openseat.runs DROP COLUMN has_deadline;
-DELETE FROM openseat.schema_migrations WHERE number = 22;
-DROP TABLE openseat.space_placement;
-DROP TABLE openseat.node_beats;
-DROP TABLE openseat.nodes;
-DELETE FROM openseat.schema_migrations WHERE number = 21;
-SQL
+        # The statements are in two files that the Hub's own test runs too
+        # (crates/openseat-hub/tests/e2e_postgres.rs), so that a new
+        # migration nobody took out here fails that test first. In one
+        # transaction: all of it or nothing.
+        {
+            echo 'SET search_path TO openseat;'
+            cat "$repo/crates/openseat-store/src/undo_galaxies_postgres.sql" "$repo/tests/e2e/undo-to-20.sql"
+        } | pg_sql --single-transaction >/dev/null || fail "the schema could not be put back to migration 20"
+        [ "$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')" = 20 ] ||
+            fail "the schema was not put back to migration 20: migrations after it are still recorded"
         # The lines of the stop above are a second older than `since`.
         sleep 1
         since=$(date '+%Y-%m-%d %H:%M:%S')
