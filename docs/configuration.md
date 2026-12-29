@@ -888,7 +888,9 @@ its own.
 
 [Galaxies](./galaxies.md): groups of spaces with members and volumes of their
 own. The table is optional.
-`max`, `reserved_names` and the default bounds count when a galaxy is made.
+`max`, `reserved_names` and the default bounds count when a galaxy is made. In a
+cluster every node needs the same values, as for `[storage]`
+([cluster.md](./cluster.md#nodes-must-be-alike)).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

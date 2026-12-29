@@ -100,23 +100,22 @@ Content:
     types. `detect` and `plan` of an operator's type run in a child
     process of the Hub, which adds its start to every deployment of such
     a type.
-*   Jobs: schedules run on one Hub node only; nothing sends mail about
-    runs. The `quarto` and `rmarkdown`
-    types need Quarto and pandoc, which the operator installs; they were
-    confirmed with Quarto 1.11.9 and pandoc 3.9 only. `openseat-hub backup`
-    does not include rendered outputs. Rendered files are served without
-    byte ranges.
+*   Jobs: the `quarto` and `rmarkdown` types need Quarto and pandoc,
+    which the operator installs; they were confirmed with Quarto 1.11.9 and
+    pandoc 3.9 only. `openseat-hub backup` does not include rendered outputs.
+    Rendered files are served without byte ranges.
 *   The Hub uses the interpreters listed in `hub.toml`. It does not install
     Python or R.
 
 Accounts and storage:
 
-*   Sign-in is by local password or through an OIDC or OAuth 2.0 provider.
-    No SAML, LDAP or PAM. Sign-in through a provider was tested against a
+*   Sign-in is by local password, by a host account through PAM, or through an
+    OIDC, OAuth 2.0 or SAML provider ([docs/sign-in.md](./sign-in.md)). The Hub
+    speaks no LDAP itself. Sign-in through an OIDC provider was tested against a
     test provider inside the tests, which signs with ES256, and against
     dex, which signs with RS256
     ([what was tested against dex](./sign-in.md#tested-against-dex)).
-    No other real identity provider was tried.
+    No other real OIDC provider was tried.
 *   The Hub learns a user's groups at the provider only when the user signs
     in. A person removed there keeps access until their session or token
     ends, unless the account is disabled
@@ -124,9 +123,10 @@ Accounts and storage:
 *   A user can be talked into approving another person's `openseat login`
     in the browser. The approval page shows what is asking; the risk is
     not eliminated.
-*   SQLite only, and one Hub on one host.
-*   The Hub's web pages are the sign-in pages. There is no dashboard;
-    everything else is done with the `openseat` client or the API.
+*   A Hub on SQLite is one node. Several nodes need PostgreSQL and a shared
+    file system ([docs/cluster.md](./cluster.md)).
+*   The dashboard does not do everything that the `openseat` client and the API
+    do; [docs/dashboard.md](./dashboard.md) says what is not there.
 
 Galaxies:
 
@@ -146,8 +146,10 @@ Galaxies:
     directory and keeps its set-group-ID bit is refused, as with `chmod 750`
     ([docs/galaxies.md](./galaxies.md#files-and-their-modes)).
 *   The `kubernetes` backend has no volumes.
-*   The dashboard has no screens for galaxies. The command line and the API
-    make and manage them.
+*   The dashboard does not make or delete a galaxy or change its title, makes
+    no space in one, and does not list the galaxy roles among the roles. The
+    command line and the API do
+    ([docs/dashboard.md](./dashboard.md#galaxies)).
 *   No integration uses one person's account in a galaxy's space, so a job
     there works with a `service` integration or a secret.
 *   A viewer who let a space use an account is not asked again when the
@@ -156,8 +158,6 @@ Galaxies:
 *   An offer can be withdrawn and made again, and the space changed, while the
     other account reads what comes with it. The account sees what it got
     after it has accepted.
-*   The API does not show a galaxy the offers it has made. A second offer of
-    a space is refused, and `openseat spaces withdraw` ends the first.
 *   A member of a galaxy by a group is not on the mail lists of its spaces.
 *   A node of the release before galaxies is not kept from starting beside
     them ([docs/upgrade.md](./upgrade.md#galaxies-in-a-cluster)).
@@ -166,8 +166,7 @@ The project:
 
 *   No release has been made. An upgrade between two builds of one source
     and a restore from a backup were carried out in a rehearsal
-    ([docs/upgrade.md](./upgrade.md)); an upgrade that migrates the
-    database has not happened, because there is one schema.
+    ([docs/upgrade.md](./upgrade.md)).
 *   There is no end-to-end test crate as the specification plans it (`e2e/`).
     The end-to-end tests are in `crates/openseat-hub/tests/` and
     `crates/openseat-deploy/tests/`, and use the `process` backend.
