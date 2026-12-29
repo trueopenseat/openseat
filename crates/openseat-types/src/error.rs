@@ -471,7 +471,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 235);
+        assert_eq!(seen.len(), 236);
     }
 
     #[test]

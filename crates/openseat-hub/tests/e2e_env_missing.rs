@@ -161,7 +161,7 @@ fn a_missing_environment_is_said_is_no_crash_and_is_found_again() {
     while Instant::now() < until {
         let reply = ask(&hub, "gone", "application/json");
         assert_eq!(reply.status, 503, "{}", reply.text());
-        let error = reply.json()["error"].clone();
+        let error = reply.json();
         assert_eq!(error["code"], CODE, "{error}");
         assert_eq!(error["fault"], "operator", "{error}");
         let message = error["message"].as_str().unwrap();

@@ -1587,20 +1587,18 @@ impl<S: Store + 'static> Deployer<S> {
         let mut looked = HashMap::new();
         let mut without = Vec::new();
         for served in inner.store.list_served_trees().await? {
-            let Some(backend) = served.backend else {
+            // A backend that is not configured serves nothing: said elsewhere.
+            let Some(backend) = served
+                .backend
+                .filter(|name| inner.backends.get(name).is_some())
+            else {
                 continue;
             };
             let missing = match looked.get(&(backend.clone(), served.tree.clone())) {
                 Some(missing) => *missing,
                 None => {
                     let path = inner.layout.environment(&served.tree);
-                    let missing = inner
-                        .backends
-                        .environment_missing(&backend, &path)
-                        .await
-                        .map_err(|e| {
-                            crate::util::io_error("cannot look at the environments", &e)
-                        })?;
+                    let missing = inner.backends.environment_missing(&backend, &path).await?;
                     looked.insert((backend, served.tree), missing);
                     missing
                 }

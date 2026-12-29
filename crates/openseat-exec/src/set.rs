@@ -1938,13 +1938,11 @@ impl Backends {
     }
 
     /// Whether the environment at `path` is surely not there
-    /// ([`Environments::environment_missing`]), asked of the backend `name`;
-    /// `false` for a backend that is not configured.
-    pub async fn environment_missing(&self, name: &str, path: &Path) -> std::io::Result<bool> {
-        match self.get(name) {
-            Some(named) => named.backend.environment_missing(path).await,
-            None => Ok(false),
-        }
+    /// ([`crate::backend::Environments::environment_missing`]), asked of the
+    /// backend `name`. Refused for a backend that is not configured.
+    pub async fn environment_missing(&self, name: &str, path: &Path) -> Result<bool> {
+        let missing = self.named(name)?.backend.environment_missing(path).await;
+        missing.map_err(|e| crate::backend::io_error("cannot look at the environment", &e))
     }
 
     /// Whether the environment was built for another platform, asked of
