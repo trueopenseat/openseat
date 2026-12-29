@@ -25,6 +25,8 @@ pub fn add_volumes(hub: &PlainHub, spaces: [&str; 2]) {
         let holds = |used_bytes, unshared| VolumeStep::Measured {
             used_bytes,
             unshared_files: Some(unshared),
+            at: AT,
+            replaces: AT,
         };
         let counted = QuotaMethod::Measured;
         for (name, kind, quota, method, steps) in [

@@ -437,6 +437,8 @@ cases! {
         conformance::races::volumes_made_at_once_share_no_group,
     volumes_a_volume_goes_only_through_its_states =>
         conformance::volumes::a_volume_goes_only_through_its_states,
+    volumes_a_newer_measure_of_a_volume_stays =>
+        conformance::volumes::a_newer_measure_of_a_volume_stays,
     volumes_a_volume_is_held_for_its_time =>
         conformance::volumes::a_volume_is_held_for_its_time,
     volumes_a_volume_is_stored_as_it_was_asked =>

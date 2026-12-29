@@ -219,6 +219,9 @@ pub(crate) struct Known {
     busy: Mutex<HashSet<VolumeId>>,
     /// The last measure of each volume.
     walks: Mutex<HashMap<VolumeId, Walk>>,
+    /// The volumes that are measured again once their last measure is no
+    /// longer kept.
+    again: Mutex<HashSet<VolumeId>>,
     /// The spaces whose mounts changed and whose units this node has not
     /// yet replaced, each with the number of its last change.
     changing: Mutex<HashMap<SpaceId, u64>>,
@@ -241,8 +244,20 @@ struct SetQuota {
 /// A measure of a volume, which walks through all of its files.
 enum Walk {
     Going,
-    /// What it found, which is good enough until then.
-    Found(Result<VolumeUse>, Millis),
+    Found(Found),
+}
+
+/// What a walk through a volume found.
+#[derive(Clone)]
+struct Found {
+    holds: Result<VolumeUse>,
+    /// When the walk began. What was written before that is counted; of what
+    /// was written while it went on, some may be missing.
+    begun: Millis,
+    /// It is good enough for whoever asks until then.
+    until: Millis,
+    /// Whether it is of an earlier walk.
+    kept: bool,
 }
 
 /// A walk in [`Known::walks`], which is forgotten when it is dropped
@@ -293,6 +308,10 @@ fn millis(duration: Duration) -> Millis {
 
 fn coded(code: ErrorCode, message: impl Into<String>) -> Error {
     Error::new(code, message)
+}
+
+fn not_measured(id: VolumeId, e: &Error) {
+    tracing::info!(volume = %id, code = %e.code, "not measured: {}", e.message);
 }
 
 fn no_volume(id: VolumeId) -> Error {
@@ -1393,29 +1412,52 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn measured(&self, id: VolumeId) -> Result<VolumeUse> {
+        self.found_in(id).await?.holds
+    }
+
+    /// [`Deployer::measured`], with when that was found.
+    async fn found_in(&self, id: VolumeId) -> Result<Found> {
         let volume = self.stored_volume(id).await?;
         usable(&volume)?;
         let name = self.backend_of_volume(&volume).await?;
-        let found = self.walk(&name, &volume).await;
+        let walked = self.walk(&name, &volume).await?;
+        let found = &walked.holds;
         if found.as_ref().is_err_and(nobody_looked) {
-            return found;
+            return Ok(walked);
         }
+        // Another node may have measured it since, by a clock that is apart
+        // from this one: a kept measure replaces only what is surely older,
+        // and one made now only not what is surely newer. A time further
+        // ahead than clocks may be is of a clock that was wrong.
+        let (now, apart) = (self.now(), millis(CLOCKS_APART));
+        let ahead = volume
+            .measured_at
+            .is_some_and(|at| at > now.saturating_add(apart));
+        let replaces = if ahead {
+            Millis::MAX
+        } else if walked.kept {
+            walked.begun.saturating_sub(apart)
+        } else {
+            walked.begun.saturating_add(apart)
+        };
         let step = VolumeStep::Measured {
             used_bytes: found.as_ref().ok().map(|holds| holds.bytes),
             unshared_files: found.as_ref().ok().map(|holds| holds.unshared),
+            at: walked.begun,
+            replaces,
         };
         let store = &self.inner.store;
-        let stored = store.step_volume(id, volume.state, step, self.now()).await;
+        let stored = store.step_volume(id, volume.state, step, now).await;
         match stored {
             Ok(after) if after.state != volume.state => {
                 if after.state == VolumeState::OverQuota {
                     let mut detail =
                         json!({ "quota": after.quota_bytes, "used": after.used_bytes });
-                    if let Err(e) = &found {
+                    if let Err(e) = found {
                         detail["message"] = json!(e.message);
                     }
                     let mut event = self.volume_event("volume.over_quota", &after, None, detail);
-                    if let Err(e) = &found {
+                    if let Err(e) = found {
                         event = event.reason(e.code);
                     }
                     self.inner.events.record(event);
@@ -1427,12 +1469,12 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(_) | Err(StoreError::Conflict | StoreError::NotFound) => {}
             Err(e) => return Err(e.into()),
         }
-        found
+        Ok(walked)
     }
 
     /// What the backend finds in the volume, or found a moment ago. One walk
     /// through a volume goes on at a time.
-    async fn walk(&self, backend: &str, volume: &Volume) -> Result<VolumeUse> {
+    async fn walk(&self, backend: &str, volume: &Volume) -> Result<Found> {
         let known = &self.inner.volumes;
         let begun = self.now();
         {
@@ -1442,42 +1484,81 @@ impl<S: Store + 'static> Deployer<S> {
                     let what = format!("the volume `{}`", volume.name);
                     return Err(openseat_exec::error::busy(&what, "it is being measured"));
                 }
-                Some(Walk::Found(found, until)) if *until > begun => return found.clone(),
+                Some(Walk::Found(found)) if found.until > begun => return Ok(found.clone()),
                 _ => walks.insert(volume.id, Walk::Going),
             };
         }
         let _walking = Walking(known, volume.id);
-        let found = self
+        let holds = self
             .inner
             .backends
             .measure_volume(backend, volume.id)
             .await
             .map_err(|e| to_a_person(backend, e));
-        if !found.as_ref().is_err_and(nobody_looked) {
-            let ended = self.now();
-            let mut kept = millis(MEASURE_KEPT);
-            if found.is_ok() {
-                kept = kept.max(ended.saturating_sub(begun));
-            }
-            let walk = Walk::Found(found.clone(), ended.saturating_add(kept));
+        let ended = self.now();
+        let mut kept = millis(MEASURE_KEPT);
+        if holds.is_ok() {
+            kept = kept.max(ended.saturating_sub(begun));
+        }
+        let found = Found {
+            holds,
+            begun,
+            until: ended.saturating_add(kept),
+            kept: false,
+        };
+        if !found.holds.as_ref().is_err_and(nobody_looked) {
+            let walk = Walk::Found(Found {
+                kept: true,
+                ..found.clone()
+            });
             locked(&known.walks).insert(volume.id, walk);
         }
-        found
+        Ok(found)
     }
 
     /// Measures a volume after a change of it, for a while, and then without
-    /// the caller. A measure that fails is made again by the next look.
+    /// the caller. A measure that fails is made again by the next look. What
+    /// a kept one found is of before the change, so the volume is measured
+    /// again once that is no longer kept.
     async fn measure_after(&self, id: VolumeId) {
         let deployer = self.clone();
         let measuring = tokio::spawn(async move {
-            if let Err(e) = deployer.measured(id).await {
-                tracing::info!(volume = %id, code = %e.code, "not measured: {}", e.message);
+            match deployer.found_in(id).await {
+                Ok(found) => {
+                    if found.kept {
+                        deployer.measure_again(id, found.until);
+                    }
+                    if let Err(e) = found.holds {
+                        not_measured(id, &e);
+                    }
+                }
+                Err(e) => not_measured(id, &e),
             }
         });
         tokio::select! {
             _ = measuring => {}
             () = self.inner.clock.sleep(MEASURE_WAIT) => {}
         }
+    }
+
+    /// Measures a volume at that time, once however often it is asked for.
+    fn measure_again(&self, id: VolumeId, at: Millis) {
+        if !locked(&self.inner.volumes.again).insert(id) {
+            return;
+        }
+        let deployer = self.clone();
+        tokio::spawn(async move {
+            let wait = u64::try_from(at.saturating_sub(deployer.now())).unwrap_or(0);
+            let clock = &deployer.inner.clock;
+            clock.sleep(Duration::from_millis(wait)).await;
+            locked(&deployer.inner.volumes.again).remove(&id);
+            if deployer.inner.dispatcher.is_shut_down() {
+                return;
+            }
+            if let Err(e) = deployer.measured(id).await {
+                not_measured(id, &e);
+            }
+        });
     }
 
     /// The volumes a unit of the space mounts, as they are stored now. A
