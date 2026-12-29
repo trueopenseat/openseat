@@ -2084,7 +2084,14 @@ fn a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test() {
         // And what the shell that became the Hub set for itself.
         let of_the_shell = ["OLDPWD", "PWD", "SHLVL", "_"];
         names.retain(|name| !of_the_shell.contains(&name.as_str()));
-        assert_eq!(names, ["HOME", "PATH"], "the Hub's environment");
+        // The third is the harness's own word to every Hub it starts: no
+        // service account, so that a test's Hub is never one of a cluster
+        // the runner is in.
+        assert_eq!(
+            names,
+            ["HOME", "OPENSEAT_TEST_SERVICE_ACCOUNT_TOKEN", "PATH"],
+            "the Hub's environment"
+        );
 
         // What the node sees: itself and what it started, nothing else.
         let seen = cluster::ns::seen_by(outside);
