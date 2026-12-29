@@ -9,6 +9,7 @@
 
 use crate::unit::Net;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
 /// The local accounts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,6 +124,16 @@ pub fn addresses() -> std::io::Result<Vec<Net>> {
     Ok(nets)
 }
 
+/// The controllers that units can be given by the service manager whose
+/// control-group tree is mounted at `cgroup_dir`: those at the top of the
+/// tree. Not those of `system.slice`: systemd turns `cpu` on in a slice only
+/// while a unit there has a limit for it, so that list lacks it on a host
+/// that has it and has not started such a unit yet. Empty where the tree is
+/// not the unified one.
+pub fn controllers(cgroup_dir: &Path) -> String {
+    std::fs::read_to_string(cgroup_dir.join("cgroup.controllers")).unwrap_or_default()
+}
+
 /// The control-group controllers a unit's limits need that are not in
 /// the text of a `cgroup.controllers` file.
 pub fn missing_controllers(enabled: &str) -> Vec<&'static str> {
@@ -192,6 +203,27 @@ mod tests {
         assert_eq!(missing_controllers("cpuset memory"), ["pids", "cpu"]);
         // An unreadable file is no controller at all.
         assert_eq!(missing_controllers(""), ["memory", "pids", "cpu"]);
+    }
+
+    #[test]
+    fn a_controller_that_no_slice_uses_yet_is_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        // systemd 252 and 257 right after the boot, on a host with all three.
+        let slice = dir.path().join("system.slice");
+        std::fs::create_dir(&slice).unwrap();
+        std::fs::write(slice.join("cgroup.controllers"), "memory pids\n").unwrap();
+        let top = dir.path().join("cgroup.controllers");
+        std::fs::write(&top, "cpuset cpu io memory pids\n").unwrap();
+        assert!(missing_controllers(&controllers(dir.path())).is_empty());
+        // The top lacks it: no unit can be given it.
+        std::fs::write(&top, "memory pids\n").unwrap();
+        assert_eq!(missing_controllers(&controllers(dir.path())), ["cpu"]);
+        // Control groups of version 1 have no such file.
+        std::fs::remove_file(&top).unwrap();
+        assert_eq!(
+            missing_controllers(&controllers(dir.path())),
+            ["memory", "pids", "cpu"]
+        );
     }
 
     #[test]

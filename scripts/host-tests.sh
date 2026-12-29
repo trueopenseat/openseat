@@ -115,6 +115,7 @@
 #   OPENSEAT_TEST_CARGO  the `cargo` of a Rust toolchain a unit can see (under
 #                        /usr, or in a directory of its own under /opt), listed
 #                        as `interpreters.rust` of the test configuration.
+#                        The tests build with it as well.
 #   OPENSEAT_SKIP_RUST_TESTS=1   skip the tests of Rust builds, and say so.
 #                        With OPENSEAT_TEST_CARGO, OPENSEAT_HOST_WORK must be
 #                        outside the checkout (its `.cargo/config.toml` would
@@ -617,7 +618,9 @@ TOML
   export OPENSEAT_PAM_HOST_CONFIG="$pam_conf/pam.toml"
   export OPENSEAT_PAM_HOST_UNIT=openseat-test-pam
 
-  controllers=$(cat /sys/fs/cgroup/system.slice/cgroup.controllers 2>/dev/null || cat /sys/fs/cgroup/cgroup.controllers)
+  # Those at the top of systemd's tree. The list of system.slice lacks `cpu`
+  # until a unit there has a limit for it.
+  controllers=$(cat /sys/fs/cgroup/cgroup.controllers)
   say "systemd $(systemctl --version | head -1 | cut -d' ' -f2), control-group controllers for units: ${controllers:-none}"
   for needed in memory pids cpu; do
     case " $controllers " in *" $needed "*) ;; *)

@@ -132,7 +132,17 @@ fn the_package_recommends_the_quota_programs() {
         .unwrap();
     assert!(line.split(", ").any(|p| p == "quota"), "{line}");
     assert!(line.split(", ").any(|p| p == "acl"), "{line}");
-    // `chattr` and `lsattr`, for the project of a volume on ext4 and on XFS.
+}
+
+/// `lsattr`: on ext4 and XFS nothing starts with a volume, of whatever
+/// quota, before the helper has read whether its quota is a hard one.
+#[test]
+fn the_package_depends_on_what_every_volume_needs() {
+    let control = packaged("deb/control");
+    let line = control
+        .lines()
+        .find_map(|l| l.strip_prefix("Depends: "))
+        .unwrap();
     assert!(line.split(", ").any(|p| p == "e2fsprogs"), "{line}");
 }
 

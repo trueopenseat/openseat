@@ -415,6 +415,17 @@ fn hard_limits(bytes: u64) -> (u64, u64) {
     )
 }
 
+/// Whether the host has `program`; if not, what to install.
+fn installed(program: &Path, package: &str) -> Result<(), String> {
+    if program.is_file() {
+        return Ok(());
+    }
+    Err(format!(
+        "there is no `{}`; install the package `{package}`",
+        program.display()
+    ))
+}
+
 /// A command that runs in the open directory `dir`: its arguments are
 /// names in it, so nobody can put another directory in their place.
 fn command_in(program: &Path, dir: impl AsFd) -> Command {
@@ -461,12 +472,7 @@ impl QuotaTools {
             (&self.setquota, "quota"),
             (&self.repquota, "quota"),
         ] {
-            if !program.is_file() {
-                return Err(format!(
-                    "there is no `{}`; install the package `{package}`",
-                    program.display()
-                ));
-            }
+            installed(program, package)?;
         }
         Ok(device)
     }
@@ -476,7 +482,8 @@ impl QuotaTools {
     /// mounted without `prjquota` for now enforces the quota again later,
     /// with the projects its files have then. XFS and ext4 always have the
     /// device number of their mount, so one that is not among the mounts is
-    /// of another kind (btrfs).
+    /// of another kind (btrfs). So a host with volumes on XFS or ext4 needs
+    /// `lsattr` also when no quota is enforced there.
     fn is_hard(&self, dir: &OwnedFd) -> Result<bool, String> {
         let stat = files::stat_fd(dir).map_err(|e| e.to_string())?;
         let mounts = std::fs::read_to_string(&self.mountinfo)
@@ -494,6 +501,7 @@ impl QuotaTools {
     /// for each, and none for anything else. A name that is gone meanwhile
     /// has none.
     fn attributes(&self, parent: &OwnedFd, names: &[&str]) -> Result<Vec<Attributes>, String> {
+        installed(&self.lsattr, "e2fsprogs")?;
         let mut found = Vec::new();
         for batch in names.chunks(BATCH) {
             let mut command = command_in(&self.lsattr, parent);

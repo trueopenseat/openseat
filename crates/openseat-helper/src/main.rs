@@ -72,9 +72,7 @@ const NOTICE: &str = "openseat-helper: what the sandbox provides on this host is
 /// each is a warning of its own.
 fn host_warnings(pasta: &std::path::Path) -> Vec<String> {
     let mut warnings = Vec::new();
-    let controllers = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
-        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
-        .unwrap_or_default();
+    let controllers = openseat_helper::host::controllers(std::path::Path::new("/sys/fs/cgroup"));
     let missing = openseat_helper::host::missing_controllers(&controllers);
     if !missing.is_empty() {
         warnings.push(format!(

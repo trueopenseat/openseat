@@ -128,11 +128,16 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
                 systemd systemd-sysv dbus libnss-systemd passt util-linux procps iproute2 python3 sudo \
-                libpam0g-dev libpam-modules passwd
+                e2fsprogs libpam0g-dev libpam-modules passwd
+          # `coreutils` in the place of the image's `coreutils-single`, whose
+          # programs are scripts for one binary: a RHEL host has the former,
+          # and a test uploads `true` as a finished program. `glibc-static`,
+          # of the repository `crb`, links the static one.
           - name: rocky-9
             image: rockylinux:9
             setup: |
-              dnf install -y --allowerasing ca-certificates curl git gcc gcc-c++ make \
+              dnf install -y --allowerasing --enablerepo=crb coreutils glibc-static e2fsprogs \
+                ca-certificates curl git gcc gcc-c++ make \
                 systemd dbus passt util-linux procps-ng iproute python3 sudo shadow-utils findutils \
                 pam-devel
     runs-on: ubuntu-24.04
