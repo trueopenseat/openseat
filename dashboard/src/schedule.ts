@@ -38,30 +38,73 @@ function scheduleStateWords(state: string): string {
   }
 }
 
+interface ReviewData {
+  state?: string;
+  error?: string | null;
+  changes_made?: number | null;
+  changes_total?: number | null;
+  // What the Hub warned of when it made the change.
+  note?: string;
+  // Of a review that is `begun`: the changes that go on.
+  change_ids?: string[];
+}
+
+const LOOK_FIRST = "Look at what is there before you prepare it again.";
+
 // The words a review's outcome is shown in, after the Hub's page sent the
 // browser back.
-function reviewWords(review: { state?: string; error?: string | null; changes_made?: number | null; changes_total?: number | null }): string {
+function reviewWords(review: ReviewData): string {
   switch (review.state) {
     case "done":
       return "The change was made.";
     case "begun":
       return "The Hub took the change and is making it. It was not refused.";
     case "failed": {
-      const counts =
-        typeof review.changes_made === "number" && typeof review.changes_total === "number"
-          ? " " + String(review.changes_made) + " of " + String(review.changes_total) + " changes were made."
-          : "";
-      return "The change was refused" + (review.error ? " (" + visible(cut(review.error, 60)) + ")" : "") + "." + counts;
+      const { error, changes_made: made, changes_total: total } = review;
+      const code = error ? " (" + visible(cut(error, 60)) + ")" : "";
+      const counts = typeof made === "number" && typeof total === "number" ? String(made) + " of " + String(total) + " changes were made." : "";
+      // The Hub gives no count where it does not know what was made. With these
+      // two codes there can be more than it counts.
+      if (made !== 0 && (error === "deploy.interrupted" || error === "storage.database_unavailable" || (counts === "" && typeof total === "number"))) {
+        return `The Hub or its database stopped while it made the change${code}. ${counts === "" ? "Nobody knows whether it was made." : "At least " + counts} ${LOOK_FIRST}`;
+      }
+      return made ? `The Hub made a part of the change and then stopped${code}. ${counts} ${LOOK_FIRST}` : `The change was refused${code}. ${counts}`.trim();
     }
     case "expired":
       return "The review ran out before it was agreed to. Nothing changed.";
     case "running":
-      return "The Hub is making the change.";
+      return "The Hub is making the change. If this stays, the Hub stopped before it ended. " + LOOK_FIRST;
     case "waiting":
       return "The review is still waiting on the Hub's page. Nothing changed yet.";
     default:
       return "The Hub did not say how the review ended.";
   }
+}
+
+// A change that the Hub took and that ends later. The page has no timer, so the
+// person asks how it stands.
+function begunChange(id: string): HTMLElement {
+  const said = h("span", null, "The space is being brought to the change. ");
+  const look = on(h("button", { type: "button", class: "btn s" }, "See how it stands"), {
+    click: () => {
+      void (async () => {
+        try {
+          const { state, error, note } = await call<{ state: string; error: { message?: string } | null; note?: string }>("/api/v1/changes/" + encodeURIComponent(id));
+          const words = new Map([
+            ["queued", "It waits for another change of the space. "],
+            ["starting", "The new instances are starting. "],
+            ["succeeded", "It is done: the space runs with the change. "],
+            ["failed", "It did not work. "],
+          ]);
+          mount(said, words.get(state) ?? "The Hub did not say how it stands. ", visible(cut(error?.message ?? note ?? "", 400)), " ");
+          look.hidden = state === "succeeded" || state === "failed";
+        } catch (e) {
+          mount(said, ...failureParts(e), " ");
+        }
+      })();
+    },
+  });
+  return h("p", { "aria-live": "polite" }, said, look);
 }
 
 // Shows how the review the browser came back from ended, in the place the
@@ -72,13 +115,11 @@ async function showReviewOutcome(id: string, mine: number): Promise<void> {
     return;
   }
   try {
-    const review = await call<{ state?: string; error?: string | null; changes_made?: number | null; changes_total?: number | null }>(
-      "/api/v1/reviews/" + encodeURIComponent(id),
-    );
+    const review = await call<ReviewData>("/api/v1/reviews/" + encodeURIComponent(id));
     if (stale(mine)) {
       return;
     }
-    mount(place, h("p", { class: "note" }, reviewWords(review)));
+    mount(place, h("p", { class: "note" }, reviewWords(review)), review.note ? h("p", { class: "warn" }, visible(cut(review.note, 400))) : null, ...(review.change_ids ?? []).map(begunChange));
   } catch (e) {
     if (stale(mine)) {
       return;

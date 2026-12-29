@@ -549,6 +549,21 @@ pub(crate) fn effective_subject(app: &App, p: &Principal) -> access::Subject {
     p.effective_subject(app.now())
 }
 
+/// Whether the credential holds `perm` in the space under these rules: the
+/// account has it there, and the scope covers it. The dashboard's token of an
+/// administrator with no fresh sign-in holds what the administrator's own
+/// account holds (DB-25 (3)).
+pub(crate) fn holds_here(
+    p: &Principal,
+    space: &Space,
+    rules: &[AccessRule],
+    perm: Perm,
+    now: i64,
+) -> bool {
+    let held = access::space_permissions(&p.effective_subject(now), &SpaceAccess::of(space, rules));
+    (held & p.grant().covers(Some(&space.name))).contains(perm)
+}
+
 /// Whether a request that passed this need may change the space.
 fn changes(need: Need) -> bool {
     match need {
@@ -1094,11 +1109,7 @@ impl Caller {
             drop(self.not_named(perm));
             return false;
         }
-        (access::space_permissions(
-            &effective_subject(app, &self.p),
-            &SpaceAccess::of(&granted.space, &granted.rules),
-        ) & self.p.grant().covers(Some(&granted.space.name)))
-        .contains(perm)
+        holds_here(&self.p, &granted.space, &granted.rules, perm, app.now())
     }
 
     /// What the caller holds in the galaxy that owns the space, if that has
@@ -1222,6 +1233,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What a page or an answer names by a permission: the account holds it
+    /// in the space, the token's scope covers it there, and what an
+    /// administrator holds by the role alone needs the fresh sign-in.
+    #[test]
+    fn a_permission_is_held_here_by_the_account_and_its_token() {
+        use openseat_store::conformance::{space, user};
+        let now = 10_000_000_000;
+        let read = Perm::SpaceSettingsRead;
+        let holds = |p: &Principal, space: &Space| holds_here(p, space, &[], read, now);
+        let mut owner = principal(ServerRole::Publisher, None, now);
+        let own = space("own", &owner.user);
+        let other = space("other", &user("another"));
+        assert!(holds(&owner, &own));
+        assert!(!holds(&owner, &other));
+        for (scopes, covers) in [
+            (vec!["space.open"], false),
+            (vec!["space.open", "space.settings.read"], true),
+            (vec!["read"], true),
+        ] {
+            let parsed = scopes
+                .iter()
+                .map(|scope| ScopeEntry::parse_stored(scope).unwrap());
+            owner.scopes = Some(parsed.collect());
+            assert_eq!(holds(&owner, &own), covers, "{scopes:?}");
+        }
+        let fresh = principal(ServerRole::Admin, Some(1000), now);
+        let stale = principal(ServerRole::Admin, Some(3_600_000), now);
+        assert!(holds(&fresh, &other));
+        assert!(!holds(&stale, &other));
     }
 
     #[test]

@@ -22,8 +22,9 @@ the screens of the dashboard in Chromium, with the tags `wcag2a`, `wcag2aa`,
 *   the page and the access of a space that a galaxy owns;
 *   the person's tokens, with what one of them can do now;
 *   the list of galaxies, with an offer in it and with nothing; the four parts
-    of a galaxy, with their forms open, the panel that offers a space, and the
-    Hub's refusal of a new member under its button;
+    of a galaxy, with their forms open, the panel that offers a space, the
+    panels that connect and change a volume, and the Hub's refusal of a new
+    member under its button;
 *   the page for an address that is no screen, and the refusal of a space and
     of a galaxy that is not there, with its code and link.
 

@@ -183,6 +183,10 @@ run([], async (browser, out, step) => {
         await page.getByText('Edit', { exact: true }).click();
         await axe('#/admin/roles/space/viewer (edit)');
         await seen('#/admin/roles/server/admin');
+        await seen('#/admin/roles/galaxy/publisher');
+        await page.getByText('Edit', { exact: true }).click();
+        await page.getByText('Copy', { exact: true }).click();
+        await axe('#/admin/roles/galaxy/publisher (edit and copy)');
         await go(page, '#/admin/roles');
         await page.getByText('Create a server role', { exact: true }).click();
         await axe('#/admin/roles (create a server role)');
@@ -219,6 +223,11 @@ run([], async (browser, out, step) => {
         await page.locator('#view details .problem').waitFor();
         await axe('#/galaxies/analytics/members (add, refused)');
         await seen('#/galaxies/analytics/volumes');
+        await page.getByText('Make a volume', { exact: true }).click();
+        await page.getByRole('button', { name: 'Connect to a space: shared', exact: true }).click();
+        await axe('#/galaxies/analytics/volumes (make, connect)');
+        await page.getByRole('button', { name: 'Change the limit of shared', exact: true }).click();
+        await axe('#/galaxies/analytics/volumes (change)');
         await seen('#/galaxies/analytics/events');
         await seen('#/spaces/board');
         await seen('#/spaces/board/access');

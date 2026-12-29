@@ -1976,6 +1976,7 @@ function scheduleStateWords(state) {
             return "";
     }
 }
+const LOOK_FIRST = "Look at what is there before you prepare it again.";
 function reviewWords(review) {
     switch (review.state) {
         case "done":
@@ -1983,20 +1984,47 @@ function reviewWords(review) {
         case "begun":
             return "The Hub took the change and is making it. It was not refused.";
         case "failed": {
-            const counts = typeof review.changes_made === "number" && typeof review.changes_total === "number"
-                ? " " + String(review.changes_made) + " of " + String(review.changes_total) + " changes were made."
-                : "";
-            return "The change was refused" + (review.error ? " (" + visible(cut(review.error, 60)) + ")" : "") + "." + counts;
+            const { error, changes_made: made, changes_total: total } = review;
+            const code = error ? " (" + visible(cut(error, 60)) + ")" : "";
+            const counts = typeof made === "number" && typeof total === "number" ? String(made) + " of " + String(total) + " changes were made." : "";
+            if (made !== 0 && (error === "deploy.interrupted" || error === "storage.database_unavailable" || (counts === "" && typeof total === "number"))) {
+                return `The Hub or its database stopped while it made the change${code}. ${counts === "" ? "Nobody knows whether it was made." : "At least " + counts} ${LOOK_FIRST}`;
+            }
+            return made ? `The Hub made a part of the change and then stopped${code}. ${counts} ${LOOK_FIRST}` : `The change was refused${code}. ${counts}`.trim();
         }
         case "expired":
             return "The review ran out before it was agreed to. Nothing changed.";
         case "running":
-            return "The Hub is making the change.";
+            return "The Hub is making the change. If this stays, the Hub stopped before it ended. " + LOOK_FIRST;
         case "waiting":
             return "The review is still waiting on the Hub's page. Nothing changed yet.";
         default:
             return "The Hub did not say how the review ended.";
     }
+}
+function begunChange(id) {
+    const said = h("span", null, "The space is being brought to the change. ");
+    const look = on(h("button", { type: "button", class: "btn s" }, "See how it stands"), {
+        click: () => {
+            void (async () => {
+                try {
+                    const { state, error, note } = await call("/api/v1/changes/" + encodeURIComponent(id));
+                    const words = new Map([
+                        ["queued", "It waits for another change of the space. "],
+                        ["starting", "The new instances are starting. "],
+                        ["succeeded", "It is done: the space runs with the change. "],
+                        ["failed", "It did not work. "],
+                    ]);
+                    mount(said, words.get(state) ?? "The Hub did not say how it stands. ", visible(cut(error?.message ?? note ?? "", 400)), " ");
+                    look.hidden = state === "succeeded" || state === "failed";
+                }
+                catch (e) {
+                    mount(said, ...failureParts(e), " ");
+                }
+            })();
+        },
+    });
+    return h("p", { "aria-live": "polite" }, said, look);
 }
 async function showReviewOutcome(id, mine) {
     const place = document.getElementById("note");
@@ -2008,7 +2036,7 @@ async function showReviewOutcome(id, mine) {
         if (stale(mine)) {
             return;
         }
-        mount(place, h("p", { class: "note" }, reviewWords(review)));
+        mount(place, h("p", { class: "note" }, reviewWords(review)), review.note ? h("p", { class: "warn" }, visible(cut(review.note, 400))) : null, ...(review.change_ids ?? []).map(begunChange));
     }
     catch (e) {
         if (stale(mine)) {
@@ -3313,11 +3341,11 @@ async function rolesScreen(mine, body, rest) {
     mount(body, kind ? h("a", { href: ROLES_AT, class: "crumb" }, icon("back"), "All roles") : null, h("h2", null, kind ? bdi(name) : "Roles"), holder);
     try {
         const role = kind ? await call("/api/v1/roles" + route(kind, name).slice(1)) : null;
-        const [server, space, all] = await Promise.all([rolesOf("server"), rolesOf("space"), catalogue()]);
+        const [server, space, galaxy, all] = await Promise.all([rolesOf("server"), rolesOf("space"), rolesOf("galaxy"), catalogue()]);
         if (!stale(mine)) {
             mount(holder, server[0]?.holders ? null : h("p", { class: "note" }, "Sign in again to see who holds each role. ", freshSignInButton()), ...(role
-                ? rolePage(role, server, space, all)
-                : [rolesTable("Server roles", server), rolesTable("Space roles", space), roleForm("space", null, space, all), roleForm("server", null, space, all)]));
+                ? rolePage(role, { server, space, galaxy }, all)
+                : [rolesTable("Server roles", server), rolesTable("Space roles", space), rolesTable("Galaxy roles", galaxy), roleForm("space", null, space, all), roleForm("server", null, space, all), roleForm("galaxy", null, space, all)]));
         }
     }
     catch (e) {
@@ -3327,7 +3355,7 @@ async function rolesScreen(mine, body, rest) {
     }
 }
 function heldBy(held) {
-    return [[held.users, "account"], [held.rules, "rule"], [held.groups, "group"], [held.tokens, "token"]].filter(([n]) => n > 0).map(([n, one]) => count(n, one, one + "s") + (one === "rule" ? " in " + count(held.spaces, "space", "spaces") : "")).join(", ") || "Nobody";
+    return [[held.users, "account"], [held.rules, "rule"], [held.groups, "group"], [held.members ?? 0, "member"], [held.tokens, "token"]].filter(([n]) => n > 0).map(([n, one]) => count(n, one, one + "s") + (one === "rule" ? " in " + count(held.spaces, "space", "spaces") : one === "member" ? " in " + count(held.galaxies ?? 0, "galaxy", "galaxies") : "")).join(", ") || "Nobody";
 }
 function rolesTable(title, rows) {
     const cells = rows.map((r) => [
@@ -3338,24 +3366,24 @@ function rolesTable(title, rows) {
     ]);
     return h("div", null, h("h3", null, title), table(["Name", "Description", "Origin", ...(rows[0]?.holders ? ["Held by"] : [])], cells));
 }
-function rolePage(role, server, space, all) {
+function rolePage(role, roles, all) {
     const fact = (name, value) => (value ? [h("dt", null, name), h("dd", null, bdi(value))] : []);
     const held = role.holders;
     const followers = role.followers ?? [];
     return [
         h("p", null, bdi(role.description)),
-        h("dl", null, ...fact("Kind", role.kind), ...fact("Reach", role.reach === "*" ? "Everything" : role.reach), ...fact("Every-space role", role.reach && (role.every_space ?? "None")), ...fact("Held by", held && heldBy(held))),
+        h("dl", null, ...fact("Kind", role.kind), ...fact("Reach", role.reach === "*" ? "Everything" : role.reach), ...fact("Every-space role", role.reach && (role.every_space ?? "None")), ...fact("Role in every space of the galaxy", role.kind === "galaxy" && (role.space_role ?? "None")), ...fact("Held by", held && heldBy(held))),
         followers[0]
             ? h("div", null, h("h3", null, "Tokens that follow it"), h("ul", null, ...followers.map((t) => h("li", null, bdi(t.label), " of ", bdi(t.user))), held && held.tokens > followers.length ? h("li", null, `and ${held.tokens - followers.length} more`) : null))
             : null,
-        ...(role.locked ? [h("p", null, "Everything; cannot be changed.")] : [permissionGroups(role.permissions, all), roleForm(role.kind, role, space, all)]),
-        role.seeded ? null : deleteForm(role, server, space),
+        ...(role.locked ? [h("p", null, "Everything; cannot be changed.")] : [permissionGroups(role.permissions, all), roleForm(role.kind, role, roles.space, all), roleForm(role.kind, null, roles.space, all, role)]),
+        role.seeded ? null : deleteForm(role, roles),
     ];
 }
-function byClass(some, box) {
+function byClass(some, own = "", box) {
     return ["Read", "Change"].flatMap((title) => {
         const rows = some.filter((p) => p.class === title.toLowerCase()).map((p) => {
-            const help = "help-" + p.name;
+            const help = own + "help-" + p.name;
             return h("div", null, h(box ? "label" : "span", null, box?.(p.name, help), h("code", null, p.name)), h("p", { class: "help why", id: box ? help : false }, p.description, box && FIXED.get(p.name)));
         });
         return rows[0] ? [h("fieldset", null, h("legend", null, title), ...rows)] : [];
@@ -3365,7 +3393,7 @@ function permissionGroups(names, all) {
     const groups = byClass(all.filter((p) => names.includes(p.name)));
     return groups[0] ? h("div", null, ...groups) : emptyState("The role has no permissions.");
 }
-const FIXED = new Map([["space.open", " Every space role holds it."], ["server.roles.manage", " Only the role admin holds it."]]);
+const FIXED = new Map([["space.open", " Every space role holds it."], ["galaxy.open", " Every galaxy role holds it."], ["server.roles.manage", " Only the role admin holds it."]]);
 function rolePart(title, same, fields, change) {
     const message = h("p", { "aria-live": "polite" });
     const ask = () => {
@@ -3380,12 +3408,13 @@ function rolePart(title, same, fields, change) {
     const review = on(h("button", { type: "button", "aria-label": "Review the change: " + title }, "Review the change"), { click: ask });
     return h("details", null, h("summary", null, title), h("p", null, "Or with ", same), ...fields, review, message);
 }
-function roleForm(kind, now, spaceRoles, all) {
-    const name = control("Name", kind + "-role-name", "text", "Letters a to z, digits and -, at most 32.", now?.name);
-    const description = control("Description", kind + "-role-description", "text", null, now?.description);
+function roleForm(kind, now, spaceRoles, all, from = now) {
+    const own = from === now ? "" : "copy-";
+    const name = control("Name", own + kind + "-role-name", "text", "Letters a to z, digits and -, at most 32.", now?.name);
+    const description = control("Description", own + kind + "-role-description", "text", null, from?.description);
     const boxes = [];
     const box = (value, help) => {
-        const input = h("input", { type: "checkbox", id: "role-" + value, value, checked: (now?.permissions ?? ["space.open"]).includes(value), disabled: FIXED.has(value), "aria-describedby": help });
+        const input = h("input", { type: "checkbox", id: own + "role-" + value, value, checked: (from?.permissions ?? ["space.open", "galaxy.open"]).includes(value), disabled: FIXED.has(value), "aria-describedby": help });
         boxes.push(input);
         return input;
     };
@@ -3406,30 +3435,39 @@ function roleForm(kind, now, spaceRoles, all) {
     const fields = [
         now?.seeded ? h("p", null, "A seeded role keeps its name.") : name.box,
         description.box,
-        ...byClass(all.filter((p) => p.kind === kind), box),
+        ...byClass(all.filter((p) => p.kind === kind), own, box),
     ];
     if (kind === "server") {
-        wide.reach = now?.reach ?? "viewer";
-        wide.every_space = now?.every_space ?? null;
+        wide.reach = from?.reach ?? "viewer";
+        wide.every_space = from?.every_space ?? null;
         const reads = new Set(all.filter((p) => p.class === "read").map((p) => p.name));
         const everywhere = spaceRoles.filter((r) => r.name === wide.every_space || !lacking(r, reads, all)[0]);
-        fields.push(choices("Reach: the most an account may hold in a space", "role-reach", [["*", "Everything", ""], ...asChoices(spaceRoles)], wide.reach, (value) => (wide.reach = value)), choices("Every-space role", "role-every", [["", "None", ""], ...asChoices(everywhere)], wide.every_space ?? "", (value) => (wide.every_space = value || null)));
+        fields.push(choices("Reach: the most an account may hold in a space", own + "role-reach", [["*", "Everything", ""], ...asChoices(spaceRoles)], wide.reach, (value) => (wide.reach = value)), choices("Every-space role", own + "role-every", [["", "None", ""], ...asChoices(everywhere)], wide.every_space ?? "", (value) => (wide.every_space = value || null)));
     }
-    return rolePart(now ? "Edit" : `Create a ${kind} role`, now ? command("openseat admin roles edit") : command("openseat admin roles create"), fields, change);
+    if (kind === "galaxy") {
+        wide.space_role = from?.space_role ?? null;
+        fields.push(choices("Role in every space of the galaxy", own + "role-gives", [["", "None", "Its holders have in a space only what the space itself gives them."], ...asChoices(spaceRoles)], wide.space_role ?? "", (value) => (wide.space_role = value || null)));
+    }
+    return rolePart(now ? "Edit" : from ? "Copy" : `Create a ${kind} role`, now ? command("openseat admin roles edit") : command("openseat admin roles create"), fields, change);
 }
 function roleUpdate(now, form) {
     return Object.fromEntries(Object.entries(form).filter(([key, value]) => String(value ?? "") !== String(now[key] ?? "")));
 }
-function deleteForm(role, server, space) {
-    const own = role.kind === "server";
-    const naming = own ? [] : server.filter((r) => r.reach === role.name || r.every_space === role.name);
-    if (naming[0]) {
-        return h("p", null, "To delete this role, first change or delete the server roles that name it: ", bdi(naming.map((r) => r.name).join(", ")), ".");
+function deleteForm(role, roles) {
+    if (role.kind === "space") {
+        const naming = [
+            ["server roles that name it", roles.server.filter((r) => r.reach === role.name || r.every_space === role.name)],
+            ["galaxy roles that give it", roles.galaxy.filter((r) => r.space_role === role.name)],
+        ];
+        const said = naming.filter(([, some]) => some[0]).map(([which, some]) => h("p", null, `To delete this role, first change or delete the ${which}: `, bdi(some.map((r) => r.name).join(", ")), "."));
+        if (said[0]) {
+            return h("div", null, ...said);
+        }
     }
     const held = role.holders;
-    const move = rolePicker("role-move", "Move its holders to", (own ? server : space).filter((r) => r.name !== role.name), null, () => []);
-    const free = held && held.users + held.groups + held.rules === 0;
-    return rolePart("Delete", command("openseat admin roles delete"), [h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
+    const move = rolePicker("role-move", "Move its holders to", roles[role.kind].filter((r) => r.name !== role.name), null, () => []);
+    const free = held && held.users + held.groups + held.rules + (held.members ?? 0) === 0;
+    return rolePart("Delete", command("openseat admin roles delete"), [role.kind === "galaxy" ? null : h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
         { kind: "role_delete", role_kind: role.kind, name: role.name, replace_with: move.chosen() },
         ROLES_AT,
     ]);
@@ -3573,27 +3611,39 @@ async function offersMade(mine, place, path) {
         place.removeAttribute("aria-busy");
     }
 }
-function offerButton(space, place) {
-    const title = "Offer " + visible(cut(space, 60)) + " to a person";
-    const button = on(h("button", { type: "button", class: "btn s", "aria-label": title }, "Offer"), {
+function panelButton(label, title, place, open, review = "Review the change") {
+    const button = on(h("button", { type: "button", class: "btn s", "aria-label": title }, label), {
         click: () => {
-            const to = control("User name", "offer-to", "text", "They have seven days to accept. Until then nothing changes. If they accept, they own the space, and the galaxy's members lose what the galaxy gave them there.");
-            const said = note("offer-note");
-            const review = on(h("button", { type: "button", class: "p" }, "Review the offer"), {
+            const { fields, ask } = open();
+            const said = note("panel-note");
+            const go = on(h("button", { type: "button", class: "p" }, review), {
                 click: () => {
-                    const account = valueOf(to.input);
-                    if (account === "") {
-                        mount(said, "Give the name of the user.");
-                        return;
+                    const asked = ask();
+                    if (typeof asked === "string") {
+                        mount(said, asked);
                     }
-                    void adminReview({ kind: "space_move", to: { account } }, place.at, said, space);
+                    else {
+                        void adminReview(asked[0], place.at, said, asked[1]);
+                    }
                 },
             });
             const close = on(h("button", { type: "button" }, "Close"), { click: () => closePanel(place.panel, button) });
-            openPanel(place.panel, h("section", { class: "card panel", "aria-label": title }, h("h3", null, title), to.box, h("p", { class: "actions" }, review, close), said));
+            openPanel(place.panel, h("section", { class: "card panel", "aria-label": title }, h("h3", null, title), ...fields, h("p", { class: "actions" }, go, close), said));
         },
     });
     return button;
+}
+function offerButton(space, place) {
+    return panelButton("Offer", "Offer " + visible(cut(space, 60)) + " to a person", place, () => {
+        const to = control("User name", "offer-to", "text", "They have seven days to accept. Until then nothing changes. If they accept, they own the space, and the galaxy's members lose what the galaxy gave them there.");
+        return {
+            fields: [to.box],
+            ask: () => {
+                const account = valueOf(to.input);
+                return account === "" ? "Give the name of the user." : [{ kind: "space_move", to: { account } }, space];
+            },
+        };
+    }, "Review the offer");
 }
 function moveForm(galaxy, at) {
     const space = control("Name of the space", "move-space", "text", "A space that you own.");
@@ -3662,20 +3712,22 @@ function memberForm(roles, lacks, change, at) {
     });
 }
 async function galaxyVolumes(mine, body, galaxy, path) {
+    const place = { at: route("galaxies", galaxy.name, "volumes"), panel: h("div", null), message: h("p", null) };
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-    mount(body, h("h2", null, "Volumes"), h("p", null, "A volume is storage that the spaces of the galaxy share. What is in it stays when a space is deployed again or deleted. Its quota is the most it may hold."), holder);
+    mount(body, h("h2", null, "Volumes"), h("p", null, "A volume is storage that the spaces of the galaxy share. What is in it stays when a space is deployed again or deleted. Its storage limit is the most it may hold."), place.panel, holder);
     try {
-        const volumes = await call("/api/v1/" + path + "/volumes");
+        const manages = within(galaxy, "galaxy.volumes.manage");
+        const [volumes, spaces] = await Promise.all([call("/api/v1/" + path + "/volumes"), manages ? spacesToConnect(path) : []]);
         if (stale(mine)) {
             return;
         }
-        const manages = within(galaxy, "galaxy.volumes.manage");
         const { max_volumes, volume_quota } = galaxy.bounds;
-        mount(holder, h("p", null, `The galaxy has ${galaxy.counts.volumes} of at most ${count(max_volumes, "volume", "volumes")}. Their quotas together take ${size(galaxy.counts.quota_used)} of ${size(volume_quota)}.`), ...(volumes.length === 0
-            ? [emptyState("The galaxy has no volumes.", volume_quota === 0 ? "An administrator of the Hub first gives the galaxy storage for them." : manages ? "Make one with the command below." : "A member who may manage volumes makes the first one.")]
-            : volumes.map(volumeCard)), ...(manages
-            ? [h("p", null, command("openseat galaxy volume create"), " makes a volume."), h("p", null, command("openseat galaxy volume mount"), " gives one to a space.")]
-            : []));
+        const { volumes: has, quota_used } = galaxy.counts;
+        const work = { galaxy: galaxy.name, place, spaces, left: Math.max(0, volume_quota - quota_used) };
+        const room = has < max_volumes && work.left > 0;
+        mount(holder, h("p", null, `The galaxy has ${has} of at most ${count(max_volumes, "volume", "volumes")}. Their storage limits together take ${size(quota_used)} of ${size(volume_quota)}.`), ...(volumes.length === 0
+            ? [emptyState("The galaxy has no volumes.", !room ? "An administrator of the Hub first gives the galaxy storage for them." : manages ? "Make one below." : "A member who may manage volumes makes the first one.")]
+            : volumes.map((volume) => volumeCard(volume, manages || (volume.state === "deleting" && may("server.galaxies.manage")) ? work : null))), manages && volumes.length > 0 && spaces.length === 0 ? h("p", null, "The galaxy has no space whose settings you may change, so you can connect none.") : null, manages && room ? newVolumeForm(work, volumes[0]?.kind ?? "") : null, manages && !room && volumes.length > 0 ? h("p", null, "The galaxy may not have another volume: an administrator of the Hub sets its limits.") : null);
     }
     catch (e) {
         if (!stale(mine)) {
@@ -3683,7 +3735,141 @@ async function galaxyVolumes(mine, body, galaxy, path) {
         }
     }
 }
-function volumeCard(volume) {
+async function spacesToConnect(path) {
+    const rows = [];
+    let after = "";
+    for (;;) {
+        const page = await call("/api/v1/" + path + "/spaces?limit=100" + after);
+        rows.push(...page.items);
+        if (page.next === null) {
+            return rows.filter((space) => can(space, "space.settings.edit"));
+        }
+        after = "&after=" + encodeURIComponent(page.next);
+    }
+}
+function volumeFields(id, left, now) {
+    const limit = control("Storage limit, in GiB", id + "-limit", "text", `The most it may hold. The galaxy can give it up to ${size(left)}.`, now && String(now.quota / GIB));
+    const several = h("input", { type: "checkbox", id: id + "-writers", checked: now?.shared_writers ?? false, "aria-describedby": id + "-writers-help" });
+    return {
+        boxes: [
+            limit.box,
+            h("div", { class: "field" }, h("label", null, several, "Several spaces may write to it at once"), h("p", { class: "help", id: id + "-writers-help" }, "Their programs must then agree who writes what. Leave this off if a database is in it.")),
+        ],
+        read: () => {
+            const quota = Math.round(Number(limit.input.value) * GIB);
+            return Number.isSafeInteger(quota) && quota > 0 ? { quota, shared_writers: several.checked } : "The storage limit is a number of GiB, more than 0.";
+        },
+    };
+}
+function newVolumeForm(work, usual) {
+    const name = control("Name", "new-volume-name", "text", "Letters a to z, digits and -.");
+    const backend = control("Name of the Podman backend", "new-volume-backend", "text", "An administrator of the Hub knows it.");
+    const { boxes, read } = volumeFields("new-volume", work.left);
+    let kind = usual;
+    const chosen = (value) => {
+        kind = value;
+        backend.box.hidden = value !== "podman";
+    };
+    chosen(usual);
+    return rolePart("Make a volume", command("openseat galaxy volume create"), [
+        name.box,
+        ...boxes,
+        choices("What runs the spaces that will use it", "new-volume-kind", [
+            ["systemd", "systemd", "The spaces run on the Hub's own machines."],
+            ["podman", "Podman", "The spaces run in containers."],
+            ["process", "process", "For testing only: nothing separates the spaces."],
+        ], usual, chosen),
+        h("p", { class: "help" }, "Only spaces that run there can use the volume, and this does not change later. An administrator of the Hub knows which it is."),
+        backend.box,
+    ], () => {
+        const [called, entry, limits] = [valueOf(name.input), valueOf(backend.input), read()];
+        return called === ""
+            ? "Give the volume a name."
+            : typeof limits === "string"
+                ? limits
+                : kind === ""
+                    ? "Choose what runs the spaces."
+                    : kind === "podman" && entry === ""
+                        ? "Give the name of the Podman backend."
+                        : [{ kind: "volume_create", galaxy: work.galaxy, volume: { name: called, kind, ...(kind === "podman" ? { backend: entry } : {}), ...limits } }, work.place.at];
+    });
+}
+const REPLACED = "The Hub replaces the running instances of the space, so its pages may stop for a moment. A run that is going keeps the volumes it has.";
+function volumeButtons(volume, { galaxy, place, spaces, left }) {
+    const shown = visible(cut(volume.name, 60));
+    const of = { galaxy, volume: volume.name };
+    if (volume.state === "deleting") {
+        return [
+            may("server.galaxies.manage")
+                ? panelButton("Restore", "Restore " + shown, place, () => ({
+                    fields: [h("p", null, "The volume comes back with its files. No space is connected to it then: connect them again.")],
+                    ask: () => [{ kind: "volume_restore", ...of }],
+                }))
+                : null,
+        ];
+    }
+    if (volume.state !== "ready" && volume.state !== "over_quota") {
+        return [];
+    }
+    return [
+        spaces.length === 0 ? null : panelButton("Connect to a space", "Connect to a space: " + shown, place, () => connectPanel(volume, of, spaces)),
+        panelButton("Change the limit", "Change the limit of " + shown, place, () => {
+            const { boxes, read } = volumeFields("volume", left + volume.quota, volume);
+            return {
+                fields: [h("p", null, `The limit may be lower than what the volume holds. The volume is then over its limit: ${volume.method === "hard" ? "every further write fails, " : ""}no other space can start to write to it, and as long as it is over, the limit can only be raised.`), ...boxes],
+                ask: () => {
+                    const now = read();
+                    if (typeof now === "string") {
+                        return now;
+                    }
+                    const update = {
+                        ...(now.quota === volume.quota ? {} : { quota: now.quota }),
+                        ...(now.shared_writers === volume.shared_writers ? {} : { shared_writers: now.shared_writers }),
+                    };
+                    return Object.keys(update).length === 0 ? "Change the limit, or who may write." : [{ kind: "volume_update", ...of, update }];
+                },
+            };
+        }),
+        volume.mounts.length > 0
+            ? h("span", { class: "help" }, "To delete it, first disconnect it from every space.")
+            : panelButton("Delete", "Delete " + shown, place, () => ({
+                fields: [h("p", null, "No space can use it from then on. Its files are kept for 24 hours, unless your Hub is set to another time; this page then shows until when. Until that date an administrator of the Hub can bring it back. After it the files are removed for good.")],
+                ask: () => [{ kind: "volume_delete", ...of }],
+            })),
+    ];
+}
+function connectPanel(volume, of, spaces) {
+    const path = control("Folder in the space", "connect-path", "text", "Where the programs of the space find the volume. It begins with /mnt/.", "/mnt/" + volume.name);
+    let space = "";
+    let mode = "read";
+    const uses = new Set(volume.mounts.map((m) => m.space));
+    return {
+        fields: [
+            h("p", null, REPLACED),
+            choices("Space", "connect-space", spaces.map(({ name }) => [name, visible(cut(name, 60)), uses.has(name) ? "It uses the volume now. The folder and the choice below replace the old ones." : ""]), "", (value) => {
+                space = value;
+            }),
+            path.box,
+            choices("What the space may do", "connect-mode", [
+                ["read", "Only read the files", ""],
+                ["write", "Read and write the files", volume.shared_writers ? "" : "Only one space at a time may write to this volume."],
+            ], mode, (value) => {
+                mode = value;
+            }),
+        ],
+        ask: () => {
+            const folder = valueOf(path.input);
+            return space === "" ? "Choose a space." : folder === "" ? "Give the folder." : [{ kind: "volume_mount", ...of, mount: { path: folder, read_only: mode === "read" } }, space];
+        },
+    };
+}
+function disconnectButton(volume, space, { galaxy, place }) {
+    return panelButton("Disconnect", "Disconnect " + visible(cut(space, 60)) + " from " + visible(cut(volume, 60)), place, () => ({
+        fields: [h("p", null, "The space no longer finds the files. They stay in the volume. " + REPLACED)],
+        ask: () => [{ kind: "volume_mount", galaxy, volume, mount: null }, space],
+    }));
+}
+function volumeCard(volume, work) {
     const { state, used, unshared_files: unshared } = volume;
     const measured = volume.measured_at ? ", measured " + whenShort(volume.measured_at) : "";
     const over = state === "over_quota" || (used ?? 0) > volume.quota;
@@ -3693,12 +3879,12 @@ function volumeCard(volume) {
         state === "removing" ? "Its files are being removed." : null,
     ].filter((words) => words !== null);
     const warned = [
-        ["problem", over ? (used === null ? "What it holds could not be measured, so it counts as over its quota." : "It holds more than its quota.") + " No other space can start to write to it." : null],
+        ["problem", over ? (used === null ? "What it holds could not be measured, so it counts as over its limit." : "It holds more than its storage limit.") + " No other space can start to write to it." : null],
         ["warn", unshared ? count(unshared, "file", "files") + " in it cannot be used by the other spaces: the program that wrote them keeps them private." : null],
     ];
-    return h("section", { class: "card panel volume", "aria-label": "Volume " + visible(volume.name) }, h("div", { class: "actions" }, h("h3", null, bdi(volume.name)), stateMark(state)), ...said.map((words) => h("p", null, words)), ...warned.map(([kind, words]) => (words === null ? null : h("p", { class: kind }, words))), h("dl", null, ...fact("In use", used === null ? (measured ? "Unknown" + measured : `Not measured yet; the quota is ${size(volume.quota)}`) : `${size(used)} of ${size(volume.quota)}${measured}`), ...fact("Quota", volume.method === "hard" ? "Enforced: a write above it fails." : volume.method === "measured" ? "Not enforced: the Hub only measures now and then, and a space can write more." : "Kept in a way this page does not know."), ...fact("Writers", volume.shared_writers ? "Several spaces at once" : "One space at a time"), ...fact("Backend", bdi(volume.kind + (volume.backend ? ", " + volume.backend : ""))), ...fact("Used by", volume.mounts.length === 0
+    return h("section", { class: "card panel volume", "aria-label": "Volume " + visible(volume.name) }, h("div", { class: "actions" }, h("h3", null, bdi(volume.name)), stateMark(state)), ...said.map((words) => h("p", null, words)), ...warned.map(([kind, words]) => (words === null ? null : h("p", { class: kind }, words))), h("dl", null, ...fact("In use", used === null ? (measured ? "Unknown" + measured : `Not measured yet; the limit is ${size(volume.quota)}`) : `${size(used)} of ${size(volume.quota)}${measured}`), ...fact("Storage limit", volume.method === "hard" ? "Enforced: a write above it fails." : volume.method === "measured" ? "Not enforced: the Hub only measures now and then, and a space can write more." : "Kept in a way this page does not know."), ...fact("Writers", volume.shared_writers ? "Several spaces at once" : "One space at a time"), ...fact("Backend", bdi(volume.kind + (volume.backend ? ", " + volume.backend : ""))), ...fact("Used by", volume.mounts.length === 0
         ? "No space uses it."
-        : h("ul", null, ...volume.mounts.map((m) => h("li", null, bdi(m.space), " ", mountWords(m)))))));
+        : h("ul", null, ...volume.mounts.map((m) => h("li", null, bdi(m.space), " ", mountWords(m), work?.spaces.some(({ name }) => name === m.space) ? h("span", null, " ", disconnectButton(volume.name, m.space, work)) : null))))), work && h("div", { class: "actions" }, ...volumeButtons(volume, work)));
 }
 function size(bytes) {
     const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -4499,7 +4685,7 @@ function eventWords(e) {
         case "volume.create_failed":
             return `It was not possible to make ${volume}.`;
         case "volume.resized":
-            return `${by} changed ${volume}. Its quota is ${size(d.quota ?? 0)}.`;
+            return `${by} changed ${volume}. Its storage limit is ${size(d.quota ?? 0)}.`;
         case "volume.deleted":
             return `${by} deleted ${volume}.`;
         case "volume.restored":
@@ -4509,7 +4695,7 @@ function eventWords(e) {
         case "volume.removal_delayed":
             return `The files of ${volume} could not be removed yet.`;
         case "volume.over_quota":
-            return `What ${volume} holds is over its quota, or could not be measured.`;
+            return `What ${volume} holds is over its storage limit, or could not be measured.`;
         case "volume.mounted":
             return `${by} connected ${volume} to the space ${d.space}.`;
         case "volume.unmounted":

@@ -236,8 +236,10 @@ This takes two steps, because the account that gets the space must agree.
 Bob then owns the space. The rules that counted for members of the galaxy end;
 the other rules stay, so look at them, and at the mail settings, which the
 command does not name. The rest is as when a space is moved
-in: also the variables of the galaxy are gone from the program. The offer does not count while the account that made it may not make it
-any more, and it ends when that account is removed from the galaxy.
+in: also the variables of the galaxy are gone from the program. Its mounts of
+the galaxy's volumes end, and what is in the volumes stays in the galaxy. The
+offer does not count while the account that made it may not make it any more,
+and it ends when that account is removed from the galaxy.
 
 The numbers in the offer are those of the moment when it is read. Until Bob
 says yes, the galaxy can still change the space, or withdraw the offer and
@@ -325,7 +327,9 @@ needs the following:
     backend again when the host has version 1 of it. The groups come from
     `volume_gids` of the entry, by default 61000 to 61999.
 *   `process`: `storage.measured_quotas = true`, because this kind enforces no
-    quota. It is for testing only and separates nothing.
+    quota. It is for testing only and separates nothing: a program can write to
+    a volume that is mounted read-only, and nothing is at `/mnt`
+    ([Making and mounting one](#making-and-mounting-one)).
 *   `kubernetes` has no volumes.
 
 Give the volumes a file system of their own and name its directory in
@@ -429,10 +433,12 @@ mount them.
 The volume is at `/mnt/shared`, or at the path you give below `/mnt`. A
 volume whose name the Hub uses for itself there, such as `openseat`, needs a
 path. The
-variable `OPENSEAT_VOLUME_SHARED` holds the directory; a program that reads it
+variable `OPENSEAT_VOLUME_SHARED` holds the directory (for a volume
+`raw-data`, `OPENSEAT_VOLUME_RAW_DATA`); a program that reads it
 also works on the `process` kind, where nothing is at `/mnt`. A mount replaces
-the instances of the space. A run that is going keeps the mounts it has. A
-volume is of one kind of backend, and only spaces on that kind mount it.
+the instances of the space, which must have been deployed once. A run that
+is going keeps the mounts it has. A volume is of one kind of backend, and only
+spaces on that kind mount it.
 
 ### Files and their modes
 
@@ -452,10 +458,10 @@ mode `0660`; a new directory gets `2770`. The program decides more:
     their space alone and are `unshared`. Leave the modes of directories as
     they are, and copy trees without their modes (`cp -r`, not `cp -a`).
 
-A space that mounts a volume read-only cannot change what is in it. This is no
-barrier for programs that work together: a socket or a named pipe that the
-writer makes in the volume lets both talk. Mount a volume only in spaces that
-may know of each other.
+A space that mounts a volume read-only cannot change what is in it, except on
+`process`. This is no barrier for programs that work together: a socket or a
+named pipe that the writer makes in the volume lets both talk. Mount a volume
+only in spaces that may know of each other.
 
 ### Quotas
 
@@ -471,24 +477,42 @@ each backend has:
     another project (`chattr -p`): the call is refused in every instance and
     run. A network file system such as NFS keeps no such quota.
 *   **Only measured**: the Hub counts what the volume holds, every 10 minutes
-    (`galaxies.volume_scan_interval`). A program can write more, and can fill
-    the disk. Above the quota the volume is `over_quota`: it gets no new mount
-    that writes and no lower quota. Such volumes can be made only when the
-    operator accepts them with `storage.measured_quotas = true`
+    (`galaxies.volume_scan_interval`) and after a change of the quota, where a
+    count of the last minute serves until the next. "Measured" names the time
+    at which the count began. A program can write more, and can fill the disk.
+    Above the quota the volume is `over_quota`: it gets no new mount that
+    writes and no lower quota. Such volumes can be made only when the operator
+    accepts them with `storage.measured_quotas = true`
     ([`volume.quota_unavailable`](./troubleshooting.md#volumequota_unavailable)).
 
 ### One writer, and databases
 
 One space at a time mounts a volume to write
 ([`volume.writer_taken`](./troubleshooting.md#volumewriter_taken)). With
-`--shared-writers on` several can. The Hub offers no lock: the programs must
-agree among themselves who writes what. A space that runs more than one
-instance also has several writers.
+`--shared-writers on`, at `create` or `resize`, several can. A space that
+wrote before counts until nothing of it runs any more, so the next writer may
+have to wait
+([who may still use a volume](./cluster.md#who-may-still-use-a-volume)).
+The Hub offers no lock: the programs must agree among themselves who writes
+what. A space that runs more than one instance also has several writers.
 
 SQLite and other databases in a file need one writer, and a file system whose
 locks work. Do not keep one on a volume that several processes write to, nor
 on NFS. A reader of a database can meet it half written: let the writer
 publish a finished copy, written beside the old one and renamed over it.
+
+### When a request fails half way
+
+The `detail` of an error of the API says what was made all the same:
+
+*   `made: false`, from `POST /api/v1/galaxies/{galaxy}/volumes`: the volume
+    was not made. What was made of it is removed, and then its name is free.
+    An error of a Hub or a database that stopped, without this, leaves it
+    open: look for the volume before you ask again.
+*   `quota_made: true`, from `PATCH .../volumes/{volume}` with a quota and
+    `shared_writers`: the quota is stored, and the writers are as they were,
+    or, when the database did not answer, nobody knows. Read the volume again:
+    it has a new revision.
 
 ### Deleting and restoring
 
@@ -529,6 +553,8 @@ Those of its volumes are `volume.created`, `volume.create_failed`,
 `volume.resized`, `volume.mounted`, `volume.unmounted`, `volume.over_quota`,
 `volume.deleted`, `volume.restored`, `volume.removed` and, for one whose
 removal waits for more than a day, `volume.removal_delayed`.
+In the events of the space, `volume` and `path` of a mount are shown only to
+who holds `space.settings.read` there.
 When the reason names a directory of the host, only accounts with
 `server.status.read` see it.
 `galaxy.deleted` is in the event log of the server only, because the galaxy is

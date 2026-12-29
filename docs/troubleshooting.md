@@ -2383,7 +2383,7 @@ A galaxy is deleted only when it has no spaces and no volumes. Delete or move ou
 
 HTTP 409. Fault: caller.
 
-The change would leave the galaxy without an account that is its owner itself, not through a group. Make another account an owner first.
+The change would leave the galaxy without an account that is its owner itself, not through a group, and that is not disabled. Make another account an owner first.
 
 ### `galaxy.cluster_mixed`
 
@@ -2415,17 +2415,21 @@ HTTP 404. Fault: caller.
 
 The galaxy has no volume of this name. Check the name.
 
+When a deployment or a run fails with this code, a volume that the space mounts is deleted or being removed. The message does not name it, because not everyone who reads it may read the settings of the space. The page of the space names its volumes to who reads its settings, and the log of the server names the one that stopped the start.
+
 ### `volume.in_use`
 
 HTTP 409. Fault: caller.
 
-Spaces still mount the volume. The message names them. Unmount it in each, then delete it.
+Spaces still mount the volume, so it is not deleted. The message names them. Unmount it in each, then delete it.
+
+The same code answers when shared writers are turned off while several spaces write, or while one does and another one of before may still. Let one space write, and mount the volume read-only in the others.
 
 ### `volume.backend_mismatch`
 
 HTTP 409. Fault: caller.
 
-A volume belongs to one kind of backend, and a `podman` volume to one backend. The space runs on another one. Mount a volume that was made for the backend of the space.
+A volume belongs to one kind of backend, and a `podman` volume to one backend. The space runs on another one, or was never deployed and has no backend yet. Mount a volume that was made for the backend of the space, and deploy a new space first. A space that mounts volumes is not moved to another backend: unmount them first. The answer says how many there are, and names them to who holds `space.settings.read` in the space.
 
 ### `volume.writer_taken`
 
@@ -2461,7 +2465,7 @@ The file system of `storage.volumes_dir` cannot stop a program at a quota, and t
 
 HTTP 409. Fault: caller.
 
-The volume holds more than its quota, or more than the quota you asked for. A new mount that writes and a lower quota are refused until it holds less. Delete files in it, or raise its quota.
+The volume holds more than its quota, or could not be measured. A new mount that writes and a lower quota are refused until it holds less. Delete files in it, or raise its quota.
 
 ### `volume.path_invalid`
 
@@ -2479,7 +2483,7 @@ A space mounts at most 8 volumes. Unmount one first.
 
 HTTP 404. Fault: caller.
 
-There is no offer of this space to you. It may have been withdrawn, declined or accepted already. Ask who offered it to offer it again.
+There is no offer of this space to you, or, when you withdraw one, to anybody. It may have been withdrawn, declined or accepted already, or the account that made it may not offer the space any more. Ask somebody of the galaxy to offer it again.
 
 ### `offer.expired`
 

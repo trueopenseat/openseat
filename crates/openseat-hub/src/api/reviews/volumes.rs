@@ -9,18 +9,17 @@
 //! galaxy are looked at when the review is prepared too; the room on the disk,
 //! and what is under way in a space, with the write alone.
 
-use super::galaxies::{changed, galaxy_who, person_for, refusal};
+use super::galaxies::{changed, galaxy_who, listed, person_for, refusal};
 use super::{
     ApiResult, App, Caller, Ctx, Done, Error, Principal, ReviewChange, Route, Row, Stored, Who,
     bad, done_of, error_of, types, visible,
 };
-use crate::api::route_table::check::{Granted, GrantedGalaxy, effective_subject, of_person};
+use crate::api::route_table::check::{Granted, GrantedGalaxy, holds_here, of_person};
 use crate::api::volumes::{
     NotedMount, NotedVolume, create_noting, delete_mount_noting, delete_noting, mount_refused,
     noted_mounts, put_mount_noting, restore_noting, told, update_noting, volume_named,
 };
 use axum::response::Response;
-use openseat_auth::access as rules;
 use openseat_deploy::volumes::WITHOUT_SEPARATION;
 use openseat_deploy::{NewMount, NewVolume, VolumeChange};
 use openseat_store::model::{Galaxy, Space, SpaceKind, Volume};
@@ -142,35 +141,41 @@ fn audience(visibility: Visibility) -> &'static str {
     }
 }
 
+/// The volumes that a space mounts, for a page: how many, and their names and
+/// paths only to who reads the settings of the space, as its page does, with
+/// a token whose scope covers that. `None` for a space that mounts none.
+pub(super) async fn mounted_by(
+    app: &App,
+    caller: &Caller,
+    space: &Space,
+) -> Result<Option<String>, Error> {
+    let mounts = app.store.mounts_of_space(space.id).await?;
+    let many = match mounts.len() {
+        0 => return Ok(None),
+        1 => "1 volume of its galaxy".to_owned(),
+        many => format!("{many} volumes of its galaxy"),
+    };
+    let rules = app.store.list_access_rules(space.id).await?;
+    if !holds_here(&caller.p, space, &rules, Perm::SpaceSettingsRead, app.now()) {
+        return Ok(Some(many));
+    }
+    let named = mounts
+        .iter()
+        .map(|(mount, volume)| format!("{} at {}", visible(&volume.name), visible(&mount.path)));
+    let named: Vec<String> = named.collect();
+    Ok(Some(format!("{many}: {}", listed(&named))))
+}
+
 /// What more people may see of the volumes that a space mounts, once they may
-/// open it. The volumes are named to who reads the settings of the space, as
-/// its page does.
+/// open it.
 pub(super) async fn shown_to_more(
     app: &App,
     caller: &Caller,
     space: &Space,
     visibility: Visibility,
 ) -> Result<Option<String>, Error> {
-    let mounts = app.store.mounts_of_space(space.id).await?;
-    if mounts.is_empty() {
+    let Some(which) = mounted_by(app, caller, space).await? else {
         return Ok(None);
-    }
-    let held = app.store.list_access_rules(space.id).await?;
-    let subject = effective_subject(app, &caller.p);
-    let held = rules::space_permissions(&subject, &rules::SpaceAccess::of(space, &held));
-    let which = if held.contains(Perm::SpaceSettingsRead) {
-        let named = mounts.iter().map(|(mount, volume)| {
-            format!("{} at {}", visible(&volume.name), visible(&mount.path))
-        });
-        format!(
-            "volumes of its galaxy: {}",
-            named.collect::<Vec<_>>().join(", ")
-        )
-    } else {
-        match mounts.len() {
-            1 => "1 volume of its galaxy".to_owned(),
-            many => format!("{many} volumes of its galaxy"),
-        }
     };
     Ok(Some(format!(
         "The space mounts {which}. What its program shows of their files, everyone sees who may \

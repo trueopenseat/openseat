@@ -66,6 +66,9 @@ interface RoleHolders {
   rules: number;
   spaces: number;
   tokens: number;
+  // Of a galaxy role, and absent where there is none.
+  members?: number;
+  galaxies?: number;
 }
 
 type RoleKind = "space" | "server" | "galaxy";

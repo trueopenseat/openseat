@@ -302,7 +302,8 @@ fn every_answer_is_marked_with_the_dashboard_on_and_so_are_the_dashboards_own() 
             .filter(|p| p.starts_with("/assets/"))
             .map(str::to_owned),
     );
-    assert_eq!(paths.len(), 5, "{paths:?}");
+    // The page names two style sheets, the tokens and its own, and one script.
+    assert_eq!(paths.len(), 6, "{paths:?}");
     for path in &paths {
         for method in METHODS {
             let body: Option<&[u8]> = if matches!(*method, "GET" | "DELETE") {

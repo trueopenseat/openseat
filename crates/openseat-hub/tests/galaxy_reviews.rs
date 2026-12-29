@@ -172,6 +172,7 @@ async fn a_member_comes_changes_and_goes_by_reviews() {
         assert_eq!(role_of(&hub, "pub-plain").await, None);
     }
     hub.agreed(&review, "analytics").await;
+    hub.still_of(&review, "galaxy", "analytics").await;
     assert_eq!(
         role_of(&hub, "pub-plain").await.as_deref(),
         Some("publisher")
@@ -696,7 +697,10 @@ async fn a_space_is_offered_and_taken_by_reviews() {
     says(&words, "the galaxy analytics");
     // What ends when it is taken: rules, mounts, access.
     says(&words, "the user gpub as collaborator");
-    says(&words, "the volume crm at /data/crm");
+    says(
+        &words,
+        "The space no longer mounts 1 volume of its galaxy: crm at /data/crm.",
+    );
     says(&words, "1 secret");
 
     let what = "another account has the name";

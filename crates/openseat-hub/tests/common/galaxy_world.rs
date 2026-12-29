@@ -445,6 +445,17 @@ impl Hub {
         assert_eq!(self.ended(review).await, "done", "{page}");
     }
 
+    /// The review as the API shows it, once its changes are gone: it still
+    /// says what it was of.
+    pub async fn still_of(&self, review: &Prepared, kind: &str, name: &str) {
+        let row = self.app.store.review(&review.id).await.unwrap().unwrap();
+        assert_eq!(row.changes, "[]");
+        let shown = openseat_hub::api::reviews::to_api(&row, self.app.now()).unwrap();
+        let shown = serde_json::to_value(shown).unwrap();
+        assert_eq!(shown["object"], json!({"kind": kind, "name": name}));
+        assert!(shown.get("space").is_none(), "{shown}");
+    }
+
     /// How the review ended: `done`, or the code of the refusal.
     pub async fn ended(&self, review: &Prepared) -> String {
         let row = self.app.store.review(&review.id).await.unwrap().unwrap();

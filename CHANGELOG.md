@@ -260,6 +260,14 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   cluster, upgrade every node first, and never start a node of the older
   release when there is a galaxy. `openseat-hub check` names a space or an
   alias that such a node gave a name kept for a galaxy.
+- The dashboard shows galaxies, their spaces, members, volumes and events, and
+  changes members, limits and the owner of a space through reviews
+  ([docs/dashboard.md](docs/dashboard.md#galaxies)). Volumes are made, changed,
+  connected to a space and disconnected, deleted and restored in the browser
+  too. The Roles page lists, makes, changes and deletes galaxy roles as it does
+  the roles of the other kinds, and copies a role of any kind. The Access tab says why
+  each person may use a space. `openseat spaces offers --galaxy` and
+  `GET /galaxies/{galaxy}/offers` list the offers of a galaxy that still stand.
 - A galaxy has volumes: directories that its spaces share, mounted below
   `/mnt` to read and write or only to read ([docs/galaxies.md](docs/galaxies.md#volumes)).
   `openseat galaxy volume` and eight routes under

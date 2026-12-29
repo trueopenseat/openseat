@@ -316,17 +316,20 @@ impl<S: Store + 'static> Deployer<S> {
         // the store, since the deployment of the move is stored by then.
         let mounts = self.inner.store.mounts_of_space(space.id).await?;
         if !mounts.is_empty() {
-            let names: Vec<_> = mounts
-                .iter()
-                .map(|(_, v)| format!("`{}`", v.name))
-                .collect();
+            // The refusal is stored with a rebuild and with a deployment too,
+            // and read by who may not read the settings of the space: it has
+            // the number, and the names are for the log.
+            let names: Vec<_> = mounts.iter().map(|(_, v)| v.name.as_str()).collect();
+            tracing::info!(space = %space.name, volumes = ?names, "not moved: it mounts volumes");
+            let (count, they) = match names.len() {
+                1 => ("1 volume, which does".to_owned(), "it"),
+                many => (format!("{many} volumes, which do"), "them"),
+            };
             return Ok(Some(Error::new(
                 ErrorCode::VolumeBackendMismatch,
                 format!(
-                    "space `{}` mounts volumes, which do not move to another backend: {}. \
-                     Unmount them first",
-                    space.name,
-                    names.join(", ")
+                    "space `{}` mounts {count} not move to another backend. Unmount {they} first",
+                    space.name
                 ),
             )));
         }

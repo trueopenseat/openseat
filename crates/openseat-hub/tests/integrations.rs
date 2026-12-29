@@ -2864,6 +2864,56 @@ async fn a_disabled_member_is_counted_and_said_to_be_disabled() {
     assert!(page.contains(owner), "{page}");
 }
 
+/// The same holds for the Hub's administrators, for who has a rule of the
+/// space, and for the owner of a space that belongs to a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disabled_administrator_rule_and_owner_are_told_as_disabled() {
+    let t = Team::start().await;
+    let board = t
+        .space("gpub", "/api/v1/galaxies/analytics/spaces", "board")
+        .await;
+    let mine = t.space("gown", "/api/v1/spaces", "mine").await;
+    let rules = serde_json::json!({"visibility": "all_users", "rules": [
+        {"principal_kind": "user", "principal": "gpub", "role": "collaborator"},
+    ]});
+    let path = "/api/v1/spaces/mine/access";
+    let done = t
+        .hub
+        .change("gown", "PUT", path, mine.revision, Some(rules))
+        .await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    t.connect("vwr").await;
+    let told = async |space: &model::Space| t.page("vwr", space).await;
+    let (of_galaxy, of_person) = (told(&board).await, told(&mine).await);
+    for page in [&of_galaxy, &of_person] {
+        assert!(page.contains("administrators (2)"), "{page}");
+        assert!(!page.contains("disabled now"), "{page}");
+    }
+    for name in ["adm2", "gpub", "gown"] {
+        let path = format!("/api/v1/users/{name}");
+        let revision = t.hub.get("adm", &path).await.json()["revision"].as_i64();
+        let off = Some(serde_json::json!({"disabled": true}));
+        let done = t
+            .hub
+            .change("adm", "PATCH", &path, revision.unwrap(), off)
+            .await;
+        assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    }
+    let (of_galaxy, of_person) = (told(&board).await, told(&mine).await);
+    for page in [&of_galaxy, &of_person] {
+        let administrators = "administrators (2, 1 of them disabled now)";
+        assert!(page.contains(administrators), "{page}");
+    }
+    let rule = "The space's own rules: 1 person: <strong>gpub</strong> (disabled now)</li>";
+    assert!(of_galaxy.contains(rule), "{of_galaxy}");
+    for words in [
+        "by its owner, <strong>gown</strong> (disabled now), and by",
+        "1 other person: <strong>gpub</strong> (disabled now).",
+    ] {
+        assert!(of_person.contains(words), "{words}: {of_person}");
+    }
+}
+
 /// GX-62, DL-11: the permissions of the space role that a galaxy role gives
 /// change, and the viewers are asked again; the members of a group change, and
 /// they are not.

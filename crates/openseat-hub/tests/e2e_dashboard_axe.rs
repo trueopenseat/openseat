@@ -185,6 +185,7 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         "#/admin/roles",
         "#/admin/roles/space/viewer",
         "#/admin/roles/server/admin",
+        "#/admin/roles/galaxy/publisher",
         "#/galaxies",
         "#/galaxies/analytics",
         "#/galaxies/analytics/members",

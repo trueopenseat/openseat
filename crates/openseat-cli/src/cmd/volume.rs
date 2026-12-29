@@ -130,8 +130,8 @@ pub(super) enum VolumeCommand {
 #[derive(clap::Args)]
 #[group(required = true, multiple = true)]
 pub(super) struct ResizeArg {
-    /// The most it may hold, for example `50GiB`. Refused when a measured
-    /// volume holds more.
+    /// The most it may hold, for example `50GiB`. A lower one is
+    /// refused while the volume is over its quota.
     #[arg(long, value_name = "SIZE", value_parser = parse_quota)]
     size: Option<u64>,
     /// Whether several spaces may mount it to write at once.

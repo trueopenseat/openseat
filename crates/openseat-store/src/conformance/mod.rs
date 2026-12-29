@@ -110,6 +110,7 @@ where
         &open().await,
     )
     .await;
+    boxed(volumes::a_newer_measure_of_a_volume_stays, &open().await).await;
     boxed(volumes::a_volume_is_held_for_its_time, &open().await).await;
     boxed(volumes::a_volume_is_stored_as_it_was_asked, &open().await).await;
     boxed(volumes::bounds_and_room_hold, &open().await).await;

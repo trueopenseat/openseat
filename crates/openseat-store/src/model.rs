@@ -678,9 +678,14 @@ pub enum VolumeStep {
     /// Between `ready` and `over_quota`: what a scan found. A volume of a
     /// measured quota is over it when it holds more, and when what it holds
     /// cannot be measured (`used_bytes` is `None`). A hard one stays `ready`.
+    /// A stored measure of after `replaces` stays, and the state is by that.
     Measured {
         used_bytes: Option<u64>,
         unshared_files: Option<u64>,
+        /// The moment of which this is known.
+        at: Millis,
+        /// The time of the newest stored measure that this one replaces.
+        replaces: Millis,
     },
     /// From `deleting` to `removing`, once the hold is over.
     Remove,
@@ -899,11 +904,15 @@ impl Volume {
                 VolumeStep::Measured {
                     used_bytes,
                     unshared_files,
+                    at,
+                    replaces,
                 },
             ) => {
-                self.used_bytes = used_bytes.map(stored_number);
-                self.unshared_files = unshared_files.map(stored_number);
-                self.measured_at = Some(now);
+                if self.measured_at.is_none_or(|stored| stored <= replaces) {
+                    self.used_bytes = used_bytes.map(stored_number);
+                    self.unshared_files = unshared_files.map(stored_number);
+                    self.measured_at = Some(at);
+                }
                 let over = self.used_bytes.is_none_or(|used| used > self.quota_bytes);
                 self.state = if self.method != QuotaMethod::Hard && over {
                     VolumeState::OverQuota

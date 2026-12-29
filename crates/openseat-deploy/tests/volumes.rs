@@ -28,6 +28,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{ChangeId, GalaxyId, InstanceId, SpaceId, UserId, VersionId, VolumeId};
 use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits};
 use openseat_types::spec::RunEnd;
+use serde_json::json;
 use std::time::Duration;
 
 const MIB: u64 = 1 << 20;
@@ -185,6 +186,17 @@ fn count(hub: &Hub, is: impl Fn(&Call) -> bool) -> usize {
 
 fn removals(hub: &Hub) -> usize {
     count(hub, |call| matches!(call, Call::RemoveVolume { .. }))
+}
+
+/// The volume with a quota of so many MiB.
+async fn resized(hub: &Hub, id: VolumeId, quota: u64) -> (Volume, Vec<String>) {
+    let change = VolumeChange {
+        quota: Some(quota * MIB),
+        ..VolumeChange::default()
+    };
+    let revision = row(hub, id).await.unwrap().revision;
+    let resized = hub.deployer.resize_volume(id, revision, change, hub.user);
+    resized.await.unwrap()
 }
 
 fn measures(hub: &Hub) -> usize {
@@ -512,6 +524,68 @@ async fn nothing_starts_with_a_deleted_volume() {
     let report = hub.deployer.tick_volumes().await;
     assert_eq!((report.removed, report.waiting.len()), (0, 1), "{report:?}");
     assert!(hub.fake.volume(raw.id).is_some());
+}
+
+/// Who reads the deployments, the events, the logs or the runs of a space need
+/// not read its settings: why a unit did not start names no volume and no path
+/// of a mount there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn why_a_unit_does_not_start_names_no_volume() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let sales = service(&hub, galaxy, "sales").await;
+    let nightly = job(&hub, galaxy, "nightly").await;
+    hub.deployer.start_runner();
+    let payroll = volume(&hub, galaxy, "payroll").await;
+    for space in [sales.id, nightly.id] {
+        mount(&hub, payroll.id, space, true).await;
+    }
+    let deleted = "UPDATE galaxy_volumes SET state = 'deleting'";
+    let ready = "UPDATE galaxy_volumes SET state = 'ready'";
+    let moved = "UPDATE volume_mounts SET path = '/var/hidden'";
+    let (gone, path) = (ErrorCode::VolumeNotFound, ErrorCode::VolumePathInvalid);
+    for (statements, code, why) in [
+        (
+            &[deleted][..],
+            gone,
+            "a volume that the space mounts is deleted",
+        ),
+        (
+            &[ready, moved][..],
+            path,
+            "a mount of the space cannot be used",
+        ),
+    ] {
+        for statement in statements {
+            hub.on_the_database(statement).await;
+        }
+        let names_nothing = |said: &str| {
+            for hidden in ["payroll", "/mnt/data", "/var/hidden"] {
+                assert!(!said.contains(hidden), "{said}");
+            }
+        };
+        refused(hub.deployer.wanted_spec(sales.id).await, code, why);
+        let begun = hub
+            .begin(sales.id, &fastapi_files(&project("sales", ""), MAIN_PY))
+            .await;
+        let ended = hub.finish(begun.id).await;
+        let error = hub.deployer.deployment_error(&ended).unwrap();
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(why), "{}", error.message);
+        names_nothing(&format!("{error:?}"));
+        names_nothing(&format!("{:?}", hub.deployer.logs().read(begun.id, 0)));
+
+        let run = hub.deployer.request_run(nightly.id, Some(hub.user));
+        let run = hub.run_ended(run.await.unwrap().id).await;
+        assert_eq!(run.state, RunState::Lost);
+        let said = format!("{run:?}");
+        assert!(said.contains(why), "{said}");
+        names_nothing(&said);
+        let events = hub.events.all();
+        let of_units = events
+            .iter()
+            .filter(|event| !event.kind.starts_with("volume."));
+        names_nothing(&format!("{:?}", of_units.collect::<Vec<_>>()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1188,6 +1262,11 @@ async fn over_quota_is_seen_and_said() {
     assert_eq!(now.state, VolumeState::Ready);
 
     hub.clock.advance(2 * MINUTE);
+    hub.until("the measure after the change", || async {
+        row(&hub, raw.id).await.unwrap().measured_at == Some(hub.now())
+    })
+    .await;
+    hub.clock.advance(2 * MINUTE);
     // Busy says nothing of the volume; a measure that fails says that it
     // may hold more.
     hub.fake.busy_volume("measure_volume", 1);
@@ -1269,7 +1348,11 @@ async fn a_space_with_mounts_does_not_change_its_backend() {
         .unwrap()
         .expect("a refusal");
     assert_eq!(refusal.code, ErrorCode::VolumeBackendMismatch);
-    assert!(refusal.message.contains("`raw`"), "{}", refusal.message);
+    // It is stored with the rebuild and with the deployment, whose readers
+    // may not read the settings of the space.
+    let said = format!("{refusal:?}");
+    assert!(said.contains("mounts 1 volume, which"), "{said}");
+    assert!(!said.contains("raw"), "{said}");
 
     // The mount may come between the request and the move. Once the move is
     // under way the store refuses it, so the look right before the first
@@ -2958,8 +3041,12 @@ async fn a_volume_is_not_measured_again_and_again() {
     assert_eq!(resize(21).await, VolumeState::Ready);
     hub.deployer.measure_volume(raw.id).await.unwrap();
     assert_eq!(walks(), 1);
-    // After a while it is worth another look.
+    // After a while it is worth another look, which the changes asked for.
     hub.clock.advance(2 * MINUTE);
+    hub.until("the measure after the changes", || async {
+        row(&hub, raw.id).await.unwrap().measured_at == Some(hub.now())
+    })
+    .await;
     hub.deployer.measure_volume(raw.id).await.unwrap();
     assert_eq!(walks(), 2);
 
@@ -3008,6 +3095,113 @@ async fn a_volume_is_not_measured_again_and_again() {
     hub.clock.advance(2 * MINUTE);
     hub.deployer.measure_volume(raw.id).await.unwrap();
     assert_eq!(hub.backend.volume_calls(raw.id), calls + 2);
+}
+
+/// What a volume holds is known of the moment its measure began, also when
+/// somebody else is told of it later; and a change of the quota has it measured
+/// again as soon as that may be, without a look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_measure_is_of_the_moment_it_began() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(4 * MIB));
+    let begun = hub.now();
+    hub.backend.hold_volume(raw.id, true);
+    let calls = hub.backend.volume_calls(raw.id);
+    let deployer = hub.deployer.clone();
+    let first = tokio::spawn(async move { deployer.measure_volume(raw.id).await });
+    hub.until("the measure", || async {
+        hub.backend.volume_calls(raw.id) == calls + 1
+    })
+    .await;
+    hub.clock.advance(Duration::from_secs(20));
+    hub.backend.hold_volume(raw.id, false);
+    first.await.unwrap().unwrap();
+    let now = row(&hub, raw.id).await.unwrap();
+    assert_eq!(
+        now.measured_at,
+        Some(begun),
+        "what came later may be missed"
+    );
+
+    hub.fake.set_volume_use(raw.id, holding(30 * MIB));
+    hub.clock.advance(Duration::from_secs(30));
+    for quota in [20, 3] {
+        assert_eq!(measures(&hub), 1);
+        let (changed, _) = resized(&hub, raw.id, quota).await;
+        let over = quota == 3;
+        assert_eq!(changed.state == VolumeState::OverQuota, over, "{changed:?}");
+        assert_eq!(changed.used_bytes, Some(4 << 20));
+        assert_eq!(changed.measured_at, Some(begun));
+        assert_eq!(changed.updated_at, hub.now());
+    }
+    hub.clock.advance(Duration::from_secs(29));
+    hub.breathe().await;
+    assert_eq!(measures(&hub), 1, "the backend is spared for a while");
+    hub.clock.advance(Duration::from_secs(1));
+    hub.until("the measure after the change", || async {
+        row(&hub, raw.id).await.unwrap().used_bytes == Some(30 << 20)
+    })
+    .await;
+    let now = row(&hub, raw.id).await.unwrap();
+    assert_eq!(now.measured_at, Some(hub.now()));
+    hub.clock.advance(5 * MINUTE);
+    hub.breathe().await;
+    assert_eq!(measures(&hub), 2, "two changes, and one measure after them");
+}
+
+/// What this node found a while ago does not take the place of what another
+/// one found since, by clocks that may differ; the state is that of the newest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_measure_does_not_replace_a_newer_one() {
+    let (hub, _, galaxy) = hub_with(measuring()).await;
+    no_hard_quota(&hub);
+    let raw = volume(&hub, galaxy, "raw").await;
+    hub.fake.set_volume_use(raw.id, holding(4 * MIB));
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    hub.clock.advance(Duration::from_secs(10));
+    hub.fake.set_volume_use(raw.id, holding(30 * MIB));
+    let other = other_node(&hub, measuring()).await;
+    other.deployer.measure_volume(raw.id).await.unwrap();
+    let newest = row(&hub, raw.id).await.unwrap();
+    assert_eq!(
+        (newest.used_bytes, newest.measured_at),
+        (Some(30 << 20), Some(hub.now()))
+    );
+    let (changed, _) = resized(&hub, raw.id, 20).await;
+    assert_eq!(changed.used_bytes, newest.used_bytes);
+    assert_eq!(changed.measured_at, newest.measured_at);
+    assert_eq!(changed.state, VolumeState::OverQuota);
+
+    // The clock of the node that measured last is behind this one's by a
+    // little, and its row looks older than what this node keeps.
+    let stored = async |at: i64| {
+        hub.on_the_database(&format!(
+            "UPDATE galaxy_volumes SET used_bytes = 7, measured_at = {at}"
+        ))
+        .await;
+    };
+    stored(hub.now() - 40_000).await;
+    hub.deployer.measure_volume(raw.id).await.unwrap();
+    let kept = row(&hub, raw.id).await.unwrap();
+    assert_eq!(kept.used_bytes, Some(7));
+
+    // A walk made now counts, although the clock of the other was ahead; and
+    // a time that no clock can have is not believed.
+    for ahead in [30_000, 3_600_000] {
+        hub.clock.advance(2 * MINUTE);
+        hub.until("the measure after the change", || async {
+            row(&hub, raw.id).await.unwrap().used_bytes == Some(30 << 20)
+        })
+        .await;
+        hub.clock.advance(2 * MINUTE);
+        stored(hub.now() + ahead).await;
+        hub.deployer.measure_volume(raw.id).await.unwrap();
+        let now = row(&hub, raw.id).await.unwrap();
+        assert_eq!(now.used_bytes, Some(30 << 20), "{ahead}");
+        assert_eq!(now.measured_at, Some(hub.now()), "{ahead}");
+    }
 }
 
 /// A removal may have to wait for its turn on the backend and then walk
@@ -3550,4 +3744,51 @@ async fn a_change_made_in_part_says_so() {
         done.await.unwrap();
     }
     assert_eq!(row(&hub, raw.id).await.unwrap().quota_bytes, 20 << 20);
+}
+
+/// A creation that failed says that nothing was made beside what its error
+/// says already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_creation_keeps_the_detail_of_its_error() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    for (own, want) in [
+        (
+            json!({ "place": "the pool" }),
+            json!({ "place": "the pool", "made": false }),
+        ),
+        // One that can hold no more is as it was.
+        (json!("full"), json!("full")),
+    ] {
+        let error = Error::new(ErrorCode::StorageNoSpace, "it cannot").with_detail(own);
+        hub.fake.set_volume_error("create_volume", Some(error));
+        let new = new_volume(galaxy, "raw");
+        let failed = hub.deployer.create_volume(new, hub.user).await.unwrap_err();
+        assert_eq!(failed.detail, Some(want), "{failed:?}");
+        hub.until("the name to be free", || async {
+            hub.deployer.tick_volumes().await;
+            hub.store.volumes_of(galaxy).await.unwrap().is_empty()
+        })
+        .await;
+    }
+}
+
+/// The quota is stored and not yet in force, and then the writers are
+/// refused: the error says both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_made_in_part_says_that_its_quota_is_not_in_force() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    let error = Error::new(ErrorCode::InstanceLost, "no answer");
+    hub.fake.set_volume_error("resize_volume", Some(error));
+    hub.store.arm_conflict("set_shared_writers", 1);
+    let both = VolumeChange {
+        quota: Some(20 << 20),
+        shared_writers: Some(true),
+    };
+    let resized = hub
+        .deployer
+        .resize_volume(raw.id, raw.revision, both, hub.user);
+    let said = resized.await.unwrap_err().message;
+    assert!(said.contains("and not the writers"), "{said}");
+    assert!(said.contains("not in force yet"), "{said}");
 }
