@@ -8,6 +8,10 @@
 -- crates/openseat-hub/tests/e2e_postgres.rs on every pull request; the
 -- latter fails until a new migration is taken out here or there. Each
 -- migration's statements end with the DELETE of its record.
+--
+-- What is outside the database is the caller's part: without migration 24
+-- the environments' trees are looked for under the bare key, so each needs
+-- that name in the data directory, as a release from before it left them.
 DROP TABLE roles;
 DROP TABLE access_revision;
 ALTER TABLE groups DROP COLUMN server_role;

@@ -24,6 +24,7 @@ use openseat_store::model::{EndedWhy, MemberState};
 use openseat_store::testing_postgres::{self as pg, TestDatabase, TestServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -547,6 +548,136 @@ fn a_hub_on_any_schema_with_members_serves_at_its_first_start() {
     }
     let log = hub.log();
     assert!(!log.contains("could not join"), "{log}");
+}
+
+/// The trees of the environments under the Hub's data directory: each has
+/// the name `<key>` or `<key>.<claim>`.
+fn environment_trees(hub: &Hub) -> Vec<String> {
+    let mut trees: Vec<String> = std::fs::read_dir(hub.data_dir().join("envs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| openseat_types::paths::parse_tree_name(name).is_some())
+        .collect();
+    trees.sort();
+    trees
+}
+
+/// Gives the trees of the environments the names of the releases before
+/// migration 24: the bare key. `back_to` below 24 forgets the claims, and
+/// with them the names `<key>.<claim>`, which only a Hub that has the
+/// claims gives: a release from before them has none in its data directory.
+/// `tests/e2e/upgrade.sh` does the same on an installed Hub. Whether a tree
+/// had another name.
+fn trees_as_before_claims(hub: &Hub) -> bool {
+    let envs = hub.data_dir().join("envs");
+    let mut named_anew = false;
+    for tree in environment_trees(hub) {
+        let (key, claim) = openseat_types::paths::parse_tree_name(&tree).unwrap();
+        if claim.is_some() {
+            assert!(!envs.join(key).exists(), "two trees of one environment");
+            std::fs::rename(envs.join(&tree), envs.join(key)).unwrap();
+            say_its_own_name(&envs.join(key), &tree, key);
+            named_anew = true;
+        }
+    }
+    named_anew
+}
+
+/// The programs of a Python environment name its interpreter by its whole
+/// path in their first line: in the tree at `to`, they name `new` where
+/// they named `old`.
+fn say_its_own_name(to: &Path, old: &str, new: &str) {
+    let mut changed = 0;
+    for entry in std::fs::read_dir(to.join("bin")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_symlink() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !text.contains(old) {
+            continue;
+        }
+        // The files of a tree are read-only.
+        let mode = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&path, text.replace(old, new)).unwrap();
+        std::fs::set_permissions(&path, mode).unwrap();
+        changed += 1;
+    }
+    assert!(changed > 0, "no program of {} names its tree", to.display());
+}
+
+/// A deployed application is served after an upgrade from schema 20, and
+/// from each later one, without a new deployment. The upgrade starts from
+/// what the release of that schema left: its database, and its environments
+/// under the names it gave them. From before the claims of migration 24 an
+/// environment's tree is named by the bare key, and no row says so.
+#[test]
+fn a_space_is_served_after_an_upgrade_from_each_schema() {
+    let Some(server) = server("a_space_is_served_after_an_upgrade") else {
+        return;
+    };
+    let db = fresh(server);
+    let mut hub = hub_on(&db, server.port, "");
+    let token = admin(&mut hub);
+    let dir = project(&hub, "fastapi", "api-fixture");
+    hub.cli("admin", Some(&dir), &["init"], None).ok();
+    deploy(&hub, &dir);
+    let bearer = format!("Bearer {token}");
+    let served = |hub: &Hub| {
+        let headers = [("Authorization", bearer.as_str())];
+        let reply = hub.space("api-fixture", "GET", "/", &headers);
+        (reply.status, reply.text())
+    };
+    let instance = |answer: &str| {
+        let answer: serde_json::Value = serde_json::from_str(answer).unwrap();
+        answer["instance"].as_str().unwrap().to_owned()
+    };
+    let (status, first) = served(&hub);
+    assert_eq!(status, 200, "{first}");
+    let mut serving = instance(&first);
+    let newest = schema_version(&db);
+    for to in (20..40).rev() {
+        // The instance outlives the Hub's stop, as in an upgrade; and it
+        // is gone, as after a reboot of the host, so that one must start.
+        for survives in [true, false] {
+            let case = format!("from {to}, the instance survives: {survives}");
+            hub.stop();
+            if !survives {
+                let pattern = format!("{}/envs/", hub.data_dir().display());
+                let killed = std::process::Command::new("pkill")
+                    .args(["-9", "-f", &pattern])
+                    .status()
+                    .unwrap();
+                assert!(killed.success(), "{case}: no instance ran");
+            }
+            back_to(&db, to);
+            let named_anew = to < 24 && trees_as_before_claims(&hub);
+            let trees = environment_trees(&hub);
+            let bare = trees.iter().all(|tree| !tree.contains('.'));
+            assert_eq!((trees.len(), bare), (1, to < 24), "{case}: {trees:?}");
+            hub.start();
+            assert_eq!(schema_version(&db), newest, "{case}");
+            let mut last = (0, String::new());
+            let waited = until(Duration::from_secs(60), || {
+                last = served(&hub);
+                last.0 == 200
+            });
+            assert!(
+                waited.is_some(),
+                "{case}: the space is not served: {last:?}\n{}",
+                hub.log()
+            );
+            eprintln!("{case}: served after {waited:?}");
+            let now = instance(&last.1);
+            // The one that ran under the tree's other name drains.
+            assert_eq!(now == serving, survives && !named_anew, "{case}");
+            serving = now;
+            assert_eq!(environment_trees(&hub), trees, "{case}: built anew");
+        }
+    }
 }
 
 /// [C120(1)] The first start after an upgrade serves. A Hub on a schema
