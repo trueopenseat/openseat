@@ -49,6 +49,8 @@ interface ReviewData {
   change_ids?: string[];
 }
 
+const LOOK_FIRST = "Look at what is there before you prepare it again.";
+
 // The words a review's outcome is shown in, after the Hub's page sent the
 // browser back.
 function reviewWords(review: ReviewData): string {
@@ -58,16 +60,20 @@ function reviewWords(review: ReviewData): string {
     case "begun":
       return "The Hub took the change and is making it. It was not refused.";
     case "failed": {
-      const counts =
-        typeof review.changes_made === "number" && typeof review.changes_total === "number"
-          ? " " + String(review.changes_made) + " of " + String(review.changes_total) + " changes were made."
-          : "";
-      return "The change was refused" + (review.error ? " (" + visible(cut(review.error, 60)) + ")" : "") + "." + counts;
+      const { error, changes_made: made, changes_total: total } = review;
+      const code = error ? " (" + visible(cut(error, 60)) + ")" : "";
+      const counts = typeof made === "number" && typeof total === "number" ? String(made) + " of " + String(total) + " changes were made." : "";
+      // The Hub gives no count where it does not know what was made. With these
+      // two codes there can be more than it counts.
+      if (made !== 0 && (error === "deploy.interrupted" || error === "storage.database_unavailable" || (counts === "" && typeof total === "number"))) {
+        return `The Hub or its database stopped while it made the change${code}. ${counts === "" ? "Nobody knows whether it was made." : "At least " + counts} ${LOOK_FIRST}`;
+      }
+      return made ? `The Hub made a part of the change and then stopped${code}. ${counts} ${LOOK_FIRST}` : `The change was refused${code}. ${counts}`.trim();
     }
     case "expired":
       return "The review ran out before it was agreed to. Nothing changed.";
     case "running":
-      return "The Hub is making the change.";
+      return "The Hub is making the change. If this stays, the Hub stopped before it ended. " + LOOK_FIRST;
     case "waiting":
       return "The review is still waiting on the Hub's page. Nothing changed yet.";
     default:

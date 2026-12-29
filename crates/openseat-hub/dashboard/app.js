@@ -1976,6 +1976,7 @@ function scheduleStateWords(state) {
             return "";
     }
 }
+const LOOK_FIRST = "Look at what is there before you prepare it again.";
 function reviewWords(review) {
     switch (review.state) {
         case "done":
@@ -1983,15 +1984,18 @@ function reviewWords(review) {
         case "begun":
             return "The Hub took the change and is making it. It was not refused.";
         case "failed": {
-            const counts = typeof review.changes_made === "number" && typeof review.changes_total === "number"
-                ? " " + String(review.changes_made) + " of " + String(review.changes_total) + " changes were made."
-                : "";
-            return "The change was refused" + (review.error ? " (" + visible(cut(review.error, 60)) + ")" : "") + "." + counts;
+            const { error, changes_made: made, changes_total: total } = review;
+            const code = error ? " (" + visible(cut(error, 60)) + ")" : "";
+            const counts = typeof made === "number" && typeof total === "number" ? String(made) + " of " + String(total) + " changes were made." : "";
+            if (made !== 0 && (error === "deploy.interrupted" || error === "storage.database_unavailable" || (counts === "" && typeof total === "number"))) {
+                return `The Hub or its database stopped while it made the change${code}. ${counts === "" ? "Nobody knows whether it was made." : "At least " + counts} ${LOOK_FIRST}`;
+            }
+            return made ? `The Hub made a part of the change and then stopped${code}. ${counts} ${LOOK_FIRST}` : `The change was refused${code}. ${counts}`.trim();
         }
         case "expired":
             return "The review ran out before it was agreed to. Nothing changed.";
         case "running":
-            return "The Hub is making the change.";
+            return "The Hub is making the change. If this stays, the Hub stopped before it ended. " + LOOK_FIRST;
         case "waiting":
             return "The review is still waiting on the Hub's page. Nothing changed yet.";
         default:
@@ -3713,7 +3717,7 @@ async function galaxyVolumes(mine, body, galaxy, path) {
         const room = has < max_volumes && work.left > 0;
         mount(holder, h("p", null, `The galaxy has ${has} of at most ${count(max_volumes, "volume", "volumes")}. Their storage limits together take ${size(quota_used)} of ${size(volume_quota)}.`), ...(volumes.length === 0
             ? [emptyState("The galaxy has no volumes.", !room ? "An administrator of the Hub first gives the galaxy storage for them." : manages ? "Make one below." : "A member who may manage volumes makes the first one.")]
-            : volumes.map((volume) => volumeCard(volume, manages ? work : null))), manages && volumes.length > 0 && spaces.length === 0 ? h("p", null, "The galaxy has no space whose settings you may change, so you can connect none.") : null, manages && room ? newVolumeForm(work, volumes[0]?.kind ?? "") : null, manages && !room && volumes.length > 0 ? h("p", null, "The galaxy may not have another volume: an administrator of the Hub sets its limits.") : null);
+            : volumes.map((volume) => volumeCard(volume, manages || (volume.state === "deleting" && may("server.galaxies.manage")) ? work : null))), manages && volumes.length > 0 && spaces.length === 0 ? h("p", null, "The galaxy has no space whose settings you may change, so you can connect none.") : null, manages && room ? newVolumeForm(work, volumes[0]?.kind ?? "") : null, manages && !room && volumes.length > 0 ? h("p", null, "The galaxy may not have another volume: an administrator of the Hub sets its limits.") : null);
     }
     catch (e) {
         if (!stale(mine)) {

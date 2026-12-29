@@ -470,7 +470,7 @@ async function galaxyVolumes(mine: number, body: HTMLElement, galaxy: GalaxyData
       h("p", null, `The galaxy has ${has} of at most ${count(max_volumes, "volume", "volumes")}. Their storage limits together take ${size(quota_used)} of ${size(volume_quota)}.`),
       ...(volumes.length === 0
         ? [emptyState("The galaxy has no volumes.", !room ? "An administrator of the Hub first gives the galaxy storage for them." : manages ? "Make one below." : "A member who may manage volumes makes the first one.")]
-        : volumes.map((volume) => volumeCard(volume, manages ? work : null))),
+        : volumes.map((volume) => volumeCard(volume, manages || (volume.state === "deleting" && may("server.galaxies.manage")) ? work : null))),
       manages && volumes.length > 0 && spaces.length === 0 ? h("p", null, "The galaxy has no space whose settings you may change, so you can connect none.") : null,
       manages && room ? newVolumeForm(work, volumes[0]?.kind ?? "") : null,
       manages && !room && volumes.length > 0 ? h("p", null, "The galaxy may not have another volume: an administrator of the Hub sets its limits.") : null,

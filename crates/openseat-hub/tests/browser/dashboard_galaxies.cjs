@@ -11,6 +11,7 @@
 //   tokens          a token of the API by name
 'use strict';
 
+const http = require('node:http');
 const { run, watchConsole, enter } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
@@ -61,6 +62,47 @@ run([], async (browser, out, step) => {
   };
   const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   const MEMBERS = '#/galaxies/analytics/members';
+
+  const REAL_VOLUMES = '#/galaxies/analytics/volumes';
+  const makeModels = async (page) => {
+    const make = form(page, 'Make a volume');
+    await make.locator('summary').click();
+    await page.locator('#new-volume-name').fill('models');
+    await page.locator('#new-volume-limit').fill('0.0625');
+    await page.locator('#new-volume-kind-process').check();
+    await review(make);
+    return make;
+  };
+  // Agrees to a review that the Hub then refuses, and goes back by its link.
+  const refusedThere = async (page, key, name) => {
+    await page.waitForURL(/\/auth\/review\//);
+    await page.locator('input[name=password]').fill(input.password);
+    await page.locator('input[name=confirm]').fill(name);
+    await page.getByRole('button', { name: 'Make these changes' }).click();
+    const back = page.getByRole('link', { name: 'Back to the dashboard' });
+    await back.waitFor();
+    out[key] = await page.evaluate(() => document.body.innerText);
+    await back.click();
+    await page.waitForURL(input.dashboard + '/**');
+    await page.locator('#note p').first().waitFor();
+    await settled(page);
+    out[key + '_note'] = await page.locator('#note').innerText();
+  };
+  // Another person's change of the volume `models`, by the API.
+  const changeQuota = (quota) => new Promise((done, failed) => {
+    const { host, port } = new URL(input.hub);
+    const ask = (method, revision, body, then) => {
+      const headers = { host, authorization: 'Bearer ' + input.tokens.gown, 'content-type': 'application/json', 'if-match': String(revision) };
+      const sent = http.request({ host: '127.0.0.1', port, method, path: '/api/v1/galaxies/analytics/volumes/models', headers }, (answer) => {
+        let text = '';
+        answer.on('data', (part) => { text += part; });
+        answer.on('end', () => then(answer.statusCode, text));
+      });
+      sent.on('error', failed);
+      sent.end(body);
+    };
+    ask('GET', 0, undefined, (_, text) => ask('PATCH', JSON.parse(text).revision, JSON.stringify({ quota }), done));
+  });
 
   const PARTS = {
     // An admin of the galaxy adds, changes and removes a member, offers a space
@@ -563,6 +605,123 @@ run([], async (browser, out, step) => {
       out.failed = await looked('did not work');
       out.look_again = await look.isVisible();
       step('how a review ended');
+
+      // Reviews that stopped: what is known to be made, and what nobody knows.
+      out.ended = {};
+      for (const [key, review] of [
+        ['refused', { error: 'volume.in_use', changes_made: 0, changes_total: 1 }],
+        ['uncounted', { error: 'volume.in_use' }],
+        ['part', { error: 'conflict.revision', changes_made: 1, changes_total: 2 }],
+        ['unknown', { error: 'deploy.interrupted', changes_total: 1 }],
+        ['unknown_more', { error: 'storage.database_unavailable', changes_made: 1, changes_total: 3 }],
+        ['unknown_code', { error: 'internal', changes_total: 1 }],
+        ['nothing_made', { error: 'deploy.interrupted', changes_made: 0, changes_total: 1 }],
+      ]) out.ended[key] = await back(key, { state: 'failed', ...review });
+      out.ended.running = await back('running', { state: 'running' });
+      step('reviews that stopped');
+
+      // Who may restore volumes and manage none sees only that button.
+      await page.route(input.hub + '/api/v1/galaxies/analytics', async (route) => {
+        const real = await route.fetch();
+        const galaxy = await real.json();
+        galaxy.my_galaxy_permissions = ['galaxy.open'];
+        return route.fulfill({ response: real, json: galaxy });
+      });
+      await go(page, '#/galaxies');
+      await go(page, VOLUMES);
+      out.only_restores = await controls(page);
+    },
+
+    // The forms of volumes with the Hub's own answers: each review is prepared,
+    // agreed to on the Hub's page and made.
+    async real_volumes() {
+      const page = await open('gown');
+      const card = (page) => page.locator('#view section.volume').innerText();
+      const press = (page, name) => page.getByRole('button', { name, exact: true }).click();
+      const panel = page.locator('#view section.panel:not(.volume)');
+      await go(page, REAL_VOLUMES);
+      await makeModels(page);
+      await agree(page, 'make', 'models');
+      out.made = await card(page);
+      step('a volume is made');
+
+      await press(page, 'Change the limit of models');
+      await page.locator('#volume-limit').fill('0.125');
+      await page.locator('#volume-writers').check();
+      await review(panel);
+      await agree(page, 'change', 'models');
+      out.changed = await card(page);
+      step('a volume is changed');
+
+      // A folder that the Hub does not take: nothing is prepared, and what was
+      // typed stays.
+      await press(page, 'Connect to a space: models');
+      await page.locator('#connect-space-ingest').check();
+      await page.locator('#connect-mode-write').check();
+      await page.locator('#connect-path').fill('/data');
+      await review(panel);
+      await panel.locator('.problem').waitFor();
+      out.bad_folder = await panel.locator('.problem').innerText();
+      out.bad_folder_kept = await page.locator('#connect-path').inputValue();
+      await page.locator('#connect-path').fill('/mnt/models');
+      await review(panel);
+      await agree(page, 'connect', 'ingest');
+      out.connected = await card(page);
+      step('a space is connected');
+
+      await press(page, 'Disconnect ingest from models');
+      await review(panel);
+      await agree(page, 'disconnect', 'ingest');
+      out.disconnected = await card(page);
+      step('a space is disconnected');
+
+      // The volume changes while the person reads the Hub's page.
+      await press(page, 'Delete models');
+      await review(panel);
+      await page.waitForURL(/\/auth\/review\//);
+      out.meanwhile = await changeQuota(100 * 1024 * 1024);
+      await refusedThere(page, 'overtaken', 'models');
+      out.overtaken_card = await card(page);
+      step('a review is overtaken');
+
+      await press(page, 'Delete models');
+      await review(panel);
+      await agree(page, 'delete', 'models');
+      out.deleted = await card(page);
+      out.deleted_controls = await controls(page);
+      const admin = await open('admin');
+      await go(admin, REAL_VOLUMES);
+      await press(admin, 'Restore models');
+      await review(admin.locator('#view section.panel:not(.volume)'));
+      await agree(admin, 'restore', 'models');
+      out.restored = await card(admin);
+      step('a volume is deleted and restored');
+    },
+
+    // The quota is stored and then somebody else changes the volume: the review
+    // was made in part.
+    async real_part() {
+      const page = await open('gown');
+      await go(page, REAL_VOLUMES);
+      await page.getByRole('button', { name: 'Change the limit of models', exact: true }).click();
+      await page.locator('#volume-limit').fill('0.125');
+      await page.locator('#volume-writers').check();
+      await review(page.locator('#view section.panel:not(.volume)'));
+      await refusedThere(page, 'part', 'models');
+      out.volume = await page.locator('#view section.volume').innerText();
+    },
+
+    // A Hub that keeps only enforced quotas, and a kind that has none.
+    async real_no_quota() {
+      const page = await open('gown');
+      await go(page, REAL_VOLUMES);
+      const make = await makeModels(page);
+      await make.locator('.problem').waitFor();
+      out.refused = await make.locator('.problem').innerText();
+      out.kept = await page.locator('#new-volume-name').inputValue();
+      await go(page, '#/galaxies');
+      await go(page, REAL_VOLUMES);
+      out.view = await view(page);
     },
 
     // The Hub refuses a review, and does not answer.
