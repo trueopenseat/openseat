@@ -135,6 +135,7 @@ run([], async (browser, out, step) => {
     out.held_view = await view();
     form = await openPart('Edit');
     await page.locator('[id="role-galaxy.volumes.manage"]').check();
+    out.edit_gives = await page.locator('input[name=role-gives]:checked').evaluateAll((all) => all.map((e) => e.id));
     await page.locator('#role-gives-').check();
     await review(form);
     await agree('edit_review', 'keeper');

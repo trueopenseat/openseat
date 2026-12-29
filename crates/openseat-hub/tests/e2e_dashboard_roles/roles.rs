@@ -340,6 +340,8 @@ fn an_administrator_makes_copies_changes_and_deletes_a_galaxy_role_by_reviews() 
             "It reaches 1 member in 1 galaxy.",
         ],
     );
+    // The form begins with the space role that the role gives now.
+    assert_eq!(seen["edit_gives"], json!(["role-gives-helper"]), "{seen:#}");
     let back = "#/admin/roles/galaxy/keeper";
     assert_eq!(seen["edit_review_back"], back, "{seen:#}");
     let edited = &seen["edited"];
