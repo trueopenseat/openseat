@@ -3135,6 +3135,7 @@ fn a_volume_is_made_changed_connected_deleted_and_restored_in_the_browser() {
         "change",
         &["from 64MiB to 128MiB", "Several spaces may write"],
     );
+    says("limit_measured", &["over its limit: no other space can"]);
     says("changed", &["128 MiB", "Several spaces at once"]);
     says("bad_folder", &["/data"]);
     assert_eq!(seen["bad_folder_kept"], "/data", "{seen}");
@@ -3604,6 +3605,13 @@ fn the_forms_of_a_volume_say_what_happens_and_ask_for_it() {
         ("disconnect", "replaces the running instances"),
         ("delete", "Its files are kept for 24 hours"),
         ("delete", "shows until when"),
+        // A lower limit is taken (GX-29); what follows from it is said.
+        (
+            "limit_enforced",
+            "The limit may be lower than what the volume holds. The volume is then over its \
+             limit: every further write fails, no other space can start to write to it, and as \
+             long as it is over, the limit can only be raised.",
+        ),
     ] {
         assert!(
             text_of(&seen, key).contains(words),

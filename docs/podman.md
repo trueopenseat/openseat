@@ -361,7 +361,7 @@ tried on a real Podman, and what was not, is [below](#what-was-not-tried).
 
 The Hub says when a host has no volumes, and what to change: in the note
 of the backend, which stands in the log at start, in `openseat-hub check`
-and in `openseat-hub admin status`. A deployment that asks for a volume is
+and in `openseat admin status`. A deployment that asks for a volume is
 refused with `volume.unsupported`. Its message names no path of the host and
 sends the owner to an administrator. Nothing else of the backend depends on
 it.

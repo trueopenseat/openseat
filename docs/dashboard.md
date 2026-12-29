@@ -332,7 +332,10 @@ A galaxy's page (`#/galaxies/<name>`) has these parts:
 
 Each form of a volume says before the review what happens: connecting and
 disconnecting replace the running instances of the space, and a deleted
-volume keeps its files until the date the page then shows. A volume that a
+volume keeps its files until the date the page then shows. A new storage limit
+may be lower than what the volume holds. The volume is then over its limit: no
+other space can start to write to it, a write fails where the limit is
+enforced, and as long as it is over, a still lower limit is refused. A volume that a
 space uses has no **Delete**. Back from the Hub's page, a warning of the Hub
 stands under the outcome, and a change that is still going on has the button
 **See how it stands**: the page asks the Hub only when it is pressed. Of a
@@ -434,21 +437,26 @@ sign-in provider is changed at the provider: the Hub refuses its members with
 the reason when the review is prepared.
 
 **Roles.** For a person with `server.roles.manage`, which only the role `admin`
-can hold. The list (`#/admin/roles`) shows the server roles and the space roles:
-name, description, and whether the role came with the Hub ("Seeded") or was made
+can hold. The list (`#/admin/roles`) shows the server roles, the space roles
+and the galaxy roles: name, description, and whether the role came with the Hub ("Seeded") or was made
 here ("Yours"). A role's page (`#/admin/roles/space/<name>`) shows its
 permissions under Read and Change, each with its description, and for a server
 role its reach (the most an account may hold in a space) and its every-space
-role. Both also say who holds each role, in numbers of accounts, groups, rules
-and tokens, and the page names the tokens that follow the role. The Hub gives
+role, for a galaxy role the space role that it gives in every space of the
+galaxy. Both also say who holds each role, in numbers of accounts, groups, rules,
+members of galaxies and tokens, and the page names the tokens that follow the role. The Hub gives
 that only within 15 minutes of a proof of who the person is; before that the
 rest is shown, with **Sign in again**.
 
-*   **Create a space role** and **Create a server role**, under the list, take a
-    name, a description and the permissions. Every space role holds
-    `space.open`, and no custom role can hold `server.roles.manage`: these two
-    boxes are fixed. A server role also takes a reach and an every-space role,
-    which may hold read permissions only.
+*   **Create a space role**, **Create a server role** and **Create a galaxy
+    role**, under the list, take a name, a description and the permissions. Every
+    space role holds `space.open`, every galaxy role `galaxy.open`, and no custom
+    role can hold `server.roles.manage`: these boxes are fixed. A server role
+    also takes a reach and an every-space role, which may hold read permissions
+    only. A galaxy role also takes the space role that its holders have in every
+    space of the galaxy, or none.
+*   **Copy**, on a role's page, makes a new role of the same kind that starts
+    with what this one has. A locked role has no copy: it holds every permission.
 *   **Edit** sends only what differs. A seeded role keeps its name, and a locked
     one (`admin`, `owner`) has no form. If the role changed after its page was
     read, the Hub refuses the review; load the page again.
@@ -457,7 +465,9 @@ rest is shown, with **Sign in again**.
     held. The tokens that follow the role are revoked. A space role that a server
     role names, as its reach or as its every-space role, cannot be deleted, not
     even with another role in its place: the page names those server roles, to
-    change or delete first.
+    change or delete first. The same holds for a space role that a galaxy role
+    gives: the page names those galaxy roles too. No token follows a galaxy
+    role.
 
 Each is a review of the Hub's own, which says what the role gains or loses and
 whom that reaches; for a delete, what the holders gain and lose by the role that

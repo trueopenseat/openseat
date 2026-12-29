@@ -589,7 +589,7 @@ function volumeButtons(volume: VolumeData, { galaxy, place, spaces, left }: Volu
     panelButton("Change the limit", "Change the limit of " + shown, place, () => {
       const { boxes, read } = volumeFields("volume", left + volume.quota, volume);
       return {
-        fields: [h("p", null, "The limit cannot be lower than what the volume holds."), ...boxes],
+        fields: [h("p", null, `The limit may be lower than what the volume holds. The volume is then over its limit: ${volume.method === "hard" ? "every further write fails, " : ""}no other space can start to write to it, and as long as it is over, the limit can only be raised.`), ...boxes],
         ask: () => {
           const now = read();
           if (typeof now === "string") {

@@ -3341,11 +3341,11 @@ async function rolesScreen(mine, body, rest) {
     mount(body, kind ? h("a", { href: ROLES_AT, class: "crumb" }, icon("back"), "All roles") : null, h("h2", null, kind ? bdi(name) : "Roles"), holder);
     try {
         const role = kind ? await call("/api/v1/roles" + route(kind, name).slice(1)) : null;
-        const [server, space, all] = await Promise.all([rolesOf("server"), rolesOf("space"), catalogue()]);
+        const [server, space, galaxy, all] = await Promise.all([rolesOf("server"), rolesOf("space"), rolesOf("galaxy"), catalogue()]);
         if (!stale(mine)) {
             mount(holder, server[0]?.holders ? null : h("p", { class: "note" }, "Sign in again to see who holds each role. ", freshSignInButton()), ...(role
-                ? rolePage(role, server, space, all)
-                : [rolesTable("Server roles", server), rolesTable("Space roles", space), roleForm("space", null, space, all), roleForm("server", null, space, all)]));
+                ? rolePage(role, { server, space, galaxy }, all)
+                : [rolesTable("Server roles", server), rolesTable("Space roles", space), rolesTable("Galaxy roles", galaxy), roleForm("space", null, space, all), roleForm("server", null, space, all), roleForm("galaxy", null, space, all)]));
         }
     }
     catch (e) {
@@ -3355,7 +3355,7 @@ async function rolesScreen(mine, body, rest) {
     }
 }
 function heldBy(held) {
-    return [[held.users, "account"], [held.rules, "rule"], [held.groups, "group"], [held.tokens, "token"]].filter(([n]) => n > 0).map(([n, one]) => count(n, one, one + "s") + (one === "rule" ? " in " + count(held.spaces, "space", "spaces") : "")).join(", ") || "Nobody";
+    return [[held.users, "account"], [held.rules, "rule"], [held.groups, "group"], [held.members ?? 0, "member"], [held.tokens, "token"]].filter(([n]) => n > 0).map(([n, one]) => count(n, one, one + "s") + (one === "rule" ? " in " + count(held.spaces, "space", "spaces") : one === "member" ? " in " + count(held.galaxies ?? 0, "galaxy", "galaxies") : "")).join(", ") || "Nobody";
 }
 function rolesTable(title, rows) {
     const cells = rows.map((r) => [
@@ -3366,24 +3366,24 @@ function rolesTable(title, rows) {
     ]);
     return h("div", null, h("h3", null, title), table(["Name", "Description", "Origin", ...(rows[0]?.holders ? ["Held by"] : [])], cells));
 }
-function rolePage(role, server, space, all) {
+function rolePage(role, roles, all) {
     const fact = (name, value) => (value ? [h("dt", null, name), h("dd", null, bdi(value))] : []);
     const held = role.holders;
     const followers = role.followers ?? [];
     return [
         h("p", null, bdi(role.description)),
-        h("dl", null, ...fact("Kind", role.kind), ...fact("Reach", role.reach === "*" ? "Everything" : role.reach), ...fact("Every-space role", role.reach && (role.every_space ?? "None")), ...fact("Held by", held && heldBy(held))),
+        h("dl", null, ...fact("Kind", role.kind), ...fact("Reach", role.reach === "*" ? "Everything" : role.reach), ...fact("Every-space role", role.reach && (role.every_space ?? "None")), ...fact("Role in every space of the galaxy", role.kind === "galaxy" && (role.space_role ?? "None")), ...fact("Held by", held && heldBy(held))),
         followers[0]
             ? h("div", null, h("h3", null, "Tokens that follow it"), h("ul", null, ...followers.map((t) => h("li", null, bdi(t.label), " of ", bdi(t.user))), held && held.tokens > followers.length ? h("li", null, `and ${held.tokens - followers.length} more`) : null))
             : null,
-        ...(role.locked ? [h("p", null, "Everything; cannot be changed.")] : [permissionGroups(role.permissions, all), roleForm(role.kind, role, space, all)]),
-        role.seeded ? null : deleteForm(role, server, space),
+        ...(role.locked ? [h("p", null, "Everything; cannot be changed.")] : [permissionGroups(role.permissions, all), roleForm(role.kind, role, roles.space, all), roleForm(role.kind, null, roles.space, all, role)]),
+        role.seeded ? null : deleteForm(role, roles),
     ];
 }
-function byClass(some, box) {
+function byClass(some, own = "", box) {
     return ["Read", "Change"].flatMap((title) => {
         const rows = some.filter((p) => p.class === title.toLowerCase()).map((p) => {
-            const help = "help-" + p.name;
+            const help = own + "help-" + p.name;
             return h("div", null, h(box ? "label" : "span", null, box?.(p.name, help), h("code", null, p.name)), h("p", { class: "help why", id: box ? help : false }, p.description, box && FIXED.get(p.name)));
         });
         return rows[0] ? [h("fieldset", null, h("legend", null, title), ...rows)] : [];
@@ -3393,7 +3393,7 @@ function permissionGroups(names, all) {
     const groups = byClass(all.filter((p) => names.includes(p.name)));
     return groups[0] ? h("div", null, ...groups) : emptyState("The role has no permissions.");
 }
-const FIXED = new Map([["space.open", " Every space role holds it."], ["server.roles.manage", " Only the role admin holds it."]]);
+const FIXED = new Map([["space.open", " Every space role holds it."], ["galaxy.open", " Every galaxy role holds it."], ["server.roles.manage", " Only the role admin holds it."]]);
 function rolePart(title, same, fields, change) {
     const message = h("p", { "aria-live": "polite" });
     const ask = () => {
@@ -3408,12 +3408,13 @@ function rolePart(title, same, fields, change) {
     const review = on(h("button", { type: "button", "aria-label": "Review the change: " + title }, "Review the change"), { click: ask });
     return h("details", null, h("summary", null, title), h("p", null, "Or with ", same), ...fields, review, message);
 }
-function roleForm(kind, now, spaceRoles, all) {
-    const name = control("Name", kind + "-role-name", "text", "Letters a to z, digits and -, at most 32.", now?.name);
-    const description = control("Description", kind + "-role-description", "text", null, now?.description);
+function roleForm(kind, now, spaceRoles, all, from = now) {
+    const own = from === now ? "" : "copy-";
+    const name = control("Name", own + kind + "-role-name", "text", "Letters a to z, digits and -, at most 32.", now?.name);
+    const description = control("Description", own + kind + "-role-description", "text", null, from?.description);
     const boxes = [];
     const box = (value, help) => {
-        const input = h("input", { type: "checkbox", id: "role-" + value, value, checked: (now?.permissions ?? ["space.open"]).includes(value), disabled: FIXED.has(value), "aria-describedby": help });
+        const input = h("input", { type: "checkbox", id: own + "role-" + value, value, checked: (from?.permissions ?? ["space.open", "galaxy.open"]).includes(value), disabled: FIXED.has(value), "aria-describedby": help });
         boxes.push(input);
         return input;
     };
@@ -3434,30 +3435,39 @@ function roleForm(kind, now, spaceRoles, all) {
     const fields = [
         now?.seeded ? h("p", null, "A seeded role keeps its name.") : name.box,
         description.box,
-        ...byClass(all.filter((p) => p.kind === kind), box),
+        ...byClass(all.filter((p) => p.kind === kind), own, box),
     ];
     if (kind === "server") {
-        wide.reach = now?.reach ?? "viewer";
-        wide.every_space = now?.every_space ?? null;
+        wide.reach = from?.reach ?? "viewer";
+        wide.every_space = from?.every_space ?? null;
         const reads = new Set(all.filter((p) => p.class === "read").map((p) => p.name));
         const everywhere = spaceRoles.filter((r) => r.name === wide.every_space || !lacking(r, reads, all)[0]);
-        fields.push(choices("Reach: the most an account may hold in a space", "role-reach", [["*", "Everything", ""], ...asChoices(spaceRoles)], wide.reach, (value) => (wide.reach = value)), choices("Every-space role", "role-every", [["", "None", ""], ...asChoices(everywhere)], wide.every_space ?? "", (value) => (wide.every_space = value || null)));
+        fields.push(choices("Reach: the most an account may hold in a space", own + "role-reach", [["*", "Everything", ""], ...asChoices(spaceRoles)], wide.reach, (value) => (wide.reach = value)), choices("Every-space role", own + "role-every", [["", "None", ""], ...asChoices(everywhere)], wide.every_space ?? "", (value) => (wide.every_space = value || null)));
     }
-    return rolePart(now ? "Edit" : `Create a ${kind} role`, now ? command("openseat admin roles edit") : command("openseat admin roles create"), fields, change);
+    if (kind === "galaxy") {
+        wide.space_role = from?.space_role ?? null;
+        fields.push(choices("Role in every space of the galaxy", own + "role-gives", [["", "None", "Its holders have in a space only what the space itself gives them."], ...asChoices(spaceRoles)], wide.space_role ?? "", (value) => (wide.space_role = value || null)));
+    }
+    return rolePart(now ? "Edit" : from ? "Copy" : `Create a ${kind} role`, now ? command("openseat admin roles edit") : command("openseat admin roles create"), fields, change);
 }
 function roleUpdate(now, form) {
     return Object.fromEntries(Object.entries(form).filter(([key, value]) => String(value ?? "") !== String(now[key] ?? "")));
 }
-function deleteForm(role, server, space) {
-    const own = role.kind === "server";
-    const naming = own ? [] : server.filter((r) => r.reach === role.name || r.every_space === role.name);
-    if (naming[0]) {
-        return h("p", null, "To delete this role, first change or delete the server roles that name it: ", bdi(naming.map((r) => r.name).join(", ")), ".");
+function deleteForm(role, roles) {
+    if (role.kind === "space") {
+        const naming = [
+            ["server roles that name it", roles.server.filter((r) => r.reach === role.name || r.every_space === role.name)],
+            ["galaxy roles that give it", roles.galaxy.filter((r) => r.space_role === role.name)],
+        ];
+        const said = naming.filter(([, some]) => some[0]).map(([which, some]) => h("p", null, `To delete this role, first change or delete the ${which}: `, bdi(some.map((r) => r.name).join(", ")), "."));
+        if (said[0]) {
+            return h("div", null, ...said);
+        }
     }
     const held = role.holders;
-    const move = rolePicker("role-move", "Move its holders to", (own ? server : space).filter((r) => r.name !== role.name), null, () => []);
-    const free = held && held.users + held.groups + held.rules === 0;
-    return rolePart("Delete", command("openseat admin roles delete"), [h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
+    const move = rolePicker("role-move", "Move its holders to", roles[role.kind].filter((r) => r.name !== role.name), null, () => []);
+    const free = held && held.users + held.groups + held.rules + (held.members ?? 0) === 0;
+    return rolePart("Delete", command("openseat admin roles delete"), [role.kind === "galaxy" ? null : h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
         { kind: "role_delete", role_kind: role.kind, name: role.name, replace_with: move.chosen() },
         ROLES_AT,
     ]);
@@ -3806,7 +3816,7 @@ function volumeButtons(volume, { galaxy, place, spaces, left }) {
         panelButton("Change the limit", "Change the limit of " + shown, place, () => {
             const { boxes, read } = volumeFields("volume", left + volume.quota, volume);
             return {
-                fields: [h("p", null, "The limit cannot be lower than what the volume holds."), ...boxes],
+                fields: [h("p", null, `The limit may be lower than what the volume holds. The volume is then over its limit: ${volume.method === "hard" ? "every further write fails, " : ""}no other space can start to write to it, and as long as it is over, the limit can only be raised.`), ...boxes],
                 ask: () => {
                     const now = read();
                     if (typeof now === "string") {
