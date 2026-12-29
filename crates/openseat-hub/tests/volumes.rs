@@ -666,15 +666,6 @@ impl Direct {
             Direct::Sqlite(at) => drop(at.execute(sqlx::raw_sql(sql)).await.unwrap()),
         }
     }
-
-    /// Holds every write of a mount back until `COMMIT`.
-    async fn hold_mounts(&mut self) {
-        let begin = match self {
-            Direct::Postgres(_) => "BEGIN; LOCK TABLE volume_mounts IN EXCLUSIVE MODE",
-            Direct::Sqlite(_) => "BEGIN IMMEDIATE",
-        };
-        self.run(begin).await;
-    }
 }
 
 /// The fake as the backend `testing`, whose volumes the store takes for those
@@ -838,23 +829,30 @@ async fn a_count_outlives_the_request_and_a_busy_backend_is_asked_later() {
 }
 
 /// The mount is made to its end without the client, and what the Hub kept of
-/// the space is forgotten then.
+/// the space is forgotten then. What holds its write back is a writer of this
+/// Hub: on SQLite that is its one connection for writes. A second process
+/// that writes is no stand-in there, because the Hub keeps others off its
+/// database, and SQLite refuses the write at once instead of waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_outlives_its_request() {
     use openseat_proxy::{Resolved, SpaceResolver};
     let hub = world().await;
     let ingest = space(&hub, "ingest").await.id;
-    let mut direct = Direct::to(&hub).await;
-    direct.hold_mounts().await;
+    let held = openseat_store::testing_galaxies::hold_space(&hub.app.store, ingest);
+    let held = held.await.unwrap();
     let kept = hub.app.resolver.resolve("ingest").await;
     assert!(matches!(kept, Resolved::Found(_)));
     let asked = mount(&hub, "gown", "shared", "ingest", false);
     let asked = tokio::time::timeout(Duration::from_secs(1), asked).await;
     assert!(asked.is_err(), "the client went away");
     // What the Hub keeps of the address is now of before.
+    let mut direct = Direct::to(&hub).await;
     direct
-        .run("UPDATE addresses SET value = 'moved' WHERE value = 'ingest'; COMMIT")
+        .run("UPDATE addresses SET value = 'moved' WHERE value = 'ingest'")
         .await;
+    let before = hub.app.store.mounts_of_space(ingest).await.unwrap();
+    assert!(before.is_empty(), "the write waits");
+    drop(held);
     until("the mount is stored", 10, async || {
         let mounts = hub.app.store.mounts_of_space(ingest).await.unwrap();
         !mounts.is_empty()
