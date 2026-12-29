@@ -696,6 +696,21 @@ impl GalaxyRepo for SqliteStore {
         )
         .await
     }
+
+    async fn offers_in(&self, galaxy: GalaxyId, now: Millis) -> StoreResult<Vec<SpaceOffer>> {
+        fetch_list(
+            sqlx::query(
+                "SELECT * FROM space_offers WHERE expires_at > ?
+                 AND space_id IN (SELECT id FROM spaces WHERE galaxy_id = ?)
+                 ORDER BY created_at, space_id",
+            )
+            .bind(now)
+            .bind(galaxy.to_string()),
+            &self.readers,
+            offer_from,
+        )
+        .await
+    }
 }
 
 /// Whether a deployment, a change or a move of the backend of a space is

@@ -764,7 +764,7 @@ one to an account. `openseat status --all` lists the spaces you may open.
 | `spaces move <SPACE> --to-galaxy <GALAXY> [-y]` | Move a space into a galaxy, which owns it from then on. For the account that owns the space, or an administrator, with `galaxy.spaces.create` in the galaxy. |
 | `spaces offer <SPACE> --to <USER>` | Offer a galaxy's space to an account, which may accept it within seven days. Needs `galaxy.spaces.transfer` in the galaxy and every permission in the space. A space has one offer at a time. |
 | `spaces withdraw <SPACE>` | Withdraw the offer of a galaxy's space, whoever made it. Needs `galaxy.spaces.transfer`. With `--json`: `{"withdrawn": "<SPACE>"}`. |
-| `spaces offers` | List the spaces that are offered to you: the galaxy, who offers, until when, how many secrets, integrations and access rules come with each, and whether there is a Git source. |
+| `spaces offers [--galaxy <GALAXY>]` | List the spaces that are offered to you: the galaxy, who offers, until when, how many secrets, integrations and access rules come with each, and whether there is a Git source. With `--galaxy`, list the offers of the spaces of that galaxy that still stand instead: to whom, by whom and until when. That needs `galaxy.spaces.transfer`, and those of spaces that you may not open are left out. |
 | `spaces accept <SPACE> [-y]` | Accept a space that is offered to you, and own it. Needs `server.spaces.create`. |
 | `spaces decline <SPACE>` | Decline a space that is offered to you. Needs `server.spaces.create` too. With `--json`: `{"declined": "<SPACE>"}`. |
 

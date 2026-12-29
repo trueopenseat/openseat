@@ -121,6 +121,12 @@ pub const DELETE_OFFER: Route = Route::new(
     "/api/v1/galaxies/{galaxy}/spaces/{space}/offer",
 );
 
+/// `GET /galaxies/{galaxy}/offers`. `galaxy.spaces.transfer`. Answers `200`
+/// with a list of [`Offer`]: the live offers of the galaxy's spaces that the
+/// caller may open, the oldest first. How much comes with a space is told only
+/// to the account it is offered to.
+pub const SPACE_OFFERS: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/offers");
+
 /// `GET /offers`. `account.read`. Answers `200` with a list of [`Offer`]: the
 /// live offers to the caller, the oldest first.
 pub const OFFERS: Route = Route::new(Method::Get, "/api/v1/offers");
@@ -241,6 +247,11 @@ pub fn adopt_path(galaxy: &GalaxyName, space: &SpaceName) -> String {
 /// The path of the offer of a galaxy's space.
 pub fn offer_path(galaxy: &GalaxyName, space: &SpaceName) -> String {
     path(&PUT_OFFER, &[galaxy.as_str(), space.as_str()])
+}
+
+/// The path of the offers of a galaxy's spaces.
+pub fn space_offers_path(galaxy: &GalaxyName) -> String {
+    path(&SPACE_OFFERS, &[galaxy.as_str()])
 }
 
 /// The path that accepts the offer of a space.
@@ -603,6 +614,10 @@ mod tests {
         let one = "/api/v1/galaxies/analytics/spaces/board";
         assert_eq!(adopt_path(&galaxy, &space), format!("{one}/adopt"));
         assert_eq!(offer_path(&galaxy, &space), format!("{one}/offer"));
+        assert_eq!(
+            space_offers_path(&galaxy),
+            "/api/v1/galaxies/analytics/offers"
+        );
         assert_eq!(accept_path(&space), "/api/v1/spaces/board/accept");
         assert_eq!(decline_path(&space), "/api/v1/spaces/board/decline");
         assert_eq!(

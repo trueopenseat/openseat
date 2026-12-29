@@ -64,8 +64,10 @@ pub struct GalaxyRoleEntry {
     pub name: String,
     /// Galaxy permissions only.
     pub perms: PermSet,
-    /// The set of its space role, which its holders have in every space of
-    /// the galaxy; empty without one.
+    /// The key of its space role, which its holders have in every space of
+    /// the galaxy.
+    pub space_role: Option<String>,
+    /// The set of that role; empty without one.
     pub space_perms: PermSet,
     pub locked: bool,
 }
@@ -270,6 +272,7 @@ impl RoleSnapshot {
                     key: role.key.clone(),
                     name: role.name.clone(),
                     perms: role.perms.intersection(PermSet::kind(Kind::Galaxy)),
+                    space_role: role.space_role.clone(),
                     space_perms,
                     locked: role.locked,
                 },

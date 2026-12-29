@@ -19,6 +19,7 @@ the screens of the dashboard in Chromium, with the tags `wcag2a`, `wcag2aa`,
     locked role, the form of a new server role, and the form of a new space role
     with the Hub's refusal under its button;
 *   the choice of a role, for an access rule and for an account;
+*   the page and the access of a space that a galaxy owns;
 *   the person's tokens, with what one of them can do now;
 *   the list of galaxies, with an offer in it and with nothing; the four parts
     of a galaxy, with their forms open, the panel that offers a space, and the

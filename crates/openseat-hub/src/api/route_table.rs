@@ -286,6 +286,7 @@ pub fn table() -> &'static [Row] {
             Need::GalaxySpace(Perm::GalaxySpacesTransfer, Perm::SpaceOpen),
             Dash::Review
         ),
+        row!(t_galaxies::SPACE_OFFERS, Need::Galaxy(Perm::GalaxySpacesTransfer), Dash::Read, also: &[Perm::SpaceOpen]),
         row!(
             t_galaxies::OFFERS,
             Need::Account(Perm::AccountRead),
@@ -317,7 +318,7 @@ pub fn table() -> &'static [Row] {
             Dash::Review
         ),
         row!(t_spaces::CREATE, Need::Server(Perm::ServerSpacesCreate), Dash::Review, also: &[Perm::ServerStatusRead]),
-        row!(t_spaces::GET, Need::Space(Perm::SpaceOpen), Dash::Read, also: &[Perm::SpaceSettingsRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_spaces::GET, Need::Space(Perm::SpaceOpen), Dash::Read, also: &[Perm::GalaxyOpen, Perm::SpaceSettingsRead, Perm::SpaceLogsRead, Perm::ServerStatusRead]),
         row!(t_variants::LIST, Need::Space(Perm::SpaceOpen), Dash::Read),
         row!(
             t_params::GET,
@@ -418,16 +419,8 @@ pub fn table() -> &'static [Row] {
         ),
         row!(t_logs::LOGS, Need::Space(Perm::SpaceLogsRead), Dash::Read),
         row!(t_logs::EVENTS, Need::Space(Perm::SpaceLogsRead), Dash::Read, also: &[Perm::SpaceSettingsRead]),
-        row!(
-            t_access::GET,
-            Need::Space(Perm::SpaceAccessRead),
-            Dash::Read
-        ),
-        row!(
-            t_access::PUT,
-            Need::Space(Perm::SpaceAccessManage),
-            Dash::Review
-        ),
+        row!(t_access::GET, Need::Space(Perm::SpaceAccessRead), Dash::Read, also: &[Perm::GalaxyOpen]),
+        row!(t_access::PUT, Need::Space(Perm::SpaceAccessManage), Dash::Review, also: &[Perm::GalaxyOpen]),
         row!(
             t_addresses::LIST,
             Need::Space(Perm::SpaceAccessRead),
@@ -1060,8 +1053,17 @@ mod tests {
         let want: &[(Route, &[Perm])] = &[
             (
                 types::spaces::GET,
-                &[SpaceSettingsRead, SpaceLogsRead, ServerStatusRead],
+                &[
+                    GalaxyOpen,
+                    SpaceSettingsRead,
+                    SpaceLogsRead,
+                    ServerStatusRead,
+                ],
             ),
+            // Who is a member of the galaxy that owns the space.
+            (types::access::GET, &[GalaxyOpen]),
+            (types::access::PUT, &[GalaxyOpen]),
+            (types::galaxies::SPACE_OFFERS, &[SpaceOpen]),
             (types::galaxies::EVENTS, &[ServerStatusRead]),
             (types::logs::EVENTS, &[SpaceSettingsRead]),
             (types::galaxies::VOLUME, &[ServerStatusRead]),

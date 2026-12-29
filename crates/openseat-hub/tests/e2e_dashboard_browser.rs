@@ -2939,19 +2939,31 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
     require_playwright();
     let hub = PlainHub::start(&match part {
         "volumes" => format!("{ON}{}", galaxy_volumes::ROOM),
+        "events" => format!(
+            "{ON}[storage]\nmeasured_quotas = true\n{}",
+            galaxy_volumes::ROOM
+        ),
         _ => ON.to_owned(),
     });
     let mut cookies = serde_json::Map::new();
-    let mut gown = String::new();
+    let (mut gown, mut gpub) = (String::new(), String::new());
+    let (mut gadm, mut lone) = (String::new(), String::new());
     for name in ["gown", "gadm", "gpub", "gmem", "lone", "newbie"] {
         let person = hub.person(name, "publisher");
         cookies.insert(name.into(), person.cookie.into());
-        if name == "gown" {
-            gown = person.token;
+        match name {
+            "gown" => gown = person.token,
+            "gpub" => gpub = person.token,
+            "gadm" => gadm = person.token,
+            "lone" => lone = person.token,
+            _ => {}
         }
     }
-    let old = cookie_aged(&hub, "admin", 20 * 60_000);
-    cookies.insert("admin".into(), old.into());
+    let of_admin = match part {
+        "events" => hub.cookie_of("admin"),
+        _ => cookie_aged(&hub, "admin", 20 * 60_000),
+    };
+    cookies.insert("admin".into(), of_admin.into());
     hub.group("team", &["newbie"]);
     hub.add_space("board", "gown", Visibility::Private, None, "static", 1);
     hub.add_space("mine", "gpub", Visibility::Private, None, "static", 1);
@@ -3021,6 +3033,21 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
         );
         galaxy_volumes::add_volumes(&hub, ["ingest", "board"]);
     }
+    if part == "access" {
+        for name in ["ingest", "left", "shown"] {
+            ask(
+                "POST",
+                "/galaxies/analytics/spaces",
+                &gpub,
+                json!({"name": name}),
+            );
+        }
+        let rules = json!([{"principal_kind": "user", "principal": "lone", "role": "owner"}]);
+        put_access(&hub, &gown, "ingest", rules);
+    }
+    if part == "events" {
+        cause_events(&hub, &gown, &gadm, &lone);
+    }
     // A role of this Hub's own, which gives nothing in the spaces.
     ask(
         "POST",
@@ -3036,6 +3063,7 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
             "dashboard": format!("http://dash.localhost:{}", hub.port),
             "cookies": cookies,
             "password": plain_hub::PASSWORD,
+            "tokens": { "gown": gown, "admin": hub.admin },
         }),
         String::new,
     );
@@ -3049,6 +3077,257 @@ fn galaxies(part: &str, more: usize) -> serde_json::Value {
         );
     }
     seen
+}
+
+/// Everything that is told in a sentence, by the requests that cause it. Three
+/// events of a volume come from a backend that fails or from the time that
+/// passes: these are stored with the details that the Hub gives them.
+fn cause_events(hub: &PlainHub, gown: &str, gadm: &str, lone: &str) {
+    use openseat_store::repo::{BackendRepo, EventRepo, GalaxyRepo, SpaceRepo, VolumeRepo};
+    use openseat_types::event::Event;
+    hub.recover();
+    let admin = hub.admin.as_str();
+    let ask = |method: &str, path: &str, token: &str, revision: i64, body: serde_json::Value| {
+        let answer = common::http(
+            hub.port,
+            method,
+            &hub.host(),
+            &format!("/api/v1{path}"),
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision.to_string()),
+            ],
+            (!body.is_null())
+                .then(|| body.to_string())
+                .as_deref()
+                .map(str::as_bytes),
+        );
+        assert!(
+            answer.status < 300,
+            "{method} {path}: {} {}",
+            answer.status,
+            answer.text()
+        );
+        answer
+    };
+    let none = serde_json::Value::Null;
+    let now = |path: &str| {
+        let read = ask("GET", path, admin, 0, none.clone()).json();
+        read["revision"].as_i64().unwrap()
+    };
+    let member = |name: &str| {
+        let all = ask("GET", "/galaxies/analytics/members", admin, 0, none.clone()).json();
+        let found = all.as_array().unwrap().iter().find(|m| m["name"] == name);
+        found.unwrap()["revision"].as_i64().unwrap()
+    };
+    // A galaxy from its creation to its end.
+    let spare = "/galaxies/spare";
+    ask(
+        "POST",
+        "/galaxies",
+        admin,
+        0,
+        json!({"name": "spare", "owner": "lone"}),
+    );
+    ask("PATCH", spare, admin, now(spare), json!({"title": "Spare"}));
+    let bounds = "/galaxies/spare/bounds";
+    ask("PUT", bounds, admin, now(spare), json!({"max_spaces": 3}));
+    ask("DELETE", spare, admin, now(spare), none.clone());
+    // The members, one of them a group.
+    let team = "/galaxies/analytics/members/group/team";
+    let role = json!({"role": "publisher"});
+    ask("PUT", team, gown, member("team"), role);
+    ask("DELETE", team, gown, member("team"), none.clone());
+    let newbie = "/galaxies/analytics/members/user/newbie";
+    ask("PUT", newbie, gadm, 0, json!({"role": "member"}));
+    // A space is offered twice and goes with the second offer.
+    let offer = "/galaxies/analytics/spaces/board/offer";
+    ask("PUT", offer, gown, 0, json!({"to_user": "lone"}));
+    ask("DELETE", offer, gown, 0, none.clone());
+    ask("PUT", offer, gown, 0, json!({"to_user": "lone"}));
+    ask("POST", "/spaces/board/accept", lone, 0, json!({}));
+    // The volumes.
+    let volumes = "/galaxies/analytics/volumes";
+    let shared = "/galaxies/analytics/volumes/shared";
+    let mount = "/galaxies/analytics/volumes/shared/mounts/ingest";
+    let made = |name: &str, quota: u64| json!({"name": name, "kind": "process", "quota": quota});
+    ask("POST", volumes, gown, 0, made("shared", 50 << 20));
+    let ingest = json!({"name": "ingest", "type": "fastapi"});
+    ask("POST", "/galaxies/analytics/spaces", gown, 0, ingest);
+    let store = &hub.app.store;
+    hub.runtime.block_on(async {
+        let id = store.space_by_name("ingest").await.unwrap().unwrap().id;
+        store.record_space_backend(id, "testing").await.unwrap();
+    });
+    let at = json!({"path": "/mnt/shared", "read_only": true});
+    ask("PUT", mount, gown, 0, at);
+    ask("DELETE", mount, gown, 0, none.clone());
+    let more = json!({"quota": 70 << 20});
+    ask("PATCH", shared, gown, now(shared), more);
+    ask("DELETE", shared, gown, now(shared), none.clone());
+    let restore = "/galaxies/analytics/volumes/shared/restore";
+    ask("POST", restore, admin, 0, json!({}));
+    ask("POST", volumes, gown, 0, made("small", 4096));
+    let (galaxy, small) = hub.runtime.block_on(async {
+        let galaxy = store.galaxy_by_name("analytics").await.unwrap().unwrap().id;
+        let small = store.volume_by_name(galaxy, "small").await.unwrap();
+        (galaxy, small.unwrap().id)
+    });
+    let file = hub.app.layout.process_volume(small).join("large");
+    std::fs::write(file, vec![1_u8; 100_000]).unwrap();
+    let measure = "/galaxies/analytics/volumes/small?measure=true";
+    ask("GET", measure, gown, 0, none.clone());
+    let stored = |kind: &str, more: serde_json::Value| {
+        let mut detail = more;
+        detail["galaxy_id"] = json!(galaxy.to_string());
+        detail["volume"] = json!({"id": small.to_string(), "name": "small"});
+        Event::new(kind, hub.app.now()).detail(detail)
+    };
+    let stored = [
+        stored(
+            "volume.create_failed",
+            json!({"message": "The disk is full."}),
+        ),
+        stored("volume.removed", json!({})),
+        stored(
+            "volume.removal_delayed",
+            json!({"since": 1, "message": "The backend does not answer."}),
+        ),
+    ];
+    let put = store.insert_events(&stored);
+    hub.runtime.block_on(put).unwrap();
+    // Who added a member and is the one owner of `finance` is deleted.
+    let gone = "/users/gadm";
+    ask("DELETE", gone, admin, now(gone), none);
+    hub.runtime.block_on(hub.app.events.flush());
+}
+
+#[test]
+fn each_event_of_a_galaxy_and_its_volumes_is_told_in_a_sentence() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("events", 0);
+    let events = seen["events"].as_array().unwrap();
+    for (kind, by, told) in [
+        (
+            "galaxy.created",
+            "admin",
+            "admin created the galaxy spare, with lone as its owner.",
+        ),
+        (
+            "galaxy.updated",
+            "admin",
+            "admin changed the title or the description of spare.",
+        ),
+        (
+            "galaxy.bounds_changed",
+            "admin",
+            "admin changed the limits of spare.",
+        ),
+        ("galaxy.deleted", "admin", "admin deleted the galaxy spare."),
+        (
+            "galaxy.ownerless",
+            "admin",
+            "finance has no owner now: gadm was the last one.",
+        ),
+        (
+            "galaxy.member_changed",
+            "admin",
+            "admin made the group team a member of analytics, with the role member.",
+        ),
+        (
+            "galaxy.member_changed",
+            "gown",
+            "gown changed the role of the group team in analytics from member to publisher.",
+        ),
+        (
+            "galaxy.member_changed",
+            "gown",
+            "gown removed the group team from analytics.",
+        ),
+        (
+            "galaxy.member_changed",
+            "An account since deleted",
+            "An account since deleted made newbie a member of analytics, with the role member.",
+        ),
+        (
+            "space.owner_changed",
+            "gown",
+            "gown moved the space into the galaxy analytics.",
+        ),
+        (
+            "space.offered",
+            "gown",
+            "gown offered the space to a person.",
+        ),
+        (
+            "space.offer_ended",
+            "gown",
+            "The offer of the space ended: withdrawn.",
+        ),
+        (
+            "space.owner_changed",
+            "lone",
+            "lone owns the space now. It was in the galaxy analytics.",
+        ),
+        ("volume.created", "gown", "gown made the volume shared."),
+        (
+            "volume.mounted",
+            "gown",
+            "gown connected the volume shared to the space ingest.",
+        ),
+        (
+            "volume.unmounted",
+            "gown",
+            "gown disconnected the volume shared from the space ingest.",
+        ),
+        (
+            "volume.resized",
+            "gown",
+            "gown changed the volume shared. Its quota is 70 MiB.",
+        ),
+        ("volume.deleted", "gown", "gown deleted the volume shared."),
+        (
+            "volume.restored",
+            "admin",
+            "admin brought back the volume shared.",
+        ),
+        (
+            "volume.over_quota",
+            "The Hub",
+            "What the volume small holds is over its quota, or could not be measured.",
+        ),
+        (
+            "volume.create_failed",
+            "The Hub",
+            "It was not possible to make the volume small.",
+        ),
+        (
+            "volume.removed",
+            "The Hub",
+            "The files of the volume small are gone for good.",
+        ),
+        (
+            "volume.removal_delayed",
+            "The Hub",
+            "The files of the volume small could not be removed yet.",
+        ),
+    ] {
+        let found = events.iter().any(|r| {
+            r[1] == kind && r[3] == by && r[5].as_str().is_some_and(|t| t.starts_with(told))
+        });
+        assert!(found, "{kind} by {by}: {told}\n{seen:#}");
+    }
+    // The words of the column are found by the search.
+    let found = seen["found"].as_array().unwrap();
+    assert!(!found.is_empty(), "{seen:#}");
+    assert!(
+        found.iter().all(|r| r[3] == "An account since deleted"),
+        "{seen:#}"
+    );
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }
 
 #[test]
@@ -3130,6 +3409,12 @@ fn a_galaxys_volumes_say_what_they_hold_and_what_is_wrong() {
         "{seen}"
     );
     assert_eq!(seen["overflow"], 0, "{seen}");
+    // The space's own page names what it uses.
+    assert_eq!(
+        seen["mounts"], "shared: writes to it at /mnt/shared",
+        "{seen}"
+    );
+    assert_eq!(seen["mounts_overflow"], 0, "{seen}");
     // Where the host keeps them is nobody's to read here.
     for key in ["view", "manager", "none"] {
         assert!(
@@ -3216,6 +3501,29 @@ fn a_galaxys_members_and_spaces_change_by_reviews() {
         text("offer_view").contains("openseat spaces withdraw"),
         "{seen}"
     );
+    // The galaxy's side sees which offers stand, to whom and by whom.
+    let made = seen["offers_made"].as_array().unwrap();
+    assert_eq!(made.len(), 1, "{seen}");
+    let made = made[0].as_str().unwrap();
+    assert!(
+        made.starts_with("board\nOffered to lone by gadm until "),
+        "{seen}"
+    );
+    // The events say in words what the raw details say, which stay at hand.
+    let told: Vec<&str> = seen["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[5].as_str().unwrap())
+        .collect();
+    for words in [
+        "admin created the galaxy analytics, with gown as its owner.",
+        "gadm made newbie a member of analytics, with the role member.",
+        "gadm changed the role of newbie in analytics from member to publisher.",
+        "gadm removed newbie from analytics.",
+    ] {
+        assert!(told.iter().any(|t| t.starts_with(words)), "{words}: {seen}");
+    }
     let kinds: Vec<&str> = seen["events"]
         .as_array()
         .unwrap()
@@ -3368,10 +3676,157 @@ fn a_galaxys_foreign_text_is_text_and_a_long_list_and_a_narrow_screen_work() {
     for (hash, over) in seen["overflow"].as_object().unwrap() {
         assert!(over.as_i64().unwrap() <= 0, "{hash}: {seen}");
     }
+    for (width, bar) in seen["bar"].as_object().unwrap() {
+        assert!(bar["links"].as_i64().unwrap() > 12, "{width}: {bar}");
+        assert_eq!(bar["cut"], json!([]), "{width}: {bar}");
+        assert!(bar["high"].as_f64().unwrap() < 150.0, "{width}: {bar}");
+    }
     for (hash, beside) in seen["beside"].as_object().unwrap() {
         assert_eq!(*beside, json!([]), "{hash}");
     }
     assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+/// Replaces the rules of the space.
+fn put_access(hub: &PlainHub, token: &str, space: &str, rules: serde_json::Value) {
+    let path = format!("/api/v1/spaces/{space}/access");
+    let ask = |method: &str, revision: &str, body: Option<serde_json::Value>| {
+        let body = body.map(|body| body.to_string());
+        let answer = common::http(
+            hub.port,
+            method,
+            &hub.host(),
+            &path,
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Content-Type", "application/json"),
+                ("If-Match", revision),
+            ],
+            body.as_deref().map(str::as_bytes),
+        );
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        answer.json()
+    };
+    let now = ask("GET", "0", None)["revision"].to_string();
+    ask(
+        "PUT",
+        &now,
+        Some(json!({"visibility": "private", "rules": rules})),
+    );
+}
+
+#[test]
+fn a_galaxys_space_says_who_may_use_it_and_why() {
+    if skipped() {
+        return;
+    }
+    let seen = galaxies("access", 0);
+    let text = |key: &str| text_of(&seen, key);
+    let row = |key: &str, name: &str| {
+        row_of(&seen, key, name).unwrap_or_else(|| panic!("{name}: {seen}"))
+    };
+    let bound = "A rule for this user, which counts only while they are a member of the galaxy";
+    // The access changed after the page was drawn: nothing is prepared, the
+    // page says so and shows what there is now.
+    let conflict = &seen["conflict"];
+    assert_eq!(conflict["at"], true, "{seen}");
+    let focus = conflict["focus"].as_str().unwrap();
+    assert!(focus.contains("no review was prepared"), "{seen}");
+    let shown = conflict["rows"].as_array().unwrap();
+    for name in ["newbie", "lone"] {
+        assert!(shown.iter().any(|r| r[0] == name), "{name}: {seen}");
+    }
+    assert_eq!(
+        conflict["after"]["rules"].as_array().unwrap().len(),
+        2,
+        "{seen}"
+    );
+    let limited = "What a user may do is also limited by their server role.";
+    assert!(text("sources_view").contains(limited), "{seen}");
+    assert!(text("sources_view").contains("Its members have what their role in the galaxy gives"));
+    // A disabled account, and who opens a public space without an account.
+    let off = "The account is disabled, so it gives nothing.";
+    let anyone = "Anyone, without signing in";
+    let public = "The space is public. Everyone with an account has the role viewer";
+    for key in ["public", "older"] {
+        assert_eq!(row(key, anyone), [anyone, public, "can only open it"]);
+    }
+    assert_eq!(
+        row("public", "lone")[1],
+        format!("A rule for this user. {off}")
+    );
+    // An older node says neither who is disabled nor what the galaxy gives.
+    assert_eq!(row("older", "lone")[1], "A rule for this user");
+    assert_eq!(seen["older"].as_array().unwrap().len(), 3, "{seen}");
+    assert!(seen["older_had"].as_i64().unwrap() > 3, "{seen}");
+    assert_eq!(
+        row("sources", "lone"),
+        ["lone", "A rule for this user", "owner"]
+    );
+    assert_eq!(row("sources", "gpub"), ["gpub", bound, "collaborator"]);
+    let team = "This group has the role member in the galaxy";
+    assert_eq!(row("sources", "team"), ["team", team, "viewer"]);
+    let held = "Their role in the galaxy is owner";
+    let all = seen["sources"].as_array().unwrap();
+    assert!(
+        all.iter()
+            .any(|r| r[0] == "1 user" && r[1] == held && r[2] == "owner"),
+        "{seen}"
+    );
+    // Only a rule can be changed here; one by the galaxy only taken away.
+    for r in all {
+        let (name, action) = (r[0].as_str().unwrap(), r[3].as_str().unwrap());
+        assert_eq!(
+            action.contains("Take away"),
+            ["lone", "gpub"].contains(&name),
+            "{r}"
+        );
+        assert_eq!(action.contains("Change the role"), name == "lone", "{r}");
+    }
+    assert!(text("sources_view").contains("Who can use this space, and why"));
+    // Who is no member learns the rules, and that there is more.
+    let names: Vec<&str> = seen["outside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["lone", "gpub"], "{seen}");
+    assert!(
+        text("outside_view").contains("Members of the galaxy can use it too."),
+        "{seen}"
+    );
+    assert!(
+        text("outside_page").contains("The galaxy analytics"),
+        "{seen}"
+    );
+    assert_eq!(seen["outside_links"], 0, "{seen}");
+    assert_eq!(seen["link"], json!([["analytics", "#/galaxies/analytics"]]));
+    // One rule goes: the one by the galaxy stays, and so does the one that
+    // was given after the page was drawn.
+    let review = text("away_review");
+    assert!(
+        review.contains("lone") && !review.contains("gpub"),
+        "{review}"
+    );
+    assert!(!review.contains("newbie"), "{review}");
+    let left = |key: &str, list: &str| {
+        let rules = seen[key][list].as_array().cloned().unwrap_or_default();
+        let names = rules.iter().map(|r| r["principal"].as_str().unwrap());
+        names.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(left("after", "rules"), ["newbie"], "{seen}");
+    assert_eq!(left("after", "galaxy_bound"), ["gpub"], "{seen}");
+    // A role for its holder is refused here before anything is asked.
+    assert_eq!(seen["asked"], json!([]), "{seen}");
+    assert!(text("bound_review").contains("gpub"), "{seen}");
+    assert_eq!(left("end", "rules"), ["newbie"], "{seen}");
+    assert_eq!(left("end", "galaxy_bound"), [""; 0], "{seen}");
+    assert_eq!(seen["moon"], true, "{seen}");
+    assert_eq!(seen["newer"], seen["asleep"], "{seen}");
+    let asleep = format!("{bound}. They are not a member now, so it gives nothing.");
+    assert_eq!(row("asleep", "gpub")[1], asleep, "{seen}");
+    complaints_are(&seen, vec![refused("409 (Conflict)")]);
 }
 
 #[test]

@@ -338,6 +338,25 @@ pub async fn delete_offer(
     Ok(no_content())
 }
 
+/// `GET /galaxies/{galaxy}/offers`: the live offers of the galaxy's spaces.
+/// One of a space that the caller may not open is left out, as the list of
+/// the spaces leaves the space out.
+pub async fn offers_made(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let GrantedGalaxy { galaxy, .. } = caller.galaxy(&app, &name).await?;
+    let mut out = Vec::new();
+    for (offer, space, rules) in app.auth.offers_in(galaxy.id).await? {
+        let of = Granted { space, rules };
+        if caller.holds_in(&app, &of, Perm::SpaceOpen) {
+            out.push(offer_out(&app, &offer, &of.space).await?);
+        }
+    }
+    Ok(ok(&out))
+}
+
 /// `GET /offers`: the live offers to the caller.
 pub async fn offers(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
     let mut out = Vec::new();

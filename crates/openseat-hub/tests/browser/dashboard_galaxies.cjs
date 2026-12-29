@@ -8,6 +8,7 @@
 //   hub, dashboard  the origins
 //   cookies         the session cookies by name
 //   password        everyone's password
+//   tokens          a token of the API by name
 'use strict';
 
 const { run, watchConsole, enter } = require('./common.cjs');
@@ -104,6 +105,7 @@ run([], async (browser, out, step) => {
       await page.getByRole('button', { name: 'Review the offer', exact: true }).click();
       await agree(page, 'offer_review', 'board');
       out.offer_view = await view(page);
+      out.offers_made = await page.locator('#view li', { hasText: 'Offered to' }).allInnerTexts();
       step('a space is offered');
 
       await go(page, '#/galaxies/analytics/events');
@@ -167,6 +169,11 @@ run([], async (browser, out, step) => {
     // An administrator who signed in long ago.
     async fresh() {
       const page = await open('admin');
+      // The roles come last: until then the list says that it is not complete.
+      await page.route((url) => url.pathname.startsWith('/api/v1/roles'), async (route) => {
+        await new Promise((done) => setTimeout(done, 700));
+        await route.continue();
+      });
       await go(page, '#/galaxies');
       out.stale_list = await view(page);
       await go(page, '#/galaxies/analytics');
@@ -272,10 +279,126 @@ run([], async (browser, out, step) => {
         await phone.locator('#view tbody tr').first().waitFor();
         out.beside[hash] = await phone.evaluate(() => Array.from(document.querySelectorAll('#view .scroll, #view td, #view td button, #top a')).filter((e) => e.scrollWidth > e.clientWidth + 1 && e.matches('.scroll') || e.getBoundingClientRect().right > window.innerWidth).map((e) => e.className + ' ' + e.innerText));
       }
+      // The bar has more for an administrator: all of it is on the screen.
+      out.bar = {};
+      for (const width of [320, 360]) {
+        const admin = await open('admin', width);
+        await go(admin, '#/spaces');
+        out.bar[width] = await admin.evaluate(() => {
+          const links = Array.from(document.querySelectorAll('#top a:not(.skip)'));
+          return { links: links.length, cut: links.filter((e) => { const r = e.getBoundingClientRect(); return r.left < 0 || r.right > window.innerWidth || r.height < 24 || r.width < 24; }).map((e) => e.getAttribute('aria-label') || e.innerText), high: document.getElementById('top').getBoundingClientRect().height };
+        });
+      }
       step('foreign text and narrow screens');
     },
 
-    // The Hub refuses a review, and does not answer.
+    // A galaxy's space: who may use it and why, and the rules that this screen
+    // changes while somebody else changes them too.
+    async access() {
+      const AT = '#/spaces/ingest/access';
+      const api = async (method, path, body, revision, who = 'gown') => {
+        const answer = await fetch(input.hub + '/api/v1' + path, {
+          method,
+          headers: { authorization: 'Bearer ' + input.tokens[who], 'content-type': 'application/json', ...(revision ? { 'if-match': String(revision) } : {}) },
+          body: body && JSON.stringify(body),
+        });
+        if (!answer.ok) throw new Error(method + ' ' + path + ': ' + (await answer.text()));
+        const said = await answer.text();
+        return said === '' ? null : JSON.parse(said);
+      };
+      const lone = await open('lone');
+      await go(lone, AT);
+      out.outside = await rows(lone);
+      out.outside_view = await view(lone);
+      await go(lone, '#/spaces/ingest');
+      out.outside_page = await view(lone);
+      out.outside_links = await lone.locator('#tab a[href*="galaxies"]').count();
+      step('an owner by a rule, who is no member');
+
+      const page = await open('gown');
+      await go(page, '#/spaces/ingest');
+      out.page = await view(page);
+      out.link = await page.locator('#tab a[href*="galaxies"]').evaluateAll((all) => all.map((e) => [e.innerText, new URL(e.href).hash]));
+      await go(page, AT);
+      out.sources = await rows(page);
+      out.sources_view = await view(page);
+      // Somebody gives a rule after the page was drawn.
+      const now = await api('GET', '/spaces/ingest/access');
+      await api('PUT', '/spaces/ingest/access', { visibility: now.visibility, rules: [...now.rules, { principal_kind: 'user', principal: 'newbie', role: 'viewer' }] }, now.revision);
+      const away = page.getByRole('button', { name: 'Take away the rule of lone', exact: true });
+      await away.click();
+      await page.getByText('Somebody changed this space').waitFor();
+      out.conflict = { at: page.url().startsWith(input.dashboard), rows: await rows(page), focus: await page.evaluate(() => document.activeElement.innerText), after: await api('GET', '/spaces/ingest/access') };
+      await away.click();
+      await agree(page, 'away_review', 'ingest');
+      out.after = await api('GET', '/spaces/ingest/access');
+      step('a rule is taken away, and the others stay');
+
+      // A role for who has a rule by the galaxy would end that rule.
+      await page.getByText('Give a user or a group a role', { exact: true }).click();
+      await page.locator('#access-who').fill('gpub');
+      await page.locator('#access-role-viewer').check();
+      const before = out.posts.length;
+      await page.getByRole('button', { name: 'Review the rule', exact: true }).click();
+      await page.getByText('Take that rule away first').waitFor();
+      out.asked = out.posts.slice(before);
+      await page.getByRole('button', { name: 'Take away the rule of gpub', exact: true }).click();
+      await agree(page, 'bound_review', 'ingest');
+      out.end = await api('GET', '/spaces/ingest/access');
+      step('the rule by the galaxy ends when it is taken away');
+
+      // The maker is no member any more.
+      const maker = (await api('GET', '/galaxies/analytics/members')).find((m) => m.name === 'gpub');
+      await api('DELETE', '/galaxies/analytics/members/user/gpub', null, maker.revision);
+      await go(page, '#/spaces/left/access');
+      out.asleep = await rows(page);
+      // A source that a newer Hub knows and this page does not.
+      await page.route(input.hub + '/api/v1/spaces/left/access', async (route) => {
+        const real = await route.fetch();
+        const access = await real.json();
+        access.sources.push({ source: 'moon', space_role: 'viewer' });
+        out.moon = true;
+        return route.fulfill({ response: real, json: access });
+      });
+      await go(page, '#/spaces/ingest/access');
+      await go(page, '#/spaces/left/access');
+      out.newer = await rows(page);
+      step('a rule of somebody who left');
+
+      // An account is disabled, and the space is public.
+      const lone_now = await api('GET', '/users/lone', undefined, undefined, 'admin');
+      await api('PATCH', '/users/lone', { disabled: true }, lone_now.revision, 'admin');
+      const open_now = await api('GET', '/spaces/shown/access');
+      await api('PUT', '/spaces/shown/access', { visibility: 'public', rules: [{ principal_kind: 'user', principal: 'lone', role: 'viewer' }] }, open_now.revision);
+      await go(page, '#/spaces/shown/access');
+      out.public = await rows(page);
+      out.public_view = await view(page);
+      // An older node says no sources: the rules and the visibility do.
+      await page.route(input.hub + '/api/v1/spaces/shown/access', async (route) => {
+        const real = await route.fetch();
+        const access = await real.json();
+        out.older_had = access.sources.length;
+        delete access.sources;
+        return route.fulfill({ response: real, json: access });
+      });
+      await go(page, '#/spaces/ingest/access');
+      await go(page, '#/spaces/shown/access');
+      out.older = await rows(page);
+      step('a disabled account, a public space and an older node');
+    },
+
+    // The event log of the server, of what the Hub recorded.
+    async events() {
+      const page = await open('admin');
+      await go(page, '#/admin/events');
+      await page.locator('#view tbody tr').first().waitFor();
+      out.events = await rows(page);
+      await page.locator('#event-search').fill('An account since deleted');
+      out.found = await rows(page);
+      step('the events are told in sentences');
+    },
+
+    // The volumes of a galaxy, and what is wrong with them.
     async volumes() {
       const page = await open('gmem');
       await go(page, '#/galaxies/analytics/volumes');
@@ -291,8 +414,14 @@ run([], async (browser, out, step) => {
       out.overflow = await overflow(manager);
       await go(manager, '#/galaxies/finance/volumes');
       out.none = await view(manager);
+      const owner = await open('gown', 320);
+      await go(owner, '#/spaces/ingest');
+      out.mounts = await owner.locator('#tab dd ul').innerText();
+      out.mounts_overflow = await overflow(owner);
       step('the volumes of a galaxy');
     },
+
+    // The Hub refuses a review, and does not answer.
     async trouble() {
       const page = await open('gown');
       await go(page, MEMBERS);

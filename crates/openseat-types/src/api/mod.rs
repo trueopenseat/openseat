@@ -1020,6 +1020,7 @@ pub const ROUTES: &[Route] = &[
     galaxies::ADOPT,
     galaxies::PUT_OFFER,
     galaxies::DELETE_OFFER,
+    galaxies::SPACE_OFFERS,
     galaxies::OFFERS,
     galaxies::ACCEPT,
     galaxies::DECLINE,
@@ -1076,7 +1077,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 147);
+        assert_eq!(ROUTES.len(), 148);
     }
 
     #[test]
