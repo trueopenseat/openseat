@@ -27,8 +27,8 @@ mod space;
 
 pub use api::{
     Acquired, AdoptionReport, ChangeFailure, ChangeHandle, DeadlineSource, DeadlineTarget,
-    DispatchOptions, Dispatcher, EVICTION_GUARD, Gate, Hold, InstanceStatus, Lease, Refusal,
-    Request, RunReservation, SpacePublished, SpaceStatus, SpecTemplate, StartGate, Wait,
+    DispatchOptions, Dispatcher, EVICTION_GUARD, Gate, Hold, InstanceStatus, Lease, NotSeen,
+    Refusal, Request, RunReservation, SpacePublished, SpaceStatus, SpecTemplate, StartGate, Wait,
     WantedSpec,
 };
 pub use clock::{Clock, FakeClock, SystemClock};

@@ -1047,52 +1047,63 @@ async fn stops(hub: &Hub) {
     startup::leave(&hub.app).await;
 }
 
+#[derive(PartialEq, Debug)]
+enum Holds {
+    Nothing,
+    Backend,
+    Space,
+}
+
+/// A Hub that holds this, its backend `held`, and its space `ingest`; none
+/// where it is no member of a cluster.
+async fn that_holds(holds: &Holds) -> Option<(Hub, FakeBackend, openseat_types::id::SpaceId)> {
+    let (fake, other) = (FakeBackend::new(), FakeBackend::new());
+    if *holds == Holds::Backend {
+        other.fail_list(fails_at("/run/runtime"));
+    }
+    let given: Vec<(String, Arc<dyn KindBackend>)> = vec![
+        ("testing".to_owned(), Arc::new(fake)),
+        ("held".to_owned(), Arc::new(other.clone())),
+    ];
+    let extra = "[[backends]]\nname = \"held\"\nkind = \"test\"\n";
+    let hub = Hub::start_on(extra, given, Arc::new(SystemClock::new())).await;
+    if !is_a_cluster(&hub) {
+        return None;
+    }
+    let hub = world_on(hub).await;
+    as_process(&hub).await;
+    placed_space(&hub, "ingest").await;
+    let id = space(&hub, "ingest").await.id;
+    let app = &hub.app;
+    if *holds == Holds::Space {
+        use openseat_exec::InstanceRef;
+        let instance = InstanceRef::new(openseat_types::id::InstanceId::new());
+        let metadata = openseat_types::spec::InstanceMetadata {
+            instance_id: instance.instance_id.clone(),
+            space_id: id,
+            version_id: openseat_types::id::VersionId::new(),
+            spec_hash: "h".to_owned(),
+            started_at: 1_700_000_000_000,
+            user_id: None,
+        };
+        other.insert_existing(&instance, Some(metadata));
+        app.dispatcher
+            .adopt_with(Vec::new(), vec![id])
+            .await
+            .unwrap();
+    }
+    Some((hub, other, id))
+}
+
 /// A Hub that stops while a backend, or the instances of a space, are held
 /// says that something of it goes on, and keeps its places.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_with_something_held_leaves_it_running() {
-    #[derive(PartialEq, Debug)]
-    enum Holds {
-        Nothing,
-        Backend,
-        Space,
-    }
     for holds in [Holds::Nothing, Holds::Backend, Holds::Space] {
-        let (fake, other) = (FakeBackend::new(), FakeBackend::new());
-        if holds == Holds::Backend {
-            other.fail_list(fails_at("/run/runtime"));
-        }
-        let given: Vec<(String, Arc<dyn KindBackend>)> = vec![
-            ("testing".to_owned(), Arc::new(fake)),
-            ("held".to_owned(), Arc::new(other.clone())),
-        ];
-        let extra = "[[backends]]\nname = \"held\"\nkind = \"test\"\n";
-        let hub = Hub::start_on(extra, given, Arc::new(SystemClock::new())).await;
-        if !is_a_cluster(&hub) {
+        let Some((hub, _, id)) = that_holds(&holds).await else {
             return;
-        }
-        let hub = world_on(hub).await;
-        as_process(&hub).await;
-        placed_space(&hub, "ingest").await;
-        let id = space(&hub, "ingest").await.id;
+        };
         let app = &hub.app;
-        if holds == Holds::Space {
-            use openseat_exec::InstanceRef;
-            let instance = InstanceRef::new(openseat_types::id::InstanceId::new());
-            let metadata = openseat_types::spec::InstanceMetadata {
-                instance_id: instance.instance_id.clone(),
-                space_id: id,
-                version_id: openseat_types::id::VersionId::new(),
-                spec_hash: "h".to_owned(),
-                started_at: 1_700_000_000_000,
-                user_id: None,
-            };
-            other.insert_existing(&instance, Some(metadata));
-            app.dispatcher
-                .adopt_with(Vec::new(), vec![id])
-                .await
-                .unwrap();
-        }
         let claim = PlaceClaim {
             node: app.holding.member().unwrap().id(),
             space: id,
@@ -1114,6 +1125,104 @@ async fn a_stop_with_something_held_leaves_it_running() {
             _ => (Some(EndedWhy::StoppedRunning), 1),
         };
         assert_eq!(as_it_left(&hub).await, expected, "{holds:?}");
+    }
+}
+
+/// Drains the node, as `admin nodes drain` writes it, with the deadline.
+async fn drained(hub: &Hub, deadline: Option<i64>) {
+    let deadline = deadline.map_or("NULL".to_owned(), |at| at.to_string());
+    let mut direct = Direct::to(hub).await;
+    direct
+        .run(&format!(
+            "UPDATE nodes SET state = 'draining', drained_at = created_at, \
+             drain_deadline = {deadline} WHERE state = 'active'"
+        ))
+        .await;
+}
+
+/// Whether the one node says that it is empty, and its warnings of a drain.
+async fn says(hub: &Hub) -> (Option<bool>, String) {
+    let nodes = hub.get("adm", "/api/v1/admin/nodes").await.json();
+    let node = &nodes["nodes"][0];
+    let all = node["warnings"].as_array().cloned().unwrap_or_default();
+    let all = all.iter().filter_map(Value::as_str);
+    let waits: Vec<&str> = all.filter(|text| text.contains("the drain")).collect();
+    (node["empty"].as_bool(), waits.join("\n"))
+}
+
+/// A node that may run something it cannot see is not empty, says why, and is
+/// empty once the backend has answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_waits_for_what_is_held_and_says_so() {
+    for holds in [Holds::Nothing, Holds::Backend, Holds::Space] {
+        let Some((hub, other, _)) = that_holds(&holds).await else {
+            return;
+        };
+        let task = openseat_hub::drain::start(&hub.app).expect("a member");
+        drained(&hub, None).await;
+        until("the node says it", 30, async || {
+            says(&hub).await.0.is_some()
+        })
+        .await;
+        let expected = match holds {
+            Holds::Nothing => {
+                // And it stays so.
+                for _ in 0..12 {
+                    assert_eq!(says(&hub).await, (Some(true), String::new()));
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                task.abort();
+                continue;
+            }
+            Holds::Backend => "the backend `held` has not answered",
+            Holds::Space => "whose space this Hub cannot read: `ingest`. Deploy",
+        };
+        for _ in 0..8 {
+            let (empty, waits) = says(&hub).await;
+            assert_eq!(empty, Some(false), "{holds:?}: {waits}");
+            assert!(waits.contains(expected), "{waits}");
+            assert!(!waits.contains("deadline"), "{waits}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if holds == Holds::Backend {
+            other.fail_list(None);
+            until("the node is empty", 90, async || {
+                says(&hub).await == (Some(true), String::new())
+            })
+            .await;
+        }
+        task.abort();
+    }
+}
+
+/// The deadline ends the wait and not what the node cannot stop: the node
+/// says so, and leaves it running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_at_its_deadline_leaves_what_is_held_running() {
+    for holds in [Holds::Nothing, Holds::Backend] {
+        let Some((hub, _, _)) = that_holds(&holds).await else {
+            return;
+        };
+        let task = openseat_hub::drain::start(&hub.app).expect("a member");
+        let now = hub.app.store.database_now().await.unwrap();
+        drained(&hub, Some(now + 12_000)).await;
+        let held = holds == Holds::Backend;
+        until("the deadline", 40, async || {
+            let (empty, waits) = says(&hub).await;
+            assert!(!held || empty != Some(true), "{waits}");
+            let over = hub.app.store.database_now().await.unwrap() > now + 12_000;
+            over && (!held || waits.contains("The deadline of the drain is over"))
+        })
+        .await;
+        assert_eq!(says(&hub).await.0, Some(!held));
+        task.abort();
+        stops(&hub).await;
+        let ended = if held {
+            EndedWhy::StoppedRunning
+        } else {
+            EndedWhy::Stopped
+        };
+        assert_eq!(as_it_left(&hub).await.0, Some(ended));
     }
 }
 
