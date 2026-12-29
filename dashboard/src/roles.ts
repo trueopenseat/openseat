@@ -210,7 +210,8 @@ function deleteForm(role: RoleData, roles: RolesByKind): HTMLElement {
     }
   }
   const held = role.holders;
-  const move = rolePicker("role-move", "Move its holders to", roles[role.kind].filter((r) => r.name !== role.name), null, () => []);
+  const same = role.kind === "server" ? roles.server : role.kind === "space" ? roles.space : roles.galaxy;
+  const move = rolePicker("role-move", "Move its holders to", same.filter((r) => r.name !== role.name), null, () => []);
   // Not offered where the Hub says that nobody holds it.
   const free = held && held.users + held.groups + held.rules + (held.members ?? 0) === 0;
   return rolePart("Delete", command("openseat admin roles delete"), [role.kind === "galaxy" ? null : h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [

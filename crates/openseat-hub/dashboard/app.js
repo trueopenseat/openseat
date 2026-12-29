@@ -3465,7 +3465,8 @@ function deleteForm(role, roles) {
         }
     }
     const held = role.holders;
-    const move = rolePicker("role-move", "Move its holders to", roles[role.kind].filter((r) => r.name !== role.name), null, () => []);
+    const same = role.kind === "server" ? roles.server : role.kind === "space" ? roles.space : roles.galaxy;
+    const move = rolePicker("role-move", "Move its holders to", same.filter((r) => r.name !== role.name), null, () => []);
     const free = held && held.users + held.groups + held.rules + (held.members ?? 0) === 0;
     return rolePart("Delete", command("openseat admin roles delete"), [role.kind === "galaxy" ? null : h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
         { kind: "role_delete", role_kind: role.kind, name: role.name, replace_with: move.chosen() },
