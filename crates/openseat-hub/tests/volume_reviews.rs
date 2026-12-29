@@ -745,7 +745,10 @@ async fn a_space_opened_to_more_people_names_its_volumes() {
     says_not(&words(access("public", &[])).await, says_what);
     mounted(&hub, "board", Some(true)).await;
     let public = words(access("public", &[])).await;
-    says(&public, "volumes of its galaxy: shared at /mnt/shared.");
+    says(
+        &public,
+        "The space mounts 1 volume of its galaxy: shared at /mnt/shared.",
+    );
     says(&public, &format!("{says_what}: from then on the public."));
     let all = words(access("all_users", &[])).await;
     says(&all, "from then on everyone with an account.");
