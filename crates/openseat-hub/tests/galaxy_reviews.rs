@@ -172,6 +172,7 @@ async fn a_member_comes_changes_and_goes_by_reviews() {
         assert_eq!(role_of(&hub, "pub-plain").await, None);
     }
     hub.agreed(&review, "analytics").await;
+    hub.still_of(&review, "galaxy", "analytics").await;
     assert_eq!(
         role_of(&hub, "pub-plain").await.as_deref(),
         Some("publisher")

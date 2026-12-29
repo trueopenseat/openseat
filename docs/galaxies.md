@@ -488,6 +488,19 @@ locks work. Do not keep one on a volume that several processes write to, nor
 on NFS. A reader of a database can meet it half written: let the writer
 publish a finished copy, written beside the old one and renamed over it.
 
+### When a request fails half way
+
+The `detail` of an error of the API says what was made all the same:
+
+*   `made: false`, from `POST /api/v1/galaxies/{galaxy}/volumes`: the volume
+    was not made. What was made of it is removed, and then its name is free.
+    An error of a Hub or a database that stopped, without this, leaves it
+    open: look for the volume before you ask again.
+*   `quota_made: true`, from `PATCH .../volumes/{volume}` with a quota and
+    `shared_writers`: the quota is stored, and the writers are as they were,
+    or, when the database did not answer, nobody knows. Read the volume again:
+    it has a new revision.
+
 ### Deleting and restoring
 
 A volume that a space mounts is not deleted; unmount it first. A deleted
@@ -527,6 +540,8 @@ Those of its volumes are `volume.created`, `volume.create_failed`,
 `volume.resized`, `volume.mounted`, `volume.unmounted`, `volume.over_quota`,
 `volume.deleted`, `volume.restored`, `volume.removed` and, for one whose
 removal waits for more than a day, `volume.removal_delayed`.
+In the events of the space, `volume` and `path` of a mount are shown only to
+who holds `space.settings.read` there.
 When the reason names a directory of the host, only accounts with
 `server.status.read` see it.
 `galaxy.deleted` is in the event log of the server only, because the galaxy is

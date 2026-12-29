@@ -1,8 +1,9 @@
 //! A space's instance logs and its events, read or followed.
 
 use super::follow;
+use super::route_table::check::space_holding;
 use super::sse::{self, Sender};
-use super::{ApiResult, Caller, Query, invalid, not_found, ok, user_name};
+use super::{Again, ApiResult, Caller, Query, invalid, not_found, ok, user_name};
 use crate::state::{App, now_ms};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -10,12 +11,14 @@ use axum::response::Response;
 use openseat_exec::InstanceRef;
 use openseat_exec::logs::{instance_log, tail_start};
 use openseat_store::repo::SpaceRepo;
+use openseat_types::ErrorCode;
 use openseat_types::api::logs::{
     EventsQuery, HubEvent, HubEventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent,
 };
 use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, InstanceId, SpaceId, UserId};
+use openseat_types::permissions::Perm;
 use openseat_types::shared::files;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -228,6 +231,34 @@ impl EventView {
     }
 }
 
+/// Leaves out of an event of a volume which one it is and where the space has
+/// it: only who reads the settings of the space sees them, as on its page.
+fn without_volume(event: &mut Event) {
+    if let Some(detail) = event
+        .detail
+        .as_object_mut()
+        .filter(|_| of_a_volume(&event.kind))
+    {
+        detail.remove("volume");
+        detail.remove("path");
+    }
+}
+
+fn of_a_volume(kind: &str) -> bool {
+    kind.starts_with("volume.")
+}
+
+/// Whether the caller of a stream reads the settings of the space now, or
+/// `None` when that cannot be read.
+async fn reads_settings_now(app: &App, again: &Again, space: SpaceId) -> Option<bool> {
+    let p = again.run(app).await.ok()?;
+    match space_holding(app, &p, space, Perm::SpaceSettingsRead, "space").await {
+        Ok(_) => Some(true),
+        Err(e) if e.0.code == ErrorCode::StorageDatabaseUnavailable => None,
+        Err(_) => Some(false),
+    }
+}
+
 /// A detail with every member whose value is a client address (an IP
 /// address, with or without a port) taken out: the address a request came
 /// from stays in the database, whatever name a kind of event gave it.
@@ -364,7 +395,11 @@ pub async fn events(
             None
         };
         let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
+        let settings = caller.holds_in(&app, &granted, Perm::SpaceSettingsRead);
+        for mut row in rows {
+            if !settings {
+                without_volume(&mut row);
+            }
             items.push(view.out(&app, row).await);
         }
         return Ok(ok(&Page { items, next }));
@@ -374,6 +409,7 @@ pub async fn events(
         Some(id) => Some(parse(id)?),
         None => None,
     };
+    let again = caller.again_later();
     let streaming = Arc::clone(&app);
     follow::stream(
         &streaming,
@@ -390,8 +426,21 @@ pub async fn events(
                     return;
                 };
                 let full = rows.len() == MAX_LIMIT as usize;
-                for row in rows {
+                // Asked again for each: a stream stays open for long.
+                let settings = if rows.iter().any(|row| of_a_volume(&row.kind)) {
+                    match reads_settings_now(&app, &again, space).await {
+                        Some(reads) => reads,
+                        // The client connects again.
+                        None => return,
+                    }
+                } else {
+                    false
+                };
+                for mut row in rows {
                     after = Some(row.id);
+                    if !settings {
+                        without_volume(&mut row);
+                    }
                     let event = view.out(&app, row).await;
                     if !sender.send(&event.to_frame()).await {
                         return;

@@ -155,11 +155,16 @@ pub const VOLUME: Route = Route::new(Method::Get, "/api/v1/galaxies/{galaxy}/vol
 /// [`CreateVolume`]; answers `201` with [`Volume`] when its storage is made.
 /// Until then the volume is listed as `creating`. When the storage cannot be
 /// made, the answer has the reason, and so has the galaxy's event
-/// `volume.create_failed`; the volume goes away.
+/// `volume.create_failed`; the volume goes away. The `detail` of the error
+/// then has `made: false`. Without it nobody knows: look for the volume
+/// before you ask again.
 pub const CREATE_VOLUME: Route = Route::new(Method::Post, "/api/v1/galaxies/{galaxy}/volumes");
 
 /// `PATCH /galaxies/{galaxy}/volumes/{volume}`. `galaxy.volumes.manage`. Takes
-/// `If-Match`. Body [`UpdateVolume`]; answers `200` with [`Volume`].
+/// `If-Match`. Body [`UpdateVolume`]; answers `200` with [`Volume`]. The
+/// quota is stored before the writers are changed. When the writers are
+/// refused after it, the `detail` of the error has `quota_made: true`: the
+/// new quota stays, and the volume has a new revision.
 pub const UPDATE_VOLUME: Route =
     Route::new(Method::Patch, "/api/v1/galaxies/{galaxy}/volumes/{volume}").with_if_match();
 

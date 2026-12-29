@@ -7,17 +7,19 @@ mod common;
 mod galaxy_world;
 
 use galaxy_world::{ANALYTICS, Answer, Hub, MINUTE, world_on, world_with};
+use http_body_util::BodyExt;
 use openseat_dispatch::{Clock, SystemClock};
 use openseat_exec::backend::VolumeSupport;
 use openseat_exec::fake::FakeBackend;
 use openseat_exec::set::KindBackend;
 use openseat_hub::startup;
+use openseat_store::conformance;
 use openseat_store::model::{
     ClaimReason, Claimed, EndedWhy, HostMark, JoinRule, NewMember, NodeId, PlaceClaim, PlaceLimits,
     Principal as Member, Release, Space,
 };
 use openseat_store::repo::{
-    BackendRepo, GalaxyRepo, MemberRepo, PlacementRepo, SpaceRepo, VolumeRepo,
+    BackendRepo, DeploymentRepo, GalaxyRepo, MemberRepo, PlacementRepo, SpaceRepo, VolumeRepo,
 };
 use openseat_types::id::GalaxyId;
 use openseat_types::{Error, ErrorCode};
@@ -25,6 +27,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tower::ServiceExt;
 
 const VOLUMES: &str = "/api/v1/galaxies/analytics/volumes";
 const SHARED: &str = "/api/v1/galaxies/analytics/volumes/shared";
@@ -1272,5 +1275,155 @@ async fn a_start_that_fails_after_its_join_leaves_what_ran_before() {
             Some(EndedWhy::StoppedRunning),
             "{refused}"
         );
+    }
+}
+
+/// The events of the space that this token reads, by kind.
+async fn detail_of(hub: &Hub, token: &str, kind: &str) -> Value {
+    let path = "/api/v1/spaces/board/events";
+    let read = hub.send(token, "GET", path, None, None).await;
+    assert_eq!(read.outcome(), (200, None), "{}", read.json());
+    let read = read.json();
+    let mut of = read["items"].as_array().unwrap().iter();
+    let found = of.find(|event| event["kind"] == kind);
+    found.unwrap_or_else(|| panic!("no {kind}: {read}"))["detail"].clone()
+}
+
+/// A space role with these permissions, made by the administrator.
+async fn space_role(hub: &Hub, name: &str, permissions: &[&str]) {
+    let role = json!({"kind": "space", "name": name, "permissions": permissions});
+    let made = hub.post("adm", "/api/v1/roles", role).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+}
+
+async fn rules_of_board(hub: &Hub, rules: Value) {
+    let revision = space(hub, "board").await.revision;
+    let list = json!({"visibility": "private", "rules": rules});
+    let path = "/api/v1/spaces/board/access";
+    let done = hub.change("gown", "PUT", path, revision, Some(list)).await;
+    assert!(done.status.is_success(), "{}", done.message());
+}
+
+/// Who reads the log of a space and not its settings learns that a volume
+/// was mounted, and neither which nor where; so does a token that covers no
+/// more, and a stream that is open when the permission goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_events_of_a_space_name_its_volumes_to_who_reads_its_settings() {
+    let mut hub = world().await;
+    let done = mount(&hub, "gown", "shared", "board", true).await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    let logs = ["space.open", "space.logs.read"];
+    let more = ["space.open", "space.logs.read", "space.settings.read"];
+    space_role(&hub, "log-reader", &logs).await;
+    space_role(&hub, "reader", &more).await;
+    hub.account("logger", "publisher").await;
+    hub.account("seer", "publisher").await;
+    let rule =
+        |who: &str, role: &str| json!({"principal_kind": "user", "principal": who, "role": role});
+    let rules = json!([rule("logger", "log-reader"), rule("seer", "reader")]);
+    rules_of_board(&hub, rules).await;
+    let label = json!({"label": "narrow", "scopes": logs});
+    let narrow = hub.post("seer", "/api/v1/tokens", label).await;
+    assert_eq!(narrow.outcome(), (201, None), "{}", narrow.json());
+    let narrow = narrow.json()["value"].as_str().unwrap().to_owned();
+
+    for (who, token) in [("logger", hub.token("logger")), ("narrow", &narrow)] {
+        let detail = detail_of(&hub, token, "volume.mounted").await;
+        assert_eq!(detail["read_only"], true, "{who}: {detail}");
+        assert_eq!(detail["space"], "board", "{who}: {detail}");
+        for hidden in ["volume", "path"] {
+            assert!(detail.get(hidden).is_none(), "{who}: {detail}");
+        }
+    }
+    for who in ["seer", "gown"] {
+        let detail = detail_of(&hub, hub.token(who), "volume.mounted").await;
+        assert_eq!(detail["volume"]["name"], "shared", "{who}: {detail}");
+        assert_eq!(detail["path"], "/mnt/shared", "{who}: {detail}");
+    }
+
+    // The stream of who may read the settings when it is opened.
+    let request = axum::http::Request::builder()
+        .uri("/api/v1/spaces/board/events?follow=true")
+        .header("authorization", format!("Bearer {}", hub.token("seer")))
+        .extension(openseat_hub::api::Ctx {
+            request_id: "test-request".to_owned(),
+            client: galaxy_world::HERE,
+            https: false,
+        })
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let stream = hub.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(stream.status(), 200);
+    let mut stream = stream.into_body();
+    let mut read_until = async |what: &str| {
+        let mut read = String::new();
+        let reading = async {
+            // Up to the end of the event.
+            while !read
+                .split_once(what)
+                .is_some_and(|(_, rest)| rest.contains("\n\n"))
+            {
+                let frame = stream.frame().await.expect("the stream goes on");
+                let data = frame.unwrap().into_data().unwrap();
+                read.push_str(&String::from_utf8_lossy(&data));
+            }
+        };
+        let read_in_time = tokio::time::timeout(Duration::from_secs(20), reading).await;
+        assert!(read_in_time.is_ok(), "no {what}: {read}");
+        read
+    };
+    let before = read_until("volume.mounted").await;
+    assert!(before.contains("/mnt/shared"), "{before}");
+    let rules = json!([rule("logger", "log-reader"), rule("seer", "log-reader")]);
+    rules_of_board(&hub, rules).await;
+    let done = unmount(&hub, "gown", "shared", "board").await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    let after = read_until("volume.unmounted").await;
+    let after = &after[after.find("volume.unmounted").unwrap()..];
+    assert!(!after.contains("shared"), "{after}");
+}
+
+/// A space with volumes does not move. Who asks for it is told how many it
+/// mounts, and which only where they read its settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_move_names_the_volumes_to_who_reads_the_settings() {
+    let (fake, other) = (FakeBackend::new(), FakeBackend::new());
+    let given: Vec<(String, Arc<dyn KindBackend>)> = vec![
+        ("testing".to_owned(), Arc::new(fake)),
+        ("other".to_owned(), Arc::new(other)),
+    ];
+    let extra = format!("[[backends]]\nname = \"other\"\nkind = \"test\"\n{MEASURED}");
+    let clock = Arc::new(SystemClock::new());
+    let mut hub = world_on(Hub::start_on(&extra, given, clock).await).await;
+    as_process(&hub).await;
+    placed_space(&hub, "board").await;
+    volume(&hub, "shared").await;
+    let done = mount(&hub, "gown", "shared", "board", true).await;
+    assert_eq!(done.outcome(), (200, None), "{}", done.json());
+    let store = &hub.app.store;
+    let board = space(&hub, "board").await;
+    let bundle = conformance::bundle(&board, "a-hash");
+    store.insert_bundle(&bundle).await.unwrap();
+    let version = store.insert_version(&conformance::version(&bundle)).await;
+    let version = version.unwrap().id;
+    openseat_store::testing_galaxies::write_running(store, board.id, version)
+        .await
+        .unwrap();
+    space_role(&hub, "deployer", &["space.open", "space.deploy"]).await;
+    let role = json!({"kind": "server", "name": "rebuilder", "reach": "deployer",
+        "permissions": ["server.rebuilds.manage"]});
+    let made = hub.post("adm", "/api/v1/roles", role).await;
+    assert_eq!(made.outcome(), (201, None), "{}", made.json());
+    hub.account("mover", "rebuilder").await;
+    let rule = json!({"principal_kind": "user", "principal": "mover", "role": "deployer"});
+    rules_of_board(&hub, json!([rule])).await;
+    for (who, names) in [("mover", false), ("adm", true)] {
+        let body = json!({"spaces": ["board"], "to_backend": "other"});
+        let refused = hub.post(who, "/api/v1/admin/rebuilds", body).await;
+        let said = refused.json().to_string();
+        let want = (409, Some("volume.backend_mismatch"));
+        assert_eq!(refused.outcome(), want, "{who}: {said}");
+        assert!(said.contains("mounts 1 volume, which"), "{who}: {said}");
+        assert_eq!(said.contains("`shared`"), names, "{who}: {said}");
     }
 }

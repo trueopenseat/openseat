@@ -894,7 +894,9 @@ pub fn visible(text: &str) -> String {
     out
 }
 
-/// The error of a handler. Its detail says what was made all the same.
+/// The error of a handler. Its detail says what was made all the same. It can
+/// also hold notes of the host and names that the person may not see: filter
+/// it before it is shown or logged.
 fn error_of(error: super::ApiError) -> Error {
     let body = *error.0;
     let mut error = Error::new(body.code, body.message);
@@ -1949,9 +1951,16 @@ pub fn failure(row: &Row) -> Option<(String, Option<u32>, Option<u32>)> {
 pub fn to_api(row: &Row, now: i64) -> Result<Review, Error> {
     let stored = stored_of(row)?;
     // A review of an account or a group names no space: its row holds the
-    // object's name, and the nil id of no space.
+    // object's name, and in the place of the space's id what kind it is.
+    // That stays when the changes are emptied.
     let object = stored.first().and_then(Stored::object);
-    let space = if object.is_some() {
+    let object = object.or_else(|| {
+        kind_in(row.space_id).map(|kind| ReviewObject {
+            kind,
+            name: row.space_name.clone(),
+        })
+    });
+    let space = if object.is_some() || names_no_space(row) {
         None
     } else {
         Some(row.space_name.parse::<SpaceName>().map_err(|_| {
@@ -2541,14 +2550,49 @@ pub async fn create(
     keep(&app, &caller, sent, id, of, &stored).await
 }
 
-/// The nil id, in the row of a review that is of no space.
-pub fn no_space() -> openseat_types::id::SpaceId {
-    "00000000-0000-0000-0000-000000000000"
-        .parse()
-        .expect("the nil id is an id")
+/// The begin of the ids in the rows of reviews that are of no space. No
+/// space has such an id: a space's begins with the time.
+const NO_SPACE: &str = "00000000-0000-0000-0000-0000000000";
+
+/// The kinds of objects, each with its number in the row of a review of one.
+/// The numbers are stored: none changes its meaning.
+const KINDS: [(ObjectKind, u8); 8] = [
+    (ObjectKind::User, 1),
+    (ObjectKind::Group, 2),
+    (ObjectKind::Integration, 3),
+    (ObjectKind::Backend, 4),
+    (ObjectKind::Node, 5),
+    (ObjectKind::Role, 6),
+    (ObjectKind::Galaxy, 7),
+    (ObjectKind::Volume, 8),
+];
+
+/// What the row of a review of no space has for the space's id: the nil id
+/// with the number of the kind of its object, which is there after the
+/// changes were emptied. Older releases stored the nil id.
+fn no_space(stored: &Stored) -> openseat_types::id::SpaceId {
+    let of = stored.object().map(|object| object.kind);
+    let number = KINDS.iter().find(|(kind, _)| Some(*kind) == of);
+    let number = number.map_or(0, |(_, number)| *number);
+    let id = format!("{NO_SPACE}{number:02x}");
+    id.parse().expect("the nil id with a number is an id")
 }
 
-/// Keeps the review of a space, or of an object of the Hub with the nil id,
+/// Whether the review is of an object of the Hub and not of a space.
+pub fn names_no_space(row: &Row) -> bool {
+    row.space_id.to_string().starts_with(NO_SPACE)
+}
+
+/// The kind of object that an id of [`no_space`] stands for; none for the nil
+/// id, or for a number of a newer release.
+fn kind_in(id: openseat_types::id::SpaceId) -> Option<ObjectKind> {
+    let id = id.to_string();
+    let number = u8::from_str_radix(id.strip_prefix(NO_SPACE)?, 16).ok()?;
+    let found = KINDS.iter().find(|(_, of)| *of == number);
+    found.map(|(kind, _)| *kind)
+}
+
+/// Keeps the review of a space, or of an object of the Hub ([`no_space`]),
 /// and answers it. `sent` is the session, the connection and where the
 /// browser goes back to.
 async fn keep(
@@ -2843,7 +2887,6 @@ async fn create_admin(
         )
         .into());
     }
-    let no_space = no_space();
     let sent = (session, transport, body.return_to.clone());
     match need_of(&body.changes[0]) {
         ChangeNeed::Server(perm) => require_server(&caller.p.subject(), perm)?,
@@ -2858,7 +2901,7 @@ async fn create_admin(
                 galaxies::prepare(app, caller, change).await?
             };
             let id = app.auth.new_review_id()?;
-            let of = (no_space, name, revision);
+            let of = (no_space(&stored), name, revision);
             return keep(app, caller, sent, id, of, &[stored]).await;
         }
         ChangeNeed::Space(_) | ChangeNeed::Owner(_) => {}
@@ -3391,7 +3434,8 @@ async fn create_admin(
     };
     // Every one is strong: an account that cannot prove is told now, with
     // the command that makes the change.
-    keep(app, caller, sent, id, (no_space, name, revision), &[stored]).await
+    let of = (no_space(&stored), name, revision);
+    keep(app, caller, sent, id, of, &[stored]).await
 }
 
 /// The role the review noted, if its name still stands for it: the same key
@@ -6759,6 +6803,33 @@ mod tests {
         assert_eq!(strength_of(&[user]), Strength::Strong);
     }
 
+    #[test]
+    fn the_id_of_no_space_says_the_kind_and_the_numbers_stay() {
+        // Exhaustive, so that a new kind gets a number.
+        let number = |kind| match kind {
+            ObjectKind::User => 1,
+            ObjectKind::Group => 2,
+            ObjectKind::Integration => 3,
+            ObjectKind::Backend => 4,
+            ObjectKind::Node => 5,
+            ObjectKind::Role => 6,
+            ObjectKind::Galaxy => 7,
+            ObjectKind::Volume => 8,
+        };
+        for (kind, stored) in KINDS {
+            assert_eq!(stored, number(kind), "{kind:?}");
+            let id = format!("00000000-0000-0000-0000-{stored:012}");
+            assert_eq!(kind_in(id.parse().unwrap()), Some(kind));
+        }
+        for other in [
+            "00000000-0000-0000-0000-000000000000",
+            "00000000-0000-0000-0000-0000000000ff",
+        ] {
+            assert_eq!(kind_in(other.parse().unwrap()), None);
+        }
+        assert_eq!(kind_in(openseat_types::id::SpaceId::new()), None);
+    }
+
     fn github_facts() -> IntegrationFacts {
         IntegrationFacts {
             name: "github".into(),
@@ -7292,6 +7363,12 @@ mod tests {
         }
         let refused = failed(ErrorCode::AuthForbidden).outcome();
         assert_eq!(refused, "auth.forbidden 1/2");
+
+        // A quota that is stored, and writers of which nobody knows.
+        let mut lost = Error::new(ErrorCode::StorageDatabaseUnavailable, "it stopped");
+        lost.detail = Some(serde_json::json!({ "quota_made": true }));
+        let lost = admin_failure(lost, vec!["The volume changes.".into()]);
+        assert_eq!(lost.outcome(), "storage.database_unavailable 1+/2");
     }
 
     #[test]

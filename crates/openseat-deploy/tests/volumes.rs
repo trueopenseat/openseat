@@ -28,6 +28,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{ChangeId, GalaxyId, InstanceId, SpaceId, UserId, VersionId, VolumeId};
 use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits};
 use openseat_types::spec::RunEnd;
+use serde_json::json;
 use std::time::Duration;
 
 const MIB: u64 = 1 << 20;
@@ -1269,7 +1270,11 @@ async fn a_space_with_mounts_does_not_change_its_backend() {
         .unwrap()
         .expect("a refusal");
     assert_eq!(refusal.code, ErrorCode::VolumeBackendMismatch);
-    assert!(refusal.message.contains("`raw`"), "{}", refusal.message);
+    // It is stored with the rebuild and with the deployment, whose readers
+    // may not read the settings of the space.
+    let said = format!("{refusal:?}");
+    assert!(said.contains("mounts 1 volume, which"), "{said}");
+    assert!(!said.contains("raw"), "{said}");
 
     // The mount may come between the request and the move. Once the move is
     // under way the store refuses it, so the look right before the first
@@ -3550,4 +3555,51 @@ async fn a_change_made_in_part_says_so() {
         done.await.unwrap();
     }
     assert_eq!(row(&hub, raw.id).await.unwrap().quota_bytes, 20 << 20);
+}
+
+/// A creation that failed says that nothing was made beside what its error
+/// says already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_creation_keeps_the_detail_of_its_error() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    for (own, want) in [
+        (
+            json!({ "place": "the pool" }),
+            json!({ "place": "the pool", "made": false }),
+        ),
+        // One that can hold no more is as it was.
+        (json!("full"), json!("full")),
+    ] {
+        let error = Error::new(ErrorCode::StorageNoSpace, "it cannot").with_detail(own);
+        hub.fake.set_volume_error("create_volume", Some(error));
+        let new = new_volume(galaxy, "raw");
+        let failed = hub.deployer.create_volume(new, hub.user).await.unwrap_err();
+        assert_eq!(failed.detail, Some(want), "{failed:?}");
+        hub.until("the name to be free", || async {
+            hub.deployer.tick_volumes().await;
+            hub.store.volumes_of(galaxy).await.unwrap().is_empty()
+        })
+        .await;
+    }
+}
+
+/// The quota is stored and not yet in force, and then the writers are
+/// refused: the error says both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_made_in_part_says_that_its_quota_is_not_in_force() {
+    let (hub, _, galaxy) = hub_with(config()).await;
+    let raw = volume(&hub, galaxy, "raw").await;
+    let error = Error::new(ErrorCode::InstanceLost, "no answer");
+    hub.fake.set_volume_error("resize_volume", Some(error));
+    hub.store.arm_conflict("set_shared_writers", 1);
+    let both = VolumeChange {
+        quota: Some(20 << 20),
+        shared_writers: Some(true),
+    };
+    let resized = hub
+        .deployer
+        .resize_volume(raw.id, raw.revision, both, hub.user);
+    let said = resized.await.unwrap_err().message;
+    assert!(said.contains("and not the writers"), "{said}");
+    assert!(said.contains("not in force yet"), "{said}");
 }

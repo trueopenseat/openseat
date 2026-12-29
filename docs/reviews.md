@@ -250,7 +250,8 @@ the spaces that the person can open, and says how many others there are.
 The kinds above for users, groups and roles (dashboard piece D4a) are the only
 change of their review, and the review **names no space**: `POST /reviews`
 carries no `space`, and the review reads back with `object` (`{kind, name}`)
-in place of `space`; `kind` is `user`, `group` or `role`. They are prepared by
+in place of `space`, also after it ended (one that ended in an older release
+may have neither); `kind` is `user`, `group` or `role`. They are prepared by
 a person who holds the permission of the change and whose session signed in
 afresh within 15 minutes (else `auth.fresh_signin_required`, as for the reads
 of an administrator); a person without the permission gets `auth.forbidden`.

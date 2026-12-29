@@ -212,6 +212,23 @@ impl World {
             .unwrap()
     }
 
+    /// The review as the dashboard reads it.
+    fn read(&self, id: &str) -> Value {
+        let path = format!("/api/v1/reviews/{id}");
+        let reply = call(&self.hub, "GET", &path, &self.token, None);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()
+    }
+
+    /// A review whose changes are gone still says what it was of.
+    fn still_of(&self, id: &str, state: &str, kind: &str, name: &str) {
+        assert_eq!(self.row(id).changes, "[]");
+        let review = self.read(id);
+        assert_eq!(review["state"], state, "{review}");
+        assert_eq!(review["object"], json!({ "kind": kind, "name": name }));
+        assert!(review.get("space").is_none(), "{review}");
+    }
+
     fn admin_api(&self, method: &str, path: &str, body: Option<&str>) -> Reply {
         self.hub.api(method, path, Some(&self.hub.admin), body)
     }
@@ -1409,6 +1426,103 @@ fn the_words_of_an_integration_make_free_text_visible() {
 }
 
 #[test]
+fn a_review_of_the_administration_that_ended_says_what_it_was_of() {
+    let w = world();
+    let backend = w.admin_api("GET", "/api/v1/admin/backends", None).json()[0]["name"].clone();
+    let backend = backend.as_str().unwrap();
+    // `dora.k` is no name that a space can have, and `staff` is one.
+    for (change, status, kind, name) in [
+        (
+            json!({"kind": "user_create", "name": "dora.k", "role": "viewer"}),
+            200,
+            "user",
+            "dora.k",
+        ),
+        (
+            json!({"kind": "group_create", "name": "staff", "members": ["dora.k"]}),
+            303,
+            "group",
+            "staff",
+        ),
+        (
+            json!({"kind": "integration_create", "integration": corp_git("corp-git")}),
+            303,
+            "integration",
+            "corp-git",
+        ),
+        (
+            json!({"kind": "backend_state", "name": backend, "state": "stopped"}),
+            303,
+            "backend",
+            backend,
+        ),
+        (
+            json!({"kind": "role_create", "role": {"kind": "space", "name": "deployer",
+                "description": "Deploys.", "permissions": DEPLOYER}}),
+            303,
+            "role",
+            "deployer",
+        ),
+    ] {
+        let id = w.prepared(change);
+        let done = w.agree(&id, name);
+        assert_eq!(done.status, status, "{kind}: {}", done.text());
+        w.still_of(&id, "done", kind, name);
+    }
+
+    // One that failed.
+    let id = w.prepared(json!({"kind": "group_delete", "name": "staff"}));
+    let gone = w.prepared(json!({"kind": "group_delete", "name": "staff"}));
+    assert_eq!(w.agree(&gone, "staff").status, 303);
+    assert_eq!(w.agree(&id, "staff").status, 409);
+    w.still_of(&id, "failed", "group", "staff");
+
+    // One that a Hub stopped in the middle of, once a Hub starts.
+    let id = w.prepared(json!({"kind": "user_disable", "name": "dora.k"}));
+    let (store, session) = (&w.hub.app.store, w.row(&id).session_id);
+    w.hub.runtime.block_on(async {
+        let used = store.use_review(&id, session, w.hub.app.now()).await;
+        assert!(used.unwrap().is_some());
+        store.empty_running_reviews().await.unwrap();
+    });
+    w.still_of(&id, "running", "user", "dora.k");
+
+    // One that ran out.
+    let id = w.prepared(json!({"kind": "user_disable", "name": "dora.k"}));
+    let mut late = w.row(&id);
+    late.id = "ran-out".to_owned();
+    late.expires_at = w.hub.app.now() - 1;
+    let mut old = w.row(&id);
+    w.hub.runtime.block_on(async {
+        let now = w.hub.app.now();
+        assert!(store.insert_review(&late, 99, now).await.unwrap());
+        store.empty_expired_reviews(now).await.unwrap();
+    });
+    w.still_of("ran-out", "expired", "user", "dora.k");
+
+    // One of an older release, whose row does not say the kind.
+    old.space_id = "00000000-0000-0000-0000-000000000000".parse().unwrap();
+    old.changes = "[]".to_owned();
+    old.used_at = Some(old.created_at);
+    old.outcome = Some("done".to_owned());
+    for (n, name) in ["dora.k", "staff"].into_iter().enumerate() {
+        old.id = format!("old-{n}");
+        name.clone_into(&mut old.space_name);
+        let inserted = store.insert_review(&old, 99, w.hub.app.now());
+        assert!(w.hub.runtime.block_on(inserted).unwrap());
+        let review = w.read(&old.id);
+        assert_eq!(review["state"], "done", "{review}");
+        assert!(review.get("space").is_none(), "{review}");
+        assert!(review.get("object").is_none(), "{review}");
+        let page = w.page(&old.id).text();
+        assert!(
+            page.contains("A one-time password, if it made one"),
+            "{page}"
+        );
+    }
+}
+
+#[test]
 fn a_review_that_expires_keeps_no_sealed_secret() {
     let w = world();
     w.make_integration("corp-git");
@@ -1694,6 +1808,7 @@ fn a_node_is_drained_by_a_review_that_says_what_draining_does() {
     assert!(node["drained_at"].is_string(), "{node}");
     assert!(node["drain_deadline"].is_string(), "{node}");
     assert_eq!(w.events_of("node.draining").len(), 1);
+    w.still_of(&id, "done", "node", "node-b");
     // The review is used up.
     assert_eq!(w.agree(&id, "node-b").status, 409);
 }

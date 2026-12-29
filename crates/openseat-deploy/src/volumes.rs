@@ -382,6 +382,15 @@ fn usable(volume: &Volume) -> Result<()> {
     Err(coded(code, format!("the volume `{}` {why}", volume.name)))
 }
 
+/// Adds what was made to the detail of an error, beside what is in it. A
+/// detail that is no object holds no more, and stays as it is.
+fn note_in_detail(error: &mut Error, what: &str, made: bool) {
+    let detail = error.detail.get_or_insert_with(|| json!({}));
+    if let Some(detail) = detail.as_object_mut() {
+        detail.insert(what.to_owned(), json!(made));
+    }
+}
+
 /// Refuses to restore a volume that is not deleted, or whose time is over.
 fn restorable(volume: &Volume, now: Millis) -> Result<()> {
     if volume.state != VolumeState::Deleting || volume.delete_after.is_none_or(|at| at <= now) {
@@ -776,8 +785,8 @@ impl<S: Store + 'static> Deployer<S> {
             }
             let mut failed = failed;
             // Whatever stopped it: there is no volume. `Unknown` says nothing.
-            if !matches!(left, Left::Unknown) && failed.detail.is_none() {
-                failed.detail = Some(json!({ "made": false }));
+            if !matches!(left, Left::Unknown) {
+                note_in_detail(&mut failed, "made", false);
             }
             match left {
                 Left::Removing(_) => failed.message.push_str(
@@ -1049,12 +1058,14 @@ impl<S: Store + 'static> Deployer<S> {
                         None => self.not_changed(id, e).await,
                     };
                     if quota.is_some() {
-                        self.after_resize(&now, &before, by).await;
+                        let warnings = self.after_resize(&now, &before, by).await;
                         e.message =
                             format!("the quota is changed, and not the writers: {}", e.message);
-                        let mut detail = e.detail.take().unwrap_or_else(|| json!({}));
-                        detail["quota_made"] = json!(true);
-                        e.detail = Some(detail);
+                        for warning in warnings {
+                            e.message.push_str(". Beware: ");
+                            e.message.push_str(&warning);
+                        }
+                        note_in_detail(&mut e, "quota_made", true);
                     }
                     return Err(e);
                 }

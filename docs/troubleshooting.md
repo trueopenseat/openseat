@@ -2425,7 +2425,7 @@ Spaces still mount the volume. The message names them. Unmount it in each, then 
 
 HTTP 409. Fault: caller.
 
-A volume belongs to one kind of backend, and a `podman` volume to one backend. The space runs on another one. Mount a volume that was made for the backend of the space.
+A volume belongs to one kind of backend, and a `podman` volume to one backend. The space runs on another one. Mount a volume that was made for the backend of the space. A space that mounts volumes is not moved to another backend: unmount them first. The answer says how many there are, and names them to who holds `space.settings.read` in the space.
 
 ### `volume.writer_taken`
 

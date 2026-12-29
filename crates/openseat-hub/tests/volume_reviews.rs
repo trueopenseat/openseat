@@ -173,6 +173,7 @@ async fn a_volume_is_made_changed_deleted_and_restored_by_reviews() {
     assert_eq!(status, 400, "{page}");
     assert!(page.contains("not the name of the volume"), "{page}");
     hub.agreed(&review, "shared").await;
+    hub.still_of(&review, "volume", "shared").await;
     let made = stored(&hub, "shared").await.unwrap();
     assert_eq!(made.quota_bytes, 50 * 1024 * 1024);
 
@@ -184,6 +185,7 @@ async fn a_volume_is_made_changed_deleted_and_restored_by_reviews() {
     says(&words, "SQLite");
     says(&words, "No space mounts it.");
     hub.agreed(&review, "shared").await;
+    hub.still_of(&review, "volume", "shared").await;
     let now = stored(&hub, "shared").await.unwrap();
     assert!(now.shared_writers);
     assert_eq!(now.quota_bytes, 70 * 1024 * 1024);
@@ -199,6 +201,7 @@ async fn a_volume_is_made_changed_deleted_and_restored_by_reviews() {
     says(&words, "Its files stay for 1d");
     refused_name(&hub, &review).await;
     hub.agreed(&review, "shared").await;
+    hub.still_of(&review, "volume", "shared").await;
     let gone = stored(&hub, "shared").await.unwrap();
     assert!(gone.delete_after.is_some());
 
@@ -213,6 +216,7 @@ async fn a_volume_is_made_changed_deleted_and_restored_by_reviews() {
     says(&words, "is restored with its files");
     says(&words, "Without this its files are removed after");
     hub.agreed(&review, "shared").await;
+    hub.still_of(&review, "volume", "shared").await;
     let back = stored(&hub, "shared").await.unwrap();
     assert_eq!((back.id, back.delete_after), (made.id, None));
 

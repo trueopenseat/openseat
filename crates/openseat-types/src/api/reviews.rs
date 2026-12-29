@@ -697,11 +697,13 @@ pub struct ReviewObject {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Review {
     pub id: String,
-    /// The space the review is of; absent for a review of an account or a
-    /// group, which has `object`.
+    /// The space the review is of; absent for a review of an account, a
+    /// group or another object of the Hub, which has `object`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<SpaceName>,
-    /// The account or group a review of one is of (D4a).
+    /// The account, group or other object a review of one is of (D4a), also
+    /// after the review ended. A review that ended in an older release may
+    /// have neither this nor `space`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<ReviewObject>,
     pub state: ReviewState,
