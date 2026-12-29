@@ -169,6 +169,11 @@ run([], async (browser, out, step) => {
     // An administrator who signed in long ago.
     async fresh() {
       const page = await open('admin');
+      // The roles come last: until then the list says that it is not complete.
+      await page.route((url) => url.pathname.startsWith('/api/v1/roles'), async (route) => {
+        await new Promise((done) => setTimeout(done, 700));
+        await route.continue();
+      });
       await go(page, '#/galaxies');
       out.stale_list = await view(page);
       await go(page, '#/galaxies/analytics');
