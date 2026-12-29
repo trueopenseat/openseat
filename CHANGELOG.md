@@ -49,7 +49,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
   longer changes kernel settings of the machine (it raised
   `net.unix.max_dgram_qlen`), starts none of the machine's own daemons, keeps
-  its cgroups below one of its own, and has a command `stop`.
+  its cgroups below one of its own, and has a command `stop`. That cgroup is
+  below the nearest one without processes: in a container and in a session it
+  was below one with processes, where the kernel lets no systemd start.
 
 ### Uploaded Rust programs
 
