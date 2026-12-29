@@ -248,6 +248,11 @@ pub struct Space {
     /// `space.settings.read`; absent for a personal space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounts: Option<Vec<super::galaxies::SpaceMount>>,
+    /// The caller's permissions in the galaxy that owns the space, sorted.
+    /// Only in the answer of `GET /spaces/{name}`, and only for who may open
+    /// the galaxy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub my_galaxy_permissions: Vec<String>,
     /// The caller's permissions in this space, sorted. Only in the answer of
     /// `GET /spaces/{name}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -719,6 +724,7 @@ mod tests {
             container_uid: None,
             note: None,
             mounts: None,
+            my_galaxy_permissions: Vec::new(),
             my_permissions: Vec::new(),
             nodes: Vec::new(),
         }

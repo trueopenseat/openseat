@@ -236,6 +236,7 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | POST | `/api/v1/galaxies/{galaxy}/spaces/{space}/adopt` |  |
 | PUT | `/api/v1/galaxies/{galaxy}/spaces/{space}/offer` |  |
 | DELETE | `/api/v1/galaxies/{galaxy}/spaces/{space}/offer` |  |
+| GET | `/api/v1/galaxies/{galaxy}/offers` |  |
 | GET | `/api/v1/galaxies/{galaxy}/volumes` |  |
 | GET | `/api/v1/galaxies/{galaxy}/volumes/{volume}` |  |
 | POST | `/api/v1/galaxies/{galaxy}/volumes` |  |

@@ -259,6 +259,8 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 nav > .seg { margin: 8px 0 12px; display: inline-flex; }
 #tab > h2:first-child { margin: 0 0 6px; }
 .scroll table { min-width: 36rem; }
+td details { margin: 4px 0 0; padding: 0; border: 0; background: none; }
+td:last-child code { overflow-wrap: anywhere; }
 @media (max-width: 820px) {
   .scroll.stack table { min-width: 0; }
   .stack, .stack tbody { display: block; }
@@ -272,6 +274,12 @@ nav > .seg { margin: 8px 0 12px; display: inline-flex; }
   .stack .actions { margin-top: 6px; }
 }
 @media (max-width: 480px) { .side a.n[aria-current] span { display: none; } }
+/* An administrator has more links than a narrow bar holds: they go below it. */
+@media (max-width: 820px) {
+  .side:has(.label) { position: static; flex-wrap: wrap; overflow: visible; }
+  .side:has(.label) > nav { order: 1; flex: 0 1 100%; flex-wrap: wrap; }
+  .side:has(.label) .me { margin-left: auto; }
+}
 td, th { min-width: auto; }
 .seg, nav > .seg { overflow-x: auto; max-width: 100%; }
 .seg > *, .seg a, .seg button, .seg label, .seg li { flex: none; }

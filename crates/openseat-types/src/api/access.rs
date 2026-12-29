@@ -40,6 +40,57 @@ pub struct PrincipalRef {
     pub principal: String,
 }
 
+/// One reason why somebody may use a space, with the space role it gives. What
+/// an account holds is also limited by its server role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum AccessSource {
+    /// A rule of the space's own list.
+    Rule {
+        principal_kind: PrincipalKind,
+        principal: String,
+        space_role: String,
+        /// The account is disabled, so the rule gives nothing now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disabled: bool,
+    },
+    /// A rule that counts only while its principal is a member of the galaxy.
+    BoundRule {
+        principal_kind: PrincipalKind,
+        principal: String,
+        space_role: String,
+        /// It is no member now, so the rule gives nothing until it returns.
+        /// Said only to who may open the galaxy.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        asleep: bool,
+        /// The account is disabled, so the rule gives nothing now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disabled: bool,
+    },
+    /// A role in the galaxy, and how many accounts hold it by themselves.
+    /// One that is disabled is not counted.
+    GalaxyRole {
+        galaxy_role: String,
+        holders: u64,
+        space_role: String,
+    },
+    /// A group that is a member of the galaxy.
+    Group {
+        group: String,
+        galaxy_role: String,
+        space_role: String,
+    },
+    /// The visibility: every account of the Hub has the role. Of a public
+    /// space, who is not signed in can only open it and has no role.
+    Visibility {
+        visibility: Visibility,
+        space_role: String,
+    },
+    /// One that a newer Hub tells of.
+    #[serde(other)]
+    Unknown,
+}
+
 /// A space's access. The space's owner has the role `owner` without a rule
 /// and is not listed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +105,11 @@ pub struct Access {
     /// The server roles whose every-space role reaches this space.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub every_space_roles: Vec<String>,
+    /// Why each may use the space: the rules, the members of the galaxy that
+    /// owns it, for who may open that galaxy, and the visibility. Not the
+    /// owner of a personal space, nor `every_space_roles`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<AccessSource>,
     /// The revision of the space, which changes with its access.
     pub revision: i64,
 }
@@ -108,6 +164,7 @@ mod tests {
                 rules: rules(),
                 galaxy_bound: Vec::new(),
                 every_space_roles: Vec::new(),
+                sources: Vec::new(),
                 revision: 7,
             },
             json!({"visibility": "private", "rules": rules_json(), "revision": 7}),
@@ -142,6 +199,7 @@ mod tests {
                 rules: Vec::new(),
                 galaxy_bound: vec![bound],
                 every_space_roles: Vec::new(),
+                sources: Vec::new(),
                 revision: 7,
             },
             json!({"visibility": "private", "rules": [], "revision": 7, "galaxy_bound": [
@@ -162,6 +220,45 @@ mod tests {
             ]}),
         );
         refuses_unknown::<PrincipalRef>(json!({"principal_kind": "user", "principal": "bob"}));
+    }
+
+    #[test]
+    fn the_sources_say_why_and_a_newer_one_is_read_as_unknown() {
+        let source = |json: serde_json::Value| serde_json::from_value::<AccessSource>(json);
+        let bound = |asleep| AccessSource::BoundRule {
+            principal_kind: PrincipalKind::User,
+            principal: "bob".into(),
+            space_role: "collaborator".into(),
+            asleep,
+            disabled: false,
+        };
+        let json = json!({"source": "bound_rule", "principal_kind": "user", "principal": "bob",
+            "space_role": "collaborator"});
+        round_trip(&bound(false), json.clone());
+        let mut asleep = json;
+        asleep["asleep"] = json!(true);
+        round_trip(&bound(true), asleep);
+        round_trip(
+            &AccessSource::Rule {
+                principal_kind: PrincipalKind::User,
+                principal: "bob".into(),
+                space_role: "viewer".into(),
+                disabled: true,
+            },
+            json!({"source": "rule", "principal_kind": "user", "principal": "bob",
+                "space_role": "viewer", "disabled": true}),
+        );
+        round_trip(
+            &AccessSource::GalaxyRole {
+                galaxy_role: "admin".into(),
+                holders: 3,
+                space_role: "owner".into(),
+            },
+            json!({"source": "galaxy_role", "galaxy_role": "admin", "holders": 3,
+                "space_role": "owner"}),
+        );
+        let newer = source(json!({"source": "planet", "space_role": "viewer"}));
+        assert_eq!(newer.unwrap(), AccessSource::Unknown);
     }
 
     #[test]
@@ -196,6 +293,7 @@ mod tests {
             rules: Vec::new(),
             galaxy_bound: Vec::new(),
             every_space_roles: vec!["admin".into()],
+            sources: Vec::new(),
             revision: 1,
         };
         let value = serde_json::to_value(&access).unwrap();

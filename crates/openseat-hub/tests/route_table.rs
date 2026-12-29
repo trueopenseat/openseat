@@ -722,6 +722,7 @@ const GALAXY_READ_ROUTES: &[Route] = &[
     galaxies::MEMBERS,
     galaxies::EVENTS,
     galaxies::SPACES,
+    galaxies::SPACE_OFFERS,
     galaxies::VOLUMES,
     galaxies::VOLUME,
 ];

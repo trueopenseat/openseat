@@ -42,6 +42,11 @@ Parameters part with the variants only: the declared parameters need
 `space.settings.read`, as the Schedule does. Where the API refuses a part all the
 same, the part shows the refusal's message.
 
+Overview also says who owns the space. For a space of a galaxy that is the
+galaxy, with a link for a person who may open it, and the volumes that the
+space uses: each with the path inside the space, and whether the space writes
+to it or only reads it. The volumes need `space.settings.read`.
+
 ### Logs
 
 The Logs part follows the log of the space. It opens on **All instances**,
@@ -207,8 +212,7 @@ admit the person) and the version that serves already; the dashboard shows the
 code and message. The Hub makes the rollback as a change of the space, which
 the review's outcome says is begun, not made: its end is on the Deployments
 part. It is refused with `review.object_changed` when another change of the
-space is not over. The Access tab reads the rules again when a button is
-clicked and applies only that button's action to them. The review is the only change of its page.
+space is not over. The review is the only change of its page.
 
 ### Settings
 
@@ -248,7 +252,16 @@ and the dashboard's token cannot read it back.
 ### Access
 
 Who may open the space (private, all users, public) and the rules that give a
-user or a group a role in it. The owner has every role with no rule. A person
+user or a group a role in it. The owner has every role with no rule. The list
+**Who can use this space, and why** has a line for each rule and one for a
+space that is not private. For a space of a galaxy it also has a line for each
+role of the galaxy, with how many people hold it, and for each of its groups;
+only a person who may open the galaxy sees those. An account that is disabled
+is not counted there, and its own rule says that it gives nothing. A public
+space has a line for who is not signed in, who can only open it. What a user
+may do is also limited by their server role, which the page says under the
+list. A Hub of an older release does not say why somebody may use the space:
+then the list has the rules and the visibility. A person
 with `space.access.read` sees the part; one with `space.access.manage` also has
 its buttons:
 
@@ -259,7 +272,10 @@ its buttons:
 *   **Give a user or a group a role**: a name, whether it is a group, and the
     role.
 *   **Change the role** and **Take away**, beside each rule. A rule whose role
-    holds more than the person does has neither, and says so.
+    holds more than the person does has neither, and says so. A rule that
+    counts only while its user is a member of the galaxy can only be taken
+    away. No other change on this page removes such a rule, and a new rule for
+    the same user is refused until it is gone.
 
 A role is picked from all the space roles of the Hub, the custom ones and
 `owner` included, each with its description. A role that holds a permission
@@ -269,7 +285,9 @@ If the Hub's roles cannot be read, the part says so, and rules can only be
 taken away.
 
 Each button prepares a strong review that carries the whole list as it would
-be: the Hub's page lists the
+be, and the revision at which the page read it. If somebody changed the space
+since, no review is prepared (`conflict.revision`): the page says so and shows
+the access as it is now. The Hub's page lists the
 visibility and each rule given, replaced or lost, each person by name, kind and
 id, and asks for the password and the name of the space. The review is made on
 the revision the space had when it was prepared, and refused if the space, or
@@ -303,7 +321,7 @@ A galaxy's page (`#/galaxies/<name>`) has these parts:
 
 | Part | Shows | Changes, each by a strong review | Permission |
 | --- | --- | --- | --- |
-| Spaces | the spaces of the galaxy that the person may open, and how many there are and may be | **Offer** a space to a person (`space_move`) | `galaxy.spaces.transfer`, and everything in the space |
+| Spaces | the spaces of the galaxy that the person may open, how many there are and may be, and for who may offer a space the offers that nobody has answered yet | **Offer** a space to a person (`space_move`) | `galaxy.spaces.transfer`, and everything in the space |
 | | | **Move a space of yours into this galaxy** (`space_move`) | `galaxy.spaces.create`, for the space's owner |
 | | | **Change the limits** (`galaxy_bounds`) | `server.galaxies.manage` |
 | Members | each account and group with its galaxy role, and what each role gives | **Add a member**, **Change the role**, **Remove** (`galaxy_member`) | `galaxy.members.manage` |
@@ -318,8 +336,7 @@ buttons. A galaxy the person may not open reads as one that does not exist.
 **Not here.** The command line makes a galaxy, changes its title and
 description, deletes it, and makes a space in it (`openseat deploy --galaxy`).
 An offer is withdrawn with `openseat spaces withdraw` and declined with
-`openseat spaces decline`: neither has a review. The Hub has no list of the
-offers that a galaxy made; its events tell of each.
+`openseat spaces decline`: neither has a review.
 
 ## Tokens
 
@@ -522,10 +539,15 @@ and is read with `server.status.read` and a fresh sign-in only); why the Hub's m
     name, or no longer active.
 *   **Images, Content types, Status.** Read-only. Status lists the server's warnings first; a part the Hub did not read (the gate of `hub.lock` is shut, or a read did not answer in 2 s) is shown as unknown and never as absent, and a warning says why.
 *   **Events.** The Hub's event log, oldest first, over a window (the last 24
-    hours by default) with a search over what is loaded, and **Load more**. A
+    hours by default) with a search over what is loaded, and **Load more**. An
+    event of a galaxy, of a volume or of a new owner is told in a sentence, and
+    **Details** opens what the Hub recorded; the events of a space and of a
+    galaxy do the same. A
     client address is never shown in an event's detail, and an event of a space
     that has been deleted says "A space since deleted" (`space_gone`) where the
-    Hub's own events show no space.
+    Hub's own events show no space. In the same way an event of an account that
+    has been deleted says "An account since deleted" (`actor_gone`), and not
+    "The Hub".
 
 A space's **Status** lists, for an instance on a `kubernetes` backend, its pod:
 the name, the phase, the restarts of its containers, when the cluster made it,

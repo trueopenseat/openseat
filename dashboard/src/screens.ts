@@ -22,6 +22,11 @@ interface SpaceRow {
   // Present for the owner only: the state the space is in, as the owner's
   // approval counts it.
   owner_approval?: { current_state?: string } | null;
+  // Of a space that a galaxy owns: its name, what the person may do in it
+  // (nothing for who may not open it), and the volumes the space uses.
+  galaxy?: string;
+  my_galaxy_permissions?: string[];
+  mounts?: { volume: string; path: string; read_only: boolean }[];
 }
 
 interface InstanceRow {
@@ -689,6 +694,16 @@ function fact(label: string, value: Kid): Kid[] {
   return [h("dt", null, label), h("dd", null, value)];
 }
 
+// Who owns the space: a person, or a galaxy, with a link for who may open it.
+function ownerOf(space: SpaceRow): HTMLElement {
+  const { galaxy } = space;
+  return galaxy ? h("span", null, "The galaxy ", space.my_galaxy_permissions?.[0] ? h("a", { href: route("galaxies", galaxy) }, bdi(galaxy)) : bdi(galaxy)) : bdi(space.owner);
+}
+
+function mountWords(mount: { path: string; read_only: boolean }): HTMLElement {
+  return h("span", null, mount.read_only ? "only reads it at " : "writes to it at ", h("code", null, visible(mount.path)));
+}
+
 // The last lines of the log, written out once: a plain call, no stream, so
 // nothing is left open when the screen is left.
 async function latestLines(mine: number, holder: HTMLElement, name: string): Promise<void> {
@@ -747,8 +762,9 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       "dl",
       null,
       ...fact("Visible to", words(space.visibility)),
-      ...fact("Owner", bdi(space.owner)),
+      ...fact("Owner", ownerOf(space)),
       ...fact("Your role", space.my_role ? words(space.my_role) : more ? "By permissions" : "None"),
+      ...(space.mounts?.[0] ? fact("Volumes it uses", h("ul", null, ...space.mounts.map((m) => h("li", null, bdi(m.volume), ": ", mountWords(m))))) : []),
     ),
   );
   if (!can(space, "space.logs.read")) {

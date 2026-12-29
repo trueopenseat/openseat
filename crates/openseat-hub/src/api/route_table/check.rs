@@ -464,6 +464,11 @@ pub(in crate::api) fn dashboard_scopes(
             }
             scopes.push(TokenScope::Admin);
         }
+        // A list for who may make a change in the galaxy: the word `read` has
+        // no permission that changes. The person's own role is asked still.
+        Dash::Read if matches!(row.need, Need::Galaxy(perm) if perm.class() == Class::Change) => {
+            scopes.push(TokenScope::DEPLOY);
+        }
         Dash::Read => {}
         Dash::Act => {
             let starts = row.need == Need::Space(Perm::SpaceRunsStart)
@@ -1094,6 +1099,23 @@ impl Caller {
             &SpaceAccess::of(&granted.space, &granted.rules),
         ) & self.p.grant().covers(Some(&granted.space.name)))
         .contains(perm)
+    }
+
+    /// What the caller holds in the galaxy that owns the space, if that has
+    /// `galaxy.open`, which the row names in `also`, with a credential whose
+    /// scope covers it, to decide what the handler shows of the galaxy. A
+    /// personal space has no galaxy.
+    pub(crate) fn opened_galaxy(&self, app: &App, space: &Space) -> Option<(GalaxyId, PermSet)> {
+        let open = Perm::GalaxyOpen;
+        if !self.row.also.contains(&open) {
+            drop(self.not_named(open));
+            return None;
+        }
+        let galaxy = space.owner.galaxy()?;
+        let held = access::galaxy_permissions(&effective_subject(app, &self.p), galaxy);
+        (held & self.p.grant().covers_galaxies())
+            .contains(open)
+            .then_some((galaxy, held))
     }
 
     fn not_named(&self, perm: Perm) -> ApiError {
