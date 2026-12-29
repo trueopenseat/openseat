@@ -366,3 +366,48 @@ pub fn tls_pair_for(name: &str) -> (String, Arc<rustls::ServerConfig>) {
     .unwrap();
     (ca.pem(), Arc::new(config))
 }
+
+/// A port of this host that drops what asks for a connection, as a
+/// firewall does: its queue of connections is full and nobody takes one.
+/// Closed when dropped.
+pub struct Hole {
+    pub addr: SocketAddr,
+    _listener: std::net::TcpListener,
+    _queued: Vec<std::net::TcpStream>,
+}
+
+impl Hole {
+    pub fn new() -> Hole {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let mut queued = Vec::new();
+        while let Ok(stream) =
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300))
+        {
+            queued.push(stream);
+            assert!(queued.len() < 16, "the port still takes connections");
+        }
+        Hole {
+            addr,
+            _listener: listener,
+            _queued: queued,
+        }
+    }
+
+    /// The port again, now with `api` behind it.
+    pub async fn open_to(self, api: SocketAddr) -> tokio::task::JoinHandle<()> {
+        let addr = self.addr;
+        drop(self);
+        let listener = TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut to) = tokio::net::TcpStream::connect(api).await {
+                        let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                    }
+                });
+            }
+        })
+    }
+}

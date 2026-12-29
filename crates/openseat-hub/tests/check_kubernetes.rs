@@ -28,7 +28,7 @@ mod kube_api;
 #[path = "../../openseat-exec/tests/support/scripted.rs"]
 mod scripted;
 
-use kube_api::{Api, Asked, Reply};
+use kube_api::{Api, Asked, Hole, Reply};
 use openseat_exec::backend::{
     BoxFuture, Capabilities, Established, KindReport, LastEstablished, ReportSection,
 };
@@ -2019,4 +2019,109 @@ async fn check_from_outside_fails_an_unreadable_floor_and_skips_the_fence_withou
             .any(|l| l.contains("PROBLEM") && l.contains("the epoch floor cannot be read")),
         "{text}"
     );
+}
+
+/// The configuration of a Hub outside whose API is behind `hole`, which
+/// drops what asks for a connection, and the API it is to have later.
+async fn unreached(dir: &Path, hole: &Hole, floor: bool) -> (HubConfig, Api) {
+    let (authority, api) = outside_cluster(Outside::default()).await;
+    let mut config = outside_config(dir, &authority, &api, MONTH, true);
+    let entry = config.backends.first_mut().unwrap();
+    entry.api_server = Some(format!("https://127.0.0.1:{}", hole.addr.port()));
+    entry.epoch_floor = floor.then(|| FLOOR_MAP.to_owned());
+    openseat_hub::listener::install_crypto_provider();
+    (config, api)
+}
+
+/// A Hub whose cluster's API drops its packets answers after one wait for
+/// a connection, not after one for each thing its start asks. Meanwhile
+/// nothing counts as established and no deployment is taken; once the API
+/// is back the Hub asks it again by itself and probes its rules. (That
+/// such an establishment ends with every protection established needs
+/// probe pods, which this stand-in has none of: `kubernetes_protect` of
+/// `openseat-exec` shows it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_whose_api_drops_packets_answers_soon_and_asks_again() {
+    if ran_in_a_process_of_its_own("a_hub_whose_api_drops_packets_answers_soon_and_asks_again") {
+        return;
+    }
+    use openseat_hub::{listener, startup};
+    let dir = scratch();
+    let hole = Hole::new();
+    let (config, api) = unreached(dir.path(), &hole, false).await;
+
+    // As `serve` does it: it listens once the recovery is through.
+    let began = std::time::Instant::now();
+    let app = startup::build(config, None).await.unwrap();
+    startup::recover(&app).await.unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = tcp.local_addr().unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let serving = tokio::spawn(listener::serve(
+        startup::server(&app),
+        tcp,
+        None,
+        stopping,
+        Duration::from_secs(5),
+    ));
+    let live = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{at}/.openseat-hub/live"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.status().as_u16(), 200);
+    let took = began.elapsed();
+    println!("the first answer after {took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert!(took >= Duration::from_secs(5), "no wait at all: {took:?}");
+
+    let backend = &app.backends.get("k8s").unwrap().backend;
+    for one in backend.capabilities().protections {
+        assert!(
+            !matches!(one.instances, openseat_exec::backend::Established::Tested),
+            "{one:?} counts as established"
+        );
+    }
+    let refused = app.backends.require_on("k8s").unwrap_err();
+    assert_eq!(refused.code.as_str(), "isolation.protection_missing");
+    assert!(api.asked().is_empty());
+
+    let way = hole.open_to(api.addr).await;
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !api.asked().iter().any(is_dry_run) {
+        assert!(
+            std::time::Instant::now() < until,
+            "asked {} things, and no dry run",
+            api.asked().len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Reached, and still nothing it did not see.
+    assert!(app.backends.require_on("k8s").is_err());
+    let _ = stop.send(true);
+    let _ = serving.await;
+    way.abort();
+}
+
+/// A Hub that starts alone and cannot settle its epoch with the floor of
+/// the fence at the API does not start, as before; it says so after one
+/// wait for the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_alone_that_cannot_reach_the_floor_is_still_refused() {
+    if ran_in_a_process_of_its_own("a_hub_alone_that_cannot_reach_the_floor_is_still_refused") {
+        return;
+    }
+    let dir = scratch();
+    let hole = Hole::new();
+    let (config, _api) = unreached(dir.path(), &hole, true).await;
+    let began = std::time::Instant::now();
+    let Err(refused) = openseat_hub::startup::build(config, None).await else {
+        panic!("it started");
+    };
+    assert!(refused.contains("cannot be settled"), "{refused}");
+    assert!(refused.contains("no connection within 5 s"), "{refused}");
+    assert!(began.elapsed() < Duration::from_secs(15));
 }

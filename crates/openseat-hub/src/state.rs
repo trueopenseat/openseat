@@ -85,6 +85,9 @@ pub struct App {
     /// The gate of the sweep of pods without a row of each backend whose
     /// instances are pods (stage 6, C35), as its kind has it now.
     pub sweep_gates: openseat_exec::remote::machine::SweepGates,
+    /// The Hub's start, over when its recovery is: until then a cluster
+    /// that could not be reached once is not asked again.
+    pub(crate) starting: Mutex<Option<openseat_exec::remote::machine::HubStart>>,
     /// Integrations with external services, and users' connections.
     pub integrations: Arc<openseat_integrations::Integrations<HubStore>>,
     /// The mail server, when `[email]` sets one that can be used.

@@ -1138,3 +1138,28 @@ async fn a_change_through_a_kubeconfig_is_refused_while_the_gate_is_shut() {
     let methods: Vec<String> = api.asked().iter().map(|a| a.method.clone()).collect();
     assert_eq!(methods, ["POST", "GET", "POST"]);
 }
+
+/// The time of a connection to the API is the connection's alone: a
+/// plug-in that runs longer than it gives its credential, and the request
+/// is sent.
+#[tokio::test]
+async fn a_plugin_s_run_takes_nothing_from_the_connection_s_time() {
+    let (ca, server) = tls_pair();
+    let api = Api::tls(server, running).await;
+    let dir = tempfile::tempdir().unwrap();
+    let slow = plugin(
+        dir.path(),
+        "plugin.sh",
+        "sleep 2\ncat <<EOF\n{\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\
+         \"kind\":\"ExecCredential\",\"status\":{\"token\":\"exec-token\"}}\nEOF",
+    );
+    let text = exec_kubeconfig(&ca, api.addr.port(), &slow);
+    let client = ApiClient::new(ApiConfig {
+        connect_timeout: Duration::from_secs(1),
+        ..kubeconfig_of(dir.path(), &text, None)
+    });
+    let began = Instant::now();
+    client.get_pod(POD).await.unwrap().unwrap();
+    assert!(began.elapsed() >= Duration::from_secs(2));
+    assert_eq!(bearer(&api.asked()[0]), Some("exec-token"));
+}

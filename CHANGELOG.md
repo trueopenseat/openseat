@@ -44,6 +44,18 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   Hub's log. It was a silent "no such page".
 - Published outputs need Linux 5.8 or later (before: 5.6).
 
+### The start of a Hub whose cluster's API does not answer
+
+- Fixed: a Hub with a `kubernetes` backend whose API dropped its packets (a
+  firewall, a node that is off) answered nobody for about four minutes after a
+  start: it waited out each request to the API, one after another. A new
+  connection to the API now has 5 seconds, its TLS handshake included, and the
+  first one waited for in vain ends what the start asks of that backend's
+  API. The Hub answers after about 6 seconds. As before, the backend's
+  deployments are refused until its protections are established, and the Hub
+  tries again by itself. An API that is reached and answers late has as long
+  as before.
+
 ### Host tests
 
 - `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
