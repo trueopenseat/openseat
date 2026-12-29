@@ -135,20 +135,19 @@ Galaxies:
     ([docs/galaxies.md](./galaxies.md#volumes)).
 *   A quota that is only measured does not stop a program: the volume can fill
     its disk. Quotas that are enforced need XFS or ext4 with project quotas.
-*   A volume with a quota that the file system keeps was tested only with
-    programs that stand for the quota tools. The test that fills such a volume
-    on ext4 and on XFS (`a_hard_quota_stops_the_writer_on_ext4` and `_on_xfs`)
-    has not passed yet: the machine it ran on has no project quotas. Try it on
-    your host before you rely on it.
+*   A quota that the file system keeps stopped the writer on ext4 and on XFS on
+    a host with systemd 259 and project quotas, with an earlier state of this
+    code. The present code has not been run there yet, and CI leaves these tests
+    out, because its machines have no project quotas. Try such a quota on your
+    host before you rely on it.
 *   That volumes are there after a restart of the machine was tested with the
     records in `/run` removed, not with a real reboot.
 *   In a volume of the `systemd` backend, a program that sets the mode of a
     directory and keeps its set-group-ID bit is refused, as with `chmod 750`
     ([docs/galaxies.md](./galaxies.md#files-and-their-modes)).
 *   The `kubernetes` backend has no volumes.
-*   The dashboard does not make or delete a galaxy or change its title, makes
-    no space in one, and does not list the galaxy roles among the roles. The
-    command line and the API do
+*   The dashboard does not make or delete a galaxy or change its title, and
+    makes no space in one. The command line and the API do
     ([docs/dashboard.md](./dashboard.md#galaxies)).
 *   No integration uses one person's account in a galaxy's space, so a job
     there works with a `service` integration or a secret.
