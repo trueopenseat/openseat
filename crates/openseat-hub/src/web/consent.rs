@@ -309,21 +309,50 @@ fn controls_code(perms: PermSet) -> bool {
 /// and the groups whose rules let them, and the Hub's administrators. An
 /// error is an error: the page is not shown with fewer names than there are.
 struct Controllers {
-    people: Vec<String>,
+    people: Vec<Named>,
     /// The accounts whose rule is bound to the galaxy and which are no
     /// members of it now: the rule counts again when they return, and a
     /// return by a group asks nobody again (DL-11).
-    left: Vec<String>,
+    left: Vec<Named>,
     groups: Vec<String>,
-    administrators: usize,
+    administrators: Count,
+}
+
+/// An account by its name. One that is disabled can do nothing now, and is
+/// told all the same: nobody is asked again when it is enabled.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Named {
+    name: String,
+    disabled: bool,
+}
+
+/// How many accounts there are, the disabled ones among them.
+#[derive(Default)]
+struct Count {
+    all: usize,
+    disabled: usize,
+}
+
+impl Count {
+    fn add(&mut self, disabled: bool) {
+        self.all += 1;
+        self.disabled += usize::from(disabled);
+    }
+
+    /// What follows the number where some are disabled.
+    fn disabled_now(&self) -> String {
+        match (self.all, self.disabled) {
+            (_, 0) => String::new(),
+            (1, _) => ", disabled now".to_owned(),
+            (_, n) => format!(", {n} of them disabled now"),
+        }
+    }
 }
 
 /// One galaxy role whose holders control the code of the galaxy's spaces.
 struct RoleHolders {
     role: String,
-    /// Every account, also one that is disabled.
-    people: usize,
-    disabled: usize,
+    people: Count,
     groups: Vec<String>,
 }
 
@@ -353,15 +382,11 @@ async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolder
             .entry(member.role.clone())
             .or_insert_with(|| RoleHolders {
                 role: name,
-                people: 0,
-                disabled: 0,
+                people: Count::default(),
                 groups: Vec::new(),
             });
         match member.principal {
-            RulePrincipal::User(id) => {
-                holders.people += 1;
-                holders.disabled += usize::from(disabled.contains(&id));
-            }
+            RulePrincipal::User(id) => holders.people.add(disabled.contains(&id)),
             RulePrincipal::Group(id) => holders.groups.push(group_name(app, id).await?),
         }
     }
@@ -416,21 +441,22 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
             RulePrincipal::User(id)
                 if rule.galaxy_bound && !is_member(app, id, space.owner.galaxy()).await? =>
             {
-                left.push(user_name(app, id).await);
+                left.push(named(app, id).await?);
             }
-            RulePrincipal::User(id) => people.push(user_name(app, id).await),
+            RulePrincipal::User(id) => people.push(named(app, id).await?),
             RulePrincipal::Group(id) => groups.push(group_name(app, id).await?),
         }
     }
     people.sort();
     left.sort();
     groups.sort();
-    // The enabled accounts that hold `admin`, directly or through a group
-    // whose role the snapshot gives.
-    let mut administrators = 0;
-    for user in app.store.list_users().await.map_err(Error::from)? {
-        if !user.disabled && app.auth.user_holds_admin(&user).await? {
-            administrators += 1;
+    // The accounts that hold `admin`, or do once they are enabled again,
+    // directly or through a group whose role the snapshot gives.
+    let mut administrators = Count::default();
+    for mut user in app.store.list_users().await.map_err(Error::from)? {
+        let disabled = std::mem::take(&mut user.disabled);
+        if app.auth.user_holds_admin(&user).await? {
+            administrators.add(disabled);
         }
     }
     Ok(Controllers {
@@ -453,7 +479,7 @@ async fn control_shown(app: &App, space: &Space, owner: &Controlled) -> Result<S
     know_the_roles(app).await?;
     match owner {
         Controlled::By(id) => {
-            let owner = user_name(app, *id).await;
+            let owner = named(app, *id).await?;
             Ok(controllers_sentence(
                 &owner,
                 &controllers(app, space).await?,
@@ -473,6 +499,18 @@ fn strong_list(names: &[String]) -> String {
         .map(|n| format!("<strong>{}</strong>", escape(n)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn accounts_list(accounts: &[Named]) -> String {
+    let shown = accounts.iter().map(|account| {
+        let disabled = if account.disabled {
+            " (disabled now)"
+        } else {
+            ""
+        };
+        format!("<strong>{}</strong>{disabled}", escape(&account.name))
+    });
+    shown.collect::<Vec<_>>().join(", ")
 }
 
 fn people_count(n: usize) -> String {
@@ -495,13 +533,8 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
     let mut sources = String::new();
     for holders in by_role {
         let mut parts = Vec::new();
-        if holders.people > 0 {
-            let disabled = match (holders.people, holders.disabled) {
-                (_, 0) => String::new(),
-                (1, _) => ", disabled now".to_owned(),
-                (_, n) => format!(", {n} of them disabled now"),
-            };
-            parts.push(people_count(holders.people) + &disabled);
+        if holders.people.all > 0 {
+            parts.push(people_count(holders.people.all) + &holders.people.disabled_now());
         }
         if !holders.groups.is_empty() {
             parts.push(groups_listed(&holders.groups));
@@ -515,7 +548,7 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
     let mut rules = Vec::new();
     if !by_rule.people.is_empty() {
         let count = people_count(by_rule.people.len());
-        rules.push(format!("{count}: {}", strong_list(&by_rule.people)));
+        rules.push(format!("{count}: {}", accounts_list(&by_rule.people)));
     }
     if !by_rule.groups.is_empty() {
         rules.push(groups_listed(&by_rule.groups));
@@ -527,15 +560,16 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
         ));
     }
     sources.push_str(&format!(
-        "<li>The Hub's administrators ({})</li>",
-        by_rule.administrators
+        "<li>The Hub's administrators ({}{})</li>",
+        by_rule.administrators.all,
+        by_rule.administrators.disabled_now()
     ));
     let mut left = String::new();
     if !by_rule.left.is_empty() {
         left = format!(
             "<p>By the space's own rules, not a member of the galaxy now, and may do the same \
              again if the account returns: {}</p>",
-            strong_list(&by_rule.left)
+            accounts_list(&by_rule.left)
         );
     }
     format!(
@@ -549,13 +583,13 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
 }
 
 /// The sentence of the consent page about who controls the space.
-fn controllers_sentence(owner: &str, c: &Controllers) -> String {
+fn controllers_sentence(owner: &Named, c: &Controllers) -> String {
     let list = strong_list;
     let mut parts = Vec::new();
     match c.people.len() {
         0 => {}
-        1 => parts.push(format!("1 other person: {}", list(&c.people))),
-        n => parts.push(format!("{n} other people: {}", list(&c.people))),
+        1 => parts.push(format!("1 other person: {}", accounts_list(&c.people))),
+        n => parts.push(format!("{n} other people: {}", accounts_list(&c.people))),
     }
     match c.groups.len() {
         0 => {}
@@ -568,18 +602,29 @@ fn controllers_sentence(owner: &str, c: &Controllers) -> String {
         parts.join("; and ")
     };
     format!(
-        "<p>What the space does is controlled by its owner, <strong>{}</strong>, and by the \
+        "<p>What the space does is controlled by its owner, {}, and by the \
          people the owner lets deploy or change its settings or secrets: {others}. The Hub's \
-         administrators ({}) can change it too.</p><p>You are asked again when the space gets \
+         administrators ({}{}) can change it too.</p><p>You are asked again when the space gets \
          another owner. You are not asked again when the rules of the space, a role or the \
          members of a group change.</p>",
-        escape(owner),
-        c.administrators
+        accounts_list(std::slice::from_ref(owner)),
+        c.administrators.all,
+        c.administrators.disabled_now()
     )
 }
 
-async fn user_name(app: &App, id: UserId) -> String {
-    crate::api::user_name(app, id).await
+async fn named(app: &App, id: UserId) -> Result<Named, Error> {
+    let user = app.store.user(id).await.map_err(Error::from)?;
+    Ok(user.map_or_else(
+        || Named {
+            name: String::new(),
+            disabled: false,
+        },
+        |user| Named {
+            name: user.name,
+            disabled: user.disabled,
+        },
+    ))
 }
 
 pub async fn show(
@@ -939,25 +984,33 @@ mod tests {
     #[test]
     fn the_controllers_of_a_galaxys_space_are_told_by_source() {
         let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let account = |name: &str, disabled| Named {
+            name: name.to_owned(),
+            disabled,
+        };
         let by_role = [
             RoleHolders {
                 role: "lead<b>".into(),
-                people: 12,
-                disabled: 2,
+                people: Count {
+                    all: 12,
+                    disabled: 2,
+                },
                 groups: names(&["crew", "team"]),
             },
             RoleHolders {
                 role: "owner".into(),
-                people: 0,
-                disabled: 0,
+                people: Count::default(),
                 groups: names(&["ops"]),
             },
         ];
         let by_rule = Controllers {
-            people: names(&["bob"]),
-            left: names(&["e<v>e"]),
+            people: vec![account("bob", false), account("d<a>n", true)],
+            left: vec![account("e<v>e", true)],
             groups: names(&["ci"]),
-            administrators: 3,
+            administrators: Count {
+                all: 3,
+                disabled: 1,
+            },
         };
         let said = galaxy_sentence("analytics", &by_role, &by_rule);
         for part in [
@@ -965,10 +1018,12 @@ mod tests {
              now, and the members of 2 groups: <strong>crew</strong>, <strong>team</strong></li>",
             "<li>The galaxy role <strong>owner</strong>: the members of 1 group: \
              <strong>ops</strong></li>",
-            "<li>The space's own rules: 1 person: <strong>bob</strong>; and the members of 1 \
-             group: <strong>ci</strong></li>",
-            "<li>The Hub's administrators (3)</li></ul>",
-            "may do the same again if the account returns: <strong>e&lt;v&gt;e</strong></p>",
+            "<li>The space's own rules: 2 people: <strong>bob</strong>, \
+             <strong>d&lt;a&gt;n</strong> (disabled now); and the members of 1 group: \
+             <strong>ci</strong></li>",
+            "<li>The Hub's administrators (3, 1 of them disabled now)</li></ul>",
+            "may do the same again if the account returns: <strong>e&lt;v&gt;e</strong> \
+             (disabled now)</p>",
         ] {
             assert!(said.contains(part), "{part}: {said}");
         }
