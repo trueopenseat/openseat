@@ -984,25 +984,29 @@ pub async fn write_running(
     let (space, version) = (space.to_string(), version.to_string());
     match store.pinned() {
         HubStore::Sqlite(s) => {
-            for sql in [
-                "UPDATE spaces SET active_version_id = ?2 WHERE id = ?1",
-                "INSERT INTO placement_entries
+            for made in [
+                sqlx::query("UPDATE spaces SET active_version_id = ?2 WHERE id = ?1"),
+                sqlx::query(
+                    "INSERT INTO placement_entries
                     (space_id, owner_kind, owner_id, version_id, wanted, count)
                  VALUES (?1, 'node', 'another', ?2, 1, 1)",
+                ),
             ] {
-                let done = sqlx::query(sql).bind(&space).bind(&version);
+                let done = made.bind(&space).bind(&version);
                 let done = done.execute(s.writer_pool()).await.map_err(failed)?;
                 changed(done.rows_affected())?;
             }
         }
         HubStore::Postgres(s) => {
-            for sql in [
-                "UPDATE spaces SET active_version_id = $2 WHERE id = $1",
-                "INSERT INTO placement_entries
+            for made in [
+                sqlx::query("UPDATE spaces SET active_version_id = $2 WHERE id = $1"),
+                sqlx::query(
+                    "INSERT INTO placement_entries
                     (space_id, owner_kind, owner_id, version_id, wanted, count)
                  VALUES ($1, 'node', 'another', $2, 1, 1)",
+                ),
             ] {
-                let done = sqlx::query(sql).bind(&space).bind(&version);
+                let done = made.bind(&space).bind(&version);
                 let done = writing(s.pool_for_tests(), done).await.map_err(failed)?;
                 changed(done)?;
             }
@@ -1017,26 +1021,32 @@ pub async fn write_running(
 pub async fn change_after_each_quota(store: &HubStore) -> StoreResult<()> {
     match store.pinned() {
         HubStore::Sqlite(s) => {
-            let sql = "CREATE TRIGGER after_each_quota AFTER UPDATE ON galaxy_volumes
+            let made = sqlx::query(
+                "CREATE TRIGGER after_each_quota AFTER UPDATE ON galaxy_volumes
                  WHEN NEW.quota_bytes <> OLD.quota_bytes
                  BEGIN
                      UPDATE galaxy_volumes SET revision = revision + 1 WHERE id = NEW.id;
-                 END";
-            let done = sqlx::query(sql).execute(s.writer_pool()).await;
+                 END",
+            );
+            let done = made.execute(s.writer_pool()).await;
             done.map_err(failed)?;
         }
         HubStore::Postgres(s) => {
-            for sql in [
-                "CREATE FUNCTION after_each_quota() RETURNS trigger LANGUAGE plpgsql AS
+            for made in [
+                sqlx::query(
+                    "CREATE FUNCTION after_each_quota() RETURNS trigger LANGUAGE plpgsql AS
                  'BEGIN
                      UPDATE galaxy_volumes SET revision = revision + 1 WHERE id = NEW.id;
                      RETURN NULL;
                  END'",
-                "CREATE TRIGGER after_each_quota AFTER UPDATE ON galaxy_volumes
+                ),
+                sqlx::query(
+                    "CREATE TRIGGER after_each_quota AFTER UPDATE ON galaxy_volumes
                  FOR EACH ROW WHEN (NEW.quota_bytes <> OLD.quota_bytes)
                  EXECUTE FUNCTION after_each_quota()",
+                ),
             ] {
-                let done = writing(s.pool_for_tests(), sqlx::query(sql)).await;
+                let done = writing(s.pool_for_tests(), made).await;
                 done.map_err(failed)?;
             }
         }
