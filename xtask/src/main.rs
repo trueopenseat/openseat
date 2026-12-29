@@ -1397,7 +1397,8 @@ fn cluster_test_problems(names: &[String], workflow: &str) -> Vec<String> {
         return vec!["the workflow has no job named `cluster`".to_owned()];
     };
     let parts = matrix_parts(job);
-    let steps = steps(job);
+    // Not what stands before the steps: the matrix names every test.
+    let steps = steps(&job[job.find("\n    steps:").unwrap_or(0)..]);
     let mut problems = Vec::new();
     for step in &steps {
         if let Some(part) = part_of(step)
