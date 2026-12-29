@@ -190,6 +190,8 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         "#/galaxies/analytics/members",
         "#/galaxies/analytics/volumes",
         "#/galaxies/analytics/events",
+        "#/spaces/board",
+        "#/spaces/board/access",
     ] {
         assert!(addresses.contains(&json!(new)), "{new}: {seen}");
     }

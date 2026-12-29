@@ -7,7 +7,7 @@ mod plain_hub;
 
 use openseat_store::repo::EventRepo;
 use openseat_types::event::Event;
-use openseat_types::id::SpaceId;
+use openseat_types::id::{SpaceId, UserId};
 use openseat_types::project::Visibility;
 use plain_hub::PlainHub;
 use serde_json::Value;
@@ -259,4 +259,51 @@ fn no_client_address_is_shown_and_an_event_of_a_deleted_space_says_so() {
     let gone = find("t.gone");
     assert!(gone["space"].is_null());
     assert_eq!(gone["space_gone"], true);
+}
+
+/// An event of an account that was deleted is told apart from the Hub's own,
+/// in the log of the server and in that of a space.
+#[test]
+fn an_event_of_a_deleted_account_says_so() {
+    let hub = PlainHub::start("");
+    let id = hub.add_space(
+        "report",
+        "admin",
+        Visibility::Private,
+        None,
+        "static",
+        plain_hub::T0 + 1,
+    );
+    hub.person("bob", "publisher");
+    let bob = {
+        use openseat_store::repo::UserRepo;
+        let found = hub
+            .runtime
+            .block_on(hub.app.store.user_by_name("bob"))
+            .unwrap();
+        found.unwrap().id
+    };
+    put(
+        &hub,
+        &[
+            made("t.own", 1_000, Some(id)),
+            made("t.bob", 2_000, Some(id)).actor(bob, None),
+            made("t.gone", 3_000, Some(id)).actor(UserId::new(), None),
+        ],
+    );
+    for path in ["/api/v1/events", "/api/v1/spaces/report/events"] {
+        let body = hub.api("GET", path, Some(&hub.admin), None).json();
+        for (kind, actor, gone) in [
+            ("t.own", None, false),
+            ("t.bob", Some("bob"), false),
+            ("t.gone", None, true),
+        ] {
+            let all = body["items"].as_array().unwrap();
+            let event = all.iter().find(|e| e["kind"] == kind);
+            let event = event.unwrap_or_else(|| panic!("{path}: no {kind}: {body}"));
+            assert_eq!(event["actor"].as_str(), actor, "{path}: {event}");
+            let said = event["actor_gone"].as_bool().unwrap_or(false);
+            assert_eq!(said, gone, "{path}: {event}");
+        }
+    }
 }

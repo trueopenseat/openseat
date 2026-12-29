@@ -212,10 +212,12 @@ This takes two steps, because the account that gets the space must agree.
 
 1.  Someone with `galaxy.spaces.transfer` and every permission in the space,
     such as an `admin` of the galaxy, offers it. A space has one offer at a
-    time; `withdraw` ends it.
+    time; `offers --galaxy` lists those that still stand, and `withdraw`
+    ends one.
 
     ```bash
     openseat spaces offer sales-report --to bob
+    openseat spaces offers --galaxy analytics
     openseat spaces withdraw sales-report
     ```
 

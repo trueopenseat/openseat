@@ -1175,6 +1175,7 @@ forward! {
         fn delete_offer(space: SpaceId, read: Option<&SpaceOffer>) -> StoreResult<Option<SpaceOffer>>;
         fn offer(space: SpaceId) -> StoreResult<Option<SpaceOffer>>;
         fn offers_to(user: UserId, now: Millis) -> StoreResult<Vec<SpaceOffer>>;
+        fn offers_in(galaxy: GalaxyId, now: Millis) -> StoreResult<Vec<SpaceOffer>>;
     }
     VolumeRepo {
         fn insert_volume(volume: &Volume, room: Option<u64>) -> StoreResult<()>;

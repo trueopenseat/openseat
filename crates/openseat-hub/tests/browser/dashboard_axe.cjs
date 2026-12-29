@@ -220,6 +220,8 @@ run([], async (browser, out, step) => {
         await axe('#/galaxies/analytics/members (add, refused)');
         await seen('#/galaxies/analytics/volumes');
         await seen('#/galaxies/analytics/events');
+        await seen('#/spaces/board');
+        await seen('#/spaces/board/access');
         await seen('#/galaxies/not-there');
         await seen('#/nowhere');
         await seen('#/spaces/not-there');

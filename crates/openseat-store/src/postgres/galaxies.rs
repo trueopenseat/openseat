@@ -737,6 +737,18 @@ impl GalaxyRepo for PgStore {
         )
         .await
     }
+
+    async fn offers_in(&self, galaxy: GalaxyId, now: Millis) -> StoreResult<Vec<SpaceOffer>> {
+        self.fetch_list(
+            sql("SELECT * FROM space_offers WHERE expires_at > $1
+                 AND space_id IN (SELECT id FROM spaces WHERE galaxy_id = $2)
+                 ORDER BY created_at, space_id")
+            .bind(now)
+            .bind(galaxy.to_string()),
+            offer_from,
+        )
+        .await
+    }
 }
 
 /// Whether a deployment, a change or a move of the backend of a space is

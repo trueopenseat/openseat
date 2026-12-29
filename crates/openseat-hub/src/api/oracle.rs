@@ -136,6 +136,7 @@ pub(super) const ADDED: &[Route] = &[
     types::galaxies::ADOPT,
     types::galaxies::PUT_OFFER,
     types::galaxies::DELETE_OFFER,
+    types::galaxies::SPACE_OFFERS,
     types::galaxies::OFFERS,
     types::galaxies::ACCEPT,
     types::galaxies::DECLINE,

@@ -92,7 +92,7 @@ async function showReviewOutcome(id: string, mine: number): Promise<void> {
 // Prepares a review of one change to the space, and sends the browser to the
 // Hub's page for it. `at` is the screen to come back to. A refusal of the
 // Hub, when it prepares, is shown in `message`: nothing was prepared.
-async function reviewChange(space: string, change: object, at: string, message: HTMLElement): Promise<void> {
+async function reviewChange(space: string, change: object, at: string, message: HTMLElement, changed?: () => void): Promise<void> {
   try {
     const review = await send<{ id?: unknown; page?: unknown }>("/api/v1/reviews", {
       space,
@@ -103,6 +103,10 @@ async function reviewChange(space: string, change: object, at: string, message: 
       mount(message, "The Hub's answer was not a review the dashboard can send you to.");
     }
   } catch (e) {
+    if (changed !== undefined && (e as Partial<ApiFailure>).code === "conflict.revision") {
+      changed();
+      return;
+    }
     mount(message, ...failureParts(e));
   }
 }

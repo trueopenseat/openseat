@@ -282,6 +282,7 @@ async fn space_fields(
         revision: space.revision,
         // `space_to` shows them to who may read them.
         mounts: None,
+        my_galaxy_permissions: Vec::new(),
         my_permissions: Vec::new(),
         created_at: Timestamp::from_millis(space.created_at),
         updated_at: Timestamp::from_millis(space.updated_at),
@@ -645,7 +646,11 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     let granted = caller.space(&app, &name).await?;
-    Ok(ok(&space_to(&app, &caller, granted).await?))
+    let in_galaxy = caller.opened_galaxy(&app, &granted.space);
+    let mut space = space_to(&app, &caller, granted).await?;
+    space.my_galaxy_permissions =
+        in_galaxy.map_or_else(Vec::new, |(_, held)| permission_names(held));
+    Ok(ok(&space))
 }
 
 /// The volumes that a galaxy's space mounts, by name, for a caller who reads

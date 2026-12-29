@@ -3631,7 +3631,23 @@ pub async fn an_offer_ends(store: &HubStore) {
     for offer in [&later, &earlier] {
         store.put_offer(offer).await.unwrap();
     }
-    assert_eq!(of(&bob, T0 + 9).await, [earlier.clone(), later]);
+    assert_eq!(of(&bob, T0 + 9).await, [earlier.clone(), later.clone()]);
+    // The same from the galaxy that made them, and no other's.
+    let finance = galaxy_of(store, "finance", Principal::User(eve.id)).await;
+    let taxes = space_in(&finance, "taxes");
+    store.insert_space_in_galaxy(&taxes, eve.id).await.unwrap();
+    let theirs = offer_of(&taxes, bob.id, eve.id, T0);
+    store.put_offer(&theirs).await.unwrap();
+    let made = |galaxy: &Galaxy, now| {
+        let id = galaxy.id;
+        async move { store.offers_in(id, now).await.unwrap() }
+    };
+    let both = [earlier.clone(), later.clone()];
+    assert_eq!(made(&analytics, T0 + 9).await, both);
+    assert_eq!(made(&finance, T0 + 9).await, [theirs]);
+    let past = earlier.expires_at;
+    assert_eq!(made(&analytics, past).await, std::slice::from_ref(&later));
+    assert_eq!(made(&analytics, later.expires_at).await, []);
     // To nobody, and of nothing.
     store.delete_offer(board.id, None).await.unwrap();
     for wrong in [

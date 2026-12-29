@@ -3,10 +3,10 @@
 // `space.access.manage` changes it, by a strong review (design §5), and gives
 // only a role that holds nothing they do not hold here. The Hub's page lists each rule given, replaced or lost,
 // each person by name and kind, and asks for the password and the name of the
-// space typed. The review replaces the whole list, so each button reads the
-// list again from the Hub when it is clicked, applies the one action that was
-// clicked to it, and sends the list as it would be: a rule another person gave
-// since the tab was shown is not taken away by it.
+// space typed. The review replaces the whole list, so each button applies the
+// one action that was clicked to the list that the page shows, and sends the
+// list as it would be with the revision it was read at. If somebody changed the
+// space since, the Hub prepares nothing, and the page shows the access anew.
 
 interface AccessRuleData {
   principal_kind: string;
@@ -14,14 +14,40 @@ interface AccessRuleData {
   role: string;
 }
 
+// One reason why somebody may use the space. `bound_rule` is a rule that
+// counts only while its user is a member of the galaxy that owns the space.
+interface AccessSourceData {
+  source: string;
+  principal_kind?: string;
+  principal?: string;
+  space_role?: string;
+  asleep?: boolean;
+  disabled?: boolean;
+  galaxy_role?: string;
+  holders?: number;
+  group?: string;
+  visibility?: string;
+}
+
 interface AccessData {
   visibility: string;
   rules: AccessRuleData[];
+  galaxy_bound?: AccessRuleData[];
+  every_space_roles?: string[];
+  sources?: AccessSourceData[];
   revision: number;
 }
 
-// What one click does to the access as the Hub holds it just then.
-type AccessEdit = (data: AccessData) => { visibility: string; rules: AccessRuleData[] };
+interface NextAccess {
+  visibility: string;
+  rules: AccessRuleData[];
+  end_bound?: { principal_kind: string; principal: string }[];
+}
+
+// What one click does to the access as the page shows it, or why it
+// cannot. The Hub keeps a rule bound to the galaxy that is not in `end_bound`,
+// unless a rule for the same user takes its place.
+type AccessEdit = (data: AccessData) => NextAccess | string;
 type Ask = (edit: AccessEdit) => void;
 // The permissions of a role that the person does not hold in the space.
 type Lacks = (role: RoleData) => string[];
@@ -37,7 +63,21 @@ function visibilityWords(visibility: string): string {
   return found === undefined ? words(visibility) : found[1] + ". " + found[2];
 }
 
-async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
+// What the tables are made from. An older Hub does not say why somebody may use
+// the space: then the rules and the visibility do.
+function sourcesOf(data: AccessData): AccessSourceData[] {
+  const from = (source: string, rules: AccessRuleData[]): AccessSourceData[] => rules.map((r) => ({ source, principal_kind: r.principal_kind, principal: r.principal, space_role: r.role }));
+  return (
+    data.sources ?? [
+      ...from("rule", data.rules),
+      ...from("bound_rule", data.galaxy_bound ?? []),
+      ...(data.visibility === "private" ? [] : [{ source: "visibility", visibility: data.visibility, space_role: "viewer" }]),
+    ]
+  );
+}
+
+// `said` is what the part says once it is drawn.
+async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name: string, said = ""): Promise<void> {
   const at = route("spaces", name, "access");
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
@@ -67,21 +107,23 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     // Everyone holds the role `viewer` in a space that is not private, so the
     // Hub lets only a person who may give that role open or close the space.
     // Where the roles could not be read the buttons stay, and the Hub decides.
-    // The one place that knows a role by its name: the Hub gives visitors the
+    // Here and in `sourcesOf` alone a role is known by its name: the Hub gives visitors the
     // seeded role of this name, which nobody can rename or delete. It decides
     // what the role holds, never what the person is.
     const closed = data.visibility === "private";
+    const sources = sourcesOf(data).filter((s) => sourceWords(s).length > 0);
     const fixed = roles.some((role) => role.name === "viewer" && lacks(role).length > 0);
     const ask: Ask = (edit) => {
-      void (async () => {
-        try {
-          const fresh = await call<AccessData>("/api/v1/spaces/" + encodeURIComponent(name) + "/access");
-          const next = edit(fresh);
-          await reviewChange(name, { kind: "access", visibility: next.visibility, rules: next.rules }, at, message);
-        } catch (e) {
-          mount(message, failed(e));
+      const next = edit(data);
+      if (typeof next === "string") {
+        mount(message, next);
+        return;
+      }
+      void reviewChange(name, { kind: "access", ...next, revision: data.revision }, at, message, () => {
+        if (!stale(mine)) {
+          void accessTab(mine, body, space, name, "Somebody changed this space since the page was shown, so no review was prepared. The access is shown as it is now: look at it and choose again.");
         }
-      })();
+      });
     };
     mount(
       holder,
@@ -91,7 +133,7 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         h("dt", null, "Who may open it"),
         h("dd", null, visibilityWords(data.visibility)),
         h("dt", null, "The owner"),
-        h("dd", null, bdi(space.owner), " has every role, with no rule."),
+        h("dd", null, ownerOf(space), space.galaxy ? ". Its members have what their role in the galaxy gives in its spaces." : " has every role, with no rule."),
       ),
       !manages
         ? h("p", null, notLet("change this"))
@@ -105,28 +147,54 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
             ),
           ),
       manages && fixed ? h("p", null, notLet(closed ? "open it to all users or the public" : "make it private")) : null,
-      h("h3", null, "Rules"),
-      data.rules.length === 0
+      h("h3", null, "Who can use this space, and why"),
+      space.galaxy && !space.my_galaxy_permissions?.[0] ? h("p", null, "Members of the galaxy can use it too. Who they are is shown to its members.") : null,
+      sources.length === 0
         ? emptyState("No rule gives a user or a group a role.", ...(manages ? ["Give one here, or with ", command("openseat access grant"), "."] : []))
         : table(
-            ["Who", "Kind", "Role", ...(manages ? ["Action"] : [])],
-            data.rules.map((rule, i) => [
-              bdi(rule.principal),
-              words(rule.principal_kind),
-              bdi(rule.role),
-              ...(manages ? [ruleActions("access-rule-" + String(i), rule, roles, lacks, ask, message)] : []),
+            ["Who", "Why", "Role", ...(manages ? ["Action"] : [])],
+            sources.map((s, i) => [
+              ...sourceWords(s),
+              s.visibility === "public" ? "can only open it" : bdi(s.space_role ?? ""),
+              ...(manages ? [s.principal === undefined ? "" : ruleActions("access-rule-" + String(i), s, roles, lacks, ask, message)] : []),
             ]),
+            true,
           ),
+      sources.length === 0 ? null : h("p", null, "What a user may do is also limited by their server role."),
+      data.every_space_roles?.[0] ? h("p", null, "On this Hub, these server roles reach every space: ", bdi(data.every_space_roles.join(", ")), ".") : null,
       !manages
         ? null
         : unread === null
           ? ruleForm(roles, lacks, ask, message)
           : h("div", null, h("p", null, "No role can be given here now: the Hub's roles could not be read."), failed(unread)),
     );
+    if (said !== "") {
+      mount(message, said);
+      focusNode(message);
+    }
   } catch (e) {
     if (!stale(mine)) {
       stopped(holder, e);
     }
+  }
+}
+
+// Who one source lets in, and why; nothing for one that this page does not know.
+function sourceWords(s: AccessSourceData): Kid[] {
+  const off = s.disabled ? ". The account is disabled, so it gives nothing." : "";
+  switch (s.source) {
+    case "rule":
+      return [bdi(s.principal ?? ""), `A rule for this ${words(s.principal_kind ?? "")}` + off];
+    case "bound_rule":
+      return [bdi(s.principal ?? ""), "A rule for this user, which counts only while they are a member of the galaxy" + (off || (s.asleep ? ". They are not a member now, so it gives nothing." : ""))];
+    case "galaxy_role":
+      return [count(s.holders ?? 0, "user", "users"), h("span", null, "Their role in the galaxy is ", bdi(s.galaxy_role ?? ""))];
+    case "group":
+      return [bdi(s.group ?? ""), h("span", null, "This group has the role ", bdi(s.galaxy_role ?? ""), " in the galaxy")];
+    case "visibility":
+      return s.visibility === "public" ? ["Anyone, without signing in", h("span", null, "The space is public. Everyone with an account has the role ", bdi(s.space_role ?? ""))] : ["Everyone with an account", "The space is open to all users"];
+    default:
+      return [];
   }
 }
 
@@ -138,7 +206,9 @@ function sameRule(a: AccessRuleData, b: AccessRuleData): boolean {
 // rule taken away. The Hub lets nobody change or remove a rule whose role is
 // beyond their own, so such a rule has none. `id` is for the picker. With no
 // roles (they could not be read) the rule can only be taken away.
-function ruleActions(id: string, rule: AccessRuleData, roles: RoleData[], lacks: Lacks, ask: Ask, message: HTMLElement): HTMLElement {
+function ruleActions(id: string, source: AccessSourceData, roles: RoleData[], lacks: Lacks, ask: Ask, message: HTMLElement): HTMLElement {
+  const rule: AccessRuleData = { principal_kind: source.principal_kind ?? "", principal: source.principal ?? "", role: source.space_role ?? "" };
+  const bound = source.source === "bound_rule";
   const label = visible(cut(rule.principal, 60));
   if (roles.some((role) => role.name === rule.role && lacks(role).length > 0)) {
     return h("span", { class: "help" }, "This role holds more than you do, so you cannot change the rule.");
@@ -171,9 +241,14 @@ function ruleActions(id: string, rule: AccessRuleData, roles: RoleData[], lacks:
     h(
       "div",
       { class: "actions" },
-      roles.length === 0 ? null : change,
+      roles.length === 0 || bound ? null : change,
       on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
-        click: () => ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) })),
+        click: () =>
+          ask((now) =>
+            bound
+              ? { visibility: now.visibility, rules: now.rules, end_bound: [{ principal_kind: rule.principal_kind, principal: rule.principal }] }
+              : { visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) },
+          ),
       }),
     ),
     place,
@@ -211,7 +286,11 @@ function ruleForm(roles: RoleData[], lacks: Lacks, ask: Ask, message: HTMLElemen
       principal,
       role,
     };
-    ask((now) => ({ visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] }));
+    ask((now) =>
+      now.galaxy_bound?.some((r) => sameRule(r, rule))
+        ? "This user has a rule that counts while they are a member of the galaxy. Take that rule away first."
+        : { visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] },
+    );
   };
   return h(
     "details",

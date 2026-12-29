@@ -213,6 +213,10 @@ Hub's key, and the row's changes are emptied once the review ends.
   no such rule, that is given twice or that has a rule in the same change is
   refused (`request.invalid`). Each is noted by id, as the names of the rules
   are. Such a rule that is not named stays.
+- `revision` in an `access` change is the revision that `GET
+  /spaces/{name}/access` answered with. If the space has another one now, the
+  review is not prepared (`conflict.revision`, 409). Without it, nothing is
+  compared.
 - The access of a space, and its settings (with `self_access`), are two
   reviews: each is made on the revision the review noted.
 - An address, an integration and the owner's approval are named once each.
