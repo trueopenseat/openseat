@@ -541,6 +541,12 @@ impl Drop for World {
                 openseat_helper::users::remove_account(userdb, &self.prefix, *id);
             }
         }
+        // The group of a volume whose directory went before it, with its disk.
+        if !self.volumes.borrow().is_empty() {
+            for gid in openseat_helper::users::volume_groups(userdb, &self.prefix) {
+                openseat_helper::users::remove_volume_group(userdb, &self.prefix, gid);
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.run);
         let _ = std::fs::remove_dir_all(&self.helper.policy().host.netns_dir);
         let _ = &self.dir;
@@ -2821,14 +2827,16 @@ fn a_hard_quota_holds(name_id: u32, kind: &str, errno: i32) {
 import os
 def fill(name, mib):
     block = b"x" * (1 << 20)
-    fd = os.open(f"/mnt/shared/{name}", os.O_WRONLY | os.O_CREAT, 0o640)
-    for n in range(mib):
-        try:
+    n = 0
+    try:
+        # XFS takes no new file either once the quota is used to its last block.
+        fd = os.open(f"/mnt/shared/{name}", os.O_WRONLY | os.O_CREAT, 0o640)
+        for n in range(mib):
             os.write(fd, block)
             os.fsync(fd)
-        except OSError as e:
-            print(name, "stopped", e.errno, n, flush=True)
-            return
+    except OSError as e:
+        print(name, "stopped", e.errno, n, flush=True)
+        return
     print(name, "whole", flush=True)
 fill("large", 64)
 os.system("chattr -p 12345 /mnt/shared/large; chattr -P /mnt/shared; chattr -p 12345 /mnt/shared")
@@ -2877,6 +2885,13 @@ print("ended", flush=True)
     assert!(!log.contains("Traceback"), "{log}");
     assert_eq!(disk.counted(project).0, used, "nothing left the count");
     assert!(disk.counted(other).0 >= 8 << 10);
+
+    // The disk goes first, and with it the volumes' directories.
+    let (userdb, prefix) = (world.helper.policy().userdb.clone(), world.prefix.clone());
+    drop(disk);
+    drop(world);
+    let left = openseat_helper::users::volume_groups(&userdb, &prefix);
+    assert!(left.is_empty(), "left on the host: {left:?}");
 }
 
 #[test]
