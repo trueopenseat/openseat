@@ -56,6 +56,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   tries again by itself. An API that is reached and answers late has as long
   as before.
 
+### Security
+
+- `zbus` 5.19.2 and `zvariant` 5.15.2 (RUSTSEC-2026-0740, RUSTSEC-2026-0741).
+  `openseat-helper` talks to systemd on the system bus with them. With the
+  versions before, one message of a local user who may send messages to the
+  helper there could end its connection to the bus or use up its memory.
+
 ### Hosts with systemd 252
 
 - Fixed: on systemd 252 (RHEL 9 and its rebuilds) a run that was going while
