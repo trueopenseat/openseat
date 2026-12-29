@@ -368,6 +368,10 @@ fn a_hub_outside_the_cluster_on_sqlite_starts_whatever_pod_variables_it_has() {
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     let account_token = dir.path().join("account-token");
     std::fs::write(&account_token, "not a token").unwrap();
+    // An API that refuses the connection at once. The start asks the API one
+    // request after another and waits out each (30 s, or 10 s for a change)
+    // before the Hub answers, so with an address whose packets are dropped
+    // it takes minutes, which is not what this test is about.
     std::fs::write(
         &config,
         format!(
@@ -379,7 +383,7 @@ fn a_hub_outside_the_cluster_on_sqlite_starts_whatever_pod_variables_it_has() {
              namespace = \"content\"\nvolume_claim = \"data\"\n\
              agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
              architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
-             api_server = \"https://192.0.2.20:6443\"\n\
+             api_server = \"https://127.0.0.1:1\"\n\
              api_ca_file = \"kubernetes-ca.crt\"\napi_token_file = \"kubernetes-token\"\nagent_route = \"direct\"\n\
              [[images]]\nname = \"py\"\nreference = \"registry.example.com/py@sha256:{2}\"\n",
             dir.path().display(),
@@ -414,7 +418,11 @@ fn a_hub_outside_the_cluster_on_sqlite_starts_whatever_pod_variables_it_has() {
                 std::fs::read_to_string(&log).unwrap_or_default()
             );
         }
-        assert!(Instant::now() < deadline, "the Hub did not answer");
+        assert!(
+            Instant::now() < deadline,
+            "the Hub did not answer: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = Command::new("kill")

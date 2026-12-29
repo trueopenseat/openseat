@@ -8,6 +8,7 @@ mod common;
 use common::*;
 use openseat_agent::proto;
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -149,40 +150,96 @@ async fn an_agent_given_no_hub_socket_offers_none() {
     assert!(!names.iter().any(|n| n.contains("hub")), "{names:?}");
 }
 
-/// The inodes of the TCP sockets of process `pid` that are not listening,
-/// with their state, from its descriptors and its network namespace's
-/// tables.
-fn connected_tcp(pid: u32) -> Vec<(u64, String)> {
-    let mut inodes = Vec::new();
-    for fd in std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .unwrap()
+/// The inodes of the sockets among the descriptors of process `pid`, as far
+/// as this user may look at them.
+fn sockets_of(pid: &str) -> std::io::Result<BTreeSet<u64>> {
+    Ok(std::fs::read_dir(format!("/proc/{pid}/fd"))?
         .flatten()
-    {
-        if let Ok(target) = std::fs::read_link(fd.path()) {
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|target| {
             let t = target.to_string_lossy().into_owned();
-            if let Some(n) = t.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
-                inodes.push(n.parse::<u64>().unwrap());
-            }
-        }
-    }
+            let n = t.strip_prefix("socket:[")?.strip_suffix(']')?;
+            n.parse().ok()
+        })
+        .collect())
+}
+
+/// The TCP sockets of this network namespace that are not listening and
+/// belong to a process: inode, owner and state. One that no process has
+/// taken yet, or that every process has closed, has the inode 0.
+fn tcp_sockets() -> Vec<(u64, u32, String)> {
     let mut out = Vec::new();
     for table in ["tcp", "tcp6"] {
-        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/self/net/{table}")) else {
             continue;
         };
         for line in text.lines().skip(1) {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 10 {
+            // 0A: listening.
+            if f.len() < 10 || f[3] == "0A" || f[9] == "0" {
                 continue;
             }
-            let (state, inode) = (f[3], f[9].parse::<u64>().unwrap_or(0));
-            // 0A: listening.
-            if state != "0A" && inodes.contains(&inode) {
-                out.push((inode, state.to_owned()));
-            }
+            out.push((
+                f[9].parse().unwrap(),
+                f[7].parse().unwrap(),
+                f[3].to_owned(),
+            ));
         }
     }
     out
+}
+
+/// This user's connected TCP sockets that no process it may look into has.
+/// The agent is not dumpable (C49), so its descriptors are hidden from its
+/// own user, and with them which sockets are its own: they are among these.
+/// A socket that another thread closes between the two readings is gone at
+/// the second look and is left out.
+fn hidden_tcp() -> BTreeSet<(u64, String)> {
+    let me = rustix::process::geteuid().as_raw();
+    let look = || -> BTreeMap<u64, String> {
+        // The table first: what is opened after it is in no answer.
+        let mut found: BTreeMap<u64, String> = tcp_sockets()
+            .into_iter()
+            .filter(|(_, uid, _)| *uid == me)
+            .map(|(inode, _, state)| (inode, state))
+            .collect();
+        for process in std::fs::read_dir("/proc").unwrap().flatten() {
+            let name = process.file_name().to_string_lossy().into_owned();
+            if name.bytes().all(|b| b.is_ascii_digit()) {
+                for inode in sockets_of(&name).unwrap_or_default() {
+                    found.remove(&inode);
+                }
+            }
+        }
+        found
+    };
+    let first = look();
+    if first.is_empty() {
+        return BTreeSet::new();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    look()
+        .into_iter()
+        .filter(|(inode, _)| first.contains_key(inode))
+        .collect()
+}
+
+/// The TCP sockets of the agent `pid` that are not listening, with their
+/// state: from its descriptors where this user may see them (root), and
+/// otherwise the hidden ones that were not there `before` the agent was.
+fn connected_tcp(pid: u32, before: &BTreeSet<(u64, String)>) -> Vec<(u64, String)> {
+    match sockets_of(&pid.to_string()) {
+        Ok(own) => tcp_sockets()
+            .into_iter()
+            .filter(|(inode, _, _)| own.contains(inode))
+            .map(|(inode, _, state)| (inode, state))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => hidden_tcp()
+            .into_iter()
+            .filter(|(inode, _)| !before.iter().any(|(b, _)| b == inode))
+            .collect(),
+        Err(e) => panic!("the descriptors of the agent: {e}"),
+    }
 }
 
 /// Stand-in for "nothing in a pod can open a connection to the Hub": the
@@ -197,6 +254,7 @@ fn the_agent_opens_no_connection_of_its_own_for_the_hub_socket() {
     let d = |n: &str| tmp.path().join(n).to_string_lossy().into_owned();
     let (app, sock, hub) = (d("app.sock"), d("agent.sock"), d("hub.sock"));
     let pem = auth.pem();
+    let before = hidden_tcp();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-agent"))
         .args([
             "--instance",
@@ -224,9 +282,30 @@ fn the_agent_opens_no_connection_of_its_own_for_the_hub_socket() {
     let mut lines = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     lines.read_line(&mut line).unwrap();
-    assert!(line.contains("listening on"), "{line}");
+    // `openseat-agent: listening on ADDRESS:PORT fingerprint HEX`
+    let address: std::net::SocketAddr = line
+        .split("listening on ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no start line: {line:?}"))
+        .parse()
+        .unwrap();
     let outcome = std::panic::catch_unwind(|| {
-        assert!(connected_tcp(pid).is_empty(), "{:?}", connected_tcp(pid));
+        let connected = || connected_tcp(pid, &before);
+        assert!(connected().is_empty(), "{:?}", connected());
+        // The control: a connection the agent does have is seen, and is gone
+        // once it is closed. What is opened to it is one, as a Hub's is.
+        let within = |what: &str, seen: bool| {
+            let start = std::time::Instant::now();
+            while connected().is_empty() == seen {
+                assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let to_agent = std::net::TcpStream::connect(address).unwrap();
+        within("a connection of the agent is not seen", true);
+        drop(to_agent);
+        within("the agent keeps a connection that was closed", false);
         let mut c = std::os::unix::net::UnixStream::connect(&hub).unwrap();
         c.write_all(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\n\r\n")
             .unwrap();
@@ -237,11 +316,8 @@ fn the_agent_opens_no_connection_of_its_own_for_the_hub_socket() {
         let start = std::time::Instant::now();
         let mut got = Vec::new();
         let ended = loop {
-            assert!(
-                connected_tcp(pid).is_empty(),
-                "the agent opened a connection: {:?}",
-                connected_tcp(pid)
-            );
+            let open = connected();
+            assert!(open.is_empty(), "the agent opened a connection: {open:?}");
             let mut b = [0u8; 64];
             match c.read(&mut b) {
                 Ok(0) => break true,

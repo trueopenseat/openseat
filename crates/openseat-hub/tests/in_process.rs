@@ -2425,14 +2425,19 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
     const K1: &str = "galaxy-server";
     const K2: &str = "galaxy-space";
     const K3: &str = "galaxy-group";
-    let extra = "allow_insecure_cookies = true";
     let dir = tempfile::Builder::new()
         .prefix("osh")
         .tempdir_in("/tmp")
         .unwrap();
-    let app = startup::build(config(dir.path(), extra), None)
-        .await
-        .unwrap();
+    // One of its spaces is public, which the `process` backend is refused
+    // unless the safeguards are lifted. `config` lifts them on Postgres
+    // only; this test is of the role keys and needs them lifted on both.
+    let config = || {
+        let mut config = config(dir.path(), "allow_insecure_cookies = true");
+        config.safeguards.allow_unprotected = true;
+        config
+    };
+    let app = startup::build(config(), None).await.unwrap();
     startup::recover(&app).await.unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap().password;
     let admin = token_for(&app, "admin", &otp, true).await;
@@ -2562,9 +2567,7 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
     drop(one);
 
     // A Hub of this release starts on that schema.
-    let app = startup::build(config(dir.path(), extra), None)
-        .await
-        .unwrap();
+    let app = startup::build(config(), None).await.unwrap();
     startup::recover(&app).await.unwrap();
     let two = Fixture {
         router: api::router(Arc::clone(&app)),

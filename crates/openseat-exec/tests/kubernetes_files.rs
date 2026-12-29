@@ -542,6 +542,33 @@ async fn a_log_replaced_by_a_link_is_not_followed() {
         .unwrap();
 }
 
+/// Gives `dir` a group that is not `volume_group`, as a directory the node
+/// made has: root takes any id, another user can give away only to a group
+/// it is a member of. `false`, said with the test's name, where the user is
+/// in no other group. `OPENSEAT_TEST_UNPRIVILEGED`, which the hosted job
+/// `check` sets for its user of several groups, makes that a failure.
+fn give_to_another_group(test: &str, dir: &Path, volume_group: u32) -> bool {
+    let other = if rustix::process::geteuid().is_root() {
+        Some(volume_group + 4242)
+    } else {
+        rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.as_raw())
+            .find(|g| *g != volume_group)
+    };
+    let Some(other) = other else {
+        assert!(
+            std::env::var_os("OPENSEAT_TEST_UNPRIVILEGED").is_none(),
+            "{test} needs root or a user of a second group, and OPENSEAT_TEST_UNPRIVILEGED is set"
+        );
+        eprintln!("skipped: {test}: needs root or a user of a second group");
+        return false;
+    };
+    std::os::unix::fs::chown(dir, None, Some(other)).unwrap();
+    true
+}
+
 /// C55: a pod that mounted a directory the Hub did not make is deleted,
 /// and the directory, which the node made for it, is removed after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -556,7 +583,13 @@ async fn a_directory_the_node_made_is_removed_after_its_pod_is_deleted() {
     std::fs::create_dir_all(&stray).unwrap();
     std::fs::write(stray.join("written-by-the-pod"), b"x").unwrap();
     let group = std::fs::metadata(f.layout.data_dir()).unwrap().gid();
-    std::os::unix::fs::chown(&stray, None, Some(group + 4242)).unwrap();
+    if !give_to_another_group(
+        "a_directory_the_node_made_is_removed_after_its_pod_is_deleted",
+        &stray,
+        group,
+    ) {
+        return;
+    }
     let mut plan = backend.pod_plan(&spec).await.unwrap();
     plan.expected.mounts = Some(vec![ExpectedMount {
         path: stray.to_string_lossy().into_owned(),
@@ -1965,7 +1998,13 @@ async fn a_directory_the_node_made_for_a_maintenance_pod_is_removed() {
     std::fs::write(data.join("written-by-the-pod"), b"x").unwrap();
     // As the node leaves it: not the Hub's (here by its group).
     let group = std::fs::metadata(f.layout.data_dir()).unwrap().gid();
-    std::os::unix::fs::chown(&data, None, Some(group + 4242)).unwrap();
+    if !give_to_another_group(
+        "a_directory_the_node_made_for_a_maintenance_pod_is_removed",
+        &data,
+        group,
+    ) {
+        return;
+    }
     backend.work().deny_removal_until_empty(&data);
     backend.work().expect_host_mounts(true);
     // The pod's start fails as a mismatch of the volume; the directory,
