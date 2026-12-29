@@ -321,12 +321,15 @@ struct Controllers {
 /// One galaxy role whose holders control the code of the galaxy's spaces.
 struct RoleHolders {
     role: String,
+    /// Every account, also one that is disabled.
     people: usize,
+    disabled: usize,
     groups: Vec<String>,
 }
 
 /// The members of the galaxy that control the code of its spaces, by their
-/// role. An account that is disabled holds nothing and is not counted.
+/// role. An account that is disabled holds nothing now, and is counted and
+/// told apart: nobody is asked again when it is enabled.
 /// Read after the galaxy, whose control revision is then not newer than what
 /// is shown.
 async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolders>, Error> {
@@ -340,9 +343,6 @@ async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolder
     let disabled: HashSet<UserId> = users.iter().filter(|u| u.disabled).map(|u| u.id).collect();
     let mut found: BTreeMap<String, RoleHolders> = BTreeMap::new();
     for member in members {
-        if matches!(member.principal, RulePrincipal::User(id) if disabled.contains(&id)) {
-            continue;
-        }
         let role = roles.galaxy(&member.role);
         // A role this node does not know may let its holders do anything.
         if role.is_some_and(|r| !controls_code(r.space_perms)) {
@@ -354,10 +354,14 @@ async fn galaxy_controllers(app: &App, galaxy: &Galaxy) -> Result<Vec<RoleHolder
             .or_insert_with(|| RoleHolders {
                 role: name,
                 people: 0,
+                disabled: 0,
                 groups: Vec::new(),
             });
         match member.principal {
-            RulePrincipal::User(_) => holders.people += 1,
+            RulePrincipal::User(id) => {
+                holders.people += 1;
+                holders.disabled += usize::from(disabled.contains(&id));
+            }
             RulePrincipal::Group(id) => holders.groups.push(group_name(app, id).await?),
         }
     }
@@ -492,7 +496,12 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
     for holders in by_role {
         let mut parts = Vec::new();
         if holders.people > 0 {
-            parts.push(people_count(holders.people));
+            let disabled = match (holders.people, holders.disabled) {
+                (_, 0) => String::new(),
+                (1, _) => ", disabled now".to_owned(),
+                (_, n) => format!(", {n} of them disabled now"),
+            };
+            parts.push(people_count(holders.people) + &disabled);
         }
         if !holders.groups.is_empty() {
             parts.push(groups_listed(&holders.groups));
@@ -534,8 +543,7 @@ fn galaxy_sentence(galaxy: &str, by_role: &[RoleHolders], by_rule: &Controllers)
          may deploy or change its settings or secrets controls its code, and so what it does \
          with your account. These may:</p><ul>{sources}</ul>{left}<p>You are asked again when \
          the members or the roles of the galaxy change, and when the space gets another owner. \
-         You are not asked again when the space's own rules or the members of a group change, or \
-         when an account that is disabled now is enabled.</p>",
+         You are not asked again when the space's own rules or the members of a group change.</p>",
         escape(galaxy)
     )
 }
@@ -934,12 +942,14 @@ mod tests {
         let by_role = [
             RoleHolders {
                 role: "lead<b>".into(),
-                people: 2,
+                people: 12,
+                disabled: 2,
                 groups: names(&["crew", "team"]),
             },
             RoleHolders {
                 role: "owner".into(),
                 people: 0,
+                disabled: 0,
                 groups: names(&["ops"]),
             },
         ];
@@ -951,8 +961,8 @@ mod tests {
         };
         let said = galaxy_sentence("analytics", &by_role, &by_rule);
         for part in [
-            "<li>The galaxy role <strong>lead&lt;b&gt;</strong>: 2 people, and the members of \
-             2 groups: <strong>crew</strong>, <strong>team</strong></li>",
+            "<li>The galaxy role <strong>lead&lt;b&gt;</strong>: 12 people, 2 of them disabled \
+             now, and the members of 2 groups: <strong>crew</strong>, <strong>team</strong></li>",
             "<li>The galaxy role <strong>owner</strong>: the members of 1 group: \
              <strong>ops</strong></li>",
             "<li>The space's own rules: 1 person: <strong>bob</strong>; and the members of 1 \

@@ -192,6 +192,8 @@ impl Dispatcher {
     /// A change of a held space: its instances, of no spec it wants, drain
     /// and are then stopped on the backend that listed them.
     pub(crate) fn place_held(&self, shared: &Arc<crate::space::Shared>, spec: &Arc<WantedSpec>) {
+        // Until they are placed they are neither held nor counted.
+        let _adopting = Adopting::begin(&self.ctx.adopting);
         let Some(listed) = self.held_spaces().remove(&shared.id) else {
             return;
         };
@@ -249,7 +251,7 @@ impl Dispatcher {
         Unseen { spaces, backends }
     }
 
-    fn held_spaces(
+    pub(crate) fn held_spaces(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<SpaceId, Vec<(String, ListedInstance)>>> {
         self.ctx

@@ -380,7 +380,10 @@ it:
 *   reports `empty`, which `admin nodes` shows as `draining (empty)`, when
     it has no instance, run or build. A node that is empty may be stopped
     without losing anything; its one-node spaces are then free for
-    another node to take.
+    another node to take. A node that may run something it cannot see is
+    not empty: a backend has not answered since the Hub started, or
+    instances run whose space it cannot read. `admin nodes` (as a warning of
+    the node), the dashboard and the Hub's log say which, and what to do.
 
 A space that already has its `max_instances`, as one with a minimum equal
 to its maximum has, is replaced all the same: the other nodes start up to
@@ -408,7 +411,12 @@ have no replacement and may not start one: they refuse new visitors with
 With `--deadline`, what is left at the deadline is stopped: the
 instances, with their WebSockets, and the runs of this node; the stops are
 asked again at every look until nothing is left. Without a deadline the
-drain waits for ever. An instance that crashed counts as left until its
+drain waits for ever. What the node cannot see it cannot stop: after the
+deadline it still is not `empty`, and the warning says that the deadline is
+over. Make the backend answer, and the node adopts and stops what it finds. Or
+stop the Hub: its instances go on, the node leaves as `stopped_running`, and
+[volumes](#who-may-still-use-a-volume) wait for it; then switch the host off.
+Until then the node's one-node spaces are not free either. An instance that crashed counts as left until its
 stop is confirmed, and a held space is freed only when the node has
 nothing of it counted.
 
@@ -641,15 +649,23 @@ volume is not removed. The message says what is waited for:
     node was there before, so a new node costs this hour too;
 *   another node that says that it may run something it cannot count: for as long
     as it says so. That is a node with a backend that has not answered since the
-    Hub started, or with instances whose space it cannot read. See to the
-    backend, or stop the node;
-*   a node that stopped and left its instances running: until it has been back
-    for one hour, and for 24 hours at most;
+    Hub started, or with instances whose space it cannot read. Stopping the Hub
+    does not help: the instances go on, and the node then counts as one that
+    left them running. Make the backend answer (for `systemd`, start the helper;
+    the Hub's log names the backend and the reason), and make the space
+    readable again by a new deployment. When that cannot be done, switch the
+    host off: the node is then declared gone, and counts for one hour;
+*   a node that stopped and left its instances running, or whose start was
+    refused before it had taken them over: until it has been back for one hour,
+    and for 24 hours at most;
 *   everything, after `openseat-hub db copy`: for one hour from the copy.
 
 A node does not wait for its own earlier start: a Hub knows what it runs as soon
 as it has taken over the instances of before, a few moments after its start. So
-on a single node a restart makes no volume wait.
+on a single node a restart makes no volume wait. In a cluster the node must be
+the same host, not started again since: a new host that takes the name of
+another one waits an hour for that one, and so does a host for itself after a
+reboot.
 
 The same holds for turning shared writers off: it is refused while two spaces
 write, or while one does and another one of before may still.

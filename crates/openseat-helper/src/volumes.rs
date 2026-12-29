@@ -1378,6 +1378,37 @@ pub struct Volumes<'a> {
 }
 
 impl Helper {
+    /// What the log says at the start of the helper, where volumes have hard
+    /// quotas, of units that an earlier helper started: they go on without
+    /// the filter of `project_filter` (GX-29), of whichever space they are.
+    pub fn units_without_the_project_filter(&self) -> Vec<String> {
+        const NAMED: usize = 10;
+        if self.policy.project_ids.is_none() {
+            return Vec::new();
+        }
+        let records = match self.systemd.every_unit() {
+            Ok(records) => records,
+            Err(e) => return vec![format!("the units of an earlier helper are not known: {e}")],
+        };
+        let (first, last) = self.policy.uid_range;
+        let left: Vec<&str> = records
+            .iter()
+            .filter(|r| !r.keeps_projects && r.info.state != UnitState::Failed)
+            .filter(|r| r.uid.is_some_and(|uid| (first..=last).contains(&uid)))
+            .map(|r| r.info.unit.as_str())
+            .collect();
+        if left.is_empty() {
+            return Vec::new();
+        }
+        let named = left[..left.len().min(NAMED)].join("`, `");
+        vec![format!(
+            "{} unit(s) were started by an earlier version of the helper, and their programs \
+             could leave the hard quota of a volume; restart the instances of their spaces and \
+             let their runs end: `{named}`",
+            left.len()
+        )]
+    }
+
     /// The volumes, to look at or to change those that are there.
     pub fn volumes(&self) -> Done<Volumes<'_>> {
         Ok(Volumes {

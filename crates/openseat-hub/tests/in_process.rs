@@ -2372,7 +2372,7 @@ async fn a_hub_stopped_is_built_again_at_once_while_a_clone_of_it_lives() {
         startup::recover(&app).await.unwrap();
         app.dispatcher.shutdown();
         app.events.flush().await;
-        app.holding.release().await;
+        app.holding.release(false).await;
         app.store.close().await;
         kept.push(app);
     }

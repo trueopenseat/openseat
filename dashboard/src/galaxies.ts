@@ -59,12 +59,12 @@ function within(galaxy: GalaxyData, perm: GalaxyPermission): boolean {
 
 async function galaxiesScreen(mine: number): Promise<void> {
   const offers = h("div", { class: "gx", "aria-busy": "true" });
-  const old = h("div", null);
+  const old = h("div", { "aria-busy": "true" });
   const body = h("div", { class: "gx" });
   mount(root(), h("h1", null, "Galaxies"), h("p", { class: "sub" }, GALAXY_IS), old, offers, body);
   await Promise.all([
     offersPart(mine, offers),
-    oldSignIn(mine, old),
+    oldSignIn(mine, old).finally(() => old.removeAttribute("aria-busy")),
     pagedScreen<GalaxyData>(mine, body, "Galaxies you may open", "galaxies", null, (rows) =>
       rows.length === 0
         ? emptyState(

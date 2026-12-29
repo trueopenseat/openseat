@@ -1953,8 +1953,9 @@ pub async fn recover(app: &App) -> Result<(), String> {
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
     // Only now: before the adoption a volume looks unused while the instance
     // that writes to it still runs. A backend that is held does not wait for
-    // this: what may run unseen on it keeps the volumes it had, and the
-    // volumes of the other backends are looked after.
+    // this: the volumes of the other backends are looked after, except those
+    // that a space had before (a row of a former user), since what may run
+    // unseen may still use them.
     app.deployer.start_volumes();
     // What was adopted has its places asked for now: those that find none
     // are stopped, newest first (C99), and the poll for spaces below
@@ -2163,6 +2164,11 @@ struct GivenPods {
     /// no backend lists it as this member's any more. Should this process
     /// end first, a later member of this node takes the rows: they carry
     /// its name (C34).
+    ///
+    /// `Dispatcher::runs_unseen` does not count them: no backend that runs
+    /// its instances elsewhere has volumes (`Backend::volume_support`). One
+    /// that gets them must count here first, or a volume is given to
+    /// another writer while such a pod still writes.
     pending: std::sync::Mutex<HashSet<InstanceId>>,
     /// One taking up at a time: a second waits and finds what the first
     /// adopted known.
@@ -2917,7 +2923,9 @@ pub(crate) async fn runs_something(app: &App) -> bool {
         return false;
     };
     let me = member.id();
-    if !live_instances(&app.dispatcher).is_empty() {
+    // Also what this Hub cannot count: on a backend that does not answer, or
+    // of a space whose spec it cannot read.
+    if !live_instances(&app.dispatcher).is_empty() || app.dispatcher.runs_unseen() {
         return true;
     }
     let runs = app.store.list_unfinished_runs().await;
@@ -2929,6 +2937,12 @@ pub(crate) async fn runs_something(app: &App) -> bool {
         }
         _ => true,
     }
+}
+
+/// Ends the member at an orderly stop, as what goes on of this node says.
+pub async fn leave(app: &App) {
+    let running = runs_something(app).await;
+    app.holding.leave(running).await;
 }
 
 /// Runs the server until it is asked to stop.
@@ -3090,8 +3104,7 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     // An orderly stop ends the member's row (C111): as `stopped` when
     // nothing of this node runs, as `stopped_running` while instances or
     // runs go on. The next Hub on this host succeeds it at once.
-    let running = runs_something(&app).await;
-    app.holding.leave(running).await;
+    leave(&app).await;
     app.store.close().await;
     Ok(())
 }

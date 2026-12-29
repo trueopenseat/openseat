@@ -485,10 +485,7 @@ pub enum StartCase {
 /// ([`host_mark`]). The process number is not looked at: it proves
 /// nothing.
 fn proven(member: &Member, mark: &HostMark) -> bool {
-    !mark.boot_id.is_empty()
-        && member.host.boot_id == mark.boot_id
-        && member.host.lock_dev == mark.lock_dev
-        && member.host.lock_ino == mark.lock_ino
+    member.host.is_same_host(mark)
 }
 
 /// The case of a start, from the rows of the node's name, this host's
@@ -884,6 +881,8 @@ pub struct Membership {
     /// nothing said, `1` something is left, `2` it is empty. Published
     /// with each heartbeat.
     emptied: std::sync::atomic::AtomicU8,
+    /// What a drain waits for and nobody sees, published as warnings.
+    drain_waits: Mutex<Vec<String>>,
     /// Adds to what the heartbeats publish, each time (stage 5, piece
     /// 5.2c2).
     publisher: Mutex<Option<Publisher>>,
@@ -997,8 +996,9 @@ impl Membership {
             Err(refusal) => {
                 // The row this start made is ended again, so that the
                 // next start is not kept out by it; a store that is away
-                // leaves the row to time out.
-                if let Err(e) = hold.leave(false).await {
+                // leaves the row to time out. What the member before it
+                // left has not been adopted, and may run.
+                if let Err(e) = hold.leave(true).await {
                     tracing::warn!(
                         "the member of this start could not be ended after the refusal: {e}"
                     );
@@ -1040,6 +1040,7 @@ impl Membership {
             why_lost: Mutex::new(None),
             published: Mutex::new(None),
             emptied: std::sync::atomic::AtomicU8::new(0),
+            drain_waits: Mutex::default(),
             publisher: Mutex::new(None),
             beats: Mutex::new(openseat_deploy::janitor::OwnBeats::default()),
             steps: std::sync::OnceLock::new(),
@@ -1794,8 +1795,10 @@ impl Membership {
 
     /// What the node says of its work while it drains: `Some(true)` when
     /// it has no instance, run or build left (piece 5.2e1). `None` when it
-    /// says nothing.
-    pub fn report_empty(&self, empty: Option<bool>) {
+    /// says nothing. `waits` says what the drain waits for that no count of
+    /// instances shows: the node's warnings have it.
+    pub fn report_empty(&self, empty: Option<bool>, waits: Vec<String>) {
+        *locked(&self.drain_waits) = waits;
         let value = match empty {
             None => 0,
             Some(false) => 1,
@@ -1843,6 +1846,8 @@ impl Membership {
                 1 => Some(false),
                 _ => Some(true),
             };
+            let waits = locked(&self.drain_waits);
+            published.warnings.extend(waits.iter().cloned());
             Some(published.text())
         });
         let was_late = self.age() > STOP_WORK_AFTER;

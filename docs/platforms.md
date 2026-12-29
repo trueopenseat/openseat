@@ -27,7 +27,8 @@ and deployments of FastAPI, Shiny for Python and Streamlit through the Hub
 The neutral suite (stage 4, C46) is the end-to-end tests of the Hub that
 name no mechanism: `e2e_fastapi`, `e2e_sessions`, `e2e_per_user`,
 `e2e_jobs`, `e2e_hub_socket`, `e2e_unstable_parts`, `e2e_variants`,
-`e2e_scheduler` and `e2e_rebuild`. They take their backend from `OPENSEAT_TEST_BACKEND`:
+`e2e_scheduler`, `e2e_rebuild` and `e2e_volumes`. They take their backend
+from `OPENSEAT_TEST_BACKEND`:
 unset, `process`; `systemd` on a host that `scripts/host-tests.sh` set
 up; `podman` on a host with the `podman` kind's set-up (below); any
 other value fails them and names the variable. Locally and in
@@ -65,6 +66,7 @@ decision:
 | `e2e_fastapi` | Runs. The parts that name the testing backend are skipped by name (C46). |
 | `e2e_sessions` | Runs, but for the look into the environments' directories, which the kind keeps in its own trees (C89). |
 | `e2e_per_user`, `e2e_hub_socket`, `e2e_variants`, `e2e_scheduler`, `e2e_rebuild` | Run. The parts that speak on a Hub socket as the space's user are skipped by name (C46). |
+| `e2e_volumes` | Runs whole. So far only its two tests with jobs have run on a real Podman ([podman.md](./podman.md#what-was-not-tried)). |
 | `e2e_unstable_parts` | Runs. For the build step of a content type it checks that the kind refuses the deployment when it is planned, with `plan.tool_unavailable` (C138(10)). |
 | `e2e_jobs` | Runs. Left out whole: the R script (C108), the Quarto and R Markdown documents, all of which need Quarto or Pandoc, which the neutral image does not hold (C145(3)), and the tests whose runs wait for files of the test's directory (C46). The tests of published outputs, their limits and hostile output run: their output is written by a script of the bundle, with the test content type `output-script` (`tests/fixtures/output-type`). |
 

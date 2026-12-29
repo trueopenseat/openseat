@@ -123,6 +123,9 @@ pub struct Probing<'a> {
     pub hidden: Vec<PathBuf>,
     /// `/proc/net/route`, for the gateways.
     pub route: PathBuf,
+    /// Whether the host has no IPv6, as the Hub reads it
+    /// ([`crate::podman::host::without_ipv6`]); see [`not_reached`].
+    pub without_ipv6: bool,
     /// The maker's identity every probe container carries
     /// ([`crate::podman::maint::this_maker`]).
     pub maker: &'a str,
@@ -1309,9 +1312,14 @@ async fn build_probes(
             let other: Vec<String> = list
                 .iter()
                 .zip(outside)
-                .filter(|(r, _)| {
+                .filter(|(r, t)| {
                     r["ok"] != true
-                        && !BUILD_NOT_REACHED.contains(&r["errno_name"].as_str().unwrap_or(""))
+                        && !not_reached(
+                            &BUILD_NOT_REACHED,
+                            r["errno_name"].as_str().unwrap_or(""),
+                            t,
+                            p.without_ipv6,
+                        )
                 })
                 .map(|(r, t)| format!("{t}: {}", r["errno_name"].as_str().unwrap_or("no error")))
                 .collect();
@@ -1585,7 +1593,7 @@ pub async fn establish(p: &Probing<'_>, service: ServiceLimits) -> Result<Found,
     let builds = builds_attempts(p, service, &listeners).await?;
     drop(listeners);
     drop(loopback);
-    let judged = judge_net(&targets, &net);
+    let judged = judge_net(&targets, &net, p.without_ipv6);
     // A reached target makes `network_policy` missing too (section 12 of
     // the review of 4.3-E's fixes, item 8); one not judged leaves it
     // pending, and `allow` is refused until a probe shows it.
@@ -1626,6 +1634,21 @@ pub const NOT_REACHED: [&str; 5] = [
     "ENETUNREACH",
     "EHOSTUNREACH",
 ];
+
+/// Whether a connection to `target` that failed with `errno` counts as not
+/// reached: one of `list`, or `EAFNOSUPPORT` when both hold: the target is
+/// an IPv6 address, and the host has no IPv6 (`without_ipv6`, read by the
+/// Hub, never the container's word). The kernel then makes no socket for
+/// the address, in a container or outside. On a host with IPv6, or for
+/// another address, the same error is not explained and stays unjudged.
+fn not_reached(list: &[&str], errno: &str, target: &str, without_ipv6: bool) -> bool {
+    let ipv6 = || {
+        target
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.ip().to_canonical().is_ipv6())
+    };
+    list.contains(&errno) || (errno == "EAFNOSUPPORT" && without_ipv6 && ipv6())
+}
 
 /// Why `allow` is refused after the allowed network's probe said `why`.
 fn allow_refused_text(why: &str) -> String {
@@ -1693,7 +1716,11 @@ impl Target {
 
 /// C137(1): `Refused` needs at least one listener of the Hub among the
 /// targets, judged not reached.
-pub fn judge_net(targets: &[(String, Target)], net: &Option<Value>) -> (ProbeOutcome, String) {
+pub fn judge_net(
+    targets: &[(String, Target)],
+    net: &Option<Value>,
+    without_ipv6: bool,
+) -> (ProbeOutcome, String) {
     let Some(found) = results(net) else {
         return (
             ProbeOutcome::Unknown,
@@ -1721,7 +1748,7 @@ pub fn judge_net(targets: &[(String, Target)], net: &Option<Value>) -> (ProbeOut
         } else if *filtered
             && !result["errno_name"]
                 .as_str()
-                .is_some_and(|e| NOT_REACHED.contains(&e))
+                .is_some_and(|e| not_reached(&NOT_REACHED, e, target, without_ipv6))
         {
             unjudged.push(format!(
                 "{target} (failed with {}, not with one of {} that say no answer came from it)",
@@ -1805,7 +1832,7 @@ mod tests {
             Some(e) => serde_json::json!({"target": t, "ok": false, "errno_name": e}),
             None => serde_json::json!({"target": t, "ok": true}),
         };
-        let judged = |results: Value| judge_net(&targets, &answer(results)).0;
+        let judged = |results: Value| judge_net(&targets, &answer(results), false).0;
         assert_eq!(
             judged(serde_json::json!([
                 r("192.0.2.7:4000", Some("EPERM")),
@@ -1820,6 +1847,7 @@ mod tests {
                 r("192.0.2.7:4000", None),
                 r("127.0.0.1:4000", Some("ETIMEDOUT"))
             ])),
+            false,
         );
         assert!(
             detail.ends_with(
@@ -1874,7 +1902,7 @@ mod tests {
             ])),
             ProbeOutcome::Unknown
         );
-        assert_eq!(judge_net(&targets, &None).0, ProbeOutcome::Unknown);
+        assert_eq!(judge_net(&targets, &None, false).0, ProbeOutcome::Unknown);
         assert_eq!(
             judged(serde_json::json!([
                 r("192.0.2.7:4000", Some("EPERM")),
@@ -1899,7 +1927,7 @@ mod tests {
             r("169.254.169.254:80", "ETIMEDOUT"),
             r("127.0.0.1:4000", "ECONNREFUSED"),
         ]}));
-        let (outcome, why) = judge_net(&without, &answer);
+        let (outcome, why) = judge_net(&without, &answer, false);
         assert_eq!(outcome, ProbeOutcome::Unknown, "{why}");
         assert!(why.contains("no listener of the Hub"), "{why}");
         let with = vec![
@@ -1910,7 +1938,7 @@ mod tests {
             r("192.0.2.7:4000", "ETIMEDOUT"),
             r("169.254.169.254:80", "ETIMEDOUT"),
         ]}));
-        assert_eq!(judge_net(&with, &answer).0, ProbeOutcome::Refused);
+        assert_eq!(judge_net(&with, &answer, false).0, ProbeOutcome::Refused);
     }
 
     /// [C135] The kind of each reached target is read back from the
@@ -1932,7 +1960,7 @@ mod tests {
             ok("192.0.2.7:42255"), no("192.0.2.8:4000"), ok("169.254.169.254:80"),
             ok("127.0.0.1:4000"),
         ]}));
-        let (outcome, detail) = judge_net(&targets, &answer);
+        let (outcome, detail) = judge_net(&targets, &answer, false);
         assert_eq!(outcome, ProbeOutcome::Allowed, "{detail}");
         assert_eq!(
             Target::Listener.reached_in(&detail),

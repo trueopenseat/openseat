@@ -1339,3 +1339,82 @@ fn without_both_backends_the_test_fails_unless_the_skip_is_asked_for_by_name() {
     assert!(can_run(Some("no helper".into()), Some("0")).is_err());
     assert!(!can_run(Some("no helper".into()), Some("1")).unwrap());
 }
+
+/// GX4: a volume belongs to the backend that made it. A space on `sys` does
+/// not get one of `pod`, and a space on `pod` that mounts one does not move
+/// to `sys`; both refusals are `volume.backend_mismatch`. Jobs of bash only,
+/// so nothing is fetched from a package index.
+#[test]
+fn a_volume_of_podman_is_refused_to_a_space_on_systemd() {
+    let skip = std::env::var(SKIP_VARIABLE).ok();
+    match can_run(missing(), skip.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(why) => panic!("{why}"),
+    }
+    let mut checks = Checks::default();
+    checks.check("MOVE-VOLUME", || {
+        let hub = serving_hub()?;
+        let cli = |dir: Option<&Path>, line: &str| {
+            let args: Vec<&str> = line.split_whitespace().collect();
+            cli_within(&hub, dir, &args, MOVE_BOUND)
+        };
+        let done = |dir: Option<&Path>, line: &str| match cli(dir, line)? {
+            ran if ran.code == 0 => Ok(ran.stdout),
+            ran => Err(format!(
+                "`{line}`: {} / the Hub's log: {}",
+                ran.all(),
+                hub.log()
+            )),
+        };
+        let refused = |line: &str, names: [&str; 2]| {
+            let ran = cli(None, line)?;
+            let right = ran.code != 0
+                && ran.stderr.contains("volume.backend_mismatch")
+                && names.iter().all(|name| ran.stderr.contains(name));
+            if right {
+                Ok(ran.stderr)
+            } else {
+                Err(format!("`{line}` ended with {}: {}", ran.code, ran.all()))
+            }
+        };
+        done(None, "galaxy create moves --owner admin")?;
+        done(None, "admin galaxies bounds moves --volume-quota 1GiB")?;
+        done(
+            None,
+            "galaxy volume create moves shared --size 50MiB --kind podman --backend pod",
+        )?;
+        for (space, backend) in [("on-sys", "sys"), ("on-pod", "pod")] {
+            let dir = hub.dir.path().join("projects").join(space);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = format!(
+                "schema_version = 1\n\n[space]\nname = \"{space}\"\ntype = \"script-bash\"\n\n\
+                 [backend]\nname = \"{backend}\"\n"
+            );
+            std::fs::write(dir.join("openseat.toml"), file).unwrap();
+            let script = "set -eu\ncd \"$OPENSEAT_VOLUME_SHARED\"\necho rows > rows\ncat rows\n";
+            std::fs::write(dir.join("main.sh"), script).unwrap();
+            done(Some(&dir), "deploy --galaxy moves")?;
+        }
+        let mount = refused(
+            "galaxy volume mount moves shared on-sys --read-only",
+            ["`pod`", "`sys`"],
+        )?;
+        done(None, "galaxy volume mount moves shared on-pod")?;
+        let ran = done(None, "run on-pod --follow")?;
+        if !ran.contains("rows") {
+            return Err(format!("the job on `pod` did not use the volume: {ran}"));
+        }
+        let moved = refused(
+            "admin rebuild on-pod --to-backend sys --allow-weaker",
+            ["`on-pod`", "`shared`"],
+        )?;
+        done(None, "galaxy volume unmount moves shared on-pod")?;
+        for space in ["on-sys", "on-pod"] {
+            done(None, &format!("delete --space {space} --yes"))?;
+        }
+        done(None, "galaxy volume delete moves shared --yes")?;
+        Ok(format!("the mount: {mount} / the move: {moved}"))
+    });
+    assert!(checks.failed.is_empty(), "failed: {:?}", checks.failed);
+}

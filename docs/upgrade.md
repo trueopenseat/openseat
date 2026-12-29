@@ -877,11 +877,15 @@ that an earlier helper started goes on without it. While such a unit of a
 space is there, the helper starts nothing of that space with a volume that
 has a hard quota; the error names the unit and says to restart the space's
 instances. Restart them after the upgrade, before you give the space such a
-volume. A run ends by itself. Volumes whose quota is only measured, and
+volume. After a restart the old instance finishes its requests, which can
+take about five minutes, and until it is gone such a start is refused. A run
+ends by itself. Volumes whose quota is only measured, and
 spaces without volumes, are not held back. A unit of another space that an
 earlier helper started can still charge its own files to a volume, so
 restart the instances of every space of the node before the first volume
-with a hard quota is used.
+with a hard quota is used. When `storage.project_ids` is set, the helper
+names the units that are left in a warning at each of its starts:
+`sudo journalctl -u openseat-helper.service`.
 
 The program `/usr/lib/openseat/openseat-helper` now has mode 0711: everybody
 may run it and only root may read it. The package sets this. If you install
@@ -922,6 +926,8 @@ If a node of the older release runs beside galaxies nevertheless:
     and closes their WebSockets, within a few seconds.
 *   A run of the space that it finds at its start is left as it is. A drain
     does not wait for it, and the deadline does not stop it.
+*   It refuses a change that is made on the Access tab of the dashboard
+    (`request.invalid`), because it does not know the field `revision`.
 
 Stop that node, upgrade it, and start it again.
 
@@ -1123,7 +1129,8 @@ To upgrade:
     binary would not join or would not start.
 2.  Drain the first node (`openseat admin nodes drain`, see
     [Draining a node](./cluster.md#draining-a-node)), wait for it to be
-    empty, install the new release and start it. It applies the migrations
+    empty (`openseat admin nodes` says what a node that does not get empty
+    waits for), install the new release and start it. It applies the migrations
     of its release, under the migration lock, beside the nodes that still
     serve.
 3.  Repeat for each node, one at a time. Do not start a release more than
@@ -1214,7 +1221,10 @@ separate step that root runs only when it wants the backend
 version (`/etc/openseat/podman-setup`) changes: print the set-up again and
 run it; it keeps what is already right. Version 2 adds the directory of
 the volumes of galaxies. A host with version 1 goes on as before without
-volumes, and the Hub says so with the command that upgrades it. An older
+volumes, and the Hub says so with the command that upgrades it. For volumes,
+set `storage.volumes_dir` to a directory outside the Hub's data directory
+first, then print and run the set-up again. Apps that run go on, in the
+containers they have. An older
 release refuses a host with version 2; the way back is in
 [podman.md](./podman.md#volumes).
 
