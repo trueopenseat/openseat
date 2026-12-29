@@ -141,6 +141,9 @@ struct Knobs {
     /// cgroup's filter at the container's own socket); `ETIMEDOUT` is what
     /// a real Podman 4.9.3 with pasta showed.
     net_errno: &'static str,
+    /// Targets that begin with this fail with `EAFNOSUPPORT`, in every
+    /// probe of the network: `[` for IPv6.
+    no_family: Option<&'static str>,
     /// The probes (by mode) that end without writing an answer.
     silent: Vec<String>,
     /// How the memory probe ends. Whichever way, the manager's count of
@@ -292,6 +295,7 @@ impl Default for Knobs {
             image_missing: false,
             net_reaches: false,
             net_errno: "EPERM",
+            no_family: None,
             silent: Vec::new(),
             memory: MemoryEnd::ChildKilled,
             scope_outlives: false,
@@ -536,6 +540,10 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
         .collect();
     let mode = &args[3..];
     let refused = |errno: &str| json!({"ok": false, "errno_name": errno});
+    let failed = |target: &str, errno: &'static str| {
+        let unknown = knobs.no_family.is_some_and(|f| target.starts_with(f));
+        if unknown { "EAFNOSUPPORT" } else { errno }
+    };
     let answer = match mode[0].as_str() {
         "limits" => json!({
             "probe": "limits",
@@ -615,7 +623,7 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
                 .map(|t| if knobs.outside_reaches {
                     json!({"target": t, "ok": true})
                 } else {
-                    json!({"target": t, "ok": false, "errno_name": "ENETUNREACH"})
+                    json!({"target": t, "ok": false, "errno_name": failed(t, "ENETUNREACH")})
                 })
                 .collect::<Vec<_>>(),
         }),
@@ -647,7 +655,7 @@ fn probe_answer(body: &Value, knobs: &Knobs, limits: (u64, u64)) -> (Option<Valu
                     json!({"target": t, "ok": true})
                 } else {
                     // The cgroup's filter refuses every target.
-                    json!({"target": t, "ok": false, "errno_name": knobs.net_errno})
+                    json!({"target": t, "ok": false, "errno_name": failed(t, knobs.net_errno)})
                 })
                 .collect::<Vec<_>>(),
         }),
@@ -2236,6 +2244,7 @@ impl Place {
         std::fs::copy(seccomp, etc.join("seccomp.json")).unwrap();
         std::fs::write(r.join("mountinfo"), "").unwrap();
         std::fs::write(r.join("route"), "Iface\tDestination\tGateway\n").unwrap();
+        std::fs::write(r.join("if_inet6"), "").unwrap();
         std::fs::create_dir_all(r.join("proc")).unwrap();
         // The runtime user's slice accounts swap; its manager's cgroup
         // counts the kills for memory.
@@ -2293,6 +2302,7 @@ impl Place {
             }),
             selinux_enforce: r.join("selinux-enforce"),
             route: r.join("route"),
+            if_inet6: r.join("if_inet6"),
             show: Arc::new(move |unit, property| {
                 let found = shown
                     .lock()
@@ -5703,6 +5713,49 @@ async fn an_allowed_network_that_gets_no_answer_through_pasta_is_not_reached() {
                 "{errno}: {net:?}"
             );
             assert!(note.contains(ALLOW_REFUSED), "{errno}: {note}");
+        }
+    }
+}
+
+/// On a host without IPv6 no socket can be made for the metadata addresses
+/// of IPv6 (`EAFNOSUPPORT`), so they are not reached, by an allowed network
+/// and by a build. That holds only for an IPv6 target and only when the
+/// Hub finds no IPv6 on the host itself; in the three other cases nothing is
+/// judged and `allow` is refused. Mutations caught, for each probe:
+/// either condition left out, and the error taken as not reached always.
+#[tokio::test]
+async fn an_unsupported_family_is_not_reached_only_for_ipv6_on_a_host_without_it() {
+    if as_root() {
+        return;
+    }
+    for (family, host_has_ipv6, judged) in [
+        ("[", false, true),
+        ("[", true, false),
+        ("169.254.", false, false),
+        ("169.254.", true, false),
+    ] {
+        let case = format!("{family}, the host has IPv6: {host_has_ipv6}");
+        let place = Place::new();
+        place.fake.set(|k| k.no_family = Some(family));
+        if !host_has_ipv6 {
+            std::fs::remove_file(&place.host.if_inet6).unwrap();
+        }
+        let caps = place.backend().establish().await.unwrap();
+        let mut protections = caps.protections.iter();
+        let net = protections
+            .find(|r| r.protection == Protection::NetworkPolicy)
+            .unwrap();
+        let note = caps.note.clone().unwrap_or_default();
+        assert_eq!(note.contains(ALLOW_REFUSED), !judged, "{case}: {note}");
+        for (probe, found) in [("allow", &net.instances), ("a build", &net.builds)] {
+            if judged {
+                assert_eq!(*found, Established::Tested, "{case}, {probe}");
+            } else {
+                assert!(
+                    matches!(found, Established::Pending { .. }),
+                    "{case}, {probe}: {found:?}"
+                );
+            }
         }
     }
 }
