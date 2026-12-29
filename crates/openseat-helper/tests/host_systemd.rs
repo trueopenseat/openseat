@@ -4266,6 +4266,16 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
         run.remove(&world);
     }
 
+    // --- a run that ends by itself after a reload has its own end ---
+    // A package that is installed meanwhile reloads the service manager.
+    let own = HostRun::new(&world, "echo started\nsleep 6\n");
+    own.start(&world, Duration::from_secs(300));
+    systemctl(&["daemon-reload"]);
+    assert_eq!(own.status(&world), RunStatus::Running);
+    assert_eq!(ended_at(&world, &own).0, SUCCESS, "after a reload");
+    own.finish(&world, false);
+    own.remove(&world);
+
     // --- a run that ignores the stop signal is killed 10 s later ---
     let stubborn = HostRun::new(
         &world,

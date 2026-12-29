@@ -220,6 +220,9 @@ pub enum Value {
     },
     /// `a(sasas)`.
     Exec(Vec<Exec>),
+    /// `a(sasb)`: commands of a property without `Ex`, which has no flags
+    /// but whether a failure is ignored. See [`for_systemd`].
+    PlainExec(Vec<Exec>),
     /// `a(ssbt)`.
     Binds(Vec<Bind>),
     /// `a(ss)`: path and mount options.
@@ -353,6 +356,8 @@ pub const PROPERTIES: &[Since] = &[
     old("Environment"),
     old("ExecStartEx"),
     old("ExecStartPreEx"),
+    // For systemd before 255 only; see `keeps_its_last_step`.
+    old("ExecStopPost"),
     old("ExecStopPostEx"),
     old("Group"),
     old("IPAddressAllow"),
@@ -379,6 +384,8 @@ pub const PROPERTIES: &[Since] = &[
     old("NetworkNamespacePath"),
     old("NoNewPrivileges"),
     old("OOMPolicy"),
+    // As `ExecStopPost`.
+    old("PermissionsStartOnly"),
     old("PrivateDevices"),
     old("PrivateIPC"),
     old("PrivateNetwork"),
@@ -440,9 +447,50 @@ pub fn for_systemd_with(unit: &Unit, version: u32, table: &[Since]) -> Unit {
     }
 }
 
-/// `for_systemd_with` and the helper's own table.
+/// `for_systemd_with` and the helper's own table, and a last step that
+/// outlives a reload.
 pub fn for_systemd(unit: &Unit, version: u32) -> Unit {
-    for_systemd_with(unit, version, PROPERTIES)
+    let mut unit = for_systemd_with(unit, version, PROPERTIES);
+    if version < KEEPS_EX_COMMANDS {
+        keeps_its_last_step(&mut unit);
+    }
+    unit
+}
+
+/// The first systemd that was seen to keep the commands of a transient
+/// unit's `Ex` properties over a reload (Ubuntu 24.04). 252 does not; 253
+/// and 254 were not tried and get what 252 gets, which every version takes.
+const KEEPS_EX_COMMANDS: u32 = 255;
+
+/// systemd 252 writes `ExecStopPostEx=` into the file of a transient unit,
+/// which is no key of a unit file. After `systemctl daemon-reload`, which
+/// any package may call, it reads the file back without the command: a run
+/// that was going ended without a result, and its success was told as lost.
+/// `ExecStopPost` is written as it must be, but takes no flag. So the step
+/// is root's by `PermissionsStartOnly`, which frees the commands around the
+/// program, and not the program, from `User`. Unlike with the flag
+/// `privileged` the rest of the unit's sandbox holds for it: no capability,
+/// and the unit's system-call filter. It needs neither.
+///
+/// Only for a unit with a user, which is a run's. A network unit's last
+/// step needs its flag; where it is lost, the helper removes the namespace
+/// (`network_removal`).
+fn keeps_its_last_step(unit: &mut Unit) {
+    if !unit.names().contains(&"User") {
+        return;
+    }
+    let Some(step) = unit
+        .properties
+        .iter_mut()
+        .find(|property| property.name == "ExecStopPostEx")
+    else {
+        return;
+    };
+    if let Value::Exec(commands) = &step.value {
+        *step = prop("ExecStopPost", Value::PlainExec(commands.clone()));
+        unit.properties
+            .push(prop("PermissionsStartOnly", Value::Bool(true)));
+    }
 }
 
 /// The protections whose property a systemd of `version` does not know:
@@ -2391,6 +2439,12 @@ pub fn render<'a>(
                     .map(|b| (b.source.clone(), b.destination.clone(), b.optional, MS_REC))
                     .collect::<Vec<_>>(),
             ),
+            Value::PlainExec(commands) => V::from(
+                commands
+                    .iter()
+                    .map(|c| (c.path.clone(), c.argv.clone(), false))
+                    .collect::<Vec<_>>(),
+            ),
             Value::TmpFs(pairs) | Value::Devices(pairs) | Value::Credentials(pairs) => {
                 V::from(pairs.clone())
             }
@@ -4116,6 +4170,35 @@ mod tests {
                 .names()
                 .contains(&"MemoryPressureWatch")
         );
+    }
+
+    #[test]
+    fn a_runs_last_step_is_one_that_systemd_252_keeps_over_a_reload() {
+        let run = run_unit_of(Network::Allow, false);
+        let Some(Value::Exec(step)) = run.get("ExecStopPostEx") else {
+            panic!("a run writes its result last")
+        };
+        for version in [252, 253, 254] {
+            let adapted = for_systemd(&run, version);
+            assert!(!adapted.names().contains(&"ExecStopPostEx"), "{version}");
+            assert_eq!(
+                adapted.get("ExecStopPost"),
+                Some(&Value::PlainExec(step.clone()))
+            );
+            assert_eq!(
+                adapted.get("PermissionsStartOnly"),
+                Some(&Value::Bool(true))
+            );
+            // The program itself still runs as the space's user.
+            assert_eq!(adapted.get("User"), run.get("User"));
+            assert!(run.get("ExecStartPreEx").is_none(), "nothing else is freed");
+        }
+        assert_eq!(for_systemd(&run, 255), run);
+        // The network's step needs its flag and stays.
+        let network = network(&host(), "openseat-i-abcdefghijkl.service").unwrap();
+        let adapted = for_systemd(&network, 252);
+        assert_eq!(adapted.get("ExecStopPostEx"), network.get("ExecStopPostEx"));
+        assert!(!adapted.names().contains(&"PermissionsStartOnly"));
     }
 
     #[test]

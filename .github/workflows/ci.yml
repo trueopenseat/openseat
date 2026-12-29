@@ -437,14 +437,18 @@ jobs:
           cargo test -p openseat-store --test postgres_conformance --locked --no-run
           cargo test -p openseat-store --test copy --locked --no-run
       - name: Build the Hub's tests
-        if: matrix.part != 'store'
+        if: matrix.part == 'hub'
         run: |
           cargo build --locked -p openseat-cli
           cargo test --locked -p openseat-hub ${{ matrix.programs }} --no-run
           cargo test --locked -p openseat-hub --lib --no-run
-      - name: Build the deployer's and the sign-in's tests
+      - name: Build the tests of the members, the deployer and the sign-in
         if: matrix.part == 'members'
-        run: cargo test --locked -p openseat-deploy -p openseat-auth --no-run
+        run: |
+          cargo build --locked -p openseat-cli
+          cargo test --locked -p openseat-hub ${{ matrix.programs }} --no-run
+          cargo test --locked -p openseat-hub --lib --no-run
+          cargo test --locked -p openseat-deploy -p openseat-auth --no-run
       # The image's first start runs a server on its socket alone; the
       # server is ready when it answers on TCP.
       - name: Wait for the server
@@ -990,6 +994,14 @@ jobs:
       # programs in the checkout.
       - name: Let other users into the checkout
         run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
+      # The tests of Rust builds: a unit sees a toolchain under /opt, and
+      # nothing below a home directory.
+      - name: Put the Rust toolchain where a unit can see it
+        run: |
+          sudo mkdir -p /opt/openseat-rust
+          sudo cp -a "$(rustc --print sysroot)" /opt/openseat-rust/toolchain
+          sudo chown -R root:root /opt/openseat-rust
+          /opt/openseat-rust/toolchain/bin/cargo --version
       # The cluster harness's test that needs root (stage 5.2, piece 5.2-H):
       # a node in a process-id namespace of its own. Before the host tests,
       # while this machine has no helper: the node's Hub runs on the testing
@@ -1044,8 +1056,10 @@ jobs:
       # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
       # the mode back on any exit. On this throwaway machine only.
+      # OPENSEAT_HOST_WORK is outside the checkout, whose `.cargo` a Rust
+      # build refuses to read.
       - name: Host tests
-        run: sudo --preserve-env=OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 OPENSEAT_TEST_SHADOW_MODE=1 OPENSEAT_SKIP_RUST_TESTS=1 scripts/host-tests.sh --on-host
+        run: sudo --preserve-env=OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 OPENSEAT_TEST_SHADOW_MODE=1 OPENSEAT_TEST_CARGO=/opt/openseat-rust/toolchain/bin/cargo OPENSEAT_HOST_WORK=/var/tmp/openseat-host-tests scripts/host-tests.sh --on-host
       # Whether AppArmor confined pasta while the tests above ran.
       - name: AppArmor and pasta
         if: always()
@@ -1055,12 +1069,12 @@ jobs:
           sudo dmesg 2>/dev/null | grep -i -E 'apparmor.*(pasta|passt)' | tail -5 || true
       - name: Helper logs
         if: failure()
-        run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+        run: sudo sh -c 'tail -n 200 /var/tmp/openseat-host-tests/run-*/*.log' || true
       - name: Helper records that say something
         if: failure()
         # Refusals, failures, and runs whose unit left no result, with
         # what systemd said of the unit: the tail above may not reach them.
-        run: sudo sh -c 'grep -h -v "\"message\":\"\"" target/host-tests/run-*/helper.log | tail -n 300' || true
+        run: sudo sh -c 'grep -h -v "\"message\":\"\"" /var/tmp/openseat-host-tests/run-*/helper.log | tail -n 300' || true
       - name: Journal of openseat-pam
         if: failure()
         run: sudo journalctl --no-pager -o cat -u 'openseat-test-pam@*' | tail -n 200 || true
