@@ -110,6 +110,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpam0g-dev
+      # The helper's tests of a hard quota run here too, in the step that
+      # needs root: they mount an ext4 and an XFS with project quotas in a
+      # file, and fail without the programs or the kernel's modules (GX-26).
+      - name: Install what project quotas need, and prove them
+        run: scripts/quota-support.sh
       - name: Install uv
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
