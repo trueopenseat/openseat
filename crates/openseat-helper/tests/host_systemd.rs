@@ -541,6 +541,12 @@ impl Drop for World {
                 openseat_helper::users::remove_account(userdb, &self.prefix, *id);
             }
         }
+        // The group of a volume whose directory went before it, with its disk.
+        if !self.volumes.borrow().is_empty() {
+            for gid in openseat_helper::users::volume_groups(userdb, &self.prefix) {
+                openseat_helper::users::remove_volume_group(userdb, &self.prefix, gid);
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.run);
         let _ = std::fs::remove_dir_all(&self.helper.policy().host.netns_dir);
         let _ = &self.dir;
@@ -2879,6 +2885,13 @@ print("ended", flush=True)
     assert!(!log.contains("Traceback"), "{log}");
     assert_eq!(disk.counted(project).0, used, "nothing left the count");
     assert!(disk.counted(other).0 >= 8 << 10);
+
+    // The disk goes first, and with it the volumes' directories.
+    let (userdb, prefix) = (world.helper.policy().userdb.clone(), world.prefix.clone());
+    drop(disk);
+    drop(world);
+    let left = openseat_helper::users::volume_groups(&userdb, &prefix);
+    assert!(left.is_empty(), "left on the host: {left:?}");
 }
 
 #[test]
