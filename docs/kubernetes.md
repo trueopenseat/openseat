@@ -3243,7 +3243,8 @@ drain <pod name> --deadline 10m`, see [Draining a
 node](./cluster.md#draining-a-node)): it starts nothing new, new
 browsers go to the other replicas as above, and what is left at the
 deadline is stopped. Once it is `draining (empty)`, or past its
-deadline, remove it: a StatefulSet removes the replica with the highest
+deadline (`openseat admin nodes` warns of a backend that did not answer, and
+whose pods may go on), remove it: a StatefulSet removes the replica with the highest
 ordinal first, so drain that one before you lower `hub.replicas`.
 Traefik kept sending a cookie's browsers to a pod that was terminating
 and still served (U-E10), so the deadline, not the pod's deletion, is

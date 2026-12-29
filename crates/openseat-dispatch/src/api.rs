@@ -612,6 +612,18 @@ pub struct Dispatcher {
     pub(crate) spaces: Arc<Registry>,
 }
 
+/// What [`Dispatcher::not_seen`] answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotSeen {
+    /// The first adoption has not ended, or another one is under way. It
+    /// ends by itself.
+    pub adopting: bool,
+    /// The backends that have not listed their instances.
+    pub backends: Vec<String>,
+    /// The spaces whose instances were listed and wait for a spec.
+    pub spaces: Vec<SpaceId>,
+}
+
 impl Dispatcher {
     /// Must be called inside a tokio runtime; the tasks that look after
     /// the spaces are spawned on it.
@@ -1353,6 +1365,24 @@ impl Dispatcher {
                     let mut live = core.instances.values().filter(|i| !i.state.is_terminal());
                     live.any(|i| i.place == crate::place::Place::None)
                 })
+    }
+
+    /// What keeps this node from knowing all it runs, by name: for whoever
+    /// waits until nothing is left, and has to say for what. An instance
+    /// without a place is not part of it, since it is counted.
+    pub fn not_seen(&self) -> NotSeen {
+        let mut spaces: Vec<SpaceId> = {
+            let held = self.held_spaces();
+            let listed = held.iter().filter(|(_, listed)| !listed.is_empty());
+            listed.map(|(space, _)| *space).collect()
+        };
+        spaces.sort_by_key(ToString::to_string);
+        NotSeen {
+            adopting: !self.ctx.adopted.load(Ordering::SeqCst)
+                || self.ctx.adopting.load(Ordering::SeqCst) > 0,
+            backends: self.held_backends(),
+            spaces,
+        }
     }
 
     fn knows_not_all(&self) -> bool {

@@ -1522,6 +1522,13 @@ fn drain_node(
                  node then. A drain is not undone: the node starts again as a new member."
             ),
         }
+        println!(
+            "What the node cannot see, it neither counts nor stops: while a backend does not \
+             answer, it is not shown as empty, and `openseat admin nodes` says why."
+        );
+        for warning in &answer.warnings {
+            println!("warning: {}", output::clean(warning));
+        }
     });
     Ok(())
 }
