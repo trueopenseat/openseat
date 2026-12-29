@@ -267,7 +267,9 @@ The first time an application asks for a viewer's token, the viewer is
 sent to the consent page. It shows the space and its owner; who else
 controls what the space does: the people and the groups (by name) that
 the owner lets deploy or change its settings or secrets, and how many
-administrators the Hub has; the
+administrators the Hub has. An account that is disabled now is shown and
+counted too, and the page says that it is disabled: nobody is asked again
+when it is enabled. The page also shows the
 viewer's account at the service and the scopes of the connection, with
 the sentence "This space will be able to do everything these scopes
 allow, as you." If the Hub cannot read who controls the space, it shows

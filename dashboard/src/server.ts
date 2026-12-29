@@ -1260,7 +1260,7 @@ function eventWords(e: HubEventData): string | null {
     case "volume.create_failed":
       return `It was not possible to make ${volume}.`;
     case "volume.resized":
-      return `${by} changed ${volume}. Its quota is ${size(d.quota ?? 0)}.`;
+      return `${by} changed ${volume}. Its storage limit is ${size(d.quota ?? 0)}.`;
     case "volume.deleted":
       return `${by} deleted ${volume}.`;
     case "volume.restored":
@@ -1270,7 +1270,7 @@ function eventWords(e: HubEventData): string | null {
     case "volume.removal_delayed":
       return `The files of ${volume} could not be removed yet.`;
     case "volume.over_quota":
-      return `What ${volume} holds is over its quota, or could not be measured.`;
+      return `What ${volume} holds is over its storage limit, or could not be measured.`;
     case "volume.mounted":
       return `${by} connected ${volume} to the space ${d.space}.`;
     case "volume.unmounted":
