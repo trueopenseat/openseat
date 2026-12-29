@@ -518,15 +518,26 @@ fn a_space_on_one_node_is_taken_over_after_the_wait_and_not_before() {
     // node does not, and says who does (C98).
     let served = answer_of(cluster.node(holders[0]), &token);
     assert_eq!(served.status, 200, "{}", served.text());
-    let elsewhere = answer_of(cluster.node(rest[0]), &token);
-    assert_eq!(elsewhere.status, 503, "{}", elsewhere.text());
-    assert_eq!(elsewhere.json()["code"], "node.space_elsewhere");
-    assert_eq!(
-        elsewhere.header("X-Openseat-Held-By"),
-        Some(new.as_str()),
-        "{:?}",
-        elsewhere.headers
-    );
+    // It believes what its last claim said for two seconds, so if it asked
+    // just before the space was freed it names the earlier holder until then.
+    let earlier = cluster.node(held).name();
+    let asked = Instant::now();
+    loop {
+        let elsewhere = answer_of(cluster.node(rest[0]), &token);
+        assert_eq!(elsewhere.status, 503, "{}", elsewhere.text());
+        assert_eq!(elsewhere.json()["code"], "node.space_elsewhere");
+        let named = elsewhere.header("X-Openseat-Held-By");
+        if named == Some(new.as_str()) {
+            break;
+        }
+        assert_eq!(named, Some(earlier), "{:?}", elsewhere.headers);
+        assert!(
+            asked.elapsed() < Duration::from_secs(4),
+            "the earlier holder is still named after {:?}",
+            asked.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// [5.2d3, C95, C92] The holder is frozen with what it started, beyond

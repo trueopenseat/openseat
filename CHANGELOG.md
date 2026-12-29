@@ -56,6 +56,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   tries again by itself. An API that is reached and answers late has as long
   as before.
 
+### A space on one node that is taken over
+
+- Fixed: a node that had just taken over a space of `capacity.nodes = "one"`
+  could answer for up to two seconds, until its first instance was ready,
+  that the earlier holder still held it (`503 node.space_elsewhere`), and send
+  a browser to that node. A visitor now waits for the instance that starts.
+
 ### Host tests
 
 - `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
