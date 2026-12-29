@@ -578,10 +578,12 @@ fn systemctl(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
 }
 
+/// The control-group controllers limits need and this host lacks.
+/// Read at the top of systemd's tree, which says what a unit can be given:
+/// systemd turns `cpu` on in a slice only while a unit there has a limit for
+/// it, so the slice's own list lacks it before the first such unit.
 fn controllers_missing() -> Vec<&'static str> {
-    let enabled = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
-        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
-        .unwrap_or_default();
+    let enabled = std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
     ["memory", "pids", "cpu"]
         .into_iter()
         .filter(|needed| !enabled.split_whitespace().any(|have| have == *needed))
@@ -4263,6 +4265,16 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
         run.finish(&world, false);
         run.remove(&world);
     }
+
+    // --- a run that ends by itself after a reload has its own end ---
+    // A package that is installed meanwhile reloads the service manager.
+    let own = HostRun::new(&world, "echo started\nsleep 6\n");
+    own.start(&world, Duration::from_secs(300));
+    systemctl(&["daemon-reload"]);
+    assert_eq!(own.status(&world), RunStatus::Running);
+    assert_eq!(ended_at(&world, &own).0, SUCCESS, "after a reload");
+    own.finish(&world, false);
+    own.remove(&world);
 
     // --- a run that ignores the stop signal is killed 10 s later ---
     let stubborn = HostRun::new(

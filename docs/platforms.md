@@ -234,6 +234,16 @@ Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
     left out without a word: the helper names it at its start, and the
     probe decides. For this reason the probe now also attempts to see the
     control-group tree (`control-group-tree`), on every version.
+*   **systemd 252 forgets the last step of a unit at a reload.** It writes a
+    transient unit's `ExecStopPostEx` into the unit's file under that name,
+    which is no key of a unit file, and so does not find it there after
+    `systemctl daemon-reload`. For a run that is the step that writes its
+    result: the run was told as lost. To systemd before 255 the helper gives
+    `ExecStopPost` with `PermissionsStartOnly` for a run: root, but inside
+    the unit's sandbox. Seen and tested on Rocky Linux 9.9 (252-79); 253 and
+    254 were not tried. A network unit still loses the step that removes its
+    namespace; the helper removes it when the instance is stopped, or when it
+    starts.
 *   **On systemd 257 a network namespace could stay behind** (Debian 13:
     the one failing test). A network unit removes its namespace in
     commands that run after it stopped. For `systemctl kill

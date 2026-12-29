@@ -36,6 +36,25 @@ fn on_host(test: &str) -> Option<TestToolchain> {
     Some(toolchain)
 }
 
+/// [`on_host`] for a test whose space the Hub builds: the helper must list
+/// a toolchain. Where it lists none the test fails, or is skipped by name
+/// with `OPENSEAT_SKIP_RUST_TESTS=1`.
+fn builds_on_host(test: &str) -> Option<TestToolchain> {
+    let toolchain = on_host(test)?;
+    if common::host_config().interpreters.rust.is_empty() {
+        if std::env::var("OPENSEAT_SKIP_RUST_TESTS").as_deref() == Ok("1") {
+            eprintln!("SKIPPED: the configuration lists no Rust toolchain: {test}");
+            println!("SKIPPED: the configuration lists no Rust toolchain: {test}");
+            return None;
+        }
+        panic!(
+            "{test}: the helper's configuration lists no Rust toolchain; set OPENSEAT_TEST_CARGO \
+             for `scripts/host-tests.sh`, or OPENSEAT_SKIP_RUST_TESTS=1 to skip this test"
+        );
+    }
+    Some(toolchain)
+}
+
 fn started(toolchain: &TestToolchain) -> Hub {
     let mut hub = Hub::on_systemd(&format!(
         "\n[[interpreters.rust]]\nversion = \"{}\"\npath = \"{}\"\n",
@@ -391,7 +410,8 @@ impl Held {
 
 #[test]
 fn rust_axum_is_served_on_systemd_and_ends_on_sigterm() {
-    let Some(toolchain) = on_host("rust_axum_is_served_on_systemd_and_ends_on_sigterm") else {
+    let Some(toolchain) = builds_on_host("rust_axum_is_served_on_systemd_and_ends_on_sigterm")
+    else {
         return;
     };
     // The build fetches crates through the proxy, which lets only the
@@ -520,7 +540,8 @@ fn runs_as_the_spaces_user(hub: &Hub, space: &str, unit: &str) {
 
 #[test]
 fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
-    let Some(toolchain) = on_host("rust_std_runs_as_the_spaces_user_without_the_toolchain") else {
+    let Some(toolchain) = builds_on_host("rust_std_runs_as_the_spaces_user_without_the_toolchain")
+    else {
         return;
     };
     let hub = started(&toolchain);
@@ -571,7 +592,14 @@ fn an_uploaded_program_is_served_on_systemd() {
         .ok();
     let space = "finished-host";
     let mut before: Option<String> = None;
-    for (linking, is_static, says) in [("dynamic", false, "hello"), ("static-pie", true, "still")] {
+    // What the toolchain makes of a static program: rustc links it position
+    // independent on x86_64, and at a fixed address on aarch64.
+    let static_one = if cfg!(target_arch = "aarch64") {
+        "static"
+    } else {
+        "static-pie"
+    };
+    for (linking, is_static, says) in [("dynamic", false, "hello"), (static_one, true, "still")] {
         let machine = hub.dir.path().join(format!("publishers-{linking}"));
         let program = common::built_by_its_publisher(&toolchain, &machine, says, is_static);
         let dir = common::finished_project(&hub, space, "rust", &program);

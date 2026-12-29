@@ -56,8 +56,31 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   tries again by itself. An API that is reached and answers late has as long
   as before.
 
+### Hosts with systemd 252
+
+- Fixed: on systemd 252 (RHEL 9 and its rebuilds) a run that was going while
+  the service manager was reloaded (`systemctl daemon-reload`, which the
+  installation of many packages calls) ended as lost, whatever its own end
+  was, a success as well, and a run stopped at its deadline was not told as
+  such. That systemd forgets the unit's last step, which writes the run's
+  result, at a reload. The helper now gives the step in a form that it keeps,
+  also to 253 and 254, which were not tried. There the step runs as root
+  inside the unit's sandbox. systemd 255 and later were not affected.
+- Fixed: `openseat-helper` warned at its start that a host had no `cpu`
+  controller, and was not fit for untrusted code, when no unit with a limit
+  for it had run yet. The probe, which decides, was right.
+
+### Volumes on a host without `e2fsprogs`
+
+- Fixed: the package only recommended `e2fsprogs`, and the documents asked for
+  it for enforced quotas only. On ext4 and XFS nothing starts with a volume
+  without its program `lsattr`. The package now depends on it, and the helper
+  says which package to install.
+
 ### Host tests
 
+- The tests of Rust builds on the `systemd` backend run in CI. They were
+  skipped, or failed, in every job.
 - `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
   longer changes kernel settings of the machine (it raised
   `net.unix.max_dgram_qlen`), starts none of the machine's own daemons, keeps

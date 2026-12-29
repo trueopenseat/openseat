@@ -532,9 +532,11 @@ fn another_space_cannot_reach_the_volume() {
 fn one_job_writes_and_another_reads() {
     let world = World::new();
     world.galaxy("analytics");
-    const WRITE: &str = "set -eu\ncd \"$OPENSEAT_VOLUME_SHARED\"\necho rows > rows\n\
-                         echo \"writer $(id -u) $(stat -c %a rows)\"\necho \"of $(stat -c %g .)\"\n";
-    const READ: &str = "set -eu\ncat \"$OPENSEAT_VOLUME_SHARED/rows\"\necho \"reader $(id -u)\"\n\
+    // The file has a name that no program of the machine has: it is looked
+    // for by its name below.
+    const WRITE: &str = "set -eu\ncd \"$OPENSEAT_VOLUME_SHARED\"\necho rows > rows-of-ingest\n\
+                         echo \"writer $(id -u) $(stat -c %a rows-of-ingest)\"\necho \"of $(stat -c %g .)\"\n";
+    const READ: &str = "set -eu\ncat \"$OPENSEAT_VOLUME_SHARED/rows-of-ingest\"\necho \"reader $(id -u)\"\n\
                         touch \"$OPENSEAT_VOLUME_SHARED/new\" || echo refused\n";
     world.job("ingest", Some("analytics"), WRITE);
     world.job("board", Some("analytics"), READ);
@@ -561,15 +563,21 @@ fn one_job_writes_and_another_reads() {
     let there = kept_in().join(id.as_str().unwrap());
     let plain = format!(
         "env | grep ^OPENSEAT_VOLUME; ls -A /mnt 2>&1; echo \"groups $(id -G)\"\n\
-         cat '{0}/rows' 2>&1; ls '{0}' 2>&1\n\
-         cat /proc/[0-9]*/root/mnt/shared/rows 2>/dev/null\n\
-         find / -path /proc -prune -o -name rows -print 2>/dev/null; echo tried\n",
+         cat '{0}/rows-of-ingest' 2>&1; ls '{0}' 2>&1\n\
+         cat /proc/[0-9]*/root/mnt/shared/rows-of-ingest 2>/dev/null\n\
+         find / -path /proc -prune -o -name rows-of-ingest -print 2>/dev/null; echo tried\n",
         there.display()
     );
     world.job("plain", Some("analytics"), &plain);
     let found = world.run_job("plain");
     assert!(found.contains("tried\n"), "{found}");
-    for of_the_volume in ["OPENSEAT_VOLUME", "/rows\n", "\nrows\n", "shared\n"] {
+    for of_the_volume in [
+        "OPENSEAT_VOLUME",
+        "/rows-of-ingest\n",
+        "\nrows-of-ingest\n",
+        "\nrows\n",
+        "shared\n",
+    ] {
         // The path that was tried is in the refusals only.
         let seen = found.lines().filter(|line| !line.contains("No such file"));
         let seen: String = seen.map(|line| format!("\n{line}\n")).collect();

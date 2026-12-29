@@ -88,23 +88,34 @@ jobs:
         run: sudo env UV_PYTHON_INSTALL_DIR=/opt/openseat-python "$HOME/.local/bin/uv" python install 3.13
       - name: Let other users into the checkout
         run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
+      # The tests of Rust builds: a unit sees a toolchain under /opt, and
+      # nothing below a home directory.
+      - name: Put the Rust toolchain where a unit can see it
+        run: |
+          sudo mkdir -p /opt/openseat-rust
+          sudo cp -a "$(rustc --print sysroot)" /opt/openseat-rust/toolchain
+          sudo chown -R root:root /opt/openseat-rust
+          /opt/openseat-rust/toolchain/bin/cargo --version
       # R is left out here: there are no pre-built R packages for aarch64,
       # and the R types are covered on x86_64. The skip is said by name.
+      # OPENSEAT_HOST_WORK is outside the checkout, whose `.cargo` a Rust
+      # build refuses to read.
       - name: Host tests
         run: >
           sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG
           env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup"
-          OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_SKIP_RUST_TESTS=1
+          OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_TEST_CARGO=/opt/openseat-rust/toolchain/bin/cargo
+          OPENSEAT_HOST_WORK=/var/tmp/openseat-host-tests
           "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"
           scripts/host-tests.sh --on-host
       - name: Helper logs
         if: failure()
-        run: sudo sh -c 'tail -n 200 target/host-tests/run-*/*.log' || true
+        run: sudo sh -c 'tail -n 200 /var/tmp/openseat-host-tests/run-*/*.log' || true
       - name: Helper records that say something
         if: failure()
         # Refusals, failures, and runs whose unit left no result, with
         # what systemd said of the unit: the tail above may not reach them.
-        run: sudo sh -c 'grep -h -v "\"message\":\"\"" target/host-tests/run-*/helper.log | tail -n 300' || true
+        run: sudo sh -c 'grep -h -v "\"message\":\"\"" /var/tmp/openseat-host-tests/run-*/helper.log | tail -n 300' || true
       - name: Journal of openseat-pam
         if: failure()
         run: sudo journalctl --no-pager -o cat -u 'openseat-test-pam@*' | tail -n 200 || true
@@ -128,11 +139,16 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
                 systemd systemd-sysv dbus libnss-systemd passt util-linux procps iproute2 python3 sudo \
-                libpam0g-dev libpam-modules passwd
+                e2fsprogs libpam0g-dev libpam-modules passwd
+          # `coreutils` in the place of the image's `coreutils-single`, whose
+          # programs are scripts for one binary: a RHEL host has the former,
+          # and a test uploads `true` as a finished program. `glibc-static`,
+          # of the repository `crb`, links the static one.
           - name: rocky-9
             image: rockylinux:9
             setup: |
-              dnf install -y --allowerasing ca-certificates curl git gcc gcc-c++ make \
+              dnf install -y --allowerasing --enablerepo=crb coreutils glibc-static e2fsprogs \
+                ca-certificates curl git gcc gcc-c++ make \
                 systemd dbus passt util-linux procps-ng iproute python3 sudo shadow-utils findutils \
                 pam-devel
     runs-on: ubuntu-24.04
@@ -153,6 +169,14 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
       - name: Install Python 3.13
         run: UV_PYTHON_INSTALL_DIR=/opt/openseat-python uv python install 3.13
+      # The tests of Rust builds: a unit sees a toolchain under /opt, and
+      # nothing below a home directory.
+      - name: Put the Rust toolchain where a unit can see it
+        run: |
+          mkdir -p /opt/openseat-rust
+          cp -a "$(rustc --print sysroot)" /opt/openseat-rust/toolchain
+          chown -R root:root /opt/openseat-rust
+          /opt/openseat-rust/toolchain/bin/cargo --version
       - name: Versions
         run: |
           cat /etc/os-release | head -2
@@ -179,15 +203,21 @@ jobs:
       # the two tests of a hard quota are left out here by name. The jobs on
       # the runner's own kernel run them: `host` of ci.yml and `aarch64`
       # above, which install the kernel's modules first.
+      # The state is beside the checkout: outside it, as a Rust build refuses
+      # to read its `.cargo`, and on the runner's disk, not on the container's
+      # overlay, where a volume is another case.
       - name: Host tests in a systemd booted in namespaces
         run: >
-          env OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_SKIP_RUST_TESTS=1
+          env OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_TEST_CARGO=/opt/openseat-rust/toolchain/bin/cargo
+          "OPENSEAT_HOST_WORK=$(dirname "$GITHUB_WORKSPACE")/openseat-host-tests"
           "OPENSEAT_LEAVE_OUT_TESTS=a_hard_quota_stops_the_writer_on_ext4 a_hard_quota_stops_the_writer_on_xfs"
           "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"
           scripts/host-tests.sh
       - name: Logs
         if: failure()
-        run: sh -c 'tail -n 200 target/host-tests/run-*/*.log target/host-tests/boot.log' || true
+        run: |
+          cd "$(dirname "$GITHUB_WORKSPACE")/openseat-host-tests"
+          tail -n 200 run-*/*.log boot.log || true
 
   # The client archive on each platform of the specification's P4: built,
   # run once, its unit tests run, and packed with its checksum.
