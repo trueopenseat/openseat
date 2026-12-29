@@ -37,7 +37,7 @@ async function rolesScreen(mine: number, body: HTMLElement, rest: string[]): Pro
         server[0]?.holders ? null : h("p", { class: "note" }, "Sign in again to see who holds each role. ", freshSignInButton()),
         ...(role
           ? rolePage(role, { server, space, galaxy }, all)
-          : [rolesTable("Server roles", server), rolesTable("Space roles", space), rolesTable("Galaxy roles", galaxy), ...(["space", "server", "galaxy"] as const).map((one) => roleForm(one, null, space, all))]),
+          : [rolesTable("Server roles", server), rolesTable("Space roles", space), rolesTable("Galaxy roles", galaxy), roleForm("space", null, space, all), roleForm("server", null, space, all), roleForm("galaxy", null, space, all)]),
       );
     }
   } catch (e) {
@@ -210,8 +210,7 @@ function deleteForm(role: RoleData, roles: RolesByKind): HTMLElement {
     }
   }
   const held = role.holders;
-  const same = role.kind === "server" ? roles.server : role.kind === "space" ? roles.space : roles.galaxy;
-  const move = rolePicker("role-move", "Move its holders to", same.filter((r) => r.name !== role.name), null, () => []);
+  const move = rolePicker("role-move", "Move its holders to", roles[role.kind].filter((r) => r.name !== role.name), null, () => []);
   // Not offered where the Hub says that nobody holds it.
   const free = held && held.users + held.groups + held.rules + (held.members ?? 0) === 0;
   return rolePart("Delete", command("openseat admin roles delete"), [role.kind === "galaxy" ? null : h("p", null, "The tokens that follow it are revoked."), free ? null : move.element], () => [
