@@ -226,6 +226,16 @@ pub fn parse_if_inet6(text: &str) -> BTreeSet<Ipv6Addr> {
         .collect()
 }
 
+/// Whether this host has no IPv6 at all: `if_inet6` (`/proc/net/if_inet6`)
+/// is not in a directory that is there. A kernel with IPv6 has the file,
+/// also when it is switched off on every interface. Anything else that goes
+/// wrong with the look is no answer, so not a yes.
+pub fn without_ipv6(if_inet6: &Path) -> bool {
+    let missing =
+        std::fs::metadata(if_inet6).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    missing && if_inet6.parent().is_some_and(Path::is_dir)
+}
+
 /// Every address of this host's network namespace, IPv4 then IPv6.
 pub fn host_addresses() -> Result<Vec<IpAddr>, String> {
     let v4 = std::fs::read_to_string("/proc/net/fib_trie");
@@ -697,6 +707,19 @@ pub fn check_socket_parents(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a file that is not there says that the host has no IPv6: not an
+    /// empty one (IPv6 switched off), and not a `/proc` that is not there.
+    #[test]
+    fn a_host_is_without_ipv6_only_when_the_kernel_lists_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("if_inet6");
+        assert!(without_ipv6(&file));
+        assert!(!without_ipv6(&dir.path().join("none/if_inet6")));
+        std::fs::write(&file, "").unwrap();
+        assert!(!without_ipv6(&file));
+        assert!(!without_ipv6(&file.join("below")), "not a directory");
+    }
 
     #[test]
     fn the_default_routes_gateway_is_read_in_the_kernels_order() {
