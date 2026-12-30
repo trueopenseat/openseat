@@ -656,6 +656,63 @@ fn an_instance_runs_as_its_spaces_user_and_its_secret_is_in_no_property() {
     );
 }
 
+/// Where a program looks for the host's list of certificate authorities:
+/// the names curl, git, OpenSSL, Cargo and uv know, on every distribution.
+const AUTHORITIES: [&str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+];
+
+/// Those of them this host has, links followed.
+fn authorities_of_the_host() -> Vec<&'static str> {
+    let found: Vec<_> = AUTHORITIES
+        .into_iter()
+        .filter(|place| std::fs::read(place).is_ok_and(|text| !text.is_empty()))
+        .collect();
+    assert!(!found.is_empty(), "the host has no certificate authorities");
+    found
+}
+
+/// A line of shell that prints `authorities=<place>` for each it can read.
+fn read_authorities() -> String {
+    format!(
+        "for p in {}; do head -c 1 \"$p\" >/dev/null 2>&1 && echo \"authorities=$p;\"; done\n",
+        AUTHORITIES.join(" ")
+    )
+}
+
+/// Without them no program of a space, and no build, can check a server's
+/// certificate. A link in `/etc/ssl` whose target is not shown is as good
+/// as none: that was so on RHEL and its relatives.
+#[test]
+fn an_instance_reads_the_hosts_certificate_authorities_and_none_of_its_keys() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(61_100, None, Vec::new());
+    let (instance, _, operation) = world.instance(
+        &format!(
+            "{}echo \"keys=$(ls -d /etc/pki/tls/private /etc/pki/consumer /etc/pki/nssdb \
+             2>/dev/null);\"\necho ready\nexec sleep 300\n",
+            read_authorities()
+        ),
+        Network::Deny,
+    );
+    world.done(operation);
+    let log = world.wait_for_log(&instance, "ready");
+    for place in authorities_of_the_host() {
+        assert!(
+            log.contains(&format!("authorities={place};")),
+            "{place}: {log}"
+        );
+    }
+    assert!(log.contains("keys=;"), "{log}");
+}
+
 #[test]
 fn a_unit_systemd_cannot_set_up_is_an_error_not_a_started_instance() {
     if !should_run() {
@@ -748,7 +805,12 @@ fn a_build_runs_in_its_unit_with_the_operators_certificates_and_is_handed_over()
     std::fs::set_permissions(certificates.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
     let ca = certificates.path().to_string_lossy().into_owned();
     // What stands for uv: says what it was given, and "builds".
-    let fake_uv = "#!/bin/sh\n\
+    let fake_uv = &format!(
+        "#!/bin/sh\n{}{FAKE_UV}",
+        // What the host itself trusts can be read too, as by Cargo.
+        read_authorities()
+    );
+    const FAKE_UV: &str = "\
         echo \"step=$1 uid=$(id -u) cert=$SSL_CERT_FILE proxy=$HTTPS_PROXY\"\n\
         cat \"$SSL_CERT_FILE\"\n\
         if [ \"$1\" = venv ]; then python3 \"$HOME/try.py\" \"$(cat \"$HOME/host-port\")\"; fi\n\
@@ -874,6 +936,12 @@ print("outside=" + tcp("192.0.2.1", 443), flush=True)
     assert!(log.contains("the operator's certificates"), "{log}");
     assert!(!log.contains("wrote-usr"), "{log}");
     assert!(!log.contains("saw-data-dir"), "{log}");
+    for place in authorities_of_the_host() {
+        assert!(
+            log.contains(&format!("authorities={place};")),
+            "{place}: {log}"
+        );
+    }
 
     // A build whose unit is still known is not handed over twice or early.
     world.done(Operation::Stop {

@@ -23,15 +23,23 @@ mod common;
 use common::{ADMIN_PASSWORD, Hub, Ran, TestBackend, test_backend};
 use openseat_types::config::{BackendConfig, BackendKind};
 use serde_json::Value;
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// How long an application may take to answer [`World::ask`].
+const ANSWER: Duration = Duration::from_secs(330);
+
 /// An application that does what the test asks: `/?sh=` runs a command of
-/// bash, and `/?py=` runs Python in the application's own process.
+/// bash, and `/?py=` runs Python in the application's own process. A command
+/// that takes too long is named in the answer. The limit leaves a search of
+/// all of `/`, on a host whose `/usr` is large and not in memory yet, its
+/// time; the Hub's `request_timeout` of five minutes is longer.
 const PROBE: &str = r#"import contextlib, io, os, subprocess
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
 app = FastAPI()
+LIMIT = 240
 
 
 @app.get("/")
@@ -39,7 +47,10 @@ def root(sh: str = "", py: str = ""):
     said = io.StringIO()
     code = 0
     if sh:
-        done = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=60)
+        try:
+            done = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=LIMIT)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, f"the command did not end in {LIMIT} s")
         said.write(done.stdout + done.stderr)
         code = done.returncode
     if py:
@@ -218,10 +229,19 @@ impl World {
         let encoded: String = text.bytes().map(|byte| format!("%{byte:02X}")).collect();
         let bearer = format!("Bearer {}", self.hub.token("admin"));
         let path = format!("/?{what}={encoded}");
-        let reply = self
-            .hub
-            .space(space, "GET", &path, &[("Authorization", &bearer)]);
-        assert_eq!(reply.status, 200, "{space}: {}", reply.text());
+        let mut stream = TcpStream::connect(("127.0.0.1", self.hub.port)).expect("the Hub listens");
+        // Longer than the application's own limit and the Hub's, so that it
+        // is one of them that says what took too long.
+        stream.set_read_timeout(Some(ANSWER)).unwrap();
+        let reply = common::exchange(
+            &mut stream,
+            "GET",
+            &self.hub.space_host(space),
+            &path,
+            &[("Authorization", &bearer)],
+            None,
+        );
+        assert_eq!(reply.status, 200, "{space}, {text}: {}", reply.text());
         reply.json()
     }
 
