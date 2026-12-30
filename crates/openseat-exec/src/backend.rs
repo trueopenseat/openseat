@@ -2151,6 +2151,20 @@ pub trait Environments: Send + Sync + 'static {
     /// Removes what a resolution of this id left when the Hub stopped
     /// during it. Succeeds when there is nothing.
     fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>>;
+
+    /// Whether the environment at `path` is surely not there, asked before
+    /// each start that needs it. A place that cannot be looked at (a shared
+    /// directory that does not answer) is an error, never "missing". A kind
+    /// that keeps its trees where the Hub cannot look answers `false`, and
+    /// finds the cause itself when a start fails.
+    fn environment_missing(&self, path: &Path) -> BoxFuture<'_, std::io::Result<bool>>;
+}
+
+/// `environment_missing` of a kind whose trees the Hub reads in its data
+/// directory: one look at the disk.
+pub fn no_tree_at(path: &Path) -> BoxFuture<'static, std::io::Result<bool>> {
+    let path = path.to_owned();
+    Box::pin(async move { Ok(!openseat_types::shared::files::is_dir(&path).await?) })
 }
 
 // Every method of `Environments` and `DynBackend` is stated by each
@@ -2262,6 +2276,10 @@ impl Environments for EnvBuilder {
     fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
         Box::pin(EnvBuilder::heal_bare(self, &crate::env::LocalRunner))
     }
+
+    fn environment_missing(&self, path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        no_tree_at(path)
+    }
 }
 
 /// `Environments` for a backend that owns an environment builder and
@@ -2338,6 +2356,13 @@ macro_rules! environments_of_backend {
                 &self,
             ) -> $crate::backend::BoxFuture<'_, Vec<(String, openseat_types::error::Error)>> {
                 Box::pin(<$backend>::heal_bare_environments(self))
+            }
+
+            fn environment_missing(
+                &self,
+                path: &std::path::Path,
+            ) -> $crate::backend::BoxFuture<'_, std::io::Result<bool>> {
+                $crate::backend::no_tree_at(path)
             }
 
             fn resolve(

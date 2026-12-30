@@ -40,7 +40,7 @@ use crate::model::{
     NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
     SpaceHook, SpaceNotify,
 };
-use crate::model::{DeletedRole, EndedDeployment, ServesUploaded};
+use crate::model::{DeletedRole, EndedDeployment, ServedTree, ServesUploaded};
 use crate::model::{FormerUser, Volume, VolumeMountRow, VolumeStep};
 use crate::model::{Galaxy, GalaxyMember, MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{GroupWrite, GroupWritten, RoleRow, RoleUse, Written};
@@ -927,6 +927,7 @@ forward! {
         fn version(id: VersionId) -> StoreResult<Option<Version>>;
         fn version_by_number(space: SpaceId, number: i64) -> StoreResult<Option<Version>>;
         fn list_serving_uploaded() -> StoreResult<Vec<ServesUploaded>>;
+        fn list_served_trees() -> StoreResult<Vec<ServedTree>>;
         fn deployment_of_version(version: VersionId) -> StoreResult<Option<Deployment>>;
         fn list_versions(space: SpaceId) -> StoreResult<Vec<Version>>;
         fn delete_version(id: VersionId, now: Millis) -> StoreResult<()>;

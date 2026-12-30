@@ -867,6 +867,10 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         // Put right as the first step of a removal, by the record.
         "heal" => answer(set.remove_environment(route.key, None).await),
         "platform_changed" => answer(set.platform_changed(route.key).await),
+        // Asked by the name of the backend a start or a count is for.
+        "environment_missing" => {
+            answer(set.environment_missing(route.named, Path::new("/b")).await)
+        }
         "plan" => answer(set.plan(route.space, &uv_plan(), Path::new("/b")).await),
         "check_binary" => answer(
             set.check_binary(route.named, Path::new("/b"), "dist/app", 1)
@@ -1099,10 +1103,22 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
             // A move names its backend, not a record; so does the caller of
             // an operation on a volume, and the plan that has an uploaded
             // program checked.
-            "hand_over_space" | "take_space" | "refused_on_image" | "check_binary"
-            | "space_data_size" | "room_for_move" | "move_refusal" | "runtime_refusal"
-            | "retry_runtime" | "runtime_test" | "volume_support" | "create_volume"
-            | "resize_volume" | "measure_volume" | "remove_volume" => assert_eq!(
+            "hand_over_space"
+            | "take_space"
+            | "refused_on_image"
+            | "check_binary"
+            | "space_data_size"
+            | "room_for_move"
+            | "move_refusal"
+            | "runtime_refusal"
+            | "retry_runtime"
+            | "runtime_test"
+            | "volume_support"
+            | "create_volume"
+            | "resize_volume"
+            | "measure_volume"
+            | "remove_volume"
+            | "environment_missing" => assert_eq!(
                 got,
                 Answer::Refused(BackendError::Missing("gone".into())),
                 "{op}"

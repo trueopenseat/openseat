@@ -528,6 +528,62 @@ async fn starts_the_set_refuses_cost_nothing_and_keep_their_code() {
     assert_eq!(starts(&two.b.fake), 1);
 }
 
+/// An environment that is not on disk refuses the start before the backend
+/// is reached: requests get the code of it, the space does not back off as
+/// if it crashed, and a space that keeps a minimum of instances looks again
+/// at most every half minute. A place that does not answer is not said to be
+/// missing. Once the environment is seen again, the space is served.
+#[tokio::test]
+async fn a_missing_environment_is_no_crash_and_is_found_again() {
+    let two = Two::new();
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let (app, spec) = app_on("b");
+    let change = h.d.set_spec(app.space, spec(&app, "z"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    for (look, code) in [
+        (Ok(true), ErrorCode::BackendEnvironmentMissing),
+        (
+            Err(std::io::ErrorKind::TimedOut),
+            ErrorCode::BackendRuntimeUnavailable,
+        ),
+    ] {
+        two.b.fake.set_environment_look(look);
+        for _ in 0..12 {
+            assert_eq!(ask(&h, app.space).await, Err(code));
+            h.run(secs(10 * 60)).await;
+            assert_eq!(h.d.host_instances(), 0);
+        }
+    }
+    assert!(two.b.fake.calls().is_empty(), "{:?}", two.b.fake.calls());
+    assert!(h.live(app.space).is_empty());
+    assert!(h.events.of("space.crash_loop").is_empty());
+    assert!(h.events.of("instance.crashed").is_empty());
+    two.b.fake.set_environment_look(Ok(false));
+    h.run(secs(30)).await;
+    assert_eq!(ask(&h, app.space).await, Ok(()));
+    assert_eq!(starts(&two.b.fake), 1);
+
+    // One instance is always wanted: the tries go on, further apart.
+    let (warm, spec) = app_on("b");
+    let mut wanted = spec(&warm, "w");
+    wanted.settings.min_instances = 1;
+    two.b.fake.set_environment_look(Ok(true));
+    let _ = h.d.set_spec(warm.space, wanted, Gate::ReadyFirst);
+    h.run(secs(60 * 60)).await;
+    let tries = h
+        .events
+        .of("instance.start_failed")
+        .iter()
+        .filter(|event| event.space_id == Some(warm.space))
+        .count();
+    assert!((60..=125).contains(&tries), "{tries} tries in an hour");
+    assert_eq!(starts(&two.b.fake), 1);
+    two.b.fake.set_environment_look(Ok(false));
+    h.run(secs(40)).await;
+    assert_eq!(starts(&two.b.fake), 2);
+}
+
 /// [4.1-B] C59: `b` is stopped after a deployment began and just before
 /// its new instance starts. The change fails with `backend.stopped`, not as
 /// a crash at start, and what ran before still serves.

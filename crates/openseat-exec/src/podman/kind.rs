@@ -1922,6 +1922,44 @@ impl PodmanBackend {
             .await;
     }
 
+    /// Whether a start failed with `failed` because the environment at
+    /// `path` is not there. The Hub cannot look into the runtime's trees,
+    /// so maintenance looks, and only after a start failed: Podman makes no
+    /// container whose mount has no source, so nothing of the application
+    /// ran. An answer other than "nothing is there" is not "missing".
+    pub(super) async fn lost_environment(&self, path: &Path, failed: &Error) -> bool {
+        if crate::error::refused_before_start(failed) {
+            return false;
+        }
+        let (Some(key), Ok(live)) = (env_key(path), self.live()) else {
+            return false;
+        };
+        let look = live
+            .maint
+            .run(
+                &MaintOp::HasDir {
+                    name: key.clone(),
+                    uid: RUNTIME_ID,
+                    gid: RUNTIME_ID,
+                    mode: 0o555,
+                },
+                &Tree::Category(crate::podman::spec::Category::Envs),
+                None,
+                trees::SHORT_LIMIT,
+            )
+            .await;
+        let missing = look.is_ok_and(|ended| ended.status == Some(maint::status::NOTHING));
+        if missing {
+            tracing::warn!(
+                backend = %self.name(),
+                environment = %key,
+                "a start failed because its environment is not on disk: {}",
+                failed.message
+            );
+        }
+        missing
+    }
+
     /// Removes a runtime directory; one the workload closed to the Hub is
     /// emptied by maintenance first.
     async fn remove_run_dir(&self, live: &Live, id: &str) {
@@ -3792,7 +3830,12 @@ impl Backend for PodmanBackend {
         }
         let started = self.start_inner(&live, &spec).await;
         lock(&self.lifetimes).starting.remove(&name);
-        started
+        match started {
+            Err(e) if self.lost_environment(&spec.env_path, &e).await => Err(
+                crate::error::mark_start_no_crash(crate::error::environment_missing_unmarked()),
+            ),
+            started => started,
+        }
     }
 
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
@@ -4589,6 +4632,15 @@ impl crate::backend::Environments for PodmanBackend {
         _id: openseat_types::id::BuildId,
     ) -> crate::backend::BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Not known: the trees are the runtime user's, where the Hub cannot
+    /// look. A start that fails for it says so ([`Self::lost_environment`]).
+    fn environment_missing(
+        &self,
+        _path: &Path,
+    ) -> crate::backend::BoxFuture<'_, std::io::Result<bool>> {
+        Box::pin(async { Ok(false) })
     }
 }
 

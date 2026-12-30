@@ -395,6 +395,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`backend.image_unknown`](../troubleshooting.md#backendimage_unknown) | 400 | bundle |
 | [`backend.image_unusable`](../troubleshooting.md#backendimage_unusable) | 409 | operator |
 | [`backend.image_missing`](../troubleshooting.md#backendimage_missing) | 503 | operator |
+| [`backend.environment_missing`](../troubleshooting.md#backendenvironment_missing) | 503 | operator |
 | [`backend.runtime_unavailable`](../troubleshooting.md#backendruntime_unavailable) | 503 | operator |
 | [`backend.runtime_refused`](../troubleshooting.md#backendruntime_refused) | none | operator |
 | [`backend.uids_exhausted`](../troubleshooting.md#backenduids_exhausted) | 409 | operator |

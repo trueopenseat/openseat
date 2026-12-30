@@ -510,6 +510,10 @@ impl Environments for SocketBackend {
     fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
         self.inner.discard_resolution(id)
     }
+
+    fn environment_missing(&self, path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        self.inner.environment_missing(path)
+    }
 }
 
 #[cfg(test)]

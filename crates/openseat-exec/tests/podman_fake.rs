@@ -188,6 +188,9 @@ struct Knobs {
     build_writes: usize,
     /// The exit status of maintenance operations by their word.
     maint_status: BTreeMap<String, i64>,
+    /// No tree is in `data/envs`: a container that mounts one is not made
+    /// ready, and `check-dir` finds nothing there.
+    environments_gone: bool,
     /// While it is `true`, a volume cannot be emptied, as when its quota is
     /// used up.
     volume_full: Arc<std::sync::atomic::AtomicBool>,
@@ -312,6 +315,7 @@ impl Default for Knobs {
             build_fails_at: None,
             build_writes: 64,
             maint_status: BTreeMap::new(),
+            environments_gone: false,
             volume_full: Arc::default(),
             outside_reaches: false,
             relay_unreached: false,
@@ -923,6 +927,16 @@ fn volume_binds(body: &Value) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// The mount of an environment, and where it comes from on the host.
+fn environment_bind(body: &Value) -> Option<(String, PathBuf)> {
+    let envs = format!("{DATA_ROOT}/data/envs/");
+    body["mounts"].as_array()?.iter().find_map(|m| {
+        let at = m["destination"].as_str()?;
+        let source = PathBuf::from(m["source"].as_str()?);
+        at.starts_with(&envs).then(|| (at.to_owned(), source))
+    })
+}
+
 /// Maintenance of volumes, by the shim's own code: `None` for any other
 /// command.
 fn fake_volume(
@@ -1465,6 +1479,10 @@ impl Fake {
                                             volume_binds(&c.body)
                                                 .into_iter()
                                                 .find(|(_, s)| !s.exists())
+                                                .or_else(|| {
+                                                    let gone = knobs_now.environments_gone;
+                                                    gone.then(|| environment_bind(&c.body))?
+                                                })
                                         })
                                         .flatten();
                                     let c2 = world.alive.get_mut(&id).unwrap();
@@ -1752,6 +1770,14 @@ impl Fake {
                                                 } else {
                                                     4
                                                 }
+                                            }
+                                            ("check-dir", Some(at))
+                                                if knobs_now.environments_gone
+                                                    && at.starts_with(&format!(
+                                                        "{DATA_ROOT}/data/envs/"
+                                                    )) =>
+                                            {
+                                                3
                                             }
                                             ("check-dir" | "owns", Some(at)) => match under(at) {
                                                 Some(name) if !world.spaces.contains(&name) => 3,
@@ -3577,6 +3603,47 @@ async fn a_missing_image_is_image_missing() {
     place.fake.set(|k| k.image_missing = true);
     let e = backend.start(place.spec(Network::Deny)).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
+}
+
+/// A start whose environment is not in the runtime user's trees fails when
+/// Podman mounts it. The kind then looks, and says so with a code of its
+/// own: no crash of an instance, and a run that was not started. A failure
+/// for another reason keeps its own words.
+#[tokio::test]
+async fn a_start_without_its_environment_says_so() {
+    if as_root() {
+        return;
+    }
+    let place = Place::new();
+    let backend = established(&place).await;
+    let env = place.settings.layout.environment(&"a".repeat(64));
+    let mut spec = place.spec(Network::Deny);
+    spec.env_path = env.clone();
+    let mut run = run_spec(&place, &["/bin/true"]);
+    run.env_path = Some(env);
+    place.fake.set(|k| k.environments_gone = true);
+    let e = backend.start(spec.clone()).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendEnvironmentMissing, "{e}");
+    assert!(openseat_exec::error::start_failed_without_crash(&e), "{e}");
+    assert!(!e.message.contains('/'), "no path: {e}");
+    let e = backend.start_run(run.clone()).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendEnvironmentMissing, "{e}");
+    assert!(openseat_exec::error::refused_before_start(&e), "{e}");
+    // Maintenance cannot say: what Podman said stands.
+    place.fake.set(|k| {
+        k.maint_status.insert("check-dir".into(), 1);
+    });
+    let mut other = spec.clone();
+    other.instance_id = openseat_types::id::InstanceId::new();
+    let e = backend.start(other).await.unwrap_err();
+    assert_ne!(e.code, ErrorCode::BackendEnvironmentMissing, "{e}");
+    // There again: the next start goes on.
+    place.fake.set(|k| {
+        k.maint_status.clear();
+        k.environments_gone = false;
+    });
+    spec.instance_id = openseat_types::id::InstanceId::new();
+    backend.start(spec).await.unwrap();
 }
 
 /// [4.3-F] C125(2): a stored id outside `space_uids` refuses the

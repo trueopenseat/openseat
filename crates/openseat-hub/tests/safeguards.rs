@@ -553,6 +553,10 @@ impl Environments for Planner {
     fn discard_resolution(&self, _id: BuildId) -> BoxFuture<'_, openseat_types::error::Result<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn environment_missing(&self, _path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 fn archive(files: &[(&str, &str)]) -> Vec<u8> {

@@ -1174,6 +1174,12 @@ impl PodmanBackend {
         }
         let started = self.start_run_inner(&live, &spec, &image).await;
         lock(&self.lifetimes).starting.remove(&name);
+        if let (Err(e), Some(path)) = (&started, &spec.env_path)
+            && self.run_was_started_kind(&run).await == Some(false)
+            && self.lost_environment(path, e).await
+        {
+            return Err(crate::error::environment_missing());
+        }
         started.map(|()| run)
     }
 

@@ -331,6 +331,7 @@ struct Inner {
     images: Vec<crate::backend::FoundImage>,
     /// What `attempts` and `check_report` answer (stage 6, 6.1-F).
     attempts: Option<Vec<openseat_types::helper_protocol::ProbeCheck>>,
+    environment_look: std::result::Result<bool, std::io::ErrorKind>,
     check_report: crate::backend::KindReport,
     failing_removals: u32,
     /// Runs whose removal fails every time.
@@ -576,6 +577,7 @@ impl FakeBackend {
                 asked: Vec::new(),
                 images: Vec::new(),
                 attempts: None,
+                environment_look: Ok(false),
                 check_report: crate::backend::KindReport::default(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
@@ -955,6 +957,12 @@ impl FakeBackend {
 
     pub fn set_environments(&self, environments: Arc<dyn Environments>) {
         self.lock().environments = Some(environments);
+    }
+
+    /// What a look for the environment of a start answers from now on:
+    /// whether it is missing, or that the look failed.
+    pub fn set_environment_look(&self, look: std::result::Result<bool, std::io::ErrorKind>) {
+        self.lock().environment_look = look;
     }
 
     fn environments(&self) -> Option<Arc<dyn Environments>> {
@@ -2753,6 +2761,13 @@ impl Environments for FakeBackend {
                 None => Ok(()),
             }
         })
+    }
+
+    /// The fake makes no tree, so none is missing, but for what a test
+    /// says ([`FakeBackend::set_environment_look`]).
+    fn environment_missing(&self, _path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        let look = self.lock().environment_look;
+        Box::pin(async move { look.map_err(std::io::Error::from) })
     }
 
     fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {

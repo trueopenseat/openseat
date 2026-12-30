@@ -1965,6 +1965,20 @@ pub async fn recover(app: &App) -> Result<(), String> {
     let held = adopt(app, specs.wanted, held_spaces, &unplaced)
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
+    // Said once: each start of such a space is refused with the cause.
+    match app.deployer.spaces_without_environment().await {
+        Ok(without) if without.is_empty() => {}
+        Ok(without) => tracing::warn!(
+            spaces = without.len(),
+            "{} without their environment on this node: they are not served until a new \
+             deployment builds it, or `openseat admin rebuild --all` for all of them",
+            crate::check::count_of_spaces(without.len())
+        ),
+        Err(e) => tracing::warn!(
+            "whether every space has its environment is not known: {}",
+            e.message
+        ),
+    }
     // Only now: before the adoption a volume looks unused while the instance
     // that writes to it still runs. A backend that is held does not wait for
     // this: the volumes of the other backends are looked after, except those
