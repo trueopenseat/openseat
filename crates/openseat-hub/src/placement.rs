@@ -332,7 +332,109 @@ pub async fn stop_held_elsewhere_within(
     .await
 }
 
-/// How long a rejoin waits for the instances it stopped to be retired.
+/// The spaces in which a member had a place, or that it held, when it
+/// began to work: those its succession gave it. Read at a start before
+/// anything of it can claim a place or take a run.
+///
+/// This tells an ordinary restart from a start after the spaces were
+/// freed. The janitor frees a space only of a member that is cleaned, a
+/// member that is cleaned has no entry left and is never succeeded, and a
+/// succession moves the entries and the held spaces in its own
+/// transaction. So a space that is not here was not this node's any more.
+pub struct HadPlaces {
+    member: openseat_store::model::NodeId,
+    spaces: std::collections::HashSet<SpaceId>,
+}
+
+impl HadPlaces {
+    /// Reads them for `member`.
+    pub async fn read(
+        store: &HubStore,
+        member: openseat_store::model::NodeId,
+    ) -> openseat_store::StoreResult<Self> {
+        let mut spaces: std::collections::HashSet<SpaceId> =
+            store.spaces_held_by(&member).await?.into_iter().collect();
+        let entries = store.entries_all().await?;
+        spaces.extend(
+            entries
+                .into_iter()
+                .filter(|entry| entry.owner == member && entry.count > 0)
+                .map(|entry| entry.space),
+        );
+        Ok(Self { member, spaces })
+    }
+
+    /// Whether `now`, the member this process is, had `space`. A process
+    /// that rejoined meanwhile is another member, which had none.
+    fn had(&self, now: &openseat_store::model::NodeId, space: SpaceId) -> bool {
+        self.member == *now && self.spaces.contains(&space)
+    }
+}
+
+/// Stops, at once with no grace, the instances among `adopted` of a space
+/// on one node that this member did not have when it began (see
+/// [`HadPlaces`]), and waits until they are retired: the rule of a rejoin
+/// (C75, C95, [`stop_held_elsewhere`]) at a start. No place may be claimed
+/// meanwhile ([`Dispatcher::pause_claims`]).
+///
+/// The space's own `nodes` setting decides, and where it says nothing the
+/// specification, which was built at this start. An error when a setting
+/// cannot be read, and then nothing was stopped: a node that restarts does
+/// not end what it may keep because the database did not answer once. An
+/// error too when instances are still there after 30 seconds.
+pub async fn stop_adopted_not_had(
+    dispatcher: &Dispatcher,
+    store: &HubStore,
+    had: &HadPlaces,
+    now: &openseat_store::model::NodeId,
+    adopted: &std::collections::HashSet<openseat_types::id::InstanceId>,
+) -> std::result::Result<(), String> {
+    use openseat_types::settings::Nodes;
+    let mut on_one: std::collections::BTreeMap<SpaceId, bool> = std::collections::BTreeMap::new();
+    let mut stopping = Vec::new();
+    for (space, instance, spec_says_one) in dispatcher.live_instances_with_nodes() {
+        if !adopted.contains(&instance) || had.had(now, space) {
+            continue;
+        }
+        let one = match on_one.get(&space) {
+            Some(one) => *one,
+            None => {
+                let own = store.own_nodes_of(space).await.map_err(|e| {
+                    format!("whether the space {space} is kept on one node cannot be read: {e}")
+                })?;
+                let one = own.map_or(spec_says_one, |nodes| nodes == Nodes::One);
+                on_one.insert(space, one);
+                one
+            }
+        };
+        if one {
+            stopping.push((space, instance));
+        }
+    }
+    if stopping.is_empty() {
+        return Ok(());
+    }
+    for (space, instance) in &stopping {
+        dispatcher.stop_instance_now(*space, instance);
+    }
+    tracing::warn!(
+        stopped = stopping.len(),
+        "instances of spaces on one node that this node does not hold any more were stopped"
+    );
+    wait_until_gone(STOP_WAIT, || {
+        stopping
+            .iter()
+            .filter(|(space, instance)| dispatcher.instance_present(*space, instance))
+            .count()
+    })
+    .await
+    .map_err(|left| {
+        format!("{left} instances of spaces another member may hold are not stopped yet")
+    })
+}
+
+/// How long a rejoin, and a start, waits for the instances it stopped to be
+/// retired.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 
 /// One look at the free slots the nodes publish for the spaces this node

@@ -1210,6 +1210,18 @@ The default is `"any"`, and with one node the setting does nothing.
     instance that crashed is not gone until then); if they are not, the
     node does not become active and leaves. An instance of a
     space of `"any"` has no deadline.
+*   **A Hub that is started again.** An ordinary restart or an upgrade keeps
+    the instances of the space: the new process succeeds the earlier member
+    and gets its spaces and its places. Where that member was declared gone
+    meanwhile, its places were removed with it, and the new process is a new
+    member that has none. It then stops, with no grace, each instance of a
+    space on one node that it finds on the host, before it takes a place
+    for anything and before it serves; the next request, run or poll starts
+    the space at the node that takes it. If the instances are not gone
+    after 30 seconds, or the database does not say whether a space is on one
+    node, the start fails, and the next start tries again. A backend that
+    cannot list its instances at the start is looked at by the same rule
+    when it lists them.
 *   **A backend that cannot arm a deadline cannot serve a space on one node
     in a cluster.** Where nodes share a database, an instance of a space on
     one node that has no deadline could run on after another node took the

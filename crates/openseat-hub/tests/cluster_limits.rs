@@ -701,6 +701,112 @@ fn a_frozen_holder_of_an_empty_space_stops_its_instance_when_it_wakes() {
     );
 }
 
+/// The space with no minimum, started by a request at the first node, and
+/// the index of its holder with the process id of its instance.
+fn one_instance_by_request(
+    cluster: &Cluster,
+    token: &str,
+    stamps: &std::path::Path,
+) -> (usize, u32) {
+    deploy_one_node_min(cluster, stamps, 0);
+    eventually("the space to answer", Duration::from_secs(120), || {
+        ask(cluster.node(0), token) == 200
+    });
+    // As in the test above: a claim for it would be granted.
+    eventually(
+        "the place to have the space's number",
+        Duration::from_secs(60),
+        || {
+            let behind = cluster.database().sql(&format!(
+                "SELECT p.wanted FROM space_placement p JOIN spaces s ON s.id = p.space_id \
+                 WHERE s.name = '{SPACE}' AND NOT EXISTS (SELECT 1 FROM placement_entries e \
+                 WHERE e.space_id = p.space_id AND e.wanted = p.wanted AND e.count > 0)"
+            ));
+            behind.is_empty()
+        },
+    );
+    let held = holder_index(cluster, stamps);
+    (held, stamps_of(stamps).last().unwrap().1)
+}
+
+/// [5.2d3, C75, C95] The Hub of the holder ends and its instance runs on,
+/// with no deadline here. The wait passes, the space is freed and nobody
+/// takes it. The Hub is started again: it stops the instance it finds
+/// before it serves, and does not become the holder by it. The next
+/// request starts a new one.
+#[test]
+fn a_hub_started_after_its_space_was_freed_stops_the_instance_it_finds() {
+    let test = "a_hub_started_after_its_space_was_freed_stops";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let (held, old) = one_instance_by_request(&cluster, &token, &stamps);
+    let node = cluster.node(held);
+    node.kill_hub();
+    eventually("the holder to be freed", Duration::from_secs(360), || {
+        freed_events(&cluster) > 0
+    });
+    assert!(holder_of_space(&cluster).is_none());
+    let before = now_epoch();
+    assert!(
+        before - stamps_of(&stamps).last().unwrap().0 <= 5.0,
+        "the instance did not outlive its Hub: this test shows nothing"
+    );
+
+    node.start();
+    let serving_at = now_epoch();
+    std::thread::sleep(Duration::from_secs(10));
+    let last_old = stamps_of(&stamps)
+        .iter()
+        .rfind(|line| line.1 == old)
+        .unwrap()
+        .0;
+    assert!(
+        last_old <= serving_at,
+        "the old instance wrote {} s after its Hub served again",
+        last_old - serving_at
+    );
+    assert!(
+        holder_of_space(&cluster).is_none(),
+        "the node holds the space by what it found"
+    );
+    eventually("the space to answer", Duration::from_secs(120), || {
+        ask(node, &token) == 200
+    });
+    assert_ne!(stamps_of(&stamps).last().unwrap().1, old);
+}
+
+/// [G-6, C75] An ordinary restart of the holder, by a clean stop and after
+/// a crash, frees nothing: the instance of the space on one node goes on,
+/// and none is started beside it.
+#[test]
+fn an_ordinary_restart_of_the_holder_keeps_the_instance_of_a_space_on_one_node() {
+    let test = "an_ordinary_restart_of_the_holder_keeps_the_instance";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let (held, old) = one_instance_by_request(&cluster, &token, &stamps);
+    let node = cluster.node(held);
+    for crash in [false, true] {
+        if crash {
+            node.kill_hub();
+        } else {
+            node.stop_clean();
+        }
+        node.start();
+        let serving_at = now_epoch();
+        std::thread::sleep(Duration::from_secs(10));
+        let lines = stamps_of(&stamps);
+        assert!(lines.iter().all(|line| line.1 == old), "crash: {crash}");
+        assert!(lines.last().unwrap().0 > serving_at + 5.0, "crash: {crash}");
+        assert_eq!(holder_of_space(&cluster).as_deref(), Some(node.name()));
+        assert_eq!(ask(node, &token), 200, "crash: {crash}");
+    }
+    assert_eq!(freed_events(&cluster), 0);
+}
+
 /// [5.2d3, M-1] The holder's node has a spec that says `"any"`, nobody
 /// holds the space, and the space's setting in the database became `"one"`
 /// while the node was frozen: the node cannot trust its own copy of the

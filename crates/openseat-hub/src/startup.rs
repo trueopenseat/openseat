@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -1912,6 +1912,16 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // again in the directories the runs see. Those of runs whose backend
     // is not configured are kept by every sweep.
     let unplaced = bind_running_runs(app).await;
+    // What the succession gave this member, before a run it takes or an
+    // instance it starts can add to it (C75, C95).
+    let had = match (&app.placing, app.holding.member()) {
+        (Some((store, _)), Some(member)) => Some(Arc::new(
+            crate::placement::HadPlaces::read(store, member.id())
+                .await
+                .map_err(|e| format!("reading the places of this node failed: {e}"))?,
+        )),
+        _ => None,
+    };
     // A start that found earlier rows of its node ended while the host
     // lived takes back what they still run, the oldest first (C100),
     // before the runs are taken up and before any run starts (C124(7)).
@@ -1982,9 +1992,20 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // does not keep the Hub from serving its API, nor the spaces of the
     // other backends: its spaces are held, and its adoption is tried
     // again until it lists. Deployments to it fail meanwhile.
-    let held = adopt(app, specs.wanted, held_spaces, &unplaced)
+    //
+    // Among several nodes no place is claimed until the instances of
+    // spaces on one node that were freed since this node had them are
+    // stopped: a claim would make this member the holder, and the instance
+    // would run on (C75, C95).
+    let claims = match &had {
+        Some(_) => Some(app.dispatcher.pause_claims().await),
+        None => None,
+    };
+    let (held, adopted) = adopt(app, specs.wanted, held_spaces, &unplaced)
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
+    stop_not_had(app, had.as_deref(), &adopted).await?;
+    drop(claims);
     // Said once: each start of such a space is refused with the cause.
     match app.deployer.spaces_without_environment().await {
         Ok(without) if without.is_empty() => {}
@@ -2018,6 +2039,8 @@ pub async fn recover(app: &App) -> Result<(), String> {
     }
     if !held.is_empty() {
         let dispatcher = app.dispatcher.clone();
+        let store = app.store.clone();
+        let member = app.holding.member().map(Arc::downgrade);
         let sockets: Vec<_> = app
             .socket_backends
             .iter()
@@ -2027,9 +2050,32 @@ pub async fn recover(app: &App) -> Result<(), String> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(ADOPT_RETRY).await;
-                let report = dispatcher.adopt_held().await;
+                let (report, claims) = dispatcher.adopt_held_paused().await;
                 for (name, why) in &report.held {
                     tracing::warn!(backend = %name, "adoption failed again: {why}");
+                }
+                // As at the start: nothing is claimed until what this node
+                // may not keep is stopped, however often that is tried.
+                if let (Some(had), true) = (&had, claims.is_some()) {
+                    let adopted = taken_over(&report);
+                    while let Some(member) = member.as_ref().and_then(Weak::upgrade) {
+                        let me = member.id();
+                        drop(member);
+                        let stopped = crate::placement::stop_adopted_not_had(
+                            &dispatcher,
+                            &store,
+                            had,
+                            &me,
+                            &adopted,
+                        );
+                        match stopped.await {
+                            Ok(()) => break,
+                            Err(why) => tracing::error!("{why}; it is tried again"),
+                        }
+                        tokio::time::sleep(ADOPT_RETRY).await;
+                    }
+                    drop(claims);
+                    crate::placement::compare_once(&dispatcher).await;
                 }
                 if dispatcher.held_backends().is_empty() {
                     tracing::info!(spaces = report.spaces, "instances adopted");
@@ -2594,14 +2640,38 @@ async fn sweep_hub_sockets(sockets: &crate::hub_socket::SocketBackend, kept: &Ha
     }
 }
 
+/// The instances an adoption put on this node's books.
+fn taken_over(report: &openseat_dispatch::AdoptionReport) -> HashSet<InstanceId> {
+    [&report.ready, &report.starting, &report.draining]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// [`crate::placement::stop_adopted_not_had`] at the start. An error ends
+/// the start, as it ends a rejoin.
+async fn stop_not_had(
+    app: &App,
+    had: Option<&crate::placement::HadPlaces>,
+    adopted: &HashSet<InstanceId>,
+) -> Result<(), String> {
+    let (Some(had), Some(member)) = (had, app.holding.member()) else {
+        return Ok(());
+    };
+    crate::placement::stop_adopted_not_had(&app.dispatcher, &app.store, had, &member.id(), adopted)
+        .await
+}
+
 /// Adopts per backend. Returns the backends that could not list: their
-/// spaces are held, and their Hub socket directories are left alone.
+/// spaces are held, and their Hub socket directories are left alone. And
+/// the instances that were adopted.
 async fn adopt(
     app: &App,
     wanted: Vec<(SpaceId, WantedSpec)>,
     held_spaces: Vec<SpaceId>,
     unplaced: &HashSet<InstanceId>,
-) -> openseat_types::Result<Vec<String>> {
+) -> openseat_types::Result<(Vec<String>, HashSet<InstanceId>)> {
     let adopted = app.dispatcher.adopt_with(wanted, held_spaces).await?;
     let held: Vec<String> = adopted.held.iter().map(|(name, _)| name.clone()).collect();
     for (name, why) in &adopted.held {
@@ -2627,7 +2697,7 @@ async fn adopt(
         held = held.len(),
         "instances adopted"
     );
-    Ok(held)
+    Ok((held, taken_over(&adopted)))
 }
 
 /// One round of the hourly clean-up.
