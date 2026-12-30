@@ -117,12 +117,16 @@ const BOUND_OF_NODE_IN_SPACE: &str = "SELECT user_id, count FROM bound_instances
 
 const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = ?2 WHERE space_id = ?1";
 
-/// For how long the member `?1` has been silent, at `?2`, when it was
-/// declared gone for that.
+/// How long ago the last heartbeat of the member `?1` was, at `?2`,
+/// when it ended while something of it may run: declared gone as silent,
+/// or left with work running and cleaned (C100, C111). One that left so
+/// and is not cleaned is succeeded instead.
 const SILENT_FOR: &str = "SELECT ?2
         - COALESCE(last_beat_at, ended_at) AS silent
-    FROM nodes WHERE id = ?1 AND state = 'gone' AND ended_why = 'silent'
-        AND ended_at IS NOT NULL";
+    FROM nodes WHERE id = ?1 AND ended_at IS NOT NULL
+        AND ((state = 'gone' AND ended_why = 'silent')
+            OR (state = 'left' AND ended_why = 'stopped_running'
+                AND cleaned_at IS NOT NULL))";
 
 /// The spaces the member `?1` holds are the member `?2`'s, but for those
 /// with an instance elsewhere that is a third member's or still `?1`'s.

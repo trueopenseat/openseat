@@ -1214,7 +1214,10 @@ The default is `"any"`, and with one node the setting does nothing.
     space of `"any"` has no deadline.
 *   **A node that comes back before its spaces are freed.** A Hub that was
     declared gone, and wakes or is started again on the same boot, takes
-    back the spaces that its earlier member still holds. It keeps their
+    back the spaces that its earlier member still holds. So does a Hub that
+    was stopped in order with instances running, and is started again after
+    the janitor cleaned its member: a slow upgrade is no worse than a crash
+    of the same length. It keeps their
     instances, and moves their deadlines on as the new member's, when that
     member's last heartbeat is less than `cluster.run_grace` old. When it is
     older the instances' deadline has passed: the Hub stops what it still
@@ -1222,13 +1225,13 @@ The default is `"any"`, and with one node the setting does nothing.
     when they are asked for. Once the whole wait is over nothing is taken
     back, also where the janitor has not freed the space yet. The database
     decides between the node and the janitor: whichever comes first has the
-    space, and the other changes nothing. Not taken back, and freed after
-    the wait as before: the spaces of a Hub that was stopped in order and
-    cleaned by the janitor before it was started again, and a space with an
-    instance in a pod, which the janitor's member was given and stops.
+    space, and the other changes nothing. A member that left with
+    nothing running gives nothing back. A space with an instance in a pod,
+    which the janitor's member was given and stops, is not taken back; it
+    is freed after the wait as before.
 *   **A Hub that is started again.** An ordinary restart or an upgrade keeps
     the instances of the space: the new process succeeds the earlier member
-    and gets its spaces and its places. Where that member was declared gone
+    and gets its spaces and its places. Where that member ended
     and its spaces were freed meanwhile, the new process is a new member
     that has none. It then stops, with no grace, each instance of a
     space on one node that it finds on the host, before it takes a place

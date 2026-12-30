@@ -10,9 +10,9 @@ use super::members::{joined, new_member, rule};
 use super::runs::job_plan;
 use super::{T0, alias, bundle, space, user, version};
 use crate::model::{
-    Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, Entry, Integration, JoinRule, Joined,
-    LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, RemoteInstance,
-    Restamped, RunningPlaces, SecretChange, Space, SpaceKind, User, Version,
+    Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, EndedWhy, Entry, Integration, JoinRule,
+    Joined, LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits,
+    RemoteInstance, Restamped, RunningPlaces, SecretChange, Space, SpaceKind, User, Version,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
@@ -1911,9 +1911,83 @@ pub async fn held_spaces_are_taken_back_within_the_wait_only<S: Store>(store: &S
     assert_eq!(taken, Vec::new());
 }
 
+/// [C100, C111] For each way a member ends: the spaces of one that was
+/// silent, and of one that left while something of it ran and was cleaned,
+/// are taken back, by the same limit. One that left so and is not cleaned
+/// is succeeded instead; one that left with nothing running, and one that
+/// was succeeded, give nothing back.
+pub async fn held_spaces_are_taken_back_by_how_the_member_ended<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let lease = janitor(store, &alpha).await;
+    let nothing: Vec<SpaceId> = Vec::new();
+    for (name, why, clean, back) in [
+        ("silent", EndedWhy::Silent, true, true),
+        ("silent-young", EndedWhy::Silent, false, true),
+        ("left", EndedWhy::StoppedRunning, true, true),
+        ("left-young", EndedWhy::StoppedRunning, false, false),
+        ("stopped", EndedWhy::Stopped, false, false),
+    ] {
+        let earlier = further(store, name, &alpha).await;
+        let space = a_space(store, &format!("of-{name}")).await;
+        assert_eq!(
+            store.hold_space(space, &earlier.id).await.unwrap(),
+            Some(earlier.id.clone())
+        );
+        match why {
+            EndedWhy::Silent => gone(store, &earlier, &lease).await,
+            _ => {
+                let running = why == EndedWhy::StoppedRunning;
+                assert!(store.leave_member(&earlier.id, running).await.unwrap());
+            }
+        }
+        if clean {
+            let cleaned = store.clean_member(&earlier.id, &lease).await.unwrap();
+            assert!(cleaned.is_some(), "{name}");
+        }
+        let row = store.member(&earlier.id).await.unwrap().unwrap();
+        assert_eq!(row.ended_why, Some(why), "{name}");
+        let later = further(store, &format!("{name}-later"), &alpha).await;
+        std::thread::sleep(Duration::from_millis(5));
+        let taken = store
+            .take_back_spaces(&earlier.id, &later.id, Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert_eq!(taken, nothing, "{name}: the limit is over");
+        let taken = store
+            .take_back_spaces(&earlier.id, &later.id, LONG)
+            .await
+            .unwrap();
+        assert_eq!(taken, if back { vec![space] } else { vec![] }, "{name}");
+        let holder = if back { &later.id } else { &earlier.id };
+        assert_eq!(
+            store.holder_of(space).await.unwrap(),
+            Some(holder.clone()),
+            "{name}"
+        );
+    }
+    // The succession has moved what the member held.
+    let earlier = further(store, "succeeded", &alpha).await;
+    let space = a_space(store, "of-succeeded").await;
+    store.hold_space(space, &earlier.id).await.unwrap();
+    let successor = new_member("succeeded");
+    let succeeding = JoinRule {
+        succeeds: Some(earlier.id.clone()),
+        ..rule()
+    };
+    store.join_member(&successor, &succeeding).await.unwrap();
+    let row = store.member(&earlier.id).await.unwrap().unwrap();
+    assert_eq!(row.ended_why, Some(EndedWhy::Succeeded));
+    let taken = store
+        .take_back_spaces(&earlier.id, &alpha.id, LONG)
+        .await
+        .unwrap();
+    assert_eq!(taken, nothing);
+    assert_eq!(store.holder_of(space).await.unwrap(), Some(successor.id));
+}
+
 /// [C100, C111] What another member holds, and what nobody holds, stays as
-/// it is; so do the spaces of a member that left, and a space with an
-/// instance elsewhere that is not the later member's. A member that is
+/// it is; so do the spaces of a member that left and is not cleaned, and a
+/// space with an instance elsewhere that is not the later member's. A member that is
 /// ended takes nothing.
 pub async fn what_is_not_the_gone_member_s_is_not_taken_back<S: Store>(store: &S) {
     let alpha = first(store, "alpha").await;
@@ -1953,7 +2027,7 @@ pub async fn what_is_not_the_gone_member_s_is_not_taken_back<S: Store>(store: &S
         .take_back_spaces(&gamma.id, &again.id, LONG)
         .await
         .unwrap();
-    assert_eq!(taken, Vec::new(), "a member that left");
+    assert_eq!(taken, Vec::new(), "left, and not cleaned: it is succeeded");
     let taken = store
         .take_back_spaces(&beta.id, &again.id, LONG)
         .await

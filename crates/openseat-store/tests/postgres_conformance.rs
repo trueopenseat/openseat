@@ -813,6 +813,8 @@ cases! {
     placement_entries_of_ended_members => conformance::placement::entries_of_ended_members,
     placement_held_spaces_are_taken_back_within_the_wait_only =>
         conformance::placement::held_spaces_are_taken_back_within_the_wait_only,
+    placement_held_spaces_are_taken_back_by_how_the_member_ended =>
+        conformance::placement::held_spaces_are_taken_back_by_how_the_member_ended,
     placement_what_is_not_the_gone_member_s_is_not_taken_back =>
         conformance::placement::what_is_not_the_gone_member_s_is_not_taken_back,
     placement_an_ended_holder_is_freed_under_the_janitor_s_lease =>

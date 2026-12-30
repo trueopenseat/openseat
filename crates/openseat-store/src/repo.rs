@@ -2169,10 +2169,12 @@ pub trait PlacementRepo: Send + Sync {
     /// Makes the member `to` the holder of the spaces that `from` holds: a
     /// later process of the same node takes back what the janitor has not
     /// freed (C92, C100). In one transaction, and only while `from` is
-    /// `gone` as `silent` and its last heartbeat is less than `within` old
-    /// by the database's clock; `within` is at most the wait of §4, after
-    /// which the janitor frees them. The spaces, in the order of their
-    /// ids.
+    /// `gone` as `silent`, or `left` as `stopped_running` and cleaned
+    /// (C111; before the cleaning it is succeeded), and its last heartbeat
+    /// is less than `within` old by the database's clock; `within` is at
+    /// most the wait of §4, after which the janitor frees them. A member
+    /// that ended in another way gives nothing back. The spaces, in the
+    /// order of their ids.
     ///
     /// The lock of the placement row decides between this and
     /// [`Self::free_ended_holder`], and the later one finds nothing. Each

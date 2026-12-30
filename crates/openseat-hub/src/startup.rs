@@ -1935,7 +1935,7 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // again in the directories the runs see. Those of runs whose backend
     // is not configured are kept by every sweep.
     let unplaced = bind_running_runs(app).await;
-    // A start that found earlier rows of its node gone, and not freed yet,
+    // A start that found earlier rows of its node ended, and not freed yet,
     // takes back the spaces they hold (C100): their instances are kept.
     let run_grace = app.config.cluster.run_grace.as_std();
     if let (Some((store, _)), Some(member)) = (&app.placing, app.holding.member()) {

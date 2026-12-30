@@ -125,6 +125,7 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   finds. An ordinary restart or upgrade keeps them, as before.
 - A node that was declared gone and comes back before the others have given up
   its spaces, frozen or with its Hub started again, takes those spaces back
+  (also after an orderly stop, such as a slow upgrade)
   and keeps their instances, if its last heartbeat is less than
   `cluster.run_grace` old. Before, it stopped them, and the spaces did not
   answer until the wait was over.

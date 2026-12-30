@@ -879,6 +879,32 @@ fn a_hub_started_within_the_wait_takes_its_space_back_and_keeps_the_instance() {
     kept(&cluster, node, &stamps, old);
 }
 
+/// [C100, C111] The same for a Hub that was stopped in order for longer
+/// than `cluster.node_timeout`, as a slow upgrade does: its member left
+/// with an instance running, and the janitor cleaned it meanwhile.
+#[test]
+fn an_orderly_stop_within_the_wait_keeps_the_instance_as_a_crash_does() {
+    let test = "an_orderly_stop_within_the_wait_keeps_the_instance";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let (held, old) = one_instance_by_request(&cluster, &token, &stamps);
+    let node = cluster.node(held);
+    node.stop_clean();
+    until_cleaned(&cluster, node.name());
+    let ended = cluster.database().sql(&format!(
+        "SELECT state, ended_why FROM nodes WHERE name = '{}'",
+        node.name()
+    ));
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0]["state"], "left", "{ended:?}");
+    assert_eq!(ended[0]["ended_why"], "stopped_running", "{ended:?}");
+    node.start();
+    kept(&cluster, node, &stamps, old);
+    assert_eq!(ask(node, &token), 200);
+}
+
 /// [C92, C75] The same for a node that was frozen and wakes within the
 /// wait: it rejoins, and keeps the instance.
 #[test]

@@ -337,7 +337,7 @@ const TAKE_BACK_TRIES: u32 = 6;
 const TAKE_BACK_AGAIN: Duration = Duration::from_secs(2);
 
 /// Makes `me` the holder of the spaces that `rows`, earlier members of
-/// this node which are gone, still hold (C92, C100): those whose last
+/// this node which are ended, still hold (C92, C100): those whose last
 /// heartbeat is less than `within` old. How many were taken back.
 ///
 /// It is asked twice at a start and at a rejoin. First with the run grace,
@@ -376,7 +376,7 @@ pub async fn take_back_spaces(
 
 /// The spaces in which a member had a place, or that it held, when it
 /// began to work: those its succession gave it, or that it took back from
-/// a member that is gone ([`take_back_spaces`]). Read at a start before
+/// a member that ended ([`take_back_spaces`]). Read at a start before
 /// anything of it can claim a place or take a run.
 ///
 /// This tells an ordinary restart from a start after the spaces were

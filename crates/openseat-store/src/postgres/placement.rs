@@ -46,12 +46,16 @@ const CLEAR_HOLDER: &str = "UPDATE space_placement SET holder = NULL WHERE space
 const FREE_HOLDER: &str =
     "UPDATE space_placement SET holder = NULL WHERE space_id = $1 AND holder = $2";
 
-/// For how long the member `$1` has been silent, by the server's clock, when it was
-/// declared gone for that.
+/// How long ago the last heartbeat of the member `$1` was, by the server's clock,
+/// when it ended while something of it may run: declared gone as silent,
+/// or left with work running and cleaned (C100, C111). One that left so
+/// and is not cleaned is succeeded instead.
 const SILENT_FOR: &str = "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint
         - COALESCE(last_beat_at, ended_at) AS silent
-    FROM nodes WHERE id = $1 AND state = 'gone' AND ended_why = 'silent'
-        AND ended_at IS NOT NULL";
+    FROM nodes WHERE id = $1 AND ended_at IS NOT NULL
+        AND ((state = 'gone' AND ended_why = 'silent')
+            OR (state = 'left' AND ended_why = 'stopped_running'
+                AND cleaned_at IS NOT NULL))";
 
 /// The spaces the member `$1` holds are the member `$2`'s, but for those
 /// with an instance elsewhere that is a third member's or still `$1`'s.
