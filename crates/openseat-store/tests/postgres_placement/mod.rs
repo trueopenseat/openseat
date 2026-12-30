@@ -114,7 +114,7 @@ fn total(entries: &[Entry]) -> u32 {
 /// Calls the write method `method` of placement once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 12] = [
+    const METHODS: [&str; 13] = [
         "claim_place",
         "release_place",
         "shrink_place",
@@ -127,6 +127,7 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "free_space",
         "free_ended_holder",
         "free_drained_holder",
+        "take_back_spaces",
     ];
     if !METHODS.contains(&method) {
         return false;
@@ -176,6 +177,11 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         ),
         "hold_space" => drop(store.hold_space(space, id).await.unwrap()),
         "free_space" => drop(store.free_space(space, id).await.unwrap()),
+        "take_back_spaces" => {
+            let later = a_member(store).await;
+            let wait = Duration::from_secs(600);
+            drop(store.take_back_spaces(id, &later.id, wait).await.unwrap());
+        }
         "free_drained_holder" => drop(store.free_drained_holder(space, id).await.unwrap()),
         "free_ended_holder" => {
             let Leased::Held(lease) = store
@@ -342,6 +348,85 @@ async fn sixteen_claims(guarded: bool) {
         assert_eq!((given, total(&entries)), (16, 16));
     }
     no_deadlock(&[&store]);
+}
+
+/// [C92, C100] The janitor frees a space while a later process of the node
+/// takes it back: the one that has the placement row's lock is waited for,
+/// and the other then finds nothing.
+async fn a_freeing_and_a_taking_back(janitor_first: bool) {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let other = case.open().await;
+    let mut watcher = case.admin().await;
+    let judge = a_member(&other).await;
+    let lease = held(&other, &judge.id).await;
+    let earlier = a_member(&store).await;
+    let later = a_member(&store).await;
+    let space = a_space(&store).await;
+    assert_eq!(
+        store.hold_space(space, &earlier.id).await.unwrap(),
+        Some(earlier.id.clone())
+    );
+    let Beaten::Is(_, beat_at) = other.beat(&earlier.id, None).await.unwrap() else {
+        panic!("the member beats");
+    };
+    assert!(
+        other
+            .declare_gone(&earlier.id, beat_at, &lease)
+            .await
+            .unwrap()
+    );
+    let freeing = {
+        let (other, from) = (other.clone(), earlier.id.clone());
+        async move { other.free_ended_holder(space, &from, &lease).await.unwrap() }
+    };
+    let taking = {
+        let (store, from, to) = (store.clone(), earlier.id.clone(), later.id.clone());
+        async move {
+            store
+                .take_back_spaces(&from, &to, Duration::from_secs(600))
+                .await
+                .unwrap()
+                .spaces
+        }
+    };
+    let (freed, taken) = if janitor_first {
+        let mut pause = other.pause("free_ended_holder", Point::BeforeCommit);
+        let freeing = tokio::spawn(freeing);
+        reached(&mut pause, "the freeing came to its commit").await;
+        let taking = tokio::spawn(taking);
+        until_waiting(&mut watcher, &case, 1).await;
+        pause.release();
+        (freeing.await.unwrap(), taking.await.unwrap())
+    } else {
+        let mut pause = store.pause("take_back_spaces", Point::BeforeCommit);
+        let taking = tokio::spawn(taking);
+        reached(&mut pause, "the taking back came to its commit").await;
+        let freeing = tokio::spawn(freeing);
+        until_waiting(&mut watcher, &case, 1).await;
+        pause.release();
+        (freeing.await.unwrap(), taking.await.unwrap())
+    };
+    let holder = store.holder_of(space).await.unwrap();
+    if janitor_first {
+        assert_eq!((freed, taken, holder), (true, vec![], None));
+    } else {
+        assert_eq!(
+            (freed, taken, holder),
+            (false, vec![space], Some(later.id.clone()))
+        );
+    }
+    no_deadlock(&[&store, &other]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_the_janitor_frees_first_is_not_taken_back() {
+    a_freeing_and_a_taking_back(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_taken_back_first_is_not_freed_by_the_janitor() {
+    a_freeing_and_a_taking_back(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

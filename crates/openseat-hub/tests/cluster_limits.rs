@@ -807,6 +807,140 @@ fn an_ordinary_restart_of_the_holder_keeps_the_instance_of_a_space_on_one_node()
     assert_eq!(freed_events(&cluster), 0);
 }
 
+/// Whether the node's live member holds the space.
+fn held_by_the_live_member(cluster: &Cluster, name: &str) -> bool {
+    !cluster
+        .database()
+        .sql(&format!(
+            "SELECT n.id FROM space_placement p JOIN nodes n ON n.id = p.holder \
+             JOIN spaces s ON s.id = p.space_id \
+             WHERE s.name = '{SPACE}' AND n.name = '{name}' AND n.state = 'active'"
+        ))
+        .is_empty()
+}
+
+/// Waits until every member of the node is gone and cleaned: its places
+/// are given up, and its spaces are not freed yet.
+fn until_cleaned(cluster: &Cluster, name: &str) {
+    eventually(
+        "the member to be gone and cleaned",
+        Duration::from_secs(120),
+        || {
+            cluster
+                .database()
+                .sql(&format!(
+                    "SELECT id FROM nodes WHERE name = '{name}' AND cleaned_at IS NULL"
+                ))
+                .is_empty()
+        },
+    );
+    assert_eq!(freed_events(cluster), 0, "the wait was over already");
+}
+
+/// The instance `old` runs on, alone, for ten seconds from now, and the
+/// node's live member holds the space.
+fn kept(cluster: &Cluster, node: &cluster::Node, stamps: &std::path::Path, old: u32) {
+    let from = now_epoch();
+    std::thread::sleep(Duration::from_secs(10));
+    let lines = stamps_of(stamps);
+    assert!(
+        lines.last().unwrap().0 > from + 5.0,
+        "the instance was stopped"
+    );
+    assert!(
+        lines.iter().all(|line| line.1 == old),
+        "another was started"
+    );
+    assert!(held_by_the_live_member(cluster, node.name()));
+    assert_eq!(freed_events(cluster), 0);
+}
+
+/// [C100, C75] The holder's Hub is away for longer than
+/// `cluster.node_timeout` and its member is declared gone; the wait is not
+/// over. Started again, the Hub takes its spaces back and keeps the
+/// instance, also once the wait of the earlier member is over.
+#[test]
+fn a_hub_started_within_the_wait_takes_its_space_back_and_keeps_the_instance() {
+    let test = "a_hub_started_within_the_wait_takes_its_space_back";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let (held, old) = one_instance_by_request(&cluster, &token, &stamps);
+    let node = cluster.node(held);
+    let away = Instant::now();
+    node.kill_hub();
+    until_cleaned(&cluster, node.name());
+    node.start();
+    kept(&cluster, node, &stamps, old);
+    assert_eq!(ask(node, &token), 200);
+    // The janitor frees nothing of what was taken back.
+    std::thread::sleep((WAIT + Duration::from_secs(40)).saturating_sub(away.elapsed()));
+    kept(&cluster, node, &stamps, old);
+}
+
+/// [C92, C75] The same for a node that was frozen and wakes within the
+/// wait: it rejoins, and keeps the instance.
+#[test]
+fn a_frozen_holder_that_wakes_within_the_wait_keeps_its_instance() {
+    let test = "a_frozen_holder_that_wakes_within_the_wait_keeps";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let (held, old) = one_instance_by_request(&cluster, &token, &stamps);
+    let node = cluster.node(held);
+    node.freeze(cluster::Freeze::WithUnits);
+    until_cleaned(&cluster, node.name());
+    node.wake();
+    eventually("the node to rejoin", Duration::from_secs(60), || {
+        !cluster
+            .database()
+            .sql(&format!(
+                "SELECT id FROM nodes WHERE name = '{}' AND state = 'active'",
+                node.name()
+            ))
+            .is_empty()
+    });
+    kept(&cluster, node, &stamps, old);
+    assert_eq!(ask(node, &token), 200);
+}
+
+/// [C100, C91] The wait is not over and the deadline is: the Hub takes its
+/// space back, and stops the instance, which a backend that has deadlines
+/// would have stopped.
+#[test]
+fn an_instance_past_its_deadline_is_not_kept_with_the_space_taken_back() {
+    let test = "an_instance_past_its_deadline_is_not_kept";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let (held, old) = one_instance_by_request(&cluster, &token, &stamps);
+    let node = cluster.node(held);
+    node.kill_hub();
+    std::thread::sleep(Duration::from_secs(125));
+    until_cleaned(&cluster, node.name());
+    node.start();
+    let serving_at = now_epoch();
+    assert!(held_by_the_live_member(&cluster, node.name()));
+    assert_eq!(freed_events(&cluster), 0);
+    std::thread::sleep(Duration::from_secs(5));
+    let last_old = stamps_of(&stamps)
+        .iter()
+        .rfind(|line| line.1 == old)
+        .unwrap()
+        .0;
+    assert!(
+        last_old <= serving_at,
+        "the old instance wrote {} s after its Hub served again",
+        last_old - serving_at
+    );
+    eventually("the space to answer", Duration::from_secs(60), || {
+        ask(node, &token) == 200
+    });
+}
+
 /// [5.2d3, M-1] The holder's node has a spec that says `"any"`, nobody
 /// holds the space, and the space's setting in the database became `"one"`
 /// while the node was frozen: the node cannot trust its own copy of the

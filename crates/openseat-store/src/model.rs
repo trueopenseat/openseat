@@ -3782,6 +3782,17 @@ pub struct PlacementRow {
     pub holder: Option<NodeId>,
 }
 
+/// What a member took back of the spaces an earlier member of its node
+/// held ([`crate::repo::PlacementRepo::take_back_spaces`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpacesTakenBack {
+    /// In the order of their ids.
+    pub spaces: Vec<SpaceId>,
+    /// How long ago the earlier member's last heartbeat was, by the
+    /// database's clock: the deadlines of its instances follow from it.
+    pub silent_for: std::time::Duration,
+}
+
 /// A space whose instances of the present number are fewer than its
 /// minimum.
 #[derive(Clone, Debug, PartialEq, Eq)]

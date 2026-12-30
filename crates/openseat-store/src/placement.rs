@@ -49,6 +49,17 @@ pub(crate) fn named_holder(held: &[Held]) -> Option<String> {
     chosen.map(|(owner, _)| owner.to_owned())
 }
 
+/// How long an earlier member was silent, when that is less than `wait`:
+/// only then are its spaces taken back. From `wait` on they are the
+/// janitor's to free.
+pub(crate) fn within_the_wait(
+    silent_ms: Option<i64>,
+    wait: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let silent = std::time::Duration::from_millis(silent_ms?.max(0).unsigned_abs());
+    (silent < wait).then_some(silent)
+}
+
 /// A write to the holder column that a decision calls for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HolderWrite {

@@ -11,8 +11,8 @@ use super::runs::job_plan;
 use super::{T0, alias, bundle, space, user, version};
 use crate::model::{
     Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, Entry, Integration, JoinRule, Joined,
-    LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, Restamped,
-    RunningPlaces, SecretChange, Space, SpaceKind, User, Version,
+    LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, RemoteInstance,
+    Restamped, RunningPlaces, SecretChange, Space, SpaceKind, SpacesTakenBack, User, Version,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
@@ -1832,6 +1832,146 @@ pub async fn an_ended_holder_is_freed_under_the_janitor_s_lease<S: Store>(store:
             .unwrap()
     );
     assert_eq!(store.holder_of(other).await.unwrap(), None);
+}
+
+/// The wait of the tests of taking back: long beside the test.
+const LONG: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// [C92, C100] A later member of the node takes back the spaces that the
+/// earlier one holds, all in one call, while the wait is not over: never
+/// of a member that is not gone, nor once its last heartbeat is as old as
+/// the wait, although the janitor has not freed them. Whichever of the
+/// two comes first, the taking back or the freeing, the other finds
+/// nothing.
+pub async fn held_spaces_are_taken_back_within_the_wait_only<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let lease = janitor(store, &alpha).await;
+    let mut held = Vec::new();
+    for name in ["site", "other", "late"] {
+        let space = a_space(store, name).await;
+        assert_eq!(
+            store.hold_space(space, &beta.id).await.unwrap(),
+            Some(beta.id.clone())
+        );
+        held.push(space);
+    }
+    held.sort_unstable();
+    let nothing = SpacesTakenBack::default();
+    // Not gone: its spaces are its own.
+    let taken = store.take_back_spaces(&beta.id, &alpha.id, LONG).await;
+    assert_eq!(taken.unwrap(), nothing);
+    gone(store, &beta, &lease).await;
+    let again = further(store, "beta", &alpha).await;
+    // The wait is over and the janitor has not come yet: nothing.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let taken = store
+        .take_back_spaces(&beta.id, &again.id, std::time::Duration::from_millis(1))
+        .await;
+    assert_eq!(taken.unwrap(), nothing);
+    assert_eq!(store.spaces_held_by(&beta.id).await.unwrap(), held);
+    // The janitor came first for one of them.
+    let freed = held.remove(1);
+    assert!(
+        store
+            .free_ended_holder(freed, &beta.id, &lease)
+            .await
+            .unwrap()
+    );
+    let mut before = Vec::new();
+    for space in &held {
+        before.push(revision(store, *space).await);
+    }
+    let taken = store
+        .take_back_spaces(&beta.id, &again.id, LONG)
+        .await
+        .unwrap();
+    assert_eq!(taken.spaces, held);
+    assert!(taken.silent_for < LONG, "{taken:?}");
+    assert_eq!(store.spaces_held_by(&again.id).await.unwrap(), held);
+    assert_eq!(store.holder_of(freed).await.unwrap(), None);
+    for (space, before) in held.iter().zip(before) {
+        assert_eq!(revision(store, *space).await, before + 1);
+        // The janitor comes second.
+        assert!(
+            !store
+                .free_ended_holder(*space, &beta.id, &lease)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.holder_of(*space).await.unwrap(),
+            Some(again.id.clone())
+        );
+    }
+    // Once: there is nothing left.
+    let taken = store
+        .take_back_spaces(&beta.id, &again.id, LONG)
+        .await
+        .unwrap();
+    assert_eq!(taken.spaces, Vec::new());
+}
+
+/// [C100, C111] What another member holds, and what nobody holds, stays as
+/// it is; so do the spaces of a member that left, and a space with an
+/// instance elsewhere that is not the later member's. A member that is
+/// ended takes nothing.
+pub async fn what_is_not_the_gone_member_s_is_not_taken_back<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let gamma = further(store, "gamma", &alpha).await;
+    let lease = janitor(store, &alpha).await;
+    let of_alpha = a_space(store, "of-alpha").await;
+    let of_nobody = a_space(store, "of-nobody").await;
+    let of_beta = a_space(store, "of-beta").await;
+    let elsewhere = a_space(store, "elsewhere").await;
+    let of_gamma = a_space(store, "of-gamma").await;
+    store.make_place(of_nobody).await.unwrap();
+    for (space, node) in [
+        (of_alpha, &alpha),
+        (of_beta, &beta),
+        (elsewhere, &beta),
+        (of_gamma, &gamma),
+    ] {
+        assert_eq!(
+            store.hold_space(space, &node.id).await.unwrap(),
+            Some(node.id.clone())
+        );
+    }
+    // The janitor's member has a pod of the space since the cleaning.
+    let pod = RemoteInstance {
+        space_id: elsewhere,
+        ..super::remote::instance(alpha.id.as_str(), 1)
+    };
+    assert!(store.insert_remote_instance(&pod).await.unwrap());
+    gone(store, &beta, &lease).await;
+    assert!(store.leave_member(&gamma.id, true).await.unwrap());
+    let again = further(store, "beta", &alpha).await;
+    // An ended member takes nothing.
+    let taken = store.take_back_spaces(&beta.id, &gamma.id, LONG).await;
+    assert!(!taken.is_ok_and(|taken| !taken.spaces.is_empty()));
+    let taken = store
+        .take_back_spaces(&gamma.id, &again.id, LONG)
+        .await
+        .unwrap();
+    assert_eq!(taken.spaces, Vec::new(), "a member that left");
+    let taken = store
+        .take_back_spaces(&beta.id, &again.id, LONG)
+        .await
+        .unwrap();
+    assert_eq!(taken.spaces, vec![of_beta]);
+    for (space, holder) in [
+        (of_alpha, Some(&alpha)),
+        (of_nobody, None),
+        (of_beta, Some(&again)),
+        (elsewhere, Some(&beta)),
+        (of_gamma, Some(&gamma)),
+    ] {
+        assert_eq!(
+            store.holder_of(space).await.unwrap(),
+            holder.map(|member| member.id.clone())
+        );
+    }
 }
 
 /// The entries of a `gone` member count for nothing, and those of a
