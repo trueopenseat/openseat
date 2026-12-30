@@ -1119,6 +1119,21 @@ where
         )
         .await;
         boxed(
+            placement::held_spaces_are_taken_back_within_the_wait_only,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::held_spaces_are_taken_back_by_how_the_member_ended,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::what_is_not_the_gone_member_s_is_not_taken_back,
+            &open().await,
+        )
+        .await;
+        boxed(
             claims::a_cleaned_member_lets_go_of_its_claims,
             &open().await,
         )

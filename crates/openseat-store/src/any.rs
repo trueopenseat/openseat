@@ -1309,6 +1309,7 @@ forward! {
         fn own_nodes_of(space: SpaceId) -> StoreResult<Option<openseat_types::settings::Nodes>>;
         fn spaces_held_by(node: &NodeId) -> StoreResult<Vec<SpaceId>>;
         fn free_ended_holder(space: SpaceId, node: &NodeId, lease: &LeaseHeld) -> StoreResult<bool>;
+        fn take_back_spaces(from: &NodeId, to: &NodeId, within: std::time::Duration) -> StoreResult<Vec<SpaceId>>;
         fn free_drained_holder(space: SpaceId, node: &NodeId) -> StoreResult<bool>;
     }
 }

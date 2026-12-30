@@ -46,6 +46,26 @@ const CLEAR_HOLDER: &str = "UPDATE space_placement SET holder = NULL WHERE space
 const FREE_HOLDER: &str =
     "UPDATE space_placement SET holder = NULL WHERE space_id = $1 AND holder = $2";
 
+/// How long ago the last heartbeat of the member `$1` was, by the server's clock,
+/// when it ended while something of it may run: declared gone as silent,
+/// or left with work running and cleaned (C100, C111). One that left so
+/// and is not cleaned is succeeded instead.
+const SILENT_FOR: &str = "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+        - COALESCE(last_beat_at, ended_at) AS silent
+    FROM nodes WHERE id = $1 AND ended_at IS NOT NULL
+        AND ((state = 'gone' AND ended_why = 'silent')
+            OR (state = 'left' AND ended_why = 'stopped_running'
+                AND cleaned_at IS NOT NULL))";
+
+/// The spaces the member `$1` holds are the member `$2`'s, but for those
+/// with an instance elsewhere that is a third member's or still `$1`'s.
+const TAKE_BACK_HELD: &str = "UPDATE space_placement
+    SET holder = $2, revision = revision + 1
+    WHERE holder = $1 AND NOT EXISTS (SELECT 1 FROM remote_instances r
+        WHERE r.space_id = space_placement.space_id AND r.kind = 'instance'
+            AND r.state <> 'closed' AND r.member_id <> $2)
+    RETURNING space_id";
+
 /// The spaces a member holds, in the order of their ids.
 const SPACES_HELD_BY: &str =
     "SELECT space_id FROM space_placement WHERE holder = $1 ORDER BY space_id";
@@ -229,7 +249,7 @@ const LOCK_ENTRIES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
 /// The placement rows of the spaces `$1` holds, in the order of their ids:
 /// a claim takes its space's row before its entry, so a succession takes
 /// the rows of the spaces it moves first (C157).
-const LOCK_HELD_OF_NODE: &str = "SELECT space_id FROM space_placement
+pub(super) const LOCK_HELD_OF_NODE: &str = "SELECT space_id FROM space_placement
     WHERE holder = $1 ORDER BY space_id FOR UPDATE";
 
 /// As [`LOCK_ENTRIES_OF_OWNER`], the rows of its users' own instances.
@@ -1162,6 +1182,46 @@ impl PlacementRepo for PgStore {
             parsed(row, "space_id")
         })
         .await
+    }
+
+    async fn take_back_spaces(
+        &self,
+        from: &NodeId,
+        to: &NodeId,
+        within: std::time::Duration,
+    ) -> StoreResult<Vec<SpaceId>> {
+        self.writes_for(to)?;
+        with_retry!(self, "take_back_spaces", |tx| {
+            // The rows in the order of their ids, as every writer of
+            // several takes them. A row the janitor frees meanwhile is
+            // waited for, and then has no such holder.
+            tx.guard_row(sql(LOCK_HELD_OF_NODE).bind(from.as_str()))
+                .await?;
+            tx.lock_member_shared(to.as_str()).await?;
+            let standing = tx
+                .optional(sql(STATE_OF).bind(to.as_str()), state_from)
+                .await?;
+            if standing.is_none_or(MemberState::is_ended) {
+                return Ok(End::Rollback(Vec::new()));
+            }
+            // Read under the locks: the time they were waited for counts.
+            let silent = tx
+                .optional(sql(SILENT_FOR).bind(from.as_str()), |row| {
+                    get::<i64, _>(row, "silent")
+                })
+                .await?;
+            if !rules::silent_within(silent, within) {
+                return Ok(End::Rollback(Vec::new()));
+            }
+            let mut spaces: Vec<SpaceId> = tx
+                .all(
+                    sql(TAKE_BACK_HELD).bind(from.as_str()).bind(to.as_str()),
+                    |row| parsed(row, "space_id"),
+                )
+                .await?;
+            spaces.sort_unstable();
+            Ok(End::Commit(spaces))
+        })
     }
 
     async fn free_ended_holder(

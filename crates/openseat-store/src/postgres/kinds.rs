@@ -7,8 +7,8 @@
 
 use super::{
     accounts, backends, dashboard, environments, events, galaxies, hooks, images, integrations,
-    leases, members, providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules,
-    sessions, spaces, volumes,
+    leases, members, placement, providers, rebuilds, remains, remote, reviews, roles, runs, saml,
+    schedules, sessions, spaces, volumes,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -773,6 +773,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         "free_ended_holder",
         Kind::C,
         Guard::First(members::PLACE_PLACEMENT),
+    ),
+    // A later process of a node takes back the spaces its earlier member
+    // holds, under the locks of their placement rows (C100).
+    (
+        "take_back_spaces",
+        Kind::C,
+        Guard::First(placement::LOCK_HELD_OF_NODE),
     ),
     // A draining member's departure from a space it holds (piece 5.2e1).
     (
