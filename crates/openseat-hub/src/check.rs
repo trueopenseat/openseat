@@ -835,10 +835,16 @@ pub(crate) fn count_of_spaces(count: usize) -> String {
 }
 
 /// The `environments:` line: how many spaces are without their environment,
-/// as after a restore without `envs/`. One look for each environment. Those
-/// of a `podman` backend are the runtime user's, where the Hub's user cannot
-/// look: they are left out.
-async fn check_environments(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
+/// as after a restore without `envs/`. Each backend is asked once for each
+/// environment, and answers for the trees the Hub can see. The spaces of a
+/// backend that was not made for this check are not looked at, and named.
+async fn check_environments(
+    out: &mut String,
+    config: &HubConfig,
+    db: &DbRead,
+    made: &[startup::Made],
+    problems: &mut u32,
+) {
     let served = match db.served_trees().await {
         Ok(served) => served,
         Err(e) => {
@@ -852,23 +858,30 @@ async fn check_environments(out: &mut String, config: &HubConfig, db: &DbRead, p
     };
     let layout = config::layout(config);
     let mut looked = std::collections::HashMap::new();
+    let mut not_asked = std::collections::BTreeSet::new();
     let mut without = 0;
     for served in served {
-        let seen = config.backends.iter().any(|entry| {
-            Some(&entry.name) == served.backend.as_ref()
-                && entry.kind != openseat_types::config::BackendKind::Podman
-        });
-        if !seen {
+        // A backend that is not configured has its own line.
+        let Some(entry) = config
+            .backends
+            .iter()
+            .find(|entry| Some(&entry.name) == served.backend.as_ref())
+        else {
             continue;
-        }
-        let there = match looked.get(&served.tree) {
-            Some(there) => *there,
+        };
+        let Some((_, backend)) = made.iter().find(|(m, _)| m.name == entry.name) else {
+            not_asked.insert(entry.name.as_str());
+            continue;
+        };
+        let asked = (entry.name.as_str(), served.tree);
+        let missing = match looked.get(&asked) {
+            Some(missing) => *missing,
             None => {
-                let path = layout.environment(&served.tree);
-                match openseat_types::shared::files::is_dir(&path).await {
-                    Ok(there) => {
-                        looked.insert(served.tree, there);
-                        there
+                let path = layout.environment(&asked.1);
+                match backend.environment_missing(&path).await {
+                    Ok(missing) => {
+                        looked.insert(asked, missing);
+                        missing
                     }
                     Err(e) => {
                         let _ = writeln!(
@@ -882,9 +895,16 @@ async fn check_environments(out: &mut String, config: &HubConfig, db: &DbRead, p
                 }
             }
         };
-        if !there {
+        if missing {
             without += 1;
         }
+    }
+    for name in not_asked {
+        let _ = writeln!(
+            out,
+            "environments: not looked at for the spaces of backend `{name}`, which was not made \
+             for this check"
+        );
     }
     if without > 0 {
         let _ = writeln!(
@@ -2971,7 +2991,7 @@ async fn report_and_identity(
     )
     .await;
     check_uploaded_programs(&mut out, config, &db).await;
-    check_environments(&mut out, config, &db, &mut problems).await;
+    check_environments(&mut out, config, &db, made, &mut problems).await;
 
     check_mail(&mut out, config, &db, &mut problems).await;
     check_notifications(&mut out, config);
