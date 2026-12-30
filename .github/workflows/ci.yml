@@ -289,6 +289,9 @@ jobs:
       # named `as_root_`, which build no Hub: they give a file to another
       # user. OPENSEAT_TEST_AS_ROOT makes them fail, not skip, if not root.
       - name: Test what needs root
+        # A test that hangs here fails the step, before the job's limit
+        # cancels it and leaves no failure to read.
+        timeout-minutes: 30
         env:
           OPENSEAT_TEST_AS_ROOT: "1"
         run: |
