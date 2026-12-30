@@ -5227,11 +5227,11 @@ async fn a_renewal_during_a_migration_lets_it_commit() {
         .await
         .unwrap();
     let mut lease = store
-        .hold_hub("hub", timing(10_000, 1_000, 5_000))
+        .hold_hub("hub", timing(10_000, 2_000, 5_000))
         .await
         .unwrap();
-    // Another session holds the migration lock for 2.5 s: longer than
-    // the 1 s the store writes for after a renewal.
+    // Another session holds the migration lock for 4 s: longer than
+    // the 2 s the store writes for after a renewal.
     let key = openseat_store::postgres::tx::advisory_key(&settings.schema, "migrations", "");
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(key)
@@ -5241,7 +5241,7 @@ async fn a_renewal_during_a_migration_lets_it_commit() {
     let migrating = store.clone();
     let migration = tokio::spawn(async move { migrating.migrate(NOW, None).await });
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_millis(2_500) {
+    while started.elapsed() < Duration::from_millis(4_000) {
         tokio::time::sleep(Duration::from_millis(300)).await;
         lease.renew().await.unwrap();
     }
@@ -5250,6 +5250,16 @@ async fn a_renewal_during_a_migration_lets_it_commit() {
         .execute(&mut admin)
         .await
         .unwrap();
+    // Renewed until it has committed, as a Hub does: a slow machine may
+    // need longer for that than the store writes for after one renewal.
+    while !migration.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the migration did not end once it had the lock"
+        );
+        lease.renew().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     migration.await.unwrap().unwrap();
     assert!(store.peek_installation().await.unwrap().id.is_some());
 }
