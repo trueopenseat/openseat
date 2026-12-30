@@ -20,6 +20,10 @@ pub static SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 
 pub const SHORT: Duration = Duration::from_secs(20);
 
+/// How long a launcher may take to connect. One that could not start never
+/// does, and the test must then fail, not wait for ever.
+const CONNECTS: Duration = Duration::from_secs(60);
+
 /// The agent's side: listens, accepts the launcher's one connection, and
 /// collects what it sends.
 pub struct Agent {
@@ -69,9 +73,24 @@ impl Agent {
         c
     }
 
-    /// Accepts the launcher's connection and reads its `hello`.
+    /// Accepts the launcher's connection, within a limit, and reads its
+    /// `hello`.
     pub fn accept(&self) -> Connected {
-        let (stream, _) = self.listener.accept().unwrap();
+        self.listener.set_nonblocking(true).unwrap();
+        let started = Instant::now();
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("the launcher's connection cannot be accepted: {e}"),
+            }
+            assert!(
+                started.elapsed() < CONNECTS,
+                "no launcher connected within {CONNECTS:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(SHORT)).unwrap();
         let (tx, frames) = channel();
         let mut reader = stream.try_clone().unwrap();

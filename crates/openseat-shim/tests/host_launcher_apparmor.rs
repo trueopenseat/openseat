@@ -37,6 +37,7 @@ use common::*;
 use openseat_shim::wire::{Frame, Stream};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const SKIP_VARIABLE: &str = "OPENSEAT_SKIP_HOST_TESTS";
@@ -104,10 +105,19 @@ fn profile_text() -> String {
         .unwrap_or_else(|e| panic!("cannot read the profile {}: {e}", path.display()))
 }
 
+/// Held by the test whose profiles are loaded. The kernel knows a profile by
+/// its name, and every test loads the same names and removes them at its
+/// end: a test that ended would take them from the others, whose launchers
+/// could then not start.
+static PROFILES: Mutex<()> = Mutex::new(());
+
 /// The profile loaded for a test, and removed at its end.
 struct Loaded {
     names: Vec<String>,
     _dir: tempfile::TempDir,
+    /// Let go after the profiles are removed: a value's fields are dropped
+    /// after its own `drop`.
+    _alone: MutexGuard<'static, ()>,
 }
 
 fn parser(args: &[&str], file: &Path) -> std::process::Output {
@@ -120,8 +130,10 @@ fn parser(args: &[&str], file: &Path) -> std::process::Output {
 
 impl Loaded {
     /// Loads the packaged profile, and the same text without its two rules
-    /// for signals under another name.
+    /// for signals under another name. Waits for the test that has them now.
     fn new() -> Loaded {
+        // A test that failed has removed its profiles too.
+        let alone = PROFILES.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let mut names = Vec::new();
         let text = profile_text();
@@ -166,7 +178,11 @@ impl Loaded {
             );
             names.push(name.to_owned());
         }
-        Loaded { names, _dir: dir }
+        Loaded {
+            names,
+            _dir: dir,
+            _alone: alone,
+        }
     }
 }
 
