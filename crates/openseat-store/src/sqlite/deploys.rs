@@ -154,8 +154,6 @@ fn version_from(row: &SqliteRow) -> StoreResult<Version> {
     })
 }
 
-/// The space and its active version, when that brings an uploaded program
-/// that a Hub checked. A plan that this release cannot read brings none.
 fn served_tree_from(row: &SqliteRow) -> StoreResult<ServedTree> {
     Ok(ServedTree {
         space: parsed(row, "space")?,
@@ -164,6 +162,8 @@ fn served_tree_from(row: &SqliteRow) -> StoreResult<ServedTree> {
     })
 }
 
+/// The space and its active version, when that brings an uploaded program
+/// that a Hub checked. A plan that this release cannot read brings none.
 fn serves_uploaded_from(row: &SqliteRow) -> StoreResult<Option<ServesUploaded>> {
     let text: String = get(row, "plan")?;
     let Some(plan) = serde_json::from_str(&text)
