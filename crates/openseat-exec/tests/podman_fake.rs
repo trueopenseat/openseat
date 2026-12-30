@@ -11826,7 +11826,14 @@ fn quotas(
                     let named = format!("{backend}/{volume_id}");
                     let dir = volumes.join("podman").join(&named);
                     seen.lock().unwrap().push((named, *quota_bytes));
-                    answer(&dir)
+                    // An answer may wait for the test, which must not wait
+                    // for its turn on this thread.
+                    use tokio::runtime::{Handle, RuntimeFlavor};
+                    if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+                        tokio::task::block_in_place(|| answer(&dir))
+                    } else {
+                        answer(&dir)
+                    }
                 }
                 other => panic!("{other:?}"),
             };
