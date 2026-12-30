@@ -110,6 +110,17 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   without its program `lsattr`. The package now depends on it, and the helper
   says which package to install.
 
+### A space on one node that is taken over
+
+- Fixed: a node that had just taken over a space of `capacity.nodes = "one"`
+  could answer for up to two seconds, until its first instance was ready,
+  that the earlier holder still held it (`503 node.space_elsewhere`), and send
+  a browser to that node. A visitor now waits for the instance that starts.
+- Fixed: a node that was frozen, or cut off, until the others had given up its
+  spaces, and then came back, kept its old instance of such a space when no
+  other node had taken it. It now stops that instance before it is active
+  again, as [docs/cluster.md](./docs/cluster.md#a-space-on-one-node) says.
+
 ### Host tests
 
 - The tests of Rust builds on the `systemd` backend run in CI. They were
