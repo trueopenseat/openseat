@@ -1007,6 +1007,13 @@ fn a_woken_node_with_a_stale_any_spec_stops_its_instance_of_a_space_now_on_one_n
         },
     );
     assert!(frozen.elapsed() > Duration::from_secs(1));
+    // Once the setting is "one", the poll of another node names the node
+    // that has the instance, the frozen one, as the holder. That one would
+    // take the space back and keep its instance, rightly (C100). Here
+    // nobody holds the space when the node wakes, or another node does.
+    cluster.database().sql(&format!(
+        "UPDATE space_placement SET holder = NULL WHERE holder = '{earlier}'"
+    ));
 
     node.wake();
     let woken_at = now_epoch();
