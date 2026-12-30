@@ -749,7 +749,14 @@ fn failed_move(
     let moved = move_to(hub, to)?;
     let said = moved.all();
     let failed = said.contains(&format!("{SPACE}: failed"));
-    let named = said.contains(entry);
+    // A file with two names is refused by the name that the walk meets first,
+    // which is the order of the directory: either is right.
+    let named = match special {
+        "hardlink" => [entry, "private.txt"]
+            .iter()
+            .any(|name| said.contains(&format!("`{name}` has more than one hard link"))),
+        _ => said.contains(entry),
+    };
     let back = on(hub, source);
     let tree = same_tree(hub, wanted, &[entry]);
     ask(hub, "DELETE", &format!("/special/{special}"))?;

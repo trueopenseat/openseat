@@ -948,6 +948,9 @@ impl SpaceCore {
         let now = self.ctx.clock.now();
         let instance = self.instances.get_mut(id)?;
         instance.place = Place::Held(wanted);
+        // What an earlier claim said of the holder is over: a visitor who
+        // comes while this instance starts waits for it.
+        self.held_by = None;
         if instance.state != InstanceState::Starting {
             return Some(false);
         }

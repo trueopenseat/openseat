@@ -305,6 +305,10 @@ impl Cluster for KubeCluster {
         })
     }
 
+    fn starting(&self, starting: bool) {
+        self.client.starting(starting);
+    }
+
     fn epoch_known(&self, epoch: i64) {
         self.client.epoch_cell().set(epoch);
     }

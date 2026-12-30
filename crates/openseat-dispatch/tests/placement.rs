@@ -1975,6 +1975,53 @@ async fn a_start_refused_as_held_is_answered_with_the_holder() {
     assert_eq!(h.events.count("instance.crashed"), 0);
 }
 
+/// [C75, C98] What a refused claim said of the holder is over once this
+/// node's own claim is granted: a visitor who comes while the first
+/// instance starts waits for it, and is not told that the earlier holder,
+/// which is gone, holds the space.
+#[tokio::test]
+async fn a_node_that_was_granted_the_space_no_longer_names_the_earlier_holder() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let app = service(4).tune(|s| {
+        s.capacity.min_instances = Some(1);
+        s.capacity.wait_timeout = Some(units::Duration::from_secs(30));
+    });
+    // Slow enough at its start to be asked for meanwhile.
+    h.fake
+        .set_behaviour(openseat_exec::fake::Behaviour::ReadyAfterProbes(2));
+    places.claims(Claims::Held);
+    wanted(&h, &app, "h1").await;
+    let refused = asking(&h, &app);
+    h.advance(Duration::from_millis(50)).await;
+    let Acquired::AtCapacity(refusal) = refused.await.unwrap() else {
+        panic!("the visitor was not refused");
+    };
+    assert_eq!(refusal.code, ErrorCode::NodeSpaceElsewhere);
+
+    // The earlier holder is freed, and this node's start for the minimum
+    // gets the place while the refusal is still believed.
+    places.claims(Claims::ByTheRules);
+    h.d.below_minimum(app.space, 0, 1);
+    for _ in 0..100 {
+        if places.all(app.space) == 1 {
+            break;
+        }
+        h.advance(Duration::from_millis(10)).await;
+    }
+    assert_eq!(places.all(app.space), 1, "{:?}", claims(&places));
+    assert_eq!(h.in_state(app.space, InstanceState::Starting).len(), 1);
+    let waiting = asking(&h, &app);
+    h.advance(Duration::from_millis(50)).await;
+    h.run(secs(20)).await;
+    let answered = waiting.await.unwrap();
+    assert!(
+        matches!(answered, Acquired::Granted(_)),
+        "the new holder refused a visitor: {answered:?}"
+    );
+}
+
 /// [C75] A start refused because another node holds the space stops what
 /// this node still runs of it, and the event says why; the instance that
 /// was refused never ran.

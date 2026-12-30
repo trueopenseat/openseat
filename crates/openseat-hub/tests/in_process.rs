@@ -3381,6 +3381,13 @@ async fn check_and_status_name_the_spaces_that_serve_while_off() {
     versions(&fixture, "python", "admin", vec![(python, None)]).await;
     let of = vec![(plan_with(uploaded()), Some(""))];
     versions(&fixture, "sales", "admin", of).await;
+    // The rows say that their environments were built, so their trees are on
+    // disk, as `check` looks for them.
+    use openseat_store::repo::DeploymentRepo;
+    for served in fixture.app.store.list_served_trees().await.unwrap() {
+        let layout = openseat_hub::config::layout(&fixture.app.config);
+        std::fs::create_dir_all(layout.environment(&served.tree)).unwrap();
+    }
 
     // `check` names it as a note: the count of problems is as it was.
     let (note, after) = check(false).await;

@@ -83,6 +83,7 @@ impl SpaceCore {
         self.held_by = None;
         self.generation += 1;
         self.refused = None;
+        self.missing_in_a_row = 0;
         self.end_backoff("spec_changed");
     }
 

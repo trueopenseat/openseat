@@ -52,7 +52,7 @@ shown.
 | The layout version of the data directory | `<data_dir>/layout_version` | yes |
 | Bundles, unpacked, read-only | `<data_dir>/bundles/` | no |
 | Each space's writable data directory | `<data_dir>/spaces/<space id>/data/` | no |
-| Environments | `<data_dir>/envs/` | no; built again on demand |
+| Environments | `<data_dir>/envs/` | no; built again by a space's next deployment |
 | Logs of instances, builds and deployments | `<data_dir>/logs/` | no |
 
 Without the keys, the database's secrets cannot be read and every session
@@ -121,7 +121,16 @@ sudo systemctl start openseat-hub
 `cp -a` keeps owners and modes: the files of the backup are the Hub's, and
 a space's data directory belongs to the space's own user.
 
-Environments that are missing are built again when they are needed.
+Environments that are missing are built again by a deployment, not by the
+start of an instance: a build needs the network, takes minutes, and may give
+other packages than the ones reviewed. Until then a space whose environment
+is missing is not served: its visitors and its runs get
+[`backend.environment_missing`](./troubleshooting.md#backendenvironment_missing).
+The Hub's log says once at its start how many spaces that is, and so does
+`openseat-hub check` (neither counts the spaces of a `podman` backend, whose
+environments the Hub's user cannot see). Where `envs/` was lost, deploy
+every space again after the Hub's start with `openseat admin rebuild --all`:
+it builds each missing environment, and uses again those that are there.
 
 The Hub that starts on restored data adopts the instances that are still
 running and that the restored database knows. An instance that was started

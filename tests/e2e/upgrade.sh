@@ -187,6 +187,9 @@ old_readable_helper=$(readable_helper "$old_package")
 if [ "$old_readable_helper" = 1 ]; then
     say "others than root may read the helper's program of $old_version: the upgrade must end that"
 fi
+# The type of finished pages, which stage 1 did not have.
+old_without_pages=0
+if [ ! -e "$old_source/crates/openseat-content/builtin/static.star" ]; then old_without_pages=1; fi
 work=$(mktemp -d)
 
 # ---------------------------------------------------------------------------
@@ -195,6 +198,7 @@ step "1. Install $old_version, start it, deploy (tests/e2e/install.sh --keep)"
 OPENSEAT_E2E_WORK=$work/install OPENSEAT_E2E_WITHOUT_PAM=$((1 - old_has_pam)) \
     OPENSEAT_E2E_WITHOUT_SHIM=$((1 - old_has_shim)) \
     OPENSEAT_E2E_READABLE_HELPER=$old_readable_helper \
+    OPENSEAT_E2E_WITHOUT_PAGES=$old_without_pages \
     "$repo/tests/e2e/install.sh" --keep "$old_dist"
 # Assigned here, so that every name used below is known to be set.
 port='' hub_url='' content_domain='' space='' project='' instance='' token='' python_path='' client_dir='' admin_password=''
@@ -620,30 +624,38 @@ SQL
         sudo systemctl stop openseat-hub.service
         # The release's own schema version, to be seen again below.
         schema_before=$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')
-        pg_sql <<'SQL' || fail "the schema could not be put back to migration 20"
-ALTER TABLE openseat.installation DROP COLUMN confirmed_by;
-ALTER TABLE openseat.installation DROP COLUMN confirmed_at;
-DELETE FROM openseat.schema_migrations WHERE number = 30;
-ALTER TABLE openseat.changes DROP COLUMN note;
-DELETE FROM openseat.schema_migrations WHERE number = 29;
-DROP TABLE openseat.review_proofs;
-DELETE FROM openseat.schema_migrations WHERE number = 28;
-DROP TABLE openseat.reviews;
-DELETE FROM openseat.schema_migrations WHERE number = 27;
-DROP TABLE openseat.dashboard_tokens;
-DROP TABLE openseat.dashboard_codes;
-DELETE FROM openseat.schema_migrations WHERE number = 26;
-DELETE FROM openseat.schema_migrations WHERE number = 25;
-DROP TABLE openseat.bound_instances;
-DROP TABLE openseat.placement_entries;
-DELETE FROM openseat.schema_migrations WHERE number = 23;
-ALTER TABLE openseat.runs DROP COLUMN has_deadline;
-DELETE FROM openseat.schema_migrations WHERE number = 22;
-DROP TABLE openseat.space_placement;
-DROP TABLE openseat.node_beats;
-DROP TABLE openseat.nodes;
-DELETE FROM openseat.schema_migrations WHERE number = 21;
-SQL
+        # Undoing migration 24 forgets the names `<key>.<claim>` of the
+        # environments' trees, and a release from before it names a tree by
+        # the bare key and has no other name in its data directory. So each
+        # tree the spaces run from is put there under that name too, and
+        # its programs, whose first line is the interpreter's whole path,
+        # name that tree: an instance sees no other. A copy,
+        # not a move: the instances that still run and the backup restored
+        # in step 4 use the name with the claim.
+        trees=$(pg_sql --field-separator=' ' -c "SELECT e.key, COALESCE(c.proved_tree, c.tree)
+            FROM openseat.environments e JOIN openseat.environment_claims c ON c.environment_id = e.id
+            WHERE COALESCE(c.proved_tree, c.tree) IS NOT NULL") || fail "the environments' trees could not be read"
+        while read -r key tree; do
+            [ -n "$key" ] || continue
+            # sudo must not read the list the loop reads.
+            if sudo test -e "/var/lib/openseat/envs/$key" </dev/null; then continue; fi
+            {
+                sudo cp -a "/var/lib/openseat/envs/$tree" "/var/lib/openseat/envs/$key" &&
+                    sudo grep -rlIZF "/envs/$tree/" "/var/lib/openseat/envs/$key/bin" |
+                    sudo xargs -0 -r sed -i "s|/envs/$tree/|/envs/$key/|g"
+            } </dev/null ||
+                fail "the environment $tree could not be put back to its name of before migration 24"
+        done <<<"$trees"
+        # The statements are in two files that the Hub's own test runs too
+        # (crates/openseat-hub/tests/e2e_postgres.rs), so that a new
+        # migration nobody took out here fails that test first. In one
+        # transaction: all of it or nothing.
+        {
+            echo 'SET search_path TO openseat;'
+            cat "$repo/crates/openseat-store/src/undo_galaxies_postgres.sql" "$repo/tests/e2e/undo-to-20.sql"
+        } | pg_sql --single-transaction >/dev/null || fail "the schema could not be put back to migration 20"
+        [ "$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')" = 20 ] ||
+            fail "the schema was not put back to migration 20: migrations after it are still recorded"
         # The lines of the stop above are a second older than `since`.
         sleep 1
         since=$(date '+%Y-%m-%d %H:%M:%S')

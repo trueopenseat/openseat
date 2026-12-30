@@ -8142,15 +8142,23 @@ fn no_unit_with_a_hard_quota_starts_from_a_program_others_may_read() {
     for start in starts(hard) {
         world.refused(start, Refused, "chown root:root");
     }
+    let unknown = |start, word: &str| match world.call(start) {
+        Outcome::Error { code, message } => {
+            assert_eq!(code, HelperErrorCode::Failed);
+            assert!(message.contains("cannot be read"), "{message}");
+            assert!(message.contains(word), "{message}");
+        }
+        other => panic!("{other:?}"),
+    };
     std::fs::write(tools.path().join("lsattr-fails"), "").unwrap();
     for start in starts(hard) {
-        match world.call(start) {
-            Outcome::Error { code, message } => {
-                assert_eq!(code, HelperErrorCode::Failed);
-                assert!(message.contains("cannot be read"), "{message}");
-            }
-            other => panic!("{other:?}"),
-        }
+        unknown(start, "does not tell the project id");
+    }
+    // A host without the program: what to install is said, for a volume
+    // whose quota is only measured as well.
+    std::fs::remove_file(tools.path().join("lsattr")).unwrap();
+    for start in starts(hard).into_iter().chain(starts(soft)) {
+        unknown(start, "install the package `e2fsprogs`");
     }
 }
 

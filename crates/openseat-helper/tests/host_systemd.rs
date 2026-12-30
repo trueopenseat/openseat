@@ -578,10 +578,12 @@ fn systemctl(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
 }
 
+/// The control-group controllers limits need and this host lacks.
+/// Read at the top of systemd's tree, which says what a unit can be given:
+/// systemd turns `cpu` on in a slice only while a unit there has a limit for
+/// it, so the slice's own list lacks it before the first such unit.
 fn controllers_missing() -> Vec<&'static str> {
-    let enabled = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
-        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
-        .unwrap_or_default();
+    let enabled = std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
     ["memory", "pids", "cpu"]
         .into_iter()
         .filter(|needed| !enabled.split_whitespace().any(|have| have == *needed))
@@ -652,6 +654,63 @@ fn an_instance_runs_as_its_spaces_user_and_its_secret_is_in_no_property() {
         records.iter().all(|r| !r.message.contains(SECRET)),
         "the secret is in the helper's log"
     );
+}
+
+/// Where a program looks for the host's list of certificate authorities:
+/// the names curl, git, OpenSSL, Cargo and uv know, on every distribution.
+const AUTHORITIES: [&str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+];
+
+/// Those of them this host has, links followed.
+fn authorities_of_the_host() -> Vec<&'static str> {
+    let found: Vec<_> = AUTHORITIES
+        .into_iter()
+        .filter(|place| std::fs::read(place).is_ok_and(|text| !text.is_empty()))
+        .collect();
+    assert!(!found.is_empty(), "the host has no certificate authorities");
+    found
+}
+
+/// A line of shell that prints `authorities=<place>` for each it can read.
+fn read_authorities() -> String {
+    format!(
+        "for p in {}; do head -c 1 \"$p\" >/dev/null 2>&1 && echo \"authorities=$p;\"; done\n",
+        AUTHORITIES.join(" ")
+    )
+}
+
+/// Without them no program of a space, and no build, can check a server's
+/// certificate. A link in `/etc/ssl` whose target is not shown is as good
+/// as none: that was so on RHEL and its relatives.
+#[test]
+fn an_instance_reads_the_hosts_certificate_authorities_and_none_of_its_keys() {
+    if !should_run() {
+        return;
+    }
+    let world = World::new(61_100, None, Vec::new());
+    let (instance, _, operation) = world.instance(
+        &format!(
+            "{}echo \"keys=$(ls -d /etc/pki/tls/private /etc/pki/consumer /etc/pki/nssdb \
+             2>/dev/null);\"\necho ready\nexec sleep 300\n",
+            read_authorities()
+        ),
+        Network::Deny,
+    );
+    world.done(operation);
+    let log = world.wait_for_log(&instance, "ready");
+    for place in authorities_of_the_host() {
+        assert!(
+            log.contains(&format!("authorities={place};")),
+            "{place}: {log}"
+        );
+    }
+    assert!(log.contains("keys=;"), "{log}");
 }
 
 #[test]
@@ -746,7 +805,12 @@ fn a_build_runs_in_its_unit_with_the_operators_certificates_and_is_handed_over()
     std::fs::set_permissions(certificates.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
     let ca = certificates.path().to_string_lossy().into_owned();
     // What stands for uv: says what it was given, and "builds".
-    let fake_uv = "#!/bin/sh\n\
+    let fake_uv = &format!(
+        "#!/bin/sh\n{}{FAKE_UV}",
+        // What the host itself trusts can be read too, as by Cargo.
+        read_authorities()
+    );
+    const FAKE_UV: &str = "\
         echo \"step=$1 uid=$(id -u) cert=$SSL_CERT_FILE proxy=$HTTPS_PROXY\"\n\
         cat \"$SSL_CERT_FILE\"\n\
         if [ \"$1\" = venv ]; then python3 \"$HOME/try.py\" \"$(cat \"$HOME/host-port\")\"; fi\n\
@@ -872,6 +936,12 @@ print("outside=" + tcp("192.0.2.1", 443), flush=True)
     assert!(log.contains("the operator's certificates"), "{log}");
     assert!(!log.contains("wrote-usr"), "{log}");
     assert!(!log.contains("saw-data-dir"), "{log}");
+    for place in authorities_of_the_host() {
+        assert!(
+            log.contains(&format!("authorities={place};")),
+            "{place}: {log}"
+        );
+    }
 
     // A build whose unit is still known is not handed over twice or early.
     world.done(Operation::Stop {
@@ -4263,6 +4333,16 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
         run.finish(&world, false);
         run.remove(&world);
     }
+
+    // --- a run that ends by itself after a reload has its own end ---
+    // A package that is installed meanwhile reloads the service manager.
+    let own = HostRun::new(&world, "echo started\nsleep 6\n");
+    own.start(&world, Duration::from_secs(300));
+    systemctl(&["daemon-reload"]);
+    assert_eq!(own.status(&world), RunStatus::Running);
+    assert_eq!(ended_at(&world, &own).0, SUCCESS, "after a reload");
+    own.finish(&world, false);
+    own.remove(&world);
 
     // --- a run that ignores the stop signal is killed 10 s later ---
     let stubborn = HostRun::new(

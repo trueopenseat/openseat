@@ -1266,6 +1266,13 @@ async fn build_app(
             false,
             remote.as_ref(),
         )?;
+        // A cluster whose API cannot be reached costs a start one wait and
+        // not one for each thing asked of it. The backend is not
+        // established then, and is tried again once the Hub serves.
+        let starting = match opening {
+            Opening::Hub => Some(sweep_gates.starting()),
+            Opening::Command => None,
+        };
         let budgets = own_budgets(&made)?;
         // C50: a backend unprotected by its declarations, before anything is
         // established, refuses a start over what it should not hold.
@@ -1608,17 +1615,14 @@ async fn build_app(
                         // And what still older rows of this node run, which
                         // the join gave to this member (C100, C124(7)).
                         take_back_runs(&deployer, rows.iter().filter(|row| **row != earlier)).await;
-                        // The places of the instances this node still runs
-                        // are compared with the entries the succession gave
-                        // it: those there is room for are kept, the rest
-                        // stopped newest first, with `space.over_limit`.
-                        crate::placement::compare_once(&dispatcher).await;
                         // A space another member holds, or that nobody
                         // does, is not run here: its instances stop before
                         // this member is active (C75, C95), and the step
-                        // waits for them to be over. A joining member
-                        // writes no place, so the comparison above may not
-                        // reach them.
+                        // waits for them to be over. This comes before the
+                        // comparison below, which claims a place for what
+                        // runs: for a space that nobody holds it would make
+                        // this member the holder, and the instance from
+                        // before the wait would run on.
                         crate::placement::stop_held_elsewhere(
                             &dispatcher,
                             &holders,
@@ -1630,7 +1634,13 @@ async fn build_app(
                                 "{left} instances of spaces another member may hold are not \
                                  stopped yet"
                             )
-                        })
+                        })?;
+                        // The places of the instances this node still runs
+                        // are compared with the entries the succession gave
+                        // it: those there is room for are kept, the rest
+                        // stopped newest first, with `space.over_limit`.
+                        crate::placement::compare_once(&dispatcher).await;
+                        Ok(())
                     })
                 }),
                 refused: Box::new(move || {
@@ -1745,6 +1755,7 @@ async fn build_app(
             hub_sockets,
             socket_backends,
             sweep_gates,
+            starting: std::sync::Mutex::new(starting),
             integrations,
             hub_origin: config::hub_origin(&config),
             // Refuses a start whose dashboard host is an address of a space.
@@ -1838,6 +1849,12 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
 /// Puts right what a Hub that stopped half-way left, and takes the
 /// instances that kept running back into service.
 pub async fn recover(app: &App) -> Result<(), String> {
+    // The start is over with this recovery, however it ends.
+    let _starting = app
+        .starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     // No deployment starts before the deployer asks the Hub about
     // `public` spaces (C50).
     if !app.deployer.has_public_check() {
@@ -1951,6 +1968,20 @@ pub async fn recover(app: &App) -> Result<(), String> {
     let held = adopt(app, specs.wanted, held_spaces, &unplaced)
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
+    // Said once: each start of such a space is refused with the cause.
+    match app.deployer.spaces_without_environment().await {
+        Ok(without) if without.is_empty() => {}
+        Ok(without) => tracing::warn!(
+            spaces = without.len(),
+            "{} without their environment on this node: they are not served until a new \
+             deployment builds it, or `openseat admin rebuild --all` for all of them",
+            crate::check::count_of_spaces(without.len())
+        ),
+        Err(e) => tracing::warn!(
+            "whether every space has its environment is not known: {}",
+            e.message
+        ),
+    }
     // Only now: before the adoption a volume looks unused while the instance
     // that writes to it still runs. A backend that is held does not wait for
     // this: the volumes of the other backends are looked after, except those

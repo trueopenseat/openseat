@@ -220,6 +220,9 @@ pub enum Value {
     },
     /// `a(sasas)`.
     Exec(Vec<Exec>),
+    /// `a(sasb)`: commands of a property without `Ex`, which has no flags
+    /// but whether a failure is ignored. See [`for_systemd`].
+    PlainExec(Vec<Exec>),
     /// `a(ssbt)`.
     Binds(Vec<Bind>),
     /// `a(ss)`: path and mount options.
@@ -353,6 +356,8 @@ pub const PROPERTIES: &[Since] = &[
     old("Environment"),
     old("ExecStartEx"),
     old("ExecStartPreEx"),
+    // For systemd before 255 only; see `keeps_its_last_step`.
+    old("ExecStopPost"),
     old("ExecStopPostEx"),
     old("Group"),
     old("IPAddressAllow"),
@@ -379,6 +384,8 @@ pub const PROPERTIES: &[Since] = &[
     old("NetworkNamespacePath"),
     old("NoNewPrivileges"),
     old("OOMPolicy"),
+    // As `ExecStopPost`.
+    old("PermissionsStartOnly"),
     old("PrivateDevices"),
     old("PrivateIPC"),
     old("PrivateNetwork"),
@@ -440,9 +447,50 @@ pub fn for_systemd_with(unit: &Unit, version: u32, table: &[Since]) -> Unit {
     }
 }
 
-/// `for_systemd_with` and the helper's own table.
+/// `for_systemd_with` and the helper's own table, and a last step that
+/// outlives a reload.
 pub fn for_systemd(unit: &Unit, version: u32) -> Unit {
-    for_systemd_with(unit, version, PROPERTIES)
+    let mut unit = for_systemd_with(unit, version, PROPERTIES);
+    if version < KEEPS_EX_COMMANDS {
+        keeps_its_last_step(&mut unit);
+    }
+    unit
+}
+
+/// The first systemd that was seen to keep the commands of a transient
+/// unit's `Ex` properties over a reload (Ubuntu 24.04). 252 does not; 253
+/// and 254 were not tried and get what 252 gets, which every version takes.
+const KEEPS_EX_COMMANDS: u32 = 255;
+
+/// systemd 252 writes `ExecStopPostEx=` into the file of a transient unit,
+/// which is no key of a unit file. After `systemctl daemon-reload`, which
+/// any package may call, it reads the file back without the command: a run
+/// that was going ended without a result, and its success was told as lost.
+/// `ExecStopPost` is written as it must be, but takes no flag. So the step
+/// is root's by `PermissionsStartOnly`, which frees the commands around the
+/// program, and not the program, from `User`. Unlike with the flag
+/// `privileged` the rest of the unit's sandbox holds for it: no capability,
+/// and the unit's system-call filter. It needs neither.
+///
+/// Only for a unit with a user, which is a run's. A network unit's last
+/// step needs its flag; where it is lost, the helper removes the namespace
+/// (`network_removal`).
+fn keeps_its_last_step(unit: &mut Unit) {
+    if !unit.names().contains(&"User") {
+        return;
+    }
+    let Some(step) = unit
+        .properties
+        .iter_mut()
+        .find(|property| property.name == "ExecStopPostEx")
+    else {
+        return;
+    };
+    if let Value::Exec(commands) = &step.value {
+        *step = prop("ExecStopPost", Value::PlainExec(commands.clone()));
+        unit.properties
+            .push(prop("PermissionsStartOnly", Value::Bool(true)));
+    }
 }
 
 /// The protections whose property a systemd of `version` does not know:
@@ -969,9 +1017,24 @@ fn plain_absolute(path: &Path) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// System paths every unit sees, read-only. Everything else of the host is
-/// absent.
-const SYSTEM_PATHS: [&str; 15] = [
+/// Where distributions keep the list of certificate authorities, and where
+/// the links in `/etc/ssl` lead: `/etc/pki` on RHEL and Fedora,
+/// `/etc/ca-certificates` on Arch, `/var/lib/ca-certificates` on SUSE. A
+/// program with an OpenSSL of its own, such as Cargo, looks in all of them.
+/// Of `/etc/pki` only the authorities: beside them lie private keys and the
+/// host's subscription.
+const CERTIFICATE_PATHS: [&str; 6] = [
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/pki/ca-trust/extracted",
+    "/etc/pki/tls/certs",
+    "/etc/pki/tls/cert.pem",
+    "/var/lib/ca-certificates",
+];
+
+/// System paths every unit sees, read-only, beside `CERTIFICATE_PATHS`.
+/// Everything else of the host is absent.
+const SYSTEM_PATHS: [&str; 13] = [
     "/bin",
     "/sbin",
     "/lib",
@@ -980,8 +1043,6 @@ const SYSTEM_PATHS: [&str; 15] = [
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
     "/etc/alternatives",
-    "/etc/ssl",
-    "/etc/ca-certificates",
     "/etc/resolv.conf",
     "/etc/hosts",
     "/etc/nsswitch.conf",
@@ -1018,6 +1079,7 @@ fn read_only_binds(extra: &[&Path], resolv_conf: Option<&Path>) -> Vec<Bind> {
         },
         _ => Bind::optional(p),
     }));
+    binds.extend(CERTIFICATE_PATHS.iter().map(|p| Bind::optional(p)));
     for path in extra {
         if !path.starts_with("/usr") && !binds.iter().any(|b| Path::new(&b.source) == *path) {
             binds.push(Bind::same(path));
@@ -2172,8 +2234,9 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         .find(|(name, _)| name == "SSL_CERT_FILE")
         .map(|(_, value)| PathBuf::from(value));
     if let Some(file) = &certificates
-        && !file.starts_with("/etc/ssl")
-        && !file.starts_with("/etc/ca-certificates")
+        && !CERTIFICATE_PATHS
+            .iter()
+            .any(|shown| file.starts_with(shown))
     {
         extra.push(file);
     }
@@ -2389,6 +2452,12 @@ pub fn render<'a>(
                 binds
                     .iter()
                     .map(|b| (b.source.clone(), b.destination.clone(), b.optional, MS_REC))
+                    .collect::<Vec<_>>(),
+            ),
+            Value::PlainExec(commands) => V::from(
+                commands
+                    .iter()
+                    .map(|c| (c.path.clone(), c.argv.clone(), false))
                     .collect::<Vec<_>>(),
             ),
             Value::TmpFs(pairs) | Value::Devices(pairs) | Value::Credentials(pairs) => {
@@ -2702,7 +2771,8 @@ mod tests {
             panic!()
         };
         for bind in all {
-            let system = SYSTEM_PATHS.contains(&bind.source.as_str());
+            let source = bind.source.as_str();
+            let system = SYSTEM_PATHS.contains(&source) || CERTIFICATE_PATHS.contains(&source);
             assert_eq!(bind.optional, system, "{}", bind.source);
             assert_eq!(bind.source, bind.destination);
         }
@@ -2911,7 +2981,8 @@ mod tests {
             [data, "/run/openseat/r/abcdefghijkl/result"]
         );
         let shown = binds(&instance, "BindReadOnlyPaths");
-        assert_eq!(shown.len(), 1 + SYSTEM_PATHS.len() + 2, "{shown:?}");
+        let system = SYSTEM_PATHS.len() + CERTIFICATE_PATHS.len();
+        assert_eq!(shown.len(), 1 + system + 2, "{shown:?}");
     }
 
     fn argv_of(unit: &Unit) -> Vec<String> {
@@ -3888,6 +3959,120 @@ mod tests {
         assert_eq!(tmp_size(u64::MAX), 1 << 30);
     }
 
+    /// Where the programs of a unit look for the host's list of certificate
+    /// authorities, and every place its links lead through, one line for
+    /// each layout of a distribution.
+    #[test]
+    fn every_unit_sees_the_certificate_authorities_of_the_host_and_no_key() {
+        let fetch_start = rust_start(RustPhase::Fetch);
+        let units = [
+            (
+                "fetch",
+                rust_unit(&fetch_start, build_params(Procedure::RustCargo, None)).unwrap(),
+            ),
+            (
+                "uv",
+                build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap(),
+            ),
+            (
+                "instance",
+                Fixture::new().unit(Network::Allow, "/usr/bin/python3.12"),
+            ),
+            ("run", run_unit_with(Network::Allow, false, &[])),
+        ];
+        let layouts: [(&str, &[&str]); 5] = [
+            (
+                "Debian, Ubuntu",
+                &[
+                    "/etc/ssl/certs/ca-certificates.crt",
+                    "/usr/share/ca-certificates",
+                ],
+            ),
+            (
+                "RHEL, Rocky, Fedora",
+                &[
+                    "/etc/ssl/certs",
+                    "/etc/pki/tls/certs/ca-bundle.crt",
+                    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                ],
+            ),
+            (
+                "RHEL, OpenSSL's own name",
+                &[
+                    "/etc/pki/tls/cert.pem",
+                    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                ],
+            ),
+            (
+                "SUSE",
+                &[
+                    "/etc/ssl/ca-bundle.pem",
+                    "/etc/ssl/certs",
+                    "/var/lib/ca-certificates/ca-bundle.pem",
+                ],
+            ),
+            (
+                "Arch",
+                &[
+                    "/etc/ssl/certs/ca-certificates.crt",
+                    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+                ],
+            ),
+        ];
+        for (unit_name, unit) in &units {
+            let shown = binds(unit, "BindReadOnlyPaths");
+            for (layout, places) in layouts {
+                for place in places {
+                    assert!(
+                        shown.iter().any(|bind| Path::new(place).starts_with(bind)),
+                        "{unit_name}, {layout}: {place} is not shown"
+                    );
+                }
+            }
+            // Beside the authorities a host keeps keys, among them those of
+            // its subscription.
+            for secret in [
+                "/etc/pki/tls/private",
+                "/etc/pki/consumer",
+                "/etc/pki/nssdb",
+            ] {
+                assert!(
+                    !shown.iter().any(|bind| Path::new(secret).starts_with(bind)),
+                    "{unit_name}: {secret} is shown"
+                );
+            }
+        }
+    }
+
+    /// The operator's file is shown by its own name once: a place that is
+    /// shown already is not mounted over.
+    #[test]
+    fn the_operators_certificate_file_is_shown_wherever_it_lies() {
+        for (file, own_bind) in [
+            ("/etc/site/ca.pem", true),
+            ("/etc/pki/site/ca.pem", true),
+            ("/etc/ssl/site-ca.crt", false),
+            ("/etc/pki/tls/certs/ca-bundle.crt", false),
+            ("/etc/pki/tls/cert.pem", false),
+            ("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", false),
+        ] {
+            let mut host = host();
+            host.build_env = vec![("SSL_CERT_FILE".to_owned(), file.to_owned())];
+            let unit = build(&host, &build_params(Procedure::PythonUvLock, None)).unwrap();
+            let Some(Value::List(env)) = unit.get("Environment") else {
+                panic!()
+            };
+            assert!(env.contains(&format!("SSL_CERT_FILE={file}")), "{file}");
+            let shown = binds(&unit, "BindReadOnlyPaths");
+            let within: Vec<_> = shown
+                .iter()
+                .filter(|bind| Path::new(file).starts_with(bind))
+                .collect();
+            assert_eq!(within.len(), 1, "{file}: {within:?}");
+            assert_eq!(within[0] == file && own_bind, own_bind, "{file}");
+        }
+    }
+
     #[test]
     fn only_the_three_tls_variables_pass_from_the_helper_to_builds() {
         let found = build_variables(
@@ -4116,6 +4301,35 @@ mod tests {
                 .names()
                 .contains(&"MemoryPressureWatch")
         );
+    }
+
+    #[test]
+    fn a_runs_last_step_is_one_that_systemd_252_keeps_over_a_reload() {
+        let run = run_unit_of(Network::Allow, false);
+        let Some(Value::Exec(step)) = run.get("ExecStopPostEx") else {
+            panic!("a run writes its result last")
+        };
+        for version in [252, 253, 254] {
+            let adapted = for_systemd(&run, version);
+            assert!(!adapted.names().contains(&"ExecStopPostEx"), "{version}");
+            assert_eq!(
+                adapted.get("ExecStopPost"),
+                Some(&Value::PlainExec(step.clone()))
+            );
+            assert_eq!(
+                adapted.get("PermissionsStartOnly"),
+                Some(&Value::Bool(true))
+            );
+            // The program itself still runs as the space's user.
+            assert_eq!(adapted.get("User"), run.get("User"));
+            assert!(run.get("ExecStartPreEx").is_none(), "nothing else is freed");
+        }
+        assert_eq!(for_systemd(&run, 255), run);
+        // The network's step needs its flag and stays.
+        let network = network(&host(), "openseat-i-abcdefghijkl.service").unwrap();
+        let adapted = for_systemd(&network, 252);
+        assert_eq!(adapted.get("ExecStopPostEx"), network.get("ExecStopPostEx"));
+        assert!(!adapted.names().contains(&"PermissionsStartOnly"));
     }
 
     #[test]

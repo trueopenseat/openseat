@@ -23,15 +23,23 @@ mod common;
 use common::{ADMIN_PASSWORD, Hub, Ran, TestBackend, test_backend};
 use openseat_types::config::{BackendConfig, BackendKind};
 use serde_json::Value;
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// How long an application may take to answer [`World::ask`].
+const ANSWER: Duration = Duration::from_secs(330);
+
 /// An application that does what the test asks: `/?sh=` runs a command of
-/// bash, and `/?py=` runs Python in the application's own process.
+/// bash, and `/?py=` runs Python in the application's own process. A command
+/// that takes too long is named in the answer. The limit leaves a search of
+/// all of `/`, on a host whose `/usr` is large and not in memory yet, its
+/// time; the Hub's `request_timeout` of five minutes is longer.
 const PROBE: &str = r#"import contextlib, io, os, subprocess
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
 app = FastAPI()
+LIMIT = 240
 
 
 @app.get("/")
@@ -39,7 +47,10 @@ def root(sh: str = "", py: str = ""):
     said = io.StringIO()
     code = 0
     if sh:
-        done = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=60)
+        try:
+            done = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=LIMIT)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, f"the command did not end in {LIMIT} s")
         said.write(done.stdout + done.stderr)
         code = done.returncode
     if py:
@@ -218,10 +229,19 @@ impl World {
         let encoded: String = text.bytes().map(|byte| format!("%{byte:02X}")).collect();
         let bearer = format!("Bearer {}", self.hub.token("admin"));
         let path = format!("/?{what}={encoded}");
-        let reply = self
-            .hub
-            .space(space, "GET", &path, &[("Authorization", &bearer)]);
-        assert_eq!(reply.status, 200, "{space}: {}", reply.text());
+        let mut stream = TcpStream::connect(("127.0.0.1", self.hub.port)).expect("the Hub listens");
+        // Longer than the application's own limit and the Hub's, so that it
+        // is one of them that says what took too long.
+        stream.set_read_timeout(Some(ANSWER)).unwrap();
+        let reply = common::exchange(
+            &mut stream,
+            "GET",
+            &self.hub.space_host(space),
+            &path,
+            &[("Authorization", &bearer)],
+            None,
+        );
+        assert_eq!(reply.status, 200, "{space}, {text}: {}", reply.text());
         reply.json()
     }
 
@@ -532,9 +552,11 @@ fn another_space_cannot_reach_the_volume() {
 fn one_job_writes_and_another_reads() {
     let world = World::new();
     world.galaxy("analytics");
-    const WRITE: &str = "set -eu\ncd \"$OPENSEAT_VOLUME_SHARED\"\necho rows > rows\n\
-                         echo \"writer $(id -u) $(stat -c %a rows)\"\necho \"of $(stat -c %g .)\"\n";
-    const READ: &str = "set -eu\ncat \"$OPENSEAT_VOLUME_SHARED/rows\"\necho \"reader $(id -u)\"\n\
+    // The file has a name that no program of the machine has: it is looked
+    // for by its name below.
+    const WRITE: &str = "set -eu\ncd \"$OPENSEAT_VOLUME_SHARED\"\necho rows > rows-of-ingest\n\
+                         echo \"writer $(id -u) $(stat -c %a rows-of-ingest)\"\necho \"of $(stat -c %g .)\"\n";
+    const READ: &str = "set -eu\ncat \"$OPENSEAT_VOLUME_SHARED/rows-of-ingest\"\necho \"reader $(id -u)\"\n\
                         touch \"$OPENSEAT_VOLUME_SHARED/new\" || echo refused\n";
     world.job("ingest", Some("analytics"), WRITE);
     world.job("board", Some("analytics"), READ);
@@ -561,15 +583,21 @@ fn one_job_writes_and_another_reads() {
     let there = kept_in().join(id.as_str().unwrap());
     let plain = format!(
         "env | grep ^OPENSEAT_VOLUME; ls -A /mnt 2>&1; echo \"groups $(id -G)\"\n\
-         cat '{0}/rows' 2>&1; ls '{0}' 2>&1\n\
-         cat /proc/[0-9]*/root/mnt/shared/rows 2>/dev/null\n\
-         find / -path /proc -prune -o -name rows -print 2>/dev/null; echo tried\n",
+         cat '{0}/rows-of-ingest' 2>&1; ls '{0}' 2>&1\n\
+         cat /proc/[0-9]*/root/mnt/shared/rows-of-ingest 2>/dev/null\n\
+         find / -path /proc -prune -o -name rows-of-ingest -print 2>/dev/null; echo tried\n",
         there.display()
     );
     world.job("plain", Some("analytics"), &plain);
     let found = world.run_job("plain");
     assert!(found.contains("tried\n"), "{found}");
-    for of_the_volume in ["OPENSEAT_VOLUME", "/rows\n", "\nrows\n", "shared\n"] {
+    for of_the_volume in [
+        "OPENSEAT_VOLUME",
+        "/rows-of-ingest\n",
+        "\nrows-of-ingest\n",
+        "\nrows\n",
+        "shared\n",
+    ] {
         // The path that was tried is in the refusals only.
         let seen = found.lines().filter(|line| !line.contains("No such file"));
         let seen: String = seen.map(|line| format!("\n{line}\n")).collect();

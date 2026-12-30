@@ -341,6 +341,10 @@ pub trait Cluster: Send + Sync + 'static {
         name: &'a str,
         uid: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ClusterError>>;
+    /// The Hub starts, or its start is over: a cluster that is asked over
+    /// a network does not wait for each request of a start once one could
+    /// not reach it.
+    fn starting(&self, _starting: bool) {}
     /// The epoch this process has computed (C32): a cluster that stamps
     /// its pods with it (6.4-J, C96 (3)) takes it here.
     fn epoch_known(&self, _epoch: i64) {}

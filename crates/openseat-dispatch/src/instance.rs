@@ -4,7 +4,7 @@
 use crate::api::WantedSpec;
 use crate::place::Place;
 use crate::session::RoutingSessionId;
-use crate::space::{Effect, Outcome, SpaceCore, stop_retry_ms};
+use crate::space::{Effect, Outcome, SpaceCore, missing_retry_ms, stop_retry_ms};
 use openseat_exec::{Check, ExitReason, InstanceRef, ProbeResult, Status};
 use openseat_types::api::instances::InstanceState;
 use openseat_types::error::ErrorCode;
@@ -459,6 +459,9 @@ impl SpaceCore {
         instance.launched = true;
         instance.armed |= armed;
         instance.next_check = now;
+        if result.is_ok() {
+            self.missing_in_a_row = 0;
+        }
         if let Err(error) = result
             && instance.state == InstanceState::Starting
         {
@@ -538,8 +541,14 @@ impl SpaceCore {
         // about to start: those who wait keep waiting for it, and the
         // space refuses nothing for this answer (C153).
         if !asked_again {
+            let pause = if error.code == ErrorCode::BackendEnvironmentMissing {
+                self.missing_in_a_row = self.missing_in_a_row.saturating_add(1);
+                missing_retry_ms(self.missing_in_a_row)
+            } else {
+                stop_retry_ms()
+            };
             self.refused = Some(Refused {
-                until: now.saturating_add(stop_retry_ms()),
+                until: now.saturating_add(pause),
                 code: error.code,
                 message: error.message.clone(),
             });

@@ -219,6 +219,35 @@ pub fn mark_not_started(mut error: CodedError) -> CodedError {
     error
 }
 
+/// The refusal of a start whose environment is not on disk: made before
+/// anything was started, and asked again by a later start, since a shared
+/// directory may only be away for a moment. Visitors read it: it names no
+/// path.
+pub fn environment_missing() -> CodedError {
+    mark_not_started(environment_missing_unmarked())
+}
+
+/// [`environment_missing`] as the error alone, for a kind that finds the
+/// cause after it made something of the start.
+pub(crate) fn environment_missing_unmarked() -> CodedError {
+    CodedError::new(
+        ErrorCode::BackendEnvironmentMissing,
+        "the environment of the space is missing on this node, so nothing was started; a new \
+         deployment of the space builds it, and so does an administrator with `openseat admin \
+         rebuild --all`",
+    )
+}
+
+/// The refusal of a start whose environment could not be looked for, as
+/// [`environment_missing`]: whether it is there is not known.
+pub(crate) fn environment_not_seen() -> CodedError {
+    mark_not_started(CodedError::new(
+        ErrorCode::BackendRuntimeUnavailable,
+        "the data directory does not answer on this node, so the environment of the space could \
+         not be looked at and nothing was started; try again shortly",
+    ))
+}
+
 /// Refuses a spec that names volumes, for a kind that mounts none: the
 /// first thing its starts do, so that nothing was made and nothing runs
 /// without a volume it was to have.

@@ -122,6 +122,10 @@ impl Environments for Planner {
     fn discard_resolution(&self, _id: BuildId) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn environment_missing(&self, _path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// The two fakes, which outlive a Hub as a host's backends do.
