@@ -4221,6 +4221,131 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn check_reports_elixir_erlang_hex_rebar_and_the_compiler() {
+        use openseat_types::config::{ElixirInterpreter, ElixirTool, ElixirToolName};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let script = |path: &str, body: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // It says its version, and does what a build asks of it.
+        let elixir = "case \"$1\" in --version) printf 'Erlang/OTP 27 [erts-15]\\n\\n\
+                      Elixir 1.18.4 (compiled with Erlang/OTP 27)\\n';; *) test -f mix.exs;; esac";
+        script("elixir/bin/elixir", elixir);
+        script("elixir/bin/mix", "exit 1");
+        script("erlang/bin/erl", "exit 1");
+        script("mix/elixir/1-18-otp-27/rebar3", "exit 1");
+        let hex = root.join("mix/archives/hex-2.8.0");
+        std::fs::create_dir_all(hex.join("hex-2.8.0/ebin")).unwrap();
+        script("tools/esbuild", "echo 0.25.4");
+        script("tools/tailwindcss", "echo '= tailwindcss v4.1.0'");
+
+        let base = process_config(&root, "/nonexistent/python3");
+        let (plain, _) = report(&base).await;
+        assert!(!plain.contains("elixir"), "{plain}");
+        assert!(!plain.contains("C compiler"), "{plain}");
+        // The python that does not run is a problem of every report here.
+        let problems = |text: &str| -> u32 {
+            let line = text.lines().rfind(|l| l.starts_with("result:")).unwrap_or("");
+            line.split_whitespace()
+                .find_map(|w| w.parse().ok())
+                .unwrap_or(0)
+        };
+
+        let mut with = base.clone();
+        with.interpreters.elixir.push(ElixirInterpreter {
+            version: "1.18.4".into(),
+            path: root.join("elixir/bin/elixir"),
+            erlang: root.join("erlang"),
+            mix_home: root.join("mix"),
+        });
+        let (one, _) = report(&with).await;
+        let at = root.display();
+        for line in [
+            format!("  elixir 1.18.4: 1.18.4 at {at}/elixir"),
+            format!("  elixir 1.18.4: Erlang/OTP 27 at {at}/erlang"),
+            format!("  elixir 1.18.4: Hex 2.8.0 in {at}/mix"),
+            "  elixir 1.18.4: Rebar, sha256 ".to_owned(),
+            "  elixir 1.18.4: compiles a small project offline".to_owned(),
+            "  C compiler: ".to_owned(),
+        ] {
+            let count = one.lines().filter(|l| l.starts_with(&line)).count();
+            assert_eq!(count, 1, "`{line}` in {one}");
+        }
+        assert!(!one.contains("NOT USABLE"), "{one}");
+        assert_eq!(problems(&one), problems(&plain), "{one}");
+
+        // `1.1` is not a prefix of `1.18.4` in the sense of a version.
+        for listed in ["1.17", "1.1"] {
+            let mut wrong = with.clone();
+            wrong.interpreters.elixir[0].version = listed.into();
+            let (text, _) = report(&wrong).await;
+            assert!(
+                text.contains(&format!(
+                    "elixir {listed}: elixir reports 1.18.4, which is not this version"
+                )),
+                "{text}"
+            );
+            assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+        }
+        let mut short = with.clone();
+        short.interpreters.elixir[0].version = "1.18".into();
+        assert!(!report(&short).await.0.contains("not this version"));
+
+        // The asset tools: one that is what it says, one that is not, one
+        // that is not there.
+        let tool = |name, version: &str, file: &str| ElixirTool {
+            name,
+            version: version.into(),
+            path: root.join(file),
+        };
+        let mut tools = base.clone();
+        tools.elixir.tools = vec![
+            tool(ElixirToolName::Esbuild, "0.25.4", "tools/esbuild"),
+            tool(ElixirToolName::Tailwind, "4.3.3", "tools/tailwindcss"),
+            tool(ElixirToolName::Tailwind, "3.4.17", "tools/absent"),
+        ];
+        let (text, _) = report(&tools).await;
+        assert!(
+            text.contains(&format!("  esbuild 0.25.4: found at {at}/tools/esbuild")),
+            "{text}"
+        );
+        assert!(
+            text.contains("tailwind 4.3.3: PROBLEM:") && text.contains("reports 4.1.0"),
+            "{text}"
+        );
+        assert!(text.contains("tailwind 3.4.17: NOT FOUND:"), "{text}");
+        assert_eq!(problems(&text), problems(&plain) + 2, "{text}");
+
+        // A project that does not compile, with what Elixir said.
+        script(
+            "elixir/bin/elixir",
+            &elixir.replace("test -f mix.exs", "echo 'no crypto' >&2; exit 1"),
+        );
+        let (text, _) = report(&with).await;
+        assert!(
+            text.contains("elixir 1.18.4: DOES NOT COMPILE a small project:")
+                && text.contains("no crypto"),
+            "{text}"
+        );
+        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+
+        // No Hex.
+        std::fs::remove_dir_all(&hex).unwrap();
+        let (text, _) = report(&with).await;
+        assert!(text.contains("elixir 1.18.4: NOT USABLE:"), "{text}");
+        assert!(
+            text.contains("mix local.hex") && text.contains(&format!("MIX_HOME={at}/mix")),
+            "{text}"
+        );
+        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+    }
+
     #[test]
     fn check_lists_the_trusted_proxies_as_addresses_and_ranges() {
         let dir = tempfile::tempdir().unwrap();

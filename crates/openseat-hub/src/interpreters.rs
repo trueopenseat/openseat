@@ -680,6 +680,110 @@ mod tests {
         bin
     }
 
+    /// An Elixir of scripts in `<root>/<at>`.
+    fn fake_elixir(root: &Path, at: &str, release: &str) -> PathBuf {
+        let mut names: Vec<&str> = at.split('/').collect();
+        names.push("bin");
+        let bin = mkdirs(root, &names);
+        script(
+            &bin,
+            "elixir",
+            &format!(
+                "printf 'Erlang/OTP 27 [erts-15]\\n\\nElixir {release} (compiled with Erlang/OTP 27)\\n'"
+            ),
+        );
+        script(&bin, "mix", "exit 1");
+        bin.join("elixir")
+    }
+
+    fn fake_erlang(root: &Path, at: &str) {
+        let mut names: Vec<&str> = at.split('/').collect();
+        names.push("bin");
+        script(&mkdirs(root, &names), "erl", "exit 1");
+    }
+
+    /// A `MIX_HOME` with Hex and the Rebar of 1.18 and 1.17.
+    fn fake_mix_home(root: &Path, at: &str) {
+        let with = |more: &[&str]| {
+            let mut names: Vec<&str> = at.split('/').collect();
+            names.extend(more);
+            mkdirs(root, &names)
+        };
+        with(&["archives", "hex-2.8.0", "hex-2.8.0", "ebin"]);
+        for minor in ["1-17-otp-27", "1-18-otp-27"] {
+            script(&with(&["elixir", minor]), "rebar3", "exit 1");
+        }
+    }
+
+    #[test]
+    fn detect_interpreters_finds_elixir_in_opt_and_usr() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        assert_eq!(elixir_toolchains_in(&root), ElixirScan::default());
+        // In `/opt`, one directory for each version.
+        fake_elixir(&root, "opt/elixir/1.17.3", "1.17.3");
+        fake_erlang(&root, "opt/erlang/27.3.4");
+        fake_mix_home(&root, "opt/elixir/mix");
+        // As a distribution installs it: links into `/usr/lib`.
+        fake_elixir(&root, "usr/lib/elixir", "1.18.4");
+        let bin = mkdirs(&root, &["usr", "bin"]);
+        symlink("../lib/elixir/bin/elixir", bin.join("elixir")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.skipped.is_empty(), "{scan:?}");
+        let versions: Vec<&str> = scan.found.iter().map(|f| f.version.as_str()).collect();
+        assert_eq!(versions, ["1.17.3", "1.18.4"]);
+        assert_eq!(
+            scan.found[0].path,
+            root.join("opt/elixir/1.17.3/bin/elixir")
+        );
+        assert_eq!(scan.found[1].path, root.join("usr/lib/elixir/bin/elixir"));
+        assert_eq!(scan.found[1].erlang, root.join("opt/erlang/27.3.4"));
+        assert_eq!(scan.found[1].mix_home, root.join("opt/elixir/mix"));
+
+        // What is printed is configuration the Hub accepts.
+        let text = format!(
+            "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"subdomain\"\n\
+             domain = \"apps.example.com\"\n{}",
+            elixir_to_toml(&scan.found)
+        );
+        let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+        assert_eq!(config.interpreters.elixir, scan.found);
+
+        // One that others can write is not run.
+        let marker = root.join("ran");
+        let own = mkdirs(&root, &["opt", "elixir", "1.17.3", "bin"]);
+        script(&own, "elixir", &format!("touch {}", marker.display()));
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert_eq!(scan.found.len(), 1, "{scan:?}");
+        assert!(
+            scan.skipped[0].contains("written by its group or others"),
+            "{scan:?}"
+        );
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(root.join("opt/elixir/1.17.3")).unwrap();
+
+        // Without Hex it is named with what is missing, and not listed.
+        std::fs::remove_dir_all(root.join("opt/elixir/mix/archives")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("mix local.hex"), "{scan:?}");
+        // The same without an Erlang and without a MIX_HOME.
+        std::fs::remove_dir_all(root.join("opt")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.skipped[0].contains("Erlang"), "{scan:?}");
+        fake_erlang(&root, "usr/lib/erlang");
+        symlink("../lib/erlang/bin/erl", bin.join("erl")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.skipped[0].contains("MIX_HOME"), "{scan:?}");
+        // All in `/usr`.
+        fake_mix_home(&root, "usr/lib/mix");
+        let scan = elixir_toolchains_in(&root);
+        assert_eq!(scan.found.len(), 1, "{scan:?}");
+        assert_eq!(scan.found[0].erlang, root.join("usr/lib/erlang"));
+    }
+
     #[test]
     fn a_toolchain_others_can_write_is_not_run() {
         let home = tempfile::tempdir().unwrap();

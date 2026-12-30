@@ -1428,7 +1428,12 @@ mod tests {
         assert!(process.env_builder().slots().shared_with(&slots));
         assert!(systemd.env_builder().slots().shared_with(&slots));
         // A turn taken on one backend's builder is gone for the other's.
-        let held = process.env_builder().slots().take(false).await.unwrap();
+        let held = process
+            .env_builder()
+            .slots()
+            .take(crate::env::TurnKind::Common)
+            .await
+            .unwrap();
         assert_eq!(systemd.env_builder().slots().available(), 0);
         drop(held);
         assert_eq!(systemd.env_builder().slots().available(), 1);

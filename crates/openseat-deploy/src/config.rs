@@ -604,6 +604,32 @@ mod tests {
     }
 
     #[test]
+    fn the_restore_step_waits_as_long_as_an_elixir_build_may_take() {
+        use openseat_types::config::ElixirInterpreter;
+        let restore = |hub: &HubConfig| DeployConfig::from_hub(hub, "node-1").timeouts.restore;
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let mut hub = HubConfig::default();
+        hub.builds.elixir.timeout = "3h".parse().unwrap();
+        assert!(restore(&hub) > minutes(180));
+        // The longer of the two counts.
+        hub.builds.timeout = "4h".parse().unwrap();
+        assert!(restore(&hub) > minutes(240));
+        // A Hub without Elixir waits as it did, also with a shorter
+        // `builds.timeout` than an Elixir build's default.
+        let mut plain = HubConfig::default();
+        assert_eq!(restore(&plain), minutes(35));
+        plain.builds.timeout = "10m".parse().unwrap();
+        assert_eq!(restore(&plain), minutes(15));
+        plain.interpreters.elixir.push(ElixirInterpreter {
+            version: "1.18.4".into(),
+            path: "/opt/elixir/bin/elixir".into(),
+            erlang: "/opt/erlang".into(),
+            mix_home: "/opt/mix".into(),
+        });
+        assert_eq!(restore(&plain), minutes(35));
+    }
+
+    #[test]
     fn the_server_configuration_gives_limits_and_protections() {
         let mut hub = HubConfig::default();
         hub.content.domain = Some("apps.example.com".into());

@@ -656,6 +656,42 @@ mod tests {
     }
 
     #[test]
+    fn elixir_settings_reach_the_builds() {
+        use openseat_exec::env::{BuildSettings, ElixirLimits};
+        let plain = build_settings(&access_text("", "[builds]\ncpu = 6\nmemory = \"12GiB\"\n"));
+        let defaults = BuildSettings::default();
+        assert_eq!(plain.elixir_limits, defaults.elixir_limits);
+        assert_eq!(plain.max_elixir_concurrent, 1);
+        assert_eq!(plain.hex_repository, "https://repo.hex.pm");
+        assert!(plain.elixir.is_empty() && plain.elixir_tools.is_empty());
+        let config = access_text(
+            "",
+            "[builds.elixir]\ncpu = 1.5\nmemory = \"2GiB\"\ndisk = \"3GiB\"\ntimeout = \"2h\"\n\
+             concurrent = 2\n[repositories]\nhex = \"https://hex.example.test\"\n\
+             [[interpreters.elixir]]\nversion = \"1.18.4\"\npath = \"/opt/elixir/bin/elixir\"\n\
+             erlang = \"/opt/erlang\"\nmix_home = \"/opt/mix\"\n\
+             [[elixir.tools]]\nname = \"esbuild\"\nversion = \"0.25.4\"\npath = \"/opt/esbuild\"\n",
+        );
+        let own = build_settings(&config);
+        assert_eq!(
+            own.elixir_limits,
+            ElixirLimits {
+                timeout: std::time::Duration::from_secs(7200),
+                cpu: 1.5,
+                memory: 2 << 30,
+                disk: 3 << 30,
+            }
+        );
+        assert_eq!(own.max_elixir_concurrent, 2);
+        assert_eq!(own.hex_repository, "https://hex.example.test");
+        assert_eq!(own.elixir, config.interpreters.elixir);
+        assert_eq!(own.elixir_tools, config.elixir.tools);
+        // Rust's are not touched by them.
+        assert_eq!(own.rust_limits, defaults.rust_limits);
+        assert_eq!(own.max_rust_concurrent, 1);
+    }
+
+    #[test]
     fn the_registries_of_the_configuration_are_the_builds_and_say_whether_they_have_a_token() {
         let settings = build_settings(&access_text(
             "",

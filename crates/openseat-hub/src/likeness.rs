@@ -714,6 +714,28 @@ mod tests {
         }
     }
 
+    /// At its defaults `[elixir]` is in no item, so an upgraded node is like
+    /// the older ones; changed, the difference is shown and not enforced.
+    #[test]
+    fn the_elixir_table_is_shown_once_it_is_set() {
+        let plain = config();
+        assert!(!rest_of_configuration(&plain).contains("elixir"));
+        assert!(!json(&plain.interpreters).contains("elixir"));
+        let mut other = config();
+        other.elixir.migrate_timeout = "20m".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let found = differences(
+            &fingerprints(&other, &keys, None, "p"),
+            &fingerprints(&plain, &keys, None, "p"),
+        );
+        let shown = Difference {
+            item: "shown.configuration".into(),
+            enforced: false,
+        };
+        assert_eq!(found, [shown]);
+    }
+
     /// [C136(4)] The three items of §6 that are only shown and were not
     /// recorded: the images, whether each backend can set a deadline, and
     /// the rest of the configuration. A node that differs in one of them
